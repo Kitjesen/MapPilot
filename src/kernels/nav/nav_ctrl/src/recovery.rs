@@ -228,14 +228,6 @@ impl RotateRecovery {
         self.goal_hint = goal_xyz.filter(|g| g.iter().all(|v| v.is_finite()));
     }
 
-    pub fn active(&self) -> bool {
-        self.active
-    }
-
-    pub fn phase(&self) -> i32 {
-        self.phase
-    }
-
     pub fn needs_hit_bounds(&self) -> bool {
         self.refine_hits
     }
@@ -862,7 +854,11 @@ impl RotateRecovery {
         let pref_score = clear_score(preferred);
         let opp_score = clear_score(-preferred);
         if pref_score == 0 && opp_score == 0 {
-            if escaped_m >= 0.10 {
+            let toward_goal = self.first_escape_dir.is_some_and(|[ex, ey]| {
+                self.goal_unit_xy(pos)
+                    .is_some_and(|(gx, gy, _)| ex * gx + ey * gy > 0.35)
+            }) || self.goal_hint.is_none();
+            if escaped_m >= 0.10 && (toward_goal || self.attempt_count == 0) {
                 return self.finish_attempt(LT_RECOVERY_STATUS_DONE, LT_RECOVERY_REASON_ESCAPE_DONE);
             }
             if from_escape_timeout {
@@ -871,10 +867,12 @@ impl RotateRecovery {
                     LT_RECOVERY_REASON_ESCAPE_TIMEOUT,
                 );
             }
-            return self.finish_attempt(
-                LT_RECOVERY_STATUS_BLOCKED,
-                LT_RECOVERY_REASON_SURROUNDED_BLOCKED,
-            );
+            let reason = if escaped_m >= 0.10 {
+                LT_RECOVERY_REASON_TURN_BLOCKED
+            } else {
+                LT_RECOVERY_REASON_SURROUNDED_BLOCKED
+            };
+            return self.finish_attempt(LT_RECOVERY_STATUS_BLOCKED, reason);
         }
 
         let straight_or_no_goal = self
@@ -1060,7 +1058,6 @@ impl RotateRecovery {
 
         let turn_now_open =
             Self::any_turn_open(grid, pos, yaw, turn_probe, yaw_speed, support_height_m);
-        let min_straight_finish = self.config.escape_distance_m.min(0.15);
 
         if now_s - self.start_time_s >= self.total_timeout_s() {
             return if total_moved >= 0.10 {
@@ -1070,9 +1067,6 @@ impl RotateRecovery {
             };
         }
         if now_s - self.phase_start_time_s >= self.config.escape_timeout_s {
-            if !turn_now_open && total_moved >= min_straight_finish {
-                return self.finish_attempt(LT_RECOVERY_STATUS_DONE, LT_RECOVERY_REASON_ESCAPE_DONE);
-            }
             return self.enter_rotate_phase(
                 grid, pos, yaw, base_step, max_yaw_rate, now_s, true, support_height_m,
             );
@@ -1088,14 +1082,12 @@ impl RotateRecovery {
             );
         }
 
+        // Always try incremental rotation (down to `base_step`) after linear escape instead of
+        // exiting at 0-deg yaw change and ping-ponging back into the same pocket.
         let finish_or_rotate = |rec: &mut Self| -> LtNavRecoveryStep {
-            if !turn_now_open && total_moved >= min_straight_finish {
-                rec.finish_attempt(LT_RECOVERY_STATUS_DONE, LT_RECOVERY_REASON_ESCAPE_DONE)
-            } else {
-                rec.enter_rotate_phase(
-                    grid, pos, yaw, base_step, max_yaw_rate, now_s, false, support_height_m,
-                )
-            }
+            rec.enter_rotate_phase(
+                grid, pos, yaw, base_step, max_yaw_rate, now_s, false, support_height_m,
+            )
         };
         let reselect_or_exit =
             |rec: &mut Self, refresh_slot_timer: bool| -> Option<LtNavRecoveryStep> {
@@ -1158,6 +1150,7 @@ impl RotateRecovery {
                 Some(rem) => rem.min(0.25).min(budget_rem),
                 None => 0.25_f64.min(budget_rem),
             };
+            let reached_goal_hint = goal_rem_m.is_some_and(|rem| rem <= 0.08);
             if !turn_now_open && max_ext > 0.05 && total_moved + 0.05 < max_escape_m {
                 let ext_target = [
                     pos[0] + max_ext * self.escape_world_dx,
@@ -1172,6 +1165,8 @@ impl RotateRecovery {
                 } else if let Some(done) = reselect_or_exit(self, true) {
                     return done;
                 }
+            } else if reached_goal_hint {
+                return self.finish_attempt(LT_RECOVERY_STATUS_DONE, LT_RECOVERY_REASON_ESCAPE_DONE);
             } else {
                 return finish_or_rotate(self);
             }
@@ -1283,8 +1278,11 @@ impl RotateRecovery {
                     && escaped_m + 0.15 < max_escape_m
                     && now_s - self.start_time_s + 0.30 < total_timeout
                 {
-                    if self.bilateral_slot_escape {
+                    if self.bilateral_slot_escape || self.accumulated_angle >= 0.25 {
                         self.tried_escape_dirs = [false; 8];
+                        if self.accumulated_angle >= 0.25 {
+                            self.first_escape_dir = None;
+                        }
                     }
                     if let Some(cand) = self.select_escape_direction(
                         grid, pos, yaw, false, turn_probe, yaw_speed, support_height_m,
@@ -1455,7 +1453,6 @@ pub struct LtNavBlockageGateOutput {
 
 #[derive(Clone, Debug)]
 pub struct BlockageGate {
-    align_flip_dir: i32,
     blocked_accum_s: f64,
     last_tick_s: f64,
     was_blocked: bool,
@@ -1466,7 +1463,6 @@ pub struct BlockageGate {
 impl Default for BlockageGate {
     fn default() -> Self {
         Self {
-            align_flip_dir: 0,
             blocked_accum_s: 0.0,
             last_tick_s: -1.0,
             was_blocked: false,
@@ -1478,7 +1474,6 @@ impl Default for BlockageGate {
 
 impl BlockageGate {
     pub fn reset(&mut self) {
-        self.align_flip_dir = 0;
         self.last_tick_s = -1.0;
         self.clear_blocked_timer();
     }
@@ -1500,7 +1495,7 @@ impl BlockageGate {
         self.step_inner(input, turn_grid, plan_grid, route_xyz, false, None)
     }
 
-    /// Run pure-yaw turn clearance and opposite-direction flip check without mutating timers.
+    /// Run read-only pure-yaw turn clearance check without mutating timers or flipping yaw sign.
     pub fn preview_align_turn(
         &mut self,
         input: &LtNavBlockageGateInput,
@@ -1530,7 +1525,7 @@ impl BlockageGate {
     }
 
     fn eval_align_turn(
-        &mut self,
+        &self,
         input: &LtNavBlockageGateInput,
         turn_grid: Option<&ScanGridView<'_>>,
         force_turn_blocked: bool,
@@ -1565,43 +1560,13 @@ impl BlockageGate {
                 input.recovery_check_step
             };
             let align_step = target_span.min(1.58);
-            if self.align_flip_dir != 0 {
-                if cmd_wz * (self.align_flip_dir as f64) > 0.0 {
-                    self.align_flip_dir = 0;
-                } else {
-                    cmd_wz = cmd_wz.abs().copysign(self.align_flip_dir as f64);
-                }
-            }
-            let check_span = if self.align_flip_dir != 0 {
-                1.58
-            } else {
-                align_step
-            };
             align_turn_blocked = !turn_grid.is_some_and(|g| {
                 g.turn_clear(
                     input.robot_pos,
                     input.robot_yaw,
-                    input.robot_yaw + check_span.copysign(cmd_wz),
+                    input.robot_yaw + align_step.copysign(cmd_wz),
                 )
             });
-            if align_turn_blocked && self.align_flip_dir == 0 && err > 1.5 {
-                let alt_dir = if cmd_wz > 0.0 { -1 } else { 1 };
-                if turn_grid.is_some_and(|g| {
-                    g.turn_clear(
-                        input.robot_pos,
-                        input.robot_yaw,
-                        input.robot_yaw + (alt_dir as f64) * 1.58,
-                    )
-                }) {
-                    self.align_flip_dir = alt_dir;
-                    cmd_wz = cmd_wz.abs().copysign(alt_dir as f64);
-                    align_turn_blocked = false;
-                }
-            } else if align_turn_blocked {
-                self.align_flip_dir = 0;
-            }
-        } else {
-            self.align_flip_dir = 0;
         }
         if align_turn_blocked {
             cmd_wz = 0.0;
@@ -2704,7 +2669,7 @@ mod tests {
         let st = rec.step_with_context(Some(&g.view(tg.bits())), [0.0, 0.0, 0.5], 0.0, 0.8, 1.0, 0.5, 0.38, true);
         assert_eq!(st.status, LT_RECOVERY_STATUS_BLOCKED);
         assert_eq!(st.cmd, LtNavTwist::default());
-        assert!(!rec.active());
+        assert!(!rec.active);
     }
 
     // Observed floor cliff vetoes backing off ledge, and dynamic-only surround dwells past 0.80 s.
@@ -3204,5 +3169,88 @@ mod tests {
         }
         let dt_esc = escalated_at.expect("sustained 75% flicker dead-end must still escalate");
         assert!(dt_esc <= 3.0, "dead-end escalation too slow under flicker: {dt_esc:.2} s");
+    }
+
+    // BlockageGate never flips cmd_wz sign when the commanded pure-yaw sweep is blocked even if
+    // the opposite direction is open and heading error > 1.5 rad; it zeroes wz and stops cleanly.
+    #[test]
+    fn align_turn_never_flips_sign() {
+        let mut tg = TestGrid::new(100, 100, 20, 0.05);
+        // Front-left wall blocks CCW (+wz) sweep while CW (-wz) sweep into -Y stays open.
+        tg.wall([0.05, 0.18, 0.2], [1.5, 0.80, 0.9]);
+        let g = tg.grid([0.0, 0.0, 0.5], 0.0);
+        let view = g.view(tg.bits());
+        assert!(!view.turn_clear([0.0, 0.0, 0.5], 0.0, 1.58));
+        assert!(view.turn_clear([0.0, 0.0, 0.5], 0.0, -1.58));
+
+        let mut gate = BlockageGate::default();
+        let mut inp = LtNavBlockageGateInput {
+            timestamp_s: 1.0,
+            local_block_replan_timeout_s: 1.0,
+            recovery_check_step: 0.25,
+            heading_error_threshold: 0.8,
+            direction_error: PI,
+            heading_error_rad: PI,
+            robot_pos: [0.0, 0.0, 0.5],
+            robot_yaw: 0.0,
+            cmd_wz: 0.85,
+            plan_status: LT_LOCAL_PLAN_STATUS_READY,
+            plan_ready: 1,
+            execution_frozen: 1,
+            ..LtNavBlockageGateInput::default()
+        };
+        let (prev_wz, prev_blocked) = gate.preview_align_turn(&inp, Some(&view));
+        assert!(prev_blocked);
+        assert_eq!(prev_wz, 0.0, "preview must never flip blocked +wz into -wz");
+
+        let out = gate.step(&inp, Some(&view), Some(&view), &[]);
+        assert_eq!(out.action, LT_BLOCKAGE_ACTION_TURN_BLOCKED_STOP);
+        assert_eq!(out.align_turn_blocked, 1);
+        assert_eq!(out.cmd_wz, 0.0, "step must zero blocked +wz rather than flipping sign");
+
+        // Commanded clear CW (-wz) passes through unchanged.
+        inp.cmd_wz = -0.85;
+        let (cw_wz, cw_blocked) = gate.preview_align_turn(&inp, Some(&view));
+        assert!(!cw_blocked);
+        assert_eq!(cw_wz, -0.85);
+    }
+
+    // When 90-deg turn is still blocked after linear escape (!turn_now_open) but a
+    // smaller incremental turn (>= base_step) is open, recovery enters ROTATE instead
+    // of returning ESCAPE_DONE with 0-deg heading change.
+    #[test]
+    fn mid_landing_incremental_turn() {
+        let mut tg = TestGrid::new(100, 100, 20, 0.05);
+        // Right wall (y <= -0.18) blocks full 90-deg turn; left wall at y >= +0.35 leaves
+        // !in_bilateral_slot while a 25-deg incremental CCW turn is open.
+        tg.wall([-1.5, -0.80, 0.2], [1.5, -0.18, 0.9])
+            .wall([0.25, -0.80, 0.2], [1.0, 1.0, 0.9])
+            .wall([-1.5, 0.35, 0.2], [0.25, 0.90, 0.9]);
+        let pos = [-0.36, 0.0, 0.5];
+        let g = tg.grid(pos, 0.0);
+        let view = g.view(tg.bits());
+        assert!(!view.turn_clear(pos, 0.0, 0.5 * PI), "90-deg CCW must be blocked");
+        assert!(view.turn_clear(pos, 0.0, 0.30), "incremental CCW turn must be open");
+
+        let mut rec = RotateRecovery::new(LtNavRecoveryConfig::default());
+        rec.set_goal_hint(Some([-1.5, 0.0, 0.5]));
+        rec.active = true;
+        rec.phase = LT_RECOVERY_PHASE_ESCAPE_TRANSLATE;
+        rec.start_time_s = 1.0;
+        rec.phase_start_time_s = 1.0;
+        rec.escape_start_pos = [0.0, 0.0, 0.5];
+        rec.escape_world_dx = -1.0;
+        rec.escape_world_dy = 0.0;
+        rec.escape_target_dist_m = 0.35;
+        rec.prior_escape_moved_m = 0.35; // hits non-bilateral max_escape_m cap (0.70 m)
+        rec.tried_escape_dirs = [true; 8];
+
+        let st = rec.step(Some(&view), pos, 0.0, 0.8, 3.0, 0.5);
+        assert_eq!(st.status, LT_RECOVERY_STATUS_RUNNING);
+        assert_eq!(
+            st.phase, LT_RECOVERY_PHASE_ROTATE,
+            "must enter incremental ROTATE instead of exiting at 0-deg yaw: {st:?}"
+        );
+        assert!(st.cmd.wz > 0.30, "expected CCW incremental yaw command, got {:?}", st.cmd);
     }
 }

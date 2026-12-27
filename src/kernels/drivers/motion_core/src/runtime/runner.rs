@@ -330,16 +330,36 @@ impl<'a> LoopState<'a> {
         self.next_control_state_ns = steady_now_ns() + CONTROL_STATE_PERIOD_NS;
     }
 
+    fn tilt_exceeded(&self, body: &dyn Body) -> bool {
+        let limit = self.cfg.tilt_limit_deg;
+        if !limit.is_finite() || limit <= 0.0 {
+            return false;
+        }
+        let tel = body.state().telemetry;
+        let over = |deg: Option<f64>| deg.is_some_and(|v| v.is_finite() && v.abs() > limit);
+        over(tel.roll_deg) || over(tel.pitch_deg)
+    }
+
     fn send(&mut self, body: &mut dyn Body, bus: &mut dyn DriverBus, action: &Action, now_ns: i64) {
+        let tilt_clamped = !action.velocity.is_zero() && self.tilt_exceeded(body);
+        let effective_vel = if tilt_clamped {
+            Velocity::default()
+        } else {
+            action.velocity
+        };
         let started = steady_now_ns();
         self.stats.zero_output = false;
-        let result = body.move_vel(action.velocity);
+        let result = body.move_vel(effective_vel);
         let call_ms = (steady_now_ns() - started) as f64 / 1e6;
         self.stats.backend_calls += u64::from(result.calls);
-        self.stats.last_reason = action.reason.name().to_string();
+        self.stats.last_reason = if tilt_clamped {
+            "tilt_limit_exceeded".to_string()
+        } else {
+            action.reason.name().to_string()
+        };
         self.apply_result(body, &result);
 
-        let op = if action.velocity.is_zero() { "zero" } else { "move" };
+        let op = if effective_vel.is_zero() { "zero" } else { "move" };
         if !result.transport_ok {
             self.stats.backend_errors += 1;
             let retry_ns = self.transport_retry_ns();
@@ -369,8 +389,11 @@ impl<'a> LoopState<'a> {
             return;
         }
 
+        if tilt_clamped {
+            self.stats.control.reason = "tilt_limit_exceeded".to_string();
+        }
         self.stats.last_error.clear();
-        self.stats.zero_output = action.velocity.is_zero();
+        self.stats.zero_output = effective_vel.is_zero();
         self.zero_confirm_seq = self
             .zero_confirm_seq
             .max(self.stats.control.accepted_sequence);
@@ -378,10 +401,14 @@ impl<'a> LoopState<'a> {
             self.last_nonzero_accepted_seq = self.zero_confirm_seq;
         }
         self.stats.last_send_s = wall_epoch_s();
-        self.stats.last_output_kind = output_kind(action).to_string();
+        self.stats.last_output_kind = if tilt_clamped {
+            "tilt_limit_zero".to_string()
+        } else {
+            output_kind(action).to_string()
+        };
         let body_snap = self.stats.body;
-        self.record_output(action.velocity, &body_snap, self.stats.last_send_s);
-        if action.reason == ActionReason::Command {
+        self.record_output(effective_vel, &body_snap, self.stats.last_send_s);
+        if !tilt_clamped && action.reason == ActionReason::Command {
             self.stats.commands_sent += 1;
         } else {
             self.stats.zeros_sent += 1;
@@ -672,16 +699,30 @@ pub fn run_driver_loop(
                     action.reason == ActionReason::Command && !action.velocity.is_zero();
                 if !state.stats.control.control_assured {
                     let was_zero = state.stats.zero_output;
-                    if !want_motion {
+                    if !want_motion || state.tilt_exceeded(body) {
+                        let tilt_blocked = want_motion && state.tilt_exceeded(body);
                         state.idle_lease_since_ns = 0;
-                        state.stats.last_reason = action.reason.name().to_string();
+                        state.stats.last_reason = if tilt_blocked {
+                            "tilt_limit_exceeded"
+                        } else {
+                            action.reason.name()
+                        }
+                        .to_string();
+                        if tilt_blocked {
+                            state.stats.control.reason = "tilt_limit_exceeded".to_string();
+                        }
                         let lease_clear =
                             state.stats.connected && !state.stats.control.lease_valid;
                         state.stats.zero_output = lease_clear;
                         if lease_clear {
                             state.note_zero_without_walk();
                             state.stats.last_send_s = wall_epoch_s();
-                            state.stats.last_output_kind = "idle_no_lease".to_string();
+                            state.stats.last_output_kind = if tilt_blocked {
+                                "tilt_limit_zero"
+                            } else {
+                                "idle_no_lease"
+                            }
+                            .to_string();
                             let body_snap = state.stats.body;
                             state.record_output(
                                 Velocity::default(),
@@ -689,7 +730,7 @@ pub fn run_driver_loop(
                                 state.stats.last_send_s,
                             );
                         }
-                        if state.stats.zero_output != was_zero {
+                        if tilt_blocked || state.stats.zero_output != was_zero {
                             state.next_control_state_ns = send_time_ns;
                         }
                     } else {
@@ -734,11 +775,24 @@ pub fn run_driver_loop(
                     }
                 } else {
                     state.send(body, bus, &action, send_time_ns);
-                    if !state.stats.control.control_assured || want_motion {
+                    let moving = want_motion && !state.stats.zero_output;
+                    if !state.stats.control.control_assured || moving {
                         state.idle_lease_since_ns = 0;
                     } else if state.idle_lease_since_ns == 0 {
                         state.idle_lease_since_ns = send_time_ns;
                     }
+                }
+            } else if state.stats.control.control_assured
+                && !state.stats.zero_output
+                && state.tilt_exceeded(body)
+            {
+                let stop_action = Action {
+                    velocity: Velocity { vx_mps: 1e-3, vy_mps: 0.0, yaw_rps: 0.0 },
+                    reason: ActionReason::Fault,
+                };
+                state.send(body, bus, &stop_action, send_time_ns);
+                if state.idle_lease_since_ns == 0 {
+                    state.idle_lease_since_ns = send_time_ns;
                 }
             }
             if state.stats.control.control_assured
@@ -805,6 +859,15 @@ pub fn run_driver_loop(
             let send_time_ns = steady_now_ns();
             if let Some(action) = state.core.take(send_time_ns) {
                 state.send(body, bus, &action, send_time_ns);
+            } else if state.stats.control.control_assured
+                && !state.stats.zero_output
+                && state.tilt_exceeded(body)
+            {
+                let stop_action = Action {
+                    velocity: Velocity { vx_mps: 1e-3, vy_mps: 0.0, yaw_rps: 0.0 },
+                    reason: ActionReason::Fault,
+                };
+                state.send(body, bus, &stop_action, send_time_ns);
             }
         }
 
@@ -1037,5 +1100,145 @@ mod tests {
         assert!(res.is_ok(), "idle loop failed: {res:?}");
         assert_eq!(bus.phase, 5, "stuck at phase={} last={:?}", bus.phase, bus.last_state);
         assert_eq!(*calls.lock().unwrap(), vec!["avoid_get", "stop"]);
+    }
+
+    // Fresh IMU tilt above cfg.tilt_limit_deg zeroes outgoing velocity with reason
+    // "tilt_limit_exceeded" and resumes normal velocity once attitude recovers.
+    #[test]
+    fn tilt_limit_zeroes_outgoing_velocity() {
+        use crate::runtime::bus::TwistSample;
+
+        struct TiltBody {
+            roll_deg: Arc<Mutex<Option<f64>>>,
+            sent: Arc<Mutex<Vec<Velocity>>>,
+        }
+        impl Body for TiltBody {
+            fn refresh(&mut self) -> BodyResult {
+                let mut r = BodyResult {
+                    ok: true,
+                    transport_ok: true,
+                    accepted: true,
+                    ..BodyResult::default()
+                };
+                r.state.connected = true;
+                r.state.ready = true;
+                r.state.control_assured = true;
+                r.state.motors_enabled = true;
+                r.state.fsm = "standing".to_string();
+                r
+            }
+            fn move_vel(&mut self, vel: Velocity) -> BodyResult {
+                self.sent.lock().unwrap().push(vel);
+                let mut r = self.refresh();
+                r.state.reason = "accepted".to_string();
+                r
+            }
+            fn stop(&mut self) -> BodyResult {
+                BodyResult {
+                    ok: true,
+                    transport_ok: true,
+                    accepted: true,
+                    stop_confirmed: true,
+                    ..BodyResult::default()
+                }
+            }
+            fn act(&mut self, _: crate::common::BodyAction) -> BodyResult { BodyResult::default() }
+            fn capabilities(&self) -> crate::common::Capabilities { crate::common::Capabilities::default() }
+            fn state(&self) -> BodyState {
+                BodyState {
+                    fresh: true,
+                    telemetry: HardwareTelemetry {
+                        roll_deg: *self.roll_deg.lock().unwrap(),
+                        pitch_deg: Some(2.0),
+                        ..HardwareTelemetry::default()
+                    },
+                    ..BodyState::default()
+                }
+            }
+            fn health(&self) -> crate::common::HealthState { crate::common::HealthState::default() }
+            fn diagnostics(&self) -> crate::common::AdapterDiagnostics { crate::common::AdapterDiagnostics::default() }
+        }
+
+        struct TiltBus {
+            host: String,
+            running: Arc<AtomicBool>,
+            roll_deg: Arc<Mutex<Option<f64>>>,
+            sent: Arc<Mutex<Vec<Velocity>>>,
+            reasons: Arc<Mutex<Vec<String>>>,
+            started: Instant,
+            phase: u8,
+        }
+        impl DriverBus for TiltBus {
+            fn host_boot_id(&self) -> &str { &self.host }
+            fn matched_cmd_writers(&self) -> u32 { 1 }
+            fn take_latest(&mut self) -> ReadResult {
+                let now = steady_now_ns();
+                ReadResult {
+                    valid_samples: 1,
+                    latest: Some(TwistSample {
+                        host_boot_id: self.host.clone(),
+                        producer_boot_id: "nav".to_string(),
+                        source_boottime_ns: now as u64,
+                        receive_boottime_ns: now as u64,
+                        received_at_ns: now,
+                        vx: 0.4,
+                        vy: 0.0,
+                        wz: 0.0,
+                    }),
+                }
+            }
+            fn take_posture_request(&mut self) -> Option<PostureRequest> { None }
+            fn take_external(&mut self) -> ExternalRead { ExternalRead::default() }
+            fn write_control_state(&mut self, state: &ControlState, zero_output: bool, _: f64) -> bool {
+                self.reasons.lock().unwrap().push(state.reason.clone());
+                if self.phase == 0 && state.reason == "tilt_limit_exceeded" && zero_output {
+                    *self.roll_deg.lock().unwrap() = Some(5.0);
+                    self.phase = 1;
+                } else if self.phase == 1 && !zero_output {
+                    self.phase = 2;
+                    self.running.store(false, Ordering::SeqCst);
+                }
+                if self.started.elapsed() > Duration::from_secs(2) {
+                    self.running.store(false, Ordering::SeqCst);
+                }
+                let _ = &self.sent;
+                true
+            }
+            fn write_posture_ack(&mut self, _: &PostureAck, _: f64) -> bool { true }
+            fn write_external_state(&mut self, _: &ExternalState, _: f64) -> bool { true }
+            fn write_joint_state(&mut self, _: &JointState) -> bool { true }
+        }
+
+        let roll_deg = Arc::new(Mutex::new(Some(35.0)));
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let reasons = Arc::new(Mutex::new(Vec::new()));
+        let status_file = std::env::temp_dir()
+            .join(format!("lt_tilt_{}.json", steady_now_ns()))
+            .to_string_lossy()
+            .into_owned();
+        let cfg = DriverConfig {
+            robot: "doso".to_string(),
+            poll_hz: 100.0,
+            tilt_limit_deg: 30.0,
+            status_file: status_file.clone(),
+            ..DriverConfig::default()
+        };
+        let mut body = TiltBody { roll_deg: Arc::clone(&roll_deg), sent: Arc::clone(&sent) };
+        let running = Arc::new(AtomicBool::new(true));
+        let mut bus = TiltBus {
+            host: "test".to_string(),
+            running: Arc::clone(&running),
+            roll_deg,
+            sent: Arc::clone(&sent),
+            reasons: Arc::clone(&reasons),
+            started: Instant::now(),
+            phase: 0,
+        };
+        assert!(run_driver_loop(&cfg, &mut body, &mut bus, &running).is_ok());
+        let _ = std::fs::remove_file(&status_file);
+        assert_eq!(bus.phase, 2, "reasons={:?} sent={:?}", reasons.lock().unwrap(), sent.lock().unwrap());
+        let recorded = sent.lock().unwrap();
+        assert!(recorded.iter().any(|v| v.is_zero()), "expected zeroed command while tilted");
+        assert!(recorded.iter().any(|v| (v.vx_mps - 0.4).abs() < 1e-9), "expected motion after recovery");
     }
 }

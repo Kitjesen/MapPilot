@@ -38,9 +38,7 @@ def current_slam_profile(gw: Any) -> str:
         gw._cached_slam_profile = live_profile
         gw._slam_profile_ts = time.time()
         return live_profile
-    profile = str(gw._session_slam_profile or gw._cached_slam_profile or "").strip().lower()
-    if not profile:
-        profile = "none" if gw._session_uses_external_slam_none() else "stopped"
+    profile = str(gw._session_slam_profile or gw._cached_slam_profile or "").strip().lower() or "stopped"
     gw._cached_slam_profile = profile
     gw._slam_profile_ts = time.time()
     return profile

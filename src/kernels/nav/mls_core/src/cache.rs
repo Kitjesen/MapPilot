@@ -20,7 +20,7 @@ use crate::{
 };
 
 const MAGIC: &[u8; 5] = b"LTMLS";
-const FORMAT_VERSION: u32 = 9;
+const FORMAT_VERSION: u32 = 10;
 const ENDIAN_MARKER: u32 = 0x0102_0304;
 const MAX_META_STR_LEN: usize = 4096;
 const MAX_PROFILE_LEN: usize = 256;
@@ -40,6 +40,13 @@ pub struct CacheMeta<'a> {
     pub source_file_size: u64,
     pub source_mtime_ns: i64,
     pub profile: &'a [f64],
+    /// Sibling trajectory presence tag: `0` = none/disabled, `1` = `poses.txt`, `2` = `trajectory.txt`.
+    pub traj_present_tag: u8,
+    pub traj_file_size: u64,
+    pub traj_mtime_ns: i64,
+    pub traj_prior_enabled: bool,
+    /// Explicit voxel resolution override (`0.0` = adaptive from PCD).
+    pub voxel_resolution_override_m: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,31 +65,6 @@ impl From<std::io::Error> for CacheError {
             _ => Self::Io,
         }
     }
-}
-
-fn merge_sorted_unique(a: &[SurfaceCell], b: &[SurfaceCell]) -> Vec<SurfaceCell> {
-    let mut out = Vec::with_capacity(a.len() + b.len());
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < a.len() && j < b.len() {
-        match a[i].cmp(&b[j]) {
-            Ordering::Less => {
-                out.push(a[i]);
-                i += 1;
-            }
-            Ordering::Greater => {
-                out.push(b[j]);
-                j += 1;
-            }
-            Ordering::Equal => {
-                out.push(a[i]);
-                i += 1;
-                j += 1;
-            }
-        }
-    }
-    out.extend_from_slice(&a[i..]);
-    out.extend_from_slice(&b[j..]);
-    out
 }
 
 fn matches_merged_sorted(cells: &[SurfaceCell], a: &[SurfaceCell], b: &[SurfaceCell]) -> bool {
@@ -246,6 +228,11 @@ fn write_state_payload(
     write_str(w, meta.frame_id)?;
     write_u64(w, meta.source_file_size)?;
     write_i64(w, meta.source_mtime_ns)?;
+    write_u8(w, meta.traj_present_tag)?;
+    write_u64(w, meta.traj_file_size)?;
+    write_i64(w, meta.traj_mtime_ns)?;
+    write_u8(w, u8::from(meta.traj_prior_enabled))?;
+    write_f64(w, meta.voxel_resolution_override_m)?;
     let profile_len = u32::try_from(meta.profile.len()).map_err(|_| CacheError::Corrupt)?;
     write_u32(w, profile_len)?;
     for &v in meta.profile {
@@ -301,17 +288,18 @@ fn write_state_payload(
     write_u8(w, u8::from(state.surface_source))?;
     write_f32(w, state.metric_step_limit_m)?;
     write_f32(w, state.metric_clearance_m)?;
+    write_f32(w, state.metric_wall_clearance_cells)?;
+    write_f64(w, state.support_height_hint_m)?;
 
     let surface = &state.artifact.surface;
     let graph = &state.artifact.graph;
-    let qs = state
-        .query_surface
-        .get_or_init(|| query::Surface::new(state));
+    let qs = state.query_surface();
 
     let mut chunk_buf = Vec::with_capacity(WRITE_CHUNK_BYTES + 64);
     write_cells(w, &state.occupied, &mut chunk_buf)?;
     write_f32_slice(w, &state.occupied_z, &mut chunk_buf)?;
     write_f32_slice(w, &state.occupied_min_z, &mut chunk_buf)?;
+    write_f32_slice(w, &state.occupied_max_z, &mut chunk_buf)?;
     write_cells(w, &surface.observed, &mut chunk_buf)?;
     write_cells(w, &surface.inferred, &mut chunk_buf)?;
 
@@ -391,7 +379,7 @@ fn write_state_payload(
             write_u64(w, 0)?;
         }
     } else {
-        let all_cells = merge_sorted_unique(&surface.observed, &surface.inferred);
+        let all_cells = crate::state::merge_sorted_dedup(&surface.observed, &surface.inferred);
         write_u64(w, all_cells.len() as u64)?;
         for cell in &all_cells {
             let val = qs.wall_dist(*cell).unwrap_or(0.0);
@@ -427,7 +415,25 @@ fn write_state_payload(
         }
     }
 
-    // Trailing optional-section flag = 0 (no landmark table; preserves v7 framing).
+    // Persist walked trajectory poses so live `ClearObserved` rebuilds after a warm
+    // cache hit retain trajectory-prior stair landings.
+    write_u64(w, state.trajectory.len() as u64)?;
+    chunk_buf.clear();
+    for &[x, y, z] in &state.trajectory {
+        chunk_buf.extend_from_slice(&x.to_le_bytes());
+        chunk_buf.extend_from_slice(&y.to_le_bytes());
+        chunk_buf.extend_from_slice(&z.to_le_bytes());
+        if chunk_buf.len() >= WRITE_CHUNK_BYTES {
+            w.write_all(&chunk_buf)?;
+            chunk_buf.clear();
+        }
+    }
+    if !chunk_buf.is_empty() {
+        w.write_all(&chunk_buf)?;
+        chunk_buf.clear();
+    }
+
+    // Trailing optional-section flag = 0 (no landmark table; preserves framing).
     write_u8(w, 0)?;
 
     Ok(())
@@ -444,6 +450,7 @@ pub(crate) fn save_to_file(
         || meta.frame_id.len() > MAX_META_STR_LEN
         || meta.profile.len() > MAX_PROFILE_LEN
         || meta.profile.iter().any(|v| v.is_nan())
+        || meta.voxel_resolution_override_m.is_nan()
     {
         return Err(CacheError::Corrupt);
     }
@@ -513,6 +520,11 @@ fn read_header_and_check(
     let frame_id = read_str_checked(r)?;
     let source_file_size = u64::from_le_bytes(read_exact_array::<8>(r)?);
     let source_mtime_ns = i64::from_le_bytes(read_exact_array::<8>(r)?);
+    let traj_present_tag = read_exact_array::<1>(r)?[0];
+    let traj_file_size = u64::from_le_bytes(read_exact_array::<8>(r)?);
+    let traj_mtime_ns = i64::from_le_bytes(read_exact_array::<8>(r)?);
+    let traj_prior_enabled = read_exact_array::<1>(r)?[0] != 0;
+    let voxel_resolution_override_m = f64::from_le_bytes(read_exact_array::<8>(r)?);
     let profile_len = u32::from_le_bytes(read_exact_array::<4>(r)?) as usize;
     if profile_len > MAX_PROFILE_LEN {
         return Err(CacheError::Corrupt);
@@ -522,6 +534,11 @@ fn read_header_and_check(
         || frame_id != expected.frame_id
         || source_file_size != expected.source_file_size
         || source_mtime_ns != expected.source_mtime_ns
+        || traj_present_tag != expected.traj_present_tag
+        || traj_file_size != expected.traj_file_size
+        || traj_mtime_ns != expected.traj_mtime_ns
+        || traj_prior_enabled != expected.traj_prior_enabled
+        || voxel_resolution_override_m != expected.voxel_resolution_override_m
         || profile_len != expected.profile.len()
     {
         return Err(CacheError::Mismatch);
@@ -874,6 +891,14 @@ pub(crate) fn load_from_file(
     if !metric_clearance_m.is_finite() || metric_clearance_m < 0.0 {
         return Err(CacheError::Corrupt);
     }
+    let metric_wall_clearance_cells = r.f32()?;
+    if !metric_wall_clearance_cells.is_finite() || metric_wall_clearance_cells < 0.0 {
+        return Err(CacheError::Corrupt);
+    }
+    let support_height_hint_m = r.f64()?;
+    if !support_height_hint_m.is_finite() || support_height_hint_m < 0.0 {
+        return Err(CacheError::Corrupt);
+    }
 
     // Frame every independent bulk section in O(1) before parallel decoding.
     let occupied_count = r.count(12)?;
@@ -886,6 +911,11 @@ pub(crate) fn load_from_file(
     let occupied_min_z_count = r.count(4)?;
     let occupied_min_z_raw = r.take(occupied_min_z_count * 4)?;
     if occupied_min_z_count != 0 && occupied_min_z_count != occupied_count {
+        return Err(CacheError::Corrupt);
+    }
+    let occupied_max_z_count = r.count(4)?;
+    let occupied_max_z_raw = r.take(occupied_max_z_count * 4)?;
+    if occupied_max_z_count != 0 && occupied_max_z_count != occupied_count {
         return Err(CacheError::Corrupt);
     }
     let observed_count = r.count(12)?;
@@ -902,9 +932,22 @@ pub(crate) fn load_from_file(
     let wall_raw = r.take(wall_count * 4)?;
     let surface_z_count = r.count(4)?;
     let surface_z_raw = r.take(surface_z_count * 4)?;
+    let traj_count = r.count(24)?;
+    let traj_raw = r.take(traj_count * 24)?;
 
     if r.u8()? != 0 || r.remaining() != 0 {
         return Err(CacheError::Corrupt);
+    }
+
+    let mut trajectory = Vec::with_capacity(traj_count);
+    for chunk in traj_raw.chunks_exact(24) {
+        let x = f64::from_le_bytes(chunk[0..8].try_into().unwrap());
+        let y = f64::from_le_bytes(chunk[8..16].try_into().unwrap());
+        let z = f64::from_le_bytes(chunk[16..24].try_into().unwrap());
+        if !(x.is_finite() && y.is_finite() && z.is_finite()) {
+            return Err(CacheError::Corrupt);
+        }
+        trajectory.push([x, y, z]);
     }
 
     // Decode & validate all independent byte spans and build column grids; avoid OS
@@ -919,7 +962,7 @@ pub(crate) fn load_from_file(
             let surf_h = scope.spawn(move || -> Result<_, CacheError> {
                 let observed = decode_sorted_cells(observed_raw)?;
                 let inferred = decode_sorted_cells(inferred_raw)?;
-                let all_cells = merge_sorted_unique(&observed, &inferred);
+                let all_cells = crate::state::merge_sorted_dedup(&observed, &inferred);
                 let columns = Arc::new(ColumnGrid::from_sorted_indexed(&all_cells));
                 Ok((observed, inferred, all_cells, columns))
             });
@@ -927,9 +970,10 @@ pub(crate) fn load_from_file(
             let f32_h = scope.spawn(move || -> Result<_, CacheError> {
                 let occupied_z = decode_finite_f32s(occupied_z_raw)?;
                 let occupied_min_z = decode_finite_f32s(occupied_min_z_raw)?;
+                let occupied_max_z = decode_finite_f32s(occupied_max_z_raw)?;
                 let wall = decode_nonneg_f32s(wall_raw)?;
                 let surface_z = decode_finite_f32s(surface_z_raw)?;
-                Ok((occupied_z, occupied_min_z, wall, surface_z))
+                Ok((occupied_z, occupied_min_z, occupied_max_z, wall, surface_z))
             });
             (
                 occ_h.join().expect("cache occupied decode worker panicked"),
@@ -947,7 +991,7 @@ pub(crate) fn load_from_file(
         let surf = (|| -> Result<_, CacheError> {
             let observed = decode_sorted_cells(observed_raw)?;
             let inferred = decode_sorted_cells(inferred_raw)?;
-            let all_cells = merge_sorted_unique(&observed, &inferred);
+            let all_cells = crate::state::merge_sorted_dedup(&observed, &inferred);
             let columns = Arc::new(ColumnGrid::from_sorted_indexed(&all_cells));
             Ok((observed, inferred, all_cells, columns))
         })();
@@ -955,9 +999,10 @@ pub(crate) fn load_from_file(
         let f32s = (|| -> Result<_, CacheError> {
             let occupied_z = decode_finite_f32s(occupied_z_raw)?;
             let occupied_min_z = decode_finite_f32s(occupied_min_z_raw)?;
+            let occupied_max_z = decode_finite_f32s(occupied_max_z_raw)?;
             let wall = decode_nonneg_f32s(wall_raw)?;
             let surface_z = decode_finite_f32s(surface_z_raw)?;
-            Ok((occupied_z, occupied_min_z, wall, surface_z))
+            Ok((occupied_z, occupied_min_z, occupied_max_z, wall, surface_z))
         })();
         (occ, surf, graph, f32s)
     };
@@ -967,7 +1012,7 @@ pub(crate) fn load_from_file(
     let (occupied, occupied_grid) = occ_res?;
     let (observed, inferred, all_cells, columns) = surf_res?;
     let graph = graph_res?;
-    let (occupied_z, occupied_min_z, wall, surface_z) = f32_res?;
+    let (occupied_z, occupied_min_z, occupied_max_z, wall, surface_z) = f32_res?;
 
     if wall.len() != all_cells.len() {
         return Err(CacheError::Corrupt);
@@ -993,6 +1038,7 @@ pub(crate) fn load_from_file(
             stair_exempt: None,
             surface_z: (!surface_z.is_empty()).then_some(surface_z),
             metric_step_limit_m,
+            metric_wall_clearance_cells,
             check_flat_metric,
             resolution: res_m,
         },
@@ -1009,22 +1055,23 @@ pub(crate) fn load_from_file(
         occupied,
         occupied_z,
         occupied_min_z,
+        occupied_max_z,
         metric_step_limit_m,
         metric_clearance_m,
-        known_free: Vec::new(),
+        metric_wall_clearance_cells,
+        trajectory,
+        support_height_hint_m,
         surface_config,
         graph_config,
         artifact: PlannerArtifact {
             surface: SurfaceMap { observed, inferred },
             graph,
         },
-        incremental_graph: None,
         surface_source,
         bounds,
         resolution,
         query_surface,
         geometry_index,
-        wall_patch_base: None,
     };
     Ok((state, revision))
 }
@@ -1100,6 +1147,11 @@ mod tests {
             source_file_size: 187_000_000,
             source_mtime_ns: 1_760_000_000_000_000_000,
             profile,
+            traj_present_tag: 0,
+            traj_file_size: 0,
+            traj_mtime_ns: 0,
+            traj_prior_enabled: true,
+            voxel_resolution_override_m: 0.0,
         }
     }
 
@@ -1381,10 +1433,10 @@ mod tests {
         assert_eq!(s_rev, 3);
         assert_eq!(s_restored.artifact.graph, sparse_state.artifact.graph);
 
-        // 3. `matches_merged_sorted` equivalence with `merge_sorted_unique`.
+        // 3. `matches_merged_sorted` equivalence with `merge_sorted_dedup`.
         let a = [SurfaceCell::new(0, 0, 0), SurfaceCell::new(2, 0, 0), SurfaceCell::new(4, 0, 0)];
         let b = [SurfaceCell::new(1, 0, 0), SurfaceCell::new(2, 0, 0), SurfaceCell::new(5, 0, 0)];
-        let merged = merge_sorted_unique(&a, &b);
+        let merged = crate::state::merge_sorted_dedup(&a, &b);
         assert!(matches_merged_sorted(&merged, &a, &b));
         assert!(matches_merged_sorted(&a, &a, &[]));
         assert!(matches_merged_sorted(&b, &[], &b));

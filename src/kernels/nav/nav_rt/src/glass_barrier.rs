@@ -38,7 +38,7 @@ const MAX_TRAIL_PTS: usize = 256;
 
 const CONFIRM_HITS: u8 = 2;
 const MIN_CONFIRM_DT_S: f64 = 0.08;
-const CAMERA_TTL_S: f64 = 90.0;
+const CAMERA_TTL_S: f64 = 25.0;
 const DEPTH_TTL_S: f64 = 15.0;
 const SPECULAR_TTL_S: f64 = 15.0;
 const PENDING_TTL_S: f64 = 2.0;
@@ -54,6 +54,7 @@ const TIBEBU_WIN: usize = 11;
 const TIBEBU_STDV_MIN: f64 = 0.45;
 const TIBEBU_JUMP_MIN: f64 = 0.40;
 const MAX_PLANE_EXT_M: f64 = 1.40;
+const MIN_VALID_DEPTH_PCT: usize = 12;
 
 const SRC_SPEC: u8 = 1;
 const SRC_CAM: u8 = 2;
@@ -139,6 +140,8 @@ impl GlassSegment {
 struct SpecAnchor {
     x: f64,
     y: f64,
+    sensor_x: f64,
+    sensor_y: f64,
     ground_z: f64,
     last_s: f64,
     hits: u8,
@@ -492,8 +495,8 @@ impl GlassBarrierTracker {
         let tibebu = compute_tibebu_flags(&bins);
         self.spec_anchors
             .retain(|a| mono_s <= a.last_s + SPECULAR_TTL_S);
-        self.extract_inplace_specular(&bins, sensor_origin, ground_z, mono_s);
-        self.merge_specular_planes(&bins, &tibebu, sensor_origin, ground_z, mono_s);
+        self.extract_inplace_specular(&bins, sensor_origin, ground_z, xyzh, mono_s);
+        self.merge_specular_planes(&bins, &tibebu, sensor_origin, ground_z, xyzh, mono_s);
         self.prune_floor_conflicts(mono_s);
     }
 
@@ -768,6 +771,18 @@ impl GlassBarrierTracker {
         if band_h < 8 {
             return 0;
         }
+        // Skip direct-sunlight IR washout frames where overall valid depth collapses.
+        let mut valid_px = 0usize;
+        for v4 in 0..h4 {
+            for u4 in 0..w4 {
+                if read_d(u4, v4) > 0.0 {
+                    valid_px += 1;
+                }
+            }
+        }
+        if valid_px * 100 < (w4 * h4) * MIN_VALID_DEPTH_PCT {
+            return 0;
+        }
         let min_run_w4 = (18usize + stride - 1) / stride;
 
         struct RowRun {
@@ -957,9 +972,9 @@ impl GlassBarrierTracker {
             }
             let (tx, ty) = ((p1[0] - p0[0]) / span, (p1[1] - p0[1]) / span);
 
-            // When floor LED glare zeroes depth below a non-floor-reaching doorway hole,
-            // fall back to LiDAR floor returns projecting strictly below `hv1`.
-            if bot_vals.len() < 6 && !has_solid_sill && (hv1 as f64) < 0.72 * (h4 as f64) {
+            // When floor glare or sunlight washes out depth below the opening,
+            // veto unconditionally if LiDAR sees walkable floor beyond the plane.
+            if bot_vals.len() < 6 && !has_solid_sill {
                 let mut glare_floor_beyond = 0usize;
                 for &[fx, fy, fz] in &self.cached_floor {
                     let s = (fx as f64 - p0[0]) * tx + (fy as f64 - p0[1]) * ty;
@@ -975,7 +990,7 @@ impl GlassBarrierTracker {
                     let pv = ((intr.fy * (cp[1] / cp[2]) + intr.cy) / stride as f64).round() as isize;
                     if pu >= hu0 as isize
                         && pu <= hu1 as isize
-                        && pv > (hv1 + 2) as isize
+                        && pv >= 0
                         && (pv as usize) < h4
                     {
                         glare_floor_beyond += 1;
@@ -2002,11 +2017,118 @@ impl GlassBarrierTracker {
         }
     }
 
+    // Reject specular-only phantom walls when LiDAR sees continuous walkable floor
+    // at ground_z +/- 0.15 m across [plane_r - 0.10, plane_r + 0.50] with no
+    // continuous vertical glass-pane band on the plane.
+    fn specular_walkable_floor_veto(
+        &self,
+        p0: [f64; 2],
+        p1: [f64; 2],
+        sensor_origin: [f64; 3],
+        ground_z: f64,
+        xyzh: &[f32],
+        interior_only: bool,
+    ) -> bool {
+        let dx = p1[0] - p0[0];
+        let dy = p1[1] - p0[1];
+        let span = dx.hypot(dy);
+        if span < 0.10 {
+            return false;
+        }
+        let (tx, ty) = (dx / span, dy / span);
+        let mid = [0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])];
+        let (mut nx, mut ny) = (-ty, tx);
+        let mut plane_d = (mid[0] - sensor_origin[0]) * nx + (mid[1] - sensor_origin[1]) * ny;
+        if plane_d < 0.0 {
+            nx = -nx;
+            ny = -ny;
+            plane_d = -plane_d;
+        }
+        if plane_d < 0.25 {
+            return false;
+        }
+
+        let s_lo = if interior_only { 0.10 * span } else { -0.02 };
+        let s_hi = if interior_only { 0.90 * span } else { span + 0.02 };
+        let s_mid = 0.5 * (s_lo + s_hi);
+        let floor_lo = ground_z - 0.15;
+        let floor_hi = ground_z + 0.15;
+        let pane_lo = ground_z + 0.18;
+        let pane_hi = ground_z + 1.60;
+
+        let mut floor_bands = [0u16; 3];
+        let mut pane_cnt = 0u16;
+        let mut pane_halves = [0u16; 2];
+        let mut pane_z_min = f64::INFINITY;
+        let mut pane_z_max = f64::NEG_INFINITY;
+
+        for pt in xyzh.chunks_exact(4) {
+            let wz = pt[2] as f64;
+            let is_floor = wz >= floor_lo && wz <= floor_hi;
+            let is_pane_z = wz >= pane_lo && wz <= pane_hi;
+            if !is_floor && !is_pane_z {
+                continue;
+            }
+            let rdx = pt[0] as f64 - sensor_origin[0];
+            let rdy = pt[1] as f64 - sensor_origin[1];
+            let r_pt = rdx.hypot(rdy);
+            if r_pt < 0.25 {
+                continue;
+            }
+            let cos_inc = (rdx * nx + rdy * ny) / r_pt;
+            if cos_inc <= 0.20 {
+                continue;
+            }
+            let plane_r = plane_d / cos_inc;
+            let dr = r_pt - plane_r;
+            if is_floor && (-0.10..=0.50).contains(&dr) {
+                let scale = plane_r / r_pt;
+                let ix = sensor_origin[0] + rdx * scale;
+                let iy = sensor_origin[1] + rdy * scale;
+                let s = (ix - p0[0]) * tx + (iy - p0[1]) * ty;
+                if s >= s_lo && s <= s_hi {
+                    let b = if dr < 0.10 { 0 } else if dr < 0.30 { 1 } else { 2 };
+                    floor_bands[b] = floor_bands[b].saturating_add(1);
+                }
+            }
+            if is_pane_z && dr.abs() <= 0.15 {
+                let scale = plane_r / r_pt;
+                let ix = sensor_origin[0] + rdx * scale;
+                let iy = sensor_origin[1] + rdy * scale;
+                let s = (ix - p0[0]) * tx + (iy - p0[1]) * ty;
+                if s >= s_lo && s <= s_hi {
+                    pane_cnt = pane_cnt.saturating_add(1);
+                    let half = usize::from(s >= s_mid);
+                    pane_halves[half] = pane_halves[half].saturating_add(1);
+                    pane_z_min = pane_z_min.min(wz);
+                    pane_z_max = pane_z_max.max(wz);
+                }
+            }
+        }
+
+        let continuous_floor = floor_bands[0] >= 2 && floor_bands[1] >= 2 && floor_bands[2] >= 2;
+        if !continuous_floor {
+            return false;
+        }
+        let has_vertical_pane = if interior_only {
+            pane_halves[0] >= 2
+                && pane_halves[1] >= 2
+                && (pane_z_max - pane_z_min) >= 0.25
+                && pane_z_min <= ground_z + 0.70
+        } else {
+            pane_cnt >= 4
+                && (pane_z_max - pane_z_min) >= 0.22
+                && pane_z_min <= ground_z + 0.70
+        };
+        !has_vertical_pane
+    }
+
     fn extract_inplace_specular(
         &mut self,
         bins: &[AzBin; N_BINS],
         sensor_origin: [f64; 3],
         ground_z: f64,
+        xyzh: &[f32],
         mono_s: f64,
     ) {
         let mut visited = [false; N_BINS];
@@ -2073,6 +2195,9 @@ impl GlassBarrierTracker {
             let half = (0.5 * (width as f64) * BIN_RAD * rn).clamp(0.12, 0.25);
             let p0 = [cx - tx * half, cy - ty * half];
             let p1 = [cx + tx * half, cy + ty * half];
+            if self.specular_walkable_floor_veto(p0, p1, sensor_origin, ground_z, xyzh, false) {
+                continue;
+            }
             self.record_segment_ex(
                 p0,
                 p1,
@@ -2083,11 +2208,19 @@ impl GlassBarrierTracker {
                 SRC_SPEC,
                 None,
             );
-            self.record_spec_anchor(cx, cy, ground_z, mono_s);
+            self.record_spec_anchor(cx, cy, sensor_origin[0], sensor_origin[1], ground_z, mono_s);
         }
     }
 
-    fn record_spec_anchor(&mut self, x: f64, y: f64, ground_z: f64, mono_s: f64) {
+    fn record_spec_anchor(
+        &mut self,
+        x: f64,
+        y: f64,
+        sensor_x: f64,
+        sensor_y: f64,
+        ground_z: f64,
+        mono_s: f64,
+    ) {
         for a in &mut self.spec_anchors {
             if dist2([a.x, a.y], [x, y]) <= 0.16 * 0.16 && (a.ground_z - ground_z).abs() <= 0.25 {
                 if mono_s - a.last_s >= MIN_CONFIRM_DT_S {
@@ -2096,6 +2229,8 @@ impl GlassBarrierTracker {
                 }
                 a.x = 0.5 * (a.x + x);
                 a.y = 0.5 * (a.y + y);
+                a.sensor_x = 0.5 * (a.sensor_x + sensor_x);
+                a.sensor_y = 0.5 * (a.sensor_y + sensor_y);
                 a.ground_z = ground_z;
                 return;
             }
@@ -2113,6 +2248,8 @@ impl GlassBarrierTracker {
         self.spec_anchors.push(SpecAnchor {
             x,
             y,
+            sensor_x,
+            sensor_y,
             ground_z,
             last_s: mono_s,
             hits: 1,
@@ -2125,6 +2262,7 @@ impl GlassBarrierTracker {
         tibebu: &[bool; N_BINS],
         sensor_origin: [f64; 3],
         ground_z: f64,
+        xyzh: &[f32],
         mono_s: f64,
     ) {
         let confirmed: Vec<SpecAnchor> = self
@@ -2225,59 +2363,78 @@ impl GlassBarrierTracker {
                     continue;
                 }
 
-                let ext_step = 0.15_f64;
-                let max_steps = (MAX_PLANE_EXT_M / ext_step).round() as usize;
+                // Stationary anchor pairs stay strictly bounded to [s_min, s_max] (no open-air
+                // extrapolation and subject to walkable-floor veto against bollard pairs).
+                // Sliding Fresnel tracks observed from translated sensor poses along the plane
+                // tangent extend along verified transparent/Tibebu rays up to MAX_PLANE_EXT_M.
+                let mut sensor_t_min = f64::INFINITY;
+                let mut sensor_t_max = f64::NEG_INFINITY;
+                for &idx in &cluster {
+                    let st = (confirmed[idx].sensor_x - mx) * tx
+                        + (confirmed[idx].sensor_y - my) * ty;
+                    sensor_t_min = sensor_t_min.min(st);
+                    sensor_t_max = sensor_t_max.max(st);
+                }
+                let sliding_fresnel = (sensor_t_max - sensor_t_min) >= 0.15;
                 let mut final_min = s_min;
                 let mut final_max = s_max;
-                for dir in [-1.0_f64, 1.0_f64] {
-                    let mut s_cur = if dir < 0.0 { s_min } else { s_max };
-                    let mut gap_miss = 0usize;
-                    for _ in 0..max_steps {
-                        let s_next = s_cur + dir * ext_step;
-                        if (final_max - final_min) + ext_step > 4.50 {
-                            break;
-                        }
-                        let wx = mx + s_next * tx;
-                        let wy = my + s_next * ty;
-                        let dx = wx - sensor_origin[0];
-                        let dy = wy - sensor_origin[1];
-                        let plane_r = dx.hypot(dy);
-                        if !(0.30..=4.80).contains(&plane_r) {
-                            break;
-                        }
-                        let mut ang = dy.atan2(dx);
-                        if ang < 0.0 {
-                            ang += 2.0 * PI;
-                        }
-                        let bi = ((ang * (N_BINS as f64 / (2.0 * PI))) as usize).min(N_BINS - 1);
-                        let b = &bins[bi];
-                        let solid_on_plane =
-                            b.all_cnt > 0 && b.min_r <= plane_r + 0.18 && b.max_r < plane_r + 0.35;
-                        let transparent_hit =
-                            b.max_r >= plane_r + 0.35 && b.min_r > plane_r + 0.18;
-                        if solid_on_plane {
-                            break;
-                        }
-                        if transparent_hit || tibebu[bi] {
-                            s_cur = s_next;
-                            gap_miss = 0;
-                            if dir < 0.0 {
-                                final_min = s_next;
-                            } else {
-                                final_max = s_next;
-                            }
-                        } else {
-                            gap_miss += 1;
-                            if gap_miss >= 2 {
+                if sliding_fresnel {
+                    let ext_step = 0.15_f64;
+                    let max_steps = (MAX_PLANE_EXT_M / ext_step).round() as usize;
+                    for dir in [-1.0_f64, 1.0_f64] {
+                        let mut s_cur = if dir < 0.0 { s_min } else { s_max };
+                        let mut gap_miss = 0usize;
+                        for _ in 0..max_steps {
+                            let s_next = s_cur + dir * ext_step;
+                            if (final_max - final_min) + ext_step > 4.50 {
                                 break;
                             }
-                            s_cur = s_next;
+                            let wx = mx + s_next * tx;
+                            let wy = my + s_next * ty;
+                            let dx = wx - sensor_origin[0];
+                            let dy = wy - sensor_origin[1];
+                            let plane_r = dx.hypot(dy);
+                            if !(0.30..=4.80).contains(&plane_r) {
+                                break;
+                            }
+                            let mut ang = dy.atan2(dx);
+                            if ang < 0.0 {
+                                ang += 2.0 * PI;
+                            }
+                            let bi = ((ang * (N_BINS as f64 / (2.0 * PI))) as usize).min(N_BINS - 1);
+                            let b = &bins[bi];
+                            let solid_on_plane =
+                                b.all_cnt > 0 && b.min_r <= plane_r + 0.18 && b.max_r < plane_r + 0.35;
+                            let transparent_hit =
+                                b.max_r >= plane_r + 0.35 && b.min_r > plane_r + 0.18;
+                            if solid_on_plane {
+                                break;
+                            }
+                            if transparent_hit || tibebu[bi] {
+                                s_cur = s_next;
+                                gap_miss = 0;
+                                if dir < 0.0 {
+                                    final_min = s_next;
+                                } else {
+                                    final_max = s_next;
+                                }
+                            } else {
+                                gap_miss += 1;
+                                if gap_miss >= 2 {
+                                    break;
+                                }
+                                s_cur = s_next;
+                            }
                         }
                     }
                 }
-
                 let p0 = [mx + final_min * tx, my + final_min * ty];
                 let p1 = [mx + final_max * tx, my + final_max * ty];
+                if !sliding_fresnel
+                    && self.specular_walkable_floor_veto(p0, p1, sensor_origin, ground_z, xyzh, true)
+                {
+                    continue;
+                }
                 let tmp = GlassSegment {
                     p0,
                     p1,
@@ -3473,11 +3630,195 @@ mod tests {
         assert_eq!(tracker.confirmed_count(), 1);
         assert_eq!(tracker.confirmed_source_counts(), (0, 1, 0));
 
-        // Specular merge at t=21.0 must NOT truncate 90 s camera TTL down to 15 s.
+        // Specular merge at t=21.0 must NOT truncate 25 s camera TTL down to 15 s.
         tracker.record_confirmed_plane([2.2, -0.7], [2.2, 0.7], 0.0, 21.0);
-        tracker.prune_and_walk_clear([0.0, 0.0], 60.0);
+        tracker.prune_and_walk_clear([0.0, 0.0], 40.0);
         assert_eq!(tracker.confirmed_count(), 1);
         assert_eq!(tracker.confirmed_source_counts(), (1, 1, 0));
+        // Expires cleanly once 25 s camera TTL elapses without re-detection.
+        tracker.prune_and_walk_clear([0.0, 0.0], 46.0);
+        assert_eq!(tracker.confirmed_count(), 0);
+    }
+
+    // Specular merge must stay within confirmed anchors and never extrapolate 1.4 m into open air.
+    #[test]
+    fn specular_no_extrapolation() {
+        let mut tracker = GlassBarrierTracker::new(cam_cfg(), 130.0);
+        let mut xyzh = Vec::new();
+        let mut inten = Vec::new();
+        // Distant background across wide azimuth so open-air rays pass behind.
+        for a in -45..=45_i32 {
+            let ang = (a as f64 * 2.0).to_radians();
+            xyzh.extend_from_slice(&[(4.5 * ang.cos()) as f32, (4.5 * ang.sin()) as f32, 0.50, 0.50]);
+            inten.push(40.0);
+        }
+        // Two specular anchors at y = 0.0 and y = 0.6 only.
+        for &yc in &[0.0_f32, 0.60] {
+            for &dy in &[-0.04_f32, 0.04] {
+                let y = yc + dy;
+                for iz in 0..4 {
+                    let z = 0.40 + iz as f32 * 0.10;
+                    xyzh.extend_from_slice(&[2.0, y, z, z]);
+                    inten.push(180.0);
+                    xyzh.extend_from_slice(&[4.0, 2.0 * y, z, z]);
+                    inten.push(40.0);
+                }
+            }
+        }
+        tracker.ingest_lidar_scan([0.0, 0.0, 0.45], 0.0, &xyzh, &inten, 1.0);
+        tracker.ingest_lidar_scan([0.0, 0.0, 0.45], 0.0, &xyzh, &inten, 1.2);
+        let spans = tracker.confirmed_segment_spans();
+        assert!(!spans.is_empty());
+        for (p0, p1, _) in spans {
+            let y_lo = p0[1].min(p1[1]);
+            let y_hi = p0[1].max(p1[1]);
+            assert!(
+                y_lo >= -0.30 && y_hi <= 0.90,
+                "unexpected open-air extrapolation: y=[{y_lo:.2}, {y_hi:.2}]"
+            );
+        }
+    }
+
+    // Stainless handrails and outdoor bollards over continuous walkable ground are vetoed.
+    #[test]
+    fn specular_floor_veto() {
+        // Case 1: elevated horizontal stainless handrail (z = 0.90..0.96) over walkable floor.
+        let mut rail = GlassBarrierTracker::new(cam_cfg(), DEFAULT_SPEC_INTENSITY_MIN);
+        let mut xyzh = Vec::new();
+        let mut inten = Vec::new();
+        for ix in 0..16 {
+            let x = 1.75 + ix as f32 * 0.06;
+            for iy in -6..=6 {
+                let y = iy as f32 * 0.08;
+                xyzh.extend_from_slice(&[x, y, 0.0, 0.0]);
+                inten.push(35.0);
+            }
+        }
+        for &y in &[-0.06_f32, 0.0, 0.06] {
+            for &z in &[0.90_f32, 0.93, 0.96] {
+                xyzh.extend_from_slice(&[2.0, y, z, z]);
+                inten.push(210.0);
+                xyzh.extend_from_slice(&[4.0, 2.0 * y, 1.35, 1.35]);
+                inten.push(40.0);
+            }
+        }
+        rail.ingest_lidar_scan([0.0, 0.0, 0.45], 0.0, &xyzh, &inten, 1.0);
+        rail.ingest_lidar_scan([0.0, 0.0, 0.45], 0.0, &xyzh, &inten, 1.2);
+        assert_eq!(rail.confirmed_count(), 0);
+
+        // Case 2: two bollards/glints separated by open walkable ground must not bridge into a wall.
+        let mut bollards = GlassBarrierTracker::new(cam_cfg(), DEFAULT_SPEC_INTENSITY_MIN);
+        let mut b_xyzh = Vec::new();
+        let mut b_int = Vec::new();
+        for ix in 0..16 {
+            let x = 1.75 + ix as f32 * 0.06;
+            for iy in -2..=12 {
+                let y = iy as f32 * 0.08;
+                b_xyzh.extend_from_slice(&[x, y, 0.0, 0.0]);
+                b_int.push(35.0);
+            }
+        }
+        for &yc in &[0.0_f32, 0.80] {
+            for &dy in &[-0.04_f32, 0.04] {
+                let y = yc + dy;
+                for iz in 0..4 {
+                    let z = 0.35 + iz as f32 * 0.12;
+                    b_xyzh.extend_from_slice(&[2.0, y, z, z]);
+                    b_int.push(205.0);
+                    b_xyzh.extend_from_slice(&[4.0, 2.0 * y, z, z]);
+                    b_int.push(40.0);
+                }
+            }
+        }
+        for &y in &[0.2_f32, 0.4, 0.6] {
+            b_xyzh.extend_from_slice(&[4.0, 2.0 * y, 0.50, 0.50]);
+            b_int.push(40.0);
+        }
+        bollards.ingest_lidar_scan([0.0, 0.0, 0.45], 0.0, &b_xyzh, &b_int, 1.0);
+        bollards.ingest_lidar_scan([0.0, 0.0, 0.45], 0.0, &b_xyzh, &b_int, 1.2);
+        let spans = bollards.confirmed_segment_spans();
+        assert!(
+            spans.iter().all(|(p0, p1, _)| (p1[0] - p0[0]).hypot(p1[1] - p0[1]) < 0.55),
+            "bollards bridged across walkable floor: {spans:?}"
+        );
+    }
+
+    // Direct-sunlight depth washout (<12% valid) and bottom-28% washed-out floor beyond
+    // an open doorway must both veto depth-hole false glass barriers.
+    #[test]
+    fn sunlit_depth_veto() {
+        let intr = DepthIntrinsics {
+            width: 160,
+            height: 120,
+            fx: 125.0,
+            fy: 125.0,
+            cx: 80.0,
+            cy: 60.0,
+            depth_scale: 0.001,
+        };
+        let mut xyzh = Vec::new();
+        for iz in 0..4 {
+            let z = 0.35 + iz as f32 * 0.12;
+            xyzh.extend_from_slice(&[2.2, 0.48, z, z]);
+            xyzh.extend_from_slice(&[2.2, -0.48, z, z]);
+            xyzh.extend_from_slice(&[3.4, 0.0, z, z]);
+        }
+        // LiDAR sees walkable ground beyond x = 2.2.
+        for ix in 0..5 {
+            let x = 2.65 + ix as f32 * 0.15;
+            for iy in -2..=2 {
+                xyzh.extend_from_slice(&[x, iy as f32 * 0.12, 0.0, 0.0]);
+            }
+        }
+
+        // Case 1: bottom 28% washed out (depth == 0 to bottom of frame, hv1 >= 0.72 * h4).
+        let mut data = vec![0u8; 160 * 120 * 2];
+        for v in 0..120 {
+            for u in 0..160 {
+                let z_mm: u16 = if u < 50 || u > 110 || v < 15 { 2000 } else { 0 };
+                let off = (v * 160 + u) * 2;
+                data[off..off + 2].copy_from_slice(&z_mm.to_le_bytes());
+            }
+        }
+        let frame = DepthFrame {
+            stamp_s: 1.0,
+            width: 160,
+            height: 120,
+            step: 320,
+            encoding: "16UC1".to_owned(),
+            data,
+            source: "test",
+            inline_intrinsics: Some(intr),
+        };
+        let mut t1 = GlassBarrierTracker::new(cam_cfg(), 0.0);
+        t1.ingest_lidar_scan([0.2, 0.0, 0.45], 0.0, &xyzh, &[], 1.0);
+        assert_eq!(t1.ingest_depth_frame(&frame, &intr, &identity_pose(), 1.0), 0);
+        assert_eq!(t1.confirmed_count(), 0);
+
+        // Case 2: direct-sunlight washout (< 12% valid depth pixels across whole frame)
+        // skips ingestion even without floor points.
+        let mut wash_data = vec![0u8; 160 * 120 * 2];
+        for v in 15..105 {
+            for u in [46usize, 47, 48, 49, 111, 112, 113, 114] {
+                let off = (v * 160 + u) * 2;
+                wash_data[off..off + 2].copy_from_slice(&2000u16.to_le_bytes());
+            }
+        }
+        let wash_frame = DepthFrame {
+            data: wash_data,
+            ..frame
+        };
+        let mut no_floor_xyzh = Vec::new();
+        for iz in 0..4 {
+            let z = 0.35 + iz as f32 * 0.12;
+            no_floor_xyzh.extend_from_slice(&[2.2, 0.48, z, z]);
+            no_floor_xyzh.extend_from_slice(&[2.2, -0.48, z, z]);
+            no_floor_xyzh.extend_from_slice(&[3.4, 0.0, z, z]);
+        }
+        let mut t2 = GlassBarrierTracker::new(cam_cfg(), 0.0);
+        t2.ingest_lidar_scan([0.2, 0.0, 0.45], 0.0, &no_floor_xyzh, &[], 1.0);
+        assert_eq!(t2.ingest_depth_frame(&wash_frame, &intr, &identity_pose(), 1.0), 0);
+        assert_eq!(t2.confirmed_count(), 0);
     }
 
     #[test]

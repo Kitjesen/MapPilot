@@ -6,15 +6,15 @@
 //! ingests 3D point clouds or multi-resolution voxel spans into compressed
 //! per-column sorted height levels and 8x8 XY bitmask acceleration blocks,
 //! extracts headroom-cleared surfaces, fills bounded planar holes with exact
-//! 2D squared Euclidean distance checks and optional known-free exclusion,
-//! and supports deterministic binary serialization and JSON preview output.
+//! 2D squared Euclidean distance checks, and supports deterministic binary
+//! serialization and JSON preview output.
 
 use std::fmt::Write as _;
 use std::sync::OnceLock;
 
 use lingtu_map_io::common::{
-    fast_map_with_capacity, fast_set_with_capacity, format_f64_json, json_escape_into,
-    FastHashMap, FastHashSet, LtMapPointXyz, MapError, MapResult,
+    fast_map_with_capacity, format_f64_json, json_escape_into, FastHashMap, LtMapPointXyz,
+    MapError, MapResult,
 };
 
 #[repr(C)]
@@ -23,15 +23,6 @@ pub struct LtMapSurfaceCell {
     pub x: i32,
     pub y: i32,
     pub z: i32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct LtMapSurfaceVoxelSpan {
-    pub x0: i32,
-    pub y0: i32,
-    pub z0: i32,
-    pub span: i32,
 }
 
 #[repr(C)]
@@ -51,7 +42,6 @@ pub struct LtMapSurfaceStats {
     pub inferred_surfaces: usize,
     pub bounded_holes: usize,
     pub filled_holes: usize,
-    pub free_rejected: usize,
     pub resolution: f64,
 }
 
@@ -385,82 +375,6 @@ fn direct_min_rim_dist_sq(p: [i32; 2], rim: &[[i32; 2]]) -> i64 {
         }
     }
     best
-}
-
-struct FreeEvidence {
-    aligned: Vec<(u32, FastHashSet<(i32, i32, i32)>)>,
-    unaligned: Vec<LtMapSurfaceVoxelSpan>,
-}
-
-impl FreeEvidence {
-    fn from_spans(
-        spans: &[LtMapSurfaceVoxelSpan],
-        min_x: i32,
-        max_x: i32,
-        min_y: i32,
-        max_y: i32,
-        min_z: i32,
-        max_z: i32,
-    ) -> Self {
-        let mut by_shift: [Option<FastHashSet<(i32, i32, i32)>>; 31] =
-            std::array::from_fn(|_| None);
-        let mut unaligned = Vec::new();
-        for &b in spans {
-            let span = b.span;
-            if span <= 0 {
-                continue;
-            }
-            let x1 = b.x0 as i64 + span as i64 - 1;
-            let y1 = b.y0 as i64 + span as i64 - 1;
-            let z1 = b.z0 as i64 + span as i64 - 1;
-            if b.x0 as i64 > max_x as i64
-                || x1 < min_x as i64
-                || b.y0 as i64 > max_y as i64
-                || y1 < min_y as i64
-                || b.z0 as i64 > max_z as i64
-                || z1 < min_z as i64
-            {
-                continue;
-            }
-            let mask = span - 1;
-            if (span & mask) == 0 && (b.x0 & mask) == 0 && (b.y0 & mask) == 0 && (b.z0 & mask) == 0
-            {
-                let shift = span.trailing_zeros();
-                let set = by_shift[shift as usize].get_or_insert_with(|| fast_set_with_capacity(64));
-                set.insert((b.x0 >> shift, b.y0 >> shift, b.z0 >> shift));
-            } else {
-                unaligned.push(b);
-            }
-        }
-        let mut aligned = Vec::new();
-        for (shift, slot) in by_shift.into_iter().enumerate() {
-            if let Some(set) = slot {
-                aligned.push((shift as u32, set));
-            }
-        }
-        Self { aligned, unaligned }
-    }
-
-    #[inline]
-    fn is_known_free(&self, x: i32, y: i32, z: i32) -> bool {
-        for (shift, set) in &self.aligned {
-            if set.contains(&(x >> shift, y >> shift, z >> shift)) {
-                return true;
-            }
-        }
-        for b in &self.unaligned {
-            if x >= b.x0
-                && (x as i64) < (b.x0 as i64) + (b.span as i64)
-                && y >= b.y0
-                && (y as i64) < (b.y0 as i64) + (b.span as i64)
-                && z >= b.z0
-                && (z as i64) < (b.z0 as i64) + (b.span as i64)
-            {
-                return true;
-            }
-        }
-        false
-    }
 }
 
 struct ObservedBand {
@@ -797,7 +711,6 @@ pub struct SurfaceIndex {
     resolution: f64,
     bounded_holes: usize,
     filled_holes: usize,
-    free_rejected: usize,
 }
 
 fn validate_build_options(options: &LtMapSurfaceBuildOptions) -> MapResult<()> {
@@ -1053,7 +966,6 @@ impl SurfaceIndex {
                     occupied,
                     bands,
                     observed_surfaces,
-                    &[],
                     options,
                 );
             }
@@ -1112,12 +1024,11 @@ impl SurfaceIndex {
         }
 
         let occupied = ColumnStore::from_entries(col_map, col_coords, &col_counts, &entries)?;
-        Self::build_from_occupied(occupied, &[], options)
+        Self::build_from_occupied(occupied, options)
     }
 
     fn build_from_occupied(
         occupied: ColumnStore,
-        free_spans: &[LtMapSurfaceVoxelSpan],
         options: &LtMapSurfaceBuildOptions,
     ) -> MapResult<Self> {
         let clearance = clearance_voxels(options.headroom, options.resolution);
@@ -1215,14 +1126,13 @@ impl SurfaceIndex {
             (bands, obs)
         };
 
-        Self::finish_build_from_bands(occupied, bands, observed_surfaces, free_spans, options)
+        Self::finish_build_from_bands(occupied, bands, observed_surfaces, options)
     }
 
     fn finish_build_from_bands(
         occupied: ColumnStore,
         bands: Vec<ObservedBand>,
         observed_surfaces: usize,
-        free_spans: &[LtMapSurfaceVoxelSpan],
         options: &LtMapSurfaceBuildOptions,
     ) -> MapResult<Self> {
         let resolution = options.resolution;
@@ -1238,39 +1148,14 @@ impl SurfaceIndex {
             resolution,
             bounded_holes: 0,
             filled_holes: 0,
-            free_rejected: 0,
         };
 
         if max_cells == 0 || bands.is_empty() {
             return Ok(index);
         }
 
-        let mut global_min_x = i32::MAX;
-        let mut global_max_x = i32::MIN;
-        let mut global_min_y = i32::MAX;
-        let mut global_max_y = i32::MIN;
-        for b in &bands {
-            if b.min_x < global_min_x { global_min_x = b.min_x; }
-            if b.max_x > global_max_x { global_max_x = b.max_x; }
-            if b.min_y < global_min_y { global_min_y = b.min_y; }
-            if b.max_y > global_max_y { global_max_y = b.max_y; }
-        }
-
         let z_first = bands.first().unwrap().z;
         let z_last = bands.last().unwrap().z;
-        let free_evidence = if free_spans.is_empty() {
-            None
-        } else {
-            Some(FreeEvidence::from_spans(
-                free_spans,
-                global_min_x,
-                global_max_x,
-                global_min_y,
-                global_max_y,
-                z_first,
-                z_last,
-            ))
-        };
 
         let band = ((options.radius * options.max_slope / resolution).ceil() as i64)
             .saturating_add(1);
@@ -1326,9 +1211,8 @@ impl SurfaceIndex {
 
         let process_slice_batch = |batch: &[(i32, usize, usize)],
                                    bands: &[ObservedBand],
-                                   index: &SurfaceIndex,
-                                   free_evidence: Option<&FreeEvidence>|
-         -> MapResult<(Vec<(i32, i32, i32)>, usize, usize, usize)> {
+                                   index: &SurfaceIndex|
+         -> MapResult<(Vec<(i32, i32, i32)>, usize, usize)> {
             let mut grid = SparseSliceGrid::new(use_compact_dz);
             let mut hole: Vec<[i32; 2]> = Vec::new();
             let mut rim: Vec<[i32; 2]> = Vec::new();
@@ -1338,7 +1222,6 @@ impl SurfaceIndex {
             let mut local_inf: Vec<(i32, i32, i32)> = Vec::new();
             let mut local_bounded = 0usize;
             let mut local_filled = 0usize;
-            let mut local_free_rej = 0usize;
 
             for &(z, lo, hi) in batch {
                 let mut min_x = bands[lo].min_x;
@@ -1532,12 +1415,6 @@ impl SurfaceIndex {
                             }
                             let wx = p[0] + min_x;
                             let wy = p[1] + min_y;
-                            if let Some(free) = free_evidence {
-                                if free.is_known_free(wx, wy, level) {
-                                    local_free_rej += 1;
-                                    continue;
-                                }
-                            }
                             if index.occupied(wx, wy, level, level)
                                 || !index.headroom_free(wx, wy, level, clearance)
                             {
@@ -1556,7 +1433,7 @@ impl SurfaceIndex {
                     }
                 }
             }
-            Ok((local_inf, local_bounded, local_filled, local_free_rej))
+            Ok((local_inf, local_bounded, local_filled))
         };
 
         let slice_results = if z_slices.len() >= 2 && index.observed_surfaces >= 16_384 {
@@ -1571,11 +1448,10 @@ impl SurfaceIndex {
             }
             let bands_ref = bands.as_slice();
             let index_ref = &index;
-            let free_ref = free_evidence.as_ref();
             std::thread::scope(|scope| {
                 let handles: Vec<_> = buckets
                     .into_iter()
-                    .map(|b| scope.spawn(move || process_slice_batch(&b, bands_ref, index_ref, free_ref)))
+                    .map(|b| scope.spawn(move || process_slice_batch(&b, bands_ref, index_ref)))
                     .collect();
                 handles
                     .into_iter()
@@ -1583,17 +1459,16 @@ impl SurfaceIndex {
                     .collect::<MapResult<Vec<_>>>()
             })?
         } else {
-            vec![process_slice_batch(&z_slices, &bands, &index, free_evidence.as_ref())?]
+            vec![process_slice_batch(&z_slices, &bands, &index)?]
         };
 
         let mut inf_map: FastHashMap<u64, u32> = fast_map_with_capacity(64);
         let mut inf_coords: Vec<(i32, i32)> = Vec::new();
         let mut inf_counts: Vec<u32> = Vec::new();
         let mut inf_entries: Vec<(u32, i32)> = Vec::new();
-        for (local_inf, b_cnt, f_cnt, rej_cnt) in slice_results {
+        for (local_inf, b_cnt, f_cnt) in slice_results {
             index.bounded_holes += b_cnt;
             index.filled_holes += f_cnt;
-            index.free_rejected += rej_cnt;
             for (wx, wy, level) in local_inf {
                 let xy = pack_xy(wx, wy);
                 let col_id = match inf_map.get(&xy) {
@@ -1642,7 +1517,6 @@ impl SurfaceIndex {
             inferred_surfaces: self.inferred_surfaces,
             bounded_holes: self.bounded_holes,
             filled_holes: self.filled_holes,
-            free_rejected: self.free_rejected,
             resolution: self.resolution,
         }
     }
@@ -1919,11 +1793,10 @@ impl SurfaceIndex {
         format_f64_json(inferred_area, &mut out);
         let _ = write!(
             out,
-            ",\"sampled\":{},\"stats\":{{\"bounded_hole_slices\":{},\"filled_hole_slices\":{},\"free_rejected\":{}}}",
+            ",\"sampled\":{},\"stats\":{{\"bounded_hole_slices\":{},\"filled_hole_slices\":{}}}",
             if sampled { "true" } else { "false" },
             self.bounded_holes,
-            self.filled_holes,
-            self.free_rejected
+            self.filled_holes
         );
 
         let write_cells = |out: &mut String, key: &str, cells: &[LtMapSurfaceCell]| {

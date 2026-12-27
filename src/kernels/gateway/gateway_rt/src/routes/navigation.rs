@@ -80,6 +80,7 @@ const GOAL_Z_SPAN_MERGE_GAP_M: f64 = 0.35;
 const GOAL_Z_MAX_SURFACE_THICKNESS_M: f64 = 0.40;
 const GOAL_Z_MIN_HEADROOM_M: f64 = 0.60;
 const GOAL_Z_FLOOR_SEPARATION_M: f64 = 1.20;
+const GOAL_Z_TRAJ_GROUND_MARGIN_M: f64 = 1.20;
 const GOAL_Z_LOWER_PERCENTILE: f64 = 0.15;
 const GOAL_Z_MAX_INDEX_POINTS: u64 = 500_000;
 const GOAL_Z_CACHE_CAPACITY: usize = 2;
@@ -170,12 +171,17 @@ struct MapGroundCacheKey {
     content_epoch: i64,
     file_len: u64,
     mtime_ns: u128,
+    traj_path: Option<PathBuf>,
+    traj_len: u64,
+    traj_mtime_ns: u128,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct MapGroundIndex {
     cells: HashMap<u64, (u32, u32)>,
     points: Vec<[f32; 3]>,
+    // Sorted unique 0.05 m quantized robot pose Z elevations from poses.txt / trajectory.txt.
+    trajectory_pose_zs: Vec<f64>,
 }
 
 #[derive(Debug)]
@@ -251,7 +257,7 @@ struct SurfacePatch {
 }
 
 impl MapGroundIndex {
-    fn from_points(src: &[LtMapPointXyz]) -> Self {
+    fn from_points_and_trajectory(src: &[LtMapPointXyz], trajectory_pose_zs: Vec<f64>) -> Self {
         let mut counts: HashMap<u64, u32> = HashMap::new();
         let mut total: usize = 0;
         for p in src {
@@ -297,7 +303,34 @@ impl MapGroundIndex {
                 }
             }
         }
-        Self { cells, points }
+        Self {
+            cells,
+            points,
+            trajectory_pose_zs,
+        }
+    }
+
+    // Filter unvisited ceiling slabs against visited trajectory Z bands when poses exist,
+    // retaining all layers if filtering would otherwise discard every candidate.
+    fn filter_layers_by_trajectory(&self, layers: Vec<f64>, support_height_m: f64) -> Vec<f64> {
+        if self.trajectory_pose_zs.is_empty() || layers.len() <= 1 {
+            return layers;
+        }
+        let kept: Vec<f64> = layers
+            .iter()
+            .copied()
+            .filter(|&gz| {
+                self.trajectory_pose_zs.iter().any(|&pz| {
+                    let visited_ground_z = pz - support_height_m;
+                    (gz - visited_ground_z).abs() <= GOAL_Z_TRAJ_GROUND_MARGIN_M
+                })
+            })
+            .collect();
+        if kept.is_empty() {
+            layers
+        } else {
+            kept
+        }
     }
 
     /// Returns ascending representative ground Z elevations for distinct floor layers near `(x, y)`.
@@ -488,6 +521,54 @@ fn resolve_map_pcd_for_ground(maps_dir: &Path, map_id: &str) -> Option<PathBuf> 
     None
 }
 
+fn resolve_map_trajectory_file(map_dir: &Path) -> Option<(PathBuf, u64, u128)> {
+    for file in ["poses.txt", "trajectory.txt"] {
+        let candidate = map_dir.join(file);
+        if let Ok(meta) = fs::metadata(&candidate) {
+            if meta.is_file() && meta.len() > 0 {
+                let mtime_ns = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                return Some((candidate, meta.len(), mtime_ns));
+            }
+        }
+    }
+    None
+}
+
+// Parse quantized visited pose Z bands from canonical poses.txt (`name x y z ...`) or
+// trajectory.txt (`ts x y z ...`).
+fn load_trajectory_pose_zs(path: &Path) -> Vec<f64> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut bins: Vec<i32> = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_ascii_whitespace();
+        let _id_or_ts = parts.next();
+        let (Some(xs), Some(ys), Some(zs)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let (Ok(x), Ok(y), Ok(z)) = (xs.parse::<f64>(), ys.parse::<f64>(), zs.parse::<f64>())
+        else {
+            continue;
+        };
+        if x.is_finite() && y.is_finite() && z.is_finite() && z.abs() <= 1.0e4 {
+            bins.push((z * 20.0).round() as i32);
+        }
+    }
+    bins.sort_unstable();
+    bins.dedup();
+    bins.into_iter().map(|b| b as f64 * 0.05).collect()
+}
+
 fn load_or_get_ground_index(state: &GatewayState, map_id: &str) -> Option<Arc<MapGroundIndex>> {
     let pcd_path = resolve_map_pcd_for_ground(&state.config.maps_dir, map_id)?;
     let meta = fs::metadata(&pcd_path).ok()?;
@@ -498,6 +579,11 @@ fn load_or_get_ground_index(state: &GatewayState, map_id: &str) -> Option<Arc<Ma
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    let traj_meta = pcd_path.parent().and_then(resolve_map_trajectory_file);
+    let (traj_path, traj_len, traj_mtime_ns) = match traj_meta {
+        Some((p, len, mt)) => (Some(p), len, mt),
+        None => (None, 0, 0),
+    };
     let content_epoch = {
         let tel = state.telemetry.read();
         if tel.map_runtime.active_map_id.as_deref() == Some(map_id) {
@@ -512,6 +598,9 @@ fn load_or_get_ground_index(state: &GatewayState, map_id: &str) -> Option<Arc<Ma
         content_epoch,
         file_len,
         mtime_ns,
+        traj_path: traj_path.clone(),
+        traj_len,
+        traj_mtime_ns,
     };
     if let Some(hit) = state.map_ground_cache.lock().get(&key) {
         return Some(hit);
@@ -531,7 +620,14 @@ fn load_or_get_ground_index(state: &GatewayState, map_id: &str) -> Option<Arc<Ma
     if sampled.points.is_empty() {
         return None;
     }
-    let index = Arc::new(MapGroundIndex::from_points(&sampled.points));
+    let trajectory_pose_zs = traj_path
+        .as_deref()
+        .map(load_trajectory_pose_zs)
+        .unwrap_or_default();
+    let index = Arc::new(MapGroundIndex::from_points_and_trajectory(
+        &sampled.points,
+        trajectory_pose_zs,
+    ));
     state.map_ground_cache.lock().insert(key, Arc::clone(&index));
     Some(index)
 }
@@ -579,9 +675,9 @@ pub(crate) fn resolve_goal_z_for_map(
 
     if let Some(map_id) = target_map {
         if let Some(index) = load_or_get_ground_index(state, &map_id) {
-            let layers = index.query_ground_layers(x, y);
+            let support_h = state.support_height_m();
+            let layers = index.filter_layers_by_trajectory(index.query_ground_layers(x, y), support_h);
             if !layers.is_empty() {
-                let support_h = state.support_height_m();
                 if layers.len() == 1 {
                     return Ok(layers[0] + support_h);
                 }
@@ -851,6 +947,7 @@ pub async fn post_nav_resume(
         Ok(o) => o,
         Err(resp) => return resp,
     };
+    state.invalidate_teleop_claims();
     json_response(
         StatusCode::OK,
         json!({
@@ -2471,6 +2568,80 @@ mod tests {
         assert!((z2 - 1.59).abs() < 0.02, "got {z2:.4}");
         let ptr2 = Arc::as_ptr(&state.map_ground_cache.lock().entries[0].1);
         assert_eq!(ptr1, ptr2, "second lookup must reuse cached MapGroundIndex");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // Single-floor indoor room with a dense 2.8 m ceiling slab and visited poses on Floor 1
+    // must resolve cleanly to Floor 1 (no false 409 ambiguous_goal_floor).
+    #[tokio::test]
+    async fn goal_z_indoor_ceiling_filtered() {
+        let root = std::env::temp_dir().join(format!("lt_gz_ceil_{}", uuid::Uuid::new_v4().simple()));
+        let mut pts = make_slab_points(3.0, 4.0, 1.0, 0.10, |_, _| 0.0);
+        pts.extend(make_slab_points(3.0, 4.0, 1.0, 0.10, |_, _| 2.8));
+        write_test_map_pcd(&root.join("maps"), "office_1f", &pts);
+        fs::write(
+            root.join("maps/office_1f/poses.txt"),
+            "0.pcd 0.0 0.0 0.39 1 0 0 0\n1.pcd 3.0 4.0 0.41 1 0 0 0\n",
+        )
+        .unwrap();
+        write_test_robot_yaml(&root.join("robots"), "doso", "thunder_v4", 0.39);
+
+        let state = make_test_state(&root, "doso/thunder_v4", Some(0.39));
+        let resolved = resolve_goal_z(&state, 3.0, 4.0, None).unwrap();
+        assert!((resolved - 0.39).abs() < 0.02, "expected Floor 1 ~0.39, got {resolved:.4}");
+
+        let req: GoalRequest = serde_json::from_value(json!({"x": 3.0, "y": 4.0})).unwrap();
+        let (st, body) = response_json(
+            post_nav_goal(State(Arc::clone(&state)), HeaderMap::new(), JsonBody(req)).await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "ceiling must not trigger 409: {body}");
+        assert!((body["goal"]["z"].as_f64().unwrap() - 0.39).abs() < 0.02);
+
+        // Also verify trajectory.txt fallback with origin-at-sensor poses (floor=-0.39, ceiling=2.41).
+        let mut pts_t = make_slab_points(2.0, 2.0, 1.0, 0.10, |_, _| -0.39);
+        pts_t.extend(make_slab_points(2.0, 2.0, 1.0, 0.10, |_, _| 2.41));
+        write_test_map_pcd(&root.join("maps"), "lab_traj", &pts_t);
+        fs::write(
+            root.join("maps/lab_traj/trajectory.txt"),
+            "1700000000.0 0.0 0.0 0.00 0 0 0 1\n1700000001.0 2.0 2.0 0.02 0 0 0 1\n",
+        )
+        .unwrap();
+        let z_traj = resolve_goal_z_for_map(&state, Some("lab_traj"), 2.0, 2.0, None).unwrap();
+        assert!((z_traj - 0.0).abs() < 0.02, "expected ~0.0, got {z_traj:.4}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // Genuine 2-floor building with visited poses on Floor 1 & Floor 2 must still return
+    // 409 ambiguous_goal_floor for omitted Z while filtering out Floor 2's 6.6 m ceiling.
+    #[tokio::test]
+    async fn goal_z_two_floor_poses_still_409() {
+        let root = std::env::temp_dir().join(format!("lt_gz_2f_pos_{}", uuid::Uuid::new_v4().simple()));
+        let mut pts = make_slab_points(3.0, 4.0, 1.0, 0.10, |_, _| 0.0);
+        pts.extend(make_slab_points(3.0, 4.0, 1.0, 0.10, |_, _| 3.8));
+        pts.extend(make_slab_points(3.0, 4.0, 1.0, 0.10, |_, _| 6.6));
+        write_test_map_pcd(&root.join("maps"), "bldg_2f", &pts);
+        fs::write(
+            root.join("maps/bldg_2f/poses.txt"),
+            "0.pcd 0.0 0.0 0.39 1 0 0 0\n1.pcd 3.0 4.0 0.40 1 0 0 0\n2.pcd 3.0 4.0 4.19 1 0 0 0\n",
+        )
+        .unwrap();
+        write_test_robot_yaml(&root.join("robots"), "doso", "thunder_v4", 0.39);
+
+        let state = make_test_state(&root, "doso/thunder_v4", Some(0.39));
+        let req: GoalRequest = serde_json::from_value(json!({"x": 3.0, "y": 4.0})).unwrap();
+        let (st, body) = response_json(
+            post_nav_goal(State(Arc::clone(&state)), HeaderMap::new(), JsonBody(req)).await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "body={body}");
+        assert_eq!(body["code"], "ambiguous_goal_floor");
+        let floors = body["floors"].as_array().unwrap();
+        assert_eq!(floors.len(), 2, "must list only 2 true floors (not 6.6 m roof): {body}");
+        assert!((floors[0]["ground_z"].as_f64().unwrap() - 0.0).abs() < 0.02);
+        assert!((floors[1]["ground_z"].as_f64().unwrap() - 3.8).abs() < 0.02);
+
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -108,26 +108,6 @@ impl Default for LtMotionLayerConfig {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct LtMotionLayerStats {
-    pub cells: usize,
-    pub unknown_cells: usize,
-    pub free_cells: usize,
-    pub occupied_cells: usize,
-    pub static_cells: usize,
-    pub dynamic_cells: usize,
-    pub cleared_cells: usize,
-    pub obstacle_cells: usize,
-    pub raycast_rays: usize,
-    pub raycast_voxels: usize,
-    pub ray_cleared_cells: usize,
-    pub prune_passes: usize,
-    pub predicted_points: usize,
-    pub prediction_clusters: usize,
-    pub prediction_horizon_s: f64,
-}
-
-#[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LtSensorOrigin {
     pub x: f64,
@@ -360,7 +340,6 @@ pub struct MotionLayer {
     inv_voxel_size: f64,
     hit_cells: ShardedVoxelMap<Cell>,
     free_cells: FreeVoxelMap,
-    stats: LtMotionLayerStats,
     last_ray_clearing_s: f64,
     last_prune_s: f64,
     current_stamp_s: f64,
@@ -408,7 +387,6 @@ impl MotionLayer {
             inv_voxel_size: 1.0 / 0.08,
             hit_cells: ShardedVoxelMap::default(),
             free_cells: FreeVoxelMap::default(),
-            stats: LtMotionLayerStats::default(),
             last_ray_clearing_s: -1.0,
             last_prune_s: -1.0,
             current_stamp_s: -1.0,
@@ -622,17 +600,11 @@ impl MotionLayer {
             self.free_cells.mark_free(key, stamp_s);
             return;
         };
-        if Self::apply_free_to_hit_cell(&self.config, cell, stamp_s) {
-            self.stats.ray_cleared_cells += 1;
-        }
+        Self::apply_free_to_hit_cell(&self.config, cell, stamp_s);
     }
 
     #[inline]
-    fn apply_free_to_hit_cell(
-        config: &LtMotionLayerConfig,
-        cell: &mut Cell,
-        stamp_s: f64,
-    ) -> bool {
+    fn apply_free_to_hit_cell(config: &LtMotionLayerConfig, cell: &mut Cell, stamp_s: f64) {
         let had_obstacle = is_obstacle(cell.state);
         if cell.hits <= 0 {
             if !same_frame(cell.last_free_s, stamp_s) {
@@ -644,10 +616,10 @@ impl MotionLayer {
             }
             cell.last_free_s = stamp_s;
             cell.state = CellState::Free;
-            return false;
+            return;
         }
         if same_frame(cell.last_hit_s, stamp_s) {
-            return false;
+            return;
         }
         if !same_frame(cell.last_free_s, stamp_s) {
             cell.free_frames = (cell.free_frames + 1).min(1_000_000);
@@ -666,14 +638,12 @@ impl MotionLayer {
             if cell.free_frames >= 2 {
                 cell.strong_free_obs = true;
             }
-            return had_obstacle;
         } else if !had_obstacle {
             cell.had_free_obs = true;
             if cell.free_frames >= 2 {
                 cell.strong_free_obs = true;
             }
         }
-        false
     }
 
     fn has_neighbor_hit(&self, key: VoxelKey) -> bool {
@@ -1042,7 +1012,6 @@ impl MotionLayer {
                 if !ex.is_finite() || !ey.is_finite() || !ez.is_finite() || !eh.is_finite() {
                     continue;
                 }
-                self.stats.raycast_rays += 1;
                 if max_range <= 0.0 {
                     continue;
                 }
@@ -1664,7 +1633,6 @@ impl MotionLayer {
                     let dilated_words: &[u64] = &self.hit_dilated_grid.words;
                     worker_pool::parallel_for_lanes(&mut self.hit_cells.shards, |_, _, shard| {
                         shard.cleared_bits.clear();
-                        let mut local_cleared = 0usize;
                         for entry in &mut shard.map.entries {
                             if same_frame(entry.value.last_hit_s, stamp_s) {
                                 continue;
@@ -1675,29 +1643,20 @@ impl MotionLayer {
                                 let wi = bit >> 6;
                                 let mask = 1u64 << (bit & 63);
                                 if ((seen_grid.words[wi] & !dilated_words[wi]) & mask) != 0 {
-                                    if Self::apply_free_to_hit_cell(
-                                        config,
-                                        &mut entry.value,
-                                        stamp_s,
-                                    ) {
-                                        local_cleared += 1;
-                                    }
+                                    Self::apply_free_to_hit_cell(config, &mut entry.value, stamp_s);
                                     shard.cleared_bits.push((wi, mask));
                                 }
                             }
                         }
-                        shard.cleared_count = local_cleared;
                     });
                     let dilated_mut = &mut self.hit_dilated_grid.words;
                     for shard in &self.hit_cells.shards {
-                        self.stats.ray_cleared_cells += shard.cleared_count;
                         for &(wi, mask) in &shard.cleared_bits {
                             dilated_mut[wi] |= mask;
                         }
                     }
                 } else {
                     let dilated_grid = &mut self.hit_dilated_grid;
-                    let mut cleared = 0usize;
                     for shard in &mut self.hit_cells.shards {
                         for entry in &mut shard.map.entries {
                             if same_frame(entry.value.last_hit_s, stamp_s) {
@@ -1709,19 +1668,12 @@ impl MotionLayer {
                                 let wi = bit >> 6;
                                 let mask = 1u64 << (bit & 63);
                                 if ((seen_grid.words[wi] & !dilated_grid.words[wi]) & mask) != 0 {
-                                    if Self::apply_free_to_hit_cell(
-                                        config,
-                                        &mut entry.value,
-                                        stamp_s,
-                                    ) {
-                                        cleared += 1;
-                                    }
+                                    Self::apply_free_to_hit_cell(config, &mut entry.value, stamp_s);
                                     dilated_grid.words[wi] |= mask;
                                 }
                             }
                         }
                     }
-                    self.stats.ray_cleared_cells += cleared;
                 }
 
                 let row_words = self.free_seen_grid.row_words;
@@ -1737,7 +1689,7 @@ impl MotionLayer {
                 let mut swept_parallel = false;
                 if threads > 1 && dirty_z_cnt >= 8 {
                     if let Some(sid) = stamp_id {
-                        if let Some(rv) = self.free_cells.mark_free_grid_parallel(
+                        if self.free_cells.mark_free_grid_parallel(
                             &self.free_seen_grid.words,
                             &self.hit_dilated_grid.words,
                             free_z_dirty,
@@ -1751,7 +1703,6 @@ impl MotionLayer {
                             sid,
                             stamp_s,
                         ) {
-                            self.stats.raycast_voxels += rv;
                             swept_parallel = true;
                         }
                     }
@@ -1770,7 +1721,6 @@ impl MotionLayer {
                             for wx in 0..row_words {
                                 let w_seen = self.free_seen_grid.words[wi];
                                 if w_seen != 0 {
-                                    self.stats.raycast_voxels += w_seen.count_ones() as usize;
                                     let w_pure = w_seen & !self.hit_dilated_grid.words[wi];
                                     if w_pure != 0 {
                                         let gx_base = x0 + ((wx << 6) as i32);
@@ -1792,7 +1742,6 @@ impl MotionLayer {
                 });
                 self.free_keys_scratch.dedup();
                 let n_free = self.free_keys_scratch.len();
-                self.stats.raycast_voxels += n_free;
                 for idx in 0..n_free {
                     let key = self.free_keys_scratch[idx];
                     if !self.has_neighbor_hit(key) {
@@ -1814,7 +1763,6 @@ impl MotionLayer {
             return;
         }
         self.last_prune_s = now_s;
-        self.stats.prune_passes += 1;
         if self.config.decay_s <= 0.0 {
             return;
         }
@@ -1823,87 +1771,26 @@ impl MotionLayer {
         // Dynablox principle) so objects entering previously cleared air are recalled reliably.
         let free_decay_s = (decay_s * 5.0).max(2.5);
         self.free_cells.prune(now_s, free_decay_s);
-        let mut s = LtMotionLayerStats {
-            raycast_rays: self.stats.raycast_rays,
-            raycast_voxels: self.stats.raycast_voxels,
-            ray_cleared_cells: self.stats.ray_cleared_cells,
-            prune_passes: self.stats.prune_passes,
-            free_cells: self.free_cells.size(),
-            dynamic_cells: self.current_dynamic_keys.size(),
-            ..LtMotionLayerStats::default()
-        };
-        let prune_shard = |shard: &mut HitShard<Cell>| {
-            let mut ls = ShardPruneStats::default();
-            shard.map.erase_if_and_visit(
-                |cell| {
-                    let age_source = if matches!(cell.state, CellState::Free | CellState::Cleared) {
-                        cell.last_free_s
-                    } else {
-                        cell.last_hit_s
-                    };
-                    age_source >= 0.0 && now_s - age_source > decay_s
-                },
-                |cell| match cell.state {
-                    CellState::Free => ls.free_cells += 1,
-                    CellState::Occupied => {
-                        ls.occupied_cells += 1;
-                        ls.obstacle_cells += 1;
-                    }
-                    CellState::Static => {
-                        ls.static_cells += 1;
-                        ls.obstacle_cells += 1;
-                    }
-                    CellState::Cleared => ls.cleared_cells += 1,
-                },
-            );
-            shard.prune_stats = ls;
+        let is_expired = |cell: &Cell| {
+            let age_source = if matches!(cell.state, CellState::Free | CellState::Cleared) {
+                cell.last_free_s
+            } else {
+                cell.last_hit_s
+            };
+            age_source >= 0.0 && now_s - age_source > decay_s
         };
         if worker_pool::worker_threads() > 1 && self.hit_cells.packed_len() >= 2048 {
             worker_pool::parallel_for_lanes(&mut self.hit_cells.shards, |_, _, shard| {
-                prune_shard(shard);
+                shard.map.erase_if(is_expired);
             });
         } else {
             for shard in &mut self.hit_cells.shards {
-                prune_shard(shard);
+                shard.map.erase_if(is_expired);
             }
         }
-        for shard in &self.hit_cells.shards {
-            let ls = shard.prune_stats;
-            s.free_cells += ls.free_cells;
-            s.occupied_cells += ls.occupied_cells;
-            s.static_cells += ls.static_cells;
-            s.obstacle_cells += ls.obstacle_cells;
-            s.cleared_cells += ls.cleared_cells;
-            s.unknown_cells += ls.unknown_cells;
-        }
         if !self.hit_cells.overflow.is_empty() {
-            self.hit_cells.overflow.retain(|_, cell| {
-                let age_source = if matches!(cell.state, CellState::Free | CellState::Cleared) {
-                    cell.last_free_s
-                } else {
-                    cell.last_hit_s
-                };
-                if age_source >= 0.0 && now_s - age_source > decay_s {
-                    false
-                } else {
-                    match cell.state {
-                        CellState::Free => s.free_cells += 1,
-                        CellState::Occupied => {
-                            s.occupied_cells += 1;
-                            s.obstacle_cells += 1;
-                        }
-                        CellState::Static => {
-                            s.static_cells += 1;
-                            s.obstacle_cells += 1;
-                        }
-                        CellState::Cleared => s.cleared_cells += 1,
-                    }
-                    true
-                }
-            });
+            self.hit_cells.overflow.retain(|_, cell| !is_expired(cell));
         }
-        s.cells = self.hit_cells.size() + self.free_cells.size();
-        self.stats = s;
     }
 
     pub fn clear(&mut self) {
@@ -1949,7 +1836,6 @@ impl MotionLayer {
         self.observed_min_elev_rad = f64::INFINITY;
         self.observed_max_elev_rad = f64::NEG_INFINITY;
         self.last_sensor_origin = LtSensorOrigin::default();
-        self.stats = LtMotionLayerStats::default();
     }
 
     #[inline]

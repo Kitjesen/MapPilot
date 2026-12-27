@@ -97,8 +97,6 @@ impl MotionLayer {
                 max_z: cluster.max_z + dz.max(0.0) + half_voxel,
             });
         }
-        self.stats.prediction_clusters = self.last_volumes_scratch.len();
-        self.stats.prediction_horizon_s = DYNAMIC_PREDICTION_HORIZON_S;
         self.last_volumes_scratch.len()
     }
 
@@ -426,7 +424,6 @@ impl MotionLayer {
             self.cluster_tracks.clear();
             self.last_dynamic_clusters.clear();
             self.last_observed_clusters.clear();
-            self.stats.dynamic_cells = 0;
             return 0;
         }
         if same_frame(self.last_cluster_update_s, self.current_stamp_s) {
@@ -1611,7 +1608,6 @@ impl MotionLayer {
             .sort_by(|a, b| b.cells.cmp(&a.cells));
         self.last_observed_clusters
             .sort_by(|a, b| b.cells.cmp(&a.cells));
-        self.stats.dynamic_cells = self.current_dynamic_keys.size();
 
         let keep = if max_clusters == 0 {
             self.last_dynamic_clusters.len()

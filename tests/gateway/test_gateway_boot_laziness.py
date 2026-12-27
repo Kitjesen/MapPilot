@@ -208,7 +208,6 @@ def test_start_background_threads_starts_http_before_grpc(monkeypatch) -> None:
     monkeypatch.setattr(rpc_server, "start", _fake_grpc_start)
 
     gw = GatewayModule(host="127.0.0.1", grpc_port=0)
-    gw._drift_watchdog_enabled = False
     gw._run_server = lambda stopped: stopped.wait(3)
     start_background_threads(gw)
     try:

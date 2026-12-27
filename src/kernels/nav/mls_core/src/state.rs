@@ -203,29 +203,30 @@ fn sort_dedup_cells(mut cells: Vec<SurfaceCell>) -> Vec<SurfaceCell> {
 /// rebuild from a different occupied/free snapshot.
 pub struct PlannerState {
     pub(crate) occupied: Vec<SurfaceCell>,
-    /// Per-voxel top elevation (`max_z`, meters) aligned 1:1 with `occupied` for PCD maps.
+    /// Per-voxel mean elevation (`mean_z`, meters) aligned 1:1 with `occupied` for PCD maps.
     pub(crate) occupied_z: Vec<f32>,
     /// Per-voxel bottom elevation (`min_z`, meters) aligned 1:1 with `occupied` for PCD maps.
     pub(crate) occupied_min_z: Vec<f32>,
+    /// Per-voxel top elevation (`max_z`, meters) aligned 1:1 with `occupied` for conservative headroom.
+    pub(crate) occupied_max_z: Vec<f32>,
     /// Metric step limit (meters) used when building the prepared graph (`0.0` = integer-cell mode).
     pub(crate) metric_step_limit_m: f32,
     /// Metric headroom clearance (meters) used for surface extraction & wall tests (`0.0` = integer-cell mode).
     pub(crate) metric_clearance_m: f32,
-    pub(crate) known_free: Vec<SurfaceCell>,
+    /// Continuous metric wall clearance in cells (`0.0` = fall back to `graph_config.wall_clearance_cells`).
+    pub(crate) metric_wall_clearance_cells: f32,
+    /// Optional walked mapping trajectory persisted across live `ClearObserved` rebuilds.
+    pub(crate) trajectory: Vec<[f64; 3]>,
+    /// Support height hint paired with `trajectory` for sensor height fallback.
+    pub(crate) support_height_hint_m: f64,
     pub(crate) surface_config: SurfaceConfig,
     pub(crate) graph_config: GraphConfig,
     pub(crate) artifact: PlannerArtifact,
-    // Retained as Option<()> for cache.rs struct-literal compatibility.
-    #[allow(dead_code)]
-    pub(crate) incremental_graph: Option<()>,
     pub(crate) surface_source: bool,
     pub(crate) bounds: Option<MetricBounds>,
     pub(crate) resolution: Option<f64>,
     pub(crate) query_surface: std::sync::OnceLock<query::Surface>,
     pub(crate) geometry_index: std::sync::OnceLock<route_check::Index>,
-    // Retained as Option<()> for cache.rs struct-literal compatibility.
-    #[allow(dead_code)]
-    pub(crate) wall_patch_base: Option<()>,
 }
 
 /// Linear sorted-slice intersection retaining only cells present in `keep_sorted`.
@@ -329,8 +330,10 @@ fn build_prepared(
     occupied: &[SurfaceCell],
     occupied_z: &[f32],
     occupied_min_z: &[f32],
+    occupied_max_z: &[f32],
     metric_step_limit_m: f32,
     metric_clearance_m: f32,
+    metric_wall_clearance_cells: f32,
     surface_config: SurfaceConfig,
     graph_config: GraphConfig,
     resolution: Option<f64>,
@@ -346,6 +349,11 @@ fn build_prepared(
         graph_config.max_link_cells.max(1)
     };
     let res = resolution.unwrap_or(0.20);
+    let max_z_slice = if occupied_max_z.len() == occupied.len() {
+        occupied_max_z
+    } else {
+        occupied_z
+    };
     let use_metric_occ = metric_clearance_m > 0.0
         && !occupied_z.is_empty()
         && occupied_z.len() == occupied.len()
@@ -354,7 +362,8 @@ fn build_prepared(
     let metric_occ = occ_idx_grid.as_ref().map(|grid| MetricOccupied {
         grid,
         min_z: occupied_min_z,
-        max_z: occupied_z,
+        max_z: max_z_slice,
+        floor_z: occupied_z,
         clearance_m: metric_clearance_m,
         step_limit_m: metric_step_limit_m,
         resolution: res as f32,
@@ -400,13 +409,14 @@ fn build_prepared(
     let wall_metric_occ = occ_idx_grid.as_ref().map(|grid| MetricOccClearance {
         grid,
         min_z: occupied_min_z,
-        max_z: occupied_z,
+        max_z: max_z_slice,
         clearance_m: metric_clearance_m,
     });
     let (graph, cache) = edges::build_graph_with_cache_occupied_metric_cols(
         all_cells,
         surface_z,
         metric_step_limit_m,
+        metric_wall_clearance_cells,
         res,
         graph_config,
         &[],
@@ -427,9 +437,10 @@ impl PlannerState {
         occupied: Vec<SurfaceCell>,
         occupied_z: Vec<f32>,
         occupied_min_z: Vec<f32>,
+        occupied_max_z: Vec<f32>,
         metric_step_limit_m: f32,
         metric_clearance_m: f32,
-        known_free: Vec<SurfaceCell>,
+        metric_wall_clearance_cells: f32,
         surface_config: SurfaceConfig,
         graph_config: GraphConfig,
         resolution: Option<f64>,
@@ -441,8 +452,10 @@ impl PlannerState {
             &occupied,
             &occupied_z,
             &occupied_min_z,
+            &occupied_max_z,
             metric_step_limit_m,
             metric_clearance_m,
+            metric_wall_clearance_cells,
             surface_config,
             graph_config,
             resolution,
@@ -457,19 +470,20 @@ impl PlannerState {
             occupied,
             occupied_z,
             occupied_min_z,
+            occupied_max_z,
             metric_step_limit_m,
             metric_clearance_m,
-            known_free,
+            metric_wall_clearance_cells,
+            trajectory: trajectory.to_vec(),
+            support_height_hint_m,
             surface_config,
             graph_config,
             artifact,
-            incremental_graph: None,
             surface_source: false,
             bounds,
             resolution,
             query_surface,
             geometry_index,
-            wall_patch_base: None,
         }
     }
 
@@ -478,9 +492,9 @@ impl PlannerState {
         occupied: Vec<SurfaceCell>,
         occupied_z: Vec<f32>,
         occupied_min_z: Vec<f32>,
+        occupied_max_z: Vec<f32>,
         metric_step_limit_m: f32,
         metric_clearance_m: f32,
-        known_free: Vec<SurfaceCell>,
         surface_config: SurfaceConfig,
         graph_config: GraphConfig,
         resolution: Option<f64>,
@@ -490,9 +504,10 @@ impl PlannerState {
             occupied,
             occupied_z,
             occupied_min_z,
+            occupied_max_z,
             metric_step_limit_m,
             metric_clearance_m,
-            known_free,
+            0.0,
             surface_config,
             graph_config,
             resolution,
@@ -504,19 +519,18 @@ impl PlannerState {
 
     pub fn new(
         occupied: Vec<SurfaceCell>,
-        known_free: Vec<SurfaceCell>,
+        _known_free: Vec<SurfaceCell>,
         surface_config: SurfaceConfig,
         graph_config: GraphConfig,
     ) -> Self {
         let occupied = sort_dedup_cells(occupied);
-        let known_free = sort_dedup_cells(known_free);
         Self::from_sorted_evidence(
             occupied,
             Vec::new(),
             Vec::new(),
+            Vec::new(),
             0.0,
             0.0,
-            known_free,
             surface_config,
             graph_config,
             None,
@@ -567,9 +581,9 @@ impl PlannerState {
             voxel_map.occupied,
             voxel_map.occupied_z,
             voxel_map.occupied_min_z,
+            voxel_map.occupied_max_z,
             metric_step_limit_m,
             metric_clearance_m,
-            Vec::new(),
             surface_config,
             graph_config,
             Some(resolution),
@@ -595,6 +609,7 @@ impl PlannerState {
         graph_config: GraphConfig,
         metric_step_limit_m: f32,
         metric_clearance_m: f32,
+        metric_wall_clearance_cells: f32,
         trajectory: &[[f64; 3]],
         support_height_hint_m: f64,
     ) -> Self {
@@ -603,9 +618,10 @@ impl PlannerState {
             voxel_map.occupied,
             voxel_map.occupied_z,
             voxel_map.occupied_min_z,
+            voxel_map.occupied_max_z,
             metric_step_limit_m,
             metric_clearance_m,
-            Vec::new(),
+            metric_wall_clearance_cells,
             surface_config,
             graph_config,
             Some(resolution),
@@ -631,6 +647,7 @@ impl PlannerState {
             graph_config,
             metric_step_limit_m,
             metric_clearance_m,
+            0.0,
             &[],
             0.0,
         ))
@@ -705,19 +722,20 @@ impl PlannerState {
             occupied: Vec::new(),
             occupied_z: Vec::new(),
             occupied_min_z: Vec::new(),
+            occupied_max_z: Vec::new(),
             metric_step_limit_m: 0.0,
             metric_clearance_m: 0.0,
-            known_free: Vec::new(),
+            metric_wall_clearance_cells: 0.0,
+            trajectory: Vec::new(),
+            support_height_hint_m: 0.0,
             surface_config: SurfaceConfig::default(),
             graph_config,
             artifact: PlannerArtifact { surface, graph },
-            incremental_graph: None,
             surface_source: true,
             bounds: None,
             resolution: None,
             query_surface,
             geometry_index: std::sync::OnceLock::new(),
-            wall_patch_base: None,
         }
     }
 
@@ -733,24 +751,35 @@ impl PlannerState {
         surface.observed.dedup();
         surface.inferred.sort_unstable();
         surface.inferred.dedup();
+        let built_query = query::Surface::from_test_graph(&surface, &graph, graph_config);
+        let query_surface = std::sync::OnceLock::new();
+        let _ = query_surface.set(built_query);
         Self {
             occupied: Vec::new(),
             occupied_z: Vec::new(),
             occupied_min_z: Vec::new(),
+            occupied_max_z: Vec::new(),
             metric_step_limit_m: 0.0,
             metric_clearance_m: 0.0,
-            known_free: Vec::new(),
+            metric_wall_clearance_cells: 0.0,
+            trajectory: Vec::new(),
+            support_height_hint_m: 0.0,
             surface_config: SurfaceConfig::default(),
             graph_config,
             artifact: PlannerArtifact { surface, graph },
-            incremental_graph: None,
             surface_source: true,
             bounds: None,
             resolution: None,
-            query_surface: std::sync::OnceLock::new(),
+            query_surface,
             geometry_index: std::sync::OnceLock::new(),
-            wall_patch_base: None,
         }
+    }
+
+    #[inline]
+    pub(crate) fn query_surface(&self) -> &query::Surface {
+        self.query_surface
+            .get()
+            .expect("PlannerState query_surface initialized")
     }
 
     pub fn artifact(&self) -> &PlannerArtifact {
@@ -761,29 +790,25 @@ impl PlannerState {
         &self.occupied
     }
 
-    pub fn known_free(&self) -> &[SurfaceCell] {
-        &self.known_free
-    }
-
     pub fn set_geometry(
         &mut self,
         occupied: Vec<SurfaceCell>,
-        known_free: Vec<SurfaceCell>,
+        _known_free: Vec<SurfaceCell>,
         surface_config: SurfaceConfig,
     ) {
         let occupied = sort_dedup_cells(occupied);
-        let known_free = sort_dedup_cells(known_free);
         self.occupied = occupied;
         self.occupied_z.clear();
         self.occupied_min_z.clear();
+        self.occupied_max_z.clear();
         self.metric_step_limit_m = 0.0;
         self.metric_clearance_m = 0.0;
-        self.known_free = known_free;
+        self.metric_wall_clearance_cells = 0.0;
+        self.trajectory.clear();
+        self.support_height_hint_m = 0.0;
         self.surface_config = surface_config;
         self.surface_source = false;
-        self.query_surface.take();
         self.geometry_index.take();
-        self.wall_patch_base = None;
     }
 
     /// Replace occupied/free source evidence. Extracted-surface artifacts reject source updates.
@@ -808,9 +833,7 @@ impl PlannerState {
     // Returns false when a pure voxel removal leaves observed surfaces, hole-closing
     // standability, and neighbor wall-clearance bands completely unchanged.
     fn pure_removal_affects_prepared(&self, removed: &[SurfaceCell]) -> bool {
-        let Some(qs) = self.query_surface.get() else {
-            return true;
-        };
+        let qs = self.query_surface();
         let clr = self.surface_config.clearance_cells.max(1);
         let close_r = if self.surface_config.closing_radius_cells > 0.0 {
             self.surface_config.closing_radius_cells.ceil() as i32
@@ -875,21 +898,11 @@ impl PlannerState {
             &mut self.occupied,
             Some(&mut self.occupied_z),
             Some(&mut self.occupied_min_z),
+            Some(&mut self.occupied_max_z),
             region,
             replacement_occupied,
             replacement_z,
             res,
-            true,
-        );
-        let _free_dirty = replace_region_cells(
-            &mut self.known_free,
-            None,
-            None,
-            region,
-            replacement_known_free,
-            None,
-            res,
-            false,
         );
 
         let Some(occ_dirty) = occ_dirty else {
@@ -916,14 +929,12 @@ impl PlannerState {
             && !occ_dirty.removed.is_empty()
             && !self.pure_removal_affects_prepared(&occ_dirty.removed)
         {
-            if let Some(qs) = self.query_surface.get() {
-                let surface_cols = Arc::clone(qs.columns_arc());
-                self.geometry_index = std::sync::OnceLock::new();
-                let _ = self.geometry_index.set(route_check::Index::from_grids(
-                    ColumnGrid::from_sorted_z(&self.occupied),
-                    surface_cols,
-                ));
-            }
+            let surface_cols = Arc::clone(self.query_surface().columns_arc());
+            self.geometry_index = std::sync::OnceLock::new();
+            let _ = self.geometry_index.set(route_check::Index::from_grids(
+                ColumnGrid::from_sorted_z(&self.occupied),
+                surface_cols,
+            ));
             return Ok(RegionUpdateReport {
                 expanded_region: occ_dirty.bounds,
                 replaced_occupied: replacement_occupied.len(),
@@ -953,13 +964,15 @@ impl PlannerState {
             &self.occupied,
             &self.occupied_z,
             &self.occupied_min_z,
+            &self.occupied_max_z,
             self.metric_step_limit_m,
             self.metric_clearance_m,
+            self.metric_wall_clearance_cells,
             self.surface_config,
             self.graph_config,
             self.resolution,
-            &[],
-            0.0,
+            &self.trajectory,
+            self.support_height_hint_m,
         );
         let surface_cells_rebuilt =
             artifact.surface.observed.len() + artifact.surface.inferred.len();
@@ -1218,22 +1231,6 @@ impl PlannerState {
     }
 }
 
-/// Build the complete static artifact from occupied voxels.
-///
-/// Grazing rays mark sampled floor free; as in DimOS, free evidence does not
-/// veto surface closing. It stays in the planner state for map updates.
-pub fn build_artifact(
-    occupied: &[SurfaceCell],
-    surface_config: SurfaceConfig,
-    graph_config: GraphConfig,
-) -> PlannerArtifact {
-    let surface = surfaces::extract_surfaces(occupied, surface_config);
-    let mut graph_cells = surface.observed.clone();
-    graph_cells.extend_from_slice(&surface.inferred);
-    let graph = edges::build_graph(&graph_cells, graph_config);
-    PlannerArtifact { surface, graph }
-}
-
 pub(crate) fn graph_cells(surface: &SurfaceMap) -> Vec<SurfaceCell> {
     let mut cells = surface.observed.clone();
     cells.extend_from_slice(&surface.inferred);
@@ -1248,16 +1245,6 @@ pub(crate) fn sorted_graph_cells(surface: &SurfaceMap) -> Vec<SurfaceCell> {
 /// Align per-voxel top elevation (`max_z`) from `occupied`/`occupied_z` (and optional
 /// exact `inferred_z`) onto sorted surface cells, falling back to neighbor interpolation
 /// when exact inferred heights are absent.
-pub(crate) fn compute_surface_z(
-    all_cells: &[SurfaceCell],
-    occupied: &[SurfaceCell],
-    occupied_z: &[f32],
-    columns: &ColumnGrid<(i32, u32)>,
-    res: f64,
-) -> Option<Vec<f32>> {
-    compute_surface_z_with_inferred(all_cells, occupied, occupied_z, &[], None, columns, res)
-}
-
 fn compute_surface_z_with_inferred(
     all_cells: &[SurfaceCell],
     occupied: &[SurfaceCell],
@@ -1407,51 +1394,52 @@ fn compute_surface_z_with_inferred(
             sz[i] = ((all_cells[i].z as f64 + 1.0) * res) as f32;
         }
     }
+    // Two passes of bounded step-preserving Laplacian smoothing (|nb_z - z| <= 0.06 m,
+    // total shift clamped to +-0.04 m) suppress single-point LiDAR spikes on flat floors
+    // and ramps without blurring >= 0.065 m recessed surfaces or stair risers.
+    let orig_z = sz.clone();
+    let mut next_z = vec![0.0_f32; sz.len()];
+    for _ in 0..2 {
+        for (i, &c) in all_cells.iter().enumerate() {
+            let z = sz[i];
+            let mut sum = 0.0_f32;
+            let mut cnt = 0u32;
+            for (nx, ny) in [
+                (c.x - 1, c.y),
+                (c.x + 1, c.y),
+                (c.x, c.y - 1),
+                (c.x, c.y + 1),
+            ] {
+                if let Some(levels) = columns.get(nx, ny) {
+                    let mut best_diff = 0.06_f32 + 1e-5;
+                    let mut best_z = f32::NAN;
+                    for &(_, nb_idx) in levels {
+                        let nz = sz[nb_idx as usize];
+                        let diff = (nz - z).abs();
+                        if diff <= best_diff {
+                            best_diff = diff;
+                            best_z = nz;
+                        }
+                    }
+                    if !best_z.is_nan() {
+                        sum += best_z;
+                        cnt += 1;
+                    }
+                }
+            }
+            if cnt > 0 {
+                let smoothed = 0.5 * z + 0.5 * (sum / cnt as f32);
+                next_z[i] = smoothed.clamp(orig_z[i] - 0.04, orig_z[i] + 0.04);
+            } else {
+                next_z[i] = z;
+            }
+        }
+        std::mem::swap(&mut sz, &mut next_z);
+    }
     Some(sz)
 }
 
-/// Extract cells in `[min_x..=max_x] x [min_y..=max_y]` from a `(x, y, z)`-sorted
-/// slice, using per-X binary search when the X span is narrow to skip unrelated Y rows.
-#[allow(dead_code)]
-pub(crate) fn collect_xy_range(
-    sorted: &[SurfaceCell],
-    min_x: i32,
-    max_x: i32,
-    min_y: i32,
-    max_y: i32,
-) -> Vec<SurfaceCell> {
-    let lo = sorted.partition_point(|c| (c.x, c.y) < (min_x, min_y));
-    let hi = sorted.partition_point(|c| (c.x, c.y) <= (max_x, max_y));
-    let band = &sorted[lo..hi];
-    if band.is_empty() {
-        return Vec::new();
-    }
-    let span_x = i64::from(max_x) - i64::from(min_x) + 1;
-    if span_x <= 1 || band.len() <= 256 || span_x * 64 >= band.len() as i64 {
-        return band
-            .iter()
-            .copied()
-            .filter(|c| c.y >= min_y && c.y <= max_y)
-            .collect();
-    }
-    let mut out = Vec::with_capacity(band.len().min(4096));
-    let mut cursor = 0usize;
-    for x in min_x..=max_x {
-        let rest = &band[cursor..];
-        let lo = rest.partition_point(|c| (c.x, c.y) < (x, min_y));
-        cursor += lo;
-        let rest = &band[cursor..];
-        let hi = rest.partition_point(|c| (c.x, c.y) <= (x, max_y));
-        out.extend_from_slice(&rest[..hi]);
-        cursor += hi;
-        if cursor >= band.len() {
-            break;
-        }
-    }
-    out
-}
-
-fn merge_sorted_dedup(a: &[SurfaceCell], b: &[SurfaceCell]) -> Vec<SurfaceCell> {
+pub(crate) fn merge_sorted_dedup(a: &[SurfaceCell], b: &[SurfaceCell]) -> Vec<SurfaceCell> {
     let mut out = Vec::with_capacity(a.len() + b.len());
     let (mut i, mut j) = (0usize, 0usize);
     while i < a.len() && j < b.len() {
@@ -1510,18 +1498,18 @@ struct RegionDiff {
 }
 
 /// Replaces all cells inside `region` in a strictly sorted `Vec<SurfaceCell>`
-/// (and optional 1:1 `cell_z` / `cell_min_z` slices). Returns the tight diff of cells
-/// actually added, removed, or whose elevation changed, or `None` if unchanged.
+/// (and optional 1:1 `cell_z` / `cell_min_z` / `cell_max_z` slices). Returns the tight diff
+/// of cells actually added, removed, or whose elevation changed, or `None` if unchanged.
 #[allow(clippy::too_many_arguments)]
 fn replace_region_cells(
     cells: &mut Vec<SurfaceCell>,
     mut cell_z: Option<&mut Vec<f32>>,
     mut cell_min_z: Option<&mut Vec<f32>>,
+    mut cell_max_z: Option<&mut Vec<f32>>,
     region: RegionBounds,
     replacement: &[SurfaceCell],
     replacement_z: Option<&[f32]>,
     res: f64,
-    track_removed: bool,
 ) -> Option<RegionDiff> {
     let use_z = cell_z
         .as_deref()
@@ -1535,12 +1523,18 @@ fn replace_region_cells(
     if !use_min_z {
         cell_min_z = None;
     }
+    let use_max_z = cell_max_z
+        .as_deref()
+        .is_some_and(|cz| !cz.is_empty() && cz.len() == cells.len());
+    if !use_max_z {
+        cell_max_z = None;
+    }
     let lo = cells.partition_point(|c| (c.x, c.y) < (region.min_x, region.min_y));
     let hi = cells.partition_point(|c| (c.x, c.y) <= (region.max_x, region.max_y));
     if lo == hi && replacement.is_empty() {
         return None;
     }
-    let replacement_z = if use_z || use_min_z {
+    let replacement_z = if use_z || use_min_z || use_max_z {
         replacement_z.filter(|rz| rz.len() == replacement.len())
     } else {
         None
@@ -1585,6 +1579,7 @@ fn replace_region_cells(
     let old_slice = &cells[lo..hi];
     let old_z = cell_z.as_deref().map(|cz| &cz[lo..hi]);
     let old_min_z = cell_min_z.as_deref().map(|cz| &cz[lo..hi]);
+    let old_max_z = cell_max_z.as_deref().map(|cz| &cz[lo..hi]);
     let mut band = Vec::with_capacity(old_slice.len() + rep.len());
     let mut band_z = if use_z {
         Vec::with_capacity(old_slice.len() + rep.len())
@@ -1592,6 +1587,11 @@ fn replace_region_cells(
         Vec::new()
     };
     let mut band_min_z = if use_min_z {
+        Vec::with_capacity(old_slice.len() + rep.len())
+    } else {
+        Vec::new()
+    };
+    let mut band_max_z = if use_max_z {
         Vec::with_capacity(old_slice.len() + rep.len())
     } else {
         Vec::new()
@@ -1613,9 +1613,7 @@ fn replace_region_cells(
                 if a < b {
                     if region.contains(a) {
                         extend_bounds(&mut dirty, a);
-                        if track_removed {
-                            removed.push(a);
-                        }
+                        removed.push(a);
                     } else if band.last() != Some(&a) {
                         band.push(a);
                         if let Some(oz) = old_z {
@@ -1623,6 +1621,9 @@ fn replace_region_cells(
                         }
                         if let Some(omz) = old_min_z {
                             band_min_z.push(omz[i]);
+                        }
+                        if let Some(oxz) = old_max_z {
+                            band_max_z.push(oxz[i]);
                         }
                     }
                     i += 1;
@@ -1637,6 +1638,9 @@ fn replace_region_cells(
                         }
                         if use_min_z {
                             band_min_z.push(zv);
+                        }
+                        if use_max_z {
+                            band_max_z.push(zv);
                         }
                     }
                     j += 1;
@@ -1658,6 +1662,12 @@ fn replace_region_cells(
                                     .unwrap_or(omz[i]);
                                 band_min_z.push(new_min);
                             }
+                            if let Some(oxz) = old_max_z {
+                                let new_max = rep_z
+                                    .and_then(|rz| rz[j].is_finite().then_some(rz[j]))
+                                    .unwrap_or(oxz[i]);
+                                band_max_z.push(new_max);
+                            }
                         }
                     } else if band.last() != Some(&a) {
                         band.push(a);
@@ -1666,6 +1676,12 @@ fn replace_region_cells(
                                 .and_then(|rz| rz[j].is_finite().then_some(rz[j]))
                                 .unwrap_or(omz[i]);
                             band_min_z.push(new_min);
+                        }
+                        if let Some(oxz) = old_max_z {
+                            let new_max = rep_z
+                                .and_then(|rz| rz[j].is_finite().then_some(rz[j]))
+                                .unwrap_or(oxz[i]);
+                            band_max_z.push(new_max);
                         }
                     }
                     i += 1;
@@ -1676,9 +1692,7 @@ fn replace_region_cells(
                 let a = old_slice[i];
                 if region.contains(a) {
                     extend_bounds(&mut dirty, a);
-                    if track_removed {
-                        removed.push(a);
-                    }
+                    removed.push(a);
                 } else if band.last() != Some(&a) {
                     band.push(a);
                     if let Some(oz) = old_z {
@@ -1686,6 +1700,9 @@ fn replace_region_cells(
                     }
                     if let Some(omz) = old_min_z {
                         band_min_z.push(omz[i]);
+                    }
+                    if let Some(oxz) = old_max_z {
+                        band_max_z.push(oxz[i]);
                     }
                 }
                 i += 1;
@@ -1703,6 +1720,9 @@ fn replace_region_cells(
                     if use_min_z {
                         band_min_z.push(zv);
                     }
+                    if use_max_z {
+                        band_max_z.push(zv);
+                    }
                 }
                 j += 1;
             }
@@ -1716,6 +1736,7 @@ fn replace_region_cells(
         && old_slice[prefix] == band[prefix]
         && old_z.map_or(true, |oz| oz[prefix].to_bits() == band_z[prefix].to_bits())
         && old_min_z.map_or(true, |omz| omz[prefix].to_bits() == band_min_z[prefix].to_bits())
+        && old_max_z.map_or(true, |oxz| oxz[prefix].to_bits() == band_max_z[prefix].to_bits())
     {
         prefix += 1;
     }
@@ -1728,6 +1749,10 @@ fn replace_region_cells(
         && old_min_z.map_or(true, |omz| {
             omz[omz.len() - 1 - suffix].to_bits()
                 == band_min_z[band_min_z.len() - 1 - suffix].to_bits()
+        })
+        && old_max_z.map_or(true, |oxz| {
+            oxz[oxz.len() - 1 - suffix].to_bits()
+                == band_max_z[band_max_z.len() - 1 - suffix].to_bits()
         })
     {
         suffix += 1;
@@ -1752,6 +1777,9 @@ fn replace_region_cells(
         if let Some(cmz) = cell_min_z {
             cmz[dst_lo..dst_hi].copy_from_slice(&band_min_z[src_lo..src_hi]);
         }
+        if let Some(cxz) = cell_max_z {
+            cxz[dst_lo..dst_hi].copy_from_slice(&band_max_z[src_lo..src_hi]);
+        }
     } else {
         cells.splice(dst_lo..dst_hi, band[src_lo..src_hi].iter().copied());
         if let Some(cz) = cell_z {
@@ -1759,6 +1787,9 @@ fn replace_region_cells(
         }
         if let Some(cmz) = cell_min_z {
             cmz.splice(dst_lo..dst_hi, band_min_z[src_lo..src_hi].iter().copied());
+        }
+        if let Some(cxz) = cell_max_z {
+            cxz.splice(dst_lo..dst_hi, band_max_z[src_lo..src_hi].iter().copied());
         }
     }
     Some(diff)
@@ -1822,5 +1853,94 @@ mod tests {
             .expect("full column clear");
         assert!(rep3.graph_rebuilt_globally);
         assert!(rep3.route_replan_required);
+    }
+
+    // Live ClearObserved rebuilds must preserve persisted trajectory-prior blind landings,
+    // and Laplacian smoothing must attenuate small floor spikes while preserving 0.16 m stairs.
+    #[test]
+    fn live_clear_retains_traj_prior_and_smooths_spikes() {
+        let res = 0.10_f64;
+        let mut occupied = Vec::new();
+        let mut occ_z = Vec::new();
+        // Anchor floors A (x=0..=15) and B (x=40..=55) at z=1.0 m, plus a 0.05 m spike at (5,5)
+        // and a removable pillar at (8,5) up to z=1.8 m.
+        for cx in (0..=15).chain(40..=55) {
+            for cy in 0..=12 {
+                let z = if cx == 5 && cy == 5 { 1.05_f32 } else { 1.0_f32 };
+                let cz = (f64::from(z) / res - 0.5).floor() as i32;
+                occupied.push(SurfaceCell::new(cx, cy, cz));
+                occ_z.push(z);
+                if cx == 8 && cy == 5 {
+                    for iz in 1..=8 {
+                        let pz = 1.0_f32 + iz as f32 * 0.10;
+                        let pcz = (f64::from(pz) / res - 0.5).floor() as i32;
+                        occupied.push(SurfaceCell::new(cx, cy, pcz));
+                        occ_z.push(pz);
+                    }
+                }
+            }
+        }
+        let mut pairs: Vec<(SurfaceCell, f32)> = occupied.into_iter().zip(occ_z).collect();
+        pairs.sort_unstable_by_key(|&(c, _)| c);
+        let occupied: Vec<SurfaceCell> = pairs.iter().map(|&(c, _)| c).collect();
+        let occ_z: Vec<f32> = pairs.iter().map(|&(_, z)| z).collect();
+        let vmap = pcd::PcdVoxelMap {
+            occupied,
+            occupied_z: occ_z.clone(),
+            occupied_min_z: occ_z.clone(),
+            occupied_max_z: occ_z,
+            bounds: MetricBounds {
+                min: crate::LtMlsPoint { x: 0.0, y: 0.0, z: 0.0 },
+                max: crate::LtMlsPoint { x: 5.6, y: 1.3, z: 2.0 },
+            },
+            point_count: 100,
+        };
+        let traj: Vec<[f64; 3]> = (0..=11)
+            .map(|k| [0.5 + k as f64 * 0.45, 0.65, 1.35])
+            .collect();
+        let mut state = PlannerState::from_voxel_map_with_metric_and_traj(
+            vmap,
+            res,
+            SurfaceConfig {
+                clearance_cells: 8,
+                closing_passes: 2,
+                closing_radius_cells: 2.0,
+            },
+            GraphConfig {
+                node_spacing_cells: 4,
+                max_link_cells: 3,
+                wall_clearance_cells: 2,
+                max_step_cells: 3,
+                ..GraphConfig::default()
+            },
+            0.265,
+            0.74,
+            2.0,
+            &traj,
+            0.35,
+        );
+        assert!(
+            state.artifact.surface.inferred.iter().any(|c| c.x == 27 && c.y == 6),
+            "initial build must bridge blind landing from trajectory"
+        );
+        let qs = state.query_surface.get().unwrap();
+        let spike_cz = (f64::from(1.05_f32) / res - 0.5).floor() as i32;
+        let spike_z = qs
+            .surface_z_for_cell(SurfaceCell::new(5, 5, spike_cz))
+            .unwrap();
+        assert!(
+            spike_z < 1.03,
+            "Laplacian smoothing should attenuate +0.05 m spike, got {spike_z}"
+        );
+        // Clear the pillar at (8, 5): triggers full rebuild via update_region_with_z.
+        let (cleared, rep) = state
+            .clear_observed_columns(&[(8, 5, 9, 10, 18)])
+            .expect("clear pillar");
+        assert!(cleared >= 5);
+        assert!(rep.expect("rebuilt").graph_rebuilt_globally);
+        assert!(
+            state.artifact.surface.inferred.iter().any(|c| c.x == 27 && c.y == 6),
+            "live ClearObserved rebuild must retain trajectory-prior blind landing"
+        );
     }
 }

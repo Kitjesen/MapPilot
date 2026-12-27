@@ -432,7 +432,13 @@ pub fn linearize_hybrid_point(
             + (sensor_cov_rm[base + 2] + target.covariance[base + 2]) * direction[2];
         quad += direction[r] * row_dot;
     }
-    let variance = weight * (quad + discretization_variance);
+    if !(weight > 0.0) || !weight.is_finite() {
+        return LinearizeResult::Rejected {
+            residual,
+            coincident: false,
+        };
+    }
+    let variance = (quad + discretization_variance) / weight.max(1.0e-6);
     if variance > 0.0 && variance.is_finite() {
         LinearizeResult::Valid {
             direction,
@@ -1081,5 +1087,47 @@ impl ScanMatchCache {
             &self.valid_inv_var,
             self.valid_row_count,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Smaller hybrid_point_weight must inflate variance and shrink information weight.
+    #[test]
+    fn hybrid_point_weight_scales_variance() {
+        let target = LtSlamHybridMapPoint {
+            position: [1.0, 2.0, 3.0],
+            covariance: [0.002, 0.0, 0.0, 0.0, 0.002, 0.0, 0.0, 0.0, 0.002],
+        };
+        let sensor_cov = [0.001, 0.0, 0.0, 0.0, 0.001, 0.0, 0.0, 0.0, 0.001];
+        let query = [1.0, 2.0, 3.1];
+        let disc_var = 0.01;
+        let prior_scale = 0.001;
+
+        let var_unit = match linearize_hybrid_point(query, &target, &sensor_cov, disc_var, 1.0) {
+            LinearizeResult::Valid { variance, .. } => variance,
+            other => panic!("expected valid unit-weight match, got {other:?}"),
+        };
+        let var_down = match linearize_hybrid_point(query, &target, &sensor_cov, disc_var, 0.05) {
+            LinearizeResult::Valid { variance, .. } => variance,
+            other => panic!("expected valid 0.05-weight match, got {other:?}"),
+        };
+        assert!(
+            (var_down - var_unit / 0.05).abs() < 1e-12,
+            "expected 20x larger variance at weight=0.05: unit={var_unit} down={var_down}"
+        );
+        let info_unit = scaled_plane_information(prior_scale, var_unit);
+        let info_down = scaled_plane_information(prior_scale, var_down);
+        assert!(
+            info_down < info_unit && (info_down / info_unit - 0.05).abs() < 1e-12,
+            "expected 20x smaller info weight: unit={info_unit} down={info_down}"
+        );
+
+        assert!(matches!(
+            linearize_hybrid_point(query, &target, &sensor_cov, disc_var, 0.0),
+            LinearizeResult::Rejected { coincident: false, .. }
+        ));
     }
 }

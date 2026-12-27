@@ -19,8 +19,8 @@ Environment=LINGTU_LIVOX_CONFIG_DIR=/opt/lingtu/config/livox
 Environment=LINGTU_DDS_DOMAIN_ID=0
 Environment=LINGTU_TIME_SYNC_WAIT_SECONDS=8
 ExecStartPre=-/bin/bash /opt/lingtu/current/scripts/deploy/thunder/wait_for_time_sync.sh
-EnvironmentFile=-/etc/lingtu/stack.env
 EnvironmentFile=-/run/lingtu/session.env
+EnvironmentFile=-/etc/lingtu/stack.env
 ExecStart=/bin/bash /opt/lingtu/current/scripts/deploy/thunder/run_livox_dds.sh
 Restart=on-failure
 RestartSec=2

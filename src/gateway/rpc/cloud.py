@@ -13,13 +13,18 @@ def watch(gateway, request, context, slots):
     if method is None:
         context.abort(grpc.StatusCode.INVALID_ARGUMENT, "Point-cloud kind must be MAP or SCAN")
     viewer = getattr(gateway, "_cloud_viewer", None)
-    if viewer is None:
+    subscribe = (
+        getattr(viewer, method, None)
+        if viewer is not None and getattr(viewer, "available", True) is not False
+        else None
+    )
+    if not callable(subscribe):
         context.abort(grpc.StatusCode.UNAVAILABLE, "Point-cloud viewer source is not configured")
     if not slots.acquire(blocking=False):
         context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, "SDK watch limit reached")
     subscription = None
     try:
-        subscription = getattr(viewer, method)()
+        subscription = subscribe()
         if not context.add_callback(subscription.close):
             return
         context.send_initial_metadata(())

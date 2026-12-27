@@ -2,10 +2,10 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
 
-use crate::adjacency::{self, AdjacencySpec, CsrAdjacency, MetricStep};
+use crate::adjacency::{self, CsrAdjacency, MetricStep};
 use crate::fast_grid::{fast_map_with_capacity, ColumnGrid, FastHashMap, OrderedF32};
 use crate::nodes;
-use crate::{Edge, GraphConfig, Node, RegionBounds, SurfaceCell, SurfaceGraph};
+use crate::{Edge, GraphConfig, Node, SurfaceCell, SurfaceGraph};
 
 pub(crate) struct BuiltGraphCache {
     pub(crate) cells: Vec<SurfaceCell>,
@@ -15,56 +15,14 @@ pub(crate) struct BuiltGraphCache {
     pub(crate) stair_exempt: Option<Vec<u8>>,
     pub(crate) surface_z: Option<Vec<f32>>,
     pub(crate) metric_step_limit_m: f32,
+    pub(crate) metric_wall_clearance_cells: f32,
     pub(crate) check_flat_metric: bool,
     pub(crate) resolution: f64,
 }
 
+#[cfg(test)]
 pub(crate) fn build_graph(cells: &[SurfaceCell], config: GraphConfig) -> SurfaceGraph {
     build_graph_with_cache(cells, config, &[]).0
-}
-
-pub(crate) struct LocalWallSeed<'a> {
-    pub(crate) prev_columns: &'a ColumnGrid<(i32, u32)>,
-    pub(crate) prev_wall: &'a [f32],
-    pub(crate) prev_overlay: &'a FastHashMap<SurfaceCell, f32>,
-    pub(crate) has_any_wall: bool,
-    pub(crate) dirty_phys: RegionBounds,
-    pub(crate) dirty_expanded: Vec<RegionBounds>,
-    pub(crate) shell_bounds: Vec<RegionBounds>,
-}
-
-#[allow(dead_code)]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_graph_with_wall_context(
-    cells: &[SurfaceCell],
-    config: GraphConfig,
-    forced_nodes: &[SurfaceCell],
-    wall_context_cells: Option<&[SurfaceCell]>,
-    occupied_clearance: Option<(&ColumnGrid<i32>, i32)>,
-    adj_spec: Option<&AdjacencySpec>,
-    wall_seed: Option<&LocalWallSeed<'_>>,
-    surface_z: Option<&[f32]>,
-    wall_context_z: Option<&[f32]>,
-    metric_step_limit_m: f32,
-    resolution: f64,
-) -> (SurfaceGraph, Vec<f32>) {
-    let (graph, cache) = build_graph_core(
-        cells.to_vec(),
-        surface_z.map(|z| z.to_vec()),
-        wall_context_z,
-        metric_step_limit_m,
-        resolution,
-        config,
-        forced_nodes,
-        wall_context_cells,
-        occupied_clearance,
-        None,
-        adj_spec,
-        wall_seed,
-        None,
-        None,
-    );
-    (graph, cache.wall)
 }
 
 pub(crate) fn build_graph_with_cache(
@@ -81,31 +39,12 @@ pub(crate) fn build_graph_with_cache_occupied(
     forced_nodes: &[SurfaceCell],
     occupied_clearance: Option<(&ColumnGrid<i32>, i32)>,
 ) -> (SurfaceGraph, BuiltGraphCache) {
-    build_graph_with_cache_occupied_metric(
+    build_graph_with_cache_occupied_metric_cols(
         cells,
         None,
         0.0,
+        0.0,
         0.20,
-        config,
-        forced_nodes,
-        occupied_clearance,
-    )
-}
-
-pub(crate) fn build_graph_with_cache_occupied_metric(
-    cells: Vec<SurfaceCell>,
-    surface_z: Option<Vec<f32>>,
-    metric_step_limit_m: f32,
-    resolution: f64,
-    config: GraphConfig,
-    forced_nodes: &[SurfaceCell],
-    occupied_clearance: Option<(&ColumnGrid<i32>, i32)>,
-) -> (SurfaceGraph, BuiltGraphCache) {
-    build_graph_with_cache_occupied_metric_cols(
-        cells,
-        surface_z,
-        metric_step_limit_m,
-        resolution,
         config,
         forced_nodes,
         occupied_clearance,
@@ -120,6 +59,7 @@ pub(crate) fn build_graph_with_cache_occupied_metric_cols(
     cells: Vec<SurfaceCell>,
     surface_z: Option<Vec<f32>>,
     metric_step_limit_m: f32,
+    metric_wall_clearance_cells: f32,
     resolution: f64,
     config: GraphConfig,
     forced_nodes: &[SurfaceCell],
@@ -131,16 +71,13 @@ pub(crate) fn build_graph_with_cache_occupied_metric_cols(
     build_graph_core(
         cells,
         surface_z,
-        None,
         metric_step_limit_m,
+        metric_wall_clearance_cells,
         resolution,
         config,
         forced_nodes,
-        None,
         occupied_clearance,
         metric_occ,
-        None,
-        None,
         precomputed_columns,
         precomputed_adjacency,
     )
@@ -150,16 +87,13 @@ pub(crate) fn build_graph_with_cache_occupied_metric_cols(
 fn build_graph_core(
     mut sorted: Vec<SurfaceCell>,
     mut surface_z: Option<Vec<f32>>,
-    wall_context_z: Option<&[f32]>,
     metric_step_limit_m: f32,
+    metric_wall_clearance_cells: f32,
     resolution: f64,
     config: GraphConfig,
     forced_nodes: &[SurfaceCell],
-    wall_context_cells: Option<&[SurfaceCell]>,
     occupied_clearance: Option<(&ColumnGrid<i32>, i32)>,
     metric_occ: Option<nodes::MetricOccClearance<'_>>,
-    adj_spec: Option<&AdjacencySpec>,
-    wall_seed: Option<&LocalWallSeed<'_>>,
     mut precomputed_columns: Option<Arc<ColumnGrid<(i32, u32)>>>,
     mut precomputed_adjacency: Option<CsrAdjacency>,
 ) -> (SurfaceGraph, BuiltGraphCache) {
@@ -188,6 +122,7 @@ fn build_graph_core(
                 stair_exempt: Some(Vec::new()),
                 surface_z: None,
                 metric_step_limit_m,
+                metric_wall_clearance_cells,
                 check_flat_metric,
                 resolution,
             },
@@ -208,128 +143,26 @@ fn build_graph_core(
     let local_adj_metric = surface_z
         .as_deref()
         .and_then(|sz| MetricStep::new(sz, metric_step_limit_m, resolution));
-    let build_adj = |c: &[SurfaceCell], cols: &ColumnGrid<(i32, u32)>, m: Option<MetricStep<'_>>| {
-        match adj_spec {
-            Some(spec) => adjacency::build_adjacency_with_spec_metric(c, cols, spec, m),
-            None => adjacency::build_adjacency_with_columns_metric(c, cols, config, m),
-        }
-    };
-    // When repairing a local window, compute adjacency + wall distances ONCE on
-    // the clearance-padded context, then project the induced subgraph onto `sorted`
-    // (valid because `graph_window` is a convex AABB, so every intermediate stencil
-    // cell between two `sorted` cells lies inside `sorted`).
-    let (adjacency, wall) = if let Some(ctx_cells) = wall_context_cells {
-        let ctx_owned;
-        let ctx_was_sorted = ctx_cells.windows(2).all(|w| w[0] < w[1]);
-        let ctx_sorted: &[SurfaceCell] = if ctx_was_sorted {
-            ctx_cells
-        } else {
-            ctx_owned = {
-                let mut v = ctx_cells.to_vec();
-                v.sort_unstable();
-                v.dedup();
-                v
-            };
-            &ctx_owned
-        };
-        let ctx_metric = if ctx_was_sorted && metric_step_limit_m > 0.0 {
-            wall_context_z
-                .filter(|sz| sz.len() == ctx_sorted.len())
-                .map(|sz| (sz, metric_step_limit_m))
-        } else {
-            None
-        };
-        let ctx_adj_metric = ctx_metric
-            .and_then(|(sz, lim)| MetricStep::new(sz, lim, resolution));
-        let ctx_columns = ColumnGrid::from_sorted_indexed(ctx_sorted);
-        if let Some(seed) = wall_seed {
-            let local_adj = build_adj(&sorted, &columns, local_adj_metric);
-            let local_wall = nodes::wall_distances_local_seeded(
-                &sorted,
-                &local_adj,
-                &ctx_columns,
-                step,
-                occupied_clearance,
-                ctx_metric,
-                seed,
-                resolution,
-            );
-            (local_adj, local_wall)
-        } else {
-            let ctx_adj = build_adj(ctx_sorted, &ctx_columns, ctx_adj_metric);
-            let ctx_wall = nodes::wall_distances_grid_with_occupied_metric(
-                ctx_sorted,
-                &ctx_adj,
-                &ctx_columns,
-                step,
-                occupied_clearance,
-                None,
-                ctx_metric,
-                resolution,
-            );
-            let mut ctx_to_local = vec![u32::MAX; ctx_sorted.len()];
-            let mut local_to_ctx = Vec::with_capacity(sorted.len());
-            let mut wall = Vec::with_capacity(sorted.len());
-            for (li, &c) in sorted.iter().enumerate() {
-                if let Some(ci) = ctx_columns.find_index(c) {
-                    ctx_to_local[ci] = li as u32;
-                    local_to_ctx.push(ci as u32);
-                    wall.push(ctx_wall[ci]);
-                } else {
-                    local_to_ctx.push(u32::MAX);
-                    wall.push(0.0);
-                }
-            }
-            let mut offsets = Vec::with_capacity(sorted.len() + 1);
-            let mut edges_out = Vec::with_capacity(sorted.len().saturating_mul(16));
-            offsets.push(0u32);
-            for &ci_u32 in &local_to_ctx {
-                if ci_u32 != u32::MAX {
-                    for &(nb_ctx, cost) in ctx_adj.neighbors(ci_u32 as usize) {
-                        let nb_local = ctx_to_local[nb_ctx as usize];
-                        if nb_local != u32::MAX {
-                            edges_out.push((nb_local, cost));
-                        }
-                    }
-                }
-                offsets.push(edges_out.len() as u32);
-            }
-            (CsrAdjacency::from_parts(offsets, edges_out), wall)
-        }
-    } else if let Some(seed) = wall_seed {
-        let local_adj = build_adj(&sorted, &columns, local_adj_metric);
-        let local_wall = nodes::wall_distances_local_seeded(
-            &sorted,
-            &local_adj,
-            &columns,
-            step,
-            occupied_clearance,
-            local_metric,
-            seed,
-            resolution,
-        );
-        (local_adj, local_wall)
-    } else {
-        let adjacency = precomputed_adjacency
-            .unwrap_or_else(|| build_adj(&sorted, &columns, local_adj_metric));
-        let wall = nodes::wall_distances_grid_with_occupied_metric(
-            &sorted,
-            &adjacency,
-            &columns,
-            step,
-            occupied_clearance,
-            metric_occ,
-            local_metric,
-            resolution,
-        );
-        (adjacency, wall)
-    };
-    let clearance = config.wall_clearance_cells.max(0) as f32;
+    let adjacency = precomputed_adjacency.unwrap_or_else(|| {
+        adjacency::build_adjacency_with_columns_metric(&sorted, &columns, config, local_adj_metric)
+    });
+    let wall = nodes::wall_distances_grid_with_occupied_metric(
+        &sorted,
+        &adjacency,
+        &columns,
+        step,
+        occupied_clearance,
+        metric_occ,
+        local_metric,
+        resolution,
+    );
+    let clearance = nodes::effective_wall_clearance(config, metric_wall_clearance_cells);
     let stair_exempt = nodes::compute_stair_exempt(
         &sorted,
         &columns,
         &wall,
         config,
+        metric_wall_clearance_cells,
         surface_z.as_deref(),
         metric_step_limit_m,
         resolution,
@@ -341,6 +174,7 @@ fn build_graph_core(
         &wall,
         &stair_exempt,
         config,
+        metric_wall_clearance_cells,
         forced_nodes,
     );
     let nodes: Vec<Node> = node_cells
@@ -366,13 +200,14 @@ fn build_graph_core(
                 stair_exempt: Some(stair_exempt),
                 surface_z,
                 metric_step_limit_m,
+                metric_wall_clearance_cells,
                 check_flat_metric,
                 resolution,
             },
         );
     }
 
-    let pen = PenaltyParams::new(config, surface_z.as_deref(), resolution);
+    let pen = PenaltyParams::new(config, clearance, surface_z.as_deref(), resolution);
 
     // Fast path when `node_spacing_cells <= 1`: every eligible allowed cell is itself
     // a node, so Voronoi ownership is identity (`distance == 0.0`). Because `node_cells`
@@ -417,8 +252,15 @@ fn build_graph_core(
                         {
                             continue;
                         }
-                        let cost =
-                            base + pen.eval(current, ca.z, next, sorted[next].z, wa.min(wall[next]));
+                        let cost = base
+                            + pen.eval(
+                                current,
+                                ca.z,
+                                next,
+                                sorted[next].z,
+                                wa.min(wall[next]),
+                                base,
+                            );
                         if b_u32 == last_b {
                             if let Some(prev) = local.last_mut() {
                                 if cost < prev.2 {
@@ -446,8 +288,15 @@ fn build_graph_core(
                         {
                             continue;
                         }
-                        let cost =
-                            base + pen.eval(current, ca.z, next, sorted[next].z, wa.min(wall[next]));
+                        let cost = base
+                            + pen.eval(
+                                current,
+                                ca.z,
+                                next,
+                                sorted[next].z,
+                                wa.min(wall[next]),
+                                base,
+                            );
                         extra.push((b_u32, a_u32, cost));
                     }
                 }
@@ -547,6 +396,7 @@ fn build_graph_core(
                 stair_exempt: Some(stair_exempt),
                 surface_z,
                 metric_step_limit_m,
+                metric_wall_clearance_cells,
                 check_flat_metric,
                 resolution,
             },
@@ -599,6 +449,7 @@ fn build_graph_core(
                         next,
                         sorted[next].z,
                         cur_wall.min(wall[next]),
+                        base,
                     );
                 let cost = cur_dist + crossing + distance[next];
                 if let Some(existing) = local.get(&key) {
@@ -727,6 +578,7 @@ fn build_graph_core(
             stair_exempt: Some(stair_exempt),
             surface_z,
             metric_step_limit_m,
+            metric_wall_clearance_cells,
             check_flat_metric,
             resolution,
         },
@@ -801,6 +653,7 @@ fn compute_voronoi(
                 next,
                 sorted[next].z,
                 cur_wall.min(wall[next]),
+                base,
             );
             let next_cost = cost + base + penalty;
             if !voronoi_better(
@@ -851,12 +704,33 @@ pub(crate) fn hop_clears_wall(
     let dx = b.x - a.x;
     let dy = b.y - a.y;
     let steps = dx.abs().max(dy.abs());
+    let z_lo = a.z.min(b.z);
+    let z_hi = a.z.max(b.z);
     if steps <= 1 {
+        // 1-cell diagonal corner guard: orthogonal corner cells lie up to 1/sqrt(2) (~0.71)
+        // cells closer to a 45-degree wall than the diagonal chord itself, so requiring
+        // `wall >= (clearance - 0.75).max(0.5)` blocks wall-corner grazing and 2-cell cracks
+        // without severing 45-degree corridors at exact robot_radius.
+        if dx != 0 && dy != 0 {
+            let corner_min = if clearance >= 1.0 {
+                (clearance - 0.75).max(0.5)
+            } else {
+                clearance
+            };
+            let corner_ok = |mx: i32, my: i32| {
+                columns.get(mx, my).is_some_and(|levels| {
+                    levels.iter().any(|&(z, idx)| {
+                        z >= z_lo
+                            && z <= z_hi
+                            && nodes::cell_allowed(idx as usize, wall, corner_min, stair_exempt)
+                    })
+                })
+            };
+            return corner_ok(a.x + dx, a.y) && corner_ok(a.x, a.y + dy);
+        }
         return true;
     }
     let dz = b.z - a.z;
-    let z_lo = a.z.min(b.z);
-    let z_hi = a.z.max(b.z);
     if steps == 2 {
         // Integer fast path for 2-cell hops (exact match to k=1..=3 of samples=4).
         let check_pt = |mx: i32, my: i32, z_mid: i32| -> bool {
@@ -916,12 +790,40 @@ pub(crate) fn hop_clears_wall(
     true
 }
 
+/// Minimum vertical delta (meters) treated as a real step rather than LiDAR floor jitter.
+pub(crate) const METRIC_STEP_NOISE_FLOOR_M: f32 = 0.05;
+
+/// Additive per-unit-length quadratic wall penalty shared by graph edge costs and chord smoothing.
+#[inline(always)]
+pub(crate) fn wall_penalty_per_unit(
+    wall: f32,
+    clearance: f32,
+    buffer: f32,
+    wall_weight: f32,
+) -> f32 {
+    // Arc-length normalized convex quadratic wall buffer & strong stair centering
+    // (`>= 2.0 * u^2`), eliminating diagonal arbitrage and railing hugging.
+    let eff_weight = if wall_weight > 0.0 {
+        wall_weight.max(2.0)
+    } else {
+        0.0
+    };
+    if clearance > 0.0 && wall < clearance {
+        let u = (clearance - wall) / clearance.max(1.0);
+        eff_weight + 3.0 * u * u
+    } else if buffer > 0.0 && wall < clearance + buffer && eff_weight > 0.0 {
+        let d = (1.0 - (wall - clearance).max(0.0) / buffer).clamp(0.0, 1.0);
+        eff_weight * d * d
+    } else {
+        0.0
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct PenaltyParams<'a> {
     step_weight: f32,
     clearance: f32,
     buffer: f32,
-    band_hi: f32,
     wall_weight: f32,
     surface_z: Option<&'a [f32]>,
     inv_res: f32,
@@ -929,8 +831,13 @@ pub(crate) struct PenaltyParams<'a> {
 
 impl<'a> PenaltyParams<'a> {
     #[inline(always)]
-    pub(crate) fn new(config: GraphConfig, surface_z: Option<&'a [f32]>, resolution: f64) -> Self {
-        let clearance = config.wall_clearance_cells.max(0) as f32;
+    pub(crate) fn new(
+        config: GraphConfig,
+        clearance: f32,
+        surface_z: Option<&'a [f32]>,
+        resolution: f64,
+    ) -> Self {
+        let clearance = clearance.max(0.0);
         let buffer = config.wall_buffer_cells.max(0) as f32;
         let inv_res = if resolution.is_finite() && resolution > 1e-6 {
             (1.0 / resolution) as f32
@@ -941,7 +848,6 @@ impl<'a> PenaltyParams<'a> {
             step_weight: config.step_penalty_weight.max(0.0),
             clearance,
             buffer,
-            band_hi: clearance + buffer,
             wall_weight: config.wall_buffer_weight.max(0.0),
             surface_z,
             inv_res,
@@ -949,12 +855,19 @@ impl<'a> PenaltyParams<'a> {
     }
 
     #[inline(always)]
-    pub(crate) fn eval(self, idx_a: usize, za: i32, idx_b: usize, zb: i32, wall: f32) -> f32 {
+    pub(crate) fn eval(
+        self,
+        idx_a: usize,
+        za: i32,
+        idx_b: usize,
+        zb: i32,
+        wall: f32,
+        base: f32,
+    ) -> f32 {
         let step = if self.step_weight > 0.0 {
             if let Some(zs) = self.surface_z {
                 let dz_m = (zs[idx_b] - zs[idx_a]).abs();
-                // Ignore sub-4 cm LiDAR noise across 0.20 m Z voxel boundaries.
-                if dz_m >= 0.04 {
+                if dz_m >= METRIC_STEP_NOISE_FLOOR_M {
                     dz_m * self.inv_res * self.step_weight
                 } else {
                     0.0
@@ -967,15 +880,8 @@ impl<'a> PenaltyParams<'a> {
         } else {
             0.0
         };
-        let wall_cost = if self.clearance > 0.0 && wall < self.clearance {
-            // Soft quadratic boundary repulsion on narrow stair/ramp cells (TGS lambda_b=3.0).
-            let u = (self.clearance - wall) / self.clearance.max(1.0);
-            self.wall_weight + 3.0 * u * u
-        } else if self.buffer > 0.0 && wall < self.band_hi && self.wall_weight > 0.0 {
-            (1.0 - (wall - self.clearance).max(0.0) / self.buffer).max(0.0) * self.wall_weight
-        } else {
-            0.0
-        };
+        let wall_cost =
+            wall_penalty_per_unit(wall, self.clearance, self.buffer, self.wall_weight) * base;
         step + wall_cost
     }
 }
@@ -1011,7 +917,7 @@ mod tests {
                 edges: vec![Edge {
                     a: 0,
                     b: 1,
-                    cost: 2.0_f32.sqrt() + step_weight + wall_weight,
+                    cost: 2.0_f32.sqrt() + (step_weight + wall_weight * 2.0_f32.sqrt()),
                     corridor_offset: 0,
                     corridor_len: 2,
                 }],
@@ -1165,7 +1071,7 @@ mod tests {
             .filter(|n| n.cell.x < 258)
             .map(|n| cache.columns.find_index(n.cell).unwrap())
             .collect();
-        let pen = PenaltyParams::new(config, None, 0.20);
+        let pen = PenaltyParams::new(config, 0.0, None, 0.20);
         let (owner, distance, predecessor, is_source) = compute_voronoi(
             &cache.cells,
             &cache.columns,

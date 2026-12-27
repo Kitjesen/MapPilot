@@ -41,6 +41,11 @@ struct StampedDepth {
     depth_m: Vec<f32>,
 }
 
+struct StampedLidar {
+    ts_ns: i64,
+    xyz: Vec<[f32; 3]>,
+}
+
 pub struct SensorSynchronizer {
     camera_to_body: RigidTransform,
     u16_depth_scale_fallback: f64,
@@ -52,7 +57,7 @@ pub struct SensorSynchronizer {
     depths: VecDeque<StampedDepth>,
     odoms: VecDeque<StampedOdom>,
     map_odoms: VecDeque<StampedTf>,
-    lidar_xyz: Vec<[f32; 3]>,
+    lidar: Option<StampedLidar>,
 }
 
 impl SensorSynchronizer {
@@ -80,7 +85,7 @@ impl SensorSynchronizer {
             depths: VecDeque::with_capacity(MAX_DEPTH_FRAMES),
             odoms: VecDeque::with_capacity(MAX_ODOM_FRAMES),
             map_odoms: VecDeque::with_capacity(MAX_TF_FRAMES),
-            lidar_xyz: Vec::new(),
+            lidar: None,
         }
     }
 
@@ -154,7 +159,10 @@ impl SensorSynchronizer {
             let stride = (pts.len() / MAX_LIDAR_POINTS).max(1);
             pts = pts.into_iter().step_by(stride).take(MAX_LIDAR_POINTS).collect();
         }
-        self.lidar_xyz = pts;
+        self.lidar = Some(StampedLidar {
+            ts_ns: stamp_ns(&cloud.header.stamp),
+            xyz: pts,
+        });
     }
 
     pub fn push_color(&mut self, img: &msg::Image) -> Option<SyncedFrame> {
@@ -244,6 +252,19 @@ impl SensorSynchronizer {
         let map_from_camera = map_from_body.compose(&self.camera_to_body);
         self.colors.retain(|c| c.ts_ns > color.ts_ns);
 
+        // Expire paused LiDAR clouds using the same age bound as odometry so stale
+        // points are never re-projected onto fresh RGB-D masks.
+        let lidar_ground_xyz = match self.lidar.as_ref() {
+            Some(lidar) if lidar.ts_ns.abs_diff(color.ts_ns) <= self.max_odom_age_ns as u64 => {
+                lidar.xyz.clone()
+            }
+            Some(lidar) if color.ts_ns.saturating_sub(lidar.ts_ns) > self.max_odom_age_ns => {
+                self.lidar = None;
+                Vec::new()
+            }
+            _ => Vec::new(),
+        };
+
         Some(SyncedFrame {
             rgb: color.rgb,
             depth_m: depth.depth_m,
@@ -251,7 +272,7 @@ impl SensorSynchronizer {
             map_from_camera,
             body_z,
             stamp_ns: color.ts_ns,
-            lidar_ground_xyz: self.lidar_xyz.clone(),
+            lidar_ground_xyz,
         })
     }
 }
@@ -398,4 +419,115 @@ fn decode_cloud_xyz(cloud: &msg::PointCloud2) -> Option<Vec<[f32; 3]>> {
         }
     }
     Some(pts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_sync() -> SensorSynchronizer {
+        let cam_to_body = RigidTransform {
+            rot: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            trans: [0.0, 0.0, 0.0],
+        };
+        let mut sync = SensorSynchronizer::new(cam_to_body, 0.001, 0.15, 0.50, 2.0);
+        let mut info = msg::CameraInfo::default();
+        info.width = 2;
+        info.height = 2;
+        info.k[0] = 100.0;
+        info.k[2] = 1.0;
+        info.k[4] = 100.0;
+        info.k[5] = 1.0;
+        info.depth_scale = 0.001;
+        sync.push_camera_info(&info);
+        sync
+    }
+
+    fn mk_odom(sec: i32, nanosec: u32) -> msg::Odometry {
+        let mut odom = msg::Odometry::default();
+        odom.header.stamp = msg::Time { sec, nanosec };
+        odom.header.frame_id = "map".to_owned();
+        odom.pose.pose.orientation.w = 1.0;
+        odom
+    }
+
+    fn mk_depth(sec: i32, nanosec: u32) -> msg::Image {
+        let mut img = msg::Image::default();
+        img.header.stamp = msg::Time { sec, nanosec };
+        img.width = 2;
+        img.height = 2;
+        img.encoding = "16uc1".to_owned();
+        img.data = vec![0u8; 8];
+        img
+    }
+
+    fn mk_color(sec: i32, nanosec: u32) -> msg::Image {
+        let mut img = msg::Image::default();
+        img.header.stamp = msg::Time { sec, nanosec };
+        img.width = 2;
+        img.height = 2;
+        img.encoding = "rgb8".to_owned();
+        img.data = vec![128u8; 12];
+        img
+    }
+
+    fn mk_cloud(sec: i32, nanosec: u32, pt: [f32; 3]) -> msg::PointCloud2 {
+        let mut data = Vec::with_capacity(12);
+        for v in pt {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut cloud = msg::PointCloud2::default();
+        cloud.header.stamp = msg::Time { sec, nanosec };
+        cloud.height = 1;
+        cloud.width = 1;
+        cloud.point_step = 12;
+        cloud.fields = vec![
+            msg::PointField {
+                name: "x".to_owned(),
+                offset: 0,
+                datatype: 7,
+                count: 1,
+            },
+            msg::PointField {
+                name: "y".to_owned(),
+                offset: 4,
+                datatype: 7,
+                count: 1,
+            },
+            msg::PointField {
+                name: "z".to_owned(),
+                offset: 8,
+                datatype: 7,
+                count: 1,
+            },
+        ];
+        cloud.data = data;
+        cloud
+    }
+
+    // Fresh and zero-stamp LiDAR attaches cleanly, while paused LiDAR expires after max_odom_age.
+    #[test]
+    fn lidar_cloud_expires_when_stale() {
+        let mut sync = mk_sync();
+        sync.push_lidar_cloud(&mk_cloud(0, 0, [1.0, 0.0, 0.1]));
+        sync.push_odometry(&mk_odom(0, 0));
+        sync.push_depth(&mk_depth(0, 0));
+        let zero_frame = sync.push_color(&mk_color(0, 0)).expect("zero-stamp sync");
+        assert_eq!(zero_frame.lidar_ground_xyz, vec![[1.0, 0.0, 0.1]]);
+
+        sync.push_lidar_cloud(&mk_cloud(10, 0, [2.0, 0.0, 0.1]));
+        sync.push_odometry(&mk_odom(10, 200_000_000));
+        sync.push_depth(&mk_depth(10, 200_000_000));
+        let fresh = sync
+            .push_color(&mk_color(10, 200_000_000))
+            .expect("fresh lidar sync");
+        assert_eq!(fresh.lidar_ground_xyz, vec![[2.0, 0.0, 0.1]]);
+
+        // LiDAR pauses at t=10s while RGB-D + odom advance to t=11s (> 0.50s max age).
+        sync.push_odometry(&mk_odom(11, 0));
+        sync.push_depth(&mk_depth(11, 0));
+        let stale = sync.push_color(&mk_color(11, 0)).expect("stale lidar sync");
+        assert!(stale.lidar_ground_xyz.is_empty());
+        assert!(sync.lidar.is_none());
+    }
 }

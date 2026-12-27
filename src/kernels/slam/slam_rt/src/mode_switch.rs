@@ -130,7 +130,7 @@ mod tests {
     use super::*;
     use crate::manual_relocalization::{RelocalizationRequestIdentity, CANCELLED_BY_MODE_SWITCH};
     use crate::types::{
-        GnssSample, ImuSample, LidarFrame, OdomSample, Pose3d, RelocalizationSearch, SlamConfig,
+        ImuSample, LidarFrame, OdomSample, Pose3d, RelocalizationSearch, SlamConfig,
         SlamOutputs,
     };
 
@@ -213,9 +213,6 @@ mod tests {
             Status::ok_default()
         }
         fn feed_lidar(&mut self, _: &LidarFrame) -> Status {
-            Status::ok_default()
-        }
-        fn feed_gnss(&mut self, _: &GnssSample) -> Status {
             Status::ok_default()
         }
         fn feed_visual_odom(&mut self, _: &OdomSample) -> Status {

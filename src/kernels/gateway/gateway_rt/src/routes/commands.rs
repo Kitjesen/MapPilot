@@ -275,6 +275,7 @@ async fn handle_teleop_ws(
     let claim_ttl_ms = (state.config.teleop_deadman_ms.max(500) * 3).min(5000) as u32;
 
     state.inc_ws_connections();
+    let init_authority_epoch = state.telemetry.read().teleop.authority_epoch;
     let init_backend = Arc::clone(&state.backend);
     let init_source = source_id.clone();
     let init_claim = tokio::task::spawn_blocking(move || {
@@ -294,6 +295,7 @@ async fn handle_teleop_ws(
         Ok(Err(err)) => (false, Some(err)),
         Err(err) => (false, Some(format!("claim_task_error: {err}"))),
     };
+    let mut observed_authority_epoch = init_authority_epoch;
     {
         let mut tel = state.telemetry.write();
         tel.teleop.active_sessions += 1;
@@ -500,10 +502,6 @@ async fn handle_teleop_ws(
                                     continue;
                                 }
 
-                                let speed_scale = state.telemetry.read().safety.speed_scale.clamp(0.1, 2.0);
-                                let scaled_vx = vx * speed_scale;
-                                let scaled_vy = vy * speed_scale;
-                                let scaled_wz = wz * speed_scale;
                                 let deadman = val.get("deadman").and_then(Value::as_bool).unwrap_or(true);
                                 let manual_mode = val.get("manual_mode").and_then(Value::as_bool).unwrap_or(false);
 
@@ -518,6 +516,8 @@ async fn handle_teleop_ws(
                                 }
 
                                 if state.is_estop_latched() {
+                                    has_navd_claim = false;
+                                    cleanup.claimed = false;
                                     motion_active = false;
                                     cleanup.seq = cleanup.seq.saturating_add(1);
                                     let _ = state.backend.send_operator_sample(
@@ -541,14 +541,31 @@ async fn handle_teleop_ws(
                                 }
 
                                 let (out_vx, out_vy, out_wz) = if deadman {
-                                    (scaled_vx, scaled_vy, scaled_wz)
+                                    (vx, vy, wz)
                                 } else {
                                     (0.0, 0.0, 0.0)
                                 };
 
-                                // Re-claim only if initial CLAIM failed or the session sat idle past
-                                // navd's lease TTL; active samples auto-extend the lease in navd.
+                                // Invalidate local claim cache whenever estop/stop/mode/posture or
+                                // another operator changed navd's authority holder.
+                                let (cur_authority_epoch, holder_mismatch) = {
+                                    let tel = state.telemetry.read();
+                                    let mismatch = tel
+                                        .teleop
+                                        .active_source_id
+                                        .as_deref()
+                                        .is_some_and(|id| id != source_id.as_str());
+                                    (tel.teleop.authority_epoch, mismatch)
+                                };
+                                if cur_authority_epoch != observed_authority_epoch || holder_mismatch {
+                                    has_navd_claim = false;
+                                    cleanup.claimed = false;
+                                }
+
+                                // Re-claim only if initial CLAIM failed, authority was invalidated,
+                                // or the session sat idle past navd's lease TTL.
                                 if !has_navd_claim || Instant::now() >= lease_expires_at {
+                                    let claim_epoch = state.telemetry.read().teleop.authority_epoch;
                                     cleanup.seq = cleanup.seq.saturating_add(1);
                                     let claim_seq = cleanup.seq;
                                     let claim_backend = Arc::clone(&state.backend);
@@ -568,6 +585,7 @@ async fn handle_teleop_ws(
                                         Ok(Ok(outcome)) if outcome.accepted => {
                                             has_navd_claim = true;
                                             cleanup.claimed = true;
+                                            observed_authority_epoch = claim_epoch;
                                             lease_expires_at = Instant::now()
                                                 + Duration::from_millis(claim_ttl_ms as u64);
                                         }
@@ -757,8 +775,9 @@ pub async fn post_command_motion(
     let epoch = state.http_motion_epoch;
     let claim_seq = state
         .http_motion_seq
-        .fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+        .fetch_add(3, std::sync::atomic::Ordering::Relaxed);
     let sample_seq = claim_seq.saturating_add(1);
+    let release_seq = claim_seq.saturating_add(2);
     let res = tokio::task::spawn_blocking(move || {
         let claim = backend.send_operator_control(
             "gateway-http-motion",
@@ -782,6 +801,16 @@ pub async fn post_command_motion(
             manual,
             500,
         )?;
+        if !is_nonzero {
+            let _ = backend.send_operator_control(
+                "gateway-http-motion",
+                epoch,
+                release_seq,
+                enums::OperatorMotionAction::RELEASE,
+                0,
+                "http motion zero stop",
+            );
+        }
         Ok::<_, String>(None)
     })
     .await;
@@ -790,7 +819,12 @@ pub async fn post_command_motion(
         Ok(Ok(None)) => {
             {
                 let mut tel = state.telemetry.write();
-                tel.teleop.active_source_id = Some("gateway-http-motion".to_owned());
+                tel.teleop.authority_epoch = tel.teleop.authority_epoch.wrapping_add(1);
+                tel.teleop.active_source_id = if is_nonzero {
+                    Some("gateway-http-motion".to_owned())
+                } else {
+                    None
+                };
                 tel.teleop.last_vx = vx;
                 tel.teleop.last_vy = vy;
                 tel.teleop.last_wz = wz;
@@ -934,6 +968,7 @@ async fn dispatch_posture_action(
     let reason_owned = reason.unwrap_or(&norm).to_owned();
     let res = tokio::task::spawn_blocking(move || backend.send_nav_simple(kind, "", &reason_owned))
         .await;
+    state.invalidate_teleop_claims();
 
     match res {
         Ok(Ok(outcome)) if outcome.accepted => {
@@ -1052,9 +1087,7 @@ pub async fn post_command_speed(
             {
                 let mut tel = state.telemetry.write();
                 tel.safety.speed_limit_mps = max_speed;
-                if let Some(s) = req.scale {
-                    tel.safety.speed_scale = s.clamp(0.1, 2.0);
-                }
+                tel.safety.speed_scale = req.scale.map_or(1.0, |s| s.clamp(0.1, 2.0));
             }
             state.emit_event("safety", state.safety_json());
             json_response(

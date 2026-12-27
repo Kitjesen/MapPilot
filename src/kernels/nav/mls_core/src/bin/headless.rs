@@ -888,14 +888,12 @@ fn format_success(
     write_json_str(&mut out, result.rust_failure_stage);
     let _ = write!(
         out,
-        ",\"rust_failure_segment\":{},\"rust_failure_cell\":[{},{},{}],\"rust_query_failures\":{},\"rust_geometry_rejections\":{},\"rust_other_failures\":{},\"goal_error_m\":",
+        ",\"rust_failure_segment\":{},\"rust_failure_cell\":[{},{},{}],\"rust_query_failures\":{},\"goal_error_m\":",
         result.meta.failure_segment,
         result.meta.failure_cell.x,
         result.meta.failure_cell.y,
         result.meta.failure_cell.z,
         result.rust_query_failures,
-        result.rust_geometry_rejections,
-        result.rust_other_failures,
     );
     write_json_f64(&mut out, result.goal_error_m);
     out.push_str(",\"goal_xy_error_m\":");

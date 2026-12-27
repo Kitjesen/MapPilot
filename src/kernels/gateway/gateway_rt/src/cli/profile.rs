@@ -306,10 +306,17 @@ fn add_driver_env(robot_yaml: &Value, env: &mut BTreeMap<String, String>) -> Res
     env.insert("LINGTU_DRIVER_TILT_LIMIT_DEG".into(), fmt_num(get_f64(safety, "tilt_limit_deg", None)?));
     env.insert("LINGTU_DRIVER_POLL_HZ".into(), fmt_num(control_hz));
     env.insert("LINGTU_DRIVER_RECONNECT_MS".into(), fmt_num(reconnect_s * 1000.0));
-    env.insert("LINGTU_DRIVER_TLS_CA_FILE".into(), get_str(driver, "tls_ca_file", "").into());
-    env.insert("LINGTU_DRIVER_TLS_CERT_FILE".into(), get_str(driver, "tls_cert_file", "").into());
-    env.insert("LINGTU_DRIVER_TLS_KEY_FILE".into(), get_str(driver, "tls_key_file", "").into());
-    env.insert("LINGTU_DRIVER_TLS_SERVER_NAME".into(), get_str(driver, "tls_server_name", "").into());
+    for (field, key) in [
+        ("tls_ca_file", "LINGTU_DRIVER_TLS_CA_FILE"),
+        ("tls_cert_file", "LINGTU_DRIVER_TLS_CERT_FILE"),
+        ("tls_key_file", "LINGTU_DRIVER_TLS_KEY_FILE"),
+        ("tls_server_name", "LINGTU_DRIVER_TLS_SERVER_NAME"),
+    ] {
+        let val = get_str(driver, field, "");
+        if !val.is_empty() {
+            env.insert(key.into(), val.into());
+        }
+    }
     env.insert("LINGTU_DRIVER_STAIRS_UP_PROFILE".into(), get_str(driver, "stairs_up_profile", "").into());
     env.insert("LINGTU_DRIVER_STAIRS_DOWN_PROFILE".into(), get_str(driver, "stairs_down_profile", "").into());
     if backend == "go2" {
@@ -1028,6 +1035,15 @@ mod tests {
         assert_eq!(env_t["LINGTU_DRIVER_BACKEND"], "doso");
         assert_eq!(env_t["LINGTU_WEBRTC_URL"], "");
         assert!(!env_t.contains_key("LINGTU_CAMERA_DRIVER"));
+        for key in [
+            "LINGTU_DRIVER_TLS_CA_FILE",
+            "LINGTU_DRIVER_TLS_CERT_FILE",
+            "LINGTU_DRIVER_TLS_KEY_FILE",
+            "LINGTU_DRIVER_TLS_SERVER_NAME",
+        ] {
+            assert!(!env_t.contains_key(key), "empty optional TLS key {key} must not be emitted");
+            assert!(!env_g.contains_key(key), "empty optional TLS key {key} must not be emitted");
+        }
 
         let (_, env_s) = compile_profile(&repo(), "doso/thunder_v4", "semantic").expect("compile thunder semantic");
         assert_eq!(env_s["LINGTU_CAMERA_DRIVER"], "orbbec_native");

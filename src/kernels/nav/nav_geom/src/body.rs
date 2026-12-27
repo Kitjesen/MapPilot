@@ -349,6 +349,66 @@ impl NavTerrain {
         self.resolution_m
     }
 
+    /// Returns true if `occupied` voxel has observed sub-voxel hit bounds and none match `hits`.
+    pub fn hit_bounds_clear_by(
+        &self,
+        occupied: &LtNavAabb,
+        mut hits: impl FnMut(&LtNavAabb) -> bool,
+    ) -> bool {
+        if self.hit_buckets.is_empty() {
+            return false;
+        }
+        // Reconstructing the inclusive lower face from a rolling grid's origin and
+        // cell center can round it above a hit already assigned to this bucket.
+        let eps = self.resolution_m * 1e-9;
+        let min_x = occupied.center.x - occupied.half_size.x - eps;
+        let min_y = occupied.center.y - occupied.half_size.y - eps;
+        let min_z = occupied.center.z - occupied.half_size.z - eps;
+        let max_x = occupied.center.x + occupied.half_size.x;
+        let max_y = occupied.center.y + occupied.half_size.y;
+        let max_z = occupied.center.z + occupied.half_size.z;
+        let c0 = self.hit_cell(LtNavVec3 {
+            x: (occupied.center.x - occupied.half_size.x + eps).min(occupied.center.x),
+            y: (occupied.center.y - occupied.half_size.y + eps).min(occupied.center.y),
+            z: (occupied.center.z - occupied.half_size.z + eps).min(occupied.center.z),
+        });
+        let c1 = self.hit_cell(LtNavVec3 {
+            x: (max_x - eps).max(occupied.center.x),
+            y: (max_y - eps).max(occupied.center.y),
+            z: (max_z - eps).max(occupied.center.z),
+        });
+        let mut observed = false;
+        for cx in c0.x..=c1.x {
+            for cy in c0.y..=c1.y {
+                for cz in c0.z..=c1.z {
+                    let key = TerrainCell { x: cx, y: cy, z: cz };
+                    let idx = self.hit_buckets.partition_point(|b| b.key < key);
+                    if idx >= self.hit_buckets.len() || self.hit_buckets[idx].key != key {
+                        continue;
+                    }
+                    let bucket = self.hit_buckets[idx];
+                    for i in (bucket.begin as usize)..(bucket.end as usize) {
+                        let sample = &self.samples[self.hit_indices[i] as usize];
+                        if sample.center.x < min_x
+                            || sample.center.x >= max_x
+                            || sample.center.y < min_y
+                            || sample.center.y >= max_y
+                            || sample.center.z < min_z
+                            || sample.center.z >= max_z
+                        {
+                            continue;
+                        }
+                        observed = true;
+                        if hits(sample) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        observed
+    }
+
     /// Returns true if `occupied` voxel has observed sub-voxel hit bounds and none intersect `obb`.
     pub fn hit_bounds_clear_obb(
         &self,
@@ -359,42 +419,7 @@ impl NavTerrain {
         pad: f64,
         occupied: &LtNavAabb,
     ) -> bool {
-        if self.hit_buckets.is_empty() {
-            return false;
-        }
-        let key = self.hit_cell(occupied.center);
-        let idx = self.hit_buckets.partition_point(|b| b.key < key);
-        if idx >= self.hit_buckets.len() || self.hit_buckets[idx].key != key {
-            return false;
-        }
-        let bucket = self.hit_buckets[idx];
-        // Reconstructing the inclusive lower face from a rolling grid's origin and
-        // cell center can round it above a hit already assigned to this bucket.
-        let eps = self.resolution_m * 1e-9;
-        let min_x = occupied.center.x - occupied.half_size.x - eps;
-        let min_y = occupied.center.y - occupied.half_size.y - eps;
-        let min_z = occupied.center.z - occupied.half_size.z - eps;
-        let max_x = occupied.center.x + occupied.half_size.x;
-        let max_y = occupied.center.y + occupied.half_size.y;
-        let max_z = occupied.center.z + occupied.half_size.z;
-        let mut observed = false;
-        for i in (bucket.begin as usize)..(bucket.end as usize) {
-            let sample = &self.samples[self.hit_indices[i] as usize];
-            if sample.center.x < min_x
-                || sample.center.x >= max_x
-                || sample.center.y < min_y
-                || sample.center.y >= max_y
-                || sample.center.z < min_z
-                || sample.center.z >= max_z
-            {
-                continue;
-            }
-            observed = true;
-            if obb.intersects_aabb(pos, cos, sin, pad, sample) {
-                return false;
-            }
-        }
-        observed
+        self.hit_bounds_clear_by(occupied, |sample| obb.intersects_aabb(pos, cos, sin, pad, sample))
     }
 }
 

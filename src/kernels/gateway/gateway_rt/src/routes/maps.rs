@@ -30,6 +30,7 @@ use crate::http_util::{
     parse_query_map, run_blocking_result, unix_now_s, HttpErr, JsonBody, OptionalJsonBody,
 };
 use crate::mode_controller::{is_safe_map_name, slam_load_timeout_s};
+use crate::routes::navigation::resolve_goal_z_for_map_async;
 use crate::state::{
     encode_pcld_v2_bytes, env_nonempty, mapd_query_timeout_ms, GatewayState, MapActivationOp,
     MapPreviewCacheEntry, MapPreviewCacheKey, MapPreviewLruCache, RuntimeBackend,
@@ -71,6 +72,8 @@ pub struct LoadMapRequest {
     pub name: String,
     #[serde(default)]
     pub relocalize: Option<bool>,
+    #[serde(default, alias = "client")]
+    pub client_id: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -981,9 +984,16 @@ fn rollback_loaded_map(
 
 pub async fn post_load_map(
     State(state): State<Arc<GatewayState>>,
-    _headers: HeaderMap,
+    headers: HeaderMap,
     JsonBody(req): JsonBody<LoadMapRequest>,
 ) -> Response {
+    let reloc = req.relocalize.unwrap_or(false);
+    if reloc {
+        let caller = caller_client_id(req.client_id.as_deref(), &headers);
+        if let Err(resp) = state.check_motion_gate(caller, "load and relocalize map") {
+            return resp;
+        }
+    }
     if let Err(resp) = ensure_no_save_map_job(&state, "load").await {
         return resp;
     }
@@ -1002,7 +1012,6 @@ pub async fn post_load_map(
 
     let backend = Arc::clone(&state.backend);
     let name_owned = name.to_owned();
-    let reloc = req.relocalize.unwrap_or(false);
     let _transition_guard = if reloc {
         match state.mode_controller.try_lock_transition() {
             Ok(g) => Some(g),
@@ -1178,6 +1187,8 @@ pub async fn post_load_map(
         tel.localization.map_name = Some(name.to_owned());
         if reloc {
             tel.nav.map_id = name.to_owned();
+            tel.safety.speed_scale = 1.0;
+            tel.teleop.authority_epoch = tel.teleop.authority_epoch.wrapping_add(1);
         }
     }
     state.emit_event("maps_changed", json!({"action": "load", "name": name}));
@@ -2895,7 +2906,7 @@ pub struct ValidatePlanRequest {
     pub x: f64,
     pub y: f64,
     #[serde(default)]
-    pub z: f64,
+    pub z: Option<f64>,
     #[serde(default)]
     pub acceptance_radius_m: Option<f64>,
     #[serde(default)]
@@ -2911,7 +2922,10 @@ pub async fn post_validate_plan(
     if let Err(resp) = map_dir_checked(&state, &map_name) {
         return resp;
     }
-    if !req.x.is_finite() || !req.y.is_finite() || !req.z.is_finite() {
+    if !req.x.is_finite()
+        || !req.y.is_finite()
+        || req.z.is_some_and(|v| !v.is_finite())
+    {
         return error_response(
             StatusCode::BAD_REQUEST,
             "invalid_plan_request",
@@ -2944,10 +2958,14 @@ pub async fn post_validate_plan(
         );
     }
 
+    let z = match resolve_goal_z_for_map_async(&state, Some(&map_name), req.x, req.y, req.z).await {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
     let backend = Arc::clone(&state.backend);
     let radius = req.acceptance_radius_m.unwrap_or(0.5);
     let timeout_s = req.timeout_s.unwrap_or(3.0).clamp(0.2, 15.0);
-    let (x, y, z) = (req.x, req.y, req.z);
+    let (x, y) = (req.x, req.y);
     let res = tokio::task::spawn_blocking(move || {
         backend.send_plan_preview(x, y, z, radius, timeout_s)
     })
@@ -5073,6 +5091,7 @@ mod tests {
             JsonBody(LoadMapRequest {
                 name: "demo_map".to_owned(),
                 relocalize: Some(true),
+                client_id: None,
             }),
         )
         .await;
@@ -5286,6 +5305,68 @@ mod tests {
                 assert_eq!(resolved, fs::canonicalize(&usb_pcd).unwrap());
             }
         }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    // post_load_map with relocalize=true must enforce control lease and clear E-stop.
+    #[tokio::test]
+    async fn load_map_relocalize_checks_lease_and_estop() {
+        use http_body_util::BodyExt as _;
+
+        let base = std::env::temp_dir().join(format!(
+            "lingtu_gw_load_gate_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let map_dir = base.join("maps/site_a");
+        fs::create_dir_all(&map_dir).unwrap();
+        fs::write(map_dir.join("map.pcd"), b"PCD").unwrap();
+
+        let mock = crate::zenoh_bridge::OfflineMockBackend::new();
+        mock.set_stop_confirmed(true);
+        let mut cfg = crate::state::GatewayConfig::default();
+        cfg.no_zenoh = true;
+        cfg.maps_dir = base.join("maps");
+        let state = GatewayState::new(cfg, mock);
+
+        *state.control_lease.write() = Some(crate::state::ControlLease {
+            lease_id: "lease-1".to_owned(),
+            holder: "op-a".to_owned(),
+            expires_at: std::time::Instant::now() + Duration::from_secs(30),
+            ttl_ms: 30_000,
+        });
+
+        let call = |body: Value| {
+            let st = Arc::clone(&state);
+            async move {
+                let req: LoadMapRequest = serde_json::from_value(body).unwrap();
+                let resp = post_load_map(State(st), HeaderMap::new(), JsonBody(req)).await;
+                let status = resp.status();
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                let json: Value = serde_json::from_slice(&bytes).unwrap();
+                (status, json)
+            }
+        };
+
+        // Non-holder rejected with 403 control_lease on relocalize=true.
+        let (st, err) = call(json!({"name": "site_a", "relocalize": true, "client_id": "op-b"})).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(err["error"], "control_lease");
+
+        // Latched E-stop rejected with 409 estop_latched even for lease holder.
+        state.telemetry.write().safety.estop_latched = true;
+        let (st, err) = call(json!({"name": "site_a", "relocalize": true, "client_id": "op-a"})).await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert_eq!(err["error"], "estop_latched");
+
+        // Read-only relocalize=false staging stays unblocked, and clearing E-stop allows holder.
+        let (st, _) = call(json!({"name": "site_a", "relocalize": false})).await;
+        assert_eq!(st, StatusCode::OK);
+
+        state.telemetry.write().safety.estop_latched = false;
+        let (st, ok) = call(json!({"name": "site_a", "relocalize": true, "client_id": "op-a"})).await;
+        assert_eq!(st, StatusCode::OK, "body={ok}");
+        assert_eq!(ok["active_map"], "site_a");
+
         let _ = fs::remove_dir_all(&base);
     }
 }

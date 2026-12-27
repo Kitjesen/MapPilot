@@ -35,6 +35,8 @@ class _NullBlackBox:
 class _NullCloudViewer:
     """No-op cloud viewer stub; pure-Rust lingtu_gateway owns PCLD cloud/scan streaming."""
 
+    available = False
+
     def cache_point_count(self) -> int:
         return 0
 
@@ -154,23 +156,6 @@ def init_runtime_status_state(
     gw._brainstem_health_refreshing = False
     gw._brainstem_health_refresh_thread = None
     gw._brainstem_health_cache_ttl_s = brainstem_health_cache_ttl_s
-
-
-def init_drift_watchdog_state(
-    gw: Any,
-    *,
-    enabled: bool,
-    interval_s: float,
-    v_limit: float,
-    cooldown_s: float,
-) -> None:
-    gw._drift_watchdog_enabled = enabled
-    gw._drift_watchdog_interval = interval_s
-    gw._drift_watchdog_v_limit = v_limit
-    gw._drift_watchdog_cooldown = cooldown_s
-    gw._drift_last_report_ts = 0.0
-    gw._drift_incident_count = 0
-    gw._drift_watchdog_thread = None
 
 
 def init_exploration_state(gw: Any) -> None:

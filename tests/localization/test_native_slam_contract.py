@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import re
 from pathlib import Path
 
 import pytest
@@ -493,8 +494,8 @@ def test_slam_relocalization_has_typed_dds_request_reply_contract() -> None:
     assert "seeded_relocalize" in runtime
     assert "global_relocalize" in runtime
     assert "query_status" in runtime
-    assert "backend.start_relocalize_async(" in runtime
-    assert "backend.poll_relocalize_async()" in runtime
+    assert re.search(r"backend\s*\.\s*start_relocalize_async\(", runtime)
+    assert re.search(r"backend\s*\.\s*poll_relocalize_async\(\)", runtime)
     assert "is_slam_mode_command" in runtime
     assert "execute_slam_mode_command" in runtime
 

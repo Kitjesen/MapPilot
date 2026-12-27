@@ -15,8 +15,8 @@ UMask=0002
 WorkingDirectory=/opt/lingtu/current
 Environment=LINGTU_REPO=/opt/lingtu/current
 Environment=LINGTU_DDS_DOMAIN_ID=0
-EnvironmentFile=-/etc/lingtu/stack.env
 EnvironmentFile=-/run/lingtu/session.env
+EnvironmentFile=-/etc/lingtu/stack.env
 ExecStart=/bin/bash /opt/lingtu/current/scripts/deploy/thunder/run_camera_dds.sh
 Restart=on-failure
 RestartSec=2

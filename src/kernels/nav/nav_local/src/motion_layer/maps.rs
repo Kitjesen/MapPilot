@@ -245,11 +245,7 @@ impl<V: Clone> FlatVoxelMap<V> {
 
     // Incremental backshift-delete + swap-remove avoids full-table rehash on steady-state
     // prunes (<limit expired), while sampling skips doomed backshift work on bulk expiry.
-    pub(super) fn erase_if_and_visit<F: FnMut(&V) -> bool, K: FnMut(&V)>(
-        &mut self,
-        mut pred: F,
-        mut on_keep: K,
-    ) {
+    pub(super) fn erase_if<F: FnMut(&V) -> bool>(&mut self, mut pred: F) {
         let n_entries = self.entries.len();
         let limit = (n_entries / 16).clamp(16, 1024);
         let mut try_incremental = !self.slots.is_empty() && n_entries > 64;
@@ -273,7 +269,6 @@ impl<V: Clone> FlatVoxelMap<V> {
             let mut fallback = false;
             while i < self.entries.len() {
                 if !pred(&self.entries[i].value) {
-                    on_keep(&self.entries[i].value);
                     i += 1;
                     continue;
                 }
@@ -339,14 +334,7 @@ impl<V: Clone> FlatVoxelMap<V> {
                 self.entries.retain(|e| {
                     let pos = cur;
                     cur += 1;
-                    if pos < i {
-                        true
-                    } else if pred(&e.value) {
-                        false
-                    } else {
-                        on_keep(&e.value);
-                        true
-                    }
+                    pos < i || !pred(&e.value)
                 });
                 let target = if self.slots.len() > 4096 && self.entries.len() * 10 < self.slots.len()
                 {
@@ -357,27 +345,13 @@ impl<V: Clone> FlatVoxelMap<V> {
                 self.rehash(target);
             }
             if !self.overflow.is_empty() {
-                self.overflow.retain(|_, v| {
-                    if pred(v) {
-                        false
-                    } else {
-                        on_keep(v);
-                        true
-                    }
-                });
+                self.overflow.retain(|_, v| !pred(v));
             }
             return;
         }
 
         let old_len = self.entries.len();
-        self.entries.retain(|e| {
-            if pred(&e.value) {
-                false
-            } else {
-                on_keep(&e.value);
-                true
-            }
-        });
+        self.entries.retain(|e| !pred(&e.value));
         if self.entries.len() != old_len && !self.slots.is_empty() {
             let target = if self.slots.len() > 4096 && self.entries.len() * 10 < self.slots.len() {
                 Self::required_capacity(self.entries.len()).max(64)
@@ -387,14 +361,7 @@ impl<V: Clone> FlatVoxelMap<V> {
             self.rehash(target);
         }
         if !self.overflow.is_empty() {
-            self.overflow.retain(|_, v| {
-                if pred(v) {
-                    false
-                } else {
-                    on_keep(v);
-                    true
-                }
-            });
+            self.overflow.retain(|_, v| !pred(v));
         }
     }
 
@@ -432,24 +399,12 @@ pub(super) fn shard_for_packed(packed: u64) -> usize {
     ((hash_packed_key_u64(packed) >> 32) as usize) & (HIT_SHARDS - 1)
 }
 
-#[derive(Clone, Copy, Default)]
-pub(super) struct ShardPruneStats {
-    pub(super) free_cells: usize,
-    pub(super) occupied_cells: usize,
-    pub(super) static_cells: usize,
-    pub(super) obstacle_cells: usize,
-    pub(super) cleared_cells: usize,
-    pub(super) unknown_cells: usize,
-}
-
 #[derive(Clone)]
 pub(super) struct HitShard<V: Clone> {
     pub(super) map: FlatVoxelMap<V>,
     pub(super) new_cells: Vec<(usize, u64)>,
     pub(super) cur_hits: Vec<u64>,
     pub(super) cleared_bits: Vec<(usize, u64)>,
-    pub(super) cleared_count: usize,
-    pub(super) prune_stats: ShardPruneStats,
 }
 
 impl<V: Clone> Default for HitShard<V> {
@@ -459,8 +414,6 @@ impl<V: Clone> Default for HitShard<V> {
             new_cells: Vec::new(),
             cur_hits: Vec::new(),
             cleared_bits: Vec::new(),
-            cleared_count: 0,
-            prune_stats: ShardPruneStats::default(),
         }
     }
 }
@@ -471,8 +424,6 @@ impl<V: Clone> HitShard<V> {
         self.new_cells.clear();
         self.cur_hits.clear();
         self.cleared_bits.clear();
-        self.cleared_count = 0;
-        self.prune_stats = ShardPruneStats::default();
     }
 }
 
@@ -506,6 +457,7 @@ impl<V: Clone> ShardedVoxelMap<V> {
         self.shards.iter().map(|s| s.map.entries.len()).sum()
     }
 
+    #[cfg(test)]
     #[inline]
     pub(super) fn size(&self) -> usize {
         self.packed_len() + self.overflow.len()
@@ -592,6 +544,7 @@ impl FlatVoxelSet {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub(super) fn size(&self) -> usize {
         self.keys.len() + self.overflow.len()
@@ -807,6 +760,7 @@ impl FreeVoxelMap {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub(super) fn size(&self) -> usize {
         self.ring_live_size + self.overflow.len()
@@ -1125,10 +1079,10 @@ impl FreeVoxelMap {
         row_words: usize,
         stamp_id: u16,
         stamp_s: f64,
-    ) -> Option<usize> {
+    ) -> bool {
         let n_stamps = self.stamp_counts.len();
         if !self.initialized || n_stamps > 4096 {
-            return None;
+            return false;
         }
         let lx_min = (x0 as i64) - (self.origin[0] as i64);
         let ly_min = (y0 as i64) - (self.origin[1] as i64);
@@ -1196,7 +1150,6 @@ impl FreeVoxelMap {
         let alive: &[bool] = &self.stamp_alive;
         let ov_bbox = self.overflow_bbox;
 
-        let total_raycast = AtomicUsize::new(0);
         let total_added = AtomicUsize::new(0);
         let total_new_live = AtomicUsize::new(0);
         let dec_totals: Mutex<Vec<usize>> = Mutex::new(vec![0usize; n_stamps]);
@@ -1205,7 +1158,6 @@ impl FreeVoxelMap {
 
         worker_pool::parallel_for_chunks_mut(&mut self.cells, plane_xy, 1, |pz_start, cells_sub| {
             let n_slices = cells_sub.len() / plane_xy;
-            let mut local_raycast = 0usize;
             let mut local_added = 0usize;
             let mut local_new_live = 0usize;
             let mut local_dec_stack = [0usize; 128];
@@ -1248,7 +1200,6 @@ impl FreeVoxelMap {
                             if w_seen == 0 {
                                 continue;
                             }
-                            local_raycast += w_seen.count_ones() as usize;
                             let w_pure = w_seen & !dilated_words[wi];
                             if w_pure != 0 {
                                 local_ov_words.push((x0 + ((wx << 6) as i32), gy, gz, w_pure));
@@ -1265,7 +1216,6 @@ impl FreeVoxelMap {
                         if w_seen == 0 {
                             continue;
                         }
-                        local_raycast += w_seen.count_ones() as usize;
                         let mut w_pure = w_seen & !dilated_words[wi];
                         if w_pure == 0 {
                             continue;
@@ -1359,9 +1309,6 @@ impl FreeVoxelMap {
                 }
             }
 
-            if local_raycast != 0 {
-                total_raycast.fetch_add(local_raycast, Ordering::Relaxed);
-            }
             if local_added != 0 {
                 total_added.fetch_add(local_added, Ordering::Relaxed);
             }
@@ -1431,7 +1378,6 @@ impl FreeVoxelMap {
         for (gx_base, gy, gz, w_pure) in ov_words {
             self.mark_free_row_word(gx_base, gy, gz, w_pure, Some(stamp_id), stamp_s);
         }
-        let mut extra_raycast = 0usize;
         if !z_all_in_ring {
             for kz in 0..sz_grid {
                 let gz = z0 + kz as i32;
@@ -1452,7 +1398,6 @@ impl FreeVoxelMap {
                         if w_seen == 0 {
                             continue;
                         }
-                        extra_raycast += w_seen.count_ones() as usize;
                         let w_pure = w_seen & !dilated_words[wi];
                         if w_pure != 0 {
                             self.mark_free_row_word(
@@ -1468,7 +1413,7 @@ impl FreeVoxelMap {
                 }
             }
         }
-        Some(total_raycast.load(Ordering::Relaxed) + extra_raycast)
+        true
     }
 
     /// Fast bulk row marking for all set bits in a 64-bit word `w_pure` guaranteed absent

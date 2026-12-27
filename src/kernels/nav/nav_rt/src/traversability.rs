@@ -38,14 +38,6 @@ impl SafetyGrid2D {
         }
     }
 
-    pub fn snapped_origin(center: f64, radius: f64, resolution: f64) -> f64 {
-        let raw = center - radius;
-        if !raw.is_finite() || !resolution.is_finite() || resolution <= 0.0 {
-            return raw;
-        }
-        ((raw / resolution) + 1e-9).floor() * resolution
-    }
-
     #[inline]
     pub fn world_to_cell(&self, x: f64, y: f64) -> Option<(usize, usize)> {
         let col = ((x - self.origin_x) / self.resolution).floor() as isize;
@@ -60,14 +52,6 @@ impl SafetyGrid2D {
     #[inline]
     pub fn index(&self, row: usize, col: usize) -> usize {
         row * self.cols + col
-    }
-
-    pub fn same_geometry(&self, other: &Self) -> bool {
-        self.rows == other.rows
-            && self.cols == other.cols
-            && (self.resolution - other.resolution).abs() <= 1e-6
-            && (self.origin_x - other.origin_x).abs() <= 1e-4
-            && (self.origin_y - other.origin_y).abs() <= 1e-4
     }
 }
 
@@ -196,10 +180,6 @@ impl RollingExplorationMap {
     /// Extracts 3D multi-level standable surfaces directly from the rolling 3D occupancy
     /// bitmaps via `mls_core::extract_surfaces_with_free`, computing per-layer plane-fit
     /// slope, single-step risk, per-layer 3D wall clearance, and 3D frontier/stair tags.
-    pub fn extract_multi_level_surfaces(&self) -> Vec<msg::SurfaceNode3D> {
-        self.extract_multi_level_surfaces_with_base().0
-    }
-
     fn extract_multi_level_surfaces_with_base(&self) -> (Vec<msg::SurfaceNode3D>, Vec<u8>, f64) {
         let cfg = self.occ.config();
         let sx = cfg.size_x;

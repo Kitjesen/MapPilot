@@ -1010,13 +1010,17 @@ fn validate_mppi_twist(
         );
     let opposing = linear_speed(twist) > 1e-6
         && normalize_angle(tc.yaw + twist.vy.atan2(twist.vx) - anchor).abs() > MAX_DETOUR_HEADING_RAD;
-    if !yielding && tc.op_cmd.vx > MIN_ASSIST_SPEED_MPS && twist.vx < -0.02 {
+    let fwd_detour = detour_is_forward_feasible(tc.pos, anchor, local_path);
+    let minor_noise_rev = twist.vx >= -0.08
+        && (twist.vy.abs() >= 0.10 || twist.wz.abs() >= 0.15)
+        && fwd_detour;
+    if !yielding && tc.op_cmd.vx > MIN_ASSIST_SPEED_MPS && twist.vx < -0.02 && !minor_noise_rev {
         return None;
     }
     if !margin_escaping
         && !yielding
         && probe.eff_pitch.abs() <= 0.08
-        && (opposing || !detour_is_forward_feasible(tc.pos, anchor, local_path))
+        && ((opposing && !minor_noise_rev) || !fwd_detour)
     {
         return None;
     }

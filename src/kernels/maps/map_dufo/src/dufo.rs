@@ -153,8 +153,12 @@ pub struct CleanStaticOptions {
     pub collect_kept_xyz: bool,
     /// Skip writing `map.clean.pcd` and replacing `map.pcd` when the caller
     /// consumes `kept_points_xyz` in memory (still writes `map.removed.pcd` and
-    /// hardlinks `map.before_clean.pcd` when `apply_to_map` is true).
+    /// hardlinks `map.before_clean.pcd` when `apply_to_map` is true unless
+    /// `skip_removed_and_backup_write` is also set).
     pub skip_clean_pcd_write: bool,
+    /// Skip writing `map.removed.pcd` and creating `map.before_clean.pcd` when
+    /// `skip_clean_pcd_write` is true and the caller does not retain raw backups.
+    pub skip_removed_and_backup_write: bool,
 }
 
 impl Default for CleanStaticOptions {
@@ -175,6 +179,7 @@ impl Default for CleanStaticOptions {
             remove_vertical_glass: false,
             collect_kept_xyz: false,
             skip_clean_pcd_write: false,
+            skip_removed_and_backup_write: false,
         }
     }
 }
@@ -2253,64 +2258,6 @@ impl DufoMap {
         self.observe_parallel_single_scan(scan, pose, sensor_origin)
     }
 
-    /// Resets and integrates a batch of scans in parallel across configured threads.
-    pub fn integrate_batch(
-        &mut self,
-        scans: &[(&[LtMapDufoPointXyzi], LtMapDufoPose)],
-        sensor_origin: [f32; 3],
-    ) -> MapResult<()> {
-        self.seen_free.clear();
-        if scans.is_empty() {
-            return Ok(());
-        }
-        let workers = self.cfg.num_threads.min(scans.len()).max(1);
-        if workers <= 1 {
-            for &(pts, ref pose) in scans {
-                self.scratch.integrate_single_scan(
-                    &self.cfg,
-                    pts,
-                    pose,
-                    sensor_origin,
-                    &mut self.seen_free,
-                )?;
-            }
-            return Ok(());
-        }
-        let next = AtomicUsize::new(0);
-        let cfg = self.cfg;
-        let parts: Vec<MapResult<FastHashMap<u64, WideBlock>>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..workers)
-                .map(|_| {
-                    let next_ref = &next;
-                    scope.spawn(move || {
-                        let mut scratch = ScanScratch::new();
-                        let mut local = fast_map_with_capacity::<u64, WideBlock>(256);
-                        loop {
-                            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                            if idx >= scans.len() {
-                                break;
-                            }
-                            let (pts, ref pose) = scans[idx];
-                            scratch.integrate_single_scan(
-                                &cfg,
-                                pts,
-                                pose,
-                                sensor_origin,
-                                &mut local,
-                            )?;
-                        }
-                        Ok(local)
-                    })
-                })
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        });
-        for part in parts {
-            merge_block_maps(&mut self.seen_free, part?);
-        }
-        Ok(())
-    }
-
     fn observe_parallel_single_scan(
         &mut self,
         scan: &[LtMapDufoPointXyzi],
@@ -3717,11 +3664,15 @@ pub fn clean_static_map_with_cancel(
             );
         }
     }
+    let skip_removed_and_backup =
+        options.skip_clean_pcd_write && options.skip_removed_and_backup_write;
     if !options.dry_run
         && !options.overwrite
         && ((!options.skip_clean_pcd_write && clean_canon.is_some())
-            || removed_canon.is_some()
-            || (options.apply_to_map && (backup_path.exists() || tmp_map_path.exists())))
+            || (!skip_removed_and_backup && removed_canon.is_some())
+            || (options.apply_to_map
+                && ((!skip_removed_and_backup && backup_path.exists())
+                    || (!options.skip_clean_pcd_write && tmp_map_path.exists()))))
     {
         return CleanStaticResult::fail("output_exists", "output exists; pass --overwrite");
     }
@@ -4209,47 +4160,59 @@ pub fn clean_static_map_with_cancel(
                 result.kept_points_xyz = None;
                 return result;
             }
-            if let Some(parent) = removed_path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    if let Err(e) = fs::create_dir_all(parent) {
-                        result.stats.success = 0;
-                        result.reason_code = "exception".to_string();
-                        result.message = format!("failed to create directory: {e}");
-                        result.kept_points_xyz = None;
-                        return result;
+            if !options.skip_removed_and_backup_write {
+                if let Some(parent) = removed_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        if let Err(e) = fs::create_dir_all(parent) {
+                            result.stats.success = 0;
+                            result.reason_code = "exception".to_string();
+                            result.message = format!("failed to create directory: {e}");
+                            result.kept_points_xyz = None;
+                            return result;
+                        }
                     }
                 }
-            }
-            let write_res = match pcd_kind {
-                BinaryPcdKind::XyziF32 => {
-                    write_removed_from_mem(&removed_path, &source_map, &remove_mask, removed_points, true)
-                }
-                BinaryPcdKind::XyzF32 => {
-                    write_removed_from_mem(&removed_path, &source_map, &remove_mask, removed_points, false)
-                }
-                BinaryPcdKind::Other => {
-                    write_removed_from_source(&map_pcd, &removed_path, &remove_mask)
-                }
-            };
-            if let Err(e) = write_res {
-                result.stats.success = 0;
-                result.reason_code = "exception".to_string();
-                result.message = e.message;
-                result.kept_points_xyz = None;
-                return result;
-            }
-            if options.apply_to_map {
-                if let Err(msg) = backup_map_pcd(&map_pcd, &backup_path) {
+                let write_res = match pcd_kind {
+                    BinaryPcdKind::XyziF32 => write_removed_from_mem(
+                        &removed_path,
+                        &source_map,
+                        &remove_mask,
+                        removed_points,
+                        true,
+                    ),
+                    BinaryPcdKind::XyzF32 => write_removed_from_mem(
+                        &removed_path,
+                        &source_map,
+                        &remove_mask,
+                        removed_points,
+                        false,
+                    ),
+                    BinaryPcdKind::Other => {
+                        write_removed_from_source(&map_pcd, &removed_path, &remove_mask)
+                    }
+                };
+                if let Err(e) = write_res {
                     result.stats.success = 0;
-                    result.reason_code = "backup_failed".to_string();
-                    result.message = msg;
+                    result.reason_code = "exception".to_string();
+                    result.message = e.message;
                     result.kept_points_xyz = None;
                     return result;
                 }
-                result.backup_pcd = generic_path_string(&backup_path);
+                result.removed_pcd = generic_path_string(&removed_path);
+                if options.apply_to_map {
+                    if let Err(msg) = backup_map_pcd(&map_pcd, &backup_path) {
+                        result.stats.success = 0;
+                        result.reason_code = "backup_failed".to_string();
+                        result.message = msg;
+                        result.kept_points_xyz = None;
+                        return result;
+                    }
+                    result.backup_pcd = generic_path_string(&backup_path);
+                }
+            }
+            if options.apply_to_map {
                 result.stats.applied = 1;
             }
-            result.removed_pcd = generic_path_string(&removed_path);
         } else {
             let save_opts = SaveMapOptions {
                 map_pcd,
@@ -5055,6 +5018,116 @@ mod tests {
         });
         assert_eq!(res_on.stats.success, 1, "{}", res_on.message);
         assert_ne!(res_on.vertical_glass.skip_reason, "disabled");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // Verify skip_removed_and_backup_write produces identical kept_points_xyz/stats
+    // without writing map.removed.pcd or map.before_clean.pcd, while preserving empty guard.
+    #[test]
+    fn skip_removed_and_backup_io() {
+        assert!(!CleanStaticOptions::default().skip_removed_and_backup_write);
+
+        let root = std::env::temp_dir().join(format!(
+            "lt_dufo_skip_rem_bak_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ghost = pt(2.025, 0.025, 0.025);
+        let wall = pt(4.0, 0.0, 0.0);
+        let plane = make_wall_plane(4.0);
+        let scans = [vec![ghost, wall], plane.clone(), plane];
+
+        let seed_dir = |dir: &Path| {
+            let patches = dir.join("patches");
+            fs::create_dir_all(&patches).unwrap();
+            let mut map_pts = Vec::new();
+            let mut poses_txt = String::new();
+            for (idx, pts) in scans.iter().enumerate() {
+                let name = format!("p{idx}.pcd");
+                write_pcd_xyzi(&patches.join(&name), pts).unwrap();
+                map_pts.extend_from_slice(pts);
+                poses_txt.push_str(&format!("{name} 0 0 0 1 0 0 0\n"));
+            }
+            write_pcd_xyzi(&dir.join("map.pcd"), &map_pts).unwrap();
+            fs::write(dir.join("poses.txt"), &poses_txt).unwrap();
+            fs::write(dir.join("scan_origin.txt"), "lidar_origin_in_patch 0 0 0\n").unwrap();
+        };
+
+        let dir_keep = root.join("keep");
+        let dir_skip = root.join("skip");
+        seed_dir(&dir_keep);
+        seed_dir(&dir_skip);
+
+        let res_keep = clean_static_map(&CleanStaticOptions {
+            map_dir: dir_keep.clone(),
+            apply_to_map: true,
+            overwrite: true,
+            collect_kept_xyz: true,
+            skip_clean_pcd_write: true,
+            skip_removed_and_backup_write: false,
+            remove_under_floor: false,
+            ..CleanStaticOptions::default()
+        });
+        let res_skip = clean_static_map(&CleanStaticOptions {
+            map_dir: dir_skip.clone(),
+            apply_to_map: true,
+            overwrite: true,
+            collect_kept_xyz: true,
+            skip_clean_pcd_write: true,
+            skip_removed_and_backup_write: true,
+            remove_under_floor: false,
+            ..CleanStaticOptions::default()
+        });
+
+        assert_eq!(res_keep.stats.success, 1, "{}", res_keep.message);
+        assert_eq!(res_skip.stats.success, 1, "{}", res_skip.message);
+        assert_eq!(res_skip.stats, res_keep.stats);
+        assert_eq!(res_skip.stats.applied, 1);
+        assert_eq!(res_skip.stats.removed_points, 1);
+        assert_eq!(res_skip.kept_points_xyz, res_keep.kept_points_xyz);
+        assert!(res_keep.removed_pcd.ends_with("map.removed.pcd"));
+        assert!(res_keep.backup_pcd.ends_with("map.before_clean.pcd"));
+        assert!(dir_keep.join("map.removed.pcd").is_file());
+        assert!(dir_keep.join("map.before_clean.pcd").is_file());
+
+        assert!(res_skip.clean_pcd.is_empty());
+        assert!(res_skip.removed_pcd.is_empty());
+        assert!(res_skip.backup_pcd.is_empty());
+        assert!(!dir_skip.join("map.clean.pcd").exists());
+        assert!(!dir_skip.join("map.removed.pcd").exists());
+        assert!(!dir_skip.join("map.before_clean.pcd").exists());
+
+        // Empty-clean-map guard still triggers when skipping removed/backup writes.
+        let empty_dir = root.join("empty");
+        fs::create_dir_all(empty_dir.join("patches")).unwrap();
+        write_pcd_xyzi(&empty_dir.join("map.pcd"), &[ghost]).unwrap();
+        write_pcd_xyzi(&empty_dir.join("patches").join("p0.pcd"), &[ghost]).unwrap();
+        write_pcd_xyzi(&empty_dir.join("patches").join("p1.pcd"), &make_wall_plane(4.0)).unwrap();
+        fs::write(
+            empty_dir.join("poses.txt"),
+            "p0.pcd 0 0 0 1 0 0 0\np1.pcd 0 0 0 1 0 0 0\n",
+        )
+        .unwrap();
+        fs::write(empty_dir.join("scan_origin.txt"), "lidar_origin_in_patch 0 0 0\n").unwrap();
+        let res_empty = clean_static_map(&CleanStaticOptions {
+            map_dir: empty_dir.clone(),
+            apply_to_map: true,
+            overwrite: true,
+            collect_kept_xyz: true,
+            skip_clean_pcd_write: true,
+            skip_removed_and_backup_write: true,
+            remove_under_floor: false,
+            ..CleanStaticOptions::default()
+        });
+        assert_eq!(res_empty.stats.success, 0);
+        assert_eq!(res_empty.reason_code, "empty_clean_map");
+        assert!(res_empty.kept_points_xyz.is_none());
+        assert!(!empty_dir.join("map.removed.pcd").exists());
+        assert!(!empty_dir.join("map.before_clean.pcd").exists());
 
         let _ = fs::remove_dir_all(&root);
     }

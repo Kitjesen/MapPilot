@@ -800,6 +800,7 @@ pub(crate) struct Surface {
     stair_exempt: OnceLock<Vec<u8>>,
     surface_z: Option<Vec<f32>>,
     metric_step_limit_m: f32,
+    metric_wall_clearance_cells: f32,
     check_flat_metric: bool,
     resolution: f64,
     config: GraphConfig,
@@ -828,6 +829,7 @@ impl Surface {
             stair_exempt: built_stair_exempt,
             surface_z,
             metric_step_limit_m,
+            metric_wall_clearance_cells,
             check_flat_metric,
             resolution,
         } = cache;
@@ -1012,12 +1014,13 @@ impl Surface {
         // prepare/load so query #1 incurs zero cold-build stall. At `node_spacing_cells <= 1`
         // on a trusted cache restore, every eligible `wall < clearance` cell is already a
         // graph node, so `stair_exempt` reconstructs in O(n) without rescanning risers.
+        let eff_clearance = nodes::effective_wall_clearance(config, metric_wall_clearance_cells);
         let need_stair_recompute =
-            stair_exempt.get().is_none() && config.wall_clearance_cells > 0 && !cells.is_empty();
+            stair_exempt.get().is_none() && eff_clearance > 0.0 && !cells.is_empty();
         let need_alt = metric_costs && num_nodes >= ALT_MIN_COMP_NODES;
         let landmarks = OnceLock::new();
         if need_stair_recompute && config.node_spacing_cells <= 1 && trusted_source {
-            let clr = config.wall_clearance_cells as f32;
+            let clr = eff_clearance;
             let mut se = vec![0u8; cells.len()];
             let mut any = false;
             for i in 0..cells.len() {
@@ -1039,6 +1042,7 @@ impl Surface {
                     &columns,
                     &wall,
                     config,
+                    metric_wall_clearance_cells,
                     surface_z.as_deref(),
                     metric_step_limit_m,
                     resolution,
@@ -1054,6 +1058,7 @@ impl Surface {
                     &columns,
                     &wall,
                     config,
+                    metric_wall_clearance_cells,
                     surface_z.as_deref(),
                     metric_step_limit_m,
                     resolution,
@@ -1075,6 +1080,7 @@ impl Surface {
             stair_exempt,
             surface_z,
             metric_step_limit_m,
+            metric_wall_clearance_cells,
             check_flat_metric,
             resolution,
             config,
@@ -1106,63 +1112,31 @@ impl Surface {
         self.stair_exempt.get().is_some()
     }
 
-    pub(crate) fn new(state: &PlannerState) -> Self {
-        let cells = crate::state::sorted_graph_cells(&state.artifact.surface);
+    #[cfg(test)]
+    pub(crate) fn from_test_graph(
+        surface: &crate::SurfaceMap,
+        graph: &SurfaceGraph,
+        config: GraphConfig,
+    ) -> Self {
+        let cells = crate::state::sorted_graph_cells(surface);
         let columns = Arc::new(ColumnGrid::from_sorted_indexed(&cells));
-        let res = state.resolution.unwrap_or(0.20);
-        let surface_z = crate::state::compute_surface_z(
-            &cells,
-            &state.occupied,
-            &state.occupied_z,
-            &columns,
-            res,
-        );
-        let metric_step = surface_z
-            .as_deref()
-            .filter(|_| state.metric_step_limit_m > 0.0)
-            .map(|sz| (sz, state.metric_step_limit_m));
-        let check_flat_metric = surface_z.is_some()
-            && state.metric_step_limit_m > 0.0
-            && res.is_finite()
-            && res > f64::from(state.metric_step_limit_m) - 1e-6;
-        let adj_metric = surface_z
-            .as_deref()
-            .and_then(|sz| MetricStep::from_flag(sz, state.metric_step_limit_m, check_flat_metric));
-        let adjacency = adjacency::build_adjacency_with_columns_metric(
-            &cells,
-            &columns,
-            state.graph_config,
-            adj_metric,
-        );
-        let occupied_grid =
-            (!state.occupied.is_empty()).then(|| ColumnGrid::from_sorted_z(&state.occupied));
-        let step_cells = if state.graph_config.max_step_cells > 0 {
-            state
-                .graph_config
-                .max_link_cells
-                .max(1)
-                .min(state.graph_config.max_step_cells)
+        let adjacency =
+            adjacency::build_adjacency_with_columns_metric(&cells, &columns, config, None);
+        let step_cells = if config.max_step_cells > 0 {
+            config.max_link_cells.max(1).min(config.max_step_cells)
         } else {
-            state.graph_config.max_link_cells.max(1)
+            config.max_link_cells.max(1)
         };
         let wall = nodes::wall_distances_grid_with_occupied(
             &cells,
             &adjacency,
             &columns,
             step_cells,
-            occupied_grid
-                .as_ref()
-                .map(|grid| (grid, state.surface_config.clearance_cells)),
-            metric_step,
+            None,
+            None,
         );
         let stair_exempt = nodes::compute_stair_exempt(
-            &cells,
-            &columns,
-            &wall,
-            state.graph_config,
-            surface_z.as_deref(),
-            state.metric_step_limit_m,
-            res,
+            &cells, &columns, &wall, config, 0.0, None, 0.0, 0.20,
         );
         Self::from_built(
             edges::BuiltGraphCache {
@@ -1171,14 +1145,15 @@ impl Surface {
                 adjacency: Some(adjacency),
                 wall,
                 stair_exempt: Some(stair_exempt),
-                surface_z,
-                metric_step_limit_m: state.metric_step_limit_m,
-                check_flat_metric,
-                resolution: res,
+                surface_z: None,
+                metric_step_limit_m: 0.0,
+                metric_wall_clearance_cells: 0.0,
+                check_flat_metric: false,
+                resolution: 0.20,
             },
-            &state.artifact.graph,
-            state.graph_config,
-            !state.surface_source,
+            graph,
+            config,
+            false,
         )
     }
 
@@ -1234,7 +1209,12 @@ impl Surface {
     #[inline]
     pub(crate) fn metric_step(&self) -> Option<MetricStep<'_>> {
         self.surface_z.as_deref().and_then(|sz| {
-            MetricStep::from_flag(sz, self.metric_step_limit_m, self.check_flat_metric)
+            MetricStep::from_flag(
+                sz,
+                self.metric_step_limit_m,
+                self.check_flat_metric,
+                self.resolution,
+            )
         })
     }
 
@@ -1260,12 +1240,17 @@ impl Surface {
     }
 
     #[inline]
+    pub(crate) fn wall_clearance(&self) -> f32 {
+        nodes::effective_wall_clearance(self.config, self.metric_wall_clearance_cells)
+    }
+
+    #[inline]
     pub(crate) fn allowed(&self, index: usize) -> bool {
-        let clearance = self.config.wall_clearance_cells.max(0) as f32;
+        let clearance = self.wall_clearance();
         if self.wall[index] + 1e-6 >= clearance {
             return true;
         }
-        if self.config.wall_clearance_cells <= 0 {
+        if clearance <= 0.0 {
             return false;
         }
         let exempt = self.stair_exempt.get_or_init(|| {
@@ -1274,6 +1259,7 @@ impl Surface {
                 &self.columns,
                 &self.wall,
                 self.config,
+                self.metric_wall_clearance_cells,
                 self.surface_z.as_deref(),
                 self.metric_step_limit_m,
                 self.resolution,
@@ -1306,15 +1292,35 @@ impl Surface {
 
     #[inline]
     fn cost(&self, from: usize, to: usize, base: f32) -> f32 {
-        base + edges::PenaltyParams::new(self.config, self.surface_z.as_deref(), self.resolution)
-            .eval(
-                from,
-                self.cells[from].z,
-                to,
-                self.cells[to].z,
-                self.wall[from].min(self.wall[to]),
-            )
+        base + edges::PenaltyParams::new(
+            self.config,
+            self.wall_clearance(),
+            self.surface_z.as_deref(),
+            self.resolution,
+        )
+        .eval(
+            from,
+            self.cells[from].z,
+            to,
+            self.cells[to].z,
+            self.wall[from].min(self.wall[to]),
+            base,
+        )
     }
+}
+
+/// Append `cell` while cancelling duplicate consecutive cells and arbitrary-length
+/// 180-degree out-and-back corridor spurs (`A -> B -> C -> B -> A` collapses to `A`).
+#[inline]
+fn push_cell_no_spur(route: &mut Vec<SurfaceCell>, cell: SurfaceCell) {
+    if route.last() == Some(&cell) {
+        return;
+    }
+    if route.len() >= 2 && route[route.len() - 2] == cell {
+        route.pop();
+        return;
+    }
+    route.push(cell);
 }
 
 fn squared_distance(a: SurfaceCell, b: SurfaceCell) -> i64 {
@@ -2796,11 +2802,10 @@ fn sparse_search_with_scratch(
             }
             let goal_node = node;
 
-            let mut route = starts
-                .path(node_cells[start_node] as usize)
-                .into_iter()
-                .map(|i| surface.cells[i])
-                .collect::<Vec<_>>();
+            let mut route = Vec::new();
+            for i in starts.path(node_cells[start_node] as usize) {
+                push_cell_no_spur(&mut route, surface.cells[i]);
+            }
             for (edge_and_rev, end_node) in fwd_segments
                 .into_iter()
                 .rev()
@@ -2810,20 +2815,19 @@ fn sparse_search_with_scratch(
                 let reverse = (edge_and_rev & REVERSE_BIT) != 0;
                 let raw_corridor = graph.edge_corridor(&graph.edges[edge]);
                 if reverse {
-                    route.extend(raw_corridor.iter().rev().copied());
+                    for &c in raw_corridor.iter().rev() {
+                        push_cell_no_spur(&mut route, c);
+                    }
                 } else {
-                    route.extend(raw_corridor.iter().copied());
+                    for &c in raw_corridor {
+                        push_cell_no_spur(&mut route, c);
+                    }
                 }
-                route.push(graph.nodes[end_node].cell);
+                push_cell_no_spur(&mut route, graph.nodes[end_node].cell);
             }
-            route.extend(
-                goals
-                    .path(node_cells[goal_node] as usize)
-                    .into_iter()
-                    .rev()
-                    .map(|i| surface.cells[i]),
-            );
-            route.dedup();
+            for i in goals.path(node_cells[goal_node] as usize).into_iter().rev() {
+                push_cell_no_spur(&mut route, surface.cells[i]);
+            }
             return Ok(SparseOutcome::Found(route));
         }
     }
@@ -3024,30 +3028,28 @@ fn sparse_search_with_scratch(
         segments.push((s.prev_edge, node));
         node = s.prev_node as usize;
     }
-    let mut route = starts
-        .path(node_cells[node] as usize)
-        .into_iter()
-        .map(|i| surface.cells[i])
-        .collect::<Vec<_>>();
+    let mut route = Vec::new();
+    for i in starts.path(node_cells[node] as usize) {
+        push_cell_no_spur(&mut route, surface.cells[i]);
+    }
     for (edge_and_rev, end_node) in segments.into_iter().rev() {
         let edge = (edge_and_rev & EDGE_MASK) as usize;
         let reverse = (edge_and_rev & REVERSE_BIT) != 0;
         let raw_corridor = graph.edge_corridor(&graph.edges[edge]);
         if reverse {
-            route.extend(raw_corridor.iter().rev().copied());
+            for &c in raw_corridor.iter().rev() {
+                push_cell_no_spur(&mut route, c);
+            }
         } else {
-            route.extend(raw_corridor.iter().copied());
+            for &c in raw_corridor {
+                push_cell_no_spur(&mut route, c);
+            }
         }
-        route.push(graph.nodes[end_node].cell);
+        push_cell_no_spur(&mut route, graph.nodes[end_node].cell);
     }
-    route.extend(
-        goals
-            .path(node_cells[finish] as usize)
-            .into_iter()
-            .rev()
-            .map(|i| surface.cells[i]),
-    );
-    route.dedup();
+    for i in goals.path(node_cells[finish] as usize).into_iter().rev() {
+        push_cell_no_spur(&mut route, surface.cells[i]);
+    }
     Ok(SparseOutcome::Found(route))
 }
 
@@ -3143,7 +3145,7 @@ pub(crate) fn plan_budgeted_with_cost(
     mut check: impl FnMut(SurfaceCell, SurfaceCell, u32) -> i32,
 ) -> Result<Vec<SurfaceCell>, QueryError> {
     checked(&mut check, start, goal, 3)?;
-    let surface = state.query_surface.get_or_init(|| Surface::new(state));
+    let surface = state.query_surface();
     let mut starts = SnapCandidates::new(surface, start, max_snap_cells, false);
     let mut goals = SnapCandidates::new(surface, goal, max_snap_cells, true);
     let mut admitted: FastHashMap<u64, bool> = FastHashMap::default();
@@ -3644,7 +3646,11 @@ mod tests {
             ],
         );
         let state = state(cells, graph, GraphConfig::default());
-        let surface = Surface::new(&state);
+        let surface = Surface::from_test_graph(
+            &state.artifact.surface,
+            &state.artifact.graph,
+            state.graph_config,
+        );
         let endpoint = |cell| {
             let index = surface.columns.find_index(cell).unwrap();
             let mut distance = vec![f32::INFINITY; surface.cells.len()];
@@ -3698,7 +3704,11 @@ mod tests {
         let end_off = start_off + edge.corridor_len as usize;
         graph.corridor_pool[start_off..end_off].reverse();
         graph.nodes.swap(0, 2);
-        let surface = Surface::new(&state);
+        let surface = Surface::from_test_graph(
+            &state.artifact.surface,
+            &state.artifact.graph,
+            state.graph_config,
+        );
         let expected = vec![
             SurfaceCell::new(0, 0, 0),
             SurfaceCell::new(0, 1, 0),
@@ -3809,7 +3819,11 @@ mod tests {
             }
         }
         let state = state(cells, make_graph(nodes, raw_edges), GraphConfig::default());
-        let surface = Surface::new(&state);
+        let surface = Surface::from_test_graph(
+            &state.artifact.surface,
+            &state.artifact.graph,
+            state.graph_config,
+        );
         let endpoint = |cell| {
             let index = surface.columns.find_index(cell).unwrap();
             let mut distance = vec![f32::INFINITY; surface.cells.len()];
@@ -4294,13 +4308,17 @@ mod tests {
             step_penalty_weight: 4.0,
             ..GraphConfig::default()
         };
-        let (graph, cache) = edges::build_graph_with_cache_occupied_metric(
+        let (graph, cache) = edges::build_graph_with_cache_occupied_metric_cols(
             cells,
             Some(surface_z),
             0.28,
+            0.0,
             0.20,
             cfg,
             &[],
+            None,
+            None,
+            None,
             None,
         );
         let surface = Surface::from_built(cache, &graph, cfg, true);
@@ -4395,7 +4413,7 @@ mod tests {
             ..GraphConfig::default()
         };
         let state = PlannerState::new(cells, Vec::new(), crate::SurfaceConfig::default(), cfg);
-        let surface = Surface::new(&state);
+        let surface = state.query_surface();
         assert!(state.artifact.graph.nodes.len() < ALT_MIN_COMP_NODES);
 
         let start = SurfaceCell::new(2, 2, 0);
@@ -4410,7 +4428,7 @@ mod tests {
         let allow_fwd = |a: SurfaceCell, b: SurfaceCell| !(a.x == 7 && b.x == 8 && a.y <= 11);
         let expected = reference_sparse_dijkstra(
             &state.artifact.graph,
-            &surface,
+            surface,
             &[(sn, 0.0)],
             &[(gn, 0.0)],
             allow_fwd,
@@ -4419,7 +4437,7 @@ mod tests {
         let goals = Tree::from_seeds(&[(gi, 0.0)]);
         let outcome = sparse_search(
             &state,
-            &surface,
+            surface,
             &starts,
             &goals,
             &mut Budget { remaining: 50_000 },
@@ -4435,7 +4453,7 @@ mod tests {
             route.windows(2).all(|w| allow_fwd(w[0], w[1])),
             "Bidirectional NBA* violated asymmetric forward-only barrier"
         );
-        let got = route_graph_cost(&state.artifact.graph, &surface, &route);
+        let got = route_graph_cost(&state.artifact.graph, surface, &route);
         assert!(
             (got - expected).abs() < 1e-3,
             "Bidirectional NBA* cost {got} != reference Dijkstra {expected}"
@@ -4465,7 +4483,7 @@ mod tests {
             ..GraphConfig::default()
         };
         let state = PlannerState::new(cells, Vec::new(), crate::SurfaceConfig::default(), cfg);
-        let surface = Surface::new(&state);
+        let surface = state.query_surface();
         assert!(state.artifact.graph.nodes.len() >= ALT_MIN_COMP_NODES);
 
         let s1 = surface.columns.find_index(SurfaceCell::new(28, 34, 0)).unwrap();
@@ -4485,7 +4503,7 @@ mod tests {
         ] {
             let expected = reference_sparse_dijkstra(
                 &state.artifact.graph,
-                &surface,
+                surface,
                 &[(sn1, 0.0)],
                 &g_nodes,
                 |_, _| true,
@@ -4494,7 +4512,7 @@ mod tests {
             let goals = Tree::from_seeds(&g_seeds);
             let outcome = sparse_search(
                 &state,
-                &surface,
+                surface,
                 &starts,
                 &goals,
                 &mut Budget { remaining: 200_000 },
@@ -4511,7 +4529,7 @@ mod tests {
                 .iter()
                 .find(|&&(ci, _)| ci == end_ci)
                 .map_or(0.0, |&(_, e)| e);
-            let got = route_graph_cost(&state.artifact.graph, &surface, &route) + extra;
+            let got = route_graph_cost(&state.artifact.graph, surface, &route) + extra;
             assert!(
                 (got - expected).abs() < 1e-3,
                 "ALT {label} cost {got} != reference Dijkstra {expected}"
@@ -4585,6 +4603,32 @@ mod tests {
         assert_eq!(
             endpoint_failure_stage(true, true),
             QueryStage::EdgeSearch
+        );
+    }
+
+    #[test]
+    fn spur_cancel_eliminates_180_backtracks() {
+        let mut route = Vec::new();
+        for c in [
+            SurfaceCell::new(0, 0, 0),
+            SurfaceCell::new(1, 0, 0),
+            SurfaceCell::new(2, 0, 0),
+            SurfaceCell::new(2, 1, 0),
+            SurfaceCell::new(2, 2, 0),
+            SurfaceCell::new(2, 1, 0),
+            SurfaceCell::new(2, 0, 0),
+            SurfaceCell::new(3, 0, 0),
+        ] {
+            push_cell_no_spur(&mut route, c);
+        }
+        assert_eq!(
+            route,
+            vec![
+                SurfaceCell::new(0, 0, 0),
+                SurfaceCell::new(1, 0, 0),
+                SurfaceCell::new(2, 0, 0),
+                SurfaceCell::new(3, 0, 0),
+            ]
         );
     }
 }

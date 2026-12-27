@@ -247,6 +247,7 @@ def test_agent_sidecar_unit_contract() -> None:
     assert "Environment=LINGTU_YUNZHUO_AVOID_BRIDGE=0" in unit
     assert "Environment=LINGTU_DRIFT_WATCHDOG=0" in unit
     assert "Environment=LINGTU_BLACKBOX_ENABLED=0" in unit
+    assert "Environment=LINGTU_MODE_RECONCILER_ENABLED=0" in unit
     assert "EnvironmentFile=-/run/lingtu/session.env" in unit
     assert "ExecStart=/bin/bash /opt/lingtu/current/scripts/deploy/thunder/run_agent_sidecar.sh" in unit
     assert "[Install]" not in unit
@@ -383,7 +384,8 @@ def test_agent_sidecar_launcher(tmp_path: Path) -> None:
         'printf "HOST=%s\\n" "${LINGTU_GATEWAY_HOST:-}"\n'
         'printf "PORT=%s\\n" "${LINGTU_GATEWAY_PORT:-}"\n'
         'printf "YUNZHUO=%s\\n" "${LINGTU_YUNZHUO_AVOID_BRIDGE:-}"\n'
-        'printf "BLACKBOX=%s\\n" "${LINGTU_BLACKBOX_ENABLED:-}"\n',
+        'printf "BLACKBOX=%s\\n" "${LINGTU_BLACKBOX_ENABLED:-}"\n'
+        'printf "RECONCILER=%s\\n" "${LINGTU_MODE_RECONCILER_ENABLED:-}"\n',
         encoding="utf-8",
         newline="\n",
     )
@@ -418,6 +420,12 @@ def test_agent_sidecar_launcher(tmp_path: Path) -> None:
     assert lines["PORT"] == "5051"
     assert lines["YUNZHUO"] == "0"
     assert lines["BLACKBOX"] == "0"
+    assert lines["RECONCILER"] == "0"
+
+    opt_in = invoke({"LINGTU_PROFILE": "semantic", "LINGTU_MODE_RECONCILER_ENABLED": "1"})
+    assert opt_in.returncode == 0, opt_in.stderr
+    opt_lines = dict(line.split("=", 1) for line in opt_in.stdout.splitlines() if "=" in line)
+    assert opt_lines["RECONCILER"] == "1"
 
     bad_host = invoke({"LINGTU_PROFILE": "semantic", "LINGTU_AGENT_HOST": "0.0.0.0"})
     assert bad_host.returncode == 2

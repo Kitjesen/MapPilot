@@ -166,7 +166,6 @@ def test_deferred_real_host_serves_grpc_and_closes_it(tmp_path, monkeypatch):
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
     gateway = GatewayModule(host="127.0.0.1", grpc_port=port)
-    gateway._drift_watchdog_enabled = False
 
     def run_http(stop_event):
         assert gateway._defer_server is True
@@ -225,3 +224,48 @@ def test_deferred_real_host_bind_failure_cleans_up_without_masking_error(tmp_pat
     if cleanup_fails:
         assert "Failed to stop Host after an earlier failure" in caplog.text
         assert "cleanup failed" in caplog.text
+
+
+# Sidecar mode must not start the mode reconciler unless explicitly opted in.
+@pytest.mark.parametrize(
+    ("sidecar", "reconciler_env", "expected_started"),
+    [
+        (None, None, True),
+        ("1", None, False),
+        ("1", "0", False),
+        ("1", "1", True),
+        ("0", "0", False),
+    ],
+)
+def test_sidecar_skips_mode_reconciler(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sidecar: str | None,
+    reconciler_env: str | None,
+    expected_started: bool,
+) -> None:
+    events: list[str] = []
+    plan = _FakePlan(events)
+    _patch_plan(monkeypatch, tmp_path, plan)
+
+    class _ReconcilerGateway(_FakeGateway):
+        def start_mode_reconciler(self) -> None:
+            self._events.append("reconciler")
+
+    class _ReconcilerSystem(_FakeSystem):
+        def __init__(self) -> None:
+            self._events = events
+            self.gateway = _ReconcilerGateway(events)
+
+    monkeypatch.setattr(plan, "build", _ReconcilerSystem)
+    if sidecar is None:
+        monkeypatch.delenv("LINGTU_AGENT_SIDECAR", raising=False)
+    else:
+        monkeypatch.setenv("LINGTU_AGENT_SIDECAR", sidecar)
+    if reconciler_env is None:
+        monkeypatch.delenv("LINGTU_MODE_RECONCILER_ENABLED", raising=False)
+    else:
+        monkeypatch.setenv("LINGTU_MODE_RECONCILER_ENABLED", reconciler_env)
+
+    assert host_process.run(threading.Event()) == 0
+    assert ("reconciler" in events) is expected_started

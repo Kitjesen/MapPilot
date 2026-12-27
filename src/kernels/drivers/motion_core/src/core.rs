@@ -37,19 +37,6 @@ pub enum ActionReason {
 }
 
 impl ActionReason {
-    pub fn from_u32(v: u32) -> Option<Self> {
-        match v {
-            0 => Some(Self::Command),
-            1 => Some(Self::Watchdog),
-            2 => Some(Self::InvalidFrame),
-            3 => Some(Self::NonFinite),
-            4 => Some(Self::ConnectProbe),
-            5 => Some(Self::Fault),
-            6 => Some(Self::Shutdown),
-            _ => None,
-        }
-    }
-
     pub fn name(self) -> &'static str {
         match self {
             Self::Command => "command",

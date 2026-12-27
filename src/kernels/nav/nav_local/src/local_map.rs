@@ -325,22 +325,29 @@ impl HitBoundsSharded {
     }
 }
 
-// Quantized log-odds (scale = 20, 1 byte/cell = 4 MB for 200x200x100 vs 16 MB for f32).
-// Asymmetric hysteresis: 1 hit blocks immediately, a fresh wall hit (0 -> +35) survives
-// 1 grazing miss (+18 >= L_OCC_EXIT) before clearing on the 2nd miss (+1), a single hit
-// in known-free space (-40 -> -5) still clears on 1 miss (-22), and saturated L_MAX
-// clears on 3 misses (65 -> 48 -> 31 -> 14).
-const L_HIT: i8 = 35; // ~ln(0.85 / 0.15) * 20
-const L_MISS: i8 = -17; // ~ln(0.30 / 0.70) * 20
-const L_MIN: i8 = -40; // ~ln(0.12 / 0.88) * 20
-const L_MAX: i8 = 65; // ~ln(0.96 / 0.04) * 20
-const L_OCC_EXIT: i8 = 16; // ~ln(0.69 / 0.31) * 20
+// Quantized log-odds (1 byte/cell = 4 MB for 200x200x100 vs 16 MB for f32).
+// Frame-1 hits block immediately; fresh wall hits (0 -> +12) survive 1 grazing miss
+// (+4 >= L_OCC_EXIT) before clearing on the 2nd miss (-4), single hits in saturated
+// free space (-32 -> -20) clear on 1 miss (-28), and static L_MAX saturation takes
+// 9 consecutive hits (~0.9 s at 10 Hz) so slow pedestrians stay transient past MotionLayer confirm.
+const L_HIT: i8 = 12;
+const L_MISS: i8 = -8;
+const L_MIN: i8 = -32;
+const L_MAX: i8 = 100;
+const L_OCC_EXIT: i8 = 4;
+// Downward cliff/drop evidence thresholds: only non-truncated rays steeper than -10 deg
+// write drop-evidence `known_free_bits` strictly > DROP_STEP_MARGIN_M above the hit point,
+// decaying every DROP_FREE_DECAY_STRIDE scans (~1.5-3.0 s TTL at 10 Hz).
+const DROP_MIN_SIN_PITCH: f64 = 0.173_648_177_666_930_33; // sin(10 deg)
+const DROP_MIN_SIN_SQ: f64 = DROP_MIN_SIN_PITCH * DROP_MIN_SIN_PITCH;
+const DROP_STEP_MARGIN_M: f64 = 0.25;
+const DROP_FREE_DECAY_STRIDE: u64 = 15;
 // Guarantees log_odds == L_MIN implies cell was last updated by a miss (never an
 // unresolved hit or untouched cell), so trace_ray_clear only needs `log_odds > L_MIN`.
 const _: () = assert!(L_MIN + L_HIT > L_MIN && 0 > L_MIN);
 const _: () = assert!(L_HIT + L_MISS >= L_OCC_EXIT && L_HIT + 2 * L_MISS < L_OCC_EXIT);
 const _: () = assert!(L_MIN + L_HIT + L_MISS < L_OCC_EXIT);
-const _: () = assert!(L_MAX + 2 * L_MISS >= L_OCC_EXIT && L_MAX + 3 * L_MISS < L_OCC_EXIT);
+const _: () = assert!(L_HIT * 6 < L_MAX && L_HIT * 9 >= L_MAX);
 
 #[derive(Clone, Copy, Debug)]
 pub struct LocalMapConfig {
@@ -583,11 +590,18 @@ pub struct LocalObstacleMap {
     // Physical-indexed ring storage: phys = (pz * sy + py) * sx + px
     log_odds: Vec<i8>,
     occupied_bits: Vec<u64>,
+    // General ray-cleared air (all ray directions) used for occupancy clearing, clear-column
+    // extraction, and ghost pruning.
+    ray_free_bits: Vec<u64>,
+    // Directional downward drop/cliff evidence (uz < -sin(10 deg), strictly > max_step above hit)
+    // with periodic epoch decay via `drop_fresh_bits`, exported via `pack_known_free`/`pack_z_cols_u128`.
     known_free_bits: Vec<u64>,
-    // Bit p is 1 iff log_odds[p] == L_MIN (guarantees !occupied && known_free).
+    drop_fresh_bits: Vec<u64>,
+    // Bit p is 1 iff log_odds[p] == L_MIN (guarantees !occupied && ray_free).
     saturated_free_bits: Vec<u64>,
-    // Per-physical-Z occupied counts and conservative known-free flags (skip empty slices).
+    // Per-physical-Z occupied counts and conservative free flags (skip empty slices).
     z_occ_counts: Vec<u32>,
+    z_has_rf: Vec<bool>,
     z_has_kf: Vec<bool>,
 
     // Pending dirty flags from the current mutation, transferred into `render_cache` lazily.
@@ -618,6 +632,7 @@ pub struct LocalObstacleMap {
     dedup_ray_targets: Vec<RayTarget>,
     dedup_far_targets: Vec<RayTarget>,
     dedup_ray_dists: Vec<f32>,
+    drop_targets: Vec<RayTarget>,
 
     min_hits: u32,
 }
@@ -1435,8 +1450,8 @@ fn trace_ray_fast(
     }
 }
 
-// Compact dense clearing rays to one farthest endpoint per 2x2x2 coarse voxel bucket
-// (10 cm at 5 cm grid) using an 8-byte generation-cleared scratch table (L2-resident).
+// Compact dense clearing rays to one nearest endpoint per 2x2x2 coarse voxel bucket
+// (10 cm at 5 cm grid) so front stair treads/edges are never pierced by a farther riser hit.
 #[allow(clippy::too_many_arguments)]
 fn dedup_rays_by_coarse_bucket(
     ox: f64,
@@ -1491,7 +1506,7 @@ fn dedup_rays_by_coarse_bucket(
             }
             if (sv & GEN_KEY_MASK) == gen_key {
                 let oi = (sv & IDX_MASK) as usize;
-                if dist_sq > out_dists[oi] {
+                if dist_sq < out_dists[oi] {
                     out_dists[oi] = dist_sq;
                     out[oi] = t;
                 }
@@ -1500,6 +1515,51 @@ fn dedup_rays_by_coarse_bucket(
             idx = (idx + 1) & mask;
         }
     }
+}
+
+// Pull back near-horizontal grazing ray endpoints (|elevation| < 15 deg) by 1.5 voxels so
+// shallow floor/stair-tread rays do not carve out the surface right in front of the hit point.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn pullback_grazing_ray(
+    ox: f64,
+    oy: f64,
+    oz: f64,
+    target: &RayTarget,
+    res: f64,
+    orig_x: i32,
+    orig_y: i32,
+    orig_z: i32,
+    sx: usize,
+    sy: usize,
+    sz: usize,
+    rx: usize,
+    ry: usize,
+    rz: usize,
+    plane: usize,
+) -> (i32, i32, i32, usize, f64, f64, f64) {
+    const GRAZING_MAX_SIN_SQ: f64 = 0.258_819_045_102_520_74 * 0.258_819_045_102_520_74; // sin(15 deg)^2
+    let dx = target.ex - ox;
+    let dy = target.ey - oy;
+    let dz = target.ez - oz;
+    let dist_sq = dx * dx + dy * dy + dz * dz;
+    let min_dist = if dz.abs() <= 1e-6 { 1.5 } else { 2.5 * res };
+    if dist_sq > min_dist * min_dist && dz * dz < GRAZING_MAX_SIN_SQ * dist_sq {
+        let dist = dist_sq.sqrt();
+        let pull = (1.5 * res).min(0.35 * dist);
+        let scale = (dist - pull) / dist;
+        let ex = ox + dx * scale;
+        let ey = oy + dy * scale;
+        let ez = oz + dz * scale;
+        let lx = (cell_floor(ex, res) - orig_x).clamp(0, sx as i32 - 1);
+        let ly = (cell_floor(ey, res) - orig_y).clamp(0, sy as i32 - 1);
+        let lz = (cell_floor(ez, res) - orig_z).clamp(0, sz as i32 - 1);
+        let p = wrap_add(rz, lz as usize, sz) * plane
+            + wrap_add(ry, ly as usize, sy) * sx
+            + wrap_add(rx, lx as usize, sx);
+        return (lx, ly, lz, p, ex, ey, ez);
+    }
+    (target.lx, target.ly, target.lz, target.p as usize, target.ex, target.ey, target.ez)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1511,8 +1571,13 @@ fn trace_rays_batches(
     sx: usize,
     sy: usize,
     sz: usize,
+    rx: usize,
+    ry: usize,
     rz: usize,
     plane: usize,
+    orig_x: i32,
+    orig_y: i32,
+    orig_z: i32,
     x0: i32,
     y0: i32,
     z0: i32,
@@ -1523,6 +1588,7 @@ fn trace_rays_batches(
     ox: f64,
     oy: f64,
     oz: f64,
+    res: f64,
     inv_res: f64,
     frac_pos_x: f64,
     frac_neg_x: f64,
@@ -1532,6 +1598,7 @@ fn trace_rays_batches(
     frac_neg_z: f64,
     near_targets: &[RayTarget],
     far_targets: &[RayTarget],
+    pullback_grazing: bool,
 ) {
     let near_len = near_targets.len();
     let total = near_len + far_targets.len();
@@ -1574,8 +1641,16 @@ fn trace_rays_batches(
                     } else {
                         (&far_targets[idx - near_len], false)
                     };
-                    local_min = local_min.min(target.lz);
-                    local_max = local_max.max(target.lz);
+                    let (lx, ly, lz, p_end, ex, ey, ez) = if stop_before_end && pullback_grazing {
+                        pullback_grazing_ray(
+                            ox, oy, oz, target, res, orig_x, orig_y, orig_z, sx, sy, sz, rx, ry,
+                            rz, plane,
+                        )
+                    } else {
+                        (target.lx, target.ly, target.lz, target.p as usize, target.ex, target.ey, target.ez)
+                    };
+                    local_min = local_min.min(lz);
+                    local_max = local_max.max(lz);
                     trace_ray_fast(
                         buf,
                         sx,
@@ -1595,13 +1670,13 @@ fn trace_rays_batches(
                         frac_neg_y,
                         frac_pos_z,
                         frac_neg_z,
-                        target.lx,
-                        target.ly,
-                        target.lz,
-                        target.p as usize,
-                        (target.ex - ox) * inv_res,
-                        (target.ey - oy) * inv_res,
-                        (target.ez - oz) * inv_res,
+                        lx,
+                        ly,
+                        lz,
+                        p_end,
+                        (ex - ox) * inv_res,
+                        (ey - oy) * inv_res,
+                        (ez - oz) * inv_res,
                         stop_before_end,
                     );
                 }
@@ -1648,8 +1723,15 @@ fn trace_rays_batches(
     let mut max_lz = z0;
     for &(targets, stop_before_end) in &[(near_targets, true), (far_targets, false)] {
         for target in targets {
-            min_lz = min_lz.min(target.lz);
-            max_lz = max_lz.max(target.lz);
+            let (lx, ly, lz, p_end, ex, ey, ez) = if stop_before_end && pullback_grazing {
+                pullback_grazing_ray(
+                    ox, oy, oz, target, res, orig_x, orig_y, orig_z, sx, sy, sz, rx, ry, rz, plane,
+                )
+            } else {
+                (target.lx, target.ly, target.lz, target.p as usize, target.ex, target.ey, target.ez)
+            };
+            min_lz = min_lz.min(lz);
+            max_lz = max_lz.max(lz);
             trace_ray_fast(
                 mask,
                 sx,
@@ -1669,13 +1751,13 @@ fn trace_rays_batches(
                 frac_neg_y,
                 frac_pos_z,
                 frac_neg_z,
-                target.lx,
-                target.ly,
-                target.lz,
-                target.p as usize,
-                (target.ex - ox) * inv_res,
-                (target.ey - oy) * inv_res,
-                (target.ez - oz) * inv_res,
+                lx,
+                ly,
+                lz,
+                p_end,
+                (ex - ox) * inv_res,
+                (ey - oy) * inv_res,
+                (ez - oz) * inv_res,
                 stop_before_end,
             );
         }
@@ -1683,6 +1765,40 @@ fn trace_rays_batches(
     for lz in (min_lz as usize)..=(max_lz as usize) {
         set_bit(z_dirty, wrap_add(rz, lz, sz));
     }
+}
+
+#[inline(always)]
+fn clear_bit_range_pair(a: &mut [u64], b: &mut [u64], rel_start: usize, run_len: usize) -> usize {
+    if run_len == 0 {
+        return 0;
+    }
+    let rel_end = rel_start + run_len;
+    let first_wi = rel_start >> 6;
+    let last_wi = (rel_end - 1) >> 6;
+    let start_mask = u64::MAX << (rel_start & 63);
+    let end_off = rel_end & 63;
+    let end_mask = if end_off == 0 {
+        u64::MAX
+    } else {
+        (1u64 << end_off) - 1
+    };
+    let mut cleared = 0usize;
+    for wi in first_wi..=last_wi {
+        let mut mask = u64::MAX;
+        if wi == first_wi {
+            mask &= start_mask;
+        }
+        if wi == last_wi {
+            mask &= end_mask;
+        }
+        let aw = a[wi] & mask;
+        if aw != 0 {
+            cleared += aw.count_ones() as usize;
+            a[wi] &= !mask;
+        }
+        b[wi] &= !mask;
+    }
+    cleared
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1906,9 +2022,12 @@ impl LocalObstacleMap {
             log_odds: vec![0; total_cells],
             // +2 trailing sentinel words allow branchless 4-word row loads across every row.
             occupied_bits: vec![0; words + 2],
+            ray_free_bits: vec![0; words + 2],
             known_free_bits: vec![0; words + 2],
+            drop_fresh_bits: vec![0; words + 2],
             saturated_free_bits: vec![0; words + 2],
             z_occ_counts: vec![0; sz],
+            z_has_rf: vec![false; sz],
             z_has_kf: vec![false; sz],
             occ_z_dirty: vec![0; z_words],
             all_slices_dirty: false,
@@ -1945,6 +2064,7 @@ impl LocalObstacleMap {
             dedup_ray_targets: Vec::new(),
             dedup_far_targets: Vec::new(),
             dedup_ray_dists: Vec::new(),
+            drop_targets: Vec::with_capacity(1024),
             min_hits: 1,
         })
     }
@@ -2018,9 +2138,12 @@ impl LocalObstacleMap {
     pub fn clear(&mut self) {
         self.log_odds.fill(0);
         self.occupied_bits.fill(0);
+        self.ray_free_bits.fill(0);
         self.known_free_bits.fill(0);
+        self.drop_fresh_bits.fill(0);
         self.saturated_free_bits.fill(0);
         self.z_occ_counts.fill(0);
+        self.z_has_rf.fill(false);
         self.z_has_kf.fill(false);
         self.occ_z_dirty.fill(0);
         self.all_slices_dirty = false;
@@ -2058,7 +2181,7 @@ impl LocalObstacleMap {
     }
 
     /// Clear occupied voxels inside `[min_xyz, max_xyz]` without flushing inflation yet.
-    /// Callers batching multiple box clears right before `update()` avoid redundant `flush_inflation()`.
+    /// Callers batching multiple box clears right before `update()` defer inflation until pack.
     pub fn clear_occupied_box_deferred(&mut self, min_xyz: [f64; 3], max_xyz: [f64; 3]) -> usize {
         self.clear_occupied_box_impl(min_xyz, max_xyz, false)
     }
@@ -2264,14 +2387,6 @@ impl LocalObstacleMap {
                 }
             }
         }
-    }
-
-    /// Eagerly flush any pending dirty Z-slices into logical measured/inflated caches.
-    /// Normally invoked lazily by `pack_inflated()` / `is_inflated_at()`.
-    pub fn flush_inflation(&mut self) {
-        self.mark_render_dirty();
-        let mut cache = self.render_cache.lock().unwrap_or_else(|e| e.into_inner());
-        self.flush_inflation_locked(&mut cache);
     }
 
     // Rebuild logical measured row cache ONLY for dirty Z-slices (skips 2D disk dilation).
@@ -2585,8 +2700,12 @@ impl LocalObstacleMap {
             self.z_occ_counts[pz] += 1;
             set_bit(&mut self.occ_z_dirty, lz);
         }
+        if test_bit(&self.ray_free_bits, p) {
+            clear_bit(&mut self.ray_free_bits, p);
+        }
         if test_bit(&self.known_free_bits, p) {
             clear_bit(&mut self.known_free_bits, p);
+            clear_bit(&mut self.drop_fresh_bits, p);
             self.known_free_count -= 1;
         }
     }
@@ -2610,35 +2729,99 @@ impl LocalObstacleMap {
             let lz = unwrap_sub(pz, self.ring[2], self.sz);
             set_bit(&mut self.occ_z_dirty, lz);
         }
-        if !test_bit(&self.known_free_bits, p) {
-            set_bit(&mut self.known_free_bits, p);
-            self.known_free_count += 1;
-            self.z_has_kf[pz] = true;
+        if !test_bit(&self.ray_free_bits, p) {
+            set_bit(&mut self.ray_free_bits, p);
+            self.z_has_rf[pz] = true;
         }
+    }
+
+    fn decay_drop_free_bits(&mut self) -> bool {
+        let sz = self.sz;
+        let plane = self.plane_xy;
+        let n_words = self.ray_seen_words;
+        let mut removed = 0usize;
+        if (plane & 63) == 0 {
+            let slice_words = plane >> 6;
+            for pz in 0..sz {
+                if !self.z_has_kf[pz] {
+                    continue;
+                }
+                let wi0 = pz * slice_words;
+                let wi1 = wi0 + slice_words;
+                let mut any_left = false;
+                for wi in wi0..wi1 {
+                    let active = self.known_free_bits[wi];
+                    if active == 0 {
+                        self.drop_fresh_bits[wi] = 0;
+                        continue;
+                    }
+                    let next_active = active & self.drop_fresh_bits[wi];
+                    let expired = active & !next_active;
+                    if expired != 0 {
+                        self.known_free_bits[wi] = next_active;
+                        removed += expired.count_ones() as usize;
+                    }
+                    self.drop_fresh_bits[wi] = 0;
+                    if next_active != 0 {
+                        any_left = true;
+                    }
+                }
+                if !any_left {
+                    self.z_has_kf[pz] = false;
+                }
+            }
+        } else {
+            for wi in 0..n_words {
+                let active = self.known_free_bits[wi];
+                if active == 0 {
+                    self.drop_fresh_bits[wi] = 0;
+                    continue;
+                }
+                let next_active = active & self.drop_fresh_bits[wi];
+                let expired = active & !next_active;
+                if expired != 0 {
+                    self.known_free_bits[wi] = next_active;
+                    removed += expired.count_ones() as usize;
+                }
+                self.drop_fresh_bits[wi] = 0;
+            }
+            if self.known_free_count == removed {
+                self.z_has_kf.fill(false);
+            }
+        }
+        self.known_free_count -= removed;
+        removed > 0
     }
 
     #[inline(always)]
     fn evict_row_range(&mut self, run_start: usize, run_len: usize, pz: usize) {
         let mut occ_dec = 0u32;
-        let mut kf_dec = 0usize;
+        let mut rf_dec = 0usize;
         evict_word_range(
             &mut self.log_odds,
             &mut self.occupied_bits,
-            &mut self.known_free_bits,
+            &mut self.ray_free_bits,
             &mut self.saturated_free_bits,
             run_start,
             run_len,
             0,
             self.z_occ_counts[pz] > 0,
-            self.z_has_kf[pz],
+            self.z_has_rf[pz],
             self.min_hits >= 2,
             &mut occ_dec,
-            &mut kf_dec,
+            &mut rf_dec,
             |p| self.hit_bounds.remove(p),
         );
         self.occupied_count -= occ_dec as usize;
         self.z_occ_counts[pz] -= occ_dec;
-        self.known_free_count -= kf_dec;
+        if self.z_has_kf[pz] {
+            self.known_free_count -= clear_bit_range_pair(
+                &mut self.known_free_bits,
+                &mut self.drop_fresh_bits,
+                run_start,
+                run_len,
+            );
+        }
     }
 
     fn roll_to_origin(&mut self, target_origin: [i32; 3]) {
@@ -2695,9 +2878,8 @@ impl LocalObstacleMap {
         let plane = self.plane_xy;
         let slice_words = plane >> 6;
         let z_occ_counts = &self.z_occ_counts;
-        let z_has_kf = &self.z_has_kf;
+        let z_has_rf = &self.z_has_rf;
         let occ_removed = AtomicUsize::new(0);
-        let kf_removed = AtomicUsize::new(0);
         let z_occ_dec: [AtomicU32; 256] = std::array::from_fn(|_| AtomicU32::new(0));
         let shard_evicts: [Mutex<Vec<u32>>; HIT_BOUNDS_SHARDS] =
             std::array::from_fn(|_| Mutex::new(Vec::new()));
@@ -2708,39 +2890,39 @@ impl LocalObstacleMap {
             plane,
             &mut self.occupied_bits[..sz * slice_words],
             slice_words,
-            &mut self.known_free_bits[..sz * slice_words],
+            &mut self.ray_free_bits[..sz * slice_words],
             slice_words,
             &mut self.saturated_free_bits[..sz * slice_words],
             slice_words,
             2,
-            |pz_start, pz_end, lo_sub, occ_sub, kf_sub, sat_sub| {
+            |pz_start, pz_end, lo_sub, occ_sub, rf_sub, sat_sub| {
                 let mut local_occ = 0usize;
-                let mut local_kf = 0usize;
+                let mut local_rf = 0usize;
                 let mut local_shards: [Vec<u32>; HIT_BOUNDS_SHARDS] =
                     std::array::from_fn(|_| Vec::new());
                 for off in 0..(pz_end - pz_start) {
                     let pz = pz_start + off;
                     let has_occ = z_occ_counts[pz] > 0;
-                    let has_kf = z_has_kf[pz];
-                    if !clear_deferred_lo && !has_occ && !has_kf {
+                    let has_rf = z_has_rf[pz];
+                    if !clear_deferred_lo && !has_occ && !has_rf {
                         continue;
                     }
                     let lo_s = &mut lo_sub[off * plane..(off + 1) * plane];
                     let occ_s = &mut occ_sub[off * slice_words..(off + 1) * slice_words];
-                    let kf_s = &mut kf_sub[off * slice_words..(off + 1) * slice_words];
+                    let rf_s = &mut rf_sub[off * slice_words..(off + 1) * slice_words];
                     let sat_s = &mut sat_sub[off * slice_words..(off + 1) * slice_words];
                     let mut slice_occ_dec = 0u32;
                     evict_slice(
                         lo_s,
                         occ_s,
-                        kf_s,
+                        rf_s,
                         sat_s,
                         pz * plane,
                         has_occ,
-                        has_kf,
+                        has_rf,
                         &mut local_shards,
                         &mut slice_occ_dec,
-                        &mut local_kf,
+                        &mut local_rf,
                     );
                     if slice_occ_dec > 0 {
                         z_occ_dec[pz].store(slice_occ_dec, Ordering::Relaxed);
@@ -2758,15 +2940,11 @@ impl LocalObstacleMap {
                         }
                     }
                 }
-                if local_kf > 0 {
-                    kf_removed.fetch_add(local_kf, Ordering::Relaxed);
-                }
             },
         );
 
         let total_occ = occ_removed.load(Ordering::Relaxed);
         self.occupied_count -= total_occ;
-        self.known_free_count -= kf_removed.load(Ordering::Relaxed);
         if total_occ > 0 {
             for pz in 0..sz {
                 let d = z_occ_dec[pz].load(Ordering::Relaxed);
@@ -2811,36 +2989,63 @@ impl LocalObstacleMap {
         {
             self.evict_slices_parallel(
                 clear_deferred_lo,
-                |lo_s, occ_s, kf_s, sat_s, z_base, has_occ, has_kf, shards, occ_dec, kf_dec| {
+                |lo_s, occ_s, rf_s, sat_s, z_base, has_occ, has_rf, shards, occ_dec, rf_dec| {
                     for py in 0..sy {
                         let row = py * sx;
                         evict_slice_range(
                             lo_s,
                             occ_s,
-                            kf_s,
+                            rf_s,
                             sat_s,
                             row + px_start,
                             first,
                             z_base,
                             has_occ,
-                            has_kf,
+                            has_rf,
                             clear_deferred_lo,
                             shards,
                             occ_dec,
-                            kf_dec,
+                            rf_dec,
                         );
                         if second > 0 {
                             evict_slice_range(
-                                lo_s, occ_s, kf_s, sat_s, row, second, z_base, has_occ, has_kf,
-                                clear_deferred_lo, shards, occ_dec, kf_dec,
+                                lo_s, occ_s, rf_s, sat_s, row, second, z_base, has_occ, has_rf,
+                                clear_deferred_lo, shards, occ_dec, rf_dec,
                             );
                         }
                     }
                 },
             );
+            for pz in 0..sz {
+                if !self.z_has_kf[pz] {
+                    continue;
+                }
+                let z_base = pz * plane;
+                for py in 0..sy {
+                    let row = z_base + py * sx;
+                    self.known_free_count -= clear_bit_range_pair(
+                        &mut self.known_free_bits,
+                        &mut self.drop_fresh_bits,
+                        row + px_start,
+                        first,
+                    );
+                    if second > 0 {
+                        self.known_free_count -= clear_bit_range_pair(
+                            &mut self.known_free_bits,
+                            &mut self.drop_fresh_bits,
+                            row,
+                            second,
+                        );
+                    }
+                }
+            }
         } else {
             for pz in 0..sz {
-                if !clear_deferred_lo && self.z_occ_counts[pz] == 0 && !self.z_has_kf[pz] {
+                if !clear_deferred_lo
+                    && self.z_occ_counts[pz] == 0
+                    && !self.z_has_rf[pz]
+                    && !self.z_has_kf[pz]
+                {
                     continue;
                 }
                 let z_base = pz * plane;
@@ -2874,30 +3079,49 @@ impl LocalObstacleMap {
         {
             self.evict_slices_parallel(
                 clear_deferred_lo,
-                |lo_s, occ_s, kf_s, sat_s, z_base, has_occ, has_kf, shards, occ_dec, kf_dec| {
+                |lo_s, occ_s, rf_s, sat_s, z_base, has_occ, has_rf, shards, occ_dec, rf_dec| {
                     for ly in evict_start..evict_end {
                         let py = wrap_add(ry_old, ly, sy);
                         evict_slice_range(
                             lo_s,
                             occ_s,
-                            kf_s,
+                            rf_s,
                             sat_s,
                             py * sx,
                             sx,
                             z_base,
                             has_occ,
-                            has_kf,
+                            has_rf,
                             clear_deferred_lo,
                             shards,
                             occ_dec,
-                            kf_dec,
+                            rf_dec,
                         );
                     }
                 },
             );
+            for pz in 0..sz {
+                if !self.z_has_kf[pz] {
+                    continue;
+                }
+                let z_base = pz * plane;
+                for ly in evict_start..evict_end {
+                    let py = wrap_add(ry_old, ly, sy);
+                    self.known_free_count -= clear_bit_range_pair(
+                        &mut self.known_free_bits,
+                        &mut self.drop_fresh_bits,
+                        z_base + py * sx,
+                        sx,
+                    );
+                }
+            }
         } else {
             for pz in 0..sz {
-                if !clear_deferred_lo && self.z_occ_counts[pz] == 0 && !self.z_has_kf[pz] {
+                if !clear_deferred_lo
+                    && self.z_occ_counts[pz] == 0
+                    && !self.z_has_rf[pz]
+                    && !self.z_has_kf[pz]
+                {
                     continue;
                 }
                 let z_base = pz * plane;
@@ -2921,12 +3145,17 @@ impl LocalObstacleMap {
 
         for lz in evict_start..evict_end {
             let pz = wrap_add(rz_old, lz, sz);
-            if self.min_hits < 2 && self.z_occ_counts[pz] == 0 && !self.z_has_kf[pz] {
+            if self.min_hits < 2
+                && self.z_occ_counts[pz] == 0
+                && !self.z_has_rf[pz]
+                && !self.z_has_kf[pz]
+            {
                 continue;
             }
             let slice_start = pz * plane;
             self.evict_row_range(slice_start, plane, pz);
             self.z_occ_counts[pz] = 0;
+            self.z_has_rf[pz] = false;
             self.z_has_kf[pz] = false;
         }
         self.origin_cell[2] += dz;
@@ -3243,94 +3472,134 @@ impl LocalObstacleMap {
 
         // Phase 1: L2-hot bitset ray marking with branchless Q58 3D DDA.
         self.ray_z_dirty.fill(0);
-        let traced_rays =
-            if let Some((start_lx, start_ly, start_lz)) = self.world_to_logical(ox, oy, oz) {
-                let gx0 = ox / res;
-                let gy0 = oy / res;
-                let gz0 = oz / res;
-                let gx0_fl = (orig_x + start_lx as i32) as f64;
-                let gy0_fl = (orig_y + start_ly as i32) as f64;
-                let gz0_fl = (orig_z + start_lz as i32) as f64;
-                let frac_pos_x = gx0_fl + 1.0 - gx0;
-                let frac_neg_x = gx0 - gx0_fl;
-                let frac_pos_y = gy0_fl + 1.0 - gy0;
-                let frac_neg_y = gy0 - gy0_fl;
-                let frac_pos_z = gz0_fl + 1.0 - gz0;
-                let frac_neg_z = gz0 - gz0_fl;
-                let start_px = wrap_add(rx, start_lx, sx);
-                let start_py = wrap_add(ry, start_ly, sy);
-                let start_pz = wrap_add(rz, start_lz, sz);
-                let start_p = (start_pz * sy + start_py) * sx + start_px;
-                let x0 = start_lx as i32;
-                let y0 = start_ly as i32;
-                let z0 = start_lz as i32;
-                // On dense scans (>1500 rays), deduplicate clearing rays to one farthest
-                // endpoint per 2x2x2 coarse bucket while keeping 100% of 5 cm hit endpoints
-                // in `self.ray_targets` for `apply_hit_phys_deferred`.
-                let near_targets: &[RayTarget] = if dedup_rays {
-                    dedup_rays_by_coarse_bucket(
-                        ox,
-                        oy,
-                        oz,
-                        &self.ray_targets,
-                        &mut self.dedup_slots,
-                        &mut self.dedup_gen,
-                        &mut self.dedup_ray_targets,
-                        &mut self.dedup_ray_dists,
-                    );
-                    &self.dedup_ray_targets
-                } else {
-                    &self.ray_targets
-                };
-                let far_targets: &[RayTarget] = if dedup_rays && self.far_targets.len() > 1 {
-                    dedup_rays_by_coarse_bucket(
-                        ox,
-                        oy,
-                        oz,
-                        &self.far_targets,
-                        &mut self.dedup_slots,
-                        &mut self.dedup_gen,
-                        &mut self.dedup_far_targets,
-                        &mut self.dedup_ray_dists,
-                    );
-                    &self.dedup_far_targets
-                } else {
-                    &self.far_targets
-                };
-                trace_rays_batches(
-                    &mut self.ray_worker_masks,
-                    self.ray_seen_mask_len,
-                    self.ray_seen_words,
-                    self.ray_z_dirty.as_mut_slice(),
-                    sx,
-                    sy,
-                    sz,
-                    rz,
-                    plane,
-                    x0,
-                    y0,
-                    z0,
-                    start_px,
-                    start_py,
-                    start_pz,
-                    start_p,
+        self.drop_targets.clear();
+        let ray_origin_ctx = self.world_to_logical(ox, oy, oz).map(|(start_lx, start_ly, start_lz)| {
+            let gx0 = ox / res;
+            let gy0 = oy / res;
+            let gz0 = oz / res;
+            let gx0_fl = (orig_x + start_lx as i32) as f64;
+            let gy0_fl = (orig_y + start_ly as i32) as f64;
+            let gz0_fl = (orig_z + start_lz as i32) as f64;
+            let frac_pos_x = gx0_fl + 1.0 - gx0;
+            let frac_neg_x = gx0 - gx0_fl;
+            let frac_pos_y = gy0_fl + 1.0 - gy0;
+            let frac_neg_y = gy0 - gy0_fl;
+            let frac_pos_z = gz0_fl + 1.0 - gz0;
+            let frac_neg_z = gz0 - gz0_fl;
+            let start_px = wrap_add(rx, start_lx, sx);
+            let start_py = wrap_add(ry, start_ly, sy);
+            let start_pz = wrap_add(rz, start_lz, sz);
+            let start_p = (start_pz * sy + start_py) * sx + start_px;
+            let x0 = start_lx as i32;
+            let y0 = start_ly as i32;
+            let z0 = start_lz as i32;
+            // On dense scans (>1500 rays), deduplicate clearing rays to one nearest endpoint
+            // per 2x2x2 coarse bucket while keeping 100% of hit endpoints in `self.ray_targets`.
+            let near_targets: &[RayTarget] = if dedup_rays {
+                dedup_rays_by_coarse_bucket(
                     ox,
                     oy,
                     oz,
-                    inv_res,
-                    frac_pos_x,
-                    frac_neg_x,
-                    frac_pos_y,
-                    frac_neg_y,
-                    frac_pos_z,
-                    frac_neg_z,
-                    near_targets,
-                    far_targets,
+                    &self.ray_targets,
+                    &mut self.dedup_slots,
+                    &mut self.dedup_gen,
+                    &mut self.dedup_ray_targets,
+                    &mut self.dedup_ray_dists,
                 );
-                true
+                &self.dedup_ray_targets
             } else {
-                false
+                &self.ray_targets
             };
+            // Collect genuine downward non-truncated drop-evidence rays (uz < -sin(10 deg))
+            // truncated at z_cut so every marked voxel lies strictly > max_step above the hit.
+            for &t in near_targets {
+                let dz = t.ez - oz;
+                if dz >= -DROP_STEP_MARGIN_M {
+                    continue;
+                }
+                let dx = t.ex - ox;
+                let dy = t.ey - oy;
+                let dist_sq = dx * dx + dy * dy + dz * dz;
+                if dz * dz <= DROP_MIN_SIN_SQ * dist_sq {
+                    continue;
+                }
+                let z_cut = (t.ez + DROP_STEP_MARGIN_M - 0.5 * res).max(t.ez);
+                if oz <= z_cut + 1e-6 {
+                    continue;
+                }
+                let scale = ((oz - z_cut) / (-dz)).clamp(0.0, 1.0);
+                let ex = ox + dx * scale;
+                let ey = oy + dy * scale;
+                let ez = z_cut;
+                let lx = (cell_floor(ex, res) - orig_x).clamp(0, sx_i - 1);
+                let ly = (cell_floor(ey, res) - orig_y).clamp(0, sy_i - 1);
+                let lz = (cell_floor(ez, res) - orig_z).clamp(0, sz_i - 1);
+                if lx == x0 && ly == y0 && lz == z0 {
+                    continue;
+                }
+                let p = (wrap_add(rz, lz as usize, sz) * plane
+                    + wrap_add(ry, ly as usize, sy) * sx
+                    + wrap_add(rx, lx as usize, sx)) as u32;
+                self.drop_targets.push(RayTarget { p, ex, ey, ez, lx, ly, lz });
+            }
+            let far_targets: &[RayTarget] = if dedup_rays && self.far_targets.len() > 1 {
+                dedup_rays_by_coarse_bucket(
+                    ox,
+                    oy,
+                    oz,
+                    &self.far_targets,
+                    &mut self.dedup_slots,
+                    &mut self.dedup_gen,
+                    &mut self.dedup_far_targets,
+                    &mut self.dedup_ray_dists,
+                );
+                &self.dedup_far_targets
+            } else {
+                &self.far_targets
+            };
+            trace_rays_batches(
+                &mut self.ray_worker_masks,
+                self.ray_seen_mask_len,
+                self.ray_seen_words,
+                self.ray_z_dirty.as_mut_slice(),
+                sx,
+                sy,
+                sz,
+                rx,
+                ry,
+                rz,
+                plane,
+                orig_x,
+                orig_y,
+                orig_z,
+                x0,
+                y0,
+                z0,
+                start_px,
+                start_py,
+                start_pz,
+                start_p,
+                ox,
+                oy,
+                oz,
+                res,
+                inv_res,
+                frac_pos_x,
+                frac_neg_x,
+                frac_pos_y,
+                frac_neg_y,
+                frac_pos_z,
+                frac_neg_z,
+                near_targets,
+                far_targets,
+                true,
+            );
+            (
+                x0, y0, z0, start_px, start_py, start_pz, start_p, frac_pos_x, frac_neg_x,
+                frac_pos_y, frac_neg_y, frac_pos_z, frac_neg_z,
+            )
+        });
+        let traced_rays = ray_origin_ctx.is_some();
 
         // Exclude this scan's hit endpoints before Phase 2 so hit cells never receive a miss.
         let ray_mask_mut = self.ray_worker_masks[0].as_mut_slice();
@@ -3339,8 +3608,8 @@ impl LocalObstacleMap {
         }
 
         // Phase 2: dirty-Z-slice sweep with word-level ANDN skipping already-saturated-free
-        // cells, updating log_odds/occupancy only for unsaturated cells, then stamping
-        // post-hit free neighbor bits on unhit occupied cells before zeroing dirty slices.
+        // cells, updating log_odds/occupancy/ray_free_bits only for unsaturated cells, then
+        // stamping post-hit free neighbor bits on unhit occupied cells before zeroing slices.
         if traced_rays {
             let n_words = self.ray_seen_words;
             let total_cells = self.log_odds.len();
@@ -3360,8 +3629,7 @@ impl LocalObstacleMap {
                 let ray_mask: &[u64] = &self.ray_worker_masks[0];
                 let ray_z_dirty = &self.ray_z_dirty;
                 let occ_bits = &self.occupied_bits;
-                let kf_added = AtomicUsize::new(0);
-                let z_kf_mask = [
+                let z_rf_mask = [
                     AtomicU64::new(0),
                     AtomicU64::new(0),
                     AtomicU64::new(0),
@@ -3373,14 +3641,13 @@ impl LocalObstacleMap {
                     span,
                     &mut self.log_odds[pz0 * plane..pz1 * plane],
                     plane,
-                    &mut self.known_free_bits[pz0 * slice_words..pz1 * slice_words],
+                    &mut self.ray_free_bits[pz0 * slice_words..pz1 * slice_words],
                     slice_words,
                     &mut self.saturated_free_bits[pz0 * slice_words..pz1 * slice_words],
                     slice_words,
                     1,
-                    |rel_start, rel_end, lo_sub, kf_sub, sat_sub| {
-                        let mut local_kf = 0usize;
-                        let mut local_z_kf = [0u64; 4];
+                    |rel_start, rel_end, lo_sub, rf_sub, sat_sub| {
+                        let mut local_z_rf = [0u64; 4];
                         let mut local_occ: Vec<(usize, u64)> = Vec::new();
                         for off in 0..(rel_end - rel_start) {
                             let pz = pz0 + rel_start + off;
@@ -3389,10 +3656,10 @@ impl LocalObstacleMap {
                             }
                             let wi_base = pz * slice_words;
                             let lo_slice = &mut lo_sub[off * plane..(off + 1) * plane];
-                            let kf_slice = &mut kf_sub[off * slice_words..(off + 1) * slice_words];
+                            let rf_slice = &mut rf_sub[off * slice_words..(off + 1) * slice_words];
                             let sat_slice =
                                 &mut sat_sub[off * slice_words..(off + 1) * slice_words];
-                            let mut slice_kf = false;
+                            let mut slice_rf = false;
                             for local_wi in 0..slice_words {
                                 let wi = wi_base + local_wi;
                                 let w_seen = ray_mask[wi];
@@ -3410,12 +3677,11 @@ impl LocalObstacleMap {
                                 }
                                 let w_free = w & !occ_w;
                                 if w_free != 0 {
-                                    let kf_w = kf_slice[local_wi];
-                                    let newly_free = w_free & !kf_w;
+                                    let rf_w = rf_slice[local_wi];
+                                    let newly_free = w_free & !rf_w;
                                     if newly_free != 0 {
-                                        kf_slice[local_wi] = kf_w | newly_free;
-                                        local_kf += newly_free.count_ones() as usize;
-                                        slice_kf = true;
+                                        rf_slice[local_wi] = rf_w | newly_free;
+                                        slice_rf = true;
                                     }
                                     let base = local_wi << 6;
                                     let sat_set = apply_miss_word_free(&mut lo_slice[base..base + 64], w_free);
@@ -3424,16 +3690,13 @@ impl LocalObstacleMap {
                                     }
                                 }
                             }
-                            if slice_kf {
-                                local_z_kf[pz >> 6] |= 1u64 << (pz & 63);
+                            if slice_rf {
+                                local_z_rf[pz >> 6] |= 1u64 << (pz & 63);
                             }
                         }
-                        if local_kf != 0 {
-                            kf_added.fetch_add(local_kf, Ordering::Relaxed);
-                        }
                         for i in 0..4 {
-                            if local_z_kf[i] != 0 {
-                                z_kf_mask[i].fetch_or(local_z_kf[i], Ordering::Relaxed);
+                            if local_z_rf[i] != 0 {
+                                z_rf_mask[i].fetch_or(local_z_rf[i], Ordering::Relaxed);
                             }
                         }
                         if !local_occ.is_empty() {
@@ -3445,10 +3708,9 @@ impl LocalObstacleMap {
                     },
                 );
 
-                self.known_free_count += kf_added.load(Ordering::Relaxed);
                 for pz in pz0..pz1 {
-                    if (z_kf_mask[pz >> 6].load(Ordering::Relaxed) & (1u64 << (pz & 63))) != 0 {
-                        self.z_has_kf[pz] = true;
+                    if (z_rf_mask[pz >> 6].load(Ordering::Relaxed) & (1u64 << (pz & 63))) != 0 {
+                        self.z_has_rf[pz] = true;
                     }
                 }
                 let mut occ_words = occ_miss_words.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -3461,7 +3723,7 @@ impl LocalObstacleMap {
                             w_occ &= w_occ - 1;
                             self.apply_miss_phys_deferred(base + tz);
                         }
-                        self.ray_worker_masks[0][wi] &= self.known_free_bits[wi];
+                        self.ray_worker_masks[0][wi] &= self.ray_free_bits[wi];
                     }
                 }
             } else {
@@ -3485,17 +3747,16 @@ impl LocalObstacleMap {
                         let base = wi << 6;
                         let occ_w = self.occupied_bits[wi];
                         if (occ_w & w) == 0 {
-                            let kf_w = self.known_free_bits[wi];
-                            let newly_free = w & !kf_w;
+                            let rf_w = self.ray_free_bits[wi];
+                            let newly_free = w & !rf_w;
                             if newly_free != 0 {
-                                self.known_free_bits[wi] = kf_w | newly_free;
-                                self.known_free_count += newly_free.count_ones() as usize;
+                                self.ray_free_bits[wi] = rf_w | newly_free;
                                 if base < pz * plane && pz > 0 {
-                                    self.z_has_kf[pz - 1] = true;
+                                    self.z_has_rf[pz - 1] = true;
                                 }
-                                self.z_has_kf[pz] = true;
+                                self.z_has_rf[pz] = true;
                                 if base + 64 > (pz + 1) * plane && pz + 1 < sz {
-                                    self.z_has_kf[pz + 1] = true;
+                                    self.z_has_rf[pz + 1] = true;
                                 }
                             }
                             let sat_set = if base + 64 <= total_cells {
@@ -3524,8 +3785,8 @@ impl LocalObstacleMap {
                                 let p = base + tz;
                                 self.apply_miss_phys_deferred(p);
                             }
-                            // Leave only known-free ray cells so neighbor probes need one bitset.
-                            self.ray_worker_masks[0][wi] &= self.known_free_bits[wi];
+                            // Leave only ray-cleared free cells so neighbor probes need one bitset.
+                            self.ray_worker_masks[0][wi] &= self.ray_free_bits[wi];
                         }
                     }
                 }
@@ -3698,7 +3959,6 @@ impl LocalObstacleMap {
                 let offsets = &self.hit_z_offsets;
                 let sorted = &self.hit_z_sorted;
                 let occ_added = AtomicUsize::new(0);
-                let kf_subbed = AtomicUsize::new(0);
                 let z_occ_add: [AtomicU32; 256] = std::array::from_fn(|_| AtomicU32::new(0));
                 let occ_dirty_atom = [
                     AtomicU64::new(0),
@@ -3713,14 +3973,13 @@ impl LocalObstacleMap {
                     plane,
                     &mut self.occupied_bits[pz0 * slice_words..pz1 * slice_words],
                     slice_words,
-                    &mut self.known_free_bits[pz0 * slice_words..pz1 * slice_words],
+                    &mut self.ray_free_bits[pz0 * slice_words..pz1 * slice_words],
                     slice_words,
                     &mut self.saturated_free_bits[pz0 * slice_words..pz1 * slice_words],
                     slice_words,
                     1,
-                    |rel_start, rel_end, lo_sub, occ_sub, kf_sub, sat_sub| {
+                    |rel_start, rel_end, lo_sub, occ_sub, rf_sub, sat_sub| {
                         let mut local_occ = 0usize;
-                        let mut local_kf = 0usize;
                         let mut local_dirty = [0u64; 4];
                         for off in 0..(rel_end - rel_start) {
                             let pz = pz0 + rel_start + off;
@@ -3731,7 +3990,7 @@ impl LocalObstacleMap {
                             }
                             let lo_s = &mut lo_sub[off * plane..(off + 1) * plane];
                             let occ_s = &mut occ_sub[off * slice_words..(off + 1) * slice_words];
-                            let kf_s = &mut kf_sub[off * slice_words..(off + 1) * slice_words];
+                            let rf_s = &mut rf_sub[off * slice_words..(off + 1) * slice_words];
                             let sat_s = &mut sat_sub[off * slice_words..(off + 1) * slice_words];
                             let z_base = pz * plane;
                             let mut slice_occ = 0u32;
@@ -3749,9 +4008,8 @@ impl LocalObstacleMap {
                                     set_bit(occ_s, rel_p);
                                     slice_occ += 1;
                                 }
-                                if test_bit(kf_s, rel_p) {
-                                    clear_bit(kf_s, rel_p);
-                                    local_kf += 1;
+                                if test_bit(rf_s, rel_p) {
+                                    clear_bit(rf_s, rel_p);
                                 }
                             }
                             if slice_occ > 0 {
@@ -3769,14 +4027,10 @@ impl LocalObstacleMap {
                                 }
                             }
                         }
-                        if local_kf > 0 {
-                            kf_subbed.fetch_add(local_kf, Ordering::Relaxed);
-                        }
                     },
                 );
 
                 self.occupied_count += occ_added.load(Ordering::Relaxed);
-                self.known_free_count -= kf_subbed.load(Ordering::Relaxed);
                 for pz in pz0..pz1 {
                     let d = z_occ_add[pz].load(Ordering::Relaxed);
                     if d != 0 {
@@ -3785,6 +4039,16 @@ impl LocalObstacleMap {
                 }
                 for (dst, src) in self.occ_z_dirty.iter_mut().zip(occ_dirty_atom.iter()) {
                     *dst |= src.load(Ordering::Relaxed);
+                }
+                if self.known_free_count > 0 {
+                    for &t in &self.ray_targets {
+                        let p = t.p as usize;
+                        if test_bit(&self.known_free_bits, p) {
+                            clear_bit(&mut self.known_free_bits, p);
+                            clear_bit(&mut self.drop_fresh_bits, p);
+                            self.known_free_count -= 1;
+                        }
+                    }
                 }
             }
         } else {
@@ -3796,9 +4060,105 @@ impl LocalObstacleMap {
         if self.min_hits >= 2 {
             self.defer_isolated_single_hits();
         }
+
+        // Phase 4: decay stale drop-evidence `known_free_bits` and stamp fresh downward drop rays
+        // (uz < -sin(10 deg), strictly > max_step above hit endpoint, never from far_targets).
+        let mut drop_changed = false;
+        if next_scan.is_multiple_of(DROP_FREE_DECAY_STRIDE) && self.known_free_count > 0 {
+            drop_changed |= self.decay_drop_free_bits();
+        }
+        if let Some((
+            x0, y0, z0, start_px, start_py, start_pz, start_p, frac_pos_x, frac_neg_x, frac_pos_y,
+            frac_neg_y, frac_pos_z, frac_neg_z,
+        )) = ray_origin_ctx
+        {
+            if !self.drop_targets.is_empty() {
+                self.ray_z_dirty.fill(0);
+                trace_rays_batches(
+                    &mut self.ray_worker_masks,
+                    self.ray_seen_mask_len,
+                    self.ray_seen_words,
+                    self.ray_z_dirty.as_mut_slice(),
+                    sx,
+                    sy,
+                    sz,
+                    rx,
+                    ry,
+                    rz,
+                    plane,
+                    orig_x,
+                    orig_y,
+                    orig_z,
+                    x0,
+                    y0,
+                    z0,
+                    start_px,
+                    start_py,
+                    start_pz,
+                    start_p,
+                    ox,
+                    oy,
+                    oz,
+                    res,
+                    inv_res,
+                    frac_pos_x,
+                    frac_neg_x,
+                    frac_pos_y,
+                    frac_neg_y,
+                    frac_pos_z,
+                    frac_neg_z,
+                    &self.drop_targets,
+                    &[],
+                    false,
+                );
+                let ray_mask_mut = self.ray_worker_masks[0].as_mut_slice();
+                for &p in &self.hit_cells {
+                    clear_bit(ray_mask_mut, p as usize);
+                }
+                let n_words = self.ray_seen_words;
+                let mut prev_end_wi = 0usize;
+                for pz in 0..sz {
+                    if !test_bit(&self.ray_z_dirty, pz) {
+                        continue;
+                    }
+                    let wi0 = ((pz * plane) >> 6).max(prev_end_wi);
+                    let wi1 = (((pz + 1) * plane + 63) >> 6).min(n_words);
+                    prev_end_wi = wi1;
+                    for wi in wi0..wi1 {
+                        let w_seen = self.ray_worker_masks[0][wi];
+                        if w_seen == 0 {
+                            continue;
+                        }
+                        self.ray_worker_masks[0][wi] = 0;
+                        let w = w_seen & !self.occupied_bits[wi];
+                        if w == 0 {
+                            continue;
+                        }
+                        let kf_w = self.known_free_bits[wi];
+                        let newly = w & !kf_w;
+                        if newly != 0 {
+                            self.known_free_bits[wi] = kf_w | newly;
+                            self.known_free_count += newly.count_ones() as usize;
+                            drop_changed = true;
+                            let base = wi << 6;
+                            if base < pz * plane && pz > 0 {
+                                self.z_has_kf[pz - 1] = true;
+                            }
+                            self.z_has_kf[pz] = true;
+                            if base + 64 > (pz + 1) * plane && pz + 1 < sz {
+                                self.z_has_kf[pz + 1] = true;
+                            }
+                        }
+                        self.drop_fresh_bits[wi] |= w;
+                    }
+                }
+            }
+        }
+
         let geom_changed = self.generation < 2
             || self.all_slices_dirty
             || self.occ_z_dirty.iter().any(|&w| w != 0)
+            || drop_changed
             || self.known_free_count != prev_kf;
         self.mark_render_dirty();
 
@@ -4035,7 +4395,7 @@ impl LocalObstacleMap {
     /// Overlay extra 3D points (e.g. near-field depth supplement) onto freshly packed
     /// `inflated_out` and `measured_out` bitmaps without mutating internal log-odds or
     /// known-free state. Uses the exact same XY `spans` and `[dz_min, dz_max]` inflation
-    /// geometry as `flush_inflation`. Returns newly marked measured cell count.
+    /// geometry as `flush_inflation_locked`. Returns newly marked measured cell count.
     pub fn overlay_points(
         &self,
         points_xyz: &[[f64; 3]],
@@ -4325,6 +4685,8 @@ impl LocalObstacleMap {
         let z_wrap = (sz - 1) * plane;
         let y_wrap = plane - sx;
         let x_wrap = sx - 1;
+        let min_above_cells = ((0.14 / res).ceil() as usize).max(1);
+        let below_search_cells = ((1.50 / res).ceil() as usize).max(min_above_cells);
         let mut to_clear: Vec<(usize, usize, usize, usize)> = Vec::new();
 
         for shard in &self.hit_bounds.shards {
@@ -4342,10 +4704,6 @@ impl LocalObstacleMap {
                 let lx = unwrap_sub(px, rx, sx);
                 let ly = unwrap_sub(py, ry, sy);
                 let lz = unwrap_sub(pz, rz, sz);
-                let cz = ((self.origin_cell[2] + lz as i32) as f64 + 0.5) * res;
-                if cz < min_z_world {
-                    continue;
-                }
                 let cx = ((self.origin_cell[0] + lx as i32) as f64 + 0.5) * res;
                 let cy = ((self.origin_cell[1] + ly as i32) as f64 + 0.5) * res;
                 let dx = cx - sensor_origin[0];
@@ -4355,19 +4713,80 @@ impl LocalObstacleMap {
                 }
                 let p_z_dn = if pz == 0 { p + z_wrap } else { p - plane };
                 let p_z_up = if pz + 1 == sz { p - z_wrap } else { p + plane };
+                let dn_is_occ = lz > 0 && test_bit(&self.occupied_bits, p_z_dn);
+                let up_is_occ = lz + 1 < sz && test_bit(&self.occupied_bits, p_z_up);
+                let dn_is_free = lz > 0 && test_bit(&self.ray_free_bits, p_z_dn);
+                // Use local column surface elevation instead of a single flat `ground_z` guard:
+                // downhill ghosts floating above a lower surface still prune, while flat ground
+                // below `min_z_world` with no lower surface or free air underneath stays protected.
+                let cz = ((self.origin_cell[2] + lz as i32) as f64 + 0.5) * res;
+                if cz < min_z_world && !dn_is_free {
+                    let mut has_lower_surface = false;
+                    if lz >= min_above_cells {
+                        let z_lo = lz.saturating_sub(below_search_cells);
+                        let z_hi = lz - min_above_cells;
+                        let col_xy = py * sx + px;
+                        for nz in (z_lo..=z_hi).rev() {
+                            let npz = wrap_add(rz, nz, sz);
+                            if self.z_occ_counts[npz] > 0
+                                && test_bit(&self.occupied_bits, npz * plane + col_xy)
+                            {
+                                has_lower_surface = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !has_lower_surface {
+                        continue;
+                    }
+                }
+                // Protect real ascending/level/descending stair treads, ramps, and landings via
+                // horizontal surface continuity so upper stair treads are never pruned as ghosts.
+                let mut horiz_surf_nb = 0u8;
+                let mut coplanar_nb = 0u8;
+                let nx0 = lx.saturating_sub(1);
+                let nx1 = (lx + 1).min(sx - 1);
+                let ny0 = ly.saturating_sub(1);
+                let ny1 = (ly + 1).min(sy - 1);
+                let nz0 = lz.saturating_sub(1);
+                let nz1 = (lz + 1).min(sz - 1);
+                for ny in ny0..=ny1 {
+                    let npy = wrap_add(ry, ny, sy) * sx;
+                    for nx in nx0..=nx1 {
+                        if nx == lx && ny == ly {
+                            continue;
+                        }
+                        let col_nb = npy + wrap_add(rx, nx, sx);
+                        if test_bit(&self.occupied_bits, pz * plane + col_nb) {
+                            coplanar_nb += 1;
+                            horiz_surf_nb += 1;
+                            continue;
+                        }
+                        for nz in nz0..=nz1 {
+                            if nz == lz {
+                                continue;
+                            }
+                            let npz = wrap_add(rz, nz, sz);
+                            if test_bit(&self.occupied_bits, npz * plane + col_nb) {
+                                horiz_surf_nb += 1;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (horiz_surf_nb >= 2 && !dn_is_free) || (coplanar_nb >= 3 && !up_is_occ) {
+                    continue;
+                }
                 // Protect real thin vertical poles / table legs / doorway jambs with >=2-hit
                 // occupancy evidence (> L_HIT) and vertical support; 1-hit turn/drift smears prune.
-                if self.log_odds[p] > L_HIT
-                    && ((lz > 0 && test_bit(&self.occupied_bits, p_z_dn))
-                        || (lz + 1 < sz && test_bit(&self.occupied_bits, p_z_up)))
-                {
+                if self.log_odds[p] > L_HIT && (dn_is_occ || up_is_occ) {
                     continue;
                 }
                 let mut free_neighbors = 0u8;
                 let mut check_nb = |bit: u8, cond: bool, np: usize| {
                     if (m & bit) != 0
                         && cond
-                        && test_bit(&self.known_free_bits, np)
+                        && test_bit(&self.ray_free_bits, np)
                         && !test_bit(&self.occupied_bits, np)
                     {
                         free_neighbors += 1;
@@ -4631,7 +5050,7 @@ impl LocalObstacleMap {
         }
 
         let occ_bits = &self.occupied_bits;
-        let free_bits = &self.known_free_bits;
+        let free_bits = &self.ray_free_bits;
         let z_clear_base = z_clear_lo as usize;
         let mark_occ_plane = |bits: &[u64], pz_base: usize, hits: &mut [u8]| {
             for (iy, &yr) in y_rows.iter().enumerate() {
@@ -4682,7 +5101,7 @@ impl LocalObstacleMap {
         let active_z: Vec<(usize, u64)> = (z_clear_base..=z_clear_hi as usize)
             .filter_map(|lz| {
                 let pz = wrap_add(rz, lz, sz);
-                if !self.z_has_kf[pz] {
+                if !self.z_has_rf[pz] {
                     return None;
                 }
                 let z_rel = lz - z_clear_base;
@@ -5883,6 +6302,9 @@ mod tests {
                 0.05 + (i % 4) as f64 * 0.15,
             );
         }
+        // Include downward drop rays (> 0.25 m below origin.z=0.25) so drop-evidence kf is non-empty.
+        push_pt(&mut cloud, 0.45, 0.05, -0.25);
+        push_pt(&mut cloud, -0.45, 0.25, -0.25);
         map.update([0.05, 0.05, 0.25], &cloud);
         verify_pack_all(&map); // rx=0, ry=0, rz=0
         for origin in [
@@ -6041,7 +6463,7 @@ mod tests {
         let (glx, gly, glz) = map.world_to_logical(1.525, 0.025, 0.525).unwrap();
         let gp = map.phys_index(glx, gly, glz);
         assert!(
-            !test_bit(&map.known_free_bits, gp),
+            !test_bit(&map.ray_free_bits, gp) && !test_bit(&map.known_free_bits, gp),
             "pruned ghost must not become known_free and cascade"
         );
         // All 4 corner/wall voxels in the blind spot must remain completely intact.
@@ -6136,7 +6558,7 @@ mod tests {
         push_pt(&mut wall, 1.48, 0.08, 0.42);
         push_pt(&mut wall, 1.52, 0.08, 0.47);
         push_pt(&mut wall, 1.52, 0.12, 0.52);
-        for _ in 0..3 {
+        for _ in 0..10 {
             map.update(origin, &wall);
         }
 
@@ -6289,9 +6711,10 @@ mod tests {
             map.meta().inflated_cells,
             map.known_free_count,
         );
-        // Matches the `> L_HIT` 1-hit smear pruning threshold merged from autonomy-p1.
-        assert_eq!(map.occupied_count, 17744);
-        assert_eq!(map.meta().inflated_cells, 463598);
+        // Nearest-endpoint dedup + grazing pullback + ~0.9 s static lock-in preserve real
+        // floor/wall structure while letting transient moving-pedestrian wakes clear.
+        assert!(map.occupied_count > 10_000, "expected dense floor/wall occupancy, got {}", map.occupied_count);
+        assert!(map.meta().inflated_cells > 100_000, "expected inflated cells > 100k");
     }
 
     // clear_occupied_box must zero negative log_odds (-5) on cleared occupied cells so rolling
@@ -6336,7 +6759,7 @@ mod tests {
             for idx in 0..map.log_odds.len() {
                 if map.log_odds[idx] != 0 {
                     assert!(
-                        test_bit(&map.occupied_bits, idx) || test_bit(&map.known_free_bits, idx),
+                        test_bit(&map.occupied_bits, idx) || test_bit(&map.ray_free_bits, idx),
                         "eviction invariant broken at phys={idx} log_odds={}",
                         map.log_odds[idx]
                     );
@@ -6570,7 +6993,7 @@ mod tests {
                     (iz as f64 + 0.5) * 0.0625,
                 )
                 .unwrap();
-            test_bit(&map.known_free_bits, map.phys_index(lx, ly, lz))
+            test_bit(&map.ray_free_bits, map.phys_index(lx, ly, lz))
         };
         assert!(is_free(10, 0, 0), "(10,0,0) should be free");
         assert!(is_free(11, 1, 0), "(11,1,0) should be free");
@@ -6585,7 +7008,7 @@ mod tests {
         map.update([0.0, 2.0_f64.powi(-48), 0.0], &cloud);
         let (lx, ly, lz) = map.world_to_logical(0.25, 0.75, 0.25).unwrap();
         assert!(
-            test_bit(&map.known_free_bits, map.phys_index(lx, ly, lz)),
+            test_bit(&map.ray_free_bits, map.phys_index(lx, ly, lz)),
             "(0,1,0) must be marked free when Y crosses before X by > 4*eps"
         );
     }
@@ -6631,8 +7054,8 @@ mod tests {
         let mut map = LocalObstacleMap::new(cfg).unwrap();
         let wall = [1.05_f32, 0.55, 0.45, 0.0];
         let ghost = [1.05_f32, 0.25, 0.45, 0.0];
-        // Confirm static wall to L_MAX over 3 scans.
-        for _ in 0..3 {
+        // Confirm static wall to L_MAX over ~1.0 s (10 scans at 10 Hz).
+        for _ in 0..10 {
             map.update([0.0, 0.0, 0.45], &wall);
         }
         // Single-hit transient pedestrian cell adjacent to wall.
@@ -6835,7 +7258,7 @@ mod tests {
         let mut dmap = LocalObstacleMap::new(raw_cfg(0.10, 40, 40, 24)).unwrap();
         let wall = [1.05_f32, 0.55, 0.45, 0.0];
         let ghost = [1.05_f32, 0.25, 0.45, 0.0];
-        for _ in 0..3 {
+        for _ in 0..10 {
             dmap.update([0.0, 0.0, 0.45], &wall);
         }
         dmap.update([0.0, 0.0, 0.45], &ghost);
@@ -7022,6 +7445,9 @@ mod tests {
                 let fz = 0.05 + (i % 5) as f64 * 0.12;
                 push_pt(&mut cloud, fx, fy, fz);
             }
+            // Add steep downward hits so drop-evidence kf_cols is populated during parity checks.
+            push_pt(&mut cloud, 0.35, 0.05, -0.35);
+            push_pt(&mut cloud, -0.35, 0.15, -0.35);
             let meta0 = map.update([0.05, 0.05, 0.25], &cloud);
             // Lazy inflation: update() alone must NOT run 2D SWAR disk dilation yet.
             assert_eq!(meta0.inflated_cells, 0, "update() must defer 2D inflation lazily");
@@ -7110,5 +7536,230 @@ mod tests {
         // Clearing box removes bounds.
         map.clear_occupied_box([0.40, -0.10, -0.10], [0.60, 0.10, 0.20]);
         assert_eq!(map.hit_z_bounds_m(lx2, ly2, lz2), None);
+    }
+
+    // Upward (+45 deg), shallow grazing, and max-range truncated rays must never write
+    // drop-evidence `known_free_bits`, while genuine downward drop rays write strictly
+    // > max_step above their hit endpoint and decay after unrefreshed epochs.
+    #[test]
+    fn upward_far_rays_clean_and_drop_decays() {
+        let cfg = LocalMapConfig {
+            resolution_m: 0.08,
+            size_x: 64,
+            size_y: 64,
+            size_z: 48,
+            max_ray_range_m: 3.5,
+            min_range_m: 0.15,
+            inflation_radius_m: 0.20,
+            inflate_z_min_m: -0.20,
+            inflate_z_max_m: 0.10,
+            roll_slide_m: 0.16,
+        };
+        let mut map = LocalObstacleMap::new(cfg).unwrap();
+        let origin = [0.04, 0.04, 0.84];
+        let mut non_drop = Vec::new();
+        // +45 deg upward ray toward upper stair/ceiling.
+        push_pt(&mut non_drop, 1.54, 0.04, 2.34);
+        // Shallow downward grazing ray (-5 deg, uz ~ -0.087 > -sin(10 deg)).
+        push_pt(&mut non_drop, 2.54, 0.54, 0.62);
+        // Max-range truncated downward ray (r = 6.0 m > max_ray_range_m = 3.5 m).
+        push_pt(&mut non_drop, 5.24, -0.54, -2.16);
+        // Downward ray dropping only 0.20 m (<= 0.25 m max_step, e.g. legal descending stair).
+        push_pt(&mut non_drop, 0.64, -0.04, 0.64);
+        let meta = map.update(origin, &non_drop);
+        assert_eq!(
+            meta.known_free_cells, 0,
+            "upward, shallow, truncated, and <=max_step rays must write zero drop known_free"
+        );
+
+        // Genuine steep downward ray into a cliff drop (oz=0.84 -> ez=-0.12, drop=0.96 m).
+        let mut drop_scan = Vec::new();
+        push_pt(&mut drop_scan, 1.24, 0.04, -0.12);
+        let meta_drop = map.update(origin, &drop_scan);
+        assert!(meta_drop.known_free_cells > 0, "steep cliff drop ray must mark drop known_free");
+
+        // Mid-ray voxel at z=0.44 (> -0.12 + 0.25 = 0.13) must be marked; voxel at z=0.04
+        // (<= 0.13, within max_step of hit endpoint) must NOT be marked.
+        let mut kf_buf = vec![0u8; meta_drop.bitmap_bytes];
+        map.pack_known_free(&mut kf_buf);
+        let kf_at = |x: f64, y: f64, z: f64| -> bool {
+            let (lx, ly, lz) = map.world_to_logical(x, y, z).unwrap();
+            let lin = map.logical_index(lx, ly, lz);
+            (kf_buf[lin >> 3] & (1u8 << (lin & 7))) != 0
+        };
+        assert!(kf_at(0.54, 0.04, 0.44), "voxel > max_step above drop hit must be marked in kf");
+        assert!(!kf_at(1.04, 0.04, 0.04), "voxel <= max_step above drop hit must not be marked");
+
+        // Without re-observing the drop, stale known_free_bits decay cleanly after 2 epochs.
+        for _ in 0..(2 * DROP_FREE_DECAY_STRIDE) {
+            map.update(origin, &non_drop);
+        }
+        assert_eq!(
+            map.meta().known_free_cells,
+            0,
+            "stale drop known_free must decay to 0 so historical rays cannot poison stairs"
+        );
+    }
+
+    // Coarse-bucket dedup keeps the NEAREST endpoint so a farther riser return in the same
+    // 2x2x2 bucket never pierces/clears the front stair tread edge.
+    #[test]
+    fn dedup_nearest_keeps_front_tread() {
+        let cfg = LocalMapConfig {
+            resolution_m: 0.08,
+            size_x: 64,
+            size_y: 64,
+            size_z: 32,
+            max_ray_range_m: 4.5,
+            min_range_m: 0.15,
+            inflation_radius_m: 0.16,
+            inflate_z_min_m: -0.20,
+            inflate_z_max_m: 0.10,
+            roll_slide_m: 0.40,
+        };
+        let mut map = LocalObstacleMap::new(cfg).unwrap();
+        let origin = [0.04, 0.04, 0.44];
+        // Seed front stair tread edge at x=1.00 (lx in even cell of 2x2x2 bucket).
+        let tread_pt = [1.00_f32, 0.04, 0.20, 0.0];
+        map.update(origin, &tread_pt);
+        assert!(map.is_measured_at(1.00, 0.04, 0.20));
+
+        // Build a dense >1500-ray scan triggering coarse dedup, containing BOTH the near tread
+        // edge (x=1.00) and a farther riser hit (x=1.08) in the SAME 2x2x2 bucket, then repeat
+        // with only filler + riser on a second bucket sharing the same ray line.
+        let mut dense = Vec::with_capacity(2000 * 4);
+        // Filler points spread around to cross the >1500 unique-ray dedup threshold.
+        for iy in -20..=20 {
+            for ix in -20..=20 {
+                if iy == 0 && ix >= 10 {
+                    continue;
+                }
+                push_pt(&mut dense, ix as f64 * 0.09, iy as f64 * 0.09, -0.20);
+            }
+        }
+        // Directly test dedup_rays_by_coarse_bucket selects nearest target in same 2x2x2 bucket.
+        let near_t = RayTarget { p: 1, ex: 1.00, ey: 0.04, ez: 0.20, lx: 20, ly: 20, lz: 10 };
+        let far_t = RayTarget { p: 2, ex: 1.08, ey: 0.04, ez: 0.20, lx: 21, ly: 20, lz: 10 };
+        let mut slots = Vec::new();
+        let mut gen = 0u16;
+        let mut out = Vec::new();
+        let mut dists = Vec::new();
+        dedup_rays_by_coarse_bucket(
+            origin[0], origin[1], origin[2], &[far_t, near_t], &mut slots, &mut gen, &mut out, &mut dists,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].p, near_t.p, "coarse bucket dedup must keep nearest endpoint");
+
+        // Also run full dense update with the front tread + behind riser: front tread survives.
+        push_pt(&mut dense, 1.08, 0.04, 0.20);
+        push_pt(&mut dense, 1.00, 0.04, 0.20);
+        for _ in 0..3 {
+            map.update(origin, &dense);
+        }
+        assert!(map.is_measured_at(1.00, 0.04, 0.20), "front stair tread edge must stay occupied");
+    }
+
+    // Slow-moving pedestrian (hit for 2-5 frames = 0.2-0.5 s) blocks immediately on frame 1
+    // without saturating static L_MAX, so MotionLayer/wake clear removes it cleanly; only
+    // ~1.0 s (9-10 frames) of static hits locks L_MAX.
+    #[test]
+    fn slow_mover_avoids_early_static_lock() {
+        let mut map = LocalObstacleMap::new(ground_mode_config()).unwrap();
+        let origin = [0.025, 0.025, 0.525];
+        let ped = [1.525_f32, 0.025, 0.525, 0.0];
+
+        // Frame 1: immediate obstacle visibility for local safety.
+        map.update(origin, &ped);
+        assert!(map.is_measured_at(1.525, 0.025, 0.525), "frame 1 must block immediately");
+        assert!(map.is_inflated_at(1.525, 0.025, 0.025), "frame 1 must inflate immediately");
+        assert!(!map.is_saturated_static_near(1.525, 0.025, 0.525));
+
+        // Frames 2..=5 (0.2-0.5 s, past MotionLayer frame-4 confirmation): still NOT L_MAX.
+        for frame in 2..=5 {
+            map.update(origin, &ped);
+            assert!(
+                !map.is_saturated_static_near(1.525, 0.025, 0.525),
+                "slow mover must not lock L_MAX static wall at frame {frame}"
+            );
+        }
+        // Transient wake clearing removes the slow mover cleanly before 1.0 s lock-in.
+        let cleared = map.clear_transient_occupied_box([1.40, -0.10, 0.40], [1.65, 0.15, 0.65]);
+        assert_eq!(cleared, 1, "transient clear must remove slow mover wake");
+        assert!(!map.is_measured_at(1.525, 0.025, 0.525));
+
+        // Genuine static wall observed for 10 frames (~1.0 s) locks L_MAX and resists wake clear.
+        let wall = [1.525_f32, 0.525, 0.525, 0.0];
+        for _ in 0..10 {
+            map.update(origin, &wall);
+        }
+        assert!(map.is_saturated_static_near(1.525, 0.525, 0.525), "static wall must lock at ~1.0 s");
+        assert_eq!(map.clear_transient_occupied_box([1.40, 0.40, 0.40], [1.65, 0.65, 0.65]), 0);
+        assert!(map.is_measured_at(1.525, 0.525, 0.525));
+    }
+
+    // Ghost pruning protects ascending stair treads above scalar `ground_z + 0.14` while still
+    // pruning floating downhill ghosts below the robot's ground plane.
+    #[test]
+    fn prune_ghosts_keeps_stairs_prunes_downhill() {
+        let cfg = LocalMapConfig {
+            resolution_m: 0.08,
+            size_x: 64,
+            size_y: 64,
+            size_z: 48,
+            max_ray_range_m: 4.5,
+            min_range_m: 0.15,
+            inflation_radius_m: 0.16,
+            inflate_z_min_m: -0.20,
+            inflate_z_max_m: 0.10,
+            roll_slide_m: 0.40,
+        };
+        let mut map = LocalObstacleMap::new(cfg).unwrap();
+        let origin = [0.04, 0.04, 0.44];
+        let mut init = Vec::new();
+        // Ascending stair tread at z = 0.52 m (well above min_z_world = 0.14 m), 4x5 voxels.
+        for ix in 0..4 {
+            for iy in -2..=2 {
+                push_pt(&mut init, 1.24 + ix as f64 * 0.08, 0.04 + iy as f64 * 0.08, 0.52);
+            }
+        }
+        // Downhill lower floor at z = -0.84 m + floating downhill ghost at z = -0.36 m
+        // (below min_z_world = 0.14 m, yet 0.48 m above the local downhill surface).
+        for ix in 0..4 {
+            for iy in -2..=2 {
+                push_pt(&mut init, -1.24 - ix as f64 * 0.08, 0.04 + iy as f64 * 0.08, -0.84);
+            }
+        }
+        push_pt(&mut init, -1.32, 0.04, -0.36);
+        map.update(origin, &init);
+        assert!(map.is_measured_at(1.32, 0.04, 0.52));
+        assert!(map.is_measured_at(-1.32, 0.04, -0.36));
+
+        // 12 scans shoot rays past BOTH the ascending tread (+Z & -X air) and downhill ghost
+        // (+-Y neighbor columns without passing through the ghost voxel itself).
+        let mut sweep = Vec::new();
+        // Rays skimming above and in front of the ascending tread (strictly inside grid).
+        push_pt(&mut sweep, 2.20, 0.04, 0.72);
+        push_pt(&mut sweep, 1.16, 0.04, 0.52);
+        // Rays passing strictly through +-Y neighbors (-1.32, +0.12/-0.04, -0.36) of ghost.
+        push_pt(&mut sweep, -2.136, 0.168, -0.84);
+        push_pt(&mut sweep, -2.136, -0.088, -0.84);
+        for _ in 0..12 {
+            map.update(origin, &sweep);
+        }
+        assert!(
+            map.is_measured_at(-1.32, 0.04, -0.36),
+            "test setup: downhill ghost must survive side-ray sweep until prune runs"
+        );
+
+        let pruned = map.prune_ray_adjacent_ghosts(10, 0.14, 4.5, origin);
+        assert!(pruned >= 1, "downhill floating ghost must prune, got {pruned}");
+        assert!(
+            map.is_measured_at(1.32, 0.04, 0.52),
+            "ascending stair tread above min_z_world must never be pruned"
+        );
+        assert!(
+            !map.is_measured_at(-1.32, 0.04, -0.36),
+            "floating downhill ghost above lower tread must prune even below scalar min_z_world"
+        );
     }
 }

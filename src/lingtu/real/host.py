@@ -28,7 +28,10 @@ def run(stop_event: threading.Event | None = None) -> int:
 
         system.start()
 
-        if gateway is not None and os.environ.get("LINGTU_MODE_RECONCILER_ENABLED", "1") != "0":
+        # Sidecar only serves semantic AI routes; Rust lingtu_gateway owns mode state.
+        default_reconciler = "0" if os.environ.get("LINGTU_AGENT_SIDECAR") == "1" else "1"
+        reconciler_env = (os.environ.get("LINGTU_MODE_RECONCILER_ENABLED") or "").strip() or default_reconciler
+        if gateway is not None and reconciler_env != "0":
             start_reconciler = getattr(gateway, "start_mode_reconciler", None)
             if callable(start_reconciler):
                 start_reconciler()

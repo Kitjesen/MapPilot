@@ -110,9 +110,37 @@ const AMBIGUITY_SEP_Z_M: f64 = 0.30;
 const AMBIGUITY_SEP_YAW_RAD: f64 = 15.0 * std::f64::consts::PI / 180.0;
 const LOCAL_RECOVERY_HALF_XY_M: f64 = 8.0;
 const LOCAL_RECOVERY_HALF_Z_M: f64 = 2.0;
+const MULTI_FLOOR_Z_SPAN_M: f64 = 2.5;
+const MULTI_FLOOR_TOTAL_Z_SPAN_M: f64 = 4.5;
+const OUTDOOR_FALLBACK_MAX_RANGE_M: f64 = 45.0;
+const DEGENERATE_TRACK_COV_TRACE: f64 = 1.0;
 const MAX_PREPARED_CHUNK_CACHE: usize = 8;
 const LOCAL_CROP_POINT_THRESHOLD: usize = 60_000;
 const LOCAL_TILE_RECENTER_Z_M: f64 = 4.0;
+
+fn scan_vertical_span_m(scan_body: &[ChunkPoint], odom_lt: &LtSlamPose3d) -> f64 {
+    let r = body_to_gravity_frame(odom_lt);
+    let (mut zmin, mut zmax) = (f64::INFINITY, f64::NEG_INFINITY);
+    for p in scan_body {
+        if !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() {
+            continue;
+        }
+        let gz = r[6] * (p.x as f64) + r[7] * (p.y as f64) + r[8] * (p.z as f64);
+        if gz.is_finite() {
+            zmin = zmin.min(gz);
+            zmax = zmax.max(gz);
+        }
+    }
+    if zmax >= zmin {
+        zmax - zmin
+    } else {
+        0.0
+    }
+}
+
+fn is_degenerate_cov_trace(trace: f64) -> bool {
+    !trace.is_finite() || trace < 0.0 || trace > DEGENERATE_TRACK_COV_TRACE
+}
 
 struct CachedPreparedChunk {
     center: [f64; 3],
@@ -1077,11 +1105,20 @@ impl NativeRelocalizer {
         }
 
         let mut local_bbs = Bbs3dLocalizer::new(bbs_cfg);
+        let tile_center_z = 0.5 * (local_min[2] + local_max[2]);
+        let tile_half_z = (0.5 * (local_max[2] - local_min[2])
+            + DEFAULT_LOCAL_TILE_HALF_EXTENTS_M[2])
+            .max(DEFAULT_LOCAL_TILE_HALF_EXTENTS_M[2]);
+        let tile_half_extents = [
+            DEFAULT_LOCAL_TILE_HALF_EXTENTS_M[0],
+            DEFAULT_LOCAL_TILE_HALF_EXTENTS_M[1],
+            tile_half_z,
+        ];
         if !local_bbs.build_local_tile_pyramid(
             source_pts,
             |p| [p.x as f64, p.y as f64, p.z as f64],
-            [guess.x, guess.y, guess.z],
-            DEFAULT_LOCAL_TILE_HALF_EXTENTS_M,
+            [guess.x, guess.y, tile_center_z],
+            tile_half_extents,
         ) {
             return None;
         }
@@ -1235,6 +1272,43 @@ impl NativeRelocalizer {
         Ok(())
     }
 
+    fn is_multi_floor_map(&self, scan_body: &[ChunkPoint], odom_lt: &LtSlamPose3d) -> bool {
+        if !self.metadata.bounds_valid
+            || !self.metadata.min_z.is_finite()
+            || !self.metadata.max_z.is_finite()
+        {
+            return false;
+        }
+        let map_z_span = self.metadata.max_z - self.metadata.min_z;
+        if map_z_span < MULTI_FLOOR_Z_SPAN_M {
+            return false;
+        }
+        // Single-story rooms span ~2.5-3.5 m matching one scan's own vertical extent;
+        // treat a map as multi-story when it extends >= 2.5 m beyond the scan's span
+        // (or >= 4.5 m total, where stacked floors can coexist with an atrium/stairwell).
+        let scan_z_span = scan_vertical_span_m(scan_body, odom_lt);
+        map_z_span >= MULTI_FLOOR_TOTAL_Z_SPAN_M
+            || (map_z_span - scan_z_span) >= MULTI_FLOOR_Z_SPAN_M
+    }
+
+    fn local_recovery_z_bounds(&self, guess_z: f64) -> (f64, f64) {
+        let guess_lo = guess_z - LOCAL_RECOVERY_HALF_Z_M;
+        let guess_hi = guess_z + LOCAL_RECOVERY_HALF_Z_M;
+        if self.metadata.bounds_valid
+            && self.metadata.min_z.is_finite()
+            && self.metadata.max_z.is_finite()
+            && self.metadata.max_z >= self.metadata.min_z
+        {
+            let margin = self.cfg.bbs3d.trans_search_margin.max(LOCAL_RECOVERY_HALF_Z_M);
+            (
+                (self.metadata.min_z - margin).min(guess_lo),
+                (self.metadata.max_z + margin).max(guess_hi),
+            )
+        } else {
+            (guess_lo, guess_hi)
+        }
+    }
+
     /// Seeded relocalization or periodic prediction refinement against the loaded map.
     pub fn relocalize(
         &mut self,
@@ -1268,8 +1342,18 @@ impl NativeRelocalizer {
             };
         }
 
+        let odom_lt = pose_to_lt(odom_body);
         if !refine_prediction {
             self.progress.reset();
+            // On multi-story maps, verify the full Z column with ambiguity checking
+            // rather than accepting a loose single verify_seed hit on the wrong floor.
+            if self.global_localizer.available()
+                && (self.global_localizer.has_map()
+                    || self.global_localizer.bbs3d_config().is_some())
+                && self.is_multi_floor_map(scan_body, &odom_lt)
+            {
+                return self.local_bbs3d_relocalize(scan_body, odom_body, guess_map_body);
+            }
             self.progress.set(RELOC_PHASE_ICP_REFINE, 350);
         }
         let _ = self.ensure_local_map_around_xyz(
@@ -1277,7 +1361,6 @@ impl NativeRelocalizer {
             guess_map_body.y,
             guess_map_body.z,
         );
-        let odom_lt = pose_to_lt(odom_body);
         let raw_guess = pose_to_matrix(&pose_to_lt(guess_map_body));
         let is_yaw_only_seed =
             guess_map_body.qx.abs() < 1.0e-12 && guess_map_body.qy.abs() < 1.0e-12;
@@ -1290,7 +1373,7 @@ impl NativeRelocalizer {
 
         let filtered = filter_scan_by_range(scan_body, self.cfg.scan_max_range_m);
         let icp_scan = filtered.as_deref().unwrap_or(scan_body);
-        let icp = if refine_prediction {
+        let mut icp = if refine_prediction {
             self.map_icp.refine(icp_scan, &seed_mat, Some(gen))
         } else {
             self.progress.set(RELOC_PHASE_ICP_REFINE, 600);
@@ -1298,6 +1381,48 @@ impl NativeRelocalizer {
             self.progress.set(RELOC_PHASE_ICP_REFINE, 950);
             res
         };
+        // Wide outdoor plazas may have only flat ground inside scan_max_range_m (e.g. 25 m)
+        // while constraining buildings sit at 26..45 m; retry once at extended range.
+        if refine_prediction
+            && !icp.cancelled
+            && filtered.is_some()
+            && self.cfg.scan_max_range_m < OUTDOOR_FALLBACK_MAX_RANGE_M
+            && is_degenerate_cov_trace(icp.pos_cov_trace)
+        {
+            let extended = filter_scan_by_range(scan_body, OUTDOOR_FALLBACK_MAX_RANGE_M);
+            let fallback_scan = extended.as_deref().unwrap_or(scan_body);
+            if fallback_scan.len() > icp_scan.len() {
+                if self.active_has_z_crop {
+                    if self.chunked && self.chunk_store.is_open() {
+                        let _ = self.ensure_local_map_around(guess_map_body.x, guess_map_body.y);
+                    } else if !self.direct_cloud.is_empty() {
+                        let wide_half = [
+                            OUTDOOR_FALLBACK_MAX_RANGE_M as f32,
+                            OUTDOOR_FALLBACK_MAX_RANGE_M as f32,
+                            DEFAULT_LOCAL_TILE_HALF_EXTENTS_M[2] as f32,
+                        ];
+                        let c32 = [
+                            guess_map_body.x as f32,
+                            guess_map_body.y as f32,
+                            guess_map_body.z as f32,
+                        ];
+                        if self
+                            .map_icp
+                            .set_map_points_cropped(&self.direct_cloud, c32, wide_half)
+                            .is_ok()
+                        {
+                            self.active_center = None;
+                            self.active_has_z_crop = false;
+                        }
+                    }
+                }
+                let fallback_gen = self.map_icp.generation();
+                let retry = self.map_icp.refine(fallback_scan, &seed_mat, Some(fallback_gen));
+                if retry.cancelled || (retry.ok && !is_degenerate_cov_trace(retry.pos_cov_trace)) {
+                    icp = retry;
+                }
+            }
+        }
 
         let engine = if refine_prediction {
             "icp_refine"
@@ -1395,15 +1520,16 @@ impl NativeRelocalizer {
         let odom_lt = pose_to_lt(odom_body);
         let filtered = filter_scan_by_range(scan_body, self.cfg.scan_max_range_m);
         let icp_scan = filtered.as_deref().unwrap_or(scan_body);
+        let (z_min, z_max) = self.local_recovery_z_bounds(guess_map_body.z);
         let local_min = [
             guess_map_body.x - LOCAL_RECOVERY_HALF_XY_M,
             guess_map_body.y - LOCAL_RECOVERY_HALF_XY_M,
-            guess_map_body.z - LOCAL_RECOVERY_HALF_Z_M,
+            z_min,
         ];
         let local_max = [
             guess_map_body.x + LOCAL_RECOVERY_HALF_XY_M,
             guess_map_body.y + LOCAL_RECOVERY_HALF_XY_M,
-            guess_map_body.z + LOCAL_RECOVERY_HALF_Z_M,
+            z_max,
         ];
         let body_to_level = body_to_gravity_frame(&odom_lt);
         self.progress.set(RELOC_PHASE_GLOBAL_SEARCH, 650);
@@ -1599,8 +1725,12 @@ impl NativeRelocalizer {
         let icp_scan = filtered.as_deref().unwrap_or(scan_body);
 
         // Phase 1: Saved-pose endpoint verification (`poses.txt`).
+        // On multi-story maps, bypass Phase-1 short-circuit when Phase-2 BBS3D is available
+        // so booting on Floor 2 never silently locks onto a similar Floor 1 lobby endpoint.
+        let skip_phase1 =
+            self.global_localizer.available() && self.is_multi_floor_map(scan_body, &odom_lt);
         let mut last_saved_icp = MapIcpResult::default();
-        if !self.saved_pose_candidates.is_empty() {
+        if !skip_phase1 && !self.saved_pose_candidates.is_empty() {
             let candidates = self.saved_pose_candidates.clone();
             let total_cands = candidates.len().max(1) as u32;
             self.progress.set(RELOC_PHASE_SAVED_POSE, 100);
@@ -2003,6 +2133,198 @@ mod tests {
             outcome.ok,
             outcome.ambiguous,
             outcome.message
+        );
+    }
+
+    // Multi-story map with saved Floor 1 endpoint must bypass Phase-1 short-circuit and run
+    // Phase-2 ambiguity verification instead of silently locking onto Floor 1.
+    #[test]
+    fn multi_floor_global_bypasses_phase1() {
+        let mut map = build_room_cloud(0.0, true);
+        let floor1_len = map.len();
+        map.extend(build_room_cloud(4.0, true));
+
+        let mut cfg = NativeRelocalizerConfig::default();
+        cfg.bbs3d = Bbs3dConfig {
+            min_level_res: 0.5,
+            max_level: 4,
+            trans_search_margin: 1.0,
+            roll_pitch_margin: 0.02,
+            score_threshold: 0.80,
+            source_voxel_size: 0.5,
+            source_max_range: 10.0,
+            timeout_ms: 15_000,
+            num_threads: 2,
+            ..Bbs3dConfig::default()
+        };
+        let mut reloc = NativeRelocalizer::new(cfg);
+        let floor1_saved = Pose3d::translation(4.0, 3.0, 0.8);
+        assert!(reloc.load_points(&map, vec![floor1_saved]).is_ok());
+
+        // Robot actually boots on Floor 2 (identical geometry to Floor 1).
+        let scan: Vec<ChunkPoint> = map[floor1_len..]
+            .iter()
+            .map(|p| ChunkPoint {
+                x: p.x - 4.0,
+                y: p.y - 3.0,
+                z: p.z - 4.8,
+                intensity: 1.0,
+            })
+            .collect();
+        let outcome = reloc.global_relocalize(&scan, &Pose3d::default());
+        assert!(
+            !outcome.ok && outcome.ambiguous,
+            "multi-floor boot must bypass Phase 1 and flag ambiguity, got engine={} ok={} amb={} msg={}",
+            outcome.engine,
+            outcome.ok,
+            outcome.ambiguous,
+            outcome.message
+        );
+        assert_eq!(outcome.engine, "bbs3d_gicp");
+    }
+
+    // Manual 2D click (z=0) on a multi-floor map searches the full Z column: recovers a
+    // distinct Floor 2 at z=4.8 and flags ambiguity when Floor 1 & Floor 2 are identical.
+    #[test]
+    fn manual_2d_click_recovers_second_floor() {
+        let bbs_cfg = Bbs3dConfig {
+            min_level_res: 0.5,
+            max_level: 4,
+            trans_search_margin: 1.0,
+            roll_pitch_margin: 0.02,
+            score_threshold: 0.80,
+            source_voxel_size: 0.5,
+            source_max_range: 10.0,
+            timeout_ms: 15_000,
+            num_threads: 2,
+            ..Bbs3dConfig::default()
+        };
+
+        // Case 1: Floor 1 (with pillar) + Floor 2 (distinct layout: pillar shifted to x=5..6).
+        let mut distinct_map = build_room_cloud(0.0, true);
+        let floor2_start = distinct_map.len();
+        distinct_map.extend(build_room_cloud(4.0, false));
+        let mut px = 5.0_f32;
+        while px <= 6.0 + 1e-4 {
+            let mut z = 4.0_f32;
+            while z <= 6.5 + 1e-4 {
+                distinct_map.push(ChunkPoint { x: px, y: 3.5, z, intensity: 1.0 });
+                distinct_map.push(ChunkPoint { x: px, y: 4.5, z, intensity: 1.0 });
+                z += 0.25;
+            }
+            px += 0.25;
+        }
+        let mut py = 3.5_f32;
+        while py <= 4.5 + 1e-4 {
+            let mut z = 4.0_f32;
+            while z <= 6.5 + 1e-4 {
+                distinct_map.push(ChunkPoint { x: 5.0, y: py, z, intensity: 1.0 });
+                distinct_map.push(ChunkPoint { x: 6.0, y: py, z, intensity: 1.0 });
+                z += 0.25;
+            }
+            py += 0.25;
+        }
+
+        let mut cfg = NativeRelocalizerConfig::default();
+        cfg.bbs3d = bbs_cfg.clone();
+        let mut reloc = NativeRelocalizer::new(cfg);
+        assert!(reloc.load_points(&distinct_map, Vec::new()).is_ok());
+
+        let floor2_scan: Vec<ChunkPoint> = distinct_map[floor2_start..]
+            .iter()
+            .map(|p| ChunkPoint {
+                x: p.x - 4.0,
+                y: p.y - 3.0,
+                z: p.z - 4.8,
+                intensity: 1.0,
+            })
+            .collect();
+        // 2D web click puts guess at z=0.0 (4.8 m below the robot on Floor 2!).
+        let click_2d = Pose3d::translation(4.2, 2.8, 0.0);
+        let out = reloc.relocalize(&floor2_scan, &Pose3d::default(), &click_2d, false);
+        assert!(out.ok, "2D click failed to recover Floor 2: engine={} msg={}", out.engine, out.message);
+        assert!(
+            (out.map_body.z - 4.8).abs() < 0.25,
+            "expected Floor 2 z~4.8, got {:.3}",
+            out.map_body.z
+        );
+
+        // Case 2: Identical floors must flag ambiguity on a 2D click instead of locking Floor 1.
+        let mut ident_map = build_room_cloud(0.0, true);
+        let f2_idx = ident_map.len();
+        ident_map.extend(build_room_cloud(4.0, true));
+        let mut cfg2 = NativeRelocalizerConfig::default();
+        cfg2.bbs3d = bbs_cfg;
+        let mut reloc2 = NativeRelocalizer::new(cfg2);
+        assert!(reloc2.load_points(&ident_map, Vec::new()).is_ok());
+        let ident_scan: Vec<ChunkPoint> = ident_map[f2_idx..]
+            .iter()
+            .map(|p| ChunkPoint {
+                x: p.x - 4.0,
+                y: p.y - 3.0,
+                z: p.z - 4.8,
+                intensity: 1.0,
+            })
+            .collect();
+        let out2 = reloc2.relocalize(&ident_scan, &Pose3d::default(), &Pose3d::translation(4.0, 3.0, 0.8), false);
+        assert!(
+            !out2.ok && out2.ambiguous,
+            "identical multi-floor 2D click must report ambiguous=true, got ok={} amb={} msg={}",
+            out2.ok,
+            out2.ambiguous,
+            out2.message
+        );
+    }
+
+    // Wide outdoor plaza where buildings sit at 30..36 m: 25 m filtered scan is flat-ground
+    // degenerate, so refine_prediction retries once up to 45 m and recovers well-conditioned cov.
+    #[test]
+    fn outdoor_25m_truncation_fallback() {
+        let mut map = Vec::new();
+        // Flat plaza ground within [-16, 16] x [-16, 16] (inside 25 m).
+        let mut gx = -16.0_f32;
+        while gx <= 16.0 + 1e-4 {
+            let mut gy = -16.0_f32;
+            while gy <= 16.0 + 1e-4 {
+                map.push(ChunkPoint { x: gx, y: gy, z: 0.0, intensity: 1.0 });
+                gy += 1.0;
+            }
+            gx += 1.0;
+        }
+        // Orthogonal building walls outside 25 m (at x = 32 m and y = 32 m, inside 45 m).
+        let mut s = -6.0_f32;
+        while s <= 6.0 + 1e-4 {
+            let mut z = 0.0_f32;
+            while z <= 4.0 + 1e-4 {
+                map.push(ChunkPoint { x: 32.0, y: s, z, intensity: 1.0 });
+                map.push(ChunkPoint { x: s, y: 32.0, z, intensity: 1.0 });
+                z += 0.4;
+            }
+            s += 0.4;
+        }
+
+        let mut cfg = NativeRelocalizerConfig::default();
+        cfg.scan_max_range_m = 25.0;
+        let mut reloc = NativeRelocalizer::new(cfg);
+        assert!(reloc.load_points(&map, Vec::new()).is_ok());
+
+        // Confirm 25 m filtered scan alone is geometrically degenerate.
+        let near_only = filter_scan_by_range(&map, 25.0).expect("near ground points");
+        let seed_mat = pose_to_matrix(&LtSlamPose3d::default());
+        let near_icp = reloc.map_icp().refine(&near_only, &seed_mat, None);
+        assert!(
+            is_degenerate_cov_trace(near_icp.pos_cov_trace),
+            "expected degenerate 25 m plaza scan, got trace={}",
+            near_icp.pos_cov_trace
+        );
+
+        let guess = Pose3d::translation(0.05, -0.04, 0.0);
+        let outcome = reloc.relocalize(&map, &Pose3d::default(), &guess, true);
+        assert!(outcome.ok, "outdoor 45 m fallback failed: {}", outcome.message);
+        assert!(
+            !is_degenerate_cov_trace(outcome.icp.pos_cov_trace),
+            "expected well-conditioned pos_cov_trace after 45 m fallback, got {}",
+            outcome.icp.pos_cov_trace
         );
     }
 

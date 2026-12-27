@@ -2156,6 +2156,7 @@ where
     } else {
         "skipped"
     };
+    let keep_clean_backup = keep_raw_clean_backup();
     let mut dufo_kept_xyz: Option<Vec<LtMapPointXyz>> = None;
     if has_patch_bundle && dynamic_filter_policy.enabled {
         let mut opts = CleanStaticOptions::default();
@@ -2164,6 +2165,7 @@ where
         opts.overwrite = true;
         opts.collect_kept_xyz = true;
         opts.skip_clean_pcd_write = true;
+        opts.skip_removed_and_backup_write = !keep_clean_backup;
         opts.remove_under_floor = save_env_bool("LINGTU_SAVE_REMOVE_UNDER_FLOOR", true);
         opts.remove_vertical_glass = save_env_bool("LINGTU_SAVE_REMOVE_VERTICAL_GLASS", false);
         let clean_res = match cancel {
@@ -2320,7 +2322,7 @@ where
         &source_work,
         &staging_dir,
         pgo_outcome.performed,
-        keep_raw_clean_backup(),
+        keep_clean_backup,
     )?;
 
     let mut artifacts = json!({

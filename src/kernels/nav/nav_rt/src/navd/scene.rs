@@ -144,8 +144,6 @@ pub struct ObstacleScene3D {
     scratch_raw_meas: Vec<u8>,
     scratch_meas_cols: Vec<u128>,
     scratch_kf_cols: Vec<u128>,
-    stair_route: Vec<[f64; 3]>,
-    stair_route_rev: u64,
 }
 
 type Box3 = ([f64; 3], [f64; 3]);
@@ -222,6 +220,10 @@ fn filter_static_points(xyzh: &[f32], boxes: &[Box3], ground_z: f64, out: &mut V
     }
 }
 
+// Align column extraction with 0.10 m indoor MLS maps while still covering
+// 0.20 m outdoor MLS via floor-quantized deduplication in `mls_core`.
+const MLS_EXTRACT_RES_M: f64 = 0.10;
+
 impl ObstacleScene3D {
     pub fn new(cfg: &NavdConfig) -> Self {
         let res = cfg.obstacle_voxel_size_m.clamp(0.04, 0.20);
@@ -260,7 +262,10 @@ impl ObstacleScene3D {
         motion_cfg.ray_clear_max_range_m = cfg.live_obstacle_ray_clear_max_range_m.clamp(1.0, 6.0);
         motion_cfg.max_clearing_rays = 1536;
         let motion_layer = MotionLayer::new(motion_cfg);
-        let depth_filter = DepthSupplementFilter::new(cfg.depth_supplement.clone(), res);
+        let mut depth_cfg = cfg.depth_supplement.clone();
+        depth_cfg.self_filter_half_length_m = cfg.effective_lower_half_length_m();
+        depth_cfg.self_filter_half_width_m = cfg.effective_lower_half_width_m();
+        let depth_filter = DepthSupplementFilter::new(depth_cfg, res);
         let glass = GlassBarrierTracker::new(
             cfg.depth_supplement.camera_to_body,
             cfg.glass_spec_intensity_min,
@@ -318,20 +323,10 @@ impl ObstacleScene3D {
             scratch_raw_meas: Vec::new(),
             scratch_meas_cols: Vec::new(),
             scratch_kf_cols: Vec::new(),
-            stair_route: Vec::new(),
-            stair_route_rev: 0,
         }
     }
 
-    pub fn set_stair_route(&mut self, route: Option<&[[f64; 3]]>) {
-        let next = route.unwrap_or(&[]);
-        if self.stair_route.as_slice() == next {
-            return;
-        }
-        self.stair_route.clear();
-        self.stair_route.extend_from_slice(next);
-        self.stair_route_rev = self.stair_route_rev.wrapping_add(1);
-    }
+    pub fn set_stair_route(&mut self, _route: Option<&[[f64; 3]]>) {}
 
     pub fn ensure_initialized(&mut self, robot_pos: [f64; 3]) {
         if !self.initialized {
@@ -361,8 +356,6 @@ impl ObstacleScene3D {
         self.last_robot_z = self.support_height_m;
         self.scratch_xyzh.clear();
         self.scratch_raw_meas.clear();
-        self.stair_route.clear();
-        self.stair_route_rev = self.stair_route_rev.wrapping_add(1);
     }
 
     pub fn ingest_cloud(
@@ -756,7 +749,7 @@ impl ObstacleScene3D {
         let body_height = (self.support_height_m + self.grid.clearance_above_m).max(0.55);
         self.local_map
             .extract_observed_clear_columns(
-                0.20,
+                MLS_EXTRACT_RES_M,
                 sensor_origin,
                 self.max_ray_range_m.min(5.0),
                 ground_z,
@@ -785,7 +778,7 @@ impl ObstacleScene3D {
         let body_height = (self.support_height_m + self.grid.clearance_above_m).max(0.55);
         let mut cols = if self.cloud_count > 0 {
             self.local_map.extract_live_obstacle_columns_masked(
-                0.20,
+                MLS_EXTRACT_RES_M,
                 self.last_sensor_origin,
                 self.max_ray_range_m.min(5.0),
                 self.last_ground_z,
@@ -801,33 +794,38 @@ impl ObstacleScene3D {
             let plane = meta.size_x * meta.size_y;
             let req_bytes = (plane * meta.size_z).div_ceil(8);
             self.depth_filter
-                .live_obstacle_columns_filtered(self.last_ground_z, body_height, 0.20, |p| {
-                    if obs.len() < req_bytes {
-                        return true;
-                    }
-                    let ix = ((p[0] - meta.min_xyz[0]) / res).floor() as isize;
-                    let iy = ((p[1] - meta.min_xyz[1]) / res).floor() as isize;
-                    let iz = ((p[2] - meta.min_xyz[2]) / res).floor() as isize;
-                    if ix < 0
-                        || iy < 0
-                        || iz < 0
-                        || ix >= meta.size_x as isize
-                        || iy >= meta.size_y as isize
-                        || iz >= meta.size_z as isize
-                    {
-                        return false;
-                    }
-                    let lin = (iz as usize) * plane + (iy as usize) * meta.size_x + (ix as usize);
-                    (obs[lin >> 3] & (1u8 << (lin & 7))) != 0
-                })
+                .live_obstacle_columns_filtered(
+                    self.last_ground_z,
+                    body_height,
+                    MLS_EXTRACT_RES_M,
+                    |p| {
+                        if obs.len() < req_bytes {
+                            return true;
+                        }
+                        let ix = ((p[0] - meta.min_xyz[0]) / res).floor() as isize;
+                        let iy = ((p[1] - meta.min_xyz[1]) / res).floor() as isize;
+                        let iz = ((p[2] - meta.min_xyz[2]) / res).floor() as isize;
+                        if ix < 0
+                            || iy < 0
+                            || iz < 0
+                            || ix >= meta.size_x as isize
+                            || iy >= meta.size_y as isize
+                            || iz >= meta.size_z as isize
+                        {
+                            return false;
+                        }
+                        let lin = (iz as usize) * plane + (iy as usize) * meta.size_x + (ix as usize);
+                        (obs[lin >> 3] & (1u8 << (lin & 7))) != 0
+                    },
+                )
         } else {
             self.depth_filter
-                .live_obstacle_columns(self.last_ground_z, body_height, 0.20)
+                .live_obstacle_columns(self.last_ground_z, body_height, MLS_EXTRACT_RES_M)
         };
         if !depth_cols.is_empty() {
             cols.extend(depth_cols);
         }
-        let glass_cols = self.glass.confirmed_columns_for_height(0.20, body_height);
+        let glass_cols = self.glass.confirmed_columns_for_height(MLS_EXTRACT_RES_M, body_height);
         if !glass_cols.is_empty() {
             cols.extend(glass_cols);
         }
@@ -919,8 +917,7 @@ impl ObstacleScene3D {
         let meta = self.local_map.meta();
         let overlay_rev = self
             .depth_rev
-            .wrapping_add(self.glass.revision().rotate_left(17))
-            .wrapping_add(self.stair_route_rev.rotate_left(33));
+            .wrapping_add(self.glass.revision().rotate_left(17));
         let glass_points = self.glass.overlay_points(meta.resolution_m);
         let pack_robot_pos = if robot_pos.iter().all(|v| v.is_finite()) {
             robot_pos
@@ -935,7 +932,6 @@ impl ObstacleScene3D {
             scratch_raw_meas: &mut self.scratch_raw_meas,
             scratch_meas_cols: &mut self.scratch_meas_cols,
             scratch_kf_cols: &mut self.scratch_kf_cols,
-            stair_route: (!self.stair_route.is_empty()).then_some(self.stair_route.as_slice()),
             depth_points: self.depth_filter.confirmed_points(),
             glass_points,
             overlay_rev,
@@ -1022,32 +1018,6 @@ macro_rules! impl_scene_grid_methods {
                     geofence,
                     false,
                     0.0,
-                )
-            }
-
-            #[allow(clippy::too_many_arguments)]
-            pub fn path_segment_blocked_at(
-                &mut self,
-                robot_pos: [f64; 3],
-                robot_yaw: f64,
-                waypoints: &[[f64; 3]],
-                cursor: usize,
-                lookahead_m: f64,
-                geofence: &GeofenceStore,
-                mono_s: f64,
-            ) -> bool {
-                let (grid, meta, pack) = self.grid_ctx(robot_pos);
-                grid.path_segment_blocked(
-                    meta,
-                    pack,
-                    robot_pos,
-                    robot_yaw,
-                    waypoints,
-                    cursor,
-                    lookahead_m,
-                    geofence,
-                    true,
-                    mono_s,
                 )
             }
 
@@ -1211,7 +1181,26 @@ fn run_mls_plan<F: Fn() -> bool>(
     res.map_err(|e| e.0)
 }
 
-fn append_stitched_leg(stitched: &mut Vec<[f64; 3]>, raw_path: &[LtMlsPose]) -> (u32, u32, f64) {
+pub fn append_stitched_leg(stitched: &mut Vec<[f64; 3]>, leg_pts: &[[f64; 3]]) -> (u32, u32) {
+    if leg_pts.is_empty() {
+        return (stitched.len() as u32, 0);
+    }
+    let skip_first = stitched.last().is_some_and(|prev| {
+        let first = leg_pts[0];
+        (prev[0] - first[0]).hypot(prev[1] - first[1]) < 0.03
+            && (prev[2] - first[2]).abs() < 0.03
+    });
+    let slice = if skip_first && leg_pts.len() > 1 {
+        &leg_pts[1..]
+    } else {
+        leg_pts
+    };
+    let start_i = stitched.len() as u32;
+    stitched.extend_from_slice(slice);
+    (start_i, slice.len() as u32)
+}
+
+fn append_stitched_mls_leg(stitched: &mut Vec<[f64; 3]>, raw_path: &[LtMlsPose]) -> (u32, u32, f64) {
     let raw_pts: Vec<[f64; 3]> = raw_path
         .iter()
         .map(|p| [p.point.x, p.point.y, p.point.z])
@@ -1226,19 +1215,8 @@ fn append_stitched_leg(stitched: &mut Vec<[f64; 3]>, raw_path: &[LtMlsPose]) -> 
             (dx * dx + dy * dy + dz * dz).sqrt()
         })
         .sum();
-    let skip_first = stitched.last().is_some_and(|prev| {
-        let first = leg_pts[0];
-        (prev[0] - first[0]).hypot(prev[1] - first[1]) < 0.03
-            && (prev[2] - first[2]).abs() < 0.03
-    });
-    let slice = if skip_first && leg_pts.len() > 1 {
-        &leg_pts[1..]
-    } else {
-        &leg_pts[..]
-    };
-    let start_i = stitched.len() as u32;
-    stitched.extend_from_slice(slice);
-    (start_i, slice.len() as u32, leg_dist)
+    let (start_i, path_count) = append_stitched_leg(stitched, &leg_pts);
+    (start_i, path_count, leg_dist)
 }
 
 #[derive(Clone, Debug)]
@@ -1429,19 +1407,18 @@ impl PlanJobQueue {
             self.shutdown = false;
             return Some(PlanWorkerJob::Shutdown);
         }
-        if let Some(job) = self.high.pop_front() {
-            return Some(job);
-        }
-        if let Some(job) = self.normal.pop_front() {
-            return Some(job);
-        }
-        self.clear
-            .take()
-            .map(|(map_id, content_epoch, columns)| PlanWorkerJob::ClearObserved {
+        // Apply pending ray-cleared static columns before running any replan or query.
+        if let Some((map_id, content_epoch, columns)) = self.clear.take() {
+            return Some(PlanWorkerJob::ClearObserved {
                 map_id,
                 content_epoch,
                 columns,
-            })
+            });
+        }
+        if let Some(job) = self.high.pop_front() {
+            return Some(job);
+        }
+        self.normal.pop_front()
     }
 }
 
@@ -1692,7 +1669,7 @@ impl GlobalPlanWorker {
                             );
                             match leg_res {
                                 Ok(pr) if pr.ok && pr.reached_goal && !pr.path.is_empty() => {
-                                    let _ = append_stitched_leg(&mut stitched, &pr.path);
+                                    let _ = append_stitched_mls_leg(&mut stitched, &pr.path);
                                     let snapped = *stitched.last().unwrap_or(&step.xyz);
                                     milestones.push(ChainMilestone {
                                         step: step.clone(),
@@ -1856,7 +1833,7 @@ impl GlobalPlanWorker {
                                     let ok = pr.ok && pr.reached_goal && !pr.path.is_empty();
                                     if ok {
                                         let (start_i, path_count, leg_dist) =
-                                            append_stitched_leg(&mut stitched, &pr.path);
+                                            append_stitched_mls_leg(&mut stitched, &pr.path);
                                         total_distance_m += leg_dist;
                                         legs.push(msg::MultiPlanLeg {
                                             leg_index: leg_idx as u32,
@@ -1980,15 +1957,6 @@ impl Drop for GlobalPlanWorker {
 pub trait NavScene {
     fn map_generation(&self) -> u64;
 
-    fn with_grid_view<R>(
-        &mut self,
-        robot_pos: [f64; 3],
-        robot_yaw: f64,
-        geofence: &GeofenceStore,
-        allow_boundary_departure: bool,
-        f: impl FnOnce(Option<ScanGridView<'_>>) -> R,
-    ) -> R;
-
     fn with_predicted_grid_view<R>(
         &mut self,
         robot_pos: [f64; 3],
@@ -1998,36 +1966,6 @@ pub trait NavScene {
         mono_s: f64,
         f: impl FnOnce(Option<ScanGridView<'_>>) -> R,
     ) -> R;
-
-    fn path_segment_blocked(
-        &mut self,
-        robot_pos: [f64; 3],
-        robot_yaw: f64,
-        waypoints: &[[f64; 3]],
-        cursor: usize,
-        lookahead_m: f64,
-        geofence: &GeofenceStore,
-    ) -> bool;
-
-    #[allow(clippy::too_many_arguments)]
-    fn path_segment_blocked_at(
-        &mut self,
-        robot_pos: [f64; 3],
-        robot_yaw: f64,
-        waypoints: &[[f64; 3]],
-        cursor: usize,
-        lookahead_m: f64,
-        geofence: &GeofenceStore,
-        mono_s: f64,
-    ) -> bool;
-
-    fn plan_local_detour(
-        &mut self,
-        robot_pos: [f64; 3],
-        robot_yaw: f64,
-        target: [f64; 3],
-        geofence: &GeofenceStore,
-    ) -> Option<Vec<[f64; 3]>>;
 }
 
 macro_rules! impl_nav_scene_forwarding {
@@ -2036,24 +1974,6 @@ macro_rules! impl_nav_scene_forwarding {
             fn map_generation(&self) -> u64 {
                 let $s = self;
                 $gen_expr
-            }
-
-            fn with_grid_view<R>(
-                &mut self,
-                robot_pos: [f64; 3],
-                robot_yaw: f64,
-                geofence: &GeofenceStore,
-                allow_boundary_departure: bool,
-                f: impl FnOnce(Option<ScanGridView<'_>>) -> R,
-            ) -> R {
-                Self::with_grid_view(
-                    self,
-                    robot_pos,
-                    robot_yaw,
-                    geofence,
-                    allow_boundary_departure,
-                    f,
-                )
             }
 
             fn with_predicted_grid_view<R>(
@@ -2075,58 +1995,6 @@ macro_rules! impl_nav_scene_forwarding {
                     f,
                 )
             }
-
-            fn path_segment_blocked(
-                &mut self,
-                robot_pos: [f64; 3],
-                robot_yaw: f64,
-                waypoints: &[[f64; 3]],
-                cursor: usize,
-                lookahead_m: f64,
-                geofence: &GeofenceStore,
-            ) -> bool {
-                Self::path_segment_blocked(
-                    self,
-                    robot_pos,
-                    robot_yaw,
-                    waypoints,
-                    cursor,
-                    lookahead_m,
-                    geofence,
-                )
-            }
-
-            fn path_segment_blocked_at(
-                &mut self,
-                robot_pos: [f64; 3],
-                robot_yaw: f64,
-                waypoints: &[[f64; 3]],
-                cursor: usize,
-                lookahead_m: f64,
-                geofence: &GeofenceStore,
-                mono_s: f64,
-            ) -> bool {
-                Self::path_segment_blocked_at(
-                    self,
-                    robot_pos,
-                    robot_yaw,
-                    waypoints,
-                    cursor,
-                    lookahead_m,
-                    geofence,
-                    mono_s,
-                )
-            }
-
-            fn plan_local_detour(
-                &mut self,
-                robot_pos: [f64; 3],
-                robot_yaw: f64,
-                target: [f64; 3],
-                geofence: &GeofenceStore,
-            ) -> Option<Vec<[f64; 3]>> {
-                Self::plan_local_detour(self, robot_pos, robot_yaw, target, geofence)
-            }
         }
     };
 }
@@ -2137,7 +2005,6 @@ impl_nav_scene_forwarding!(ObstacleScene3D, |s| {
         .generation
         .wrapping_add(s.depth_rev)
         .wrapping_add(s.glass.revision().rotate_left(17))
-        .wrapping_add(s.stair_route_rev.rotate_left(33))
 });
 
 pub(crate) struct LocalMapPackSource<'a> {
@@ -2148,7 +2015,6 @@ pub(crate) struct LocalMapPackSource<'a> {
     pub(crate) scratch_raw_meas: &'a mut Vec<u8>,
     pub(crate) scratch_meas_cols: &'a mut Vec<u128>,
     pub(crate) scratch_kf_cols: &'a mut Vec<u128>,
-    pub(crate) stair_route: Option<&'a [[f64; 3]]>,
     pub(crate) depth_points: &'a [[f64; 3]],
     pub(crate) glass_points: &'a [[f64; 3]],
     pub(crate) overlay_rev: u64,
@@ -2198,7 +2064,6 @@ fn pack_local_map_with_overlays(
     scratch_kf_cols: &mut Vec<u128>,
     surface_cfg: LocalSurfaceConfig,
     robot_pos: [f64; 3],
-    stair_route: Option<&[[f64; 3]]>,
     depth_points: &[[f64; 3]],
     glass_points: &[[f64; 3]],
     inf: &mut [u8],
@@ -2259,7 +2124,7 @@ fn pack_local_map_with_overlays(
                     scratch_kf_cols,
                     robot_pos,
                     surface_cfg,
-                    stair_route,
+                    None,
                     |lx, ly, lz| local_map.hit_z_bounds_m(lx, ly, lz),
                     sup,
                     obs,
@@ -2277,7 +2142,7 @@ fn pack_local_map_with_overlays(
                     kf,
                     robot_pos,
                     surface_cfg,
-                    stair_route,
+                    None,
                     |lx, ly, lz| local_map.hit_z_bounds_m(lx, ly, lz),
                     sup,
                     obs,
@@ -2544,7 +2409,6 @@ impl SceneGridCache {
                 src.scratch_kf_cols,
                 src.surface_cfg,
                 src.robot_pos,
-                src.stair_route,
                 src.depth_points,
                 src.glass_points,
                 inf,
@@ -3102,7 +2966,6 @@ struct SceneWorkerInput {
     clear_sensor_origin: [f64; 3],
     clear_ground_z: f64,
     sync_plan_req: Option<SyncPlanColumnsRequest>,
-    stair_route_update: Option<Vec<[f64; 3]>>,
 }
 
 struct LiveSceneSnapshot {
@@ -3164,7 +3027,6 @@ pub struct AsyncObstacleScene {
     debug_points: Vec<[f32; 4]>,
     depth_stats: DepthStats,
     depth_ttl_s: f64,
-    last_stair_route_key: (u64, usize, u64, u64),
     pub(super) grid: SceneGridCache,
 }
 
@@ -3189,7 +3051,6 @@ fn run_scene_worker(
             clear_origin,
             clear_ground_z,
             sync_req,
-            stair_route_update,
         ) = {
             let (lock, cvar) = &*input_bg;
             let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -3202,7 +3063,6 @@ fn run_scene_worker(
                 && slot.prune_depth_mono_s.is_none()
                 && !slot.want_clear_columns
                 && slot.sync_plan_req.is_none()
-                && slot.stair_route_update.is_none()
             {
                 slot = cvar.wait(slot).unwrap_or_else(|e| e.into_inner());
             }
@@ -3221,7 +3081,6 @@ fn run_scene_worker(
                 slot.clear_sensor_origin,
                 slot.clear_ground_z,
                 slot.sync_plan_req.take(),
-                slot.stair_route_update.take(),
             )
         };
 
@@ -3230,12 +3089,6 @@ fn run_scene_worker(
             worker_clear_epoch = clear_ep;
             last_debug_sample_at = None;
             last_obs_bits = None;
-        }
-        let mut route_changed = false;
-        if let Some(route) = stair_route_update {
-            let prev_rev = worker_scene.stair_route_rev;
-            worker_scene.set_stair_route((!route.is_empty()).then_some(route.as_slice()));
-            route_changed = worker_scene.stair_route_rev != prev_rev;
         }
         if let Some(pos) = init_pos {
             worker_scene.ensure_initialized(pos);
@@ -3282,7 +3135,6 @@ fn run_scene_worker(
         let want_snap = (cloud_updated
             || depth_changed
             || glass_changed
-            || route_changed
             || init_pos.is_some())
             && worker_scene.initialized;
         let epoch_current = !want_snap
@@ -3322,8 +3174,6 @@ fn run_scene_worker(
                 worker_scene.last_robot_z,
             ];
             let glass_pts = worker_scene.glass.overlay_points(meta.resolution_m);
-            let stair_route = (!worker_scene.stair_route.is_empty())
-                .then_some(worker_scene.stair_route.as_slice());
             let has_overlay = pack_local_map_with_overlays(
                 &mut worker_scene.local_map,
                 &mut worker_scene.classifier,
@@ -3332,7 +3182,6 @@ fn run_scene_worker(
                 &mut worker_scene.scratch_kf_cols,
                 worker_scene.surface_cfg,
                 robot_pos,
-                stair_route,
                 worker_scene.depth_filter.confirmed_points(),
                 glass_pts,
                 &mut inf,
@@ -3522,7 +3371,6 @@ impl AsyncObstacleScene {
                 clear_sensor_origin: [0.0, 0.0, cfg.sensor_offset_z_m],
                 clear_ground_z: 0.0,
                 sync_plan_req: None,
-                stair_route_update: None,
             }),
             Condvar::new(),
         ));
@@ -3565,26 +3413,8 @@ impl AsyncObstacleScene {
             debug_points: Vec::new(),
             depth_stats: init_depth_stats,
             depth_ttl_s,
-            last_stair_route_key: (0, 0, 0, 0),
             grid: SceneGridCache::new(cfg, init_meta.bitmap_bytes),
         }
-    }
-
-    /// Push the active 3D global route into the background surface classifier when it changes.
-    pub fn sync_stair_route(&mut self, goal_epoch: u64, route: &[[f64; 3]]) {
-        let first_bits = route
-            .first()
-            .map_or(0, |p| p[0].to_bits() ^ p[1].to_bits().rotate_left(13) ^ p[2].to_bits().rotate_left(29));
-        let last_bits = route
-            .last()
-            .map_or(0, |p| p[0].to_bits() ^ p[1].to_bits().rotate_left(17) ^ p[2].to_bits().rotate_left(37));
-        let key = (goal_epoch, route.len(), first_bits, last_bits);
-        if self.last_stair_route_key == key {
-            return;
-        }
-        self.last_stair_route_key = key;
-        let cloned = route.to_vec();
-        self.notify_input(|slot| slot.stair_route_update = Some(cloned));
     }
 
     fn notify_input(&self, f: impl FnOnce(&mut SceneWorkerInput)) {
@@ -3639,7 +3469,6 @@ impl AsyncObstacleScene {
             enabled: self.depth_stats.enabled,
             ..DepthStats::default()
         };
-        self.last_stair_route_key = (0, 0, 0, 0);
         self.grid.clear_buffers(self.meta.bitmap_bytes);
         let reset_epoch = self.reset_epoch;
         self.notify_input(|slot| {
@@ -3650,7 +3479,6 @@ impl AsyncObstacleScene {
             slot.latest_glass = None;
             slot.prune_depth_mono_s = None;
             slot.want_clear_columns = false;
-            slot.stair_route_update = None;
         });
         let mut out = self.output.lock().unwrap_or_else(|e| e.into_inner());
         out.latest_snap = None;
@@ -4402,7 +4230,7 @@ mod tests {
         }
     }
 
-    // PlanJobQueue must prioritize PlanGoal/PlanWaypointChain over queries/clears and coalesce ClearObserved.
+    // PlanJobQueue must apply coalesced ClearObserved before PlanGoal/PlanWaypointChain and PlanQuery.
     #[test]
     fn plan_queue_priority_coalesce() {
         let mut q = PlanJobQueue::default();
@@ -4454,12 +4282,12 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
         });
 
-        assert!(matches!(q.pop_next(), Some(PlanWorkerJob::PlanGoal { goal_epoch: 7, .. })));
-        assert!(matches!(q.pop_next(), Some(PlanWorkerJob::PlanQuery { ref request_id, .. }) if request_id == "q1"));
         match q.pop_next() {
             Some(PlanWorkerJob::ClearObserved { columns, .. }) => assert_eq!(columns.len(), 3),
-            _ => panic!("expected coalesced ClearObserved"),
+            _ => panic!("expected coalesced ClearObserved first"),
         }
+        assert!(matches!(q.pop_next(), Some(PlanWorkerJob::PlanGoal { goal_epoch: 7, .. })));
+        assert!(matches!(q.pop_next(), Some(PlanWorkerJob::PlanQuery { ref request_id, .. }) if request_id == "q1"));
         assert!(q.pop_next().is_none());
     }
 
@@ -4595,7 +4423,6 @@ mod tests {
             &mut sync_scene.scratch_kf_cols,
             sync_scene.surface_cfg,
             pos,
-            None,
             &[],
             &glass_pts,
             &mut inf,
@@ -4637,6 +4464,71 @@ mod tests {
             let sc = v.support_cache.expect("async scene must attach SupportSurfaceCache");
             assert!(sc.is_valid_for(v.grid));
         });
+    }
+
+    // Column extractors must sample at 0.10 m resolution so adjacent 0.10 m indoor MLS cells
+    // are both populated instead of leaving a 0.20 m checkerboard gap.
+    #[test]
+    fn extract_cols_use_ten_cm_res() {
+        let cfg = NavdConfig::default();
+        let mut scene = ObstacleScene3D::new(&cfg);
+        let origin = [0.0, 0.0, 0.35];
+
+        let mut pts = Vec::new();
+        // Flat floor along corridor + wall at x=2.0 spanning y in [-0.30, 0.30], z in [0.25, 0.75].
+        for ix in 4..=40 {
+            for iy in -8..=8 {
+                pts.push([ix as f32 * 0.05, iy as f32 * 0.05, 0.0_f32]);
+            }
+        }
+        for iy in -6..=6 {
+            for iz in 5..=15 {
+                pts.push([2.0_f32, iy as f32 * 0.05, iz as f32 * 0.05]);
+            }
+        }
+        let mut data = Vec::with_capacity(pts.len() * 12);
+        for p in &pts {
+            data.extend_from_slice(&p[0].to_le_bytes());
+            data.extend_from_slice(&p[1].to_le_bytes());
+            data.extend_from_slice(&p[2].to_le_bytes());
+        }
+        let cloud = msg::PointCloud2 {
+            header: msg::Header {
+                stamp: msg::Time { sec: 1, nanosec: 0 },
+                frame_id: "map".into(),
+            },
+            height: 1,
+            width: pts.len() as u32,
+            fields: vec![
+                msg::PointField { name: "x".into(), offset: 0, datatype: 7, count: 1 },
+                msg::PointField { name: "y".into(), offset: 4, datatype: 7, count: 1 },
+                msg::PointField { name: "z".into(), offset: 8, datatype: 7, count: 1 },
+            ],
+            is_bigendian: false,
+            point_step: 12,
+            row_step: (pts.len() * 12) as u32,
+            data,
+            is_dense: true,
+        };
+
+        scene.ingest_cloud(origin, &cloud, 1.0, 1.0);
+
+        let obs_cols = scene.live_obstacle_columns();
+        let has_obs_y0 = obs_cols.iter().any(|c| (c[0] - 2.05).abs() < 0.06 && (c[1] - 0.05).abs() < 0.02);
+        let has_obs_y1 = obs_cols.iter().any(|c| (c[0] - 2.05).abs() < 0.06 && (c[1] - 0.15).abs() < 0.02);
+        assert!(
+            has_obs_y0 && has_obs_y1,
+            "live_obstacle_columns must populate adjacent 0.10 m cells (y=0.05, 0.15): {obs_cols:?}"
+        );
+
+        let clear_cols = scene.extract_observed_clear_columns(origin, 0.0);
+        let has_clr_x0 = clear_cols.iter().any(|c| (c.x - 0.95).abs() < 0.02 && (c.y - 0.05).abs() < 0.02);
+        let has_clr_x1 = clear_cols.iter().any(|c| (c.x - 1.05).abs() < 0.02 && (c.y - 0.05).abs() < 0.02);
+        assert!(
+            has_clr_x0 && has_clr_x1,
+            "extract_observed_clear_columns must populate adjacent 0.10 m cells (x=0.95, 1.05): count={}",
+            clear_cols.len()
+        );
     }
 }
 

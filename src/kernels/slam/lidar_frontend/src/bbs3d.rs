@@ -1525,6 +1525,7 @@ struct SearchContext<'a> {
     total_weight: u32,
     threshold_count: u32,
     ambiguity_margin: u32,
+    allow_bnb_margin: bool,
     ang_info: &'a [LevelAngularInfo],
     valid_min: &'a [[i32; 3]],
     valid_max: &'a [[i32; 3]],
@@ -1631,16 +1632,22 @@ impl<'a> SearchContext<'a> {
         self.top_k_count
             .store(guard.entries.len(), AtomicOrdering::Release);
         let best_discrete = self.shared_best.load(AtomicOrdering::Relaxed);
-        // Never prune ties (`>= best_discrete`) while fewer than K separated hypotheses exist;
-        // once all K separated slots are populated, raise the floor above the K-th discrete score.
-        let new_floor = if guard.entries.len() >= TOP_K_HYPOTHESES {
-            let kth_discrete = guard.entries[TOP_K_HYPOTHESES - 1].score;
-            kth_discrete
-                .saturating_add(1)
-                .max(best_discrete)
+        let floor_base = if self.allow_bnb_margin {
+            best_discrete
+                .saturating_sub(self.ambiguity_margin)
                 .max(self.threshold_count)
         } else {
             best_discrete.max(self.threshold_count)
+        };
+        // In gravity-leveled 4-DoF mode, keep `best_discrete - ambiguity_margin` open so
+        // near-tied separated floors survive into Top-K; in full 6-DoF tilt search, keep
+        // `best_discrete` to prevent BnB explosion (`find_zero_tilt_incumbent` already
+        // sweeps all floors with `ambiguity_margin`).
+        let new_floor = if guard.entries.len() >= TOP_K_HYPOTHESES {
+            let kth_discrete = guard.entries[TOP_K_HYPOTHESES - 1].score;
+            kth_discrete.saturating_add(1).max(floor_base)
+        } else {
+            floor_base
         };
         self.prune_floor
             .fetch_max(new_floor, AtomicOrdering::AcqRel);
@@ -5634,6 +5641,7 @@ impl Bbs3dLocalizer {
             total_weight,
             threshold_count,
             ambiguity_margin,
+            allow_bnb_margin: self.config.roll_pitch_margin <= 0.05,
             ang_info: &ang_info,
             valid_min: &valid_min,
             valid_max: &valid_max,
@@ -5786,7 +5794,7 @@ impl Bbs3dLocalizer {
         }
 
         // Skip 6-DoF BnB once all Top-K separated slots hit 100%, or when a full gravity-leveled
-        // 4-DoF sweep already achieved 100% and explored all separated 4-DoF peaks.
+        // 4-DoF sweep already achieved 100% and explored all separated 4-DoF peaks with margin.
         if ctx.has_saturated_top_k()
             || (full_4dof_swept
                 && perfect_polished.load(AtomicOrdering::Acquire)
@@ -7033,6 +7041,7 @@ mod tests {
             total_weight,
             threshold_count: thresh,
             ambiguity_margin: ((total_weight as u64) * 8 / 100).max(1) as u32,
+            allow_bnb_margin: false,
             ang_info: &ang_info,
             valid_min: &valid_min,
             valid_max: &valid_max,
@@ -7419,6 +7428,7 @@ mod tests {
             total_weight,
             threshold_count: thresh,
             ambiguity_margin: ((total_weight as u64) * 8 / 100).max(1) as u32,
+            allow_bnb_margin: false,
             ang_info: &ang_info,
             valid_min: &valid_min,
             valid_max: &valid_max,
@@ -7728,6 +7738,7 @@ mod tests {
             total_weight: alien_w,
             threshold_count: 2,
             ambiguity_margin: 1,
+            allow_bnb_margin: false,
             ang_info: &ang_info,
             valid_min: &valid_min,
             valid_max: &valid_max,
@@ -7969,6 +7980,59 @@ mod tests {
         assert!(
             (t0[2] - t1[2]).abs() > 2.5,
             "runner-up must be on the other floor: t0={t0:?}, t1={t1:?}"
+        );
+    }
+
+    // Two floors differing by ~2% in discrete voxel hits must keep BOTH floors in Top-K
+    // (ambiguity_margin) instead of pruning the near-tied runner-up floor.
+    #[test]
+    fn near_tied_floors_keep_runner_up() {
+        let mut map = Vec::new();
+        let step = 0.25;
+        for &z0 in &[0.0_f64, 4.0] {
+            let z1 = z0 + 2.8;
+            add_rect_xy(&mut map, 0.0, 10.0, 0.0, 8.0, z0, step);
+            add_wall_segment(&mut map, [0.0, 0.0], [10.0, 0.0], z0, z1, step);
+            add_wall_segment(&mut map, [10.0, 0.0], [10.0, 8.0], z0, z1, step);
+            add_wall_segment(&mut map, [10.0, 8.0], [0.0, 8.0], z0, z1, step);
+            add_wall_segment(&mut map, [0.0, 8.0], [0.0, 0.0], z0, z1, step);
+            add_box(&mut map, 2.0, 3.5, 2.0, 3.5, z0, z1, step);
+        }
+        // Small Floor-1-only feature (~2-4% extra voxel hits) so Floor 1 strictly beats Floor 2
+        // without exceeding the 8% ambiguity margin.
+        add_box(&mut map, 7.6, 8.0, 5.6, 6.0, 0.0, 1.2, step);
+
+        let cfg = Bbs3dConfig {
+            min_level_res: 0.5,
+            max_level: 4,
+            trans_search_margin: 1.0,
+            roll_pitch_margin: 0.02,
+            score_threshold: 0.80,
+            source_voxel_size: 0.5,
+            source_max_range: 10.0,
+            timeout_ms: 15_000,
+            num_threads: 2,
+            ..Bbs3dConfig::default()
+        };
+        let mut loc = Bbs3dLocalizer::new(cfg);
+        assert!(loc.set_map(&map));
+
+        let floor0_pts: Vec<[f64; 3]> = map.iter().copied().filter(|p| p[2] < 3.0).collect();
+        let scan = sample_body_scan(&floor0_pts, &identity_rot(), [5.0, 4.0, 0.8], 10.0, 2, 0.0, 11);
+        let res = loc.localize(&scan, identity_rot(), None);
+        assert!(res.success, "localize failed: {}", res.message);
+        let (t0, _) = res.pose_to_xyz_quat();
+        let other_floor = res
+            .runner_ups
+            .iter()
+            .find(|c| (c.pose_to_xyz_quat().0[2] - t0[2]).abs() > 2.5)
+            .expect("near-tied Floor 2 runner-up must survive into Top-K");
+        let gap = res.score_percentage - other_floor.score_percentage;
+        assert!(
+            gap > 0.0 && gap < 0.08,
+            "expected ~1-7% discrete score gap between floors, got top={:.4} runner={:.4}",
+            res.score_percentage,
+            other_floor.score_percentage
         );
     }
 

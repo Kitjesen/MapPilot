@@ -2315,8 +2315,8 @@ fn scene_rejects_persistent_static_keeps_mover() {
             warmup.push([4.2, y, z]);
         }
     }
-    for k in 0..4 {
-        let t = 1.0 + k as f64 * 0.2;
+    for k in 0..10 {
+        let t = 1.0 + k as f64 * 0.1;
         let cloud = make_test_cloud(&warmup, t);
         scene.ingest_cloud_transformed(origin, &cloud, None, None, t, t);
     }

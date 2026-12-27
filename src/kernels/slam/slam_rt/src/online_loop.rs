@@ -83,7 +83,8 @@ pub struct OnlineMappingConfig {
     pub max_patch_snapshots: usize,
     /// Bounded in-RAM body-cloud cache window; older clouds spill to a temp binary file.
     pub patch_ram_cache_limit: usize,
-    /// Optional directory for spilled keyframe clouds (defaults to LINGTU_SESSION_ROOT or temp dir).
+    /// Optional directory for spilled keyframe clouds (defaults to `LINGTU_SLAM_SPILL_DIR`,
+    /// `/var/tmp/lingtu` on Unix, or the system temp directory on Windows; never `/run`).
     pub spill_dir: Option<PathBuf>,
     pub online_config: LtMapOptOnlineConfig,
 }
@@ -124,17 +125,35 @@ struct PatchSpillFile {
     next_offset: AtomicU64,
 }
 
+fn is_tmpfs_run_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s == "/run" || s.starts_with("/run/")
+}
+
+fn resolve_spill_dir(explicit_dir: Option<&Path>, env_spill_dir: Option<&str>) -> PathBuf {
+    if let Some(dir) = explicit_dir {
+        return dir.to_path_buf();
+    }
+    if let Some(raw) = env_spill_dir {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !is_tmpfs_run_path(Path::new(trimmed)) {
+            return PathBuf::from(trimmed);
+        }
+    }
+    #[cfg(unix)]
+    {
+        PathBuf::from("/var/tmp/lingtu")
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir()
+    }
+}
+
 impl PatchSpillFile {
     fn create(explicit_dir: Option<&Path>) -> Result<Self, String> {
-        let base_dir = match explicit_dir {
-            Some(dir) => dir.to_path_buf(),
-            None => std::env::var("LINGTU_SESSION_ROOT")
-                .ok()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir),
-        };
+        let env_dir = std::env::var("LINGTU_SLAM_SPILL_DIR").ok();
+        let base_dir = resolve_spill_dir(explicit_dir, env_dir.as_deref());
         fs::create_dir_all(&base_dir)
             .map_err(|e| format!("failed to create patch spill dir {}: {e}", base_dir.display()))?;
         let pid = std::process::id();
@@ -512,7 +531,11 @@ impl OnlineLoopCore {
                         self.spill = Some(Arc::clone(&arc));
                         arc
                     }
-                    Err(_) => {
+                    Err(err) => {
+                        eprintln!(
+                            "online_loop: patch spill file creation failed (ram_cached={}): {err}",
+                            self.ram_cached_count
+                        );
                         self.ram_cached_indices.push_front(evict_idx);
                         break;
                     }
@@ -524,7 +547,11 @@ impl OnlineLoopCore {
                     self.ram_cached_count = self.ram_cached_count.saturating_sub(1);
                     self.spilled_patches += 1;
                 }
-                Err(_) => {
+                Err(err) => {
+                    eprintln!(
+                        "online_loop: patch spill write failed for keyframe {evict_idx} (ram_cached={}): {err}",
+                        self.ram_cached_count
+                    );
                     self.ram_cached_indices.push_front(evict_idx);
                     break;
                 }
@@ -799,6 +826,8 @@ impl OnlineLoopCore {
 
     fn snapshot_for_save(&self) -> SaveArchiveSnapshot {
         // Cloning `KeyframeRecord` is O(keyframes) (Arc refcount bump or Copy SpillSlot).
+        // Reserve `patch_complete = false` for actual post-admission dropped, evicted, or failed patches.
+        let post_admission_dropped = self.dropped_frames.saturating_add(self.rejected_keyframes);
         SaveArchiveSnapshot {
             keyframes: self.keyframes.clone(),
             opt_poses: self.backend.poses().to_vec(),
@@ -807,8 +836,8 @@ impl OnlineLoopCore {
             optimizations: self.optimizations,
             graph_error: self.backend.error(),
             filtered_point_bytes: self.backend.filtered_point_bytes(),
-            dropped_frames: self.dropped_frames,
-            patch_complete: self.dropped_frames == 0 && self.patch_stride == 1,
+            dropped_frames: post_admission_dropped,
+            patch_complete: post_admission_dropped == 0 && self.patch_stride == 1,
             spill: self.spill.clone(),
         }
     }
@@ -923,7 +952,7 @@ struct OnlineLoopWorker {
     map_frame: String,
 }
 
-const ASYNC_WORKER_QUEUE_CAP: usize = 4;
+const ASYNC_WORKER_QUEUE_CAP: usize = 16;
 
 impl OnlineLoopWorker {
     fn spawn(core: OnlineLoopCore, map_frame: String) -> Self {
@@ -1040,13 +1069,11 @@ enum PendingSaveSnapshotInner {
     Ready(SaveArchiveSnapshot),
     Queued {
         rx: mpsc::Receiver<SaveArchiveSnapshot>,
-        dropped_async: Arc<AtomicUsize>,
     },
     DeferredSend {
         tx: mpsc::SyncSender<WorkerCmd>,
         cmd: WorkerCmd,
         rx: mpsc::Receiver<SaveArchiveSnapshot>,
-        dropped_async: Arc<AtomicUsize>,
     },
 }
 
@@ -1060,37 +1087,17 @@ impl PendingSaveSnapshot {
     pub fn recv(self) -> SaveArchiveSnapshot {
         match self.inner {
             PendingSaveSnapshotInner::Ready(snap) => snap,
-            PendingSaveSnapshotInner::Queued { rx, dropped_async } => {
-                finalize_async_snapshot(rx.recv().ok(), &dropped_async)
+            PendingSaveSnapshotInner::Queued { rx } => {
+                rx.recv().ok().unwrap_or_else(SaveArchiveSnapshot::empty)
             }
-            PendingSaveSnapshotInner::DeferredSend {
-                tx,
-                cmd,
-                rx,
-                dropped_async,
-            } => {
+            PendingSaveSnapshotInner::DeferredSend { tx, cmd, rx } => {
                 if tx.send(cmd).is_err() {
                     return SaveArchiveSnapshot::empty();
                 }
-                finalize_async_snapshot(rx.recv().ok(), &dropped_async)
+                rx.recv().ok().unwrap_or_else(SaveArchiveSnapshot::empty)
             }
         }
     }
-}
-
-fn finalize_async_snapshot(
-    snap: Option<SaveArchiveSnapshot>,
-    dropped_async: &AtomicUsize,
-) -> SaveArchiveSnapshot {
-    let Some(mut snap) = snap else {
-        return SaveArchiveSnapshot::empty();
-    };
-    let dropped = dropped_async.load(Ordering::Relaxed);
-    snap.dropped_frames = snap.dropped_frames.saturating_add(dropped);
-    if dropped > 0 {
-        snap.patch_complete = false;
-    }
-    snap
 }
 
 pub struct OnlineLoopBackend {
@@ -1471,11 +1478,10 @@ impl OnlineLoopBackend {
         }
         if let Some(ref worker) = self.worker {
             let (tx, rx) = mpsc::channel();
-            let dropped_async = Arc::clone(&worker.dropped_async);
             match worker.tx.try_send(WorkerCmd::Snapshot(tx)) {
                 Ok(()) => {
                     return PendingSaveSnapshot {
-                        inner: PendingSaveSnapshotInner::Queued { rx, dropped_async },
+                        inner: PendingSaveSnapshotInner::Queued { rx },
                     };
                 }
                 Err(mpsc::TrySendError::Full(cmd)) => {
@@ -1484,7 +1490,6 @@ impl OnlineLoopBackend {
                             tx: worker.tx.clone(),
                             cmd,
                             rx,
-                            dropped_async,
                         },
                     };
                 }
@@ -1503,12 +1508,7 @@ impl OnlineLoopBackend {
         if let Some(ref worker) = self.worker {
             let (tx, rx) = mpsc::channel();
             if worker.tx.send(WorkerCmd::Snapshot(tx)).is_ok() {
-                if let Ok(mut snap) = rx.recv() {
-                    let dropped_async = worker.dropped_async.load(Ordering::Relaxed);
-                    snap.dropped_frames = snap.dropped_frames.saturating_add(dropped_async);
-                    if dropped_async > 0 {
-                        snap.patch_complete = false;
-                    }
+                if let Ok(snap) = rx.recv() {
                     return snap;
                 }
             }
@@ -2404,5 +2404,61 @@ mod tests {
         let pending = ol.request_snapshot_for_save();
         let snap = thread::spawn(move || pending.recv()).join().unwrap();
         assert_eq!(snap.keyframes.len(), 1);
+    }
+
+    // Default spill directory never uses /run tmpfs and honors persistent LINGTU_SLAM_SPILL_DIR.
+    #[test]
+    fn default_spill_dir_avoids_run() {
+        let fallback = resolve_spill_dir(None, None);
+        assert!(!is_tmpfs_run_path(&fallback), "default spill dir hit /run: {fallback:?}");
+        let reject_run = resolve_spill_dir(None, Some("/run/lingtu"));
+        assert_eq!(reject_run, fallback, "/run env override must be rejected");
+        let custom = resolve_spill_dir(None, Some("/var/tmp/custom_spill"));
+        assert_eq!(custom, PathBuf::from("/var/tmp/custom_spill"));
+    }
+
+    // Pre-admission try_send(Full) throttling leaves patch_bundle.manifest complete 1.
+    #[test]
+    fn async_throttle_keeps_patch_complete() {
+        assert_eq!(ASYNC_WORKER_QUEUE_CAP, 16);
+        let mut cfg = OnlineMappingConfig::default();
+        cfg.online_config.min_time_s = 1000.0;
+        let mut ol = OnlineLoopBackend::new(cfg).unwrap();
+        ol.enable_async_worker("map".to_owned());
+
+        let cloud = Arc::new(Cloud {
+            stamp_s: 1.0,
+            frame_id: "body".to_owned(),
+            points: room_body_cloud(&Pose3d::default()),
+        });
+        assert!(ol.submit_keyframe_async(1.0, &Pose3d::default(), None, cloud, false, true));
+        ol.flush_worker();
+
+        // Simulate pre-admission try_send(Full) throttling counter without losing admitted patches.
+        ol.worker
+            .as_ref()
+            .unwrap()
+            .dropped_async
+            .store(3, Ordering::Relaxed);
+        assert_eq!(ol.summary().dropped_frames, 3);
+
+        let snap = ol.snapshot_for_save();
+        assert!(snap.patch_complete);
+        assert_eq!(snap.dropped_frames, 0);
+
+        let pending_snap = ol.request_snapshot_for_save().recv();
+        assert!(pending_snap.patch_complete);
+        assert_eq!(pending_snap.dropped_frames, 0);
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("lingtu-ol-throttle-{nanos}"));
+        snap.write_to_dir(&dir, &[], [0.0; 3]).unwrap();
+        let manifest = fs::read_to_string(dir.join("patch_bundle.manifest")).unwrap();
+        assert!(manifest.contains("complete 1"), "manifest={manifest}");
+        assert!(manifest.contains("dropped_count 0"), "manifest={manifest}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

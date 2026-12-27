@@ -1,6 +1,7 @@
 //! Native inspection routes, tasks, schedules, and evidence HTTP handlers
 //! backed directly by `lingtu_inspection_core_rs`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,9 +14,12 @@ use lingtu_inspection_core_rs::{
     atomic_publish_file, normalize_loop_mode, route_to_json, FailurePolicy, Point, Route, RunState,
     Store, MAX_DEFAULT_SPEED_MPS,
 };
-use lingtu_zenoh_bus::generated::enums;
+use lingtu_zenoh_bus::generated::{enums, messages as msg};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+static TASK_JOURNAL_LOCK: Mutex<()> = Mutex::new(());
 
 use crate::http_util::{
     caller_client_id, error_response, is_safe_id, json_response, parse_query_map,
@@ -143,6 +147,8 @@ pub struct InspectionTaskRecord {
     pub reason: String,
     pub route_snapshot: Value,
     pub timeline: Vec<Value>,
+    #[serde(default)]
+    pub evidence: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -281,6 +287,130 @@ fn load_task_record(inspection_dir: &Path, task_id: &str) -> Option<InspectionTa
     let path = tasks_dir(inspection_dir).join(format!("{task_id}.json"));
     let raw = fs::read_to_string(path).ok()?;
     serde_json::from_str::<InspectionTaskRecord>(&raw).ok()
+}
+
+fn inspection_event_kind_name(kind: i32) -> &'static str {
+    match kind {
+        enums::InspectionTaskEventKind::TASK_ACCEPTED => "task_accepted",
+        enums::InspectionTaskEventKind::STATE_CHANGED => "state_changed",
+        enums::InspectionTaskEventKind::MILESTONE => "milestone",
+        enums::InspectionTaskEventKind::STOP_CONFIRMATION_FAILED => "stop_confirmation_failed",
+        enums::InspectionTaskEventKind::EVIDENCE_RECORDED => "evidence_recorded",
+        _ => "unknown",
+    }
+}
+
+/// Persists one native `InspectionTaskEvent` into `tasks/<task_id>.json`, deduplicating
+/// repeated `(boot_id, event_sequence)` deliveries and recording captured evidence entries.
+pub(crate) fn persist_inspection_task_event(
+    inspection_dir: &Path,
+    evt: &msg::InspectionTaskEvent,
+) -> Result<bool, String> {
+    if evt.task_id.is_empty() || !is_safe_id(&evt.task_id) {
+        return Ok(false);
+    }
+    let _guard = TASK_JOURNAL_LOCK.lock();
+    let ts = if evt.header.stamp.sec > 0 {
+        evt.header.stamp.sec as f64 + (evt.header.stamp.nanosec as f64) * 1e-9
+    } else {
+        unix_now_s()
+    };
+    let state_name = RunState::name_from_i32(evt.state).to_owned();
+    let mut rec = match load_task_record(inspection_dir, &evt.task_id) {
+        Some(existing) => existing,
+        None => {
+            let route_snapshot = if is_safe_id(&evt.map_id) && is_safe_id(&evt.route_id) {
+                Store::new(inspection_dir.to_path_buf())
+                    .get(evt.map_id.as_bytes(), evt.route_id.as_bytes())
+                    .map(|r| normalize_route_json(&r))
+                    .unwrap_or_else(|| json!({}))
+            } else {
+                json!({})
+            };
+            InspectionTaskRecord {
+                task_id: evt.task_id.clone(),
+                request_id: evt.request_id.clone(),
+                route_id: evt.route_id.clone(),
+                map_id: evt.map_id.clone(),
+                route_revision: evt.route_revision,
+                state: state_name.clone(),
+                state_code: evt.state,
+                product_session_id: String::new(),
+                created_at: ts,
+                updated_at: ts,
+                reason: evt.reason.clone(),
+                route_snapshot,
+                timeline: Vec::new(),
+                evidence: BTreeMap::new(),
+            }
+        }
+    };
+
+    if evt.event_sequence > 0
+        && rec.timeline.iter().any(|entry| {
+            entry.get("boot_id").and_then(Value::as_str) == Some(evt.boot_id.as_str())
+                && entry.get("event_sequence").and_then(Value::as_u64) == Some(evt.event_sequence)
+        })
+    {
+        return Ok(false);
+    }
+
+    rec.state = state_name;
+    rec.state_code = evt.state;
+    rec.updated_at = ts;
+    if !evt.reason.is_empty() {
+        rec.reason = evt.reason.clone();
+    }
+    if rec.route_id.is_empty() && !evt.route_id.is_empty() {
+        rec.route_id = evt.route_id.clone();
+    }
+    if rec.map_id.is_empty() && !evt.map_id.is_empty() {
+        rec.map_id = evt.map_id.clone();
+    }
+    if rec.route_revision == 0 && evt.route_revision > 0 {
+        rec.route_revision = evt.route_revision;
+    }
+
+    let next_seq = rec.timeline.len() as u64 + 1;
+    rec.timeline.push(json!({
+        "sequence": next_seq,
+        "boot_id": evt.boot_id,
+        "event_sequence": evt.event_sequence,
+        "timestamp": ts,
+        "kind": evt.kind,
+        "kind_name": inspection_event_kind_name(evt.kind),
+        "state": rec.state,
+        "state_code": evt.state,
+        "request_id": evt.request_id,
+        "point_index": evt.point_index,
+        "point_count": evt.point_count,
+        "loop_index": evt.loop_index,
+        "retry_count": evt.retry_count,
+        "action": evt.action,
+        "action_request_id": evt.action_request_id,
+        "evidence_id": evt.evidence_id,
+        "reason": evt.reason,
+    }));
+
+    if !evt.evidence_id.is_empty() {
+        rec.evidence.insert(
+            evt.evidence_id.clone(),
+            json!({
+                "evidence_id": evt.evidence_id,
+                "task_id": evt.task_id,
+                "point_index": evt.point_index,
+                "point_count": evt.point_count,
+                "loop_index": evt.loop_index,
+                "action": evt.action,
+                "action_request_id": evt.action_request_id,
+                "timestamp": ts,
+                "reason": evt.reason,
+            }),
+        );
+    }
+
+    save_task_record(inspection_dir, &rec)?;
+    Ok(true)
 }
 
 fn load_all_tasks(inspection_dir: &Path) -> Vec<InspectionTaskRecord> {
@@ -986,6 +1116,17 @@ fn project_inspection_task_status(
     if can_cancel {
         available_actions.push("cancel");
     }
+    let has_native_events = rec.timeline.iter().any(|e| {
+        e.get("event_sequence")
+            .and_then(Value::as_u64)
+            .is_some_and(|s| s > 0)
+    });
+    let confirmed = live_matches || has_native_events;
+    let last_native = rec
+        .timeline
+        .iter()
+        .rev()
+        .find(|e| e.get("event_sequence").and_then(Value::as_u64).is_some_and(|s| s > 0));
     let snapshot_pts = rec
         .route_snapshot
         .get("points")
@@ -994,6 +1135,12 @@ fn project_inspection_task_status(
         .unwrap_or(0) as u32;
     let point_count = if live_matches && live.point_count > 0 {
         live.point_count
+    } else if let Some(pc) = last_native
+        .and_then(|e| e.get("point_count"))
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
+    {
+        pc as u32
     } else {
         snapshot_pts
     };
@@ -1001,6 +1148,8 @@ fn project_inspection_task_status(
         point_count
     } else if live_matches {
         live.point_index.min(point_count)
+    } else if let Some(pi) = last_native.and_then(|e| e.get("point_index")).and_then(Value::as_u64) {
+        (pi as u32).min(point_count)
     } else {
         0
     };
@@ -1043,8 +1192,8 @@ fn project_inspection_task_status(
         "state": current_state.to_ascii_lowercase(),
         "current_state": current_state,
         "state_code": state_code,
-        "state_source": if live_matches { "native_task_event" } else { "business_ack_only" },
-        "execution_confirmed": live_matches,
+        "state_source": if confirmed { "native_task_event" } else { "business_ack_only" },
+        "execution_confirmed": confirmed,
         "terminal": terminal,
         "terminal_source": if terminal { "native_task_event" } else { "" },
         "reason": reason,
@@ -1310,7 +1459,9 @@ pub async fn post_inspection_task(
                 "request_id": req_id_c,
                 "reason": "operator_start",
             })],
+            evidence: BTreeMap::new(),
         };
+        let _guard = TASK_JOURNAL_LOCK.lock();
         save_task_record(&dir, &rec)
             .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, "inspection_task_journal_commit_failed", e))?;
         Ok(rec)
@@ -1457,7 +1608,7 @@ async fn control_inspection_task_inner(
     let reason_c = reason.clone();
 
     let res = tokio::task::spawn_blocking(move || {
-        let Some(mut rec) = load_task_record(&dir, &tid) else {
+        let Some(rec_check) = load_task_record(&dir, &tid) else {
             return Err((
                 StatusCode::NOT_FOUND,
                 "inspection_task_not_found",
@@ -1465,7 +1616,7 @@ async fn control_inspection_task_inner(
             ));
         };
         let outcome = backend
-            .send_inspection_command(cmd_kind, &tid, &rec.route_id, rec.route_revision, &reason_c)
+            .send_inspection_command(cmd_kind, &tid, &rec_check.route_id, rec_check.route_revision, &reason_c)
             .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, "inspection_native_unavailable", e))?;
         if !outcome.accepted {
             return Err((
@@ -1474,6 +1625,8 @@ async fn control_inspection_task_inner(
                 outcome.reason,
             ));
         }
+        let _guard = TASK_JOURNAL_LOCK.lock();
+        let mut rec = load_task_record(&dir, &tid).unwrap_or(rec_check);
         let now = unix_now_s();
         rec.state = new_state.name().to_owned();
         rec.state_code = new_state as i32;
@@ -1588,20 +1741,61 @@ pub async fn get_inspection_task_report(
     }
     let dir = state.config.inspection_dir.clone();
     let tid = task_id.clone();
-    let res = tokio::task::spawn_blocking(move || load_task_record(&dir, &tid)).await;
+    let res = tokio::task::spawn_blocking(move || {
+        let Some(rec) = load_task_record(&dir, &tid) else {
+            return None;
+        };
+        let ev_root = evidence_root(&dir);
+        let mut evidence_map = rec.evidence.clone();
+        for entry in &rec.timeline {
+            if let Some(eid) = entry
+                .get("evidence_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                evidence_map.entry(eid.to_owned()).or_insert_with(|| {
+                    json!({
+                        "evidence_id": eid,
+                        "task_id": rec.task_id,
+                        "point_index": entry.get("point_index").cloned().unwrap_or(Value::Null),
+                        "loop_index": entry.get("loop_index").cloned().unwrap_or(Value::Null),
+                        "action": entry.get("action").cloned().unwrap_or(json!("")),
+                        "timestamp": entry.get("timestamp").cloned().unwrap_or(Value::Null),
+                        "reason": entry.get("reason").cloned().unwrap_or(json!("")),
+                    })
+                });
+            }
+        }
+        for (eid, entry) in evidence_map.iter_mut() {
+            if is_safe_id(eid) {
+                if let Ok((_, manifest, reviews)) = load_evidence_manifest_and_reviews(&ev_root, eid) {
+                    let mut summary = build_evidence_summary(eid, &manifest, &reviews);
+                    if let (Some(dst), Some(src)) = (summary.as_object_mut(), entry.as_object()) {
+                        for (k, v) in src {
+                            dst.entry(k.clone()).or_insert_with(|| v.clone());
+                        }
+                    }
+                    *entry = summary;
+                }
+            }
+        }
+        Some((rec, evidence_map))
+    })
+    .await;
     match res {
-        Ok(Some(rec)) => {
+        Ok(Some((rec, evidence_map))) => {
             let points = rec
                 .route_snapshot
                 .get("points")
                 .and_then(Value::as_array)
                 .map(|a| a.len())
                 .unwrap_or(0);
-            let evidence_count = rec
+            let kind5_count = rec
                 .timeline
                 .iter()
                 .filter(|e| e.get("kind").and_then(Value::as_i64) == Some(5))
                 .count();
+            let evidence_count = evidence_map.len().max(kind5_count);
             json_response(
                 StatusCode::OK,
                 json!({
@@ -1619,7 +1813,7 @@ pub async fn get_inspection_task_report(
                     },
                     "route": rec.route_snapshot,
                     "timeline": rec.timeline,
-                    "evidence": {},
+                    "evidence": evidence_map,
                     "ts": unix_now_s(),
                 }),
             )
@@ -1670,7 +1864,7 @@ pub async fn get_inspection_schedules(
             json!({
                 "ok": true,
                 "timezone": "Asia/Shanghai",
-                "scheduler_running": true,
+                "scheduler_running": false,
                 "schedules": schedules,
                 "occurrences": [],
                 "count": schedules.len(),
@@ -2474,4 +2668,154 @@ pub async fn post_inspection_evidence_review(
             "ts": unix_now_s(),
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::GatewayConfig;
+    use crate::zenoh_bridge::{apply_inspection_task_event, OfflineMockBackend};
+    use http_body_util::BodyExt as _;
+
+    async fn body_json(resp: Response) -> (StatusCode, Value) {
+        let st = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (st, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    // Native InspectionTaskEvent updates must persist to tasks/<task_id>.json with
+    // (boot_id, event_sequence) dedup, surface evidence in reports, keep finished tasks
+    // terminal after newer tasks arrive, and schedules must report scheduler_running=false.
+    #[tokio::test]
+    async fn inspection_events_persist_dedup_report_and_schedules() {
+        let root = std::env::temp_dir().join(format!("lt_insp_evt_{}", uuid::Uuid::new_v4().simple()));
+        let mut cfg = GatewayConfig::default();
+        cfg.no_zenoh = true;
+        cfg.maps_dir = root.join("maps");
+        cfg.inspection_dir = root.join("inspection");
+        fs::create_dir_all(cfg.maps_dir.join("site_a")).unwrap();
+        fs::write(cfg.maps_dir.join("site_a/map.pcd"), b"PCD").unwrap();
+        fs::write(cfg.maps_dir.join("active_map.txt"), "site_a\n").unwrap();
+
+        let ev_dir = cfg.inspection_dir.join("evidence/requests/ev-cap-1");
+        fs::create_dir_all(&ev_dir).unwrap();
+        fs::write(
+            ev_dir.join("manifest.json"),
+            serde_json::to_vec(&json!({
+                "request": {"task_id": "task-1", "point_id": "p1"},
+                "analysis": {"status": "ok"},
+                "persistence": {"artifacts": [{"kind": "rgb", "media_type": "image/jpeg", "bytes": 4}]}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let state = GatewayState::new(cfg, OfflineMockBackend::new());
+
+        let route_req: InspectionRouteInput = serde_json::from_value(json!({
+            "id": "r1",
+            "map_id": "site_a",
+            "points": [{"id": "p1", "x": 1.0, "y": 2.0, "z": 0.0, "action": "photo"}]
+        }))
+        .unwrap();
+        let (st, _) = body_json(post_inspection_route(State(Arc::clone(&state)), JsonBody(route_req)).await).await;
+        assert_eq!(st, StatusCode::OK);
+
+        let start_req: InspectionTaskStartInput = serde_json::from_value(json!({
+            "route_id": "r1",
+            "map_id": "site_a",
+            "task_id": "task-1"
+        }))
+        .unwrap();
+        let (st, _) = body_json(
+            post_inspection_task(State(Arc::clone(&state)), HeaderMap::new(), JsonBody(start_req)).await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED);
+
+        let mk_evt = |seq: u64, kind: i32, st_code: i32, ev_id: &str, reason: &str| {
+            msg::InspectionTaskEvent {
+                boot_id: "boot-a".to_owned(),
+                event_sequence: seq,
+                kind,
+                task_id: "task-1".to_owned(),
+                request_id: "req-1".to_owned(),
+                state: st_code,
+                map_id: "site_a".to_owned(),
+                map_content_epoch: 1,
+                route_id: "r1".to_owned(),
+                route_revision: 1,
+                point_index: 1,
+                point_count: 1,
+                loop_index: 0,
+                retry_count: 0,
+                action: "photo".to_owned(),
+                action_request_id: "act-1".to_owned(),
+                evidence_id: ev_id.to_owned(),
+                reason: reason.to_owned(),
+                ..Default::default()
+            }
+        };
+
+        let ev_nav = mk_evt(1, enums::InspectionTaskEventKind::STATE_CHANGED, RunState::Navigating as i32, "", "moving");
+        let ev_cap = mk_evt(2, enums::InspectionTaskEventKind::EVIDENCE_RECORDED, RunState::ActionPending as i32, "ev-cap-1", "captured");
+        let ev_done = mk_evt(3, enums::InspectionTaskEventKind::STATE_CHANGED, RunState::Succeeded as i32, "", "route_complete");
+
+        assert!(apply_inspection_task_event(&state, &ev_nav));
+        assert!(apply_inspection_task_event(&state, &ev_cap));
+        // Duplicate (boot_id, event_sequence) must be deduplicated without inflating timeline.
+        assert!(!apply_inspection_task_event(&state, &ev_cap));
+        assert!(apply_inspection_task_event(&state, &ev_done));
+
+        // Simulate a newer task overwriting live telemetry; task-1 must stay terminal.
+        {
+            let mut tel = state.telemetry.write();
+            tel.inspection.task_id = "task-2".to_owned();
+            tel.inspection.state = RunState::Validating as i32;
+        }
+
+        let (st, task_json) = body_json(
+            get_inspection_task(State(Arc::clone(&state)), AxumPath("task-1".to_owned())).await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(task_json["current_state"], "SUCCEEDED");
+        assert_eq!(task_json["terminal"], true);
+        assert_eq!(task_json["execution_confirmed"], true);
+
+        let (st, active_list) = body_json(
+            get_inspection_tasks(
+                State(Arc::clone(&state)),
+                Request::builder().uri("/api/v1/inspection/tasks").body(Body::empty()).unwrap(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(active_list["count"], 0, "finished task must not appear as active");
+
+        let (st, report) = body_json(
+            get_inspection_task_report(State(Arc::clone(&state)), AxumPath("task-1".to_owned())).await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(report["state"], "succeeded");
+        assert_eq!(report["summary"]["evidence_count"], 1);
+        assert_eq!(report["timeline"].as_array().unwrap().len(), 4);
+        assert_eq!(report["evidence"]["ev-cap-1"]["evidence_id"], "ev-cap-1");
+        assert_eq!(report["evidence"]["ev-cap-1"]["analysis"]["status"], "ok");
+
+        let (st, sched) = body_json(
+            get_inspection_schedules(
+                State(Arc::clone(&state)),
+                Request::builder().uri("/api/v1/inspection/schedules").body(Body::empty()).unwrap(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(sched["scheduler_running"], false);
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

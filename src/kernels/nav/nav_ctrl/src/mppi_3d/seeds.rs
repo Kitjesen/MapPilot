@@ -1,4 +1,4 @@
-//! Structured multi-modal seed builders and fixed AR(1) Gaussian noise bank for MPPI.
+//! Compact geometric anchor seeds and per-tick deterministic AR(1) Gaussian MPPI sampler.
 
 use super::rollout::step_se2;
 use super::*;
@@ -29,6 +29,11 @@ fn scurve_seq(vx: f64, w1: f64, w2: f64, w_max: f64) -> [[f64; 3]; HORIZON_STEPS
     seq
 }
 
+#[inline(always)]
+pub(super) fn bounded_reverse_limit(v_max: f64) -> f64 {
+    (0.35 * v_max).min(0.30).max(0.0)
+}
+
 impl Mppi3dController {
     #[inline(always)]
     fn push_cand(&mut self, idx: &mut usize, cap: usize, seq: [[f64; 3]; HORIZON_STEPS]) -> bool {
@@ -40,7 +45,8 @@ impl Mppi3dController {
         true
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Generate fresh temporally-correlated AR(1) Gaussian trajectories per tick
+    /// using deterministic `Xorshift64` state (zero heap allocations).
     pub(super) fn append_noise_candidates(
         &mut self,
         start_idx: usize,
@@ -50,26 +56,56 @@ impl Mppi3dController {
         vy_max: f64,
         w_max: f64,
     ) -> usize {
+        const ALPHA: f64 = 0.78;
+        const BETA: f64 = 0.6257795; // sqrt(1 - 0.78^2)
+        let v_rev_lim = bounded_reverse_limit(v_max);
+        let mut rng = Xorshift64(self.rng_state);
         let mut idx = start_idx;
         for k in 0..noise_count.min(K_NOISE_TOTAL) {
             if idx >= K_MAX_TOTAL {
                 break;
             }
-            let noise = &self.noise_bank[k];
+            let (sx, sy, sw) = if k < 64 {
+                (0.05, 0.08, 0.08)
+            } else if k < K_FINE_NOISE {
+                (0.22, 0.25, 0.28)
+            } else {
+                (0.45, 0.55, 0.65)
+            };
+            let (n0, n1) = rng.normal_pair();
+            let (n2, mut spare) = rng.normal_pair();
+            let mut has_spare = true;
+            let mut state = [n0, n1, n2];
             let dst = &mut self.candidates[idx];
             for t in 0..HORIZON_STEPS {
+                for s in &mut state {
+                    let z = if has_spare {
+                        has_spare = false;
+                        spare
+                    } else {
+                        let (a, b) = rng.normal_pair();
+                        spare = b;
+                        has_spare = true;
+                        a
+                    };
+                    *s = ALPHA * *s + BETA * z;
+                }
                 dst[t] = [
-                    (center[t][0] + noise[t][0] * v_max).clamp(0.0, v_max),
-                    (center[t][1] + noise[t][1] * vy_max).clamp(-vy_max, vy_max),
-                    (center[t][2] + noise[t][2] * w_max).clamp(-w_max, w_max),
+                    (center[t][0] + (state[0] * sx).clamp(-1.0, 1.0) * v_max)
+                        .clamp(-v_rev_lim, v_max),
+                    (center[t][1] + (state[1] * sy).clamp(-1.0, 1.0) * vy_max)
+                        .clamp(-vy_max, vy_max),
+                    (center[t][2] + (state[2] * sw).clamp(-1.0, 1.0) * w_max)
+                        .clamp(-w_max, w_max),
                 ];
             }
             idx += 1;
         }
+        self.rng_state = rng.0;
         idx
     }
 
-    /// Build the 12 core cruise seeds (warm-start, pure pursuit, forward arc fan, S-dodge).
+    /// Build compact geometric anchors (warm-start, pursuit, stop, ±yaw, bounded reverse, ±vy).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn build_core_seeds(
         &mut self,
@@ -80,36 +116,76 @@ impl Mppi3dController {
         d_goal_xy: f64,
         v_max: f64,
         vy_max: f64,
+        vy_clear: f64,
         w_max: f64,
     ) -> usize {
         let mut idx = 0usize;
-        // Seed 0: clamped warm-start anchor.
+        let v_rev_lim = bounded_reverse_limit(v_max);
+
+        // Seed 0: clamped warm-start anchor (preserving bounded reverse continuity).
         let mut warm = self.u_seq;
         for u in &mut warm {
-            *u = [u[0].clamp(0.0, v_max), u[1].clamp(-vy_max, vy_max), u[2].clamp(-w_max, w_max)];
+            *u = [
+                u[0].clamp(-v_rev_lim, v_max),
+                u[1].clamp(-vy_max, vy_max),
+                u[2].clamp(-w_max, w_max),
+            ];
         }
         self.push_cand(&mut idx, K_MAX_SEEDS, warm);
 
-        // Seeds 1..=2: Biased-MPPI agile pursuit (1.0x) + curvature-pre-shaped entry (0.55x).
+        // Seeds 1..=2: agile pursuit (1.0x) + curvature-pre-shaped entry (0.55x).
         for &(v_scale, curv_shape) in &[(1.0_f64, false), (0.55, true)] {
             let seq = self.build_pursuit_seed(
-                pos, start_cy, start_sy, start_s, d_goal_xy, v_max * v_scale, vy_max, w_max, curv_shape,
+                pos, start_cy, start_sy, start_s, d_goal_xy, v_max * v_scale, vy_max, vy_clear,
+                w_max, curv_shape,
             );
             self.push_cand(&mut idx, K_MAX_SEEDS, seq);
         }
 
-        let vx_fast = (0.95 * v_max).clamp(0.0, v_max);
+        // Stop, in-place ±yaw, and bounded slow-reverse anchors.
+        self.push_cand(&mut idx, K_MAX_SEEDS, [[0.0; 3]; HORIZON_STEPS]);
+        let yaw_signs: [f64; 2] = if self.align_turn_dir < 0 { [-1.0, 1.0] } else { [1.0, -1.0] };
+        for s in yaw_signs {
+            self.push_cand(
+                &mut idx,
+                K_MAX_SEEDS,
+                [[0.0, 0.0, (s * 0.85 * w_max).clamp(-w_max, w_max)]; HORIZON_STEPS],
+            );
+        }
+        if v_rev_lim > 1e-4 {
+            self.push_cand(&mut idx, K_MAX_SEEDS, [[-0.85 * v_rev_lim, 0.0, 0.0]; HORIZON_STEPS]);
+        }
+
+        // Fast forward straight + gentle/sharp arcs, S-dodge pair, and gentle ±vy sidestep.
         for &wf in &[0.0, 0.14, -0.14, 0.36, -0.36, 0.72, -0.72] {
-            self.push_cand(&mut idx, K_MAX_SEEDS, [[vx_fast, 0.0, (wf * w_max).clamp(-w_max, w_max)]; HORIZON_STEPS]);
+            self.push_cand(
+                &mut idx,
+                K_MAX_SEEDS,
+                [[v_max, 0.0, (wf * w_max).clamp(-w_max, w_max)]; HORIZON_STEPS],
+            );
         }
         let vx_s = (0.60 * v_max).clamp(0.0, v_max);
         for &w1 in &[0.70_f64, -0.70] {
-            self.push_cand(&mut idx, K_MAX_SEEDS, scurve_seq(vx_s, w1, -0.45 * w1.signum(), w_max));
+            self.push_cand(
+                &mut idx,
+                K_MAX_SEEDS,
+                scurve_seq(vx_s, w1, -0.45 * w1.signum(), w_max),
+            );
+        }
+        if vy_max > 0.0 {
+            let vx_lat = (0.45 * v_max).clamp(0.0, v_max);
+            for &sy in &[0.85_f64, -0.85] {
+                self.push_cand(
+                    &mut idx,
+                    K_MAX_SEEDS,
+                    [[vx_lat, (sy * vy_max).clamp(-vy_max, vy_max), 0.0]; HORIZON_STEPS],
+                );
+            }
         }
         idx
     }
 
-    /// Append tight-space, dynamic-yield, strafe, and in-place turn seeds.
+    /// Append minimal tight-space, dynamic shoulder, and threat-escape anchors for Phase 2.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn append_extra_seeds(
         &mut self,
@@ -130,12 +206,18 @@ impl Mppi3dController {
     ) -> usize {
         let mut idx = start_idx;
         let cap = K_MAX_SEEDS;
+        let v_rev_lim = bounded_reverse_limit(v_max);
 
+        // Slow-arc fan (<= UNOBS_SAFE_V) so unobserved-void steering and tight corners have crisp seeds.
         let vx_slow = (0.48 * v_max).clamp(0.0, v_max);
-        for &wf in &[0.0, 0.14, -0.14, 0.36, -0.36, 0.72, -0.72] {
-            self.push_cand(&mut idx, cap, [[vx_slow, 0.0, (wf * w_max).clamp(-w_max, w_max)]; HORIZON_STEPS]);
+        for &wf in &[0.0, 0.36, -0.36, 0.72, -0.72] {
+            self.push_cand(
+                &mut idx,
+                cap,
+                [[vx_slow, 0.0, (wf * w_max).clamp(-w_max, w_max)]; HORIZON_STEPS],
+            );
         }
-
+        // S-curve lateral dodge & yaw-aligned stair/corridor lane-shift seeds.
         let scurve_specs: &[(f64, f64)] = if on_slope {
             &[(0.78, -0.52), (-0.78, 0.52)]
         } else {
@@ -145,39 +227,39 @@ impl Mppi3dController {
         for &(w1, w2) in scurve_specs {
             self.push_cand(&mut idx, cap, scurve_seq(vx_sc, w1, w2, w_max));
         }
-
-        for &(vf, vy_sign) in &[(0.65_f64, 1.0_f64), (0.65, -1.0)] {
-            let seq = self.build_parallel_lane_seed(
-                pos, start_cy, start_sy, (vf * v_max).clamp(0.0, v_max), vy_sign * vy_max, w_max,
-            );
-            self.push_cand(&mut idx, cap, seq);
-        }
-
-        for &(vf, vyf, wf) in &[(0.45, 0.85, 0.0), (0.45, -0.85, 0.0), (0.0, 1.0, 0.0), (0.0, -1.0, 0.0)] {
-            let u = [
-                (vf * v_max).clamp(0.0, v_max),
-                (vyf * vy_max).clamp(-vy_max, vy_max),
-                (wf * w_max).clamp(-w_max, w_max),
-            ];
-            self.push_cand(&mut idx, cap, [u; HORIZON_STEPS]);
-        }
-
-        let rot_wf: &[f64] = if on_slope {
-            if start_yaw_err.abs() > 0.35 {
-                &[-0.5, 0.0, 0.5]
-            } else {
-                &[0.0]
+        if on_slope && vy_max > 0.0 {
+            for &vy_sign in &[1.0_f64, -1.0] {
+                let seq = self.build_parallel_lane_seed(
+                    pos,
+                    start_cy,
+                    start_sy,
+                    (0.65 * v_max).clamp(0.0, v_max),
+                    vy_sign * vy_max,
+                    w_max,
+                );
+                self.push_cand(&mut idx, cap, seq);
             }
-        } else if self.align_turn_dir < 0 {
-            &[-1.0, 1.0, -0.70, 0.70, 0.0]
-        } else {
-            &[1.0, -1.0, 0.70, -0.70, 0.0]
-        };
-        for &wf in rot_wf {
-            self.push_cand(&mut idx, cap, [[0.0, 0.0, (wf * w_max).clamp(-w_max, w_max)]; HORIZON_STEPS]);
         }
-
+        if vy_max > 0.0 {
+            for &sy in &[1.0_f64, -1.0] {
+                self.push_cand(&mut idx, cap, [[0.0, sy * vy_max, 0.0]; HORIZON_STEPS]);
+            }
+        }
         if !on_slope {
+            let yaw_signs: [f64; 2] =
+                if self.align_turn_dir < 0 { [-1.0, 1.0] } else { [1.0, -1.0] };
+            for s in yaw_signs {
+                self.push_cand(&mut idx, cap, [[0.0, 0.0, s * w_max]; HORIZON_STEPS]);
+            }
+            if v_rev_lim > 1e-4 {
+                for &wf in &[0.45_f64, -0.45] {
+                    self.push_cand(
+                        &mut idx,
+                        cap,
+                        [[-v_rev_lim, 0.0, (wf * w_max).clamp(-w_max, w_max)]; HORIZON_STEPS],
+                    );
+                }
+            }
             if self.pred_cache_len == 0 || threat_hits_pos || self.aligning_heading {
                 for &sign in &[1.0_f64, -1.0] {
                     let mut seq = [[0.0; 3]; HORIZON_STEPS];
@@ -191,37 +273,55 @@ impl Mppi3dController {
                     self.push_cand(&mut idx, cap, seq);
                 }
             }
-            // Compact yaw-bounded passing-bay pull-in & hold seeds (stops 50 Hz replanning
-            // from spinning nose-first past 0.55 rad into the corridor wall while keeping
-            // full lateral reach for stale-tracker dodges).
-            for &sign in &[1.0_f64, -1.0] {
-                let mut seq = [[0.0; 3]; HORIZON_STEPS];
-                let (mut sx, mut sy, mut cy, mut s_y) = (pos[0], pos[1], start_cy, start_sy);
-                let mut hint = 0usize;
-                for (t, step_u) in seq.iter_mut().enumerate() {
-                    let (_, _, _, tc, ts, _, _, _, nh) = self.project_local(sx, sy, hint);
-                    hint = nh;
-                    let heading_err = yaw_to_dir(cy, s_y, tc, ts);
-                    let dev = -sign * heading_err;
-                    let (vx, vy, wz) = if t < 5 {
-                        let wz_cmd = if dev < 0.65 { sign * 0.95 * w_max } else { 0.0 };
-                        (0.15 * v_max, sign * vy_max, wz_cmd)
-                    } else if t < 12 {
-                        let wz_cmd = if dev < 0.75 { sign * 0.20 * w_max } else { 0.0 };
-                        (0.65 * v_max, sign * vy_max, wz_cmd)
-                    } else {
-                        let wz_cmd = if dev > -0.15 { -sign * 0.75 * w_max } else { 0.0 };
-                        (0.0, 0.0, wz_cmd)
-                    };
-                    *step_u = [vx, vy, wz];
-                    step_se2(&mut sx, &mut sy, &mut cy, &mut s_y, vx, 0.35 * vy, wz);
+            // Yaw-bounded passing-bay pull-in & hold seeds for stale-tracker / narrow-corridor dodges.
+            if self.pred_cache_len > 0 {
+                for &sign in &[1.0_f64, -1.0] {
+                    let mut seq = [[0.0; 3]; HORIZON_STEPS];
+                    let (mut sx, mut sy, mut cy, mut s_y) = (pos[0], pos[1], start_cy, start_sy);
+                    let mut hint = 0usize;
+                    for (t, step_u) in seq.iter_mut().enumerate() {
+                        let (_, _, _, tc, ts, _, _, _, nh) = self.project_local(sx, sy, hint);
+                        hint = nh;
+                        let dev = -sign * yaw_to_dir(cy, s_y, tc, ts);
+                        let (vx, vy, wz) = if t < 5 {
+                            (0.15 * v_max, sign * vy_max, if dev < 0.65 { sign * 0.95 * w_max } else { 0.0 })
+                        } else if t < 12 {
+                            (0.65 * v_max, sign * vy_max, if dev < 0.75 { sign * 0.20 * w_max } else { 0.0 })
+                        } else {
+                            (0.0, 0.0, if dev > -0.15 { -sign * 0.75 * w_max } else { 0.0 })
+                        };
+                        *step_u = [vx, vy, wz];
+                        step_se2(&mut sx, &mut sy, &mut cy, &mut s_y, vx, 0.35 * vy, wz);
+                    }
+                    self.push_cand(&mut idx, cap, seq);
                 }
-                self.push_cand(&mut idx, cap, seq);
+            } else {
+                // Tight S-chicane dodge pair for narrow static slaloms.
+                let vx_s = (0.55 * v_max).clamp(0.0, v_max);
+                for &w1 in &[0.85_f64, -0.85] {
+                    let mut seq = [[0.0; 3]; HORIZON_STEPS];
+                    for (t, u) in seq.iter_mut().enumerate() {
+                        let wf = if t < 4 { w1 } else if t < 9 { -0.58 * w1.signum() } else { 0.0 };
+                        *u = [vx_s, 0.0, (wf * w_max).clamp(-w_max, w_max)];
+                    }
+                    self.push_cand(&mut idx, cap, seq);
+                }
+            }
+        } else if start_yaw_err.abs() > 0.35 {
+            for &wf in &[-0.5_f64, 0.5] {
+                self.push_cand(
+                    &mut idx,
+                    cap,
+                    [[0.0, 0.0, (wf * w_max).clamp(-w_max, w_max)]; HORIZON_STEPS],
+                );
             }
         }
 
-        // Open halls / multi-obstacle swarms: threat-aware escape and quick-peel forward S-dodges.
-        if !on_slope && self.pred_cache_len > 0 && (start_esdf.max(ref_here_esdf) >= 1.25 || self.pred_cache_len >= 4) {
+        // Open-hall threat-aware escape and quick-peel forward S-dodges under dynamic threats.
+        if !on_slope
+            && self.pred_cache_len > 0
+            && (start_esdf.max(ref_here_esdf) >= 1.25 || self.pred_cache_len >= 4)
+        {
             if let Some((away, perp)) = self.urgent_threat_escape_axes(pos) {
                 if threat_hits_pos || self.pred_cache_len >= 2 {
                     let dirs = [
@@ -259,40 +359,65 @@ impl Mppi3dController {
             }
         }
 
+        // Compact lateral shoulder bypass anchors.
         let mid_lat = if self.pred_cache_len > 0 && ref_here_esdf < cyl_rad + 0.72 {
             (ref_here_esdf - cyl_rad - 0.10).clamp(0.46, 0.64)
         } else {
             0.64
         };
-        let shoulder_specs = [
-            (0.36, 0.82, 0.35), (-0.36, 0.82, 0.35),
-            (mid_lat, 0.90, 0.45), (-mid_lat, 0.90, 0.45),
-            (0.85, 0.88, 0.60), (-0.85, 0.88, 0.60),
-            (1.08, 0.85, 0.72), (-1.08, 0.85, 0.72),
-            (mid_lat.min(0.62), 0.45, 0.35), (-mid_lat.min(0.62), 0.45, 0.35),
-        ];
-        let stair_specs = [
-            (0.22, 0.85, 0.45), (-0.22, 0.85, 0.45),
-            (0.45, 0.85, 0.45), (-0.45, 0.85, 0.45),
-            (0.62, 0.65, 0.40), (-0.62, 0.65, 0.40),
-        ];
-        let active_shoulders: &[(f64, f64, f64)] = if on_slope { &stair_specs } else { &shoulder_specs };
-        for &(lat_off, v_frac, la_cut) in active_shoulders {
+        let shoulder_pairs: &[(f64, f64, f64)] = if on_slope {
+            &[
+                (0.22, 0.85, 0.45),
+                (-0.22, 0.85, 0.45),
+                (0.45, 0.85, 0.45),
+                (-0.45, 0.85, 0.45),
+                (0.62, 0.65, 0.40),
+                (-0.62, 0.65, 0.40),
+                (0.82, 0.65, 0.40),
+                (-0.82, 0.65, 0.40),
+            ]
+        } else {
+            &[
+                (0.36, 0.82, 0.35),
+                (-0.36, 0.82, 0.35),
+                (mid_lat, 0.88, 0.45),
+                (-mid_lat, 0.88, 0.45),
+                (0.78, 0.86, 0.38),
+                (-0.78, 0.86, 0.38),
+                (mid_lat.min(0.64), 0.50, 0.28),
+                (-mid_lat.min(0.64), 0.50, 0.28),
+            ]
+        };
+        for &(lat_off, v_frac, la_cut) in shoulder_pairs {
             let seq = self.build_shoulder_seed(
-                pos, start_cy, start_sy, lat_off, la_cut, (v_frac * v_max).clamp(0.0, v_max), vy_max, w_max, HORIZON_STEPS,
+                pos,
+                start_cy,
+                start_sy,
+                lat_off,
+                la_cut,
+                (v_frac * v_max).clamp(0.0, v_max),
+                vy_max,
+                w_max,
+                HORIZON_STEPS,
             );
             if !self.push_cand(&mut idx, cap, seq) {
                 break;
             }
         }
 
-        // Wall-bounded forward S-pull & shoulder-park seeds under dynamic obstacles.
+        // Wall-bounded forward shoulder-park anchors under dynamic oncoming actors.
         if !on_slope && self.pred_cache_len > 0 {
             for &(v_frac, hold_t) in &[(0.72_f64, 10usize), (0.52, 13)] {
                 for &side in &[1.0_f64, -1.0] {
                     let seq = self.build_fwd_shoulder_park_seed(
-                        pos, start_cy, start_sy, side * fwd_shoulder_lat,
-                        (v_frac * v_max).clamp(0.0, v_max), vy_max, w_max, hold_t,
+                        pos,
+                        start_cy,
+                        start_sy,
+                        side * fwd_shoulder_lat,
+                        (v_frac * v_max).clamp(0.0, v_max),
+                        vy_max,
+                        w_max,
+                        hold_t,
                     );
                     if !self.push_cand(&mut idx, cap, seq) {
                         break;
@@ -342,6 +467,7 @@ impl Mppi3dController {
         _d_goal_xy: f64,
         v_cap: f64,
         vy_max: f64,
+        vy_clear: f64,
         w_max: f64,
         curv_shape: bool,
     ) -> [[f64; 3]; HORIZON_STEPS] {
@@ -371,17 +497,20 @@ impl Mppi3dController {
             let v_curv = if curv_shape {
                 let kappa = self.ref_lookahead_kappa(s_cur);
                 if kappa > 0.35 {
-                    (0.88 * w_max / kappa).min((0.80 / kappa).sqrt()).clamp(0.45 * v_cap, v_cap)
+                    (0.88 * w_max / kappa)
+                        .min((0.80 / kappa).sqrt())
+                        .clamp(0.45 * v_cap, v_cap)
                 } else {
                     v_cap
                 }
             } else {
                 v_cap
             };
-            let vx = (v_curv * align_scale * (dist_sq.sqrt() * (1.0 / 0.45)).clamp(0.25, 1.0)).clamp(0.0, v_cap);
-            let vy = if align_scale > 0.25 && vy_max >= 0.19 {
+            let vx = (v_curv * align_scale * (dist_sq.sqrt() * (1.0 / 0.45)).clamp(0.25, 1.0))
+                .clamp(0.0, v_cap);
+            let vy = if align_scale > 0.25 && vy_max >= vy_clear {
                 let raw_vy = (0.45 * err_lat).clamp(-vy_max, vy_max);
-                if raw_vy.abs() >= 0.19 { raw_vy } else { 0.0 }
+                if raw_vy.abs() >= vy_clear { raw_vy } else { 0.0 }
             } else {
                 0.0
             };
@@ -421,16 +550,16 @@ impl Mppi3dController {
             }
             let la = if lat_rem > 0.22 { la_cut } else { la_cruise };
             let base = self.sample_ref_at_s((s_cur + la).min(self.ref_total_s));
-            let (dx, dy) = (base[0] - lateral_offset_m * ts - sx, base[1] + lateral_offset_m * tc - sy);
+            let (dx, dy) = (
+                base[0] - lateral_offset_m * ts - sx,
+                base[1] + lateral_offset_m * tc - sy,
+            );
             if dx * dx + dy * dy <= 0.0064 {
                 continue;
             }
             let (err_fwd, err_lat) = (cy * dx + s_y * dy, -s_y * dx + cy * dy);
             let yaw_err = err_lat.atan2(err_fwd);
-            // Keep full lateral authority so narrow 80 cm doorways and stairs can sidestep
-            // cleanly; moderate flat static yaw gain slightly to avoid overshooting.
-            let full_lateral = !self.ref_is_flat || self.pred_cache_len > 0;
-            let wz_gain = if full_lateral { 2.6 } else { 2.4 };
+            let wz_gain = if !self.ref_is_flat || self.pred_cache_len > 0 { 2.6 } else { 2.4 };
             let wz = (wz_gain * yaw_err).clamp(-w_max, w_max);
             let vx = (v_cap * align_ramp(yaw_err.abs(), 0.45, 1.25, 0.25)).clamp(0.0, v_cap);
             let vy = (0.85 * err_lat).clamp(-vy_max, vy_max);
@@ -440,8 +569,7 @@ impl Mppi3dController {
         seq
     }
 
-    /// Wall-bounded forward S-pull seed: pulls onto `target_lat` with bounded cut-in yaw
-    /// (`<= 0.34 rad`) so the front cylinder clears narrow corridor walls, then brakes parallel.
+    /// Wall-bounded forward S-pull seed onto `target_lat`, then brake parallel to corridor.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn build_fwd_shoulder_park_seed(
         &self,
@@ -479,7 +607,7 @@ impl Mppi3dController {
         seq
     }
 
-    /// Controlled reverse-yield seeds for bottlenecks, open-hall retreats, and axial stair retreat.
+    /// Controlled reverse-yield seeds for dynamic bottlenecks, open halls, and axial stair retreat.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn build_reverse_yield_seeds(
         &mut self,
@@ -500,7 +628,7 @@ impl Mppi3dController {
         if axial_only {
             let vy_lim = vy_max.min(0.05);
             let w_lim = w_max.min(0.45);
-            for &(v_frac, vy_off) in &[(1.0, 0.0), (0.75, 0.0), (0.50, 0.0), (0.85, 0.04), (0.85, -0.04)] {
+            for &v_frac in &[1.0_f64, 0.70, 0.45] {
                 let vx = -(v_frac * v_rev_max);
                 let mut seq = [[0.0; 3]; HORIZON_STEPS];
                 let (mut sx, mut sy, mut cy, mut s_y) = (pos[0], pos[1], start_cy, start_sy);
@@ -508,8 +636,9 @@ impl Mppi3dController {
                 for step_u in &mut seq {
                     let (_, _, signed_cross, tc, ts, _, _, _, nh) = self.project_local(sx, sy, hint);
                     hint = nh;
-                    let wz = (1.8 * yaw_to_dir(cy, s_y, tc, ts) + 0.5 * signed_cross).clamp(-w_lim, w_lim);
-                    let vy = (-0.5 * signed_cross + vy_off).clamp(-vy_lim, vy_lim);
+                    let wz = (1.8 * yaw_to_dir(cy, s_y, tc, ts) + 0.5 * signed_cross)
+                        .clamp(-w_lim, w_lim);
+                    let vy = (-0.5 * signed_cross).clamp(-vy_lim, vy_lim);
                     *step_u = [vx, vy, wz];
                     step_se2(&mut sx, &mut sy, &mut cy, &mut s_y, vx, 0.35 * vy, wz);
                 }
@@ -519,50 +648,35 @@ impl Mppi3dController {
             }
             return idx;
         }
-        let specs = [
-            (1.0, 0.0, 0.0, HORIZON_STEPS),
-            (0.75, 0.0, 0.0, HORIZON_STEPS),
-            (0.50, 0.0, 0.0, HORIZON_STEPS),
-            (0.95, 0.22, 0.0, HORIZON_STEPS),
-            (0.95, -0.22, 0.0, HORIZON_STEPS),
-            (0.0, 0.0, -1.0, 0),
-            (0.0, 0.0, 1.0, 0),
-        ];
+
         if tucked_on_shoulder && !narrow_bottleneck && shoulder_room_m >= 0.55 {
-            // Stationary shoulder-hold seed: offered once tucked clear of the oncoming actor's
-            // lane so the robot waits cleanly without backing unnecessarily.
             let mut hold_seq = [[0.0; 3]; HORIZON_STEPS];
             let (mut sx, mut sy, mut cy, mut s_y) = (pos[0], pos[1], start_cy, start_sy);
             let mut hint = 0usize;
             for step_u in &mut hold_seq {
                 let (_, _, _, tc, ts, _, _, _, nh) = self.project_local(sx, sy, hint);
                 hint = nh;
-                let wz = (2.0 * yaw_to_dir(cy, s_y, tc, ts)).clamp(-0.65_f64.min(w_max), 0.65_f64.min(w_max));
+                let wz = (2.0 * yaw_to_dir(cy, s_y, tc, ts))
+                    .clamp(-0.65_f64.min(w_max), 0.65_f64.min(w_max));
                 *step_u = [0.0, 0.0, wz];
                 step_se2(&mut sx, &mut sy, &mut cy, &mut s_y, 0.0, 0.0, wz);
             }
             let _ = self.push_cand(&mut idx, K_MAX_TOTAL, hold_seq);
         }
-        for &(v_frac, wz_bias, vy_sign, center_steps) in &specs {
+
+        // Centered straight and slight-bias reverse anchors.
+        for &(v_frac, wz_bias) in &[(1.0, 0.0), (0.65, 0.0), (0.95, 0.22), (0.95, -0.22)] {
             let vx = -(v_frac * v_rev_max);
             let mut seq = [[0.0; 3]; HORIZON_STEPS];
             let (mut sx, mut sy, mut cy, mut s_y) = (pos[0], pos[1], start_cy, start_sy);
             let mut hint = 0usize;
-            for (t, step_u) in seq.iter_mut().enumerate() {
+            for step_u in &mut seq {
                 let (_, _, signed_cross, tc, ts, _, _, _, nh) = self.project_local(sx, sy, hint);
                 hint = nh;
-                let (wz, vy) = if t < center_steps {
-                    let yaw_err = yaw_to_dir(cy, s_y, tc, ts);
-                    (
-                        (2.0 * yaw_err + 0.8 * signed_cross + wz_bias).clamp(-0.65_f64.min(w_max), 0.65_f64.min(w_max)),
-                        (-0.75 * signed_cross).clamp(-vy_max, vy_max),
-                    )
-                } else {
-                    (
-                        wz_bias.clamp(-0.85_f64.min(w_max), 0.85_f64.min(w_max)),
-                        (vy_sign * vy_max).clamp(-vy_max, vy_max),
-                    )
-                };
+                let yaw_err = yaw_to_dir(cy, s_y, tc, ts);
+                let wz = (2.0 * yaw_err + 0.8 * signed_cross + wz_bias)
+                    .clamp(-0.65_f64.min(w_max), 0.65_f64.min(w_max));
+                let vy = (-0.75 * signed_cross).clamp(-vy_max, vy_max);
                 *step_u = [vx, vy, wz];
                 step_se2(&mut sx, &mut sy, &mut cy, &mut s_y, vx, 0.35 * vy, wz);
             }
@@ -571,31 +685,22 @@ impl Mppi3dController {
             }
         }
 
-        // Smooth reverse S-park seeds; emit delayed-turn seeds only inside tight choke walls.
-        let spark_specs = [
-            (0.95, 1.0, 0), (0.95, -1.0, 0),
-            (0.70, 1.0, 0), (0.70, -1.0, 0),
-            (0.85, 1.0, 3), (0.85, -1.0, 3),
-        ];
-        let spark_count = if narrow_bottleneck { 6 } else { 4 };
+        // Smooth reverse S-park pair for tight choke pullouts.
         let wz_s = 0.85_f64.min(w_max);
-        for &(v_frac, side, delay_t) in &spark_specs[..spark_count] {
+        for &(side, delay_t) in &[(1.0_f64, 0usize), (-1.0, 0), (1.0, 3), (-1.0, 3)] {
+            if delay_t > 0 && !narrow_bottleneck {
+                continue;
+            }
             let mut seq = [[0.0; 3]; HORIZON_STEPS];
-            let vx_swing = -(v_frac * v_rev_max);
-            let vx_align = -(0.55 * v_frac * v_rev_max);
+            let vx_swing = -(0.95 * v_rev_max);
+            let vx_align = -(0.52 * v_rev_max);
             for (t, step_u) in seq.iter_mut().enumerate() {
                 *step_u = if t < delay_t {
                     [vx_swing, 0.0, 0.0]
-                } else if t == delay_t {
-                    [vx_swing, -0.5 * side * vy_max, 0.5 * side * wz_s]
                 } else if t < delay_t + 7 {
                     [vx_swing, -side * vy_max, side * wz_s]
-                } else if t == delay_t + 7 {
-                    [vx_align, -side * vy_max, 0.0]
                 } else if t < delay_t + 13 {
                     [vx_align, -side * vy_max, -side * wz_s]
-                } else if t == delay_t + 13 {
-                    [0.5 * vx_align, -0.5 * side * vy_max, -0.4 * side * wz_s]
                 } else {
                     [0.0; 3]
                 };
@@ -605,18 +710,16 @@ impl Mppi3dController {
             }
         }
 
-        // Closed-loop wall-bounded shoulder-lane reverse seeds.
+        // Closed-loop wall-bounded shoulder-lane reverse anchors.
         let shoulder_max = (shoulder_room_m - wall_pad).clamp(0.18, 0.90);
         let shoulder_inner = (shoulder_max - 0.07).max(0.14);
-        let lane_specs: [(f64, f64, f64, usize); 4] = [
-            (1.0, shoulder_max, 0.34, HORIZON_STEPS),
-            (1.0, shoulder_inner, 0.28, HORIZON_STEPS),
-            (0.85, shoulder_max, 0.34, 12),
-            (0.45, shoulder_max, 0.34, 6),
-        ];
-        let lane_count = if shoulder_room_m >= 0.55 { 4 } else { 3 };
         for &side in &[-1.0_f64, 1.0] {
-            for &(v_frac, target_lat, max_ang, stop_t) in &lane_specs[..lane_count] {
+            for &(v_frac, target_lat, max_ang, stop_t) in &[
+                (1.0_f64, shoulder_max, 0.34, HORIZON_STEPS),
+                (1.0, shoulder_inner, 0.28, HORIZON_STEPS),
+                (0.80, shoulder_max, 0.34, 12),
+                (0.45, shoulder_max, 0.34, 6),
+            ] {
                 let mut seq = [[0.0; 3]; HORIZON_STEPS];
                 let (mut sx, mut sy, mut cy, mut s_y) = (pos[0], pos[1], start_cy, start_sy);
                 let mut hint = 0usize;
@@ -641,6 +744,7 @@ impl Mppi3dController {
             }
         }
 
+        // Open-bay oblique pullout, straighten-and-park, and threat-directed retreat.
         if !narrow_bottleneck && shoulder_room_m >= 0.95 {
             let wz_oblique = 0.62_f64.min(w_max);
             for &side in &[1.0_f64, -1.0] {
@@ -652,9 +756,6 @@ impl Mppi3dController {
             }
             for &side_y in &[-1.0_f64, 1.0] {
                 self.push_cand(&mut idx, K_MAX_TOTAL, [[-v_rev_max, side_y * vy_max, 0.0]; HORIZON_STEPS]);
-            }
-            // Phase-2 bay straighten-and-park seeds.
-            for &side_y in &[-1.0_f64, 1.0] {
                 let mut seq = [[0.0; 3]; HORIZON_STEPS];
                 let (mut sx, mut sy, mut cy, mut s_y) = (pos[0], pos[1], start_cy, start_sy);
                 let mut hint = 0usize;
@@ -673,17 +774,9 @@ impl Mppi3dController {
                 self.push_cand(&mut idx, K_MAX_TOTAL, seq);
             }
         }
-        // Threat-directed open-space reverse & diagonal retreat seeds.
         if !narrow_bottleneck && self.pred_cache_len > 0 {
             if let Some((away, perp)) = self.urgent_threat_escape_axes(pos) {
-                let rev_dirs = [
-                    away,
-                    perp,
-                    [-perp[0], -perp[1]],
-                    [away[0] + 0.65 * perp[0], away[1] + 0.65 * perp[1]],
-                    [away[0] - 0.65 * perp[0], away[1] - 0.65 * perp[1]],
-                ];
-                for [dx, dy] in rev_dirs {
+                for [dx, dy] in [away, perp, [-perp[0], -perp[1]]] {
                     let n = dx.hypot(dy);
                     if n <= 1e-4 {
                         continue;
@@ -814,13 +907,11 @@ impl Mppi3dController {
         vy_max: f64,
         w_max: f64,
     ) -> usize {
-        let specs: [(f64, f64, usize, f64); 10] = [
+        let specs: [(f64, f64, usize, f64); 8] = [
             (-0.55, 0.0, HORIZON_STEPS, 0.0),
             (-1.00, 0.0, HORIZON_STEPS, 0.0),
-            (-0.75, 0.35, HORIZON_STEPS, 0.35),
-            (-0.75, -0.35, HORIZON_STEPS, -0.35),
-            (-0.80, 0.65, HORIZON_STEPS, 0.65),
-            (-0.80, -0.65, HORIZON_STEPS, -0.65),
+            (-0.75, 0.40, HORIZON_STEPS, 0.40),
+            (-0.75, -0.40, HORIZON_STEPS, -0.40),
             (-0.75, 0.0, 6, 0.55),
             (-0.75, 0.0, 6, -0.55),
             (-0.65, 0.45, 7, -0.55),
@@ -873,35 +964,11 @@ impl Mppi3dController {
     }
 }
 
-/// Pre-compute fixed AR(1) temporally-correlated Gaussian noise bank.
-pub(super) fn build_noise_bank() -> Vec<[[f64; 3]; HORIZON_STEPS]> {
-    let mut rng = Xorshift64(0x9E37_79B9_7F4A_7C15);
-    let mut bank = vec![[[0.0; 3]; HORIZON_STEPS]; K_NOISE_TOTAL];
-    const ALPHA: f64 = 0.78;
-    const BETA: f64 = 0.6257795; // sqrt(1 - 0.78^2)
-
-    for (k, traj) in bank.iter_mut().enumerate() {
-        let (sx, sy, sw) = if k < K_FINE_NOISE { (0.24, 0.25, 0.30) } else { (0.45, 0.55, 0.65) };
-        let mut state = [rng.normal(), rng.normal(), rng.normal()];
-        for u in traj.iter_mut() {
-            for s in &mut state {
-                *s = ALPHA * *s + BETA * rng.normal();
-            }
-            *u = [
-                (state[0] * sx).clamp(-1.0, 1.0),
-                (state[1] * sy).clamp(-1.0, 1.0),
-                (state[2] * sw).clamp(-1.0, 1.0),
-            ];
-        }
-    }
-    bank
-}
-
 struct Xorshift64(u64);
 
 impl Xorshift64 {
     #[inline]
-    pub(super) fn next_u64(&mut self) -> u64 {
+    fn next_u64(&mut self) -> u64 {
         let mut x = self.0;
         x ^= x << 13;
         x ^= x >> 7;
@@ -911,15 +978,17 @@ impl Xorshift64 {
     }
 
     #[inline]
-    pub(super) fn uniform_01(&mut self) -> f64 {
+    fn uniform_01(&mut self) -> f64 {
         let bits = (self.next_u64() >> 11).max(1);
         (bits as f64) * (1.0 / ((1u64 << 53) as f64))
     }
 
     #[inline]
-    pub(super) fn normal(&mut self) -> f64 {
+    fn normal_pair(&mut self) -> (f64, f64) {
         let u1 = self.uniform_01().max(1e-12);
         let u2 = self.uniform_01();
-        (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
+        let r = (-2.0 * u1.ln()).sqrt();
+        let (s, c) = (2.0 * PI * u2).sin_cos();
+        (r * c, r * s)
     }
 }

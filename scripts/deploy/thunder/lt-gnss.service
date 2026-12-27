@@ -26,8 +26,8 @@ Environment=LINGTU_GNSS_ORIGIN_LON=
 Environment=LINGTU_GNSS_ORIGIN_ALT=0
 Environment=LINGTU_DDS_DOMAIN_ID=0
 EnvironmentFile=-/opt/lingtu/current/etc/lingtu/release-runtime.env
-EnvironmentFile=-/etc/lingtu/stack.env
 EnvironmentFile=-/run/lingtu/session.env
+EnvironmentFile=-/etc/lingtu/stack.env
 ExecStart=/bin/bash /opt/lingtu/current/scripts/deploy/thunder/run_gnss_dds.sh
 Restart=on-failure
 RestartSec=3

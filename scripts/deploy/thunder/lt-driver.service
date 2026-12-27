@@ -22,8 +22,8 @@ LimitMEMLOCK=256M
 WorkingDirectory=/opt/lingtu/current
 Environment=LINGTU_DDS_DOMAIN_ID=0
 Environment=LINGTU_DRIVER_STATUS_FILE=/dev/shm/lingtu/driver_status.json
-EnvironmentFile=-/etc/lingtu/stack.env
 EnvironmentFile=-/run/lingtu/session.env
+EnvironmentFile=-/etc/lingtu/stack.env
 ExecStart=/bin/bash /opt/lingtu/current/scripts/deploy/thunder/run_status_file_watchdog.sh --status-file ${LINGTU_DRIVER_STATUS_FILE} --startup-timeout-s 30 --poll-interval-s 0.5 -- /bin/bash /opt/lingtu/current/scripts/deploy/thunder/run_driver.sh
 Restart=on-failure
 RestartSec=2

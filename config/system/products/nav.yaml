@@ -100,7 +100,7 @@ host:
   run_startup_checks: true
 includes: [control, lidar, slam, maps, limits, global, local, follower, teleop, recovery]
 native_nav:
-  goal_reached_m: 0.15
+  goal_reached_m: 0.28
   local_planner: scan
   local_planners: [scan]
   path_follower_max_speed_mps: 1.0

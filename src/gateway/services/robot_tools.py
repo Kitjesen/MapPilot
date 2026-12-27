@@ -49,6 +49,14 @@ def _gnss_capability(gw, description: dict) -> dict:
     }
 
 
+def _lidar_viewer_subscribe(gw):
+    viewer = getattr(gw, "_cloud_viewer", None)
+    if viewer is None or getattr(viewer, "available", True) is False:
+        return None
+    subscribe = getattr(viewer, "scan_subscribe_sync", None)
+    return subscribe if callable(subscribe) else None
+
+
 def capabilities(gw):
     source = getattr(gw, "_observations", None)
     description = source.capabilities() if source is not None else {"provider": None, "sensors": {}}
@@ -62,7 +70,7 @@ def capabilities(gw):
     camera.setdefault("configured", camera.get("status") != "not_loaded")
     return {"success": True, "robot": robot_model(gw), "provider": description["provider"], "sensors": sensors,
             "camera": camera,
-            "lidar": {"configured": getattr(gw, "_cloud_viewer", None) is not None, "kind": "scan", "units": "m"},
+            "lidar": {"configured": _lidar_viewer_subscribe(gw) is not None, "kind": "scan", "units": "m"},
             "gnss": _gnss_capability(gw, description),
             "navigation": {"configured": read_navigation_status() is not None},
             "note": "Configured means an adapter exists, not proof of a live measurement. Read a sample to verify."}
@@ -102,10 +110,10 @@ def lidar_snapshot(gw):
     from runtime.msgs.numpy_compat import np
     from runtime.utils.binary_codec import decode_pointcloud_frame
 
-    viewer = getattr(gw, "_cloud_viewer", None)
-    if viewer is None:
+    subscribe = _lidar_viewer_subscribe(gw)
+    if subscribe is None:
         raise ValueError("LiDAR viewer source is not configured")
-    subscription = viewer.scan_subscribe_sync()
+    subscription = subscribe()
     try:
         buffer = subscription.read(timeout=2)
         if buffer is None:

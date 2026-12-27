@@ -60,9 +60,6 @@ pub trait PostureBody {
     fn enable_external(&mut self) -> BodyResult;
     fn exit_external(&mut self) -> BodyResult;
     fn now_ns(&self) -> i64;
-    fn aborted(&self) -> bool {
-        false
-    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -227,9 +224,6 @@ impl PostureControl {
                 return self.finish(reply, false, 0, "damp_unsupported", false);
             }
             let res = body.act(BodyAction::Damp);
-            if body.aborted() {
-                return reply;
-            }
             let transport_ok = res.transport_ok;
             let ok_accepted = res.ok && res.accepted;
             let reason = res.state.reason.clone();
@@ -253,9 +247,6 @@ impl PostureControl {
             }
             if enter_external {
                 let previous = body.external_state();
-                if body.aborted() {
-                    return reply;
-                }
                 let recovering = previous.fresh
                     && previous.selected
                     && !previous.active
@@ -263,9 +254,6 @@ impl PostureControl {
                     && previous.motor_disable_confirmed;
                 if !recovering {
                     let inspection = body.inspect_control();
-                    if body.aborted() {
-                        return reply;
-                    }
                     let err = if !inspection.ok || !inspection.transport_ok {
                         Some(inspection.state.reason.clone())
                     } else if inspection.state.fsm != "grounded" {
@@ -285,15 +273,9 @@ impl PostureControl {
                     }
                 }
                 let res = body.enter_external(&request.request_id);
-                if body.aborted() {
-                    return reply;
-                }
                 reply.result = Some(res);
             } else {
                 let ext = body.external_state();
-                if body.aborted() {
-                    return reply;
-                }
                 if request.external_session_id.is_empty()
                     || request.external_session_id != ext.session_id
                 {
@@ -304,9 +286,6 @@ impl PostureControl {
                 } else {
                     body.exit_external()
                 };
-                if body.aborted() {
-                    return reply;
-                }
                 reply.result = Some(res);
             }
             let now = body.now_ns();
@@ -323,17 +302,11 @@ impl PostureControl {
 
         if disable && !request.external_session_id.is_empty() {
             let ext = body.external_state();
-            if body.aborted() {
-                return reply;
-            }
             if request.external_session_id != ext.session_id {
                 return self.finish(reply, false, 0, "external_session_mismatch", false);
             }
         }
         let external_selected = body.external_selected();
-        if body.aborted() {
-            return reply;
-        }
         if external_selected && !disable {
             return self.finish(reply, false, 0, "external_control_selected", false);
         }
@@ -346,9 +319,6 @@ impl PostureControl {
 
         if disable && external_selected {
             let res = body.motor_power(false);
-            if body.aborted() {
-                return reply;
-            }
             let transport_ok = res.transport_ok;
             let ok_accepted = res.ok && res.accepted;
             let reason = res.state.reason.clone();
@@ -362,9 +332,6 @@ impl PostureControl {
                 return self.finish(reply, false, now, reason, false);
             }
             let observed = body.external_state();
-            if body.aborted() {
-                return reply;
-            }
             let now = body.now_ns();
             if !observed.fresh || observed.motors_enabled || !observed.motor_disable_confirmed {
                 return self.finish(reply, true, now, "posture_action_ack_unknown", false);
@@ -378,9 +345,6 @@ impl PostureControl {
             }
             if !body.capabilities().motor_power && body.capabilities().damp {
                 let res = body.act(BodyAction::Damp);
-                if body.aborted() {
-                    return reply;
-                }
                 let transport_ok = res.transport_ok;
                 let ok_accepted = res.ok && res.accepted;
                 let reason = res.state.reason.clone();
@@ -395,9 +359,6 @@ impl PostureControl {
                 return self.finish(reply, true, now, "motors_damped", true);
             }
             let inspection = body.inspect_control();
-            if body.aborted() {
-                return reply;
-            }
             let prerequisite_calls = inspection.calls;
             let err = if !inspection.ok || !inspection.transport_ok {
                 Some(inspection.state.reason.clone())
@@ -413,9 +374,6 @@ impl PostureControl {
                 return self.finish(reply, false, 0, reason, false);
             }
             let mut res = body.motor_power(false);
-            if body.aborted() {
-                return reply;
-            }
             res.calls += prerequisite_calls;
             let transport_ok = res.transport_ok;
             let ok_accepted = res.ok && res.accepted;
@@ -430,9 +388,6 @@ impl PostureControl {
                 return self.finish(reply, false, now, reason, false);
             }
             let observed = body.inspect_control();
-            if body.aborted() {
-                return reply;
-            }
             if let Some(r) = reply.result.as_mut() {
                 r.calls += observed.calls;
             }
@@ -458,9 +413,6 @@ impl PostureControl {
                 return self.finish(reply, false, 0, "empty_profile", false);
             }
             let inspection = body.inspect_control();
-            if body.aborted() {
-                return reply;
-            }
             let prerequisite_calls = inspection.calls;
             if !inspection.ok || !inspection.transport_ok {
                 let reason = inspection.state.reason.clone();
@@ -468,9 +420,6 @@ impl PostureControl {
                 return self.finish(reply, false, 0, reason, false);
             }
             let observed = body.read_profile();
-            if body.aborted() {
-                return reply;
-            }
             let owner_busy = if observed.requires_disabled {
                 inspection.state.lease_valid || inspection.state.owner != "none"
             } else {
@@ -511,9 +460,6 @@ impl PostureControl {
                 return self.finish(reply, false, 0, "profile_not_installed", false);
             }
             let mut res = body.switch_profile(&request.profile_name);
-            if body.aborted() {
-                return reply;
-            }
             res.calls += prerequisite_calls;
             let transport_ok = res.transport_ok;
             let ok_accepted = res.ok && res.accepted;
@@ -529,9 +475,6 @@ impl PostureControl {
                 return self.finish(reply, false, now, reason, false);
             }
             let confirmed = body.read_profile();
-            if body.aborted() {
-                return reply;
-            }
             let now = body.now_ns();
             if !confirmed.fresh || !confirmed.matches_profile(&request.profile_name) {
                 return self.finish(reply, false, now, "posture_action_ack_unknown", false);
@@ -551,9 +494,6 @@ impl PostureControl {
         let mut grounded = false;
         if request.phase == 0 {
             let inspection = body.inspect_control();
-            if body.aborted() {
-                return reply;
-            }
             let mut err: Option<String> = None;
             if inspection.state.reason != "control_inspection_unsupported" {
                 if !inspection.ok || !inspection.transport_ok {
@@ -604,9 +544,6 @@ impl PostureControl {
                 return self.finish(reply, false, 0, "posture_zero_not_confirmed", false);
             }
             let stopped = body.stop();
-            if body.aborted() {
-                return reply;
-            }
             let confirmed = stopped.confirms_stop();
             reply.result = Some(stopped);
             if !confirmed {
@@ -623,9 +560,6 @@ impl PostureControl {
         } else {
             body.act(action)
         };
-        if body.aborted() {
-            return reply;
-        }
         res.calls += prerequisite_calls;
         let transport_ok = res.transport_ok;
         let ok_accepted = res.ok && res.accepted;
@@ -638,9 +572,6 @@ impl PostureControl {
         }
         if enable && ok_accepted {
             let observed = body.inspect_control();
-            if body.aborted() {
-                return reply;
-            }
             if let Some(r) = reply.result.as_mut() {
                 r.calls += observed.calls;
             }

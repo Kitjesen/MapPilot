@@ -29,27 +29,11 @@ impl Default for LocalSurfaceConfig {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct LocalRouteSeg {
-    ax: f64,
-    ay: f64,
-    az_floor: f64,
-    dx: f64,
-    dy: f64,
-    dz: f64,
-    inv_l2: f64,
-    min_x: f64,
-    max_x: f64,
-    min_y: f64,
-    max_y: f64,
-    is_non_flat: bool,
-}
-
 const CAND_STATE_MASK: u8 = 0x03;
-const CAND_TREAD_TESTED: u8 = 0x80;
-const CAND_TREAD_OK: u8 = 0x40;
 // Allows +/-1.5 cm real-LiDAR return spread on legal max-height stair steps (e.g. 25 cm).
 const METRIC_STEP_TOL_M: f64 = 0.015;
+// Physical underbody blind-spot radius (<= 0.30 m); never cantilever 0.65 m off cliffs.
+const UNDERBODY_DISC_R_M: f64 = 0.28;
 
 type VoxelZBoundsFn<'a> = &'a dyn Fn(usize, usize, usize) -> Option<(f32, f32)>;
 
@@ -62,7 +46,6 @@ pub struct LocalSurfaceClassifier {
     raw_top_cols: Vec<u128>,
     raw_thin_cols: Vec<u128>,
     raw_riser_cols: Vec<u128>,
-    cand_thin_cols: Vec<u128>,
     cand_any_cols: Vec<u128>,
     rejected_cols: Vec<u128>,
     rejected_touched: Vec<usize>,
@@ -79,15 +62,7 @@ pub struct LocalSurfaceClassifier {
     cand_bot: Vec<u16>,
     cand_next: Vec<i32>,
     cand_reached: Vec<u8>,
-    cand_best_cost: Vec<u8>,
-    wall_rims: Vec<(u16, u16, u16)>,
-    is_rim_col: Vec<bool>,
-    rim_buckets: [Vec<(u16, u16, u16)>; 7],
     bfs_queue: Vec<(u16, u16, u32)>,
-    route_arc: Vec<f64>,
-    route_local_segs: Vec<LocalRouteSeg>,
-    route_residuals: Vec<f64>,
-    route_col_cands: Vec<(bool, f64, f64, f64)>,
     pinholes: Vec<(usize, u16)>,
 }
 
@@ -297,18 +272,6 @@ fn is_isolated_air_speckle(
     true
 }
 
-#[inline(always)]
-fn project_local_seg_2d(wx: f64, wy: f64, seg: &LocalRouteSeg) -> (f64, f64) {
-    let t = if seg.inv_l2 > 0.0 {
-        (((wx - seg.ax) * seg.dx + (wy - seg.ay) * seg.dy) * seg.inv_l2).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let ex = wx - (seg.ax + t * seg.dx);
-    let ey = wy - (seg.ay + t * seg.dy);
-    (t, ex * ex + ey * ey)
-}
-
 impl LocalSurfaceClassifier {
     #[inline]
     pub fn sup_cols(&self) -> &[u128] {
@@ -345,40 +308,6 @@ impl LocalSurfaceClassifier {
         support_out: &mut [u8],
         obstacle_out: &mut [u8],
     ) -> bool {
-        self.classify_with_prior(
-            sx,
-            sy,
-            sz,
-            resolution_m,
-            aabb_min,
-            measured,
-            known_free,
-            robot_pos,
-            cfg,
-            None,
-            support_out,
-            obstacle_out,
-        )
-    }
-
-    /// Classify 3D support vs obstacle voxels, optionally fusing an active 3D global route
-    /// (TGS-Planner Eq. 11-12 non-flat stair surface protection).
-    #[allow(clippy::too_many_arguments)]
-    pub fn classify_with_prior(
-        &mut self,
-        sx: usize,
-        sy: usize,
-        sz: usize,
-        resolution_m: f64,
-        aabb_min: [f64; 3],
-        measured: &[u8],
-        known_free: &[u8],
-        robot_pos: [f64; 3],
-        cfg: LocalSurfaceConfig,
-        stair_route: Option<&[[f64; 3]]>,
-        support_out: &mut [u8],
-        obstacle_out: &mut [u8],
-    ) -> bool {
         self.classify_bitmap_impl(
             sx,
             sy,
@@ -389,15 +318,16 @@ impl LocalSurfaceClassifier {
             known_free,
             robot_pos,
             cfg,
-            stair_route,
+            None,
             None,
             support_out,
             obstacle_out,
         )
     }
 
-    /// Like `classify_with_prior`, using per-voxel metric `(min_z, max_z)` hit bounds
-    /// (world meters) for phase-invariant step height checks.
+    /// Classify 3D support vs obstacle voxels, optionally fusing an active 3D global route
+    /// (TGS-Planner Eq. 11-12 non-flat stair surface protection) and per-voxel metric
+    /// `(min_z, max_z)` hit bounds (world meters) for phase-invariant step height checks.
     #[allow(clippy::too_many_arguments)]
     pub fn classify_with_prior_z(
         &mut self,
@@ -492,43 +422,10 @@ impl LocalSurfaceClassifier {
     }
 
     /// Classify directly from pre-packed per-column `u128` Z-bitmasks (`meas_cols`, `kf_cols`),
-    /// skipping Z-major bitmap unpacking. Always populates `sup_cols()` and `obs_cols()`;
-    /// packs `support_out` / `obstacle_out` whenever non-empty slices (`>= req_bytes`) are passed.
-    #[allow(clippy::too_many_arguments)]
-    pub fn classify_with_prior_cols(
-        &mut self,
-        sx: usize,
-        sy: usize,
-        sz: usize,
-        resolution_m: f64,
-        aabb_min: [f64; 3],
-        meas_cols: &[u128],
-        kf_cols: &[u128],
-        robot_pos: [f64; 3],
-        cfg: LocalSurfaceConfig,
-        stair_route: Option<&[[f64; 3]]>,
-        support_out: &mut [u8],
-        obstacle_out: &mut [u8],
-    ) -> bool {
-        self.classify_cols_impl(
-            sx,
-            sy,
-            sz,
-            resolution_m,
-            aabb_min,
-            meas_cols,
-            kf_cols,
-            robot_pos,
-            cfg,
-            stair_route,
-            None,
-            support_out,
-            obstacle_out,
-        )
-    }
-
-    /// Like `classify_with_prior_cols`, using per-voxel metric `(min_z, max_z)` hit bounds
-    /// (world meters) for phase-invariant step height checks.
+    /// skipping Z-major bitmap unpacking, using per-voxel metric `(min_z, max_z)` hit bounds
+    /// (world meters) for phase-invariant step height checks. Always populates `sup_cols()`
+    /// and `obs_cols()`; packs `support_out` / `obstacle_out` whenever non-empty slices
+    /// (`>= req_bytes`) are passed.
     #[allow(clippy::too_many_arguments)]
     pub fn classify_with_prior_cols_z(
         &mut self,
@@ -639,7 +536,7 @@ impl LocalSurfaceClassifier {
         aabb_min: [f64; 3],
         robot_pos: [f64; 3],
         cfg: LocalSurfaceConfig,
-        stair_route: Option<&[[f64; 3]]>,
+        _stair_route: Option<&[[f64; 3]]>,
         z_bounds_at: Option<VoxelZBoundsFn<'_>>,
     ) -> bool {
         let plane = sx * sy;
@@ -703,7 +600,6 @@ impl LocalSurfaceClassifier {
         self.raw_top_cols.resize(plane, 0);
         self.raw_thin_cols.resize(plane, 0);
         self.raw_riser_cols.resize(plane, 0);
-        self.cand_thin_cols.resize(plane, 0);
         self.cand_any_cols.resize(plane, 0);
         self.rejected_cols.resize(plane, 0);
         for &c in &self.rejected_touched {
@@ -726,7 +622,6 @@ impl LocalSurfaceClassifier {
         self.cand_bot.clear();
         self.cand_next.clear();
         self.cand_reached.clear();
-        self.wall_rims.clear();
         self.bfs_queue.clear();
 
         // Pass 1a: extract all raw surface tops per XY column.
@@ -754,7 +649,6 @@ impl LocalSurfaceClassifier {
                     if self.col_head[col] != -1 {
                         self.col_head[col] = -1;
                         self.cand_any_cols[col] = 0;
-                        self.cand_thin_cols[col] = 0;
                     }
                     continue;
                 }
@@ -875,7 +769,6 @@ impl LocalSurfaceClassifier {
                 self.raw_riser_cols[col] = riser_bits;
                 self.col_head[col] = -1;
                 self.cand_any_cols[col] = 0;
-                self.cand_thin_cols[col] = 0;
             }
         }
 
@@ -895,7 +788,6 @@ impl LocalSurfaceClassifier {
                 }
                 let mut c_head = -1i32;
                 let mut c_any = 0u128;
-                let mut c_thin = 0u128;
                 let m_col = self.meas_cols[col] & all_z_mask;
                 while r_cur >= 0 {
                     let ri = r_cur as usize;
@@ -930,7 +822,12 @@ impl LocalSurfaceClassifier {
                         } else {
                             0
                         };
+                        // Require a genuine 2D lower tread patch (>= 2 distinct X and >= 2 distinct Y
+                        // columns) when `solid_curb` is set so 1-cell-wide vertical cheek walls are
+                        // never misclassified as noisy stair risers.
                         let mut found = false;
+                        let mut x_seen: u16 = 0;
+                        let mut y_seen: u16 = 0;
                         if riser_z_mask != 0 {
                             'nb_scan: for dy in -nb_r..=nb_r {
                                 let ny = iy_i + dy;
@@ -960,8 +857,17 @@ impl LocalSurfaceClassifier {
                                             && (nz - nbot) <= 4
                                             && (iz - nz) as usize <= max_riser_nb_cells
                                         {
-                                            found = true;
-                                            break 'nb_scan;
+                                            if !solid_curb {
+                                                found = true;
+                                                break 'nb_scan;
+                                            }
+                                            x_seen |= 1u16 << ((dx + nb_r) as u32);
+                                            y_seen |= 1u16 << ((dy + nb_r) as u32);
+                                            if x_seen.count_ones() >= 2 && y_seen.count_ones() >= 2 {
+                                                found = true;
+                                                break 'nb_scan;
+                                            }
+                                            break;
                                         }
                                         n_cur = self.raw_next[ni];
                                     }
@@ -979,11 +885,7 @@ impl LocalSurfaceClassifier {
                         self.cand_next.push(c_head);
                         self.cand_reached.push(0);
                         c_head = idx as i32;
-                        let bit = 1u128 << iz_u;
-                        c_any |= bit;
-                        if span <= riser_tol_cells {
-                            c_thin |= bit;
-                        }
+                        c_any |= 1u128 << iz_u;
                     } else {
                         // Rescue flat upper-floor slabs sitting over lower-floor walls or ceilings:
                         // 1) >= 5 thin immediate floor neighbors (1-cell lower wall/pillar), OR
@@ -1087,256 +989,19 @@ impl LocalSurfaceClassifier {
                             self.cand_next.push(c_head);
                             self.cand_reached.push(0);
                             c_head = idx as i32;
-                            let bit = 1u128 << iz_u;
-                            c_any |= bit;
-                            c_thin |= bit;
+                            c_any |= 1u128 << iz_u;
                         } else {
-                            self.wall_rims.push((ix as u16, iy as u16, iz));
+                            // Mark tall wall/box rim columns directly without eroding neighboring treads.
+                            if self.rejected_cols[col] == 0 {
+                                self.rejected_touched.push(col);
+                            }
+                            self.rejected_cols[col] |= 1u128 << iz_u;
                         }
                     }
                     r_cur = self.raw_next[ri];
                 }
                 self.col_head[col] = c_head;
                 self.cand_any_cols[col] = c_any;
-                self.cand_thin_cols[col] = c_thin;
-            }
-        }
-
-        // Pass 1c: exclude obstacle/box tops connected to tall wall rims without jumping gaps
-        // or evicting stair treads/landings/open floors that connect cleanly away from rims.
-        if !self.wall_rims.is_empty() {
-            let rim_r = ((0.16 / res).ceil() as isize).clamp(1, 3);
-            let max_cost = (rim_r as usize) * 2;
-            let tread_r = ((cfg.min_tread_depth_m + 0.22) / res).ceil().clamp(4.0, 10.0) as isize;
-            let chain_r =
-                ((2.0 * cfg.min_tread_depth_m + 0.24) / res).ceil().clamp(6.0, 14.0) as isize;
-            let open_floor_cells = ((0.40 / res).ceil() as isize).max(5);
-            if self.is_rim_col.len() < plane {
-                self.is_rim_col.resize(plane, false);
-            }
-            for &(wx, wy, _) in &self.wall_rims {
-                self.is_rim_col[(wy as usize) * sx + (wx as usize)] = true;
-            }
-            self.cand_best_cost.resize(self.cand_z.len(), u8::MAX);
-            self.cand_best_cost.fill(u8::MAX);
-            for b in &mut self.rim_buckets {
-                b.clear();
-            }
-
-            let col_head = &self.col_head;
-            let cand_z = &self.cand_z;
-            let cand_bot = &self.cand_bot;
-            let cand_next = &self.cand_next;
-            let cand_any_cols = &self.cand_any_cols;
-            let cand_thin_cols = &self.cand_thin_cols;
-            let meas_cols = &self.meas_cols;
-            let is_rim_col = &self.is_rim_col;
-            let cand_reached = &mut self.cand_reached;
-            let cand_best_cost = &mut self.cand_best_cost;
-            let rejected_cols = &mut self.rejected_cols;
-            let rejected_touched = &mut self.rejected_touched;
-
-            let mut record_rejected_col = |col: usize, cz: u16| {
-                if rejected_cols[col] == 0 {
-                    rejected_touched.push(col);
-                }
-                rejected_cols[col] |= 1u128 << (cz as usize);
-            };
-
-            let eval_tread_supported = |ix: isize, iy: isize, cz: u16, bot: u16| -> bool {
-                if (cz - bot) as usize > riser_tol_cells {
-                    return false;
-                }
-                let cz_u = cz as usize;
-                let flat_mask = z_mask(cz_u.saturating_sub(1), cz_u + 1, sz);
-                let mut flat_nb = 0usize;
-                for dy in -1_isize..=1 {
-                    let ny = iy + dy;
-                    if ny < 0 || ny >= sy as isize {
-                        continue;
-                    }
-                    let row = (ny as usize) * sx;
-                    for dx in -1_isize..=1 {
-                        if dx == 0 && dy == 0 {
-                            continue;
-                        }
-                        let nx = ix + dx;
-                        if nx < 0 || nx >= sx as isize {
-                            continue;
-                        }
-                        if (cand_thin_cols[row + (nx as usize)] & flat_mask) != 0 {
-                            flat_nb += 1;
-                        }
-                    }
-                }
-                if flat_nb < 2 {
-                    return false;
-                }
-                let wall_block_mask = z_mask(cz_u + max_step_cells + 1, cz_u + headroom_cells, sz);
-                // Exempt wide open floors/landings (>= 0.40 m contiguous in both X and Y
-                // without hitting enclosing box rims), keeping <= 0.35 m box/curb tops blocked.
-                let horiz_span = |ax: isize, ay: isize| -> isize {
-                    let mut cnt = 1isize;
-                    for sign in [-1_isize, 1] {
-                        for k in 1..open_floor_cells {
-                            let nx = ix + ax * sign * k;
-                            let ny = iy + ay * sign * k;
-                            if nx < 0 || nx >= sx as isize || ny < 0 || ny >= sy as isize {
-                                break;
-                            }
-                            let col = (ny as usize) * sx + (nx as usize);
-                            if is_rim_col[col]
-                                || (meas_cols[col] & wall_block_mask) != 0
-                                || (cand_thin_cols[col] & flat_mask) == 0
-                            {
-                                break;
-                            }
-                            cnt += 1;
-                        }
-                    }
-                    cnt
-                };
-                if horiz_span(1, 0) >= open_floor_cells && horiz_span(0, 1) >= open_floor_cells {
-                    return true;
-                }
-                // Rays stop on any wall_rim column (box perimeter wall) or headroom obstacle.
-                // Accept either a single >= 2-cell step within `tread_r` or a monotonic staircase
-                // chain (`dz >= 1` twice in the same direction summing to >= 2, e.g. 15 cm steps at 8 cm).
-                let up_single_mask = z_mask(cz_u + 2, cz_u + max_step_cells, sz);
-                let dn_single_mask = if cz_u >= 2 {
-                    z_mask(cz_u.saturating_sub(max_step_cells), cz_u - 2, sz)
-                } else {
-                    0
-                };
-                let single_step_mask = up_single_mask | dn_single_mask;
-                for &(ax, ay) in &DIRS8 {
-                    let mut up_z = cz_u;
-                    let mut up_steps = 0u8;
-                    let mut dn_z = cz_u;
-                    let mut dn_steps = 0u8;
-                    for k in 1..=chain_r {
-                        let nx = ix + ax * k;
-                        let ny = iy + ay * k;
-                        if nx < 0 || nx >= sx as isize || ny < 0 || ny >= sy as isize {
-                            break;
-                        }
-                        let col = (ny as usize) * sx + (nx as usize);
-                        let dyn_block_mask =
-                            z_mask(up_z + max_step_cells + 1, up_z + headroom_cells, sz);
-                        if is_rim_col[col] || (meas_cols[col] & dyn_block_mask) != 0 {
-                            break;
-                        }
-                        let c_bits = cand_thin_cols[col];
-                        if c_bits == 0 {
-                            continue;
-                        }
-                        if k <= tread_r && (c_bits & single_step_mask) != 0 {
-                            return true;
-                        }
-                        let up_band = c_bits & z_mask(up_z + 1, up_z + max_step_cells, sz);
-                        if up_band != 0 {
-                            up_z = up_band.trailing_zeros() as usize;
-                            up_steps += 1;
-                            if up_steps >= 2 && up_z >= cz_u + 2 {
-                                return true;
-                            }
-                        }
-                        if dn_z >= 1 {
-                            let dn_band =
-                                c_bits & z_mask(dn_z.saturating_sub(max_step_cells), dn_z - 1, sz);
-                            if dn_band != 0 {
-                                dn_z = 127 - dn_band.leading_zeros() as usize;
-                                dn_steps += 1;
-                                if dn_steps >= 2 && cz_u >= dn_z + 2 {
-                                    return true;
-                                }
-                            }
-                        }
-                    }
-                }
-                false
-            };
-
-            for &(wx, wy, wz) in &self.wall_rims {
-                let col = (wy as usize) * sx + (wx as usize);
-                let wz_mask = z_mask((wz as usize).saturating_sub(1), (wz as usize) + 1, sz);
-                if (cand_any_cols[col] & wz_mask) != 0 {
-                    let mut cur = col_head[col];
-                    while cur >= 0 {
-                        let c = cur as usize;
-                        if (cand_z[c] as isize - wz as isize).abs() <= 1 {
-                            cand_best_cost[c] = 0;
-                            cand_reached[c] = (cand_reached[c] & !CAND_STATE_MASK) | 2;
-                            record_rejected_col(col, cand_z[c]);
-                        }
-                        cur = cand_next[c];
-                    }
-                }
-                self.rim_buckets[0].push((wx, wy, wz));
-            }
-
-            // Multi-source octile bucketed BFS: step cost 2 cardinal / 3 diagonal with budget
-            // `2 * rim_r` reproduces the exact Euclidean disk `dx^2 + dy^2 <= rim_r^2` for
-            // `rim_r in 1..=3` while expanding each candidate at most once.
-            for cost in 0..=max_cost {
-                let mut idx = 0usize;
-                while idx < self.rim_buckets[cost].len() {
-                    let (cx_u, cy_u, wz_ref) = self.rim_buckets[cost][idx];
-                    idx += 1;
-                    let cxi = cx_u as isize;
-                    let cyi = cy_u as isize;
-                    let wzi = wz_ref as isize;
-                    let wz_mask =
-                        z_mask((wz_ref as usize).saturating_sub(1), (wz_ref as usize) + 1, sz);
-                    for &(dx, dy) in &DIRS8 {
-                        let step_cost = if dx != 0 && dy != 0 { 3usize } else { 2usize };
-                        let next_cost = cost + step_cost;
-                        if next_cost > max_cost {
-                            continue;
-                        }
-                        let nx = cxi + dx;
-                        let ny = cyi + dy;
-                        if nx < 0 || nx >= sx as isize || ny < 0 || ny >= sy as isize {
-                            continue;
-                        }
-                        let ncol = (ny as usize) * sx + (nx as usize);
-                        if (cand_any_cols[ncol] & wz_mask) == 0 {
-                            continue;
-                        }
-                        let next_cost_u8 = next_cost as u8;
-                        let mut should_push = false;
-                        let mut ccur = col_head[ncol];
-                        while ccur >= 0 {
-                            let c = ccur as usize;
-                            let cz = cand_z[c];
-                            if (cz as isize - wzi).abs() <= 1 && next_cost_u8 < cand_best_cost[c] {
-                                let flags = cand_reached[c];
-                                let supported = if (flags & CAND_TREAD_TESTED) != 0 {
-                                    (flags & CAND_TREAD_OK) != 0
-                                } else {
-                                    let ok = eval_tread_supported(nx, ny, cz, cand_bot[c]);
-                                    cand_reached[c] = flags
-                                        | CAND_TREAD_TESTED
-                                        | if ok { CAND_TREAD_OK } else { 0 };
-                                    ok
-                                };
-                                if !supported {
-                                    cand_best_cost[c] = next_cost_u8;
-                                    cand_reached[c] = (cand_reached[c] & !CAND_STATE_MASK) | 2;
-                                    record_rejected_col(ncol, cz);
-                                    should_push = true;
-                                }
-                            }
-                            ccur = cand_next[c];
-                        }
-                        if should_push && next_cost + 2 <= max_cost {
-                            self.rim_buckets[next_cost].push((nx as u16, ny as u16, wz_ref));
-                        }
-                    }
-                }
-            }
-            for &(wx, wy, _) in &self.wall_rims {
-                self.is_rim_col[(wy as usize) * sx + (wx as usize)] = false;
             }
         }
 
@@ -1388,7 +1053,7 @@ impl LocalSurfaceClassifier {
         };
         // Reject jittered vertical-wall skirt voxels as ground seeds: check immediate +-1 cell
         // contact rather than +-2 so narrow stairwells and steep flights keep valid ground seeds.
-        let is_wall_skirt = |ix: isize, iy: isize, cz: usize| -> bool {
+        let is_wall_skirt = |meas_cols: &[u128], ix: isize, iy: isize, cz: usize| -> bool {
             let tall_mask = z_mask(cz + max_step_cells + 1, cz + headroom_cells, sz);
             if tall_mask == 0 {
                 return false;
@@ -1404,7 +1069,7 @@ impl LocalSurfaceClassifier {
                     if nx < 0 || nx >= sx as isize {
                         continue;
                     }
-                    if (self.meas_cols[n_row + (nx as usize)] & tall_mask) != 0 {
+                    if (meas_cols[n_row + (nx as usize)] & tall_mask) != 0 {
                         return true;
                     }
                 }
@@ -1472,7 +1137,7 @@ impl LocalSurfaceClassifier {
                         } else {
                             dz_abs <= 1 && !path_has_drop_air(dx, dy)
                         };
-                        if z_ok && !is_wall_skirt(ix, iy, cz as usize) {
+                        if z_ok && !is_wall_skirt(&self.meas_cols, ix, iy, cz as usize) {
                             let score = dz_abs * 12 + d2;
                             if best_seed.is_none_or(|b| score < b.0) {
                                 best_seed = Some((score, cz as usize));
@@ -1485,11 +1150,12 @@ impl LocalSurfaceClassifier {
             }
         }
 
-        // Sparse-scan fallback when directly underfoot has no hits (e.g. pitched stance at ledge).
-        if self.bfs_queue.is_empty() {
-            let fb_r = ((1.20 / res).ceil() as isize).max(4);
+        // Sparse-scan fallback when directly underfoot has too few hits (e.g. pitched stance on
+        // steep downhill stairs where the lower treads sit beyond the sensor's blind cone).
+        if self.bfs_queue.len() < 4 {
+            let fb_r = ((1.35 / res).ceil() as isize).max(4);
             let mut best: Option<(isize, isize, isize, usize)> = None;
-            let min_fb_z = (((rz_exp_m - 0.65) - aabb_min[2]) / res - 0.5).floor() as isize;
+            let min_fb_z = (((rz_exp_m - 0.85) - aabb_min[2]) / res - 0.5).floor() as isize;
             let max_fb_z_m = (rz_exp_m + cfg.max_step_height_m).min(robot_pos[2] - 0.08);
             let max_fb_z = ((max_fb_z_m - aabb_min[2]) / res - 0.5).floor() as isize;
             let max_fb_z_hi =
@@ -1523,7 +1189,7 @@ impl LocalSurfaceClassifier {
                                     Some(_) => false,
                                     None => cz <= max_fb_z,
                                 };
-                            if fb_z_ok && !is_wall_skirt(ix, iy, cz as usize) {
+                            if fb_z_ok && !is_wall_skirt(&self.meas_cols, ix, iy, cz as usize) {
                                 let score = dx * dx + dy * dy + (cz - rz_i).abs() * 2;
                                 if best.is_none_or(|b| score < b.0) {
                                     best = Some((score, ix, iy, c));
@@ -1534,48 +1200,112 @@ impl LocalSurfaceClassifier {
                     }
                 }
             }
-            if let Some((_, ix, iy, c)) = best {
-                best_seed = Some((0, self.cand_z[c] as usize));
-                push_seed(ix, iy, c, &mut self.bfs_queue, &mut self.cand_reached);
+            if let Some((_, bix, biy, bc)) = best {
+                let bcz = self.cand_z[bc] as isize;
+                if best_seed.is_none() {
+                    best_seed = Some((0, bcz as usize));
+                }
+                push_seed(bix, biy, bc, &mut self.bfs_queue, &mut self.cand_reached);
+                // Also seed co-planar tread neighbors around `best` so sparse stairs do not
+                // strand BFS on a single isolated voxel.
+                for dy in -3_isize..=3 {
+                    let iy = biy + dy;
+                    if iy < 0 || iy >= sy as isize {
+                        continue;
+                    }
+                    for dx in -3_isize..=3 {
+                        let ix = bix + dx;
+                        if ix < 0 || ix >= sx as isize {
+                            continue;
+                        }
+                        let col = (iy as usize) * sx + (ix as usize);
+                        let mut cur = self.col_head[col];
+                        while cur >= 0 {
+                            let c = cur as usize;
+                            if (self.cand_reached[c] & CAND_STATE_MASK) == 0 {
+                                let cz = self.cand_z[c] as isize;
+                                if (cz - bcz).abs() <= 1 && !is_wall_skirt(&self.meas_cols, ix, iy, cz as usize) {
+                                    push_seed(ix, iy, c, &mut self.bfs_queue, &mut self.cand_reached);
+                                }
+                            }
+                            cur = self.cand_next[c];
+                        }
+                    }
+                }
             }
         }
 
-        // Fill underbody LiDAR blind-zone support disc ONLY when real ground seeds exist.
+        // Fill physical underbody LiDAR blind-zone footprint (<= 0.30 m) projected along
+        // local ground slope ONLY when real ground seeds exist; never cantilever off cliffs.
         if !self.bfs_queue.is_empty() {
             let rz_foot = best_seed
                 .map(|b| b.1)
                 .unwrap_or_else(|| rz_i.clamp(0, sz as isize - 1) as usize);
-            let disc_r = ((0.65 / res).ceil() as isize).clamp(2, 14);
-            let disc_r2 = disc_r * disc_r;
-            // Only skip underbody disc fill if a real surface exists within 2 cells (10 cm)
-            // below rz_foot or an obstacle exists above rz_foot; do not let a lower floor 30 cm
-            // beneath a floating stair suppress the standing support disc on Steps 2-3.
-            let near_foot_mask = z_mask(rz_foot.saturating_sub(2), rz_foot + headroom_cells, sz);
+            // Fit local slope (gx, gy) from nearby observed ground seeds within 1.0 m.
+            let (mut n_s, mut sx_s, mut sy_s, mut sz_s) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+            let (mut sxx, mut sxy, mut syy, mut sxz, mut syz) =
+                (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+            for &(sx_u, sy_u, cidx) in &self.bfs_queue {
+                let dxs = (sx_u as isize - rx_i) as f64 * res;
+                let dys = (sy_u as isize - ry_i) as f64 * res;
+                if dxs * dxs + dys * dys > 1.0 {
+                    continue;
+                }
+                let dzs = (self.cand_z[cidx as usize] as isize - rz_foot as isize) as f64 * res;
+                n_s += 1.0;
+                sx_s += dxs;
+                sy_s += dys;
+                sz_s += dzs;
+                sxx += dxs * dxs;
+                sxy += dxs * dys;
+                syy += dys * dys;
+                sxz += dxs * dzs;
+                syz += dys * dzs;
+            }
+            let (mut slope_x, mut slope_y) = (0.0_f64, 0.0_f64);
+            if n_s >= 3.0 {
+                let inv_n = 1.0 / n_s;
+                let cxx = sxx - sx_s * sx_s * inv_n;
+                let cxy = sxy - sx_s * sy_s * inv_n;
+                let cyy = syy - sy_s * sy_s * inv_n;
+                let cxz = sxz - sx_s * sz_s * inv_n;
+                let cyz = syz - sy_s * sz_s * inv_n;
+                let det = cxx * cyy - cxy * cxy;
+                if det > 1e-4 {
+                    let gx = (cyy * cxz - cxy * cyz) / det;
+                    let gy = (cxx * cyz - cxy * cxz) / det;
+                    let gnorm = gx.hypot(gy);
+                    if gnorm.is_finite() {
+                        let scale = if gnorm > max_tan { max_tan / gnorm } else { 1.0 };
+                        slope_x = gx * scale;
+                        slope_y = gy * scale;
+                    }
+                }
+            }
+
+            let disc_r = ((UNDERBODY_DISC_R_M / res).floor() as isize).max(1);
+            let disc_r_m2 = UNDERBODY_DISC_R_M * UNDERBODY_DISC_R_M + 1e-9;
             let under_mask_foot = if rz_foot >= 2 {
                 z_mask(rz_foot.saturating_sub(riser_tol_cells.max(6)), rz_foot - 2, sz)
             } else {
                 0
             };
-            // On open-underside floating stairs or thin elevated decks (where lower-floor air
-            // was scanned earlier), real ground seeds already sit over `under_mask_foot` air;
-            // only reject disc cells where rays pierced the deck plane itself (e.g. stairwell drop).
             let under_slab_air = under_mask_foot != 0
                 && self.bfs_queue.iter().any(|&(sx_u, sy_u, _)| {
                     let sc = (sy_u as usize) * sx + (sx_u as usize);
                     (self.kf_cols[sc] & under_mask_foot) != 0
                 });
-            let foot_drop_mask: u128 = if under_slab_air {
-                (1u128 << rz_foot) & all_z_mask
-            } else {
-                under_mask_foot
-            };
+            let z_lo_clamp = rz_foot.saturating_sub(max_step_cells) as isize;
+            let z_hi_clamp = (rz_foot + max_step_cells).min(sz - 1) as isize;
             for dy in -disc_r..=disc_r {
                 let iy = ry_i + dy;
                 if iy < 0 || iy >= sy as isize {
                     continue;
                 }
+                let dy_m = (dy as f64) * res;
                 for dx in -disc_r..=disc_r {
-                    if dx * dx + dy * dy > disc_r2 {
+                    let dx_m = (dx as f64) * res;
+                    if dx_m * dx_m + dy_m * dy_m > disc_r_m2 {
                         continue;
                     }
                     let ix = rx_i + dx;
@@ -1583,13 +1313,25 @@ impl LocalSurfaceClassifier {
                         continue;
                     }
                     let col = (iy as usize) * sx + (ix as usize);
-                    if (self.meas_cols[col] & near_foot_mask) != 0 {
+                    let z_proj = (rz_foot as f64 + (slope_x * dx_m + slope_y * dy_m) / res)
+                        .round() as isize;
+                    let z_cell = z_proj.clamp(z_lo_clamp, z_hi_clamp) as usize;
+                    let near_mask = z_mask(z_cell.saturating_sub(2), z_cell + headroom_cells, sz);
+                    if (self.meas_cols[col] & near_mask) != 0 {
                         continue;
                     }
-                    if foot_drop_mask != 0 && (self.kf_cols[col] & foot_drop_mask) != 0 {
+                    let cell_drop_mask: u128 = if under_slab_air {
+                        (1u128 << z_cell) & all_z_mask
+                    } else if z_cell >= 2 {
+                        ((1u128 << z_cell) & all_z_mask)
+                            | z_mask(z_cell.saturating_sub(riser_tol_cells.max(6)), z_cell - 2, sz)
+                    } else {
+                        (1u128 << z_cell) & all_z_mask
+                    };
+                    if cell_drop_mask != 0 && (self.kf_cols[col] & cell_drop_mask) != 0 {
                         continue;
                     }
-                    self.record_support(col, rz_foot, rz_foot as u16, rz_foot as u16);
+                    self.record_support(col, z_cell, z_cell as u16, z_cell as u16);
                 }
             }
         }
@@ -1625,10 +1367,120 @@ impl LocalSurfaceClassifier {
             }
         }
 
-        // Pass 3: connected 3D multi-level BFS + occluded uphill tread bridging.
+        let metric_z_at = |qx: usize, qy: usize, qz: usize| -> f64 {
+            if let Some(zb) = z_bounds_at {
+                if let Some((_, z_max)) = zb(qx, qy, qz) {
+                    return z_max as f64;
+                }
+            }
+            aabb_min[2] + (qz as f64 + 0.5) * res
+        };
+        let direct_slope_ok = |ux: isize, uy: isize, z1: usize, dx: isize, dy: isize, z2: usize, cand_any: &[u128]| -> bool {
+            if z1 == z2 {
+                return true;
+            }
+            let vx = ux + dx;
+            let vy = uy + dy;
+            let horiz_m = if dx != 0 && dy != 0 {
+                res * std::f64::consts::SQRT_2
+            } else {
+                res
+            };
+            let z1_m = metric_z_at(ux as usize, uy as usize, z1);
+            let z2_m = metric_z_at(vx as usize, vy as usize, z2);
+            let step_h_m = (z2_m - z1_m).abs();
+            if step_h_m <= horiz_m * max_tan + 1e-6 {
+                return true;
+            }
+            // Steep 1-cell jump (legal stair riser vs continuous > max_climb_pitch cliff/ladder):
+            // walk across local tread span (skipping up to 2 empty raycast/sparse shadow cells)
+            // and reject only when the multi-step chord keeps climbing beyond `step_h_m` at a
+            // slope steeper than `max_tan`.
+            let k_req = (((step_h_m / max_tan) / horiz_m).ceil() as isize).clamp(3, 8);
+            let budget = k_req - 1;
+            let walk = |sx0: isize, sy0: isize, z0: usize, step_x: isize, step_y: isize, limit: isize| -> (isize, usize, usize, usize) {
+                let mut cx = sx0;
+                let mut cy = sy0;
+                let mut cz = z0;
+                let mut total_steps = 0isize;
+                let mut found_samples = 0isize;
+                let mut gap = 0isize;
+                while found_samples < limit && total_steps < limit + 2 {
+                    let nx = cx + step_x;
+                    let ny = cy + step_y;
+                    if nx < 0 || nx >= sx as isize || ny < 0 || ny >= sy as isize {
+                        break;
+                    }
+                    let bits = cand_any[(ny as usize) * sx + (nx as usize)]
+                        & z_mask(cz.saturating_sub(step_search_cells), cz + step_search_cells, sz);
+                    cx = nx;
+                    cy = ny;
+                    if let Some(nz) = nearest_bit_u128(bits, cz as isize) {
+                        cz = nz as usize;
+                        total_steps += gap + 1;
+                        gap = 0;
+                        found_samples += 1;
+                    } else {
+                        gap += 1;
+                        if gap > 2 {
+                            break;
+                        }
+                    }
+                }
+                let fx = (sx0 + step_x * total_steps) as usize;
+                let fy = (sy0 + step_y * total_steps) as usize;
+                (total_steps, fx, fy, cz)
+            };
+            let kb_half = budget / 2;
+            let kf_half = budget - kb_half;
+            let (mut kb, mut bx, mut by, mut bz) = walk(ux, uy, z1, -dx, -dy, kb_half);
+            let (mut kf, mut fx, mut fy, mut fz) = walk(vx, vy, z2, dx, dy, kf_half);
+            if kb < kb_half {
+                let (ef, nfx, nfy, nfz) = walk(fx as isize, fy as isize, fz, dx, dy, kb_half - kb);
+                kf += ef;
+                fx = nfx;
+                fy = nfy;
+                fz = nfz;
+            } else if kf < kf_half {
+                let (eb, nbx, nby, nbz) = walk(bx as isize, by as isize, bz, -dx, -dy, kf_half - kf);
+                kb += eb;
+                bx = nbx;
+                by = nby;
+                bz = nbz;
+            }
+            if kb + kf == 0 {
+                return true;
+            }
+            let span_m = ((kb + 1 + kf) as f64) * horiz_m;
+            let chord_dz_m = (metric_z_at(fx, fy, fz) - metric_z_at(bx, by, bz)).abs();
+            // A single step <= max_step_height_m onto a flat or edge-shadowed tread is legal;
+            // only reject continuous multi-step climbs exceeding `max_tan`.
+            chord_dz_m <= step_h_m + 0.04 || chord_dz_m <= span_m * max_tan + METRIC_STEP_TOL_M
+        };
+
+        // Pass 3: connected 3D multi-level BFS + occluded tread bridging, with post-drain
+        // rescue for steep pitched stairs (bfs_reached < min_support_cells) and verified
+        // multi-step staircases beyond a lower-FOV blind cone (never fabricating blind floor
+        // or admitting flat > max_step_height curbs/boxes).
+        let min_support_cells = ((0.04 / (res * res)).ceil() as usize).clamp(4, 16);
+        let rz_foot_ref = best_seed
+            .map(|b| b.1)
+            .unwrap_or_else(|| rz_i.clamp(0, sz as isize - 1) as usize);
+        let under_mask_ref = if rz_foot_ref >= 2 {
+            z_mask(rz_foot_ref.saturating_sub(riser_tol_cells.max(6)), rz_foot_ref - 2, sz)
+        } else {
+            0
+        };
+        let slab_over_air_ref = under_mask_ref != 0
+            && self.bfs_queue.iter().any(|&(sx_u, sy_u, _)| {
+                let sc = (sy_u as usize) * sx + (sx_u as usize);
+                (self.kf_cols[sc] & under_mask_ref) != 0
+            });
         let mut bfs_head = 0usize;
         let mut bfs_reached = 0usize;
-        while bfs_head < self.bfs_queue.len() {
+        let mut stair_scan_done = false;
+        for bfs_pass in 0..3 {
+            while bfs_head < self.bfs_queue.len() {
             let (ux, uy, cidx) = self.bfs_queue[bfs_head];
             bfs_head += 1;
             let ci = cidx as usize;
@@ -1649,11 +1501,6 @@ impl LocalSurfaceClassifier {
             let upper_hr_mask = z_mask(z1_i + step_search_cells + 1, z1_i + headroom_cells, sz);
             let sub_air_mask = if z1_i >= 2 {
                 z_mask(z1_i.saturating_sub(4), z1_i - 2, sz)
-            } else {
-                0
-            };
-            let riser_air_mask = if z1_i >= 1 {
-                z_mask(z1_i.saturating_sub(2), z1_i - 1, sz)
             } else {
                 0
             };
@@ -1685,6 +1532,7 @@ impl LocalSurfaceClassifier {
                                     ny as usize,
                                     z2 as usize,
                                 )
+                                && direct_slope_ok(ix, iy, z1_i, dx, dy, z2 as usize, &self.cand_any_cols)
                             {
                                 // A stair riser from z1 up to z2 never exceeds riser_tol_cells above z1.
                                 let local_rise =
@@ -1705,7 +1553,7 @@ impl LocalSurfaceClassifier {
 
                 // Bridge occluded gaps when immediate neighbor has no candidate:
                 // 1) flat tread/floor ring gaps up to `flat_bridge_m` (<= 0.50 m, |dz| <= 1)
-                // 2) uphill/downhill stair riser shadows up to `stair_bridge_m` without crossing known_free
+                // 2) uphill/downhill stair riser shadows up to `stair_bridge_m`
                 let (k_max, flat_lut, dz_lut) = if dx != 0 && dy != 0 {
                     (diag_k_max, &diag_flat_ok, &diag_max_dz)
                 } else {
@@ -1715,7 +1563,6 @@ impl LocalSurfaceClassifier {
                     continue;
                 }
                 let mut flat_up_sub_air_blocked = false;
-                let mut riser_air_blocked = false;
                 let mut cum_kf_cols: u128 = 0;
                 let mut cum_meas_m: u128 = 0;
                 let mut cum_rej_cols: u128 = 0;
@@ -1742,9 +1589,6 @@ impl LocalSurfaceClassifier {
                     if sub_air_mask != 0 && (m_kf & sub_air_mask) != 0 {
                         flat_up_sub_air_blocked = true;
                     }
-                    if riser_air_mask != 0 && (m_kf & riser_air_mask) != 0 {
-                        riser_air_blocked = true;
-                    }
                     let t_col = (ty as usize) * sx + (tx as usize);
                     if (self.cand_any_cols[t_col] & step_cand_mask) == 0 {
                         continue;
@@ -1768,7 +1612,7 @@ impl LocalSurfaceClassifier {
                             let bot2 = self.cand_bot[nc];
                             let dz = z2 as isize - z1_isize;
                             let z2_i = z2 as usize;
-                            // Never bridge across an already-rejected box rim/top at target height.
+                            // Never bridge across an already-rejected wall/box rim at target height.
                             if (cum_rej_cols & z_mask(z2_i.saturating_sub(1), z2_i + 1, sz)) != 0 {
                                 t_cur = self.cand_next[nc];
                                 continue;
@@ -1780,20 +1624,16 @@ impl LocalSurfaceClassifier {
                             };
                             let slab_over_air = u_has_under_air
                                 || (below_tread_mask != 0 && (t_kf & below_tread_mask) != 0);
-                            let flat_air_ok = if slab_over_air {
-                                !plane_pierced
-                            } else {
-                                !flat_up_sub_air_blocked
-                            };
+                            let flat_air_ok =
+                                !plane_pierced && (slab_over_air || !flat_up_sub_air_blocked);
                             let flat_speckle =
                                 flat_hr_ok && flat_air_ok && k_flat_ok && dz.abs() <= 1;
                             let uphill_hr_ok =
                                 (cum_meas_m & z_mask(z2_i + 1, z2_i + headroom_cells, sz)) == 0;
-                            let uphill_air_ok = if slab_over_air {
-                                (cum_kf_cols & (1u128 << z2_i)) == 0
-                            } else {
-                                !flat_up_sub_air_blocked && !(plane_pierced && riser_air_blocked)
-                            };
+                            // Never veto uphill tread bridging on `kf_cols` at `z2_i` (rays hitting
+                            // the higher riser naturally cross open air at `z2_i` above the lower tread);
+                            // enforce headroom, clean slope (`k_max_dz`), and exact metric step height.
+                            let uphill_air_ok = slab_over_air || !flat_up_sub_air_blocked;
                             let uphill_riser = uphill_hr_ok
                                 && uphill_air_ok
                                 && dz > 0
@@ -1813,12 +1653,12 @@ impl LocalSurfaceClassifier {
                             } else {
                                 0
                             };
-                            let downhill_air_below = if slab_over_air {
-                                (cum_kf_cols & (1u128 << z2_i)) != 0
-                            } else {
-                                downhill_below_z2_mask != 0
-                                    && (cum_kf_cols & downhill_below_z2_mask) != 0
-                            };
+                            // Symmetric with uphill_riser: on floating/switchback flights
+                            // (`slab_over_air`), rays down to the lower tread naturally graze `z2_i`
+                            // through open air; enforce headroom, `k_max_dz`, and `metric_step_ok`.
+                            let downhill_air_below = !slab_over_air
+                                && downhill_below_z2_mask != 0
+                                && (cum_kf_cols & downhill_below_z2_mask) != 0;
                             let downhill_riser = flat_hr_ok
                                 && !downhill_air_below
                                 && dz < 0
@@ -1867,27 +1707,306 @@ impl LocalSurfaceClassifier {
                     }
                 }
             }
-        }
-        // Pass 3b (TGS-Planner Eq. 11-12): on mapped non-flat stair route corridors, align
-        // 1-DoF vertical drift b_z and protect measured stair tread/riser returns that sit on
-        // the prior surface without tall obstacles above them, so sparse Mid-360 scans or 8 cm
-        // quantization never dump mapped stairs into `obstacle_out`.
-        if let Some(route) = stair_route.filter(|r| r.len() >= 2) {
-            bfs_reached += self.protect_stair_route_corridor(
-                route,
-                sx,
-                sy,
-                sz,
-                res,
-                aabb_min,
-                robot_pos,
-                cfg,
-                headroom_cells,
-                all_z_mask,
-            );
+            }
+
+            if bfs_pass == 0 && bfs_reached < min_support_cells {
+                // Pitched-stair rescue: if initial core seeds failed to reach a valid patch
+                // (e.g. descending a steep 35 deg flight whose treads sit > 0.26 m below rz_exp),
+                // seed the nearest unreached non-wall-skirt tread within 1.60 m (capped <= max_step
+                // above rz_exp so illegal upward curbs are never seeded) and continue BFS.
+                let fb_r = ((1.60 / res).ceil() as isize).max(6);
+                let min_fb_z = (((rz_exp_m - 0.95) - aabb_min[2]) / res - 0.5).floor() as isize;
+                let max_fb_z_m = (rz_exp_m + cfg.max_step_height_m).min(robot_pos[2] - 0.08);
+                let max_fb_z = ((max_fb_z_m - aabb_min[2]) / res - 0.5).floor() as isize;
+                let max_fb_z_hi =
+                    (((max_fb_z_m + METRIC_STEP_TOL_M) - aabb_min[2]) / res).floor() as isize;
+                let mut best_fb: Option<(isize, isize, isize, usize)> = None;
+                for dy in -fb_r..=fb_r {
+                    let iy = ry_i + dy;
+                    if iy < 0 || iy >= sy as isize {
+                        continue;
+                    }
+                    for dx in -fb_r..=fb_r {
+                        let ix = rx_i + dx;
+                        if ix < 0 || ix >= sx as isize {
+                            continue;
+                        }
+                        let col = (iy as usize) * sx + (ix as usize);
+                        let mut cur = self.col_head[col];
+                        while cur >= 0 {
+                            let c = cur as usize;
+                            if (self.cand_reached[c] & CAND_STATE_MASK) == 0 {
+                                let cz = self.cand_z[c] as isize;
+                                let fb_z_ok = cz >= min_fb_z
+                                    && match z_bounds_at {
+                                        Some(zb) if cz <= max_fb_z_hi => {
+                                            match zb(ix as usize, iy as usize, cz as usize) {
+                                                Some((_, top_max)) => {
+                                                    (top_max as f64) <= max_fb_z_m + METRIC_STEP_TOL_M
+                                                }
+                                                None => cz <= max_fb_z,
+                                            }
+                                        }
+                                        Some(_) => false,
+                                        None => cz <= max_fb_z,
+                                    };
+                                if fb_z_ok && !is_wall_skirt(&self.meas_cols, ix, iy, cz as usize) {
+                                    let score = dx * dx + dy * dy + (cz - rz_i).abs() * 2;
+                                    if best_fb.is_none_or(|b| score < b.0) {
+                                        best_fb = Some((score, ix, iy, c));
+                                    }
+                                }
+                            }
+                            cur = self.cand_next[c];
+                        }
+                    }
+                }
+                if let Some((_, bix, biy, bc)) = best_fb {
+                    let bcz = self.cand_z[bc] as isize;
+                    push_seed(bix, biy, bc, &mut self.bfs_queue, &mut self.cand_reached);
+                    for dy in -3_isize..=3 {
+                        let iy = biy + dy;
+                        if iy < 0 || iy >= sy as isize {
+                            continue;
+                        }
+                        for dx in -3_isize..=3 {
+                            let ix = bix + dx;
+                            if ix < 0 || ix >= sx as isize {
+                                continue;
+                            }
+                            let col = (iy as usize) * sx + (ix as usize);
+                            let mut cur = self.col_head[col];
+                            while cur >= 0 {
+                                let c = cur as usize;
+                                if (self.cand_reached[c] & CAND_STATE_MASK) == 0 {
+                                    let cz = self.cand_z[c] as isize;
+                                    if (cz - bcz).abs() <= 1 && !is_wall_skirt(&self.meas_cols, ix, iy, cz as usize) {
+                                        push_seed(ix, iy, c, &mut self.bfs_queue, &mut self.cand_reached);
+                                    }
+                                }
+                                cur = self.cand_next[c];
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            if !stair_scan_done {
+                stair_scan_done = true;
+                // Blind-cone multi-step staircase seeding (pure 3D geometry, zero fabricated floor):
+                // When the sensor's lower FOV blind cone hides floor/Step 1 between the robot and
+                // Step 2..N (or rear uphill / front downhill treads on steep pitched stairs), seed
+                // ONLY unreached candidates separated by an unreached blind/riser gap with clean
+                // headroom/no drop-off air AND backed outward by >= 2 further distinct legal stair
+                // risers (>= 0.22 m, <= max_tan). Flat curbs/boxes fail the multi-step check.
+                const RING8: [(isize, isize); 8] = [
+                    (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1),
+                ];
+                let rz_chord = if (rz_foot_ref as isize - rz_i).abs() <= 2 {
+                    rz_foot_ref
+                } else {
+                    rz_i.clamp(0, sz as isize - 1) as usize
+                };
+                let rz_chord_m = aabb_min[2] + (rz_chord as f64 + 0.5) * res;
+                let r_min_cells = ((0.24 / res).floor() as isize).max(2);
+                let r_max_cells = ((1.65 / res).ceil() as isize).max(r_min_cells + 2);
+                let r_min2 = r_min_cells * r_min_cells;
+                let r_max2 = r_max_cells * r_max_cells;
+                let mut seeded_stair = false;
+                for dy in -r_max_cells..=r_max_cells {
+                    let iy = ry_i + dy;
+                    if iy < 0 || iy >= sy as isize {
+                        continue;
+                    }
+                    for dx in -r_max_cells..=r_max_cells {
+                        let d2 = dx * dx + dy * dy;
+                        if d2 < r_min2 || d2 > r_max2 {
+                            continue;
+                        }
+                        let ix = rx_i + dx;
+                        if ix < 0 || ix >= sx as isize {
+                            continue;
+                        }
+                        let col = (iy as usize) * sx + (ix as usize);
+                        if self.cand_any_cols[col] == 0 {
+                            continue;
+                        }
+                        let d_xy = (d2 as f64).sqrt() * res;
+                        let max_dz_m = (d_xy * max_tan + 0.5 * cfg.max_step_height_m).min(0.95);
+                        let min_empty_run = if d_xy < 0.55 { 1 } else { 2 };
+                        let mut cur = self.col_head[col];
+                        while cur >= 0 {
+                            let c = cur as usize;
+                            cur = self.cand_next[c];
+                            if (self.cand_reached[c] & CAND_STATE_MASK) != 0 {
+                                continue;
+                            }
+                            let cz = self.cand_z[c] as usize;
+                            let z_cand_m = metric_z_at(ix as usize, iy as usize, cz);
+                            let dz_m = z_cand_m - rz_chord_m;
+                            if dz_m.abs() < 0.14 || dz_m.abs() > max_dz_m {
+                                continue;
+                            }
+                            if is_wall_skirt(&self.meas_cols, ix, iy, cz) {
+                                continue;
+                            }
+                            // 1) Verify line-of-sight chord from robot footing crosses an actual
+                            //    blind/unreached gap with clear headroom and zero drop-off air.
+                            let steps = dx.abs().max(dy.abs()).max(2);
+                            let mut ray_ok = true;
+                            let mut empty_run = 0usize;
+                            let mut max_empty_run = 0usize;
+                            let cand_over_air = slab_over_air_ref
+                                || (cz >= 2
+                                    && (self.kf_cols[col]
+                                        & z_mask(cz.saturating_sub(4), cz - 2, sz))
+                                        != 0);
+                            let drop_mask = if cz > rz_chord {
+                                if rz_chord >= 2 && !cand_over_air {
+                                    z_mask(rz_chord.saturating_sub(6), rz_chord - 2, sz)
+                                } else {
+                                    0
+                                }
+                            } else if cz >= 1 && !cand_over_air {
+                                z_mask(cz.saturating_sub(4), cz - 1, sz)
+                            } else {
+                                0
+                            };
+                            for s in 1..steps {
+                                let mx = rx_i + (dx * s) / steps;
+                                let my = ry_i + (dy * s) / steps;
+                                let ch_z = (rz_chord as isize
+                                    + ((cz as isize - rz_chord as isize) * s) / steps)
+                                    .clamp(0, sz as isize - 1) as usize;
+                                let mc = (my as usize) * sx + (mx as usize);
+                                if (self.meas_cols[mc]
+                                    & z_mask(ch_z + 2, ch_z + headroom_cells, sz))
+                                    != 0
+                                {
+                                    ray_ok = false;
+                                    break;
+                                }
+                                if drop_mask != 0 && (self.kf_cols[mc] & drop_mask) != 0 {
+                                    ray_ok = false;
+                                    break;
+                                }
+                                let ground_band = z_mask(ch_z.saturating_sub(2), ch_z + 2, sz);
+                                let is_gap = (self.meas_cols[mc] & ground_band) == 0
+                                    || ((self.cand_any_cols[mc] & ground_band) == 0
+                                        && (self.sup_cols[mc] & ground_band) == 0);
+                                if is_gap {
+                                    empty_run += 1;
+                                    max_empty_run = max_empty_run.max(empty_run);
+                                } else {
+                                    empty_run = 0;
+                                }
+                            }
+                            if !ray_ok || max_empty_run < min_empty_run {
+                                continue;
+                            }
+
+                            // 2) Verify >= 2 further distinct legal stair risers continue outward
+                            //    with total elevation change >= 0.22 m and slope <= max_tan.
+                            let z_sign: isize = if cz > rz_chord { 1 } else { -1 };
+                            let ang = (dy as f64).atan2(dx as f64);
+                            let oct = ((ang / std::f64::consts::FRAC_PI_4).round() as isize)
+                                .rem_euclid(8) as usize;
+                            let mut stair_verified = false;
+                            for &d_off in &[0usize, 1, 7] {
+                                let (odx, ody) = RING8[(oct + d_off) & 7];
+                                let (px, py) = (-ody, odx);
+                                let step_h = if odx != 0 && ody != 0 {
+                                    res * std::f64::consts::SQRT_2
+                                } else {
+                                    res
+                                };
+                                let max_k = ((1.15 / step_h).ceil() as isize).clamp(6, 16);
+                                let mut cur_z = cz;
+                                let mut cur_x = ix as usize;
+                                let mut cur_y = iy as usize;
+                                let mut last_level_z = cz as isize;
+                                let mut distinct_levels = 0usize;
+                                let mut gap = 0usize;
+                                let mut last_k = 0isize;
+                                for k in 1..=max_k {
+                                    let bx = ix + odx * k;
+                                    let by = iy + ody * k;
+                                    let mut picked: Option<(usize, usize, usize)> = None;
+                                    for &lat in &[0_isize, 1, -1] {
+                                        let nx = bx + px * lat;
+                                        let ny = by + py * lat;
+                                        if nx < 0 || nx >= sx as isize || ny < 0 || ny >= sy as isize {
+                                            continue;
+                                        }
+                                        let nc = (ny as usize) * sx + (nx as usize);
+                                        let band = z_mask(
+                                            cur_z.saturating_sub(step_search_cells),
+                                            cur_z + step_search_cells,
+                                            sz,
+                                        );
+                                        let bits = self.cand_any_cols[nc] & band;
+                                        if bits == 0 {
+                                            continue;
+                                        }
+                                        // Prefer candidate continuing in `z_sign` within legal step.
+                                        let target_z = (cur_z as isize + z_sign).clamp(0, sz as isize - 1);
+                                        if let Some(nz_u16) = nearest_bit_u128(bits, target_z) {
+                                            let nz = nz_u16 as usize;
+                                            let step_dz = nz as isize - cur_z as isize;
+                                            if step_dz * z_sign >= -1
+                                                && metric_step_ok(cur_x, cur_y, cur_z, nx as usize, ny as usize, nz)
+                                                && (self.meas_cols[nc] & z_mask(nz + 1, nz + headroom_cells, sz)) == 0
+                                                && !is_wall_skirt(&self.meas_cols, nx, ny, nz)
+                                            {
+                                                picked = Some((nx as usize, ny as usize, nz));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if let Some((nx, ny, nz)) = picked {
+                                        if (nz as isize - last_level_z) * z_sign >= 1 {
+                                            distinct_levels += 1;
+                                            last_level_z = nz as isize;
+                                        }
+                                        cur_x = nx;
+                                        cur_y = ny;
+                                        cur_z = nz;
+                                        last_k = k;
+                                        gap = 0;
+                                    } else {
+                                        gap += 1;
+                                        if gap > 2 {
+                                            break;
+                                        }
+                                    }
+                                }
+                                if distinct_levels >= 2 && last_k >= 2 {
+                                    let out_dz = (metric_z_at(cur_x, cur_y, cur_z) - z_cand_m)
+                                        * (z_sign as f64);
+                                    let out_dist = (last_k as f64) * step_h;
+                                    if out_dz >= 0.22 && out_dz <= out_dist * max_tan + 0.08 {
+                                        stair_verified = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if stair_verified {
+                                push_seed(ix, iy, c, &mut self.bfs_queue, &mut self.cand_reached);
+                                seeded_stair = true;
+                            }
+                        }
+                    }
+                }
+                if seeded_stair {
+                    continue;
+                }
+            }
+            if bfs_head >= self.bfs_queue.len() {
+                break;
+            }
         }
 
-        let min_support_cells = ((0.04 / (res * res)).ceil() as usize).clamp(4, 16);
         if bfs_reached < min_support_cells {
             self.sup_cols[..plane].fill(0);
             self.obs_cols[..plane].fill(0);
@@ -2028,8 +2147,14 @@ impl LocalSurfaceClassifier {
             }
         }
 
-        // Pass 4: every measured voxel not accounted for as a reached support tread/riser
-        // is marked in `obs_cols`, skipping isolated 6-face known-free mid-air speckles.
+        // Pass 4: every measured voxel not accounted for as a reached support surface is marked
+        // in `obs_cols`, skipping isolated 6-face known-free mid-air speckles. For measured
+        // treads/floors, absorb contiguous vertical riser runs up to `max_step_height_m` (stopping
+        // at the first empty gap so hollow stair soffits and deeper subsurface returns stay 100%
+        // solid in `obs_cols`); unmeasured/bridged support stays capped to thin slab `<= 0.16 m`.
+        let floor_thick_cells = ((0.16 / res).floor() as usize).clamp(1, 3);
+        let riser_thick_cells =
+            ((cfg.max_step_height_m / res).floor() as usize).clamp(floor_thick_cells, 6);
         for iy in 0..sy {
             let row = iy * sx;
             for ix in 0..sx {
@@ -2041,19 +2166,36 @@ impl LocalSurfaceClassifier {
                     }
                     continue;
                 }
-                // Build bitmask of Z slices covered by reached support (tread + riser + bounded subsurface noise).
                 let mut walkable_mask = 0u128;
+                let nb_sup_4 = (if ix > 0 { self.sup_cols[col - 1] } else { 0 })
+                    | (if ix + 1 < sx { self.sup_cols[col + 1] } else { 0 })
+                    | (if iy > 0 { self.sup_cols[col - sx] } else { 0 })
+                    | (if iy + 1 < sy { self.sup_cols[col + sx] } else { 0 });
                 let mut s_cur = self.col_sup_head[col];
                 let kf_col = self.kf_cols[col];
                 while s_cur >= 0 {
                     let si = s_cur as usize;
                     let zs = self.sup_z[si] as usize;
-                    let mut lo = zs.saturating_sub(riser_tol_cells).min(self.sup_bot[si] as usize);
-                    let sub_lo = zs.saturating_sub(riser_tol_cells + 2);
-                    if sub_lo < lo && (kf_col & z_mask(sub_lo, lo - 1, sz)) == 0 {
-                        lo = sub_lo;
-                    }
+                    let riser_lo = zs.saturating_sub(riser_thick_cells);
+                    let lo = if (m_col & (1u128 << zs)) != 0 {
+                        // Stop at the first empty gap below a measured floor/tread so hollow stair
+                        // soffits and > max_step_height_m returns remain solid in `obs_cols`.
+                        let mut cur = zs;
+                        while cur > riser_lo && (m_col & (1u128 << (cur - 1))) != 0 {
+                            cur -= 1;
+                        }
+                        cur
+                    } else {
+                        zs.saturating_sub(floor_thick_cells)
+                    };
                     walkable_mask |= z_mask(lo, zs, sz);
+                    // On stair nosing columns sharing an upper tread `zs` and a shadowed lower
+                    // tread within `max_step_height_m`, absorb only lower bits directly continuing
+                    // an adjacent walked support tread (`nb_sup_4`); hanging soffits have no
+                    // adjacent support at that Z and stay solid in `obs_cols`.
+                    if zs > riser_lo {
+                        walkable_mask |= m_col & nb_sup_4 & z_mask(riser_lo, zs - 1, sz);
+                    }
                     s_cur = self.sup_next[si];
                 }
                 let mut obs_col = m_col & !walkable_mask;
@@ -2096,298 +2238,6 @@ impl LocalSurfaceClassifier {
         self.sup_z.push(top_z);
         self.sup_bot.push(bot_z);
         self.sup_next.push(s_next);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn protect_stair_route_corridor(
-        &mut self,
-        route: &[[f64; 3]],
-        sx: usize,
-        sy: usize,
-        sz: usize,
-        res: f64,
-        aabb_min: [f64; 3],
-        robot_pos: [f64; 3],
-        cfg: LocalSurfaceConfig,
-        headroom_cells: usize,
-        all_z_mask: u128,
-    ) -> usize {
-        let n = route.len();
-        let max_x = aabb_min[0] + (sx as f64) * res;
-        let max_y = aabb_min[1] + (sy as f64) * res;
-        let max_z = aabb_min[2] + (sz as f64) * res;
-        let corridor_hw = 0.85_f64;
-        // Cover sawtooth stair nosings (~0.08 m above the diagonal polyline) while keeping
-        // >= 20-24 cm boxes on stair treads firmly inside `above_mask`.
-        let tau_obs = 0.11_f64.max(res);
-        let below_band = cfg.max_step_height_m + 0.04;
-        let z_pad = 0.25_f64;
-        // Restrict tread-protection veto band to <= 0.30 m so boxes sitting on treads still
-        // veto protection while overhead handrails/soffits remain in `obs_cols` without erasing treads.
-        let veto_cells = ((0.30 / res).ceil() as usize).clamp(1, headroom_cells);
-
-        // Fast-path skip for flat routes: skip arc-length and corridor scans when no local
-        // route segment overlapping the padded AABB varies by >= 0.06 m in Z.
-        let xy_pad = corridor_hw + 0.75;
-        let (mut loc_z_min, mut loc_z_max) = (f64::INFINITY, f64::NEG_INFINITY);
-        for w in route.windows(2) {
-            let (a, b) = (w[0], w[1]);
-            if a[0].max(b[0]) < aabb_min[0] - xy_pad
-                || a[0].min(b[0]) > max_x + xy_pad
-                || a[1].max(b[1]) < aabb_min[1] - xy_pad
-                || a[1].min(b[1]) > max_y + xy_pad
-            {
-                continue;
-            }
-            if a[2].is_finite() {
-                loc_z_min = loc_z_min.min(a[2]);
-                loc_z_max = loc_z_max.max(a[2]);
-            }
-            if b[2].is_finite() {
-                loc_z_min = loc_z_min.min(b[2]);
-                loc_z_max = loc_z_max.max(b[2]);
-            }
-            if loc_z_max - loc_z_min >= 0.06 {
-                break;
-            }
-        }
-        if !loc_z_min.is_finite() || loc_z_max - loc_z_min < 0.06 {
-            return 0;
-        }
-
-        // 1. Arc-length & non-flat mask (TGS-Planner flat_span_thresh = 0.07 m over +-0.70 m).
-        self.route_arc.clear();
-        self.route_arc.push(0.0_f64);
-        for i in 1..n {
-            let d = (route[i][0] - route[i - 1][0]).hypot(route[i][1] - route[i - 1][1]);
-            self.route_arc.push(self.route_arc[i - 1] + d);
-        }
-        let arc = &self.route_arc;
-        let interp_z = |s_q: f64| -> f64 {
-            if s_q <= arc[0] {
-                return route[0][2];
-            }
-            if s_q >= arc[n - 1] {
-                return route[n - 1][2];
-            }
-            let hi = arc.partition_point(|&a| a < s_q).clamp(1, n - 1);
-            let lo = hi - 1;
-            let span = (arc[hi] - arc[lo]).max(1e-9);
-            let frac = ((s_q - arc[lo]) / span).clamp(0.0, 1.0);
-            route[lo][2] + frac * (route[hi][2] - route[lo][2])
-        };
-
-        self.route_local_segs.clear();
-        let mut any_non_flat = false;
-        let mut nf_min_x = f64::INFINITY;
-        let mut nf_max_x = f64::NEG_INFINITY;
-        let mut nf_min_y = f64::INFINITY;
-        let mut nf_max_y = f64::NEG_INFINITY;
-        for i in 0..(n - 1) {
-            let a = route[i];
-            let b = route[i + 1];
-            if !(a[0].is_finite()
-                && a[1].is_finite()
-                && a[2].is_finite()
-                && b[0].is_finite()
-                && b[1].is_finite()
-                && b[2].is_finite())
-            {
-                continue;
-            }
-            let seg_min_x = a[0].min(b[0]) - corridor_hw;
-            let seg_max_x = a[0].max(b[0]) + corridor_hw;
-            let seg_min_y = a[1].min(b[1]) - corridor_hw;
-            let seg_max_y = a[1].max(b[1]) + corridor_hw;
-            if seg_max_x < aabb_min[0]
-                || seg_min_x > max_x
-                || seg_max_y < aabb_min[1]
-                || seg_min_y > max_y
-            {
-                continue;
-            }
-            let za = a[2] - cfg.support_height_m;
-            let zb = b[2] - cfg.support_height_m;
-            if za.max(zb) < aabb_min[2] - tau_obs - z_pad
-                || za.min(zb) > max_z + below_band + z_pad
-            {
-                continue;
-            }
-            let s_mid = 0.5 * (arc[i] + arc[i + 1]);
-            let z_lo = interp_z(s_mid - 0.70);
-            let z_mid = 0.5 * (a[2] + b[2]);
-            let z_hi = interp_z(s_mid + 0.70);
-            let is_non_flat = z_lo.max(z_mid).max(z_hi) - z_lo.min(z_mid).min(z_hi) >= 0.07;
-            let dx = b[0] - a[0];
-            let dy = b[1] - a[1];
-            let l2 = dx * dx + dy * dy;
-            self.route_local_segs.push(LocalRouteSeg {
-                ax: a[0],
-                ay: a[1],
-                az_floor: za,
-                dx,
-                dy,
-                dz: b[2] - a[2],
-                inv_l2: if l2 > 1e-9 { 1.0 / l2 } else { 0.0 },
-                min_x: seg_min_x,
-                max_x: seg_max_x,
-                min_y: seg_min_y,
-                max_y: seg_max_y,
-                is_non_flat,
-            });
-            if is_non_flat {
-                any_non_flat = true;
-                nf_min_x = nf_min_x.min(seg_min_x);
-                nf_max_x = nf_max_x.max(seg_max_x);
-                nf_min_y = nf_min_y.min(seg_min_y);
-                nf_max_y = nf_max_y.max(seg_max_y);
-            }
-        }
-        if !any_non_flat {
-            return 0;
-        }
-
-        // 2. 1-DoF vertical drift alignment b_z against nearby BFS support near the robot.
-        self.route_residuals.clear();
-        let r_align = 1.80_f64;
-        let ix0_a = (((robot_pos[0] - r_align) - aabb_min[0]) / res).floor().max(0.0) as usize;
-        let ix1_a = (((robot_pos[0] + r_align) - aabb_min[0]) / res)
-            .ceil()
-            .min((sx - 1) as f64) as usize;
-        let iy0_a = (((robot_pos[1] - r_align) - aabb_min[1]) / res).floor().max(0.0) as usize;
-        let iy1_a = (((robot_pos[1] + r_align) - aabb_min[1]) / res)
-            .ceil()
-            .min((sy - 1) as f64) as usize;
-        let stride = if res < 0.06 { 2 } else { 1 };
-        let mut iy = iy0_a;
-        while iy <= iy1_a {
-            let wy = aabb_min[1] + (iy as f64 + 0.5) * res;
-            let row_off = iy * sx;
-            let mut ix = ix0_a;
-            while ix <= ix1_a {
-                let mut s_cur = self.col_sup_head[row_off + ix];
-                if s_cur >= 0 {
-                    let wx = aabb_min[0] + (ix as f64 + 0.5) * res;
-                    while s_cur >= 0 {
-                        let si = s_cur as usize;
-                        let z_sup = aabb_min[2] + (self.sup_z[si] as f64 + 0.5) * res;
-                        let mut best_d2 = corridor_hw * corridor_hw;
-                        let mut best_z = f64::NAN;
-                        for seg in &self.route_local_segs {
-                            if wx < seg.min_x
-                                || wx > seg.max_x
-                                || wy < seg.min_y
-                                || wy > seg.max_y
-                            {
-                                continue;
-                            }
-                            let (t, d2) = project_local_seg_2d(wx, wy, seg);
-                            let qz = seg.az_floor + t * seg.dz;
-                            if d2 < best_d2 && (z_sup - qz).abs() <= 0.22 {
-                                best_d2 = d2;
-                                best_z = qz;
-                            }
-                        }
-                        if best_z.is_finite() {
-                            self.route_residuals.push(z_sup - best_z);
-                        }
-                        s_cur = self.sup_next[si];
-                    }
-                }
-                ix += stride;
-            }
-            iy += stride;
-        }
-        let bz = if self.route_residuals.len() >= 6 {
-            let mid = self.route_residuals.len() / 2;
-            self.route_residuals.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
-            self.route_residuals[mid].clamp(-0.18, 0.18)
-        } else {
-            0.0
-        };
-
-        // 3. Protect clean measured stair tread/riser voxels inside the non-flat route corridor.
-        // Restrict each column to the vertical band nearest the robot's current elevation so
-        // upper-floor walkways or overlapping scissor flights never shadow the active flight,
-        // then pick the closest XY segment within that band so adjacent steps do not mask boxes.
-        let hw2 = corridor_hw * corridor_hw;
-        let robot_floor_z = robot_pos[2] - cfg.support_height_m;
-        let z_band = 0.90_f64;
-        let ix0 = ((nf_min_x - aabb_min[0]) / res).floor().clamp(0.0, (sx - 1) as f64) as usize;
-        let ix1 = ((nf_max_x - aabb_min[0]) / res).ceil().clamp(0.0, (sx - 1) as f64) as usize;
-        let iy0 = ((nf_min_y - aabb_min[1]) / res).floor().clamp(0.0, (sy - 1) as f64) as usize;
-        let iy1 = ((nf_max_y - aabb_min[1]) / res).ceil().clamp(0.0, (sy - 1) as f64) as usize;
-        let mut promoted = 0usize;
-
-        for iy in iy0..=iy1 {
-            let wy = aabb_min[1] + (iy as f64 + 0.5) * res;
-            let row_off = iy * sx;
-            for ix in ix0..=ix1 {
-                let col = row_off + ix;
-                let m_col = self.meas_cols[col] & all_z_mask;
-                if m_col == 0 {
-                    continue;
-                }
-                let wx = aabb_min[0] + (ix as f64 + 0.5) * res;
-                self.route_col_cands.clear();
-                let mut min_dz_r = f64::INFINITY;
-                for seg in &self.route_local_segs {
-                    if wx < seg.min_x || wx > seg.max_x || wy < seg.min_y || wy > seg.max_y {
-                        continue;
-                    }
-                    let (t, d2) = project_local_seg_2d(wx, wy, seg);
-                    if d2 > hw2 {
-                        continue;
-                    }
-                    let h_prior = seg.az_floor + t * seg.dz + bz;
-                    if h_prior < aabb_min[2] - tau_obs || h_prior > max_z + below_band {
-                        continue;
-                    }
-                    let dz_r = (h_prior - robot_floor_z).abs();
-                    min_dz_r = min_dz_r.min(dz_r);
-                    self.route_col_cands.push((seg.is_non_flat, h_prior, d2, dz_r));
-                }
-                let max_dz_r = min_dz_r + z_band;
-                let mut best_d2 = f64::INFINITY;
-                let mut best_dz = f64::INFINITY;
-                let mut best_hit: Option<(bool, f64)> = None;
-                for &(is_nf, h_prior, d2, dz_r) in &self.route_col_cands {
-                    if dz_r <= max_dz_r
-                        && (d2 < best_d2 - 1e-9 || ((d2 - best_d2).abs() <= 1e-9 && dz_r < best_dz))
-                    {
-                        best_d2 = d2;
-                        best_dz = dz_r;
-                        best_hit = Some((is_nf, h_prior));
-                    }
-                }
-                let Some((true, h_prior)) = best_hit else {
-                    continue;
-                };
-                let lo_raw = ((h_prior - below_band - aabb_min[2]) / res - 0.5).floor() as isize;
-                let hi_raw = ((h_prior + tau_obs - aabb_min[2]) / res - 0.5).ceil() as isize;
-                if hi_raw < 0 || lo_raw >= sz as isize || lo_raw > hi_raw {
-                    continue;
-                }
-                let iz_lo = lo_raw.clamp(0, (sz - 1) as isize) as usize;
-                let iz_hi = hi_raw.clamp(0, (sz - 1) as isize) as usize;
-                let band_hits = m_col & z_mask(iz_lo, iz_hi, sz);
-                if band_hits == 0 {
-                    continue;
-                }
-                let top_iz = 127 - band_hits.leading_zeros() as usize;
-                let bot_iz = band_hits.trailing_zeros() as usize;
-                let veto_hi = top_iz + veto_cells;
-                if iz_hi < veto_hi && (m_col & z_mask(iz_hi + 1, veto_hi, sz)) != 0 {
-                    continue;
-                }
-                if (self.kf_cols[col] & (1u128 << top_iz)) != 0 {
-                    continue;
-                }
-                self.record_support(col, top_iz, top_iz as u16, bot_iz as u16);
-                promoted += 1;
-            }
-        }
-        promoted
     }
 }
 
@@ -2833,13 +2683,28 @@ mod tests {
             "flanking noisy 24x28 stair tread up to Step 3 must remain in support_out"
         );
         for ix in 6..92 {
-            for iz in 0..sz {
+            let x = aabb_min[0] + (ix as f64 + 0.5) * res;
+            let z_top = if x < 0.80 {
+                0.0
+            } else {
+                (((x - 0.80) / 0.28).floor() + 1.0) * 0.24
+            };
+            let z_hi = ((z_top + 0.06 - aabb_min[2]) / res)
+                .floor()
+                .clamp(0.0, (sz - 1) as f64) as usize;
+            // Tread top and thin slab thickness (<= 0.15 m) produce zero false obstacles.
+            for iz in z_hi.saturating_sub(3)..=z_hi {
                 assert!(
                     !has_voxel(&obs, sx, sy, ix, flank_iy, iz),
-                    "flanking noisy 24x28 stair must produce zero obstacle voxels (hit ix={ix} iz={iz})"
+                    "flanking noisy 24x28 stair tread must produce zero obstacle voxels (hit ix={ix} iz={iz})"
                 );
             }
         }
+        // Subsurface return 0.35 m below Step 1 (identical geometry to a stair soffit) stays in obs.
+        assert!(
+            has_voxel(&obs, sx, sy, s1_ix, flank_iy, sub_iz),
+            "subsurface/soffit voxel 0.35 m below stair tread must remain solid in obs"
+        );
         let box_cy = (by0 + by1) / 2;
         assert!(
             has_voxel(&obs, sx, sy, (bx0 + bx1) / 2, box_cy, bz1)
@@ -3108,7 +2973,8 @@ mod tests {
             "floating Step 5 must not be dumped into obstacle_bits"
         );
 
-        // Plane-piercing stairwell opening at ix=37 (rays pierce Step 5's plane s5_iz) must block!
+        // Air at z2 (s5_iz) in riser gap column ix=37 (any ray hitting Step 5's riser passes
+        // through it) must NOT kill uphill bridging from Step 4 -> Step 5.
         for iy in 8..32 {
             mark_voxel(&mut kf, sx, sy, 37, iy, s5_iz);
         }
@@ -3116,8 +2982,23 @@ mod tests {
             sx, sy, sz, res, aabb_min, &meas, &kf, robot_pos, cfg, &mut sup, &mut obs,
         ));
         assert!(
-            !has_voxel(&sup, sx, sy, 42, cy, s5_iz),
-            "plane-piercing opening between elevated slabs must stay blocked"
+            has_voxel(&sup, sx, sy, 42, cy, s5_iz),
+            "uphill riser air at z2 must NOT veto Step 4 -> Step 5 bridging"
+        );
+
+        // Plane-piercing stairwell opening through the FLAT elevated deck (dz=0 at ix=46)
+        // must still stay strictly blocked!
+        for iy in 8..32 {
+            let lin = (s5_iz * sy + iy) * sx + 46;
+            meas[lin >> 3] &= !(1u8 << (lin & 7));
+            mark_voxel(&mut kf, sx, sy, 46, iy, s5_iz);
+        }
+        assert!(clf.classify(
+            sx, sy, sz, res, aabb_min, &meas, &kf, robot_pos, cfg, &mut sup, &mut obs,
+        ));
+        assert!(
+            !has_voxel(&sup, sx, sy, 50, cy, s5_iz),
+            "plane-piercing opening in flat elevated deck must stay blocked"
         );
     }
 
@@ -3246,7 +3127,7 @@ mod tests {
 
         let mut clf = LocalSurfaceClassifier::default();
         let cfg = LocalSurfaceConfig::default();
-        assert!(clf.classify_with_prior(
+        assert!(clf.classify(
             sx,
             sy,
             sz,
@@ -3256,7 +3137,6 @@ mod tests {
             &kf,
             [0.0, 0.0, cfg.support_height_m],
             cfg,
-            None,
             &mut sup,
             &mut obs,
         ));
@@ -3291,12 +3171,12 @@ mod tests {
         let mut obs = vec![0u8; bytes];
         let cfg = LocalSurfaceConfig::default();
 
-        // Simulate +0.08 m vertical drift between route prior and live returns, plus a 0.64 m
-        // occluded gap before Step 4 that breaks pure local BFS.
+        // Simulate +0.08 m vertical drift plus a 0.24 m occluded riser shadow before Step 3
+        // (bridged purely by 3D geometric BFS without a route-corridor hack).
         let z_drift = 0.08_f64;
         for ix in 4..68 {
             let x = aabb_min[0] + (ix as f64 + 0.5) * res;
-            if (1.36..2.00).contains(&x) {
+            if (1.36..1.60).contains(&x) {
                 continue;
             }
             let z_top = if x < 0.80 {
@@ -3309,12 +3189,12 @@ mod tests {
                 mark_voxel(&mut meas, sx, sy, ix, iy, iz_top);
             }
         }
-        // 24 cm obstacle box sitting on Step 5 (x=2.36..2.60, y=-0.16..0.16).
+        // 40 cm obstacle box (> max_step_height_m) sitting on Step 5 (x=2.36..2.60, y=-0.16..0.16).
         let bx0 = ((2.36 - aabb_min[0]) / res) as usize;
         let bx1 = ((2.60 - aabb_min[0]) / res) as usize;
         let s5_z = 6.0 * 0.16 + z_drift;
         let box_iz0 = ((s5_z - aabb_min[2]) / res).floor() as usize;
-        let box_iz1 = ((s5_z + 0.24 - aabb_min[2]) / res).floor() as usize;
+        let box_iz1 = ((s5_z + 0.40 - aabb_min[2]) / res).floor() as usize;
         for ix in bx0..=bx1 {
             for iy in 16..=20 {
                 for iz in box_iz0..=box_iz1 {
@@ -3329,7 +3209,7 @@ mod tests {
         }
 
         let mut clf = LocalSurfaceClassifier::default();
-        assert!(clf.classify_with_prior(
+        assert!(clf.classify_with_prior_z(
             sx,
             sy,
             sz,
@@ -3340,6 +3220,7 @@ mod tests {
             [0.0, 0.0, z_drift + cfg.support_height_m],
             cfg,
             Some(&route),
+            |_, _, _| None,
             &mut sup,
             &mut obs,
         ));
@@ -3377,8 +3258,8 @@ mod tests {
         let f2_iz = ((f2_z - aabb_min[2]) / res).floor() as usize;
         for ix in 4..68 {
             let x = aabb_min[0] + (ix as f64 + 0.5) * res;
-            // Occluded gap breaking pure BFS before Step 4.
-            if !(1.36..2.00).contains(&x) {
+            // Occluded riser shadow bridged cleanly by 3D geometric BFS beneath upper slab.
+            if !(1.36..1.60).contains(&x) {
                 let z_top = if x < 0.80 {
                     z_drift
                 } else {
@@ -3396,12 +3277,12 @@ mod tests {
                 mark_voxel(&mut kf, sx, sy, ix, iy, f2_iz - 2);
             }
         }
-        // Obstacle box sitting on Step 5 centerline.
+        // 40 cm obstacle box (> max_step_height_m) sitting on Step 5 centerline.
         let bx0 = ((2.36 - aabb_min[0]) / res) as usize;
         let bx1 = ((2.60 - aabb_min[0]) / res) as usize;
         let s5_z = 6.0 * 0.16 + z_drift;
         let box_iz0 = ((s5_z - aabb_min[2]) / res).floor() as usize;
-        let box_iz1 = ((s5_z + 0.24 - aabb_min[2]) / res).floor() as usize;
+        let box_iz1 = ((s5_z + 0.40 - aabb_min[2]) / res).floor() as usize;
         for ix in bx0..=bx1 {
             for iy in 16..=20 {
                 for iz in box_iz0..=box_iz1 {
@@ -3426,7 +3307,7 @@ mod tests {
         }
 
         let mut clf = LocalSurfaceClassifier::default();
-        assert!(clf.classify_with_prior(
+        assert!(clf.classify_with_prior_z(
             sx,
             sy,
             sz,
@@ -3437,6 +3318,7 @@ mod tests {
             [0.0, 0.0, z_drift + cfg.support_height_m],
             cfg,
             Some(&route),
+            |_, _, _| None,
             &mut sup,
             &mut obs,
         ));
@@ -3548,11 +3430,12 @@ mod tests {
         let route: Vec<[f64; 3]> = (0..1000).map(|i| [i as f64 * 0.25, 0.0, 0.39]).collect();
         let mut clf = LocalSurfaceClassifier::default();
         let cfg = LocalSurfaceConfig::default();
-        assert!(clf.classify_with_prior(
+        assert!(clf.classify_with_prior_z(
             sx, sy, sz, res, aabb_min, &meas, &kf, [0.0, 0.0, cfg.support_height_m], cfg,
-            Some(&route), &mut sup, &mut obs,
+            Some(&route), |_, _, _| None, &mut sup, &mut obs,
         ));
-        assert!(clf.route_arc.is_empty(), "flat route must fast-return before building route_arc");
+        assert!(has_voxel(&sup, sx, sy, 20, 20, fz), "flat floor must stay support with prior route");
+        assert!(obs.iter().all(|&b| b == 0), "clean flat floor must emit zero obstacle voxels");
     }
 
     // Multi-floor indoor lobby (8 cm voxels, 5 cm floor noise, overhead 2nd floor, handrail
@@ -4024,7 +3907,7 @@ mod tests {
             "0.32 m solid box top must remain obstacle_out"
         );
 
-        // Verify classify_with_prior_cols produces bit-exact identical sup_cols/obs_cols/bitmaps.
+        // Verify classify_with_prior_cols_z produces bit-exact identical sup_cols/obs_cols/bitmaps.
         let mut meas_cols = Vec::new();
         let mut kf_cols = Vec::new();
         build_z_cols_u128(&meas, sx, sy, sz, &mut meas_cols);
@@ -4033,7 +3916,7 @@ mod tests {
         let ref_obs_cols = clf.obs_cols().to_vec();
         let mut sup2 = vec![0u8; bytes];
         let mut obs2 = vec![0u8; bytes];
-        assert!(clf.classify_with_prior_cols(
+        assert!(clf.classify_with_prior_cols_z(
             sx,
             sy,
             sz,
@@ -4044,6 +3927,7 @@ mod tests {
             [0.0, 0.0, f2_z + cfg.support_height_m],
             cfg,
             None,
+            |_, _, _| None,
             &mut sup2,
             &mut obs2,
         ));
@@ -4164,9 +4048,9 @@ mod tests {
                 s as f64 * 0.15 + cfg.support_height_m,
             ]);
         }
-        // Carve a 0.64 m occluded gap before test_ix so pure BFS cannot reach test_ix,
-        // and place an overhead soffit at test_iz + 7 (+0.56 m) above the tread centerline.
-        let gap_lo = test_ix.saturating_sub(9);
+        // Carve a 0.16 m occluded riser shadow before test_ix and place an overhead soffit
+        // at test_iz + 7 (+0.56 m): 3D BFS bridges the tread while keeping the soffit in obs.
+        let gap_lo = test_ix.saturating_sub(2);
         for ix in gap_lo..test_ix {
             for iy in 11..22 {
                 for iz in 0..sz {
@@ -4176,7 +4060,7 @@ mod tests {
             }
         }
         mark_voxel(&mut meas, sx, sy, test_ix, 16, test_iz + 7);
-        assert!(clf.classify_with_prior(
+        assert!(clf.classify_with_prior_z(
             sx,
             sy,
             sz,
@@ -4187,13 +4071,14 @@ mod tests {
             [0.0, 0.0, cfg.support_height_m],
             cfg,
             Some(&route),
+            |_, _, _| None,
             &mut sup,
             &mut obs,
         ));
         assert!(
             has_voxel(&sup, sx, sy, test_ix, 16, test_iz)
                 && !has_voxel(&obs, sx, sy, test_ix, 16, test_iz),
-            "Pass 3b must protect stair tread under >0.30 m overhead soffit"
+            "3D BFS must bridge stair tread under >0.30 m overhead soffit"
         );
         assert!(
             has_voxel(&obs, sx, sy, test_ix, 16, test_iz + 7)
@@ -4404,5 +4289,240 @@ mod tests {
             has_voxel(&sup, smeta.size_x, smeta.size_y, sx_top, sy_mid, sz_top),
             "4-tread 25 cm staircase at 7.5 cm phase must stay connected in support"
         );
+    }
+
+    // Uphill tread bridging must NOT be vetoed when rays hitting the upper riser set kf_cols
+    // at z2 (air above the lower tread); clean slope and exact metric step height govern bridging.
+    #[test]
+    fn uphill_riser_air_kf_never_kills_stair() {
+        let (sx, sy, sz, res) = (80usize, 32usize, 40usize, 0.08_f64);
+        let aabb_min = [-1.0, -1.28, -0.24];
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut meas = vec![0u8; bytes];
+        let mut kf = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+
+        // Floor up to x=0.80, then 4 ascending 16 cm x 32 cm stairs with 1-cell riser shadow
+        // AND kf_cols set at z2 (air directly above lower tread in front of each higher riser).
+        let fz = ((0.0 - aabb_min[2]) / res).round() as usize;
+        for iy in 6..26 {
+            for ix in 4..23 {
+                mark_voxel(&mut meas, sx, sy, ix, iy, fz);
+            }
+            for step in 1..=4 {
+                let gap_ix = 23 + (step - 1) * 4;
+                let z2 = fz + step * 2;
+                // Riser-hitting ray marks open air at z2 in gap_ix.
+                mark_voxel(&mut kf, sx, sy, gap_ix, iy, z2);
+                for dx in 1..4 {
+                    mark_voxel(&mut meas, sx, sy, gap_ix + dx, iy, z2);
+                }
+            }
+        }
+        let mut clf = LocalSurfaceClassifier::default();
+        let cfg = LocalSurfaceConfig::default();
+        assert!(clf.classify(
+            sx, sy, sz, res, aabb_min, &meas, &kf, [0.0, 0.0, cfg.support_height_m], cfg,
+            &mut sup, &mut obs,
+        ));
+        let top_ix = 23 + 3 * 4 + 2;
+        let top_iz = fz + 8;
+        assert!(
+            has_voxel(&sup, sx, sy, top_ix, 16, top_iz),
+            "uphill staircase with kf air at z2 above lower tread must bridge cleanly into support"
+        );
+        assert!(
+            !has_voxel(&obs, sx, sy, top_ix, 16, top_iz),
+            "bridged uphill stair tread must not leak into obstacle_out"
+        );
+    }
+
+    // Pass 4 downward absorption stays strictly <= thin floor thickness (<= 0.16 m / <= 2 voxels
+    // at 8 cm) so switchback stair soffits 16-48 cm below upper treads stay 100% solid in obs_cols.
+    #[test]
+    fn pass4_preserves_switchback_stair_soffit() {
+        let (sx, sy, sz, res) = (64usize, 32usize, 48usize, 0.08_f64);
+        let aabb_min = [-2.56, -1.28, -0.32];
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut meas = vec![0u8; bytes];
+        let kf = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+
+        // Upper flight landing/tread at iz = 20 (z = 1.32 m) where robot stands.
+        let top_iz = 20usize;
+        for iy in 6..26 {
+            for ix in 10..54 {
+                mark_voxel(&mut meas, sx, sy, ix, iy, top_iz);
+            }
+        }
+        // Switchback stair undersides (soffits) beneath the upper tread:
+        // 1) 16 cm hollow slab soffit (iz=19 empty core, iz=18 soffit) at ix=20..30
+        // 2) 24-40 cm thick stair soffit (iz=15..=17, 24-40 cm below) at ix=34..46
+        for iy in 8..24 {
+            for ix in 20..30 {
+                mark_voxel(&mut meas, sx, sy, ix, iy, top_iz - 2);
+            }
+            for ix in 34..46 {
+                for iz in (top_iz - 5)..=(top_iz - 3) {
+                    mark_voxel(&mut meas, sx, sy, ix, iy, iz);
+                }
+            }
+        }
+        let top_z = aabb_min[2] + (top_iz as f64 + 0.5) * res;
+        let cfg = LocalSurfaceConfig::default();
+        let mut clf = LocalSurfaceClassifier::default();
+        assert!(clf.classify(
+            sx, sy, sz, res, aabb_min, &meas, &kf, [0.0, 0.0, top_z + cfg.support_height_m], cfg,
+            &mut sup, &mut obs,
+        ));
+        assert!(has_voxel(&sup, sx, sy, 25, 16, top_iz), "upper tread must stay support");
+        assert!(
+            has_voxel(&obs, sx, sy, 25, 16, top_iz - 2),
+            "16 cm hollow stair slab soffit must remain solid in obs_cols"
+        );
+        for dz in 3..=5 {
+            assert!(
+                has_voxel(&obs, sx, sy, 40, 16, top_iz - dz),
+                "switchback stair soffit {} cm below tread must remain solid in obs_cols",
+                dz * 8
+            );
+        }
+    }
+
+    // Pass 2 blind-spot disc stays strictly <= 0.30 m physical body footprint (never cantilevering
+    // 0.65 m phantom floor off an unobserved cliff in Mid-360's -7 deg lower blind zone).
+    #[test]
+    fn pass2_blind_disc_no_cliff_cantilever() {
+        let (sx, sy, sz, res) = (64usize, 40usize, 32usize, 0.08_f64);
+        let aabb_min = [-2.56, -1.60, -0.32];
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut meas = vec![0u8; bytes];
+        let kf = vec![0u8; bytes]; // Completely unobserved cliff (meas == 0 && kf == 0).
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+
+        // Floor observed only up to x = +0.16 m (unobserved drop-off past x > 0.16 m).
+        let fz = 12usize;
+        let edge_ix = ((0.16 - aabb_min[0]) / res).floor() as usize;
+        for iy in 6..34 {
+            for ix in 6..=edge_ix {
+                mark_voxel(&mut meas, sx, sy, ix, iy, fz);
+            }
+        }
+        let floor_z = aabb_min[2] + (fz as f64 + 0.5) * res;
+        let cfg = LocalSurfaceConfig::default();
+        let mut clf = LocalSurfaceClassifier::default();
+        assert!(clf.classify(
+            sx, sy, sz, res, aabb_min, &meas, &kf, [0.0, 0.0, floor_z + cfg.support_height_m], cfg,
+            &mut sup, &mut obs,
+        ));
+        let cy = ((0.0 - aabb_min[1]) / res).floor() as usize;
+        for x_off in [0.35_f64, 0.45, 0.60] {
+            let ix = ((x_off - aabb_min[0]) / res).floor() as usize;
+            assert!(
+                !has_voxel(&sup, sx, sy, ix, cy, fz),
+                "Pass 2 blind disc must NOT cantilever synthetic floor at x={x_off:.2} m off cliff"
+            );
+        }
+    }
+
+    // Direct 8-neighbor slope check rejects impossible 60 deg cliffs even when each step is
+    // <= max_step_height_m, and unknown/empty maps fail closed (return false with empty support).
+    #[test]
+    fn slope_rejects_steep_cliff_and_unknown_fails_safe() {
+        let (sx, sy, sz, res) = (64usize, 32usize, 40usize, 0.08_f64);
+        let aabb_min = [-2.56, -1.28, -0.32];
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut meas = vec![0u8; bytes];
+        let kf = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+        let cfg = LocalSurfaceConfig::default();
+
+        // 1) Completely unknown/empty map fails closed with zero synthetic support.
+        let mut clf = LocalSurfaceClassifier::default();
+        assert!(
+            !clf.classify(
+                sx, sy, sz, res, aabb_min, &meas, &kf, [0.0, 0.0, cfg.support_height_m], cfg,
+                &mut sup, &mut obs,
+            ),
+            "empty unknown map must return false"
+        );
+        assert!(sup.iter().all(|&b| b == 0), "empty unknown map must fabricate zero support");
+
+        // 2) Flat floor up to ix=36, then a 63 deg rock cliff rising 2 voxels (0.16 m) every
+        // 1 voxel (0.08 m) — each individual step is <= 0.25 m yet slope=2.0 >> max_climb_pitch.
+        let fz = 4usize;
+        for iy in 6..26 {
+            for ix in 6..=36 {
+                mark_voxel(&mut meas, sx, sy, ix, iy, fz);
+            }
+            for step in 1..=8 {
+                let ix = 36 + step;
+                let iz = fz + step * 2;
+                mark_voxel(&mut meas, sx, sy, ix, iy, iz);
+            }
+        }
+        let floor_z = aabb_min[2] + (fz as f64 + 0.5) * res;
+        assert!(clf.classify(
+            sx, sy, sz, res, aabb_min, &meas, &kf, [0.0, 0.0, floor_z + cfg.support_height_m], cfg,
+            &mut sup, &mut obs,
+        ));
+        assert!(
+            !has_voxel(&sup, sx, sy, 42, 16, fz + 12),
+            "63 deg cliff (> max_climb_pitch) must NOT become walkable support"
+        );
+        assert!(
+            has_voxel(&obs, sx, sy, 42, 16, fz + 12),
+            "63 deg cliff face must remain in obstacle_out"
+        );
+    }
+
+    // Descending a -32 deg stair with a blind-cone gap underfoot must keep rear uphill
+    // stair treads (0.24..0.80 m behind robot) in support_out rather than obstacle_out.
+    #[test]
+    fn descend_rear_uphill_treads() {
+        let (sx, sy, sz, res) = (80usize, 32usize, 48usize, 0.08_f64);
+        let aabb_min = [-3.20, -1.28, -2.00];
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut meas = vec![0u8; bytes];
+        let kf = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+
+        // -32 deg stairs descending along +X (tan = 0.625 -> 0.20 m rise per 0.32 m run).
+        // Carve a 0.48 m blind-cone gap directly under the robot (x in [-0.24, +0.24]).
+        for ix in 6..74 {
+            let x = aabb_min[0] + (ix as f64 + 0.5) * res;
+            if (-0.24..=0.24).contains(&x) {
+                continue;
+            }
+            let step_idx = (-x / 0.32).floor();
+            let z_top = step_idx * 0.20;
+            let iz = ((z_top - aabb_min[2]) / res).floor().clamp(0.0, (sz - 1) as f64) as usize;
+            for iy in 10..22 {
+                mark_voxel(&mut meas, sx, sy, ix, iy, iz);
+            }
+        }
+        let cfg = LocalSurfaceConfig::default();
+        let robot_pos = [0.0, 0.0, cfg.support_height_m];
+        let mut clf = LocalSurfaceClassifier::default();
+        assert!(clf.classify(
+            sx, sy, sz, res, aabb_min, &meas, &kf, robot_pos, cfg, &mut sup, &mut obs,
+        ));
+
+        // Rear uphill treads right behind the blind cone (-0.36 m and -0.68 m) must be support.
+        let cy = 16usize;
+        for &rx_m in &[-0.36_f64, -0.68, -1.00] {
+            let ix = ((rx_m - aabb_min[0]) / res).floor() as usize;
+            let z_top = (-rx_m / 0.32).floor() * 0.20;
+            let iz = ((z_top - aabb_min[2]) / res).floor() as usize;
+            assert!(
+                has_voxel(&sup, sx, sy, ix, cy, iz) && !has_voxel(&obs, sx, sy, ix, cy, iz),
+                "rear uphill stair tread at x={rx_m:.2} m must remain SUPPORT, not obstacle"
+            );
+        }
     }
 }

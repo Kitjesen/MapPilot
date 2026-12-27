@@ -107,6 +107,15 @@ opt-level = 0
 [profile.test.package.lingtu_nav_core]
 opt-level = 2
 
+[profile.test.package.lingtu_nav_geom]
+opt-level = 2
+
+[profile.test.package.lingtu_nav_local]
+opt-level = 2
+
+[profile.test.package.lingtu_nav_ctrl]
+opt-level = 2
+
 [profile.test.package.lingtu_mls_core]
 opt-level = 2
 

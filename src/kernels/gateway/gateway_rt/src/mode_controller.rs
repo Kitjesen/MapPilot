@@ -1044,18 +1044,14 @@ impl RuntimeModeController {
             }
             let dir = state.config.maps_dir.join(name);
             let pcd = dir.join("map.pcd");
-            if !dir.is_dir() && !pcd.is_file() {
+            if !pcd.is_file() {
                 return Err(ModeSwitchError::new(
                     StatusCode::NOT_FOUND,
                     "map_not_found",
                     format!("Map '{name}' not found under {}", state.config.maps_dir.display()),
                 ));
             }
-            resolved_map_path = if pcd.is_file() {
-                pcd.to_string_lossy().into_owned()
-            } else {
-                dir.to_string_lossy().into_owned()
-            };
+            resolved_map_path = pcd.to_string_lossy().into_owned();
         }
 
         // Motion-safety gates: block before mutating any runtime state.
@@ -1215,6 +1211,8 @@ impl RuntimeModeController {
                     tel.nav.teleop_local_planner = effective_avoid;
                     tel.nav.map_id = map_name.clone().unwrap_or_default();
                     tel.map_runtime.active_map_id = map_name.clone();
+                    tel.safety.speed_scale = 1.0;
+                    tel.teleop.authority_epoch = tel.teleop.authority_epoch.wrapping_add(1);
                     if spec.name == "explore" {
                         tel.exploration.route =
                             if map_name.is_some() { "map" } else { "live" }.to_owned();
@@ -1390,17 +1388,6 @@ impl RuntimeModeController {
                     }
                 }
             }
-            let _ = backend.send_operator_sample(
-                "gateway-mode-stop",
-                1,
-                1,
-                0.0,
-                0.0,
-                0.0,
-                false,
-                false,
-                100,
-            );
             let outcome =
                 backend.send_nav_simple(enums::NavigationCommandKind::STOP, "", &reason_owned)?;
             if !outcome.accepted {
@@ -1418,6 +1405,7 @@ impl RuntimeModeController {
         .map_err(|e| format!("stop task panicked: {e}"))??;
 
         let mut tel = state.telemetry.write();
+        tel.teleop.authority_epoch = tel.teleop.authority_epoch.wrapping_add(1);
         tel.teleop.last_vx = 0.0;
         tel.teleop.last_vy = 0.0;
         tel.teleop.last_wz = 0.0;
@@ -1651,7 +1639,7 @@ impl RuntimeModeController {
         cause: &str,
     ) -> Result<(), String> {
         let reason = format!("mode_switch_fallback: {cause}");
-        self.confirm_stationary_stop(state, &reason, false).await?;
+        self.confirm_stationary_stop(state, &reason, true).await?;
         let spec = &self.specs[DEFAULT_MODE];
         let control_mode = control_mode_enum(spec.control_mode.as_str());
         let teleop_avoid = spec.teleop_local_planner;
@@ -1703,6 +1691,8 @@ impl RuntimeModeController {
             tel.nav.teleop_local_planner = true;
             tel.nav.map_id.clear();
             tel.map_runtime.active_map_id = None;
+            tel.safety.speed_scale = 1.0;
+            tel.teleop.authority_epoch = tel.teleop.authority_epoch.wrapping_add(1);
         }
         Ok(())
     }
@@ -1728,6 +1718,47 @@ mod tests {
         assert_eq!(mock.recorded_nav_commands().len(), 1);
         assert!(mock.recorded_map_activations().is_empty());
         assert!(mock.recorded_slam_actions().is_empty());
+    }
+
+    // Empty map directory missing map.pcd must be rejected with 404 map_not_found,
+    // and standby fallback must succeed when driver is disconnected.
+    #[tokio::test]
+    async fn map_pcd_required_and_disconnected_fallback() {
+        let dir = std::env::temp_dir().join(format!("lt_mc_pcd_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(dir.join("empty_map")).unwrap();
+
+        let mock = OfflineMockBackend::new();
+        mock.set_stop_confirmed(true);
+        let cfg = GatewayConfig {
+            maps_dir: dir.clone(),
+            ..GatewayConfig::default()
+        };
+        let state = GatewayState::new(cfg, mock.clone());
+        let err = state
+            .mode_controller
+            .switch(
+                &state,
+                serde_json::from_value(json!({"mode": "nav", "map_name": "empty_map"})).unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
+        assert_eq!(err.code, "map_not_found");
+
+        mock.set_stop_confirmed(false);
+        {
+            let mut tel = state.telemetry.write();
+            tel.safety.driver_connected = false;
+            tel.safety.motors_enabled = false;
+            tel.safety.updated_at = Some(Instant::now());
+        }
+        state
+            .mode_controller
+            .fallback_to_safe_teleop_avoid(&state, "injected")
+            .await
+            .expect("disconnected driver must not block standby fallback");
+        assert_eq!(state.mode_controller.current_status().mode, DEFAULT_MODE);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // Web sends `teleop_avoid` while mapping; toggling avoidance must update navd only

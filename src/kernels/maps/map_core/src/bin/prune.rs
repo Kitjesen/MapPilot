@@ -56,6 +56,7 @@ where
         remove_vertical_glass: false,
         collect_kept_xyz: false,
         skip_clean_pcd_write: false,
+        skip_removed_and_backup_write: false,
     };
 
     let mut i = 0usize;

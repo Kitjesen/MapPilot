@@ -33,15 +33,25 @@ impl<'a> MetricStep<'a> {
     }
 
     #[inline(always)]
-    pub(crate) fn from_flag(surface_z: &'a [f32], limit: f32, check_flat: bool) -> Option<Self> {
+    pub(crate) fn from_flag(
+        surface_z: &'a [f32],
+        limit: f32,
+        check_flat: bool,
+        resolution: f64,
+    ) -> Option<Self> {
         if limit <= 0.0 || surface_z.is_empty() {
             return None;
         }
+        let res = if resolution.is_finite() && resolution > 1e-4 {
+            resolution as f32
+        } else {
+            0.20
+        };
         Some(Self {
             surface_z,
             limit,
             check_flat,
-            resolution: 0.20,
+            resolution: res,
         })
     }
 
@@ -462,17 +472,6 @@ impl AdjacencySpec {
             rise_entries,
             stencils,
         }
-    }
-
-    #[allow(dead_code)]
-    #[inline]
-    pub(crate) fn max_rise_reach(&self) -> i32 {
-        self.rise_columns
-            .iter()
-            .map(|c| c.dx.abs().max(c.dy.abs()))
-            .max()
-            .unwrap_or(0)
-            .max(1)
     }
 
     #[inline]
@@ -1165,5 +1164,42 @@ mod tests {
         let csr = build_adjacency_with_columns_metric(&cells, &columns, config, metric);
         assert!(csr.has_edge(0, 1), "0.20 m straddling dz=2 step must connect");
         assert!(!csr.has_edge(1, 2), "0.405 m curb across dz=2 must remain blocked");
+    }
+
+    // `MetricStep::from_flag` (used on `.nav/` cache reload) must preserve actual map
+    // resolution instead of hardcoding 0.20 m.
+    #[test]
+    fn metric_from_flag_keeps_resolution() {
+        let cells = vec![
+            SurfaceCell::new(0, 0, 0),
+            SurfaceCell::new(0, 1, 1),
+            SurfaceCell::new(1, 0, 1),
+            SurfaceCell::new(1, 1, 2),
+        ];
+        let surface_z = [0.00_f32, 0.14, 0.14, 0.27];
+        let columns = ColumnGrid::from_sorted_indexed(&cells);
+        let config = GraphConfig {
+            max_link_cells: 2,
+            max_step_cells: 2,
+            max_slope: 0.80,
+            horizontal_hop_cells: 2,
+            ..GraphConfig::default()
+        };
+        // At 0.10 m resolution, diag 1-cell run = max(0.1414, 0.28) = 0.28 -> max dz = 0.244 < 0.27.
+        let m10 = MetricStep::from_flag(&surface_z, 0.28, false, 0.10);
+        assert_eq!(m10.unwrap().resolution, 0.10);
+        let csr10 = build_adjacency_with_columns_metric(&cells, &columns, config, m10);
+        assert!(
+            !csr10.has_edge(0, 3),
+            "0.27 m rise over 0.14 m diag (0.10 m map) must be rejected by max_slope=0.80"
+        );
+        // At 0.25 m resolution, diag 1-cell run = 0.3536 -> max dz = 0.303 >= 0.27.
+        let m25 = MetricStep::from_flag(&surface_z, 0.28, false, 0.25);
+        assert_eq!(m25.unwrap().resolution, 0.25);
+        let csr25 = build_adjacency_with_columns_metric(&cells, &columns, config, m25);
+        assert!(
+            csr25.has_edge(0, 3),
+            "0.27 m rise over 0.35 m diag (0.25 m map) must pass max_slope=0.80"
+        );
     }
 }

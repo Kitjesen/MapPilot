@@ -178,6 +178,7 @@ fn make_rollout_ctx<'a>(
         on_slope: false,
         ref_blocked_ahead: false,
         reverse_yield: false,
+        static_backout: false,
         threat_hits_pos: false,
         start_esdf,
         departure_floor: (start_esdf - 0.04).max(0.15),
@@ -189,8 +190,6 @@ fn make_rollout_ctx<'a>(
         crit_margin: 0.10,
         inv_crit: 10.0,
         esdf_soft_scale: 1.0,
-        cvar_w: 0.0,
-        wasserstein_eps: 0.15,
         cross_w: 4.2,
         inv_two_acc: 1.0 / 2.4,
         end_goal_s_thr: ctrl.ref_total_s - 0.35,
@@ -199,11 +198,9 @@ fn make_rollout_ctx<'a>(
         flat_z_slice: None,
         flat_occ_plane: None,
         flat_occ_z: None,
+        lat_slip_vy: 0.0,
         actuator: ActuatorModel::quadruped_default(),
-        act_gain_vx: 1.0,
-        act_gain_wz: 1.0,
-        act_bias_vy: 0.0,
-        act_bias_vref: 0.50,
+        act: ActuatorFast::from_model(ActuatorModel::quadruped_default()),
         grid: view,
         esdf,
     }
@@ -1072,7 +1069,6 @@ fn nan_config_sanitized() {
         height_tolerance_m: f64::NAN,
         esdf_margin_m: f64::NAN,
         temperature: f64::NAN,
-        cvar_risk_weight: f64::NAN,
         loc_uncertainty_m: f64::NAN,
         rect_half_extents: Some([f64::NAN, f64::INFINITY]),
         support_height_m: f64::NAN,
@@ -1555,9 +1551,10 @@ fn steep_stair_caps_speed_and_avoids_broadside() {
     }
 }
 
-// Statically blocked 1.35 m steep narrow stair executes controlled axial retreat instead of spinning.
+// Statically blocked 1.35 m steep narrow stair stops cleanly without broadside spinning
+// or unrequested blind stair reversal (dynamic stair actors still retreat via run_dynamic_yield).
 #[test]
-fn blocked_narrow_stair_retreats_axially() {
+fn blocked_narrow_stair_stops_without_spin() {
     let slope = 30.0_f32.to_radians().tan();
     let mut pts = Vec::new();
     push_sloped_box(&mut pts, -0.8, 2.0, 0.65, 0.70, slope, -0.05, 0.60);
@@ -1580,10 +1577,10 @@ fn blocked_narrow_stair_retreats_axially() {
     let mut cfg = Mppi3dConfig::default();
     cfg.max_speed_mps = 0.65;
     let mut ctrl = Mppi3dController::new();
-    let mut saw_retreat = false;
+    let mut saw_blocked = false;
     let mut vel = LtNavTwist::default();
     let mut cur_pos = pos;
-    for step in 0..10 {
+    for step in 0..25 {
         match ctrl.step(
             cur_pos,
             0.0,
@@ -1599,17 +1596,22 @@ fn blocked_narrow_stair_retreats_axially() {
         ) {
             Mppi3dStepOutcome::Command { twist, .. } => {
                 assert!(twist.wz.abs() <= 0.25, "must not spin on blocked stair: {twist:?}");
-                if twist.vx < -0.04 {
-                    saw_retreat = true;
-                }
+                assert!(
+                    twist.vx >= -0.02,
+                    "static stair blockage must not trigger blind stair reverse: {twist:?}"
+                );
                 cur_pos[0] += twist.vx * 0.05;
                 cur_pos[2] = 0.45 + cur_pos[0] * slope as f64;
                 vel = twist;
             }
-            other => panic!("expected controlled retreat command on blocked stair, got {other:?}"),
+            Mppi3dStepOutcome::Blocked(_) => {
+                saw_blocked = true;
+                vel = LtNavTwist::default();
+            }
+            Mppi3dStepOutcome::Reached => panic!("cannot reach goal through full-width stair barricade"),
         }
     }
-    assert!(saw_retreat, "blocked narrow stair must trigger controlled axial retreat");
+    assert!(saw_blocked, "statically blocked narrow stair must stop and report Blocked");
 }
 
 // Wide asymmetric low overhang (1.01 m open lane centered at y=+0.98) + full-width high lintel.
@@ -5689,10 +5691,10 @@ fn static_backout_exit_hysteresis() {
     ) {
         Mppi3dStepOutcome::Command { twist, .. } => {
             assert!(
-                !ctrl_fresh.is_static_backing_out() && twist.vx >= -1e-6,
+                !ctrl_fresh.last_static_backing_out && twist.vx >= -1e-6,
                 "fresh entry above cyl_rad+0.06 should turn in place, got vx={:.3} backout={}",
                 twist.vx,
-                ctrl_fresh.is_static_backing_out()
+                ctrl_fresh.last_static_backing_out
             );
         }
         other => panic!("unexpected fresh outcome: {other:?}"),
@@ -5719,10 +5721,10 @@ fn static_backout_exit_hysteresis() {
     ) {
         Mppi3dStepOutcome::Command { twist, .. } => {
             assert!(
-                ctrl_back.is_static_backing_out() && twist.vx < -0.05,
+                ctrl_back.last_static_backing_out && twist.vx < -0.05,
                 "active back-out below cyl_rad+0.14 must keep backing out, got vx={:.3} backout={}",
                 twist.vx,
-                ctrl_back.is_static_backing_out()
+                ctrl_back.last_static_backing_out
             );
         }
         other => panic!("unexpected back-out outcome: {other:?}"),
@@ -5739,12 +5741,13 @@ fn mppi_lateral_and_landing_turn() {
     let (grid, inf, meas, esdf) = build_scene(&pts, pos, 0.0, Vec::new(), 1.0);
     let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
 
-    // 1. Low v_max=0.35 with max_lateral_mps=0.24 keeps pursuit vy zero below 0.19 and
-    //    active lateral motion above 0.19.
+    // 1. Low v_max=0.35 with max_lateral_mps=0.24 keeps pursuit vy zero below lateral clear
+    //    threshold and active lateral motion above it.
     let mut ctrl = Mppi3dController::new();
     let ref_lat = [[0.0, 0.25, 0.45], [2.0, 0.25, 0.45]];
     let (start_s, _) = ctrl.extract_local_reference(pos, &ref_lat, [2.0, 0.25, 0.45]);
-    let seq_small = ctrl.build_pursuit_seed(pos, 1.0, 0.0, start_s, 2.0, 0.35, 0.24, 1.0, false);
+    let vy_clear = lateral_clear_thr(ActuatorModel::quadruped_default());
+    let seq_small = ctrl.build_pursuit_seed(pos, 1.0, 0.0, start_s, 2.0, 0.35, 0.24, vy_clear, 1.0, false);
     assert_eq!(seq_small[0][1], 0.0, "sub-deadband pursuit vy must be zeroed");
 
     // 2. Flat landing 0.40 m before a 26 deg stair facing opposite yaw turns in place rather
@@ -5810,10 +5813,10 @@ fn mppi_backout_hold_and_resume() {
     match ctrl.step(pos, 0.0, init_rev, &ref_wall, [2.5, 0.0, 0.45], None, false, 1.0, &cfg, &view, &esdf) {
         Mppi3dStepOutcome::Command { twist, .. } => {
             assert!(
-                ctrl.is_static_backing_out() && twist.vx < -0.05,
+                ctrl.last_static_backing_out && twist.vx < -0.05,
                 "non-aligning tight back-out must hold, got vx={:.3} backout={}",
                 twist.vx,
-                ctrl.is_static_backing_out()
+                ctrl.last_static_backing_out
             );
         }
         other => panic!("expected back-out hold command, got {other:?}"),
@@ -5854,72 +5857,13 @@ fn mppi_backout_hold_and_resume() {
     assert!(resumed, "near-goal stalled MPPI must resume via clear_opening");
 }
 
-// 4-wide SoA SIMD flat-floor batch rollout must match scalar rollout bit-equivalently
-// (feasibility, cost, arc progress, clearance, lateral bias) on both straight and curved paths.
-#[test]
-fn batch4_matches_scalar_rollout_exact() {
-    let mut pts = Vec::new();
-    push_wall(&mut pts, -0.5, 0.72, 4.5, 0.72);
-    push_wall(&mut pts, -0.5, -0.72, 4.5, -0.72);
-    push_wall(&mut pts, 1.55, -0.15, 1.75, 0.15);
-    let pos = [0.2, 0.0, 0.45];
-    let (grid, inf, meas, esdf) = build_scene(&pts, pos, 0.0, Vec::new(), 0.0);
-    let view = grid.view(ScanBitmaps {
-        inflated: &inf,
-        measured: &meas,
-    });
-    let fp = esdf.flat_plane(pos).expect("flat ESDF plane");
-    let focc = view.flat_occ_plane(pos).expect("flat occ plane");
-    let seqs: [[[f64; 3]; HORIZON_STEPS]; 4] = [
-        [[0.70, 0.0, 0.0]; HORIZON_STEPS],   // straight into pillar (infeasible)
-        [[0.65, 0.15, 0.35]; HORIZON_STEPS], // left dodge
-        [[0.65, -0.15, -0.35]; HORIZON_STEPS], // right dodge
-        [[0.40, 0.0, 0.85]; HORIZON_STEPS],  // sharp turn toward wall
-    ];
-    let paths: [&[[f64; 3]]; 2] = [
-        &[[0.0, 0.0, 0.45], [4.0, 0.0, 0.45]],
-        &[[0.0, 0.0, 0.45], [1.4, 0.0, 0.45], [2.4, 0.35, 0.45], [4.0, 0.35, 0.45]],
-    ];
-    for path in paths {
-        let mut ctrl = Mppi3dController::new();
-        let (start_s, _) = ctrl.extract_local_reference(pos, path, *path.last().unwrap());
-        let start_esdf = esdf.twin_cylinder_distance_m(pos, 0.0, 0.17) as f64;
-        let ctx = RolloutCtx {
-            init_exec_u: [0.4, 0.0, 0.0],
-            inflight_u: [0.4, 0.0, 0.0],
-            cvar_w: 1.2,
-            flat_plane: Some(fp),
-            flat_occ_plane: Some(focc),
-            ..make_rollout_ctx(&ctrl, &view, &esdf, pos, 0.0, start_s, *path.last().unwrap(), start_esdf)
-        };
-        let batch = ctrl.eval_batch4_flat::<false>([&seqs[0], &seqs[1], &seqs[2], &seqs[3]], &ctx, 25.0);
-        for l in 0..4 {
-            let scalar = ctrl.evaluate_rollout_impl::<true, false, false, false>(
-                &seqs[l], &ctx, 25.0,
-            );
-            assert_eq!(batch[l].feasible, scalar.feasible, "lane {l} feasibility mismatch");
-            if scalar.feasible {
-                assert!((batch[l].cost - scalar.cost).abs() < 1e-10, "lane {l} cost diff");
-                assert!((batch[l].end_s - scalar.end_s).abs() < 1e-10, "lane {l} end_s diff");
-                assert!(
-                    (batch[l].min_clearance_m - scalar.min_clearance_m).abs() < 1e-10,
-                    "lane {l} min_clr diff"
-                );
-                assert!(
-                    (batch[l].lateral_bias - scalar.lateral_bias).abs() < 1e-10,
-                    "lane {l} lat_bias diff"
-                );
-            }
-        }
-    }
-}
-
 #[test]
 fn pursuit_seed_pre_shapes_speed_for_sharp_corner() {
     let mut ctrl = Mppi3dController::new();
+    let vy_clear = lateral_clear_thr(ActuatorModel::quadruped_default());
     let straight = [[0.0, 0.0, 0.45], [5.0, 0.0, 0.45]];
     let (s0, _) = ctrl.extract_local_reference([0.5, 0.0, 0.45], &straight, [5.0, 0.0, 0.45]);
-    let seq_straight = ctrl.build_pursuit_seed([0.5, 0.0, 0.45], 1.0, 0.0, s0, 4.5, 0.85, 0.28, 1.15, true);
+    let seq_straight = ctrl.build_pursuit_seed([0.5, 0.0, 0.45], 1.0, 0.0, s0, 4.5, 0.85, 0.28, vy_clear, 1.15, true);
     assert!(
         seq_straight[0][0] >= 0.80,
         "straight pursuit should stay near full cruise, got {:.3}",
@@ -5934,144 +5878,12 @@ fn pursuit_seed_pre_shapes_speed_for_sharp_corner() {
         [1.25, 3.0, 0.45],
     ];
     let (s1, _) = ctrl.extract_local_reference([0.5, 0.0, 0.45], &corner, [1.25, 3.0, 0.45]);
-    let seq_corner = ctrl.build_pursuit_seed([0.5, 0.0, 0.45], 1.0, 0.0, s1, 3.0, 0.85, 0.28, 1.15, true);
+    let seq_corner = ctrl.build_pursuit_seed([0.5, 0.0, 0.45], 1.0, 0.0, s1, 3.0, 0.85, 0.28, vy_clear, 1.15, true);
     assert!(
         seq_corner[0][0] < 0.72,
         "sharp 90-deg corner ahead must pre-shape pursuit speed below 0.72 m/s, got {:.3}",
         seq_corner[0][0]
     );
-}
-
-// 4-wide SoA dynamic batch rollout (with DRA-MPPI lateral fan + inflight delay) must match
-// scalar `evaluate_rollout_impl::<true, true, false, false>` to `< 1e-10`.
-#[test]
-fn batch4_dynamic_matches_scalar_rollout_exact() {
-    let mut pts = Vec::new();
-    push_wall(&mut pts, -0.5, 1.15, 4.5, 1.15);
-    push_wall(&mut pts, -0.5, -1.15, 4.5, -1.15);
-    let pos = [0.2, 0.0, 0.45];
-    let preds = vec![
-        LtScanPrediction {
-            start_x: 1.9,
-            start_y: 0.05,
-            end_x: 0.9,
-            end_y: 0.05,
-            radius: 0.26 + 0.31,
-            min_z: -0.2,
-            max_z: 1.6,
-        },
-        LtScanPrediction {
-            start_x: 1.5,
-            start_y: -0.75,
-            end_x: 1.5,
-            end_y: 0.35,
-            radius: 0.24 + 0.31,
-            min_z: -0.2,
-            max_z: 1.6,
-        },
-    ];
-    let (grid, inf, meas, esdf) = build_scene(&pts, pos, 0.0, preds, 1.0);
-    let view = grid.view(ScanBitmaps {
-        inflated: &inf,
-        measured: &meas,
-    });
-    let fp = esdf.flat_plane(pos).expect("flat ESDF plane");
-    let focc = view.flat_occ_plane(pos).expect("flat occ plane");
-    let path = [[0.0, 0.0, 0.45], [4.0, 0.0, 0.45]];
-    let mut ctrl = Mppi3dController::new();
-    let (start_s, _) = ctrl.extract_local_reference(pos, &path, path[1]);
-    ctrl.prepare_pred_cache(&view, pos, 1.0, 0.0, 0.17, 0.14, 0.0);
-    let start_esdf = esdf.twin_cylinder_distance_m(pos, 0.0, 0.17) as f64;
-    let ctx = RolloutCtx {
-        init_exec_u: [0.55, 0.0, 0.0],
-        inflight_u: [0.65, 0.0, 0.0],
-        delay_frac: 0.40,
-        eff_esdf_margin: 0.20,
-        inv_margin: 5.0,
-        crit_margin: 0.05,
-        inv_crit: 20.0,
-        cvar_w: 0.35,
-        cross_w: 1.4,
-        v_bound_dt: 0.12,
-        flat_plane: Some(fp),
-        flat_occ_plane: Some(focc),
-        ..make_rollout_ctx(&ctrl, &view, &esdf, pos, 0.0, start_s, path[1], start_esdf)
-    };
-    let seqs: [[[f64; 3]; HORIZON_STEPS]; 4] = [
-        [[0.70, 0.0, 0.0]; HORIZON_STEPS],     // straight into oncoming actor (infeasible)
-        [[0.55, 0.22, 0.50]; HORIZON_STEPS],   // left evasive arc
-        [[0.55, -0.22, -0.50]; HORIZON_STEPS], // right evasive arc
-        [[0.25, 0.10, 0.30]; HORIZON_STEPS],   // slow brake + delay feedforward
-    ];
-    let batch = ctrl.eval_batch4_flat::<true>([&seqs[0], &seqs[1], &seqs[2], &seqs[3]], &ctx, 40.0);
-    for l in 0..4 {
-        let scalar = ctrl.evaluate_rollout_impl::<true, true, false, false>(
-            &seqs[l], &ctx, 40.0,
-        );
-        assert_eq!(batch[l].feasible, scalar.feasible, "dyn lane {l} feasibility mismatch");
-        if scalar.feasible {
-            assert!((batch[l].cost - scalar.cost).abs() < 1e-10, "dyn lane {l} cost diff");
-            assert!((batch[l].end_s - scalar.end_s).abs() < 1e-10, "dyn lane {l} end_s diff");
-            assert!((batch[l].min_clearance_m - scalar.min_clearance_m).abs() < 1e-10);
-            assert!((batch[l].lateral_bias - scalar.lateral_bias).abs() < 1e-10);
-        }
-    }
-}
-
-// 4-wide SoA 3D pitched stair rollout must match scalar `<false, false, false, false>` to `< 1e-10`.
-#[test]
-fn batch4_stair_matches_scalar_rollout_exact() {
-    let mut pts = Vec::new();
-    push_wall(&mut pts, -0.5, 0.85, 4.5, 0.85);
-    push_wall(&mut pts, -0.5, -0.85, 4.5, -0.85);
-    let pos = [0.2, 0.0, 0.45];
-    let (grid, inf, meas, esdf) = build_scene(&pts, pos, 0.0, Vec::new(), 0.0);
-    let view = grid.view(ScanBitmaps {
-        inflated: &inf,
-        measured: &meas,
-    });
-    let stair_path = [
-        [0.0, 0.0, 0.45],
-        [1.0, 0.0, 0.80],
-        [2.0, 0.0, 1.15],
-        [3.0, 0.0, 1.50],
-    ];
-    let mut ctrl = Mppi3dController::new();
-    let (start_s, _) = ctrl.extract_local_reference(pos, &stair_path, stair_path[3]);
-    let start_esdf = esdf.twin_cylinder_distance_m(pos, 0.0, 0.17) as f64;
-    let stair_target_s = (start_s + 1.2).min(ctrl.ref_total_s);
-    let ctx = RolloutCtx {
-        init_exec_u: [0.35, 0.0, 0.0],
-        inflight_u: [0.35, 0.0, 0.0],
-        z_ref_offset: 0.02,
-        target_s: stair_target_s,
-        target_pt: ctrl.sample_ref_at_s(stair_target_s),
-        v_max: 0.50,
-        on_slope: true,
-        cvar_w: 0.35,
-        wasserstein_eps: 0.40,
-        cross_w: 5.0,
-        v_bound_dt: 0.08,
-        ..make_rollout_ctx(&ctrl, &view, &esdf, pos, 0.0, start_s, stair_path[3], start_esdf)
-    };
-    let seqs: [[[f64; 3]; HORIZON_STEPS]; 4] = [
-        [[0.45, 0.0, 0.0]; HORIZON_STEPS],
-        [[0.40, 0.05, 0.12]; HORIZON_STEPS],
-        [[0.40, -0.05, -0.12]; HORIZON_STEPS],
-        [[0.35, 0.0, 0.80]; HORIZON_STEPS], // steep yaw on stair (smooth broadside penalty)
-    ];
-    let batch = ctrl.eval_batch4_3d([&seqs[0], &seqs[1], &seqs[2], &seqs[3]], &ctx, 30.0);
-    for l in 0..4 {
-        let scalar = ctrl.evaluate_rollout_impl::<false, false, false, false>(
-            &seqs[l], &ctx, 30.0,
-        );
-        assert_eq!(batch[l].feasible, scalar.feasible, "stair lane {l} feasibility mismatch");
-        if scalar.feasible {
-            assert!((batch[l].cost - scalar.cost).abs() < 1e-10, "stair lane {l} cost diff");
-            assert!((batch[l].end_s - scalar.end_s).abs() < 1e-10, "stair lane {l} end_s diff");
-            assert!((batch[l].min_clearance_m - scalar.min_clearance_m).abs() < 1e-10);
-        }
-    }
 }
 
 // Stale detour_side from a previously passed obstacle must clear immediately when the nearest
@@ -6244,24 +6056,19 @@ fn rect_corner_guard_parity() {
     };
     let seq_straight = [[0.45, 0.0, 0.0]; HORIZON_STEPS];
     let seq_spin = [[0.0, 0.0, 1.2]; HORIZON_STEPS]; // rotates corner into +/-0.255 m walls
-    let seq_arc = [[0.35, 0.0, 0.5]; HORIZON_STEPS];
     let seq_stop = [[0.0, 0.0, 0.0]; HORIZON_STEPS];
-    let batch = ctrl.eval_batch4_flat::<false>(
-        [&seq_straight, &seq_spin, &seq_arc, &seq_stop],
-        &ctx,
-        INFEASIBLE_COST,
+    let straight_eval = ctrl.evaluate_rollout_impl::<true, false, false, false>(
+        &seq_straight, &ctx, INFEASIBLE_COST,
     );
-    for (l, seq) in [&seq_straight, &seq_spin, &seq_arc, &seq_stop].iter().enumerate() {
-        let scalar = ctrl.evaluate_rollout_impl::<true, false, false, false>(
-            seq, &ctx, INFEASIBLE_COST,
-        );
-        assert_eq!(batch[l].feasible, scalar.feasible, "corner lane {l} feasibility mismatch");
-        if scalar.feasible {
-            assert!((batch[l].cost - scalar.cost).abs() < 1e-10, "corner lane {l} cost diff");
-        }
-    }
-    assert!(batch[0].feasible, "straight pass through 0.51 m corridor must stay feasible");
-    assert!(!batch[1].feasible, "in-place rotation must be rejected when rectangular corner hits wall");
+    let spin_eval = ctrl.evaluate_rollout_impl::<true, false, false, false>(
+        &seq_spin, &ctx, INFEASIBLE_COST,
+    );
+    let stop_eval = ctrl.evaluate_rollout_impl::<true, false, false, false>(
+        &seq_stop, &ctx, INFEASIBLE_COST,
+    );
+    assert!(straight_eval.feasible, "straight pass through 0.51 m corridor must stay feasible");
+    assert!(!spin_eval.feasible, "in-place rotation must be rejected when rectangular corner hits wall");
+    assert!(stop_eval.feasible, "stationary rollout must stay feasible");
     let _ = &mut esdf;
 }
 
@@ -6324,19 +6131,18 @@ fn esdf_oob_falls_back_to_scan_occ() {
     };
     let seq_charge = [[1.1, 0.0, 0.0]; HORIZON_STEPS];
     let seq_stop = [[0.0, 0.0, 0.0]; HORIZON_STEPS];
-    let batch = ctrl.eval_batch4_flat::<false>(
-        [&seq_charge, &seq_stop, &seq_charge, &seq_stop],
-        &ctx,
-        INFEASIBLE_COST,
-    );
     let scalar_charge = ctrl.evaluate_rollout_impl::<true, false, false, false>(
         &seq_charge,
         &ctx,
         INFEASIBLE_COST,
     );
-    assert!(!batch[0].feasible, "SIMD rollout must reject wall outside ESDF XY window via ScanGrid");
+    let scalar_stop = ctrl.evaluate_rollout_impl::<true, false, false, false>(
+        &seq_stop,
+        &ctx,
+        INFEASIBLE_COST,
+    );
     assert!(!scalar_charge.feasible, "scalar rollout must reject wall outside ESDF XY window");
-    assert!(batch[1].feasible, "stationary rollout must stay feasible");
+    assert!(scalar_stop.feasible, "stationary rollout must stay feasible");
 }
 
 // A rectangular corner grazing an ESDF 0.0 voxel at t=0 must keep min_d >= 1e-4 so forward motion
@@ -6445,6 +6251,13 @@ fn rect_bumper_parity_and_dyn_mid() {
     ctrl.prepare_pred_cache(&view, pos, c40, -s40, 0.05, 0.15, 0.0);
     assert!(ctrl.pred_cache_len > 0);
     let swing_target_s = (start_s + 1.8).min(ctrl.ref_total_s);
+    let zero_act = ActuatorModel {
+        vx_deadband: 0.0,
+        vy_deadband: 0.0,
+        vy_gain: 1.0,
+        wz_deadband: 0.0,
+        tau_s: 0.0,
+    };
     let ctx = RolloutCtx {
         target_s: swing_target_s,
         target_pt: ctrl.sample_ref_at_s(swing_target_s),
@@ -6461,38 +6274,37 @@ fn rect_bumper_parity_and_dyn_mid() {
         inv_margin: 5.0,
         crit_margin: 0.08,
         inv_crit: 12.5,
-        wasserstein_eps: 0.10,
         cross_w: 4.0,
         inv_two_acc: 0.4,
         end_goal_s_thr: 2.6,
         v_bound_dt: 0.14,
         flat_plane: Some(fp),
         flat_occ_plane: Some(focc),
-        actuator: ActuatorModel {
-            vx_deadband: 0.0,
-            vy_deadband: 0.0,
-            vy_gain: 1.0,
-            wz_deadband: 0.0,
-            tau_s: 0.0,
-        },
+        actuator: zero_act,
+        act: ActuatorFast::from_model(zero_act),
         ..make_rollout_ctx(&ctrl, &view, &esdf, pos, -0.40, start_s, [3.0, 0.0, 0.45], d_twin as f64)
     };
     let mut seq_swing = [[0.0, 0.0, 0.0]; HORIZON_STEPS];
     seq_swing[0][2] = 8.0; // -0.40 -> +0.40 in 0.10 s: midpoint passes through yaw = 0.0
     let seq_stop = [[0.0, 0.0, 0.0]; HORIZON_STEPS];
-    let batch = ctrl.eval_batch4_flat::<true>(
-        [&seq_swing, &seq_stop, &seq_swing, &seq_stop],
-        &ctx,
-        INFEASIBLE_COST,
-    );
-    let scalar = ctrl.evaluate_rollout_impl::<true, false, false, true>(
+    let scalar_swing = ctrl.evaluate_rollout_impl::<true, true, false, false>(
         &seq_swing,
         &ctx,
         INFEASIBLE_COST,
     );
-    assert!(!batch[0].feasible, "HAS_PREDS SIMD must catch midpoint corner swing");
-    assert!(!scalar.feasible, "HAS_PREDS scalar must catch midpoint corner swing");
-    assert!(batch[1].feasible, "stationary rollout stays feasible");
+    let scalar_relaxed = ctrl.evaluate_rollout_impl::<true, false, false, true>(
+        &seq_swing,
+        &ctx,
+        INFEASIBLE_COST,
+    );
+    let scalar_stop = ctrl.evaluate_rollout_impl::<true, true, false, false>(
+        &seq_stop,
+        &ctx,
+        INFEASIBLE_COST,
+    );
+    assert!(!scalar_swing.feasible, "HAS_PREDS scalar must catch midpoint corner swing");
+    assert!(!scalar_relaxed.feasible, "RELAXED_DYN scalar must catch midpoint corner swing");
+    assert!(scalar_stop.feasible, "stationary rollout stays feasible");
 }
 
 // Diagonal approach into a 15 cm goal disc with a terminal yaw 2.2 rad away from the approach
@@ -6979,100 +6791,6 @@ fn bench_mppi_3d_surface_layers() {
     );
 }
 
-// Verify eval_batch4::<false,false> matches scalar evaluate_rollout_impl::<false,false> exactly
-// on flat-ref scenes with surface layers (including an unmapped step-up) and verify
-// monotonic near-field penalty across hard_r.
-#[test]
-fn batch4_surface_layer_parity() {
-    use lingtu_nav_geom::scan_grid::{build_z_cols_u128, BodyProfile3d};
-
-    let mut pts = Vec::new();
-    push_wall(&mut pts, -0.5, 1.15, 4.5, 1.15);
-    push_wall(&mut pts, -0.5, -1.15, 4.5, -1.15);
-    let pos = [0.5, 0.0, 0.45];
-    let (g, inf, meas, esdf) = build_scene(&pts, pos, 0.0, Vec::new(), 0.0);
-    let g = g.with_body_profile(BodyProfile3d::default());
-    let (sx_i, sy_i, sz_i) = g.dimensions();
-    let (sx, sy, sz) = (sx_i as usize, sy_i as usize, sz_i as usize);
-    let plane = sx * sy;
-    let bytes = (plane * sz).div_ceil(8);
-    let mut sup = vec![0u8; bytes];
-    let obs = meas.clone();
-    let kf = vec![0u8; bytes];
-    let res = g.resolution();
-    let aabb_min = g.aabb_min();
-    for ix in 0..sx {
-        let wx = aabb_min[0] + (ix as f64 + 0.5) * res;
-        // Include a 10 cm step-up at x >= 1.4 m while the reference path stays flat.
-        let floor_z = if wx >= 1.4 { 0.10 } else { 0.0 };
-        let iz = ((floor_z - aabb_min[2]) / res).floor().clamp(0.0, (sz - 1) as f64) as usize;
-        for iy in 0..sy {
-            let lin = iz * plane + iy * sx + ix;
-            sup[lin >> 3] |= 1u8 << (lin & 7);
-        }
-    }
-    let mut sup_cols = Vec::new();
-    let mut obs_cols = Vec::new();
-    build_z_cols_u128(&sup, sx, sy, sz, &mut sup_cols);
-    build_z_cols_u128(&obs, sx, sy, sz, &mut obs_cols);
-    let view = g
-        .view(ScanBitmaps { inflated: &inf, measured: &meas })
-        .with_surface_layers(&sup, &obs, &kf)
-        .with_surface_layer_cols(&sup_cols, &obs_cols);
-
-    let mut ctrl = Mppi3dController::new();
-    let ref_path = [[0.0, 0.0, 0.45], [2.0, 0.0, 0.45], [4.0, 0.0, 0.45]];
-    let (start_s, _) = ctrl.extract_local_reference(pos, &ref_path, [4.0, 0.0, 0.45]);
-    let flat_plane = esdf.flat_plane(pos);
-    assert!(flat_plane.is_some());
-    let start_esdf = esdf.distance_m(pos) as f64;
-    let mut ctx = make_rollout_ctx(&ctrl, &view, &esdf, pos, 0.0, start_s, [4.0, 0.0, 0.45], start_esdf);
-    ctx.flat_plane = flat_plane;
-    ctx.flat_occ_plane = None;
-
-    let s0 = [[0.65, 0.0, 0.0]; HORIZON_STEPS];
-    let s1 = [[0.65, 0.12, 0.15]; HORIZON_STEPS];
-    let s2 = [[0.65, -0.12, -0.15]; HORIZON_STEPS];
-    let s3 = [[0.45, 0.0, 0.30]; HORIZON_STEPS];
-    let seqs = [&s0, &s1, &s2, &s3];
-    let batch = ctrl.eval_batch4_3d(seqs, &ctx, f64::INFINITY);
-    for (i, seq) in seqs.iter().enumerate() {
-        let scalar = ctrl.evaluate_rollout_impl::<false, false, false, false>(
-            seq, &ctx, f64::INFINITY,
-        );
-        assert_eq!(batch[i].feasible, scalar.feasible, "lane {i} feasible mismatch");
-        if scalar.feasible {
-            assert!(
-                (batch[i].cost - scalar.cost).abs() < 1e-6,
-                "lane {i} cost mismatch: batch={} scalar={}",
-                batch[i].cost, scalar.cost
-            );
-            assert!((batch[i].end_s - scalar.end_s).abs() < 1e-9);
-        }
-    }
-
-    // Preserve monotonic near-field penalty across hard_r.
-    let pred = LtScanPrediction {
-        start_x: 2.0, start_y: 0.0, end_x: 2.0, end_y: 0.0,
-        radius: 0.70, min_z: -0.5, max_z: 1.8,
-    };
-    let (pg, pi, pm, _) = build_scene(&[], [0.0, 0.0, 0.45], 0.0, vec![pred], 1.5);
-    let pview = pg.view(ScanBitmaps { inflated: &pi, measured: &pm });
-    let mut c = Mppi3dController::new();
-    c.prepare_pred_cache(&pview, [0.0, 0.0, 0.45], 1.0, 0.0, 0.20, 0.15, 0.0);
-    assert_eq!(c.pred_cache_len, 1);
-    let p = &c.pred_cache[0];
-    let eps = 1e-4;
-    let d_out = p.hard_r + eps;
-    let d_pen = (p.dyn_buf - d_out).max(0.0);
-    let near_pen = ((p.near_r - d_out) * p.inv_near_span).max(0.0);
-    let outer_rate = p.dyn_soft_scale * d_pen * d_pen + p.near_weight * near_pen * near_pen;
-    assert!(
-        outer_rate < 140.0,
-        "cost inversion across hard_r: outer_rate={outer_rate:.1} >= 140.0"
-    );
-}
-
 // Stress sweep across symmetric and offset head-on corridor encounters: verify zero NaNs,
 // actuator-bounded output, collision-free passing, and bounded side/yaw wobble.
 #[test]
@@ -7402,7 +7120,7 @@ fn mppi_unobs_void_caution() {
     let (og0, oinf, omeas, oesdf) = build_scene(&hall_pts, open_pos, 0.0, Vec::new(), 0.0);
     let og = og0.with_body_profile(BodyProfile3d::default());
     let (sup_half, obs_half, kf_half, sc_half, oc_half) =
-        build_layers(&og, &omeas, &|wx, wy| wx <= 0.60 || wy >= 0.0);
+        build_layers(&og, &omeas, &|wx, wy| wx <= 0.60 || wy >= -0.25);
     {
         let v_half = og
             .view(ScanBitmaps { inflated: &oinf, measured: &omeas })
@@ -7414,31 +7132,20 @@ fn mppi_unobs_void_caution() {
         ctx.flat_plane = oesdf.flat_plane(open_pos);
         let s_obs = [[0.75, 0.0, 0.45]; HORIZON_STEPS];
         let s_void = [[0.75, 0.0, -0.45]; HORIZON_STEPS];
-        let s_mid = [[0.45, 0.0, 0.30]; HORIZON_STEPS];
-        let s_slow = [[0.35, 0.0, -0.30]; HORIZON_STEPS];
-        let seqs = [&s_obs, &s_void, &s_mid, &s_slow];
-        let batch = c0.eval_batch4_3d(seqs, &ctx, f64::INFINITY);
-        for (i, seq) in seqs.iter().enumerate() {
-            let sc = c0.evaluate_rollout_impl::<false, false, false, false>(
-                seq, &ctx, f64::INFINITY,
-            );
-            assert_eq!(batch[i].feasible, sc.feasible, "lane {i} feasible mismatch");
-            if sc.feasible {
-                assert!((batch[i].cost - sc.cost).abs() < 1e-6, "lane {i} cost mismatch");
-            }
-        }
-        assert!(batch[0].feasible && batch[1].feasible);
-        assert_eq!(batch[0].unobs_cost, 0.0);
+        let ev_obs = c0.evaluate_rollout_impl::<false, false, false, false>(&s_obs, &ctx, f64::INFINITY);
+        let ev_void = c0.evaluate_rollout_impl::<false, false, false, false>(&s_void, &ctx, f64::INFINITY);
+        assert!(ev_obs.feasible && ev_void.feasible);
+        assert_eq!(ev_obs.unobs_cost, 0.0);
         assert!(
-            batch[1].unobs_cost > 0.0 && batch[1].cost > batch[0].cost + 1.0,
+            ev_void.unobs_cost > 0.0 && ev_void.cost > ev_obs.cost + 1.0,
             "unobserved arc must stay feasible with DimOS soft unseen cost: obs={:.2} void={:.2} unobs={:.2}",
-            batch[0].cost, batch[1].cost, batch[1].unobs_cost
+            ev_obs.cost, ev_void.cost, ev_void.unobs_cost
         );
         let ex_void = c0.eval_exact(&s_void, &ctx, false, false);
         assert!(ex_void.feasible && ex_void.unobs_cost > 0.0);
         // Short <= 0.35 m unobserved gap (front axle crosses [1.75, 2.05] at x in [1.35, 1.65],
         // past the 1.50 m near-field 2-wheel window) that re-grounds onto Supported remains
-        // feasible with positive unobserved cost and exact SIMD/scalar parity.
+        // feasible with positive unobserved cost.
         let (sup_gap, obs_gap, kf_gap, sc_gap, oc_gap) =
             build_layers(&og, &omeas, &|wx, _| !(1.75..=2.05).contains(&wx));
         let v_gap = og
@@ -7451,13 +7158,11 @@ fn mppi_unobs_void_caution() {
         ctx_gap.flat_plane = oesdf.flat_plane(open_pos);
         ctx_gap.init_exec_u = [0.95, 0.0, 0.0];
         let s_fwd = [[0.95, 0.0, 0.0]; HORIZON_STEPS];
-        let gap_batch = c0.eval_batch4_3d([&s_fwd, &s_fwd, &s_obs, &s_mid], &ctx_gap, f64::INFINITY);
         let gap_sc = c0.evaluate_rollout_impl::<false, false, false, false>(
             &s_fwd, &ctx_gap, f64::INFINITY,
         );
-        assert!(gap_batch[0].feasible && gap_sc.feasible);
-        assert!((gap_batch[0].cost - gap_sc.cost).abs() < 1e-6);
-        assert!(gap_batch[0].unobs_cost > 0.0);
+        assert!(gap_sc.feasible);
+        assert!(gap_sc.unobs_cost > 0.0);
     }
     let (sup_full, obs_full, kf_full, sc_full, oc_full) = build_layers(&og, &omeas, &|_, _| true);
     let (sup_void, obs_void, kf_void, sc_void, oc_void) =
@@ -7629,33 +7334,6 @@ fn steep_wet_traction_stall() {
         slow_cmd.vx >= 0.25 && slow_yaw.abs() < 0.12,
         "slow steep climb must stay straight without oblique switchback twist: yaw={slow_yaw:.3} cmd={slow_cmd:?}"
     );
-
-    let mut c0 = Mppi3dController::new();
-    let (s0, _) = c0.extract_local_reference(start_pos, &ref_path, goal);
-    let mut ctx = make_rollout_ctx(
-        &c0, &view, &esdf, start_pos, 0.0, s0, goal, esdf.distance_m(start_pos) as f64,
-    );
-    ctx.cross_w = 5.0;
-    ctx.v_max = 0.50;
-    let q0 = [[0.24, 0.0, 0.0]; HORIZON_STEPS];
-    let q1 = [[0.20, 0.21, 0.55]; HORIZON_STEPS];
-    let q2 = [[0.20, -0.21, -0.55]; HORIZON_STEPS];
-    let q3 = [[0.18, 0.0, 0.40]; HORIZON_STEPS];
-    let seqs = [&q0, &q1, &q2, &q3];
-    let batch = c0.eval_batch4_3d(seqs, &ctx, f64::INFINITY);
-    for (i, seq) in seqs.iter().enumerate() {
-        let sc = c0.evaluate_rollout_impl::<false, false, false, false>(
-            seq, &ctx, f64::INFINITY,
-        );
-        assert_eq!(batch[i].feasible, sc.feasible, "climb parity lane {i} feasible mismatch");
-        if sc.feasible {
-            assert!(
-                (batch[i].cost - sc.cost).abs() < 1e-6,
-                "climb parity lane {i} cost mismatch: batch={} scalar={}",
-                batch[i].cost, sc.cost
-            );
-        }
-    }
 }
 
 // Confirmed drop-off cliffs (known_free rays piercing below floor -> SupportQuery::Blocked)
@@ -7810,124 +7488,6 @@ fn mppi_moving_blocks_unobs_cliff() {
     );
 }
 
-// Codex P2-02: Mixed-flat/3D batch in eval_batch4_3d must dispatch flat vs 3D ESDF per lane
-// so a flat lane's cost and feasibility never depend on sibling lanes climbing a step.
-#[test]
-fn batch4_mixed_flat_3d_parity() {
-    use lingtu_nav_geom::scan_grid::{build_z_cols_u128, BodyProfile3d};
-
-    let support_h = BodyProfile3d::default().support_height_m;
-    // LocalEsdf3d has 0.10 m z-centers at ..., 0.35, 0.45, 0.55, ...; pos.z=0.45 sits exactly on
-    // slice z0=0.45 so flat_plane(pos) is Some even when z0 and z1=0.55 have distinct obstacles.
-    let pos = [0.5, 0.0, 0.45];
-    let mut pts = Vec::new();
-    push_wall(&mut pts, -0.5, 1.35, 4.5, 1.35);
-    push_wall(&mut pts, -0.5, -1.35, 4.5, -1.35);
-    // Overhanging beam on +y at z = 1.33 m: above z0=0.45's band [0.25, 1.25] (invisible on
-    // flat_plane -> c0 large), but inside z1=0.55's band [0.35, 1.35] (c1 small), so 3D ESDF at
-    // flat_base_z=0.462 (tz=0.12) yields lin.min(c0) < c0 = d_flat.
-    for ix in 0..=28 {
-        let x = 1.05 + ix as f32 * 0.04;
-        pts.extend_from_slice(&[x, 0.48, 1.33, 0.0]);
-        pts.extend_from_slice(&[x, 0.58, 1.33, 0.0]);
-    }
-    let mut spec = SceneSpec::default();
-    spec.lm.inflate_z_min_m = -0.02;
-    spec.lm.inflate_z_max_m = 0.02;
-    let (g0, inf, meas, esdf) =
-        build_scene_spec(&spec, &pts, pos, pos, 0.0, Vec::new(), Vec::new(), 0.0);
-    let g = g0.with_body_profile(BodyProfile3d::default());
-    let (sx_i, sy_i, sz_i) = g.dimensions();
-    let (sx, sy, sz) = (sx_i as usize, sy_i as usize, sz_i as usize);
-    let plane = sx * sy;
-    let bytes = (plane * sz).div_ceil(8);
-    let mut sup = vec![0u8; bytes];
-    let obs = meas.clone();
-    let kf = vec![0u8; bytes];
-    let aabb_min = g.aabb_min();
-    let res = g.resolution();
-    let iz_for = |fz: f64| ((fz - aabb_min[2]) / res).floor().clamp(0.0, (sz - 1) as f64) as usize;
-    let iz_flat = iz_for(0.0);                 // base_z ~ 0.462 -> |0.462 - 0.50| = 0.038 <= 0.04 (flat)
-    let iz_step = (iz_flat + 3).min(sz - 1);   // base_z ~ 0.612 -> |0.612 - 0.50| = 0.112 > 0.04 (3D)
-    for ix in 0..sx {
-        let wx = aabb_min[0] + (ix as f64 + 0.5) * res;
-        for iy in 0..sy {
-            let wy = aabb_min[1] + (iy as f64 + 0.5) * res;
-            let iz = if wx >= 0.85 && wy < -0.15 {
-                iz_step
-            } else {
-                iz_flat
-            };
-            let lin = iz * plane + iy * sx + ix;
-            sup[lin >> 3] |= 1u8 << (lin & 7);
-        }
-    }
-    let mut sc = Vec::new();
-    let mut oc = Vec::new();
-    build_z_cols_u128(&sup, sx, sy, sz, &mut sc);
-    build_z_cols_u128(&obs, sx, sy, sz, &mut oc);
-    let view = g
-        .view(ScanBitmaps { inflated: &inf, measured: &meas })
-        .with_surface_layers(&sup, &obs, &kf)
-        .with_surface_layer_cols(&sc, &oc);
-
-    // Sanity check: confirm +y curb actually makes flat vs 3D ESDF differ at flat-lane base_z.
-    let fp = esdf.flat_plane(pos).expect("flat plane");
-    let flat_base_z = aabb_min[2] + (iz_flat as f64 + 0.5) * res + support_h;
-    assert!((flat_base_z - pos[2]).abs() <= 0.04);
-    let d_flat = fp.twin_cylinder_local((1.55 - pos[0]) as f32, 0.25, 0.17, 0.0);
-    let d_3d = esdf.twin_cylinder_distance_pitched([1.55, 0.25, flat_base_z], 1.0, 0.0, 0.17, 0.0);
-    assert!(
-        (d_flat - d_3d).abs() > 1e-3,
-        "test scene must separate flat vs 3D ESDF: d_flat={d_flat} d_3d={d_3d}"
-    );
-
-    let mut ctrl = Mppi3dController::new();
-    let ref_path = [[0.0, 0.0, pos[2]], [2.0, 0.0, pos[2]], [4.0, 0.0, pos[2]]];
-    let goal = [4.0, 0.0, pos[2]];
-    let (start_s, _) = ctrl.extract_local_reference(pos, &ref_path, goal);
-    let mut ctx = make_rollout_ctx(&ctrl, &view, &esdf, pos, 0.0, start_s, goal, esdf.distance_m(pos) as f64);
-    ctx.flat_plane = Some(fp);
-    ctx.flat_occ_plane = None;
-
-    let lane_flat_arc = [[0.65, 0.16, 0.12]; HORIZON_STEPS]; // stays on +y (slight rise, flat slice)
-    let lane_step_arc = [[0.65, -0.22, -0.20]; HORIZON_STEPS]; // climbs -y +0.15 m step (3D ESDF)
-    let lane_flat_alt = [[0.55, 0.14, 0.08]; HORIZON_STEPS];
-    let lane_step_alt = [[0.50, -0.20, -0.25]; HORIZON_STEPS];
-
-    let pure_flat = ctrl.eval_batch4_3d(
-        [&lane_flat_arc, &lane_flat_arc, &lane_flat_alt, &lane_flat_alt],
-        &ctx,
-        f64::INFINITY,
-    );
-    let mixed = ctrl.eval_batch4_3d(
-        [&lane_flat_arc, &lane_step_arc, &lane_flat_alt, &lane_step_alt],
-        &ctx,
-        f64::INFINITY,
-    );
-
-    assert_eq!(pure_flat[0].feasible, mixed[0].feasible);
-    assert!(mixed[0].feasible && mixed[1].feasible);
-    assert!(
-        (pure_flat[0].cost - mixed[0].cost).abs() < 1e-12,
-        "flat lane cost changed when batched with 3D sibling: pure={} mixed={}",
-        pure_flat[0].cost, mixed[0].cost
-    );
-    for (i, seq) in [&lane_flat_arc, &lane_step_arc, &lane_flat_alt, &lane_step_alt].iter().enumerate() {
-        let sc_ev = ctrl.evaluate_rollout_impl::<false, false, false, false>(
-            seq, &ctx, f64::INFINITY,
-        );
-        assert_eq!(mixed[i].feasible, sc_ev.feasible, "mixed lane {i} feasible mismatch");
-        if sc_ev.feasible {
-            assert!(
-                (mixed[i].cost - sc_ev.cost).abs() < 1e-6,
-                "mixed lane {i} cost mismatch: batch={} scalar={}",
-                mixed[i].cost, sc_ev.cost
-            );
-        }
-    }
-}
-
 // eval_cached_pred soft-zone penalty must increase monotonically toward hard_r
 // without cost inversion across hard_r.
 #[test]
@@ -8021,10 +7581,6 @@ fn mppi_zero_sup_blocks_forward() {
         let ev_80 = c.eval_exact(&fast_80, &ctx, false, false);
         assert!(ev_40.feasible && ev_40.unobs_cost > 0.0, "pure unobserved must stay feasible with soft cost");
         assert!(ev_80.unobs_cost > ev_40.unobs_cost, "overspeed over unobserved ground must incur extra soft cost");
-        let batch = c.eval_batch4_3d([&march_40, &fast_80, &march_40, &fast_80], &ctx, f64::INFINITY);
-        assert_eq!(batch[0].feasible, ev_40.feasible);
-        assert!((batch[0].cost - ev_40.cost).abs() < 1e-6);
-        assert!((batch[1].cost - ev_80.cost).abs() < 1e-6);
     }
 
     // Part 2: Confirmed open drop-off ahead (known_free rays below floor for wx > 0.45) must
@@ -8059,9 +7615,6 @@ fn mppi_zero_sup_blocks_forward() {
     assert!(!c.eval_exact(&march_40, &ctx, false, false).feasible, "0.40 m/s march into confirmed void must be rejected");
     assert!(!c.eval_exact(&creep_20, &ctx, false, false).feasible, "0.20 m/s creep into confirmed void must be rejected");
     assert!(c.eval_exact(&brake, &ctx, false, false).feasible, "pure braking/stop before void must stay feasible");
-    let batch = c.eval_batch4_3d([&march_40, &creep_20, &march_40, &brake], &ctx, f64::INFINITY);
-    assert!(!batch[0].feasible && !batch[1].feasible);
-    assert!(batch[3].feasible, "batch4 pure brake must stay feasible");
 
     let mut ctrl = Mppi3dController::new();
     let mut cur_pos = pos;
@@ -8093,107 +7646,6 @@ fn mppi_zero_sup_blocks_forward() {
         vel.vx < 0.05 || cur_yaw.abs() > 0.60,
         "robot must stop or turn away from confirmed void: pos={cur_pos:?} yaw={cur_yaw:.2} vel={vel:?}"
     );
-}
-
-// Bug 7c: eval_batch4_3d must match scalar evaluate_rollout_impl bit-accurately when
-// `flat_plane == None && flat_z_slice.is_some()` (e.g. yaw-rotated grid on flat terrain).
-#[test]
-fn batch4_flat_z_slice_parity() {
-    use lingtu_nav_geom::scan_grid::{build_z_cols_u128, BodyProfile3d};
-
-    let pos = [0.0, 0.0, 0.50];
-    let spec = SceneSpec::default();
-    let mut lm = LocalObstacleMap::new(spec.lm).unwrap();
-    let mut pts = Vec::new();
-    push_wall(&mut pts, -1.0, 1.8, 3.5, 1.8);
-    push_wall(&mut pts, -1.0, -1.8, 3.5, -1.8);
-    lm.update([1.0, 0.0, 0.50], &pts);
-    let meta = lm.meta();
-    let mut inf = vec![0u8; meta.bitmap_bytes];
-    let mut meas = vec![0u8; meta.bitmap_bytes];
-    lm.pack_inflated(&mut inf);
-    lm.pack_measured(&mut meas);
-
-    // Non-zero grid_from_planning_yaw forces `esdf.flat_plane(pos)` -> None while
-    // `esdf.z_slice(pos[2])` -> Some(...).
-    let mut scfg = build_scan_cfg(&spec, &meta, pos, 0.0, 0.0);
-    let g_yaw = 0.35_f64;
-    scfg.grid_from_planning_yaw = g_yaw;
-    scfg.grid_from_planning_cos = g_yaw.cos();
-    scfg.grid_from_planning_sin = g_yaw.sin();
-    let g = ScanGrid::from_parts(&scfg, Vec::new(), Vec::new())
-        .with_body_profile(BodyProfile3d::default());
-
-    let (sx_i, sy_i, sz_i) = g.dimensions();
-    let (sx, sy, sz) = (sx_i as usize, sy_i as usize, sz_i as usize);
-    let plane = sx * sy;
-    let bytes = (plane * sz).div_ceil(8);
-    let mut sup = vec![0u8; bytes];
-    let obs = meas.clone();
-    let kf = vec![0u8; bytes];
-    let aabb_min = g.aabb_min();
-    let res = g.resolution();
-    let support_h = BodyProfile3d::default().support_height_m;
-    let iz_flat = (((pos[2] - support_h) - aabb_min[2]) / res)
-        .floor()
-        .clamp(0.0, (sz - 1) as f64) as usize;
-    let iz_step = (iz_flat + 3).min(sz - 1);
-    for ix in 0..sx {
-        let wx = aabb_min[0] + (ix as f64 + 0.5) * res;
-        for iy in 0..sy {
-            let wy = aabb_min[1] + (iy as f64 + 0.5) * res;
-            let iz = if wx >= 0.90 && wy < -0.10 {
-                iz_step
-            } else {
-                iz_flat
-            };
-            let lin = iz * plane + iy * sx + ix;
-            sup[lin >> 3] |= 1u8 << (lin & 7);
-        }
-    }
-    let mut sc = Vec::new();
-    let mut oc = Vec::new();
-    build_z_cols_u128(&sup, sx, sy, sz, &mut sc);
-    build_z_cols_u128(&obs, sx, sy, sz, &mut oc);
-    let view = g
-        .view(ScanBitmaps {
-            inflated: &inf,
-            measured: &meas,
-        })
-        .with_surface_layers(&sup, &obs, &kf)
-        .with_surface_layer_cols(&sc, &oc);
-
-    let mut esdf = LocalEsdf3d::default();
-    esdf.rebuild(&view, pos, 2, 0);
-    assert!(esdf.flat_plane(pos).is_none(), "rotated grid must yield flat_plane == None");
-    let z_slice = esdf.z_slice(pos[2]);
-
-    let mut ctrl = Mppi3dController::new();
-    let ref_path = [[0.0, 0.0, pos[2]], [2.0, 0.0, pos[2]], [3.5, 0.0, pos[2]]];
-    let goal = [3.5, 0.0, pos[2]];
-    let (start_s, _) = ctrl.extract_local_reference(pos, &ref_path, goal);
-    let mut ctx = make_rollout_ctx(&ctrl, &view, &esdf, pos, 0.0, start_s, goal, esdf.distance_m(pos) as f64);
-    ctx.flat_plane = None;
-    ctx.flat_z_slice = Some(z_slice);
-    ctx.flat_occ_plane = None;
-
-    let seq0 = [[0.55, 0.0, 0.0]; HORIZON_STEPS];
-    let seq1 = [[0.55, 0.14, 0.10]; HORIZON_STEPS];
-    let seq2 = [[0.55, -0.18, -0.18]; HORIZON_STEPS];
-    let seq3 = [[0.35, -0.10, -0.05]; HORIZON_STEPS];
-    let batch = ctrl.eval_batch4_3d([&seq0, &seq1, &seq2, &seq3], &ctx, f64::INFINITY);
-    for (i, seq) in [&seq0, &seq1, &seq2, &seq3].iter().enumerate() {
-        let scalar = ctrl.evaluate_rollout_impl::<false, false, false, false>(seq, &ctx, f64::INFINITY);
-        assert_eq!(batch[i].feasible, scalar.feasible, "lane {i} feasible mismatch");
-        if scalar.feasible {
-            assert!(
-                (batch[i].cost - scalar.cost).abs() < 1e-6,
-                "lane {i} cost mismatch: batch={} scalar={}",
-                batch[i].cost,
-                scalar.cost
-            );
-        }
-    }
 }
 
 // Descending stair centerline obstacle triggers lateral bypass over occluded shadows via step(),
@@ -8569,27 +8021,6 @@ fn sparse_ramp_soft_cost() {
             );
         }
         other => panic!("sparse outdoor slope falsely blocked: {other:?}"),
-    }
-
-    // Verify eval_batch4_3d matches scalar evaluate_rollout_impl on pinhole/sparse terrain.
-    let (s0, _) = ctrl_a.extract_local_reference(pos_a, &ref_a, goal_a);
-    let ctx_a = make_rollout_ctx(&ctrl_a, &view_a, &esdf, pos_a, 0.0, s0, goal_a, esdf.distance_m(pos_a) as f64);
-    let q0 = [[0.50, 0.0, 0.0]; HORIZON_STEPS];
-    let q1 = [[0.35, 0.0, 0.25]; HORIZON_STEPS];
-    let q2 = [[0.35, 0.0, -0.25]; HORIZON_STEPS];
-    let q3 = [[0.0, 0.0, 0.0]; HORIZON_STEPS];
-    let seqs = [&q0, &q1, &q2, &q3];
-    let batch = ctrl_a.eval_batch4_3d(seqs, &ctx_a, f64::INFINITY);
-    for (i, seq) in seqs.iter().enumerate() {
-        let sc = ctrl_a.evaluate_rollout_impl::<false, false, false, false>(seq, &ctx_a, f64::INFINITY);
-        assert_eq!(batch[i].feasible, sc.feasible, "sparse parity lane {i} feasible mismatch");
-        if sc.feasible {
-            assert!(
-                (batch[i].cost - sc.cost).abs() < 1e-6,
-                "sparse parity lane {i} cost mismatch: batch={} scalar={}",
-                batch[i].cost, sc.cost
-            );
-        }
     }
 
     // Case B: stairs_and_ramp descending -0.42 rad slope with sparse unobserved patches AND a
@@ -9791,4 +9222,270 @@ fn warm_start_zoh_shift() {
     }
     assert_eq!(ctrl.u_seq[HORIZON_STEPS - 2], seq[HORIZON_STEPS - 1]);
     assert_eq!(ctrl.u_seq[HORIZON_STEPS - 1], seq[HORIZON_STEPS - 1]);
+}
+
+// Transient blocks preserve u_seq/shaper for ticks 1-2, wipe on tick 3, and wipe immediately on start_in_collision.
+#[test]
+fn transient_block_preserves_shaper() {
+    let mut ctrl = Mppi3dController::new();
+    let warm = [[0.55, 0.0, 0.15]; HORIZON_STEPS];
+    let cmd = LtNavTwist { vx: 0.55, vy: 0.0, wz: 0.15 };
+    ctrl.u_seq = warm;
+    ctrl.sync_last_cmd(cmd);
+
+    assert!(matches!(ctrl.fail_blocked("mppi_no_progress"), Mppi3dStepOutcome::Blocked("mppi_no_progress")));
+    assert_eq!(ctrl.consecutive_blocked(), 1);
+    assert_eq!(ctrl.u_seq[0], warm[0], "tick 1 transient block must preserve u_seq");
+    assert_eq!(ctrl.last_cmd.vx, cmd.vx, "tick 1 transient block must preserve shaper");
+
+    assert!(matches!(ctrl.fail_blocked("mppi_no_progress"), Mppi3dStepOutcome::Blocked("mppi_no_progress")));
+    assert_eq!(ctrl.consecutive_blocked(), 2);
+    assert_eq!(ctrl.u_seq[0], warm[0], "tick 2 transient block must preserve u_seq");
+    assert_eq!(ctrl.last_cmd.vx, cmd.vx, "tick 2 transient block must preserve shaper");
+
+    assert!(matches!(ctrl.fail_blocked("mppi_no_progress"), Mppi3dStepOutcome::Blocked("mppi_no_progress")));
+    assert_eq!(ctrl.consecutive_blocked(), 3);
+    assert_eq!(ctrl.u_seq[0], [0.0; 3], "tick 3 sustained block must wipe u_seq");
+    assert_eq!(ctrl.last_cmd.vx, 0.0, "tick 3 sustained block must reset shaper");
+
+    // start_in_collision must wipe immediately on the first blocked tick.
+    ctrl.reset();
+    ctrl.u_seq = warm;
+    ctrl.sync_last_cmd(cmd);
+    assert!(matches!(ctrl.fail_blocked("start_in_collision"), Mppi3dStepOutcome::Blocked("start_in_collision")));
+    assert_eq!(ctrl.u_seq[0], [0.0; 3], "start_in_collision must wipe u_seq immediately");
+    assert_eq!(ctrl.last_cmd.vx, 0.0, "start_in_collision must reset shaper immediately");
+}
+
+// Adaptive log-space temperature bisection prevents ESS collapse on 10..1400 cost spreads
+// and per-tick stochastic Xorshift64 sampling stays bit-exact reproducible from reset.
+#[test]
+fn softmax_ess_adapts_wide_spread() {
+    let mut ctrl = Mppi3dController::new();
+    let n = K_NOISE_TOTAL;
+    let mut idx = [0usize; K_NOISE_TOTAL];
+    let mut deltas = [0.0_f64; K_NOISE_TOTAL];
+    for k in 0..n {
+        idx[k] = k;
+        // Uniform 10..1400 cost spread across K_NOISE_TOTAL=208 samples (step ~6.71):
+        // fixed temp=0.45 would collapse to ESS ~ 1.00, while adaptive t_eff in [0.45, 60.0]
+        // maintains healthy ESS in [10, 50].
+        deltas[k] = (k as f64) * (1390.0 / (n as f64 - 1.0));
+        ctrl.candidates[k] = [[0.2 + 0.002 * (k as f64), 0.0, 0.0]; HORIZON_STEPS];
+    }
+    let (mean_opt, ess) = ctrl.softmax_mean(&idx, &deltas, 0.45, n);
+    assert!(mean_opt.is_some(), "softmax_mean must produce fused sequence");
+    assert!(
+        (10.0..=50.0).contains(&ess),
+        "adaptive softmax must keep ESS in [10, 50] on 10..1400 spread, got ess={ess:.2}"
+    );
+
+    // Live step() keeps healthy ESS and advances deterministic PRNG across ticks.
+    let mut pts = Vec::new();
+    push_wall(&mut pts, -1.0, 2.0, 6.0, 2.0);
+    push_wall(&mut pts, -1.0, -2.0, 6.0, -2.0);
+    let pos = [0.0, 0.0, 0.45];
+    let (grid, inf, meas, esdf) = build_scene(&pts, pos, 0.0, Vec::new(), 0.0);
+    let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
+    let ref_path = [[0.0, 0.0, 0.45], [5.0, 0.0, 0.45]];
+    let goal = [5.0, 0.0, 0.45];
+    let cfg = Mppi3dConfig::default();
+
+    let mut c1 = Mppi3dController::new();
+    let mut c2 = Mppi3dController::new();
+    let r0 = c1.rng_state;
+    let out1 = c1.step(pos, 0.0, LtNavTwist::default(), &ref_path, goal, None, false, 0.02, &cfg, &view, &esdf);
+    let out2 = c2.step(pos, 0.0, LtNavTwist::default(), &ref_path, goal, None, false, 0.02, &cfg, &view, &esdf);
+    assert_ne!(c1.rng_state, r0, "PRNG state must advance every tick");
+    assert_eq!(c1.rng_state, c2.rng_state, "fresh controllers must share bit-exact PRNG state");
+    assert!(c1.last_ess() >= 10.0, "live open-corridor ESS must stay >= 10, got {:.2}", c1.last_ess());
+    match (out1, out2) {
+        (Mppi3dStepOutcome::Command { twist: t1, .. }, Mppi3dStepOutcome::Command { twist: t2, .. }) => {
+            assert_eq!(t1.vx.to_bits(), t2.vx.to_bits());
+            assert_eq!(t1.vy.to_bits(), t2.vy.to_bits());
+            assert_eq!(t1.wz.to_bits(), t2.wz.to_bits());
+        }
+        other => panic!("expected Command outcomes, got {other:?}"),
+    }
+}
+
+// Bounded reverse respects (0.35 * v_max).min(0.30) and wall-grazing start_margin escapes immediately via reverse.
+#[test]
+fn bounded_reverse_and_margin_escape() {
+    assert!((bounded_reverse_limit(0.40) - 0.14).abs() < 1e-12);
+    assert!((bounded_reverse_limit(0.80) - 0.28).abs() < 1e-12);
+    assert!((bounded_reverse_limit(1.50) - 0.30).abs() < 1e-12);
+
+    // Verify normal-mode AR(1) noise candidates respect [-v_rev_lim, v_max].
+    let mut c_noise = Mppi3dController::new();
+    let center = [[0.0; 3]; HORIZON_STEPS];
+    let v_max = 0.80;
+    let v_rev_lim = bounded_reverse_limit(v_max);
+    let end = c_noise.append_noise_candidates(0, K_NOISE_TOTAL, &center, v_max, 0.28, 1.2);
+    assert_eq!(end, K_NOISE_TOTAL);
+    let mut saw_neg = false;
+    for k in 0..end {
+        for u in c_noise.candidates[k] {
+            assert!(
+                u[0] >= -v_rev_lim - 1e-12 && u[0] <= v_max + 1e-12,
+                "noise vx={:.4} exceeded [-{v_rev_lim:.3}, {v_max:.3}]",
+                u[0]
+            );
+            saw_neg |= u[0] < -0.05;
+        }
+    }
+    assert!(saw_neg, "stochastic noise must sample bounded reverse velocities");
+
+    // Wall-graze escape: dead-end bay grazing the front wall (in_start_margin == true,
+    // side walls block lateral/spin escape) must back out cleanly via monotonic ESDF.
+    let mut pts = Vec::new();
+    push_wall(&mut pts, -2.5, 0.50, 0.44, 0.50);
+    push_wall(&mut pts, -2.5, -0.50, 0.44, -0.50);
+    push_wall(&mut pts, 0.44, -0.50, 0.44, 0.50);
+    let mut pos = [0.0, 0.0, 0.45];
+    let mut yaw = 0.0_f64;
+    let (mut grid, inf, meas, mut esdf) = build_scene(&pts, pos, yaw, Vec::new(), 0.0);
+    let ref_path = [[0.0, 0.0, 0.45], [-1.8, 0.0, 0.45]];
+    let goal = [-1.8, 0.0, 0.45];
+    let cfg = Mppi3dConfig::default();
+    let mut ctrl = Mppi3dController::new();
+    let mut vel = LtNavTwist::default();
+    let (mut saw_rev, mut saw_margin_esc, mut cleared) = (false, false, false);
+    for tick in 1..=120 {
+        grid.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+        let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
+        esdf.update_if_needed(&view, pos, 1, 0);
+        if tick == 1 {
+            assert_ne!(view.cylinder_occupancy(pos, yaw), 0, "fixture must start grazing front wall");
+        }
+        match ctrl.step(pos, yaw, vel, &ref_path, goal, None, false, tick as f64 * 0.02, &cfg, &view, &esdf) {
+            Mppi3dStepOutcome::Command { twist, margin_escaping, .. } => {
+                saw_rev |= twist.vx < -0.02;
+                saw_margin_esc |= margin_escaping;
+                advance_pose(&mut pos, &mut yaw, &mut vel, twist, 0.02, 0.10, 0.35);
+                if view.cylinder_occupancy(pos, yaw) == 0 {
+                    cleared = true;
+                    break;
+                }
+            }
+            Mppi3dStepOutcome::Reached => {
+                cleared = true;
+                break;
+            }
+            Mppi3dStepOutcome::Blocked(r) => panic!("wall-graze reverse blocked at tick {tick}: {r}"),
+        }
+    }
+    assert!(saw_rev && saw_margin_esc && cleared, "must reverse-escape grazing margin: rev={saw_rev} esc={saw_margin_esc} cleared={cleared}");
+}
+
+// Upper-floor goal directly overhead uses 3D distance (~3.0 m), not 2D XY distance (~0.2 m).
+#[test]
+fn goal_3d_distance_multifloor() {
+    let mut pts = Vec::new();
+    push_wall(&mut pts, -1.0, 2.0, 5.0, 2.0);
+    push_wall(&mut pts, -1.0, -2.0, 5.0, -2.0);
+    let pos = [0.0, 0.0, 0.45];
+    let goal = [0.15, 0.0, 3.45];
+    let ref_path = [pos, [2.5, 0.0, 0.45], [2.5, 0.0, 3.45], goal];
+    let (grid, inf, meas, esdf) = build_scene(&pts, pos, 0.0, Vec::new(), 0.0);
+    let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
+    let mut ctrl = Mppi3dController::new();
+    let (s0, _) = ctrl.extract_local_reference(pos, &ref_path, goal);
+    let ctx = make_rollout_ctx(&ctrl, &view, &esdf, pos, 0.0, s0, goal, esdf.distance_m(pos) as f64);
+    let stop = [[0.0; 3]; HORIZON_STEPS];
+    let ev = ctrl.eval_exact(&stop, &ctx, false, false);
+    assert!(ev.feasible);
+    assert!(
+        (ev.end_goal_dist - 3.0037).abs() < 0.05,
+        "end_goal_dist must be 3D (~3.0 m), got {:.3}",
+        ev.end_goal_dist
+    );
+
+    let cfg = Mppi3dConfig::default();
+    let out = ctrl.step(pos, 0.0, LtNavTwist::default(), &ref_path, goal, Some(PI), true, 0.02, &cfg, &view, &esdf);
+    match out {
+        Mppi3dStepOutcome::Command { twist, execution_frozen, .. } => {
+            assert!(!execution_frozen, "floor-1 robot beneath floor-2 goal must not freeze for terminal yaw");
+            assert!(twist.vx > 0.02, "robot must continue toward stair entry instead of stopping under goal: {twist:?}");
+        }
+        other => panic!("must not report Reached/Blocked under upper-floor goal: {other:?}"),
+    }
+}
+
+// ref_is_flat absorbs <= 0.05 m Z jitter as flat, marks > 0.05 m Z rise as 3D,
+// and sloped landing switchback turns smoothly without freezing.
+#[test]
+fn ref_flat_tolerance_and_slope_turn() {
+    let mut ctrl = Mppi3dController::new();
+    let jitter_path = [[0.0, 0.0, 0.45], [1.5, 0.0, 0.48], [3.0, 0.0, 0.46]];
+    ctrl.extract_local_reference([0.0, 0.0, 0.45], &jitter_path, [3.0, 0.0, 0.46]);
+    assert!(ctrl.ref_is_flat, "3 cm Z jitter (<= 0.05 m) must remain flat");
+
+    let ramp_path = [[0.0, 0.0, 0.45], [1.5, 0.0, 0.53], [3.0, 0.0, 0.85]];
+    ctrl.extract_local_reference([0.0, 0.0, 0.45], &ramp_path, [3.0, 0.0, 0.85]);
+    assert!(!ctrl.ref_is_flat, "8+ cm Z rise (> 0.05 m) must enable 3D reference mode");
+
+    // 180-degree switchback on a sloped stair landing must rotate without freezing.
+    let mut pts = Vec::new();
+    push_wall(&mut pts, -2.0, 1.5, 3.0, 1.5);
+    push_wall(&mut pts, -2.0, -1.5, 3.0, -1.5);
+    let pos = [0.0, 0.0, 0.45];
+    let yaw = 0.0_f64; // facing +X while sloped switchback path heads -X
+    let switchback = [[0.0, 0.0, 0.45], [-1.0, 0.0, 0.75], [-2.0, 0.0, 1.05]];
+    let goal = [-2.0, 0.0, 1.05];
+    let (grid, inf, meas, esdf) = build_scene(&pts, pos, yaw, Vec::new(), 0.0);
+    let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
+    let cfg = Mppi3dConfig::default();
+    let mut ctrl_sw = Mppi3dController::new();
+    match ctrl_sw.step(pos, yaw, LtNavTwist::default(), &switchback, goal, None, false, 0.02, &cfg, &view, &esdf) {
+        Mppi3dStepOutcome::Command { twist, .. } => {
+            assert!(
+                twist.wz.abs() > 0.05 || twist.vx.abs() > 0.02,
+                "180-deg sloped landing switchback must actively turn instead of freezing: {twist:?}"
+            );
+        }
+        other => panic!("sloped landing switchback must not block: {other:?}"),
+    }
+}
+
+// Starting with rect bumper grazing an ESDF=0 voxel behind the robot (start_d == 0.0)
+// must step forward out of margin instead of rejecting 100% of rollouts at t=0.
+#[test]
+fn rect_guard_margin_departure() {
+    let mut pts = Vec::new();
+    // Obstacle block touching the rear bumper at x = -0.48 m while forward +X is open.
+    push_wall(&mut pts, -0.52, -0.35, -0.48, 0.35);
+    let pos = [0.0, 0.0, 0.45];
+    let yaw = 0.0_f64;
+    let ref_path = [pos, [2.0, 0.0, 0.45]];
+    let goal = [2.0, 0.0, 0.45];
+    let (grid, inf, meas, esdf) = build_scene(&pts, pos, yaw, Vec::new(), 0.0);
+    let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
+    let cfg = Mppi3dConfig {
+        rect_half_extents: Some([0.50, 0.30]),
+        ..Default::default()
+    };
+    let mut ctrl = Mppi3dController::new();
+    match ctrl.step(
+        pos,
+        yaw,
+        LtNavTwist::default(),
+        &ref_path,
+        goal,
+        None,
+        false,
+        0.02,
+        &cfg,
+        &view,
+        &esdf,
+    ) {
+        Mppi3dStepOutcome::Command { twist, margin_escaping, .. } => {
+            assert!(margin_escaping, "expected margin departure when rear bumper grazes ESDF=0");
+            assert!(
+                twist.vx > 0.05,
+                "expected forward departure out of rear bumper graze, got {twist:?}"
+            );
+        }
+        other => panic!("rect_guard margin departure must not deadlock at t=0: {other:?}"),
+    }
 }

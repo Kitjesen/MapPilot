@@ -191,13 +191,12 @@ fn bench_20k_lidar_scan_pipeline() {
     let ms_per_frame = (t_upd + t_clu + t_vol) / nf;
     println!(
         "[motion_layer bench] 20k LiDAR frame pipeline: {ms_per_frame:.3} ms/frame \
-         (upd={:.3}, clu={:.3}, vol={:.3} | cells={}, obstacles={}, rays={})",
+         (upd={:.3}, clu={:.3}, vol={:.3} | hit_cells={}, free_cells={})",
         t_upd / nf,
         t_clu / nf,
         t_vol / nf,
-        layer.hit_cells.size() + layer.free_cells.size(),
-        layer.stats.obstacle_cells,
-        layer.stats.raycast_rays
+        layer.hit_cells.size(),
+        layer.free_cells.size()
     );
     assert!(layer.hit_cells.size() > 0);
 }

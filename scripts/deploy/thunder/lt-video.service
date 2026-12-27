@@ -18,9 +18,9 @@ Environment=LINGTU_REPO=/opt/lingtu/current
 Environment=LINGTU_VIDEO_BIN=/opt/lingtu/current/bin/lingtu_camera_webrtc
 Environment=LINGTU_VIDEO_ENCODER=auto
 EnvironmentFile=-/opt/lingtu/current/etc/lingtu/release-runtime.env
+EnvironmentFile=-/run/lingtu/session.env
 EnvironmentFile=-/etc/lingtu/stack.env
 EnvironmentFile=-/etc/lingtu/video.env
-EnvironmentFile=-/run/lingtu/session.env
 ExecStartPre=/bin/rm -f -- ${LINGTU_VIDEO_STATUS_FILE}
 ExecStart=/bin/bash /opt/lingtu/current/scripts/deploy/thunder/run_video.sh
 Restart=on-failure

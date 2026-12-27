@@ -736,15 +736,36 @@ impl LtlioFrontend {
             self.cfg.zupt_max_gyro_rad_s
         };
         let window = self.imu.entries_in_range(scan_start_s - 0.1, scan_end_s);
-        !window.is_empty()
-            && window.iter().all(|(s, raw)| {
-                let gyr_unbiased = sub3(raw.gyr, s.bw);
-                let gyr_ok = norm3(gyr_unbiased) <= gyro_thresh;
-                let acc_unbiased = sub3(raw.acc, s.ba);
-                let g_norm = norm3(s.g).max(1.0e-3);
-                let acc_dev = (norm3(acc_unbiased) - g_norm).abs();
-                gyr_ok && acc_dev <= acc_thresh
-            })
+        if window.is_empty() {
+            return false;
+        }
+        let max_gyr_peak = 3.0 * gyro_thresh;
+        let max_acc_peak = 3.0 * acc_thresh;
+        let mut sum_gyr_sq = 0.0_f64;
+        let mut sum_acc_dev_sq = 0.0_f64;
+        let mut sum_gyr_vec = [0.0_f64; 3];
+        for (s, raw) in &window {
+            let gyr_unbiased = sub3(raw.gyr, s.bw);
+            let gyr_norm = norm3(gyr_unbiased);
+            let acc_unbiased = sub3(raw.acc, s.ba);
+            let g_norm = norm3(s.g).max(1.0e-3);
+            let acc_dev = (norm3(acc_unbiased) - g_norm).abs();
+            if !gyr_norm.is_finite()
+                || !acc_dev.is_finite()
+                || gyr_norm > max_gyr_peak
+                || acc_dev > max_acc_peak
+            {
+                return false;
+            }
+            sum_gyr_sq += gyr_norm * gyr_norm;
+            sum_acc_dev_sq += acc_dev * acc_dev;
+            sum_gyr_vec = add3(sum_gyr_vec, gyr_unbiased);
+        }
+        let inv_n = 1.0 / (window.len() as f64);
+        let rms_gyr = (sum_gyr_sq * inv_n).sqrt();
+        let rms_acc_dev = (sum_acc_dev_sq * inv_n).sqrt();
+        let mean_gyr_norm = norm3(scale3(sum_gyr_vec, inv_n));
+        rms_gyr <= gyro_thresh && mean_gyr_norm <= gyro_thresh && rms_acc_dev <= acc_thresh
     }
 
     /// Bounded recovery after sustained rejections in Mapping mode when the 200 Hz IMU
@@ -1588,5 +1609,82 @@ mod tests {
         assert!(out.update_accepted);
         assert!(out.converged, "expected convergence on single < converge_eps step");
         assert_eq!(out.iter_num, 1, "should break immediately once max_pose_delta < converge_eps");
+    }
+
+    // Standing vibration spikes within 3x peak guard keep RMS quiet for ZUPT/lockout recovery,
+    // while sustained motion (> RMS thresh) or shock spikes (> 3x peak guard) reject.
+    #[test]
+    fn quiet_window_tolerates_vibration() {
+        let mut cfg = LtlioFrontendConfig::default();
+        cfg.imu.imu_init_samples = 5;
+        cfg.imu.static_gyro_thresh = 0.05;
+        cfg.imu.static_acc_thresh = 0.35;
+        let mut fe = LtlioFrontend::new(cfg);
+
+        let mut t = 1.0_f64;
+        for _ in 0..10 {
+            let _ = fe.feed_imu(&ImuSample {
+                stamp_s: t,
+                az: 9.80665,
+                ..Default::default()
+            });
+            t += 0.01;
+        }
+        assert!(fe.is_imu_initialized());
+
+        // Window 1: 20 samples with two brief quadruped servo buzz spikes (1.6x thresh < 3x peak).
+        let w1_start = t + 0.1;
+        for i in 0..20 {
+            let (gz, da) = if i == 5 {
+                (0.08, 0.55)
+            } else if i == 14 {
+                (-0.08, -0.55)
+            } else {
+                (0.005, 0.02)
+            };
+            let _ = fe.feed_imu(&ImuSample {
+                stamp_s: t,
+                gz,
+                az: 9.80665 + da,
+                ..Default::default()
+            });
+            t += 0.01;
+        }
+        assert!(
+            fe.is_imu_quiet_window(w1_start, t),
+            "standing servo vibration should pass RMS + 3x peak quiet check"
+        );
+
+        // Window 2: sustained rotation above gyro RMS threshold must reject.
+        let w2_start = t + 0.1;
+        for _ in 0..20 {
+            let _ = fe.feed_imu(&ImuSample {
+                stamp_s: t,
+                gz: 0.07,
+                az: 9.80665,
+                ..Default::default()
+            });
+            t += 0.01;
+        }
+        assert!(
+            !fe.is_imu_quiet_window(w2_start, t),
+            "sustained rotation above RMS threshold must not be quiet"
+        );
+
+        // Window 3: single shock spike (> 3x acc_thresh) must reject despite low RMS.
+        let w3_start = t + 0.1;
+        for i in 0..20 {
+            let da = if i == 10 { 1.25 } else { 0.0 };
+            let _ = fe.feed_imu(&ImuSample {
+                stamp_s: t,
+                az: 9.80665 + da,
+                ..Default::default()
+            });
+            t += 0.01;
+        }
+        assert!(
+            !fe.is_imu_quiet_window(w3_start, t),
+            "single shock exceeding 3x peak guard must not be quiet"
+        );
     }
 }

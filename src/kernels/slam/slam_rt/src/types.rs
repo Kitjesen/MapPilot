@@ -252,39 +252,6 @@ impl Default for LidarFrame {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct GnssSample {
-    pub stamp_s: f64,
-    pub east: f64,
-    pub north: f64,
-    pub up: f64,
-    pub ve: f64,
-    pub vn: f64,
-    pub vu: f64,
-    pub cov_e: f64,
-    pub cov_n: f64,
-    pub cov_u: f64,
-    pub fix_type: String,
-}
-
-impl Default for GnssSample {
-    fn default() -> Self {
-        Self {
-            stamp_s: 0.0,
-            east: 0.0,
-            north: 0.0,
-            up: 0.0,
-            ve: 0.0,
-            vn: 0.0,
-            vu: 0.0,
-            cov_e: 99.0,
-            cov_n: 99.0,
-            cov_u: 99.0,
-            fix_type: "NO_FIX".to_owned(),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct OdomSample {
     pub stamp_s: f64,
@@ -741,7 +708,6 @@ pub trait SlamBackend {
 
     fn feed_imu(&mut self, sample: &ImuSample) -> Status;
     fn feed_lidar(&mut self, frame: &LidarFrame) -> Status;
-    fn feed_gnss(&mut self, sample: &GnssSample) -> Status;
     fn feed_visual_odom(&mut self, sample: &OdomSample) -> Status;
 
     fn set_initial_pose(&mut self, pose: &Pose3d) -> Status;

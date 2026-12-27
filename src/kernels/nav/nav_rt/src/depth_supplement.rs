@@ -28,6 +28,8 @@ pub struct DepthConfig {
     pub confirm_frames: u8,
     pub ttl_s: f64,
     pub shm_name: Option<String>,
+    pub self_filter_half_length_m: f64,
+    pub self_filter_half_width_m: f64,
 }
 
 impl Default for DepthConfig {
@@ -45,6 +47,8 @@ impl Default for DepthConfig {
             confirm_frames: 2,
             ttl_s: 0.50,
             shm_name: None,
+            self_filter_half_length_m: 0.28,
+            self_filter_half_width_m: 0.20,
         }
     }
 }
@@ -223,9 +227,9 @@ pub fn transform_from_xyz_rpy(pose: [f64; 6]) -> RigidTransform {
     }
 }
 
-fn chassis_self_filtered(p_body: [f64; 3]) -> bool {
-    p_body[0].abs() <= 0.28
-        && p_body[1].abs() <= 0.20
+fn chassis_self_filtered(p_body: [f64; 3], half_length_m: f64, half_width_m: f64) -> bool {
+    p_body[0].abs() <= half_length_m
+        && p_body[1].abs() <= half_width_m
         && p_body[2] >= -0.40
         && p_body[2] <= 0.12
 }
@@ -263,6 +267,20 @@ impl DepthSupplementFilter {
         cfg.min_frame_hits = cfg.min_frame_hits.max(1);
         cfg.confirm_frames = cfg.confirm_frames.clamp(1, 5);
         cfg.ttl_s = cfg.ttl_s.clamp(0.10, 2.0);
+        cfg.self_filter_half_length_m = if cfg.self_filter_half_length_m.is_finite()
+            && cfg.self_filter_half_length_m > 0.0
+        {
+            cfg.self_filter_half_length_m.clamp(0.10, 1.00)
+        } else {
+            0.28
+        };
+        cfg.self_filter_half_width_m = if cfg.self_filter_half_width_m.is_finite()
+            && cfg.self_filter_half_width_m > 0.0
+        {
+            cfg.self_filter_half_width_m.clamp(0.10, 0.80)
+        } else {
+            0.20
+        };
         let enabled = cfg.enabled;
         let cam_to_body = transform_from_xyz_rpy(cfg.camera_to_body);
         let cam_to_body_r = cam_to_body.rot_matrix();
@@ -374,6 +392,8 @@ impl DepthSupplementFilter {
 
         let r_cb = self.cam_to_body_r;
         let t_cb = self.cam_to_body_t;
+        let self_hl = self.cfg.self_filter_half_length_m;
+        let self_hw = self.cfg.self_filter_half_width_m;
         let r_mb = map_body.rot_matrix();
         let t_mb = [map_body.tx, map_body.ty, map_body.tz];
 
@@ -399,7 +419,7 @@ impl DepthSupplementFilter {
                 let pb0 = t_cb[0] + d * (r_cb[0][0] * xn + by0);
                 let pb1 = t_cb[1] + d * (r_cb[1][0] * xn + by1);
                 let pb2 = t_cb[2] + d * (r_cb[2][0] * xn + by2);
-                if chassis_self_filtered([pb0, pb1, pb2]) {
+                if chassis_self_filtered([pb0, pb1, pb2], self_hl, self_hw) {
                     continue;
                 }
                 let pm0 = t_mb[0] + r_mb[0][0] * pb0 + r_mb[0][1] * pb1 + r_mb[0][2] * pb2;
@@ -806,6 +826,48 @@ mod tests {
         assert!(filter.ingest_frame(&frame_b, &intr, &pose, 0.39, 10.35));
         assert_eq!(filter.stats().frames_applied, 2);
         assert!(filter.stats().confirmed_voxels > 0);
+    }
+
+    // Configured half-extents filter Thunder V4 front legs while default Go2 extents keep them outside.
+    #[test]
+    fn self_filter_extents() {
+        let leg_pt = [0.42, 0.25, -0.20];
+        let go2 = DepthConfig::default();
+        assert!(!chassis_self_filtered(
+            leg_pt,
+            go2.self_filter_half_length_m,
+            go2.self_filter_half_width_m,
+        ));
+        assert!(chassis_self_filtered(leg_pt, 0.50, 0.32));
+
+        // Verify end-to-end filtering of points inside configured half-length/width.
+        let cfg = DepthConfig {
+            enabled: true,
+            camera_to_body: [0.0, 0.0, 0.0, -FRAC_PI_2, 0.0, -FRAC_PI_2],
+            extrinsic_set: true,
+            pixel_stride: 1,
+            min_frame_hits: 1,
+            confirm_frames: 1,
+            self_filter_half_length_m: 0.50,
+            self_filter_half_width_m: 0.32,
+            ..DepthConfig::default()
+        };
+        let mut filter = DepthSupplementFilter::new(cfg, 0.05);
+        let intr = make_intr(16, 16, 40.0, 40.0);
+        let pose = RigidTransform {
+            tx: 0.0,
+            ty: 0.0,
+            tz: 0.40,
+            qx: 0.0,
+            qy: 0.0,
+            qz: 0.0,
+            qw: 1.0,
+            stamp_s: 0.0,
+        };
+        // Depth = 0.42 m straight ahead lies inside Thunder V4's 0.50 m half-length box.
+        let frame = make_u16_frame(16, 16, &vec![0.42; 16 * 16], 1.0);
+        assert!(!filter.ingest_frame(&frame, &intr, &pose, 0.40, 1.0));
+        assert!(filter.confirmed_points().is_empty());
     }
 
     #[test]

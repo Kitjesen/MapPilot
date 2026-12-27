@@ -33,7 +33,6 @@ use serde_json::json;
 
 const SEMANTIC_TERRAIN_WIRE_KEY: &str = "rt/perception/semantic_terrain";
 const DEFAULT_QUERY_WIRE_KEY: &str = "rt/perception/surface_semantics/query";
-const STATUS_WIRE_KEY: &str = "rt/perception/surface_semantics/status";
 
 // CAD-nominal Go2 D435i optical->body extrinsic: [0.28, 0, 0.1] m, roll -100 deg, yaw -90 deg.
 const DEFAULT_CAMERA_TO_BODY: [f64; 6] = [
@@ -287,7 +286,6 @@ struct QueryRequest {
 fn dispatch_query(
     pipeline: &Arc<SurfacePipeline>,
     pub_terrain: &BusPublisher,
-    pub_status: Option<&BusPublisher>,
     payload: &[u8],
 ) -> Result<Vec<u8>, String> {
     let req: QueryRequest = if payload.is_empty() {
@@ -331,11 +329,6 @@ fn dispatch_query(
                     DEFAULT_RESOLUTION_M,
                 );
                 pub_terrain.publish_bytes(&batch)?;
-            }
-            if let Some(status_pub) = pub_status {
-                if let Ok(bytes) = serde_json::to_vec(&reply.status_json) {
-                    let _ = status_pub.publish_bytes(&bytes);
-                }
             }
             reply.status_json
         }
@@ -484,17 +477,12 @@ fn run_daemon(opts: Options) -> Result<(), String> {
         SEMANTIC_TERRAIN_WIRE_KEY,
         QosProfile::Default,
     )?);
-    let pub_status = Arc::new(session.declare_publisher(
-        STATUS_WIRE_KEY,
-        QosProfile::SystemStatus,
-    )?);
 
     let _queryable = if opts.query_enabled {
         let pipe_q = Arc::clone(&pipeline);
         let terrain_q = Arc::clone(&pub_terrain);
-        let status_q = Arc::clone(&pub_status);
         Some(session.declare_queryable(&opts.query_topic, move |_key, payload| {
-            dispatch_query(&pipe_q, &terrain_q, Some(&status_q), payload)
+            dispatch_query(&pipe_q, &terrain_q, payload)
         })?)
     } else {
         None
@@ -572,9 +560,6 @@ fn run_daemon(opts: Options) -> Result<(), String> {
 
         if last_status_pub.elapsed() >= Duration::from_secs(1) {
             last_status_pub = Instant::now();
-            if let Ok(bytes) = serde_json::to_vec(&pipeline.status_json()) {
-                let _ = pub_status.publish_bytes(&bytes);
-            }
             write_status_snapshot(
                 opts.status_file.as_ref(),
                 &pipeline,
@@ -691,7 +676,7 @@ mod tests {
         let terrain_q = Arc::clone(&pub_terrain);
         let _q = srv
             .declare_queryable(DEFAULT_QUERY_WIRE_KEY, move |_k, payload| {
-                dispatch_query(&pipe_q, &terrain_q, None, payload)
+                dispatch_query(&pipe_q, &terrain_q, payload)
             })
             .expect("declare queryable");
 

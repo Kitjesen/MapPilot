@@ -1225,6 +1225,8 @@ class RuntimeModeController:
                 self._observed_explore_boot_id = obs["explore_boot_id"]
 
             if not drifts and not self._state_dirty:
+                if current.relocalization_pending:
+                    self._clear_pending_relocalization_if_converged(current)
                 return obs
 
             # Do not issue RPCs while a daemon heartbeat is absent (still restarting).
@@ -1362,6 +1364,8 @@ class RuntimeModeController:
                     ),
                     notify=True,
                 )
+                if reloc_pending and not need_slam and not nav_restarted:
+                    self._clear_pending_relocalization_if_converged(self.current_mode())
             except Exception as exc:
                 self._state_dirty = True
                 logger.warning("Mode reconciler convergence failed (%s): %s", reason, exc)
@@ -1372,6 +1376,67 @@ class RuntimeModeController:
             return self.reconcile_status()
         finally:
             self._lock.release()
+
+    def _clear_pending_relocalization_if_converged(self, current: ModeState) -> None:
+        """Clear relocalization_pending and release navd hold once slamd reports converged localization."""
+
+        if not current.relocalization_pending or current.last_error == "nav_restarted_hold_required":
+            return
+        slam_path = resolve_slam_status_path(env=current.env, environment=self._environment)
+        slam_max = _optional_float(self._environment.get("LINGTU_SLAM_STATUS_MAX_AGE_S") or 5.0) or 5.0
+        slam_snap, _, slam_fresh = self._read_status_snapshot(
+            slam_path,
+            wall_keys=("snapshot_written_at_s",),
+            max_age_s=slam_max,
+        )
+        if not slam_fresh or slam_snap is None or slam_snap.get("alive") is False:
+            return
+        live_mode = str(slam_snap.get("mode") or "").strip().lower()
+        reloc_state = str(slam_snap.get("relocalization_state") or "").strip().lower()
+        if (
+            live_mode != "localization"
+            or slam_snap.get("map_loaded") is not True
+            or reloc_state not in _RELOC_READY_STATES
+        ):
+            return
+        try:
+            self._assert_not_estopped()
+        except ModeSwitchError:
+            return
+        nav = self._nav_commands or (
+            self._nav_commands_provider() if self._nav_commands_provider else None
+        )
+        resume_fn = getattr(nav, "resume_autonomy_with_receipt", None) if nav is not None else None
+        if callable(resume_fn):
+            try:
+                receipt = resume_fn(f"reconcile_relocalized:{current.mode}")
+            except Exception as exc:
+                logger.warning("Reconciler relocalization hold release failed: %s", exc)
+                return
+            if isinstance(receipt, Mapping) and receipt.get("accepted") is False:
+                logger.warning(
+                    "Reconciler relocalization hold release rejected: %s",
+                    receipt.get("reason") or "rejected",
+                )
+                return
+        prev_cancel = self._hold_release_cancel
+        if prev_cancel is not None:
+            prev_cancel.set()
+            self._hold_release_cancel = None
+        cleared_error = (
+            None
+            if current.last_error and current.last_error.startswith("relocalization_")
+            else current.last_error
+        )
+        self._set_state(
+            replace(
+                current,
+                relocalization_pending=False,
+                last_error=cleared_error,
+                updated_at=self._wall_clock(),
+            ),
+            notify=True,
+        )
 
     def start_reconciler(self, *, interval_s: float = _RECONCILE_DEFAULT_INTERVAL_S) -> None:
         """Start the background desired-vs-observed reconciliation loop."""

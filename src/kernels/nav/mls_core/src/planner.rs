@@ -17,7 +17,7 @@ use crate::{
 
 fn surface_height_at(
     index: &route_check::Index,
-    surface: Option<&crate::query::Surface>,
+    surface: &crate::query::Surface,
     x: i32,
     y: i32,
     expected_z: f64,
@@ -26,10 +26,10 @@ fn surface_height_at(
 ) -> Option<f64> {
     let entries = index.surface_entries(x, y)?;
     let mut best = None;
-    let use_metric = surface.is_some_and(|s| s.surface_z().is_some());
+    let use_metric = surface.surface_z().is_some();
     for &(cz, idx) in entries {
         let value = if use_metric {
-            surface.unwrap().cell_z_m(idx as usize, resolution)
+            surface.cell_z_m(idx as usize, resolution)
         } else {
             f64::from(cz + 1) * resolution
         };
@@ -58,15 +58,8 @@ pub const LT_MLS_ENDPOINT_FAIL_NONE: u32 = 0;
 pub const LT_MLS_ENDPOINT_FAIL_START_SNAP: u32 = 1;
 pub const LT_MLS_ENDPOINT_FAIL_GOAL_SNAP: u32 = 2;
 
-pub const LT_MLS_TRAV_FAIL_NONE: u32 = 0;
-pub const LT_MLS_TRAV_FAIL_OUTSIDE_BOUNDS: u32 = 1;
-pub const LT_MLS_TRAV_FAIL_UNKNOWN_SPACE: u32 = 2;
-pub const LT_MLS_TRAV_FAIL_GROUND_SUPPORT: u32 = 3;
-pub const LT_MLS_TRAV_FAIL_EXTERNAL_PREBLOCKED_BELOW: u32 = 4;
 pub const LT_MLS_TRAV_FAIL_EXTERNAL_PREBLOCKED_BODY: u32 = 5;
-pub const LT_MLS_TRAV_FAIL_OCCUPIED_BODY: u32 = 6;
 
-pub const LT_MLS_OUTCOME_NOT_STARTED: u32 = 0;
 pub const LT_MLS_OUTCOME_FOUND: u32 = 1;
 pub const LT_MLS_OUTCOME_EXHAUSTED: u32 = 2;
 pub const LT_MLS_OUTCOME_ITERATION_LIMIT: u32 = 3;
@@ -243,13 +236,13 @@ pub(crate) fn derive_surface_and_graph_config(
     cfg: &LtMlsPlannerConfig,
     resolution: f64,
 ) -> Result<(LtMlsConfig, LtMlsGraphConfig), i32> {
-    derive_surface_and_graph_config_inner(cfg, resolution, false).map(|(s, g, _, _)| (s, g))
+    derive_surface_and_graph_config_inner(cfg, resolution, false).map(|(s, g, _, _, _)| (s, g))
 }
 
 pub(crate) fn derive_pcd_surface_and_graph_config(
     cfg: &LtMlsPlannerConfig,
     resolution: f64,
-) -> Result<(LtMlsConfig, LtMlsGraphConfig, f32, f32), i32> {
+) -> Result<(LtMlsConfig, LtMlsGraphConfig, f32, f32, f32), i32> {
     derive_surface_and_graph_config_inner(cfg, resolution, true)
 }
 
@@ -257,7 +250,7 @@ fn derive_surface_and_graph_config_inner(
     cfg: &LtMlsPlannerConfig,
     resolution: f64,
     has_metric_z: bool,
-) -> Result<(LtMlsConfig, LtMlsGraphConfig, f32, f32), i32> {
+) -> Result<(LtMlsConfig, LtMlsGraphConfig, f32, f32, f32), i32> {
     if !resolution.is_finite() || resolution <= 0.0 {
         return Err(-2);
     }
@@ -286,6 +279,21 @@ fn derive_surface_and_graph_config_inner(
     } else {
         0
     };
+    // Continuous cell clearance using voxel-center wall distance with 0.25-cell voxel-snap
+    // tolerance (`(w + 1.25) * res >= robot_radius`), clamped >= 0.25 whenever `r >= res` so
+    // `w = 0.0` and diagonal `0.207` stay blocked while real 0.75-0.95 m doorways (`w = 2.0`
+    // at 0.10 m, `w = 1.0` at 0.20 m) are never sealed by 1 cm of global grid quantization.
+    let metric_wall_clearance_cells = if has_metric_z && resolution > 0.0 && cfg.robot_radius > 0.0
+    {
+        let raw = (cfg.robot_radius / resolution - 1.25).max(0.0);
+        if cfg.robot_radius >= resolution {
+            raw.max(0.25) as f32
+        } else {
+            raw as f32
+        }
+    } else {
+        0.0
+    };
     let cell_scale = if resolution < 0.20 {
         ((0.20 / resolution).round() as i32).max(1)
     } else {
@@ -305,7 +313,13 @@ fn derive_surface_and_graph_config_inner(
         max_step_cells: step_cells,
         horizontal_hop_cells: height_stride,
     };
-    Ok((surface, graph, step_limit_m, bh as f32))
+    Ok((
+        surface,
+        graph,
+        step_limit_m,
+        bh as f32,
+        metric_wall_clearance_cells,
+    ))
 }
 
 pub(crate) fn compute_metric_bounds(
@@ -380,7 +394,7 @@ pub(crate) fn query_column_surface(
     }
     let cell_x = (point.x / resolution).floor() as i32;
     let cell_y = (point.y / resolution).floor() as i32;
-    let surface = state.query_surface.get();
+    let surface = state.query_surface();
     let index = state
         .geometry_index
         .get_or_init(|| route_check::Index::new(state));
@@ -417,26 +431,6 @@ pub(crate) fn has_surface_support(
     query_column_surface(state, cfg, point, resolution).is_some()
 }
 
-pub(crate) fn is_step_within_limits(
-    cfg: &LtMlsPlannerConfig,
-    dx: f64,
-    dy: f64,
-    dz: f64,
-) -> bool {
-    let rise = dz.abs();
-    let horizontal = dx.hypot(dy);
-    if cfg.max_step_height > 0.0 && rise > cfg.max_step_height + METRIC_EPS {
-        return false;
-    }
-    if rise <= METRIC_EPS {
-        return true;
-    }
-    if horizontal <= METRIC_EPS {
-        return false;
-    }
-    cfg.max_slope <= 0.0 || rise <= cfg.max_slope * horizontal + METRIC_EPS
-}
-
 pub(crate) fn metric_connection_within_limits(
     state: &PlannerState,
     cfg: &LtMlsPlannerConfig,
@@ -445,13 +439,30 @@ pub(crate) fn metric_connection_within_limits(
     to: LtMlsPoint,
 ) -> bool {
     let (dx, dy, dz) = (to.x - from.x, to.y - from.y, to.z - from.z);
-    if is_step_within_limits(cfg, dx, dy, dz) {
+    let rise = dz.abs();
+    let horizontal = dx.hypot(dy);
+    let surface = state.query_surface();
+    let has_surface_z = surface.surface_z().is_some();
+    let step_limit = metric_step_limit(cfg.max_step_height, resolution, surface.has_metric_z());
+    if cfg.max_step_height > 0.0 && rise > step_limit + METRIC_EPS {
+        return false;
+    }
+    if rise <= METRIC_EPS {
         return true;
     }
-    if cfg.ground_support == 0
-        || dx.hypot(dy) <= METRIC_EPS
-        || (cfg.max_step_height > 0.0 && dz.abs() > cfg.max_step_height + METRIC_EPS)
-    {
+    if horizontal <= METRIC_EPS {
+        return false;
+    }
+    if ground_query::slope_ok_for_segment(
+        horizontal,
+        rise,
+        resolution,
+        cfg.max_slope,
+        has_surface_z,
+    ) {
+        return true;
+    }
+    if cfg.ground_support == 0 {
         return false;
     }
     match (
@@ -461,55 +472,6 @@ pub(crate) fn metric_connection_within_limits(
         (Some(a), Some(b)) => (a - b).abs() <= METRIC_EPS,
         _ => false,
     }
-}
-
-pub(crate) fn no_go_intersects(
-    cfg: &LtMlsPlannerConfig,
-    resolution: f64,
-    regions: &[LtMlsMetricRegion],
-    from: LtMlsPoint,
-    to: LtMlsPoint,
-    radius: f64,
-) -> bool {
-    if regions.is_empty() || !resolution.is_finite() || resolution <= 0.0 {
-        return false;
-    }
-    let (below, above) = body_vertical_extent(cfg, resolution);
-    regions
-        .iter()
-        .any(|&reg| route_check::no_go(reg, from, to, radius, below, above))
-}
-
-pub(crate) fn is_external_preblocked_at(
-    cfg: &LtMlsPlannerConfig,
-    resolution: f64,
-    regions: &[LtMlsExternalBlockedRegion],
-    point: LtMlsPoint,
-) -> bool {
-    if regions.is_empty() || !resolution.is_finite() || resolution <= 0.0 {
-        return false;
-    }
-    let (below, above) = body_vertical_extent(cfg, resolution);
-    let reach = cfg.robot_radius;
-    for reg in regions {
-        if !reg.center.finite()
-            || !reg.radius_xy_m.is_finite()
-            || !reg.min_z.is_finite()
-            || !reg.max_z.is_finite()
-            || reg.radius_xy_m <= 0.0
-            || reg.min_z > reg.max_z
-        {
-            continue;
-        }
-        if point.z + above < reg.min_z || point.z - below > reg.max_z {
-            continue;
-        }
-        let limit = reg.radius_xy_m + reach;
-        if (point.x - reg.center.x).abs() <= limit && (point.y - reg.center.y).abs() <= limit {
-            return true;
-        }
-    }
-    false
 }
 
 /// Complete `OctoPlanner3D::startPlan` route query over `state`: bounds check,
@@ -761,16 +723,12 @@ pub fn plan_route_with_live_and_cost(
                         && meta.start_raw_outside_bounds == 0
                     {
                         meta.endpoint_failure = LT_MLS_ENDPOINT_FAIL_START_SNAP;
-                        let no_go_reach = cfg.robot_radius + body_pad;
-                        if no_go_intersects(
-                            cfg,
-                            resolution,
-                            no_go_regions,
-                            start.point,
-                            start.point,
-                            no_go_reach,
-                        ) || is_external_preblocked_at(cfg, resolution, ext_regions, start.point)
-                        {
+                        if ground_query::point_blocked_by_regions(
+                            state,
+                            query_start.point,
+                            &ground_cfg,
+                            &blocked_regions,
+                        ) {
                             meta.start_failure = LT_MLS_TRAV_FAIL_EXTERNAL_PREBLOCKED_BODY;
                         }
                     }
@@ -946,5 +904,27 @@ mod tests {
         assert_eq!(blocked_meta.outcome, LT_MLS_OUTCOME_EXHAUSTED);
         assert_eq!(blocked_meta.endpoint_failure, LT_MLS_ENDPOINT_FAIL_START_SNAP);
         assert_eq!(blocked_meta.start_failure, LT_MLS_TRAV_FAIL_EXTERNAL_PREBLOCKED_BODY);
+
+        // Square corner of a no-go zone and low floor-band obstacle both classify identically
+        // to ground_query::region_blocks_segment (no start_snap_exhausted misclassification).
+        let corner_nogo = [LtMlsMetricRegion {
+            min: LtMlsPoint { x: -1.32, y: 0.28, z: 0.0 },
+            max: LtMlsPoint { x: -0.90, y: 0.70, z: 1.0 },
+        }];
+        let (_, corner_meta) =
+            plan_route(&state, &cfg, 0.20, Some(bounds), start, goal, &corner_nogo, &[], || false)
+                .unwrap();
+        assert_eq!(corner_meta.start_failure, LT_MLS_TRAV_FAIL_EXTERNAL_PREBLOCKED_BODY);
+
+        let low_band = [LtMlsExternalBlockedRegion {
+            center: LtMlsPoint { x: -1.5, y: 0.1, z: 0.05 },
+            radius_xy_m: 0.30,
+            min_z: 0.0,
+            max_z: 0.15,
+        }];
+        let (_, low_meta) =
+            plan_route(&state, &cfg, 0.20, Some(bounds), start, goal, &[], &low_band, || false)
+                .unwrap();
+        assert_eq!(low_meta.start_failure, LT_MLS_TRAV_FAIL_EXTERNAL_PREBLOCKED_BODY);
     }
 }

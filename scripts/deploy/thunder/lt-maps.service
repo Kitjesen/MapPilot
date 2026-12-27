@@ -18,9 +18,9 @@ Environment=LINGTU_MAPD_BIN=/opt/lingtu/current/bin/mapd
 Environment=LINGTU_MAPD_STATUS_FILE=/dev/shm/lingtu/mapd_status.json
 Environment=LINGTU_DDS_DOMAIN_ID=0
 EnvironmentFile=-/opt/lingtu/current/etc/lingtu/release-runtime.env
+EnvironmentFile=-/run/lingtu/session.env
 EnvironmentFile=-/etc/lingtu/stack.env
 EnvironmentFile=-/etc/lingtu/maps.env
-EnvironmentFile=-/run/lingtu/session.env
 ExecStartPre=/bin/rm -f /dev/shm/lingtu/mapd_status.json
 ExecStart=/bin/bash -lc 'source /opt/lingtu/config/thunder-runtime-env.sh; if [ ! -x "$${LINGTU_MAPD_BIN}" ]; then echo "ERROR: native maps runtime is missing or not executable: $${LINGTU_MAPD_BIN}" >&2; echo "Build it with: bash scripts/build/build_mapd.sh" >&2; exit 2; fi; exec "$${LINGTU_MAPD_BIN}" --domain-id "$${LINGTU_DDS_DOMAIN_ID}" --status-file "$${LINGTU_MAPD_STATUS_FILE}"'
 Restart=on-failure

@@ -15,7 +15,6 @@ def test_listener_stops_with_gateway():
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
     gateway = GatewayModule(host="127.0.0.1", grpc_port=port)
-    gateway._drift_watchdog_enabled = False
     gateway._run_server = lambda stopped: stopped.wait(3)
     start_background_threads(gateway)
     try:
@@ -40,7 +39,6 @@ def test_deferred_gateway_starts_grpc_once_without_http_thread(monkeypatch):
     monkeypatch.setattr(rpc_server, "start", start_once)
     gateway = GatewayModule(host="127.0.0.1", grpc_port=0)
     gateway._defer_server = True
-    gateway._drift_watchdog_enabled = False
     start_background_threads(gateway)
     try:
         listener = gateway._grpc_server

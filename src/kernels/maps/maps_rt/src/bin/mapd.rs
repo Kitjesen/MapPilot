@@ -437,14 +437,7 @@ mapd [options]
                 opts.snapshot_timeout_s = if v == 0 { 0 } else { v.max(5) };
             }
             "--disable-query" => opts.query_enabled = false,
-            "--query-socket"
-            | "--query-max-json-bytes"
-            | "--max-points"
-            | "--max-cloud-bytes"
-            | "--max-fields"
-            | "--max-point-step"
-            | "--max-string-bytes"
-            | "--max-scene-bytes" => {
+            "--query-socket" | "--max-points" => {
                 let _ = next(&mut i)?;
             }
             other => return Err(format!("unknown option: {other}")),
@@ -782,10 +775,6 @@ fn run_daemon(opts: Options) -> Result<(), String> {
     let occupancy_pub = session.declare_publisher(
         topics::MAPS_OCCUPANCY.wire_key,
         topics::MAPS_OCCUPANCY.qos,
-    )?;
-    let elevation_pub = session.declare_publisher(
-        topics::MAPS_ELEVATION.wire_key,
-        topics::MAPS_ELEVATION.qos,
     )?;
     let esdf_pub = session.declare_publisher(
         topics::MAPS_ESDF.wire_key,
@@ -1216,7 +1205,6 @@ fn run_daemon(opts: Options) -> Result<(), String> {
                     collision_pub.stats(),
                     accum_cloud_pub.stats(),
                     occupancy_pub.stats(),
-                    elevation_pub.stats(),
                     esdf_pub.stats(),
                     scene_pub.stats(),
                 ]);
@@ -1263,7 +1251,6 @@ fn run_daemon(opts: Options) -> Result<(), String> {
             collision_pub.stats(),
             accum_cloud_pub.stats(),
             occupancy_pub.stats(),
-            elevation_pub.stats(),
             esdf_pub.stats(),
             scene_pub.stats(),
         ]);

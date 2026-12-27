@@ -19,9 +19,9 @@ Environment=LINGTU_REPO=/opt/lingtu/current
 Environment=LINGTU_EXPLORE_STATUS_FILE=/dev/shm/lingtu/explore_status.json
 Environment=LINGTU_DDS_DOMAIN_ID=0
 EnvironmentFile=-/opt/lingtu/current/etc/lingtu/release-runtime.env
+EnvironmentFile=-/run/lingtu/session.env
 EnvironmentFile=-/etc/lingtu/stack.env
 EnvironmentFile=-/etc/lingtu/explore.env
-EnvironmentFile=-/run/lingtu/session.env
 ExecStart=/bin/bash /opt/lingtu/current/scripts/deploy/thunder/run_explore_dds.sh
 # An Explore endpoint failure must not leave a previously dispatched navd path
 # moving without its supervisor.  nav_control performs the same native

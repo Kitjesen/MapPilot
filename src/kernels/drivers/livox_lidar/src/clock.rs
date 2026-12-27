@@ -116,6 +116,7 @@ pub enum PacketTimestampSource {
     Ptp = 1,
     Gps = 2,
     Invalid = 3,
+    DeviceInternal = 4,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -453,7 +454,12 @@ impl PacketTimestampClock {
         }
         let stamp_ns = Self::monotonic_anchor_ns(g, fallback_ns);
         let anchor_device = device_ns != 0
-            && matches!(source, PacketTimestampSource::Ptp | PacketTimestampSource::Gps);
+            && matches!(
+                source,
+                PacketTimestampSource::Ptp
+                    | PacketTimestampSource::Gps
+                    | PacketTimestampSource::DeviceInternal
+            );
         if anchor_device {
             g.sync_source = Some(source);
             g.device_anchor_ns = Some(device_ns);
@@ -1228,5 +1234,51 @@ mod tests {
         assert_eq!(post_lidar.action, PacketTimestampAction::Publish);
         assert_eq!(post_lidar.reason, "synchronized");
         assert!(post_lidar.stamp_ns > reanchored.stamp_ns);
+    }
+
+    // TIME_TYPE_NO_SYNC with nonzero hardware timestamp_ns preserves exact point/IMU delta
+    // timing across 15 ms host recv jitter while falling back cleanly when device_ns == 0.
+    #[test]
+    fn device_internal_jitter() {
+        let lidar = PacketTimestampStream::Lidar;
+        let imu = PacketTimestampStream::Imu;
+        let internal = PacketTimestampSource::DeviceInternal;
+        let f0 = 1_720_000_000u64 * SEC;
+        let d0 = 42u64 * SEC;
+
+        let clock = PacketTimestampClock::default();
+        let p0 = clock.map(lidar, internal, d0, f0);
+        assert_eq!(p0.action, PacketTimestampAction::Publish);
+        assert_eq!(p0.stamp_ns, f0);
+
+        // IMU hardware stamp is +5 ms after LiDAR, but OS recv_from delivers it 15 ms late (+20 ms).
+        let i0 = clock.map(imu, internal, d0 + 5 * MS, f0 + 20 * MS);
+        assert_eq!(i0.action, PacketTimestampAction::Publish);
+        assert_eq!(i0.reason, "synchronized");
+        let delta_ns = i0.stamp_ns - p0.stamp_ns;
+        // Max soft-slew over 5 ms at 500 ppm is 2.5 us (vs 15,000 us recv jitter).
+        assert!(
+            delta_ns.abs_diff(5 * MS) <= 5_000,
+            "expected ~5 ms delta, got {} ns",
+            delta_ns
+        );
+
+        // Next LiDAR arrives at +10 ms hardware with zero jitter; delta from i0 stays ~5 ms.
+        let p1 = clock.map(lidar, internal, d0 + 10 * MS, f0 + 20 * MS);
+        assert_eq!(p1.action, PacketTimestampAction::Publish);
+        assert!((p1.stamp_ns - i0.stamp_ns).abs_diff(5 * MS) <= 5_000);
+
+        // Earlier IMU sample (+8 ms) arriving after p1 (+10 ms) with 15 ms delay keeps exact delta.
+        let i1 = clock.map(imu, internal, d0 + 8 * MS, f0 + 23 * MS);
+        assert_eq!(i1.action, PacketTimestampAction::Publish);
+        assert_eq!(p1.stamp_ns - i1.stamp_ns, 2 * MS);
+
+        // Fallback cleanly when device_ns == 0, and re-anchor cleanly when PTP locks later.
+        let z = clock.map(lidar, internal, 0, f0 + 30 * MS);
+        assert_eq!(z.action, PacketTimestampAction::Publish);
+        assert_eq!(z.reason, "device_timestamp_zero");
+        let ptp = clock.map(lidar, PacketTimestampSource::Ptp, 9_000 * SEC, f0 + 35 * MS);
+        assert_eq!(ptp.action, PacketTimestampAction::Publish);
+        assert!(ptp.stamp_ns > z.stamp_ns);
     }
 }

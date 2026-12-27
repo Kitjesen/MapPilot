@@ -28,7 +28,7 @@ pub use pcd::{
 };
 pub use query::{QueryError, QueryStage};
 pub use route_check::{LtMlsMetricRegion, LtMlsPoint, LtMlsPose};
-pub use state::{build_artifact, PlannerState};
+pub use state::PlannerState;
 pub use surfaces::{extract_surfaces, extract_surfaces_with_free};
 
 pub const LT_MLS_ABI_VERSION: u32 = 15;
@@ -38,7 +38,6 @@ pub const LT_MLS_QUERY_GOAL_ATTACH: u32 = 1;
 pub const LT_MLS_QUERY_START_ATTACH: u32 = 2;
 pub const LT_MLS_QUERY_ENDPOINT_ATTACH: u32 = 3;
 pub const LT_MLS_QUERY_EDGE_SEARCH: u32 = 4;
-pub const LT_MLS_QUERY_ROUTE_GEOMETRY: u32 = 5;
 pub const LT_MLS_QUERY_BUDGET: u32 = 6;
 pub const LT_MLS_QUERY_CANCELLED: u32 = 7;
 
@@ -233,18 +232,6 @@ impl RegionBounds {
             && cell.y <= self.max_y
             && cell.z >= self.min_z
             && cell.z <= self.max_z
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn expand(self, xy: i32, z: i32) -> Self {
-        Self {
-            min_x: self.min_x.saturating_sub(xy),
-            max_x: self.max_x.saturating_add(xy),
-            min_y: self.min_y.saturating_sub(xy),
-            max_y: self.max_y.saturating_add(xy),
-            min_z: self.min_z.saturating_sub(z),
-            max_z: self.max_z.saturating_add(z),
-        }
     }
 }
 

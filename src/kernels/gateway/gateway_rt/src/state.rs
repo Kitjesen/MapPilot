@@ -617,7 +617,6 @@ pub fn waypoint_loop_mode_name(code: i32) -> &'static str {
 pub enum MapActivationOp {
     Stage,
     Restore,
-    Verify,
     Clear,
 }
 
@@ -633,17 +632,6 @@ pub trait RuntimeBackend: Send + Sync {
         task_id: &str,
         reason: &str,
     ) -> Result<CommandOutcome, String>;
-
-    /// Dispatch hardware emergency `Damp` through the driver channel (`NavigationCommandKind::DAMP`).
-    fn send_driver_damp(&self, reason: &str) -> Result<CommandOutcome, String> {
-        let _ = reason;
-        Ok(CommandOutcome {
-            accepted: false,
-            request_id: String::new(),
-            task_id: String::new(),
-            reason: "driver_damp_unavailable".to_owned(),
-        })
-    }
 
     fn wait_for_stop(&self, request_id: &str) -> Result<(), String>;
 
@@ -1514,6 +1502,7 @@ impl Default for RecordingSnapshot {
 pub struct TeleopSnapshot {
     pub active_sessions: usize,
     pub active_source_id: Option<String>,
+    pub authority_epoch: u64,
     pub last_vx: f64,
     pub last_vy: f64,
     pub last_wz: f64,
@@ -2103,6 +2092,12 @@ impl GatewayState {
 
     pub fn is_estop_latched(&self) -> bool {
         self.telemetry.read().safety.estop_latched
+    }
+
+    /// Force open teleop WebSocket sessions to re-issue `CLAIM` before sending samples.
+    pub fn invalidate_teleop_claims(&self) {
+        let mut tel = self.telemetry.write();
+        tel.teleop.authority_epoch = tel.teleop.authority_epoch.wrapping_add(1);
     }
 
     pub(crate) fn check_estop_clear(&self, action: &str) -> Result<(), axum::response::Response> {
@@ -4001,7 +3996,7 @@ impl GatewayState {
             "gait": s.gait,
             "speed_scale": s.speed_scale,
             "speed_limit_mps": s.speed_limit_mps,
-            "can_move": !s.estop_latched && !s.critical_fault,
+            "can_move": !s.estop_latched && s.driver_motion_available(),
             "delegated": delegated,
             "delegation_degraded": delegation_degraded,
             "control_state": control_state,

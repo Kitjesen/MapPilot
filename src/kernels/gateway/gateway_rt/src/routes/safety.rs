@@ -92,20 +92,10 @@ async fn latch_estop_inner(state: &Arc<GatewayState>, reason: &str, source: &str
     // Send and await navd E-STOP first so neither Follow cancel nor Explore stop can delay braking.
     // Software E-STOP brakes to zero velocity and latches without dropping motor torque via Damp.
     let backend_res = tokio::task::spawn_blocking(move || {
-        let _ = backend.send_operator_sample(
-            "gateway-estop",
-            1,
-            1,
-            0.0,
-            0.0,
-            0.0,
-            false,
-            false,
-            100,
-        );
         backend.send_nav_simple(enums::NavigationCommandKind::ESTOP, "", &reason_owned)
     })
     .await;
+    state.invalidate_teleop_claims();
 
     // Cancel secondary tasks after ESTOP has been dispatched to navd so an unresponsive
     // explore daemon or follow cleanup never delays emergency braking.
@@ -232,6 +222,7 @@ async fn release_estop_inner(state: &Arc<GatewayState>, reason: &str) -> Respons
         backend.send_nav_simple(enums::NavigationCommandKind::CLEAR_ESTOP, "", &reason_owned)
     })
     .await;
+    state.invalidate_teleop_claims();
 
     match res {
         Ok(Ok(outcome)) if outcome.accepted => {
@@ -287,20 +278,10 @@ pub async fn post_stop(
     let reason_owned = reason.clone();
     // Dispatch navd STOP first before cancelling Follow or switching standby mode.
     let res = tokio::task::spawn_blocking(move || {
-        let _ = backend.send_operator_sample(
-            "gateway-stop",
-            1,
-            1,
-            0.0,
-            0.0,
-            0.0,
-            false,
-            false,
-            150,
-        );
         backend.send_nav_simple(enums::NavigationCommandKind::STOP, "", &reason_owned)
     })
     .await;
+    state.invalidate_teleop_claims();
 
     if let Some((active_id, active_sess)) = state.follow.active_follow_ref() {
         let _ = state

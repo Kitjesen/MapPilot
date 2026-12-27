@@ -44,7 +44,6 @@ def stop_background_threads(gw: Any) -> None:
     current = threading.current_thread()
     for attr_name in (
         "_server_thread",
-        "_drift_watchdog_thread",
         "_brainstem_health_refresh_thread",
     ):
         thread = getattr(gw, attr_name, None)

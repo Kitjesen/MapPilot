@@ -3,11 +3,10 @@
 
 use super::goal_flow::{make_active_goal, PlannedRoute, StaticPlanTarget};
 use super::*;
-use lingtu_nav_rt::navd::ChainPlanOutcome;
+use lingtu_nav_rt::navd::{append_stitched_leg, ChainPlanOutcome};
 use lingtu_nav_rt::waypoints::{
     load_waypoint_checkpoint, optimize_waypoint_order, parse_resume_checkpoint_reason,
-    save_waypoint_checkpoint_atomic, waypoint_checkpoint_path, ChunkStep, MissionAction,
-    WaypointMission,
+    waypoint_checkpoint_path, ChunkStep, MissionAction, WaypointMission,
 };
 
 #[derive(Clone, Debug)]
@@ -16,22 +15,6 @@ pub(super) struct ViaMilestone {
     pub(super) path_index: usize,
     pub(super) snapped_xyz: [f64; 3],
     pub(super) reached: bool,
-}
-
-fn append_stitched_leg(stitched: &mut Vec<[f64; 3]>, leg_pts: &[[f64; 3]]) -> (u32, u32) {
-    let skip_first = stitched.last().is_some_and(|prev| {
-        let first = leg_pts[0];
-        (prev[0] - first[0]).hypot(prev[1] - first[1]) < 0.03
-            && (prev[2] - first[2]).abs() < 0.03
-    });
-    let slice = if skip_first && leg_pts.len() > 1 {
-        &leg_pts[1..]
-    } else {
-        leg_pts
-    };
-    let start_i = stitched.len() as u32;
-    stitched.extend_from_slice(slice);
-    (start_i, slice.len() as u32)
 }
 
 impl NavdRuntime {
@@ -96,17 +79,8 @@ impl NavdRuntime {
         self.persist_waypoint_checkpoint();
     }
     pub(super) fn persist_waypoint_checkpoint(&self) {
-        let Some(ref dir) = self.cfg.inspection_dir else {
-            return;
-        };
-        let Some(ref m) = self.waypoint_mission else {
-            return;
-        };
-        let cp = m.to_checkpoint(&self.map_id, "continue", now_seconds());
-        let path = waypoint_checkpoint_path(dir);
-        if let Err(err) = save_waypoint_checkpoint_atomic(&path, &cp) {
-            eprintln!("lingtu_navd: failed to persist waypoint checkpoint: {err}");
-        }
+        // lingtu_gateway is the single writer of waypoint_checkpoint.json (preserving
+        // disconnect_policy and protecting multi-waypoint checkpoints during *-rth missions).
     }
 
     pub(super) fn cancel_active_waypoint_mission(&mut self, reason: &str) {

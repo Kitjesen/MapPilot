@@ -218,7 +218,6 @@ class GatewayModule(Module, layer=6):
         from gateway.services.init_state import (
             init_cloud_and_frame_state,
             init_core_state,
-            init_drift_watchdog_state,
             init_exploration_state,
             init_module_refs,
             init_recording_state,
@@ -228,7 +227,6 @@ class GatewayModule(Module, layer=6):
         from gateway.services.measurements import LatestMeasurements
         from gateway.services.teleop import init_teleop_state
         from gateway.services.traffic import DEFAULT_SSE_RASTER_MIN_INTERVAL_S
-        from runtime.config import get_config
 
         self._measurements = LatestMeasurements(measurement_sensor_ids, measurement_stale_timeout_s)
         self._port = port
@@ -336,14 +334,6 @@ class GatewayModule(Module, layer=6):
             ),
         )
 
-        init_drift_watchdog_state(
-            self,
-            enabled=False,
-            interval_s=5.0,
-            v_limit=10.0,
-            cooldown_s=300.0,
-        )
-
         init_exploration_state(self)
         init_server_state(self)
 
@@ -448,12 +438,6 @@ class GatewayModule(Module, layer=6):
     def _explorer_backend(self) -> str:
         return "native_dds"
 
-    def _explorer_available(self) -> bool:
-        return False
-
-    def _explorer_stop_available(self) -> bool:
-        return False
-
     # -- native teleop helpers -----------------------------------------------
 
     @property
@@ -514,15 +498,6 @@ class GatewayModule(Module, layer=6):
         from gateway.services.session_view import detect_current_mode
 
         return detect_current_mode(self)
-
-    def _session_uses_external_slam_none(self) -> bool:
-        """True when an active session intentionally uses external sim odometry."""
-        profile = str(self._session_slam_profile or "").strip().lower()
-        return (
-            profile == "none"
-            and self._session_mode in ("mapping", "navigating", "exploring")
-            and self._explorer_available()
-        )
 
     def _session_snapshot(self) -> dict:
         from gateway.services.session_view import session_snapshot

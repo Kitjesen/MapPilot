@@ -4,49 +4,6 @@
 
 use crate::pgo::{connected_pose_indices, LtMapOptEdge};
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct LtMapOptAssemblyConfig {
-    /// Voxel leaf size (m) for global map deduplication (`<= 0` disables voxel dedup).
-    pub voxel_size_m: f64,
-    /// Maximum output points (`0 = unlimited`).
-    pub max_output_points: usize,
-    /// Minimum distinct submaps observing a voxel to retain it (`<= 1` keeps single-hit voxels).
-    pub min_submap_observations: u32,
-    /// Minimum total points accumulated in a voxel to retain it (`<= 1` keeps all).
-    pub min_voxel_points: u32,
-    /// Radius (m) for post-dedup outlier pruning (`<= 0` disables radius outlier filter).
-    pub outlier_radius_m: f64,
-    /// Minimum neighbors (including self) within `outlier_radius_m` to keep a point.
-    pub outlier_min_neighbors: u32,
-    pub _pad: u32,
-}
-
-impl Default for LtMapOptAssemblyConfig {
-    fn default() -> Self {
-        Self {
-            voxel_size_m: 0.10,
-            max_output_points: 0,
-            min_submap_observations: 1,
-            min_voxel_points: 1,
-            outlier_radius_m: 0.0,
-            outlier_min_neighbors: 0,
-            _pad: 0,
-        }
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct LtMapOptAssemblyStats {
-    pub input_points: usize,
-    pub finite_points: usize,
-    pub voxel_count: usize,
-    pub dynamic_pruned_voxels: usize,
-    pub outlier_pruned_points: usize,
-    pub output_points: usize,
-}
-
 /// Merge sequential edges followed by loop edges stable-sorted by `(from_index, to_index)`
 /// (exact match to `assembly.cpp::merge_pose_graph_constraints`).
 pub fn merge_pose_graph_constraints(

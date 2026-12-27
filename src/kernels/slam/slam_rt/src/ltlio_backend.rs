@@ -38,7 +38,7 @@ use crate::relocalization_gate::{
     evaluate_relocalization_gate, RelocalizationGateConfig, RelocalizationGateInput,
 };
 use crate::types::{
-    new_source_epoch, BodyTwist, Cloud, GnssSample, ImuSample, LidarFrame, LoadedMapMetadata,
+    new_source_epoch, BodyTwist, Cloud, ImuSample, LidarFrame, LoadedMapMetadata,
     MapGeometrySnapshot, OdomSample, PointXyzit, Pose3d, RelocalizationProgressSnapshot,
     RelocalizationSearch, SlamBackend, SlamConfig, SlamMode, SlamOutputs, SlamState, Status,
     Transform3d,
@@ -2133,12 +2133,6 @@ impl SlamBackend for LtlioBackend {
             }
         }
         self.process_ready_lidar(frame)
-    }
-
-    fn feed_gnss(&mut self, sample: &GnssSample) -> Status {
-        self.outputs.gnss_fusion_health.last_fix_type = sample.fix_type.clone();
-        self.outputs.gnss_fusion_health.last_gnss_age_s = 0.0;
-        Status::ok_default()
     }
 
     fn feed_visual_odom(&mut self, sample: &OdomSample) -> Status {

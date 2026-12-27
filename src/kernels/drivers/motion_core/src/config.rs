@@ -37,6 +37,7 @@ pub struct DriverConfig {
     pub port: u16,
     pub brainstem_tls: BrainstemTlsConfig,
     pub limits: Limits,
+    pub tilt_limit_deg: f64,
     pub poll_hz: f64,
     pub rpc_timeout_ms: i64,
     pub reconnect_delay_ms: i64,
@@ -54,6 +55,7 @@ impl Default for DriverConfig {
             port: 13145,
             brainstem_tls: BrainstemTlsConfig::default(),
             limits: Limits::default(),
+            tilt_limit_deg: 0.0,
             poll_hz: 100.0,
             rpc_timeout_ms: 1000,
             reconnect_delay_ms: 1000,
@@ -181,7 +183,19 @@ pub fn validate_config(cfg: &DriverConfig) -> Result<(), MotionError> {
             "driver limits and timeouts must be finite and positive",
         ));
     }
+    if !cfg.tilt_limit_deg.is_finite() || cfg.tilt_limit_deg < 0.0 || cfg.tilt_limit_deg > 90.0 {
+        return Err(MotionError::runtime(
+            "tilt limit must be finite and within [0, 90] deg",
+        ));
+    }
     Ok(())
+}
+
+// Parse optional tilt limit in degrees; 0 or unparseable legacy values disable the guard.
+fn parse_optional_tilt_limit(raw: Option<String>) -> f64 {
+    raw.and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|&v| v.is_finite() && v > 0.0 && v <= 90.0)
+        .unwrap_or(0.0)
 }
 
 /// Loads and validates `DriverConfig` using an injected environment lookup and CLI argv slice
@@ -287,6 +301,7 @@ where
             )? * 1_000_000,
         },
         poll_hz: env_double(&mut env_nonempty, "LINGTU_DRIVER_POLL_HZ", 100.0)?,
+        tilt_limit_deg: parse_optional_tilt_limit(env_nonempty("LINGTU_DRIVER_TILT_LIMIT_DEG")),
         rpc_timeout_ms: checked_milliseconds(
             env_double(&mut env_nonempty, "LINGTU_DRIVER_RPC_TIMEOUT_MS", 1000.0)?,
             "RPC timeout",
@@ -357,4 +372,31 @@ where
         validate_config(&cfg)?;
     }
     Ok(cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn tilt_limit_env_parsing() {
+        let load = |val: Option<&str>| {
+            let mut m = HashMap::from([
+                ("LINGTU_DRIVER_BACKEND".to_string(), "doso".to_string()),
+                ("LINGTU_BRAINSTEM_HOST".to_string(), "127.0.0.1".to_string()),
+            ]);
+            if let Some(v) = val {
+                m.insert("LINGTU_DRIVER_TILT_LIMIT_DEG".to_string(), v.to_string());
+            }
+            load_config(|k| m.get(k).cloned(), &[]).unwrap().tilt_limit_deg
+        };
+        assert_eq!(load(None), 0.0);
+        assert_eq!(load(Some("0")), 0.0);
+        assert_eq!(load(Some("30.0")), 30.0);
+        assert_eq!(load(Some("90")), 90.0);
+        assert_eq!(load(Some("nan")), 0.0);
+        assert_eq!(load(Some("abc")), 0.0);
+        assert_eq!(load(Some("-5")), 0.0);
+    }
 }

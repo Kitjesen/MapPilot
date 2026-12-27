@@ -257,7 +257,15 @@ impl GoalChecker {
         if let Some(g) = grid {
             let step_span = yaw_err.abs().min(0.25);
             let step_yaw = yaw + step_span * turn_dir;
-            if !g.turn_clear(pos, yaw, step_yaw) {
+            let short_clear = g.turn_clear(pos, yaw, step_yaw);
+            // Match BlockageGate's pure-yaw sweep horizon so an asymmetric side wall further
+            // along the shortest turn selects the open opposite sweep inside GoalChecker
+            // instead of tripping TURN_BLOCKED_STOP and recovery chatter outside acc_rad.
+            let full_clear = short_clear
+                && (self.terminal_turn_dir != 0
+                    || yaw_err.abs() <= 1.2
+                    || g.turn_clear(pos, yaw, yaw + yaw_err.abs().min(1.58) * turn_dir));
+            if !full_clear {
                 let mut flipped = false;
                 if self.terminal_turn_dir == 0 && yaw_err.abs() > 1.2 {
                     let alt_dir = -turn_dir;
@@ -272,7 +280,7 @@ impl GoalChecker {
                         flipped = true;
                     }
                 }
-                if !flipped {
+                if !flipped && !short_clear {
                     self.terminal_turn_dir = 0;
                     return GoalCheckOutcome::AlignYaw {
                         raw_wz: 0.0,

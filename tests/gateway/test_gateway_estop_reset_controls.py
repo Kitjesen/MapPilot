@@ -107,3 +107,41 @@ async def test_task_pause_and_resume_use_the_control_rate_limit(action):
     assert json.loads(second[1]["body"])["message"] == (
         "Too many control requests. Slow down."
     )
+
+
+# ControlCommandService.motion_safety_rejection honors fresh nav_endpoint_status.json E-STOP truth.
+def test_motion_gate_honors_native_estop(monkeypatch, tmp_path):
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    from gateway.services.control_commands import ControlCommandService
+
+    status_path = tmp_path / "nav_endpoint_status.json"
+    monkeypatch.setenv("LINGTU_NAV_STATUS_FILE", str(status_path))
+
+    gw = SimpleNamespace(_state_lock=threading.RLock(), _navigation_state=None, _mode="manual")
+    service = ControlCommandService(gw)
+    body = SimpleNamespace(client_id="op-1", request_id="req-1", task_id=None)
+
+    status_path.write_text(
+        json.dumps({"stamp_s": time.time(), "control_authority": {"estop_latched": True}}),
+        encoding="utf-8",
+    )
+    rejected = service.motion_safety_rejection("instruction", body)
+    assert rejected is not None
+    assert rejected.status_code == 409
+    payload = json.loads(rejected.body)
+    assert payload["error"] == "safety_stop"
+    assert payload["detail"]["safety"]["stop_active"] is True
+
+    gw._navigation_state = {"authority": "estop"}
+    status_path.write_text(
+        json.dumps({
+            "stamp_s": time.time(),
+            "active_cmd_source": "autonomy",
+            "control_authority": {"estop_latched": False},
+        }),
+        encoding="utf-8",
+    )
+    assert service.motion_safety_rejection("instruction", body) is None

@@ -14,7 +14,6 @@ pub mod pipeline;
 pub mod pose_math;
 pub mod se3;
 
-pub use assembly::{LtMapOptAssemblyConfig, LtMapOptAssemblyStats};
 pub use loop_icp::{
     FlatKdTree, LoopBatchOutput, LtMapOptCandidateDiag, LtMapOptIcp6Config, LtMapOptIcp6Result,
     LtMapOptLoopOptions, LtMapOptPlaneInfo, LtMapOptPlaneSample, PreparedCloud,

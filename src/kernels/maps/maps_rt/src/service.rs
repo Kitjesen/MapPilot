@@ -1534,6 +1534,16 @@ impl MapsService {
                     return failure_json(action, &e.to_string(), "io_error");
                 }
             }
+            // Source edits preserve the source map frame; copy non-empty trajectory files
+            // so edited maps retain the walked ground prior for downstream 3D MLS planning.
+            for traj_name in ["poses.txt", "trajectory.txt"] {
+                let src_traj = dir.join(traj_name);
+                if fs::metadata(&src_traj).is_ok_and(|m| m.is_file() && m.len() > 0) {
+                    if let Err(e) = fs::copy(&src_traj, staging_dir.join(traj_name)) {
+                        return failure_json(action, &e.to_string(), "io_error");
+                    }
+                }
+            }
             let epoch = match self.store.allocate_content_epoch() {
                 Ok(ep) => ep,
                 Err(e) => return failure_json(action, &e, "io_error"),
@@ -1800,63 +1810,6 @@ impl MapsService {
                     "point_count": pts.len(),
                 }
             }
-        })
-        .to_string()
-    }
-
-    pub fn build_navigation_package_json(&self, map_id: &str, obj: &Map<String, Value>) -> String {
-        let grid_raw = self.build_grid_artifact_json("build_navigation_package", map_id);
-        let grid_val: Value = serde_json::from_str(&grid_raw).unwrap_or(Value::Null);
-        if grid_val.get("success").and_then(Value::as_bool) != Some(true) {
-            return grid_raw;
-        }
-        let octo_raw = self.build_octomap_artifact_json(map_id, obj);
-        let octo_val: Value = serde_json::from_str(&octo_raw).unwrap_or(Value::Null);
-        if octo_val.get("success").and_then(Value::as_bool) != Some(true) {
-            return octo_raw;
-        }
-        json!({
-            "action": "build_navigation_package",
-            "success": true,
-            "mode": "pcd_native",
-            "map_id": octo_val["map_id"],
-            "content_epoch": octo_val["content_epoch"],
-            "activation_ready": octo_val["activation_ready"],
-            "grid_shape": grid_val["grid_shape"],
-            "resolution": grid_val["resolution"],
-            "octomap_result": octo_val["octomap_result"],
-        })
-        .to_string()
-    }
-
-    pub fn build_semantic_artifact_json(&self, map_id: &str) -> String {
-        let (id, dir) = match self.resolve_map_dir(map_id) {
-            Ok(v) => v,
-            Err(e) => return failure_json("build_semantic_artifact", &e, "map_not_found"),
-        };
-        if self.store.active_map_id() == id {
-            return failure_json(
-                "build_semantic_artifact",
-                &format!("active map conflict: {id}"),
-                "active_map_conflict",
-            );
-        }
-        let sem_path = dir.join("semantic_map.bin");
-        if !is_non_empty_file(&sem_path) {
-            return failure_json(
-                "build_semantic_artifact",
-                "semantic_map.bin not found",
-                "missing_semantic_map",
-            );
-        }
-        json!({
-            "action": "build_semantic_artifact",
-            "success": true,
-            "map_id": id,
-            "artifact_type": "SEMANTIC",
-            "semantic": sem_path.to_string_lossy(),
-            "activation_ready": false,
-            "activation_ready_reason": "semantic_map.bin is query-only and is not a planning artifact",
         })
         .to_string()
     }
@@ -2827,7 +2780,6 @@ fn dispatch_query_inner(
             )
             .map_err(|e| ("invalid_request".into(), e))
         }
-        "create_map" => Ok(record_reply("create_map", "created", "create_failed", service.store().create_map(need_str("map_id")?))),
         "delete_map" => {
             let map_id = need_str("map_id")?;
             match service.store().delete_map(map_id) {
@@ -2841,7 +2793,6 @@ fn dispatch_query_inner(
             "rename_failed",
             service.store().rename_map(need_str("map_id")?, need_str("new_map_id")?),
         )),
-        "retire_map" => Ok(record_reply("retire_map", "retired", "retire_failed", service.store().retire_map(need_str("map_id")?))),
         "get_no_go_regions" => Ok(service.get_no_go_regions_json(need_str("map_id")?)),
         "set_no_go_region" => {
             let map_id = need_str("map_id")?;
@@ -2929,12 +2880,10 @@ fn dispatch_query_inner(
                 &ops,
             ))
         }
-        "build_occupancy_snapshot" | "build_esdf_artifact" | "build_traversability_artifact" => {
+        "build_occupancy_snapshot" => {
             Ok(service.build_grid_artifact_json(action, need_str("map_id")?))
         }
         "build_octomap_artifact" => Ok(service.build_octomap_artifact_json(need_str("map_id")?, obj)),
-        "build_navigation_package" => Ok(service.build_navigation_package_json(need_str("map_id")?, obj)),
-        "build_semantic_artifact" => Ok(service.build_semantic_artifact_json(need_str("map_id")?)),
         "get_voxel_edits" => Ok(service.get_voxel_edits_json(need_str("map_id")?)),
         "edit_octomap_voxels" => Ok(service.edit_octomap_voxels_json(need_str("map_id")?, obj)),
         "list_poi" => Ok(service.list_poi_json(req_str_or(obj, "map_id", ""))),
@@ -4151,6 +4100,89 @@ mod tests {
         .unwrap();
         assert_eq!(set_poi["success"], false);
         assert_eq!(set_poi["reason_code"], "map_write_in_progress");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Verifies save_edited_source copies non-empty poses.txt / trajectory.txt alongside no_go.json
+    // and skips empty 0-byte trajectory files so mls_core fallback lookup is never shadowed.
+    #[test]
+    fn edited_map_preserves_trajectory() {
+        let tmp = temp_dir("edit_preserve_traj");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let svc = MapsService::new(store.clone());
+
+        let src_pcd = tmp.join("source.pcd");
+        write_binary_xyz_pcd_file(&src_pcd, &make_cloud(200)).unwrap();
+        let imp: Value = serde_json::from_str(&dispatch_query_json(
+            &svc,
+            None,
+            &json!({
+                "action": "import_pcd",
+                "map_id": "traj_src",
+                "source_path": src_pcd.to_string_lossy(),
+            })
+            .to_string(),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(imp["success"], true, "imp={imp}");
+
+        let src_dir = store.map_path("traj_src").unwrap();
+        let poses_body = "0.pcd 0.0 0.0 0.5 1 0 0 0\n1.pcd 1.0 0.0 0.5 1 0 0 0\n";
+        let traj_body = "1000.0 0.0 0.0 0.5 0 0 0 1\n1001.0 1.0 0.0 0.5 0 0 0 1\n";
+        fs::write(src_dir.join("poses.txt"), poses_body).unwrap();
+        fs::write(src_dir.join("trajectory.txt"), traj_body).unwrap();
+        fs::write(src_dir.join("no_go.json"), r#"{"regions":[]}"#).unwrap();
+
+        let edited: Value = serde_json::from_str(&dispatch_query_json(
+            &svc,
+            None,
+            &json!({
+                "action": "save_edited_source",
+                "map_id": "traj_src",
+                "new_map_id": "traj_edited",
+                "operations": [{
+                    "operation": "delete_inside",
+                    "bounds": {
+                        "min_x": 900.0, "min_y": 900.0, "min_z": 900.0,
+                        "max_x": 901.0, "max_y": 901.0, "max_z": 901.0
+                    }
+                }]
+            })
+            .to_string(),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(edited["success"], true, "edited={edited}");
+
+        let dst_dir = store.map_path("traj_edited").unwrap();
+        assert_eq!(fs::read_to_string(dst_dir.join("poses.txt")).unwrap(), poses_body);
+        assert_eq!(fs::read_to_string(dst_dir.join("trajectory.txt")).unwrap(), traj_body);
+        assert_eq!(fs::read_to_string(dst_dir.join("no_go.json")).unwrap(), r#"{"regions":[]}"#);
+
+        // Empty 0-byte poses.txt must be skipped while non-empty trajectory.txt is still copied.
+        fs::write(src_dir.join("poses.txt"), "").unwrap();
+        let edited_empty_poses: Value = serde_json::from_str(&dispatch_query_json(
+            &svc,
+            None,
+            &json!({
+                "action": "save_edited_source",
+                "map_id": "traj_src",
+                "new_map_id": "traj_edited_fallback",
+                "operations": [{
+                    "operation": "voxel",
+                    "voxel_size": 0.5
+                }]
+            })
+            .to_string(),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(edited_empty_poses["success"], true, "resp={edited_empty_poses}");
+        let dst_fb = store.map_path("traj_edited_fallback").unwrap();
+        assert!(!dst_fb.join("poses.txt").exists());
+        assert_eq!(fs::read_to_string(dst_fb.join("trajectory.txt")).unwrap(), traj_body);
 
         let _ = fs::remove_dir_all(&tmp);
     }

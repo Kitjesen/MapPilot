@@ -58,51 +58,6 @@ pub const REASON_REVERSE_INSUFFICIENT_TRIMMED_CORRESPONDENCES: u32 = 31;
 pub const REASON_REVERSE_INSUFFICIENT_FINAL_INLIERS: u32 = 32;
 pub const REASON_REVERSE_INSUFFICIENT_REFINED_INLIERS: u32 = 33;
 
-pub fn reason_to_cstr_bytes(code: u32) -> &'static [u8] {
-    match code {
-        REASON_VERIFIED => b"verified\0",
-        REASON_ACCEPTED => b"accepted\0",
-        REASON_INSUFFICIENT_POINTS => b"insufficient_points\0",
-        REASON_INSUFFICIENT_CORRESPONDENCES => b"insufficient_correspondences\0",
-        REASON_INSUFFICIENT_TRIMMED_CORRESPONDENCES => b"insufficient_trimmed_correspondences\0",
-        REASON_INSUFFICIENT_FINAL_INLIERS => b"insufficient_final_inliers\0",
-        REASON_INSUFFICIENT_REFINED_INLIERS => b"insufficient_refined_inliers\0",
-        REASON_OVERLAP_GATE => b"overlap_gate\0",
-        REASON_RESIDUAL_GATE => b"residual_gate\0",
-        REASON_GEOMETRY_SPAN_GATE => b"geometry_span_gate\0",
-        REASON_INSUFFICIENT_PLANAR_CORRESPONDENCES => b"insufficient_planar_correspondences\0",
-        REASON_POINT_TO_PLANE_RANK_GATE => b"point_to_plane_rank_gate\0",
-        REASON_POINT_TO_PLANE_CONDITION_GATE => b"point_to_plane_condition_gate\0",
-        REASON_INFORMATION_NOISE_OR_RANK_GATE => b"information_noise_or_rank_gate\0",
-        REASON_REGISTRATION_FAILED => b"registration_failed\0",
-        REASON_CORRECTION_GATE => b"correction_gate\0",
-        REASON_REVERSE_REGISTRATION_FAILED => b"reverse_registration_failed\0",
-        REASON_REVERSE_OVERLAP_GATE => b"reverse_overlap_gate\0",
-        REASON_REVERSE_RESIDUAL_GATE => b"reverse_residual_gate\0",
-        REASON_REVERSE_GEOMETRY_SPAN_GATE => b"reverse_geometry_span_gate\0",
-        REASON_REVERSE_INSUFFICIENT_PLANAR_CORRESPONDENCES => {
-            b"reverse_insufficient_planar_correspondences\0"
-        }
-        REASON_REVERSE_POINT_TO_PLANE_RANK_GATE => b"reverse_point_to_plane_rank_gate\0",
-        REASON_REVERSE_POINT_TO_PLANE_CONDITION_GATE => b"reverse_point_to_plane_condition_gate\0",
-        REASON_REVERSE_INFORMATION_NOISE_OR_RANK_GATE => {
-            b"reverse_information_noise_or_rank_gate\0"
-        }
-        REASON_INVERSE_CONSISTENCY_GATE => b"inverse_consistency_gate\0",
-        REASON_INVALID_GRAPH_INFORMATION => b"invalid_graph_information\0",
-        REASON_CONSENSUS_GATE => b"consensus_gate\0",
-        REASON_CONSENSUS_SUPPORT => b"consensus_support\0",
-        REASON_REVERSE_INSUFFICIENT_POINTS => b"reverse_insufficient_points\0",
-        REASON_REVERSE_INSUFFICIENT_CORRESPONDENCES => b"reverse_insufficient_correspondences\0",
-        REASON_REVERSE_INSUFFICIENT_TRIMMED_CORRESPONDENCES => {
-            b"reverse_insufficient_trimmed_correspondences\0"
-        }
-        REASON_REVERSE_INSUFFICIENT_FINAL_INLIERS => b"reverse_insufficient_final_inliers\0",
-        REASON_REVERSE_INSUFFICIENT_REFINED_INLIERS => b"reverse_insufficient_refined_inliers\0",
-        _ => b"\0",
-    }
-}
-
 fn to_reverse_reason(code: u32) -> u32 {
     match code {
         REASON_OVERLAP_GATE => REASON_REVERSE_OVERLAP_GATE,

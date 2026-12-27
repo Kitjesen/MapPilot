@@ -24,6 +24,7 @@ from pathlib import Path
 ACCEPTED_ARCHITECTURES = {"aarch64", "arm64"}
 ACCEPTED_UNIT_FILE_STATES = {"disabled", "static"}
 _LOCAL_GATEWAY_PORT = 5052
+_AGENT_GRPC_PORT = 5053
 
 
 @dataclass(frozen=True)
@@ -68,6 +69,39 @@ def _boot_enabled(text: str) -> bool:
         if line == "[Install]" or line.startswith("WantedBy="):
             return True
     return False
+
+
+def _unit_env(service_text: str) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for raw in service_text.splitlines():
+        line = raw.strip()
+        if not line.startswith("Environment="):
+            continue
+        entry = line.split("=", 1)[1].strip()
+        if "=" not in entry:
+            continue
+        name, value = entry.split("=", 1)
+        values[name.strip()] = value.strip().strip("'\"")
+    return values
+
+
+def _resolve_grpc_port(
+    service_text: str,
+    env_values: Mapping[str, str],
+    explicit_port: int | None,
+) -> int:
+    if explicit_port is not None:
+        return explicit_port
+    unit_env = _unit_env(service_text)
+    for mapping in (env_values, unit_env):
+        for key in ("LINGTU_GATEWAY_GRPC_PORT", "LINGTU_AGENT_GRPC_PORT"):
+            raw = mapping.get(key, "").strip()
+            if raw.isdigit() and 1 <= int(raw) <= 65535:
+                return int(raw)
+    impl = (env_values.get("LINGTU_GATEWAY_IMPL") or unit_env.get("LINGTU_GATEWAY_IMPL") or "").strip().lower()
+    if impl == "rust" or "run_agent_sidecar.sh" in service_text:
+        return _AGENT_GRPC_PORT
+    return _LOCAL_GATEWAY_PORT
 
 
 def _query_unit_state(unit_name: str) -> dict[str, str]:
@@ -234,6 +268,7 @@ def inspect(
     session_file: Path | None = None,
     expect_listening: bool = False,
     unit_state: Mapping[str, str] | None = None,
+    grpc_port: int | None = None,
 ) -> list[Check]:
     del session_file  # Persistent lt-host no longer requires a cold-restart Product session file.
     checks: list[Check] = []
@@ -258,13 +293,13 @@ def inspect(
         except (OSError, UnicodeError) as exc:
             read_error = type(exc).__name__
     persistent_host = (
-        "lingtu.real.host" in service_text
+        ("lingtu.real.host" in service_text or "run_agent_sidecar.sh" in service_text)
         and "require_product_session.sh" not in service_text
     )
     checks.append(Check(
         "persistent_host_unit",
         persistent_host,
-        read_error or ("present" if persistent_host else "lt-host must launch persistent lingtu.real.host without require_product_session.sh"),
+        read_error or ("present" if persistent_host else "unit must launch persistent lingtu.real.host or run_agent_sidecar.sh without require_product_session.sh"),
     ))
     boot_enabled = _boot_enabled(service_text) if service_text else True
     boot_ok = service_ok and not boot_enabled
@@ -292,16 +327,23 @@ def inspect(
     _credential_checks(gateway_env, checks)
 
     if expect_listening:
+        env_values: dict[str, str] = {}
+        if _regular_file(gateway_env):
+            try:
+                env_values = _env(gateway_env)
+            except (OSError, UnicodeError):
+                env_values = {}
+        port = _resolve_grpc_port(service_text, env_values, grpc_port)
         listening = False
         try:
-            with socket.create_connection(("127.0.0.1", _LOCAL_GATEWAY_PORT), timeout=0.5):
+            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
                 listening = True
         except OSError:
             pass
         checks.append(Check(
             "grpc_gateway_listening",
             listening,
-            "listening" if listening else "not listening",
+            f"listening on 127.0.0.1:{port}" if listening else f"not listening on 127.0.0.1:{port}",
         ))
     return checks
 
@@ -313,6 +355,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--gateway-env", type=Path, default=Path("/etc/lingtu/gateway.env"))
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--session-file", type=Path, default=Path("/run/lingtu/session.env"))
+    parser.add_argument(
+        "--grpc-port",
+        type=int,
+        default=None,
+        help="override the local gRPC port probed by --expect-listening",
+    )
     parser.add_argument(
         "--expect-listening",
         action="store_true",
@@ -327,6 +375,7 @@ def main(argv: list[str] | None = None) -> int:
         manifest=args.manifest,
         session_file=args.session_file,
         expect_listening=args.expect_listening,
+        grpc_port=args.grpc_port,
     )
     passed = all(check.ok for check in checks)
     result = {"ready": passed, "checks": [asdict(check) for check in checks]}

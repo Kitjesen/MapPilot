@@ -20,11 +20,8 @@ Environment=HOME=/var/lib/lingtu
 Environment=LINGTU_REPO=/opt/lingtu/current
 Environment=LINGTU_GATEWAY_IMPL=rust
 Environment=LINGTU_GATEWAY_BIN=/opt/lingtu/current/bin/lingtu_gateway
-EnvironmentFile=-/etc/lingtu/voice.env
-EnvironmentFile=-/etc/lingtu/gateway.env
-EnvironmentFile=-/etc/lingtu/models.env
-EnvironmentFile=-/etc/lingtu/map-client.env
 EnvironmentFile=-/opt/lingtu/current/etc/lingtu/release-runtime.env
+EnvironmentFile=-/run/lingtu/session.env
 Environment=LINGTU_SYSTEMD_UNIT=lt-host.service
 Environment=LINGTU_ENV=real
 Environment=LINGTU_MODULE_TRANSPORT=local
@@ -57,7 +54,10 @@ Environment=LINGTU_PROFILE=standard
 Environment=LINGTU_MODE_DEFAULT=teleop_avoid
 Environment=LINGTU_PRODUCT_SESSION_ID=persistent
 EnvironmentFile=-/etc/lingtu/stack.env
-EnvironmentFile=-/run/lingtu/session.env
+EnvironmentFile=-/etc/lingtu/voice.env
+EnvironmentFile=-/etc/lingtu/gateway.env
+EnvironmentFile=-/etc/lingtu/models.env
+EnvironmentFile=-/etc/lingtu/map-client.env
 EnvironmentFile=-/etc/doso/robot-cloud/agent/agent.env
 ExecStart=/bin/bash -lc 'source /opt/lingtu/config/thunder-runtime-env.sh && case "$${LINGTU_GATEWAY_IMPL}" in ""|rust) exec /bin/bash /opt/lingtu/current/scripts/deploy/thunder/run_gateway_rust.sh ;; python) exec "$${LINGTU_PYTHON}" -m lingtu.real.host ;; *) echo "ERROR: unsupported LINGTU_GATEWAY_IMPL=$${LINGTU_GATEWAY_IMPL}" >&2; exit 2 ;; esac'
 Restart=on-failure

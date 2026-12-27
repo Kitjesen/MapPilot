@@ -646,6 +646,7 @@ impl YunzhuoAvoidBridge {
         .await;
         {
             let mut tel = gw.telemetry.write();
+            tel.teleop.authority_epoch = tel.teleop.authority_epoch.wrapping_add(1);
             if tel.teleop.active_source_id.as_deref() == Some(SOURCE_ID) {
                 tel.teleop.active_source_id = None;
                 tel.teleop.last_vx = 0.0;
@@ -920,6 +921,7 @@ impl YunzhuoAvoidBridge {
                 match claim_res {
                     Ok(Ok(ack)) if ack.accepted => {
                         self.claimed = true;
+                        gw.invalidate_teleop_claims();
                     }
                     Ok(Ok(ack)) => {
                         tracing::debug!(reason = %ack.reason, "YunzhuoAvoidBridge claim rejected");
@@ -1212,19 +1214,24 @@ pub fn build_control_state_with(
         .to_ascii_lowercase();
     let estop = tel.safety.estop_latched || nav_authority == "estop";
 
-    let cms_state = if !bridge.cms_state.is_empty() {
-        bridge.cms_state.as_str()
-    } else {
-        tel.safety.fsm.trim()
-    }
-    .to_ascii_lowercase();
-    let motors_enabled = bridge
-        .motor_output_enabled
-        .unwrap_or(tel.safety.motors_enabled || !is_live_zenoh);
-    let motion_ready = !estop
+    let bridge_motion_ok = !bridge.available || {
+        let cms_state = bridge.cms_state.trim().to_ascii_lowercase();
+        let motors_ok = bridge.motor_output_enabled.unwrap_or(true);
+        motors_ok
+            && (cms_state.is_empty()
+                || matches!(cms_state.as_str(), "standing" | "walking" | "stand"))
+    };
+    let driver_motion_ok = if !is_live_zenoh
+        && bridge.available
+        && !tel.safety.driver_connected
         && !tel.safety.critical_fault
-        && motors_enabled
-        && (cms_state.is_empty() || matches!(cms_state.as_str(), "standing" | "walking" | "stand"));
+        && !tel.safety.hw_estop_active
+    {
+        true
+    } else {
+        tel.safety.driver_motion_available()
+    };
+    let motion_ready = !estop && driver_motion_ok && bridge_motion_ok;
 
     let owner = if estop {
         "estop"

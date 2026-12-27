@@ -334,6 +334,9 @@ impl StreamPipeline {
     ) -> Option<u64> {
         let fallback_ns = self.fallback_clock.now_ns();
         let (source, dev_ts) = match time_type {
+            TIME_TYPE_NO_SYNC if device_ns > 0 => {
+                (PacketTimestampSource::DeviceInternal, device_ns)
+            }
             TIME_TYPE_NO_SYNC => (PacketTimestampSource::Fallback, 0),
             TIME_TYPE_PTP => (PacketTimestampSource::Ptp, device_ns),
             TIME_TYPE_GPS => (PacketTimestampSource::Gps, device_ns),
@@ -1766,6 +1769,90 @@ mod tests {
         assert!(decision.timestamp_fault);
         assert!(!decision.flush_final_batch);
         assert_eq!(decision.return_code, 1);
+    }
+
+    // TIME_TYPE_NO_SYNC with hardware timestamp_ns > 0 preserves point-to-IMU delta under 15 ms host jitter.
+    #[test]
+    fn no_sync_hw_stamp() {
+        let out_buf = SharedBuf::default();
+        let sink: Arc<dyn StreamSink> = Arc::new(Ltu1WriterSink::new(out_buf.clone()));
+        let exit_state = Arc::new(StreamExitState::new());
+        let pipeline = StreamPipeline::new(0.0, 0.0, Arc::clone(&exit_state), sink);
+        let handle = handle_from_ipv4(Ipv4Addr::new(192, 168, 1, 178));
+
+        let mut pt_raw = Vec::new();
+        pt_raw.extend_from_slice(&1000i32.to_le_bytes());
+        pt_raw.extend_from_slice(&0i32.to_le_bytes());
+        pt_raw.extend_from_slice(&0i32.to_le_bytes());
+        pt_raw.push(50);
+        pt_raw.push(0);
+
+        let pt_pkt = encode_ethernet_packet(
+            EthernetPacketHeader {
+                version: 0,
+                length: 0,
+                time_interval: 10,
+                dot_num: 1,
+                udp_cnt: 1,
+                frame_cnt: 0,
+                data_type: DATA_TYPE_CARTESIAN_HIGH,
+                time_type: TIME_TYPE_NO_SYNC,
+                crc32: 0,
+                timestamp_ns: 5_000_000_000,
+            },
+            &pt_raw,
+        );
+        let imu_sample = ImuSample {
+            gyro_x: 0.0,
+            gyro_y: 0.0,
+            gyro_z: 0.0,
+            acc_x: 0.0,
+            acc_y: 0.0,
+            acc_z: 1.0,
+        };
+        let imu_pkt = encode_ethernet_packet(
+            EthernetPacketHeader {
+                version: 0,
+                length: 0,
+                time_interval: 0,
+                dot_num: 1,
+                udp_cnt: 2,
+                frame_cnt: 0,
+                data_type: DATA_TYPE_IMU,
+                time_type: TIME_TYPE_NO_SYNC,
+                crc32: 0,
+                timestamp_ns: 5_005_000_000,
+            },
+            &imu_sample.encode_le(),
+        );
+
+        pipeline.on_data_packet(handle, DEV_TYPE_MID360, &pt_pkt);
+        // Simulate 15 ms host scheduling / UDP recv jitter between LiDAR and IMU threads.
+        thread::sleep(Duration::from_millis(15));
+        pipeline.on_data_packet(handle, DEV_TYPE_MID360, &imu_pkt);
+
+        let bytes = out_buf.0.lock().unwrap().clone();
+        let mut off = 0usize;
+        let mut cloud_ts = None;
+        let mut imu_ts = None;
+        while off + RECORD_HEADER_BYTES <= bytes.len() {
+            let hdr_arr: &[u8; RECORD_HEADER_BYTES] =
+                bytes[off..off + RECORD_HEADER_BYTES].try_into().unwrap();
+            let hdr = RecordHeader::decode_le(hdr_arr).unwrap();
+            off += RECORD_HEADER_BYTES + hdr.payload_bytes as usize;
+            if hdr.record_type == RECORD_CLOUD {
+                cloud_ts = Some(hdr.timestamp_ns);
+            } else if hdr.record_type == RECORD_IMU {
+                imu_ts = Some(hdr.timestamp_ns);
+            }
+        }
+        let delta_ns = imu_ts.unwrap() - cloud_ts.unwrap();
+        // Hardware delta is 5 ms; even with >=15 ms host sleep, delta must stay within 100 us of 5 ms.
+        assert!(
+            delta_ns.abs_diff(5_000_000) <= 100_000,
+            "expected ~5 ms hardware delta under 15 ms jitter, got {} ns",
+            delta_ns
+        );
     }
 
     // Verifies RX silence triggers watchdog re-discovery and recovers LiDAR streaming.

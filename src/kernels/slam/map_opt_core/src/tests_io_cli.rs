@@ -3,17 +3,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::cloud_io::{
-    read_point_cloud, read_poses, sorted_point_cloud_files, write_pcd_binary, Keyframe,
-};
-use crate::constraints::{read_constraints, write_pose_graph_constraints_atomic};
+use crate::cloud_io::{read_point_cloud, read_poses, sorted_point_cloud_files, write_pcd_binary};
+use crate::constraints::{read_constraints, CONSTRAINTS_HEADER};
 use crate::loop_icp::LtMapOptLoopOptions;
 use crate::map::{check, files, json_escape, path_is_within, read_patch_bundle_manifest};
-use crate::pgo::{LtMapOptEdge, LT_MAP_OPT_KERNEL_L2};
-use crate::pipeline::{
-    assemble_pose_graph_constraints, generate_loop_constraints_for_map, pgo,
-    write_loop_constraints_report,
-};
+use crate::pipeline::{assemble_pose_graph_constraints, pgo};
 use crate::pose_math::{compose_pose, gravity_preserving_alignment, pose_rpy, pose_with_rpy};
 use crate::se3::{LtMapOptPoint, LtMapOptPose};
 
@@ -28,14 +22,6 @@ fn temp_test_dir(tag: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
-}
-
-fn identity_info(weight: f64) -> [f64; 21] {
-    let mut u = [0.0; 21];
-    for idx in [0usize, 6, 11, 15, 18, 20] {
-        u[idx] = weight;
-    }
-    u
 }
 
 fn scene_pattern(body_x: f64, amplitude: f32, phase: f32) -> Vec<LtMapOptPoint> {
@@ -219,21 +205,13 @@ fn test_map_helpers_manifest_and_constraints_roundtrip() {
     let m = read_patch_bundle_manifest(&manifest_path).unwrap();
     assert!(m.complete && m.patch_count == 3 && m.last_sequence == 2);
 
-    // Constraints round-trip.
-    let edge = LtMapOptEdge {
-        from_index: 0,
-        to_index: 2,
-        pose_from_to: LtMapOptPose {
-            x: 2.0,
-            ..LtMapOptPose::identity()
-        },
-        information_upper: identity_info(10.0),
-        robust_kernel: LT_MAP_OPT_KERNEL_L2,
-        _pad: 0,
-        robust_delta: 0.0,
-    };
+    // Constraints parser check.
     let cpath = dir.join("pose_graph.constraints");
-    write_pose_graph_constraints_atomic(&cpath, &[edge]).unwrap();
+    let mut constraints_body = CONSTRAINTS_HEADER.join("\n");
+    constraints_body.push_str(
+        "\n0 2 2 0 0 1 0 0 0 10 0 0 0 0 0 10 0 0 0 0 10 0 0 0 10 0 0 10 0 10\n",
+    );
+    fs::write(&cpath, constraints_body).unwrap();
     let parsed = read_constraints(&cpath).unwrap();
     assert_eq!(parsed.len(), 1);
     assert_eq!(parsed[0].from_index, 0);
@@ -299,21 +277,6 @@ fn test_pgo_and_loop_pipeline() {
     assert!(out_dir.join("map.pcd").is_file());
     assert!(out_dir.join("poses.txt").is_file());
     assert!(!out_dir.join("pose_graph.constraints").exists());
-
-    // Direct library loop verification + atomic report write and overwrite refusal.
-    let report_path = dir.join("loop-audit.json");
-    let kfs: Vec<Keyframe> = read_poses(&map_dir.join("poses.txt")).unwrap();
-    let loop_res = generate_loop_constraints_for_map(
-        &files(&map_dir, None),
-        &kfs,
-        &LtMapOptLoopOptions::default(),
-    );
-    assert!(loop_res.ok);
-    write_loop_constraints_report(&report_path, &loop_res).unwrap();
-    assert!(report_path.is_file());
-    let report_body = fs::read_to_string(&report_path).unwrap();
-    assert!(report_body.contains("\"schema_version\":\"lingtu.loop_constraints.v4\""));
-    assert!(write_loop_constraints_report(&report_path, &loop_res).is_err());
 
     // Direct library pgo skip on empty constraints.
     let skip_out = dir.join("skip-out");

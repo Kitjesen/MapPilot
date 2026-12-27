@@ -37,13 +37,14 @@ Environment=LINGTU_GATEWAY_GRPC_PORT=5053
 Environment=LINGTU_YUNZHUO_AVOID_BRIDGE=0
 Environment=LINGTU_DRIFT_WATCHDOG=0
 Environment=LINGTU_BLACKBOX_ENABLED=0
+Environment=LINGTU_MODE_RECONCILER_ENABLED=0
 Environment=LINGTU_VOICE_AUDIO_URL=
+EnvironmentFile=-/opt/lingtu/current/etc/lingtu/release-runtime.env
+EnvironmentFile=-/run/lingtu/session.env
+EnvironmentFile=-/etc/lingtu/stack.env
 EnvironmentFile=-/etc/lingtu/models.env
 EnvironmentFile=-/etc/lingtu/gateway.env
 EnvironmentFile=-/etc/lingtu/map-client.env
-EnvironmentFile=-/opt/lingtu/current/etc/lingtu/release-runtime.env
-EnvironmentFile=-/etc/lingtu/stack.env
-EnvironmentFile=-/run/lingtu/session.env
 EnvironmentFile=-/etc/doso/robot-cloud/agent/agent.env
 ExecStart=/bin/bash /opt/lingtu/current/scripts/deploy/thunder/run_agent_sidecar.sh
 Restart=on-failure

@@ -7434,7 +7434,13 @@ async fn p0_01_p0_03_bidirectional_estop_and_driver_telemetry() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(estop_res["estop_latched"], true);
     assert_eq!(estop_res["driver_damped"], false);
-    assert!(srv.mock.recorded_driver_damp_calls().is_empty());
+    assert!(
+        !srv.mock
+            .recorded_nav_commands()
+            .iter()
+            .any(|(k, _)| *k == enums::NavigationCommandKind::DAMP),
+        "software E-stop must not dispatch driver DAMP"
+    );
     let timeline = srv.mock.recorded_command_timeline();
     let nav_tag = format!("nav:{}", enums::NavigationCommandKind::ESTOP);
     assert!(timeline.iter().any(|e| e == &nav_tag), "expected nav ESTOP: {timeline:?}");
@@ -8453,4 +8459,234 @@ async fn safety_bleeding_fixes_p1_05_p1_10_p1_11() {
     assert_eq!(queries[0]["max_z"], 5.0);
     assert_eq!(queries[0]["polygon"].as_array().unwrap().len(), 6);
     let _ = live_tx.send(());
+}
+
+// Verifies gateway_rt <-> navd contracts I1-I6: WS re-CLAIM after estop/mode switch,
+// speed_scale reset without double-scaling, validate_plan multi-floor 409, zero unclaimed
+// stop samples, unified driver_motion_available predicates, and HTTP zero-motion RELEASE.
+#[tokio::test]
+async fn navd_gateway_sync_contracts() {
+    use lingtu_map_core_rs::common::LtMapPointXyz;
+    use lingtu_map_core_rs::pcd::write_binary_xyz_pcd_file;
+    use lingtu_zenoh_bus::generated::enums;
+
+    let srv = spawn_server("navd_sync", |cfg, ws| {
+        cfg.teleop_deadman_ms = 5_000;
+        let map_dir = ws.maps_dir.join("two_floor");
+        fs::create_dir_all(&map_dir).unwrap();
+        let mut pts = Vec::new();
+        for ix in -2..=2 {
+            for iy in -2..=2 {
+                let x = 2.0 + (ix as f32) * 0.15;
+                let y = 2.0 + (iy as f32) * 0.15;
+                pts.push(LtMapPointXyz { x, y, z: 0.0 });
+                pts.push(LtMapPointXyz { x, y, z: 3.0 });
+            }
+        }
+        write_binary_xyz_pcd_file(&map_dir.join("map.pcd"), &pts).unwrap();
+    })
+    .await;
+
+    // I1 + I2: WS teleop re-claims after estop/release and mode switch without double-scaling.
+    let (mut ws_r, mut ws_w) = ws_connect(srv.addr, "/api/v1/teleop/ws", "").await;
+    let _ = ws_r.read_message().await.unwrap().unwrap();
+    let count_ws_claims = || {
+        srv.mock
+            .recorded_operator_controls()
+            .into_iter()
+            .filter(|(src, act, _)| {
+                src.starts_with("web-teleop-") && *act == enums::OperatorMotionAction::CLAIM
+            })
+            .count()
+    };
+    assert_eq!(count_ws_claims(), 1);
+
+    let drive = encode_frame(
+        OP_TEXT,
+        br#"{"vx":0.4,"vy":0.0,"wz":0.0,"deadman":true}"#,
+        true,
+        Some([1, 2, 3, 4]),
+    );
+    ws_w.write_all(&drive).await.unwrap();
+    let _ = ws_r.read_message().await.unwrap().unwrap();
+    assert_eq!(count_ws_claims(), 1);
+
+    // Latch & release E-stop while WS stays open -> next WS frame must re-CLAIM.
+    let (st, _) = http_json(srv.addr, Method::POST, "/api/v1/safety/estop", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) =
+        http_json(srv.addr, Method::POST, "/api/v1/safety/estop/release", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+
+    ws_w.write_all(&drive).await.unwrap();
+    let WsMessage::Text(ack_txt) = ws_r.read_message().await.unwrap().unwrap() else {
+        panic!("expected text ack");
+    };
+    let ack: Value = serde_json::from_str(&ack_txt).unwrap();
+    assert_eq!(ack["accepted"], true);
+    assert_eq!(count_ws_claims(), 2, "WS teleop must re-CLAIM after E-stop release");
+
+    // Mode switch invalidates navd operator claim -> next WS frame must re-CLAIM.
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/mode/switch",
+        &[],
+        Some(json!({"mode": "teleop"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    ws_w.write_all(&drive).await.unwrap();
+    let _ = ws_r.read_message().await.unwrap().unwrap();
+    assert_eq!(count_ws_claims(), 3, "WS teleop must re-CLAIM after mode switch");
+
+    // I2: speed scale does not double-scale WS velocity and resets on max_speed_mps & mode switch.
+    let (st, spd) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/commands/speed",
+        &[],
+        Some(json!({"max_speed_mps": 0.5, "scale": 0.5})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!((spd["speed_scale"].as_f64().unwrap() - 0.5).abs() < 1e-6);
+
+    ws_w.write_all(&drive).await.unwrap();
+    let WsMessage::Text(ack_txt) = ws_r.read_message().await.unwrap().unwrap() else {
+        panic!("expected text ack");
+    };
+    let ack: Value = serde_json::from_str(&ack_txt).unwrap();
+    assert!((ack["vx"].as_f64().unwrap() - 0.4).abs() < 1e-6);
+
+    let (st, spd_reset) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/commands/speed",
+        &[],
+        Some(json!({"max_speed_mps": 0.9})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!((spd_reset["speed_scale"].as_f64().unwrap() - 1.0).abs() < 1e-6);
+
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/commands/speed",
+        &[],
+        Some(json!({"max_speed_mps": 0.5, "scale": 0.5})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/mode/switch",
+        &[],
+        Some(json!({"mode": "teleop_avoid"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, safety_after_mode) =
+        http_json(srv.addr, Method::GET, "/api/v1/safety", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!((safety_after_mode["speed_scale"].as_f64().unwrap() - 1.0).abs() < 1e-6);
+
+    drop(ws_w);
+    drop(ws_r);
+
+    // I4: estop/stop/mode-switch never publish unclaimed no-op operator samples.
+    let (st, _) = http_json(srv.addr, Method::POST, "/api/v1/stop", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        !srv.mock.recorded_velocities().iter().any(|v| {
+            matches!(
+                v.source_id.as_str(),
+                "gateway-estop" | "gateway-stop" | "gateway-mode-stop"
+            )
+        }),
+        "unclaimed stop samples must not be published"
+    );
+
+    // I6: zero-velocity HTTP motion immediately issues RELEASE so peers are not blocked.
+    let (st, _) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/commands/motion",
+        &[],
+        Some(json!({"vx": 0.0, "vy": 0.0, "wz": 0.0})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        srv.mock.recorded_operator_controls().iter().any(|(src, act, _)| {
+            src == "gateway-http-motion" && *act == enums::OperatorMotionAction::RELEASE
+        }),
+        "zero-velocity HTTP motion must immediately RELEASE"
+    );
+
+    // I3: validate_plan resolves omitted Z and returns 409 ambiguous_goal_floor on multi-floor map.
+    srv.state.telemetry.write().map_runtime.active_map_id = Some("two_floor".to_owned());
+    let (st, ambig) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/maps/two_floor/validate_plan",
+        &[],
+        Some(json!({"x": 2.0, "y": 2.0})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "body={ambig}");
+    assert_eq!(ambig["code"], "ambiguous_goal_floor");
+
+    let (st, explicit) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/maps/two_floor/validate_plan",
+        &[],
+        Some(json!({"x": 2.0, "y": 2.0, "z": 3.45})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "body={explicit}");
+    assert_eq!(explicit["feasible"], true);
+
+    // I5: can_move, control_state.motion_ready, and readiness.motion_ready all track driver availability.
+    let healthy = msg::DriverControlState {
+        connected: true,
+        ready: false,
+        fsm: "standing".to_owned(),
+        motors_enabled: true,
+        owner: "none".to_owned(),
+        hw_estop_active: false,
+        ..Default::default()
+    };
+    apply_driver_state_to_telemetry(
+        &mut srv.state.telemetry.write(),
+        healthy.clone(),
+        std::time::Instant::now(),
+    );
+    let (_, safety_ok) = http_json(srv.addr, Method::GET, "/api/v1/safety", &[], None).await;
+    let (_, ready_ok) = http_json(srv.addr, Method::GET, "/api/v1/readiness", &[], None).await;
+    assert_eq!(safety_ok["can_move"], true, "safety_ok={safety_ok}");
+    assert_eq!(safety_ok["control_state"]["motion_ready"], true);
+    assert_eq!(ready_ok["motion_ready"], true);
+
+    let cases = [
+        msg::DriverControlState { fsm: "grounded".to_owned(), ..healthy.clone() },
+        msg::DriverControlState { motors_enabled: false, ..healthy.clone() },
+        msg::DriverControlState { hw_estop_active: true, fsm: "damping".to_owned(), ..healthy.clone() },
+        msg::DriverControlState { owner: "yunzhuo".to_owned(), ..healthy },
+    ];
+    for drv in cases {
+        apply_driver_state_to_telemetry(
+            &mut srv.state.telemetry.write(),
+            drv,
+            std::time::Instant::now(),
+        );
+        let (_, safety_blk) = http_json(srv.addr, Method::GET, "/api/v1/safety", &[], None).await;
+        let (_, ready_blk) = http_json(srv.addr, Method::GET, "/api/v1/readiness", &[], None).await;
+        assert_eq!(safety_blk["can_move"], false);
+        assert_eq!(safety_blk["control_state"]["motion_ready"], false);
+        assert_eq!(ready_blk["motion_ready"], false);
+    }
 }

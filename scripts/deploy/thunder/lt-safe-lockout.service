@@ -10,7 +10,7 @@ UMask=0002
 WorkingDirectory=/opt/lingtu/current
 Environment=LINGTU_REPO=/opt/lingtu/current
 Environment=LINGTU_NAV_ESTOP_LATCH_FILE=/var/lib/lingtu/nav_estop_latched
-EnvironmentFile=-/etc/lingtu/stack.env
 EnvironmentFile=-/run/lingtu/session.env
+EnvironmentFile=-/etc/lingtu/stack.env
 # Atomically latch E-STOP on disk and signal live navd; preserve latch-write failure in unit exit code.
 ExecStart=/bin/bash -lc 'latch="$${LINGTU_NAV_ESTOP_LATCH_FILE}"; dir="$(dirname "$$latch")"; latch_rc=0; (set -euo pipefail; mkdir -p "$$dir"; tmp="$${latch}.tmp.$$$$"; printf "estop=1\n" > "$$tmp"; sync -f "$$tmp" 2>/dev/null || sync; mv -f "$$tmp" "$$latch"; sync -f "$$dir" 2>/dev/null || sync) || latch_rc=$$?; /opt/lingtu/current/bin/lingtu_nav_control estop crash_storm_lockout --timeout-ms 5000 || true; exit "$$latch_rc"'

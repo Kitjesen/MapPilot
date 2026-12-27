@@ -209,3 +209,38 @@ def test_preflight_source_is_read_only() -> None:
     assert "mkdir" not in source
     assert '== "true"' in source
     assert "liblingtu_nav_client.so" not in source
+
+
+# Verify lt-agent.service, rust lt-host.service, and live gRPC port resolution/probing.
+def test_preflight_agent_unit_and_grpc_port(tmp_path: Path) -> None:
+    import socket
+
+    thunder = Path(__file__).resolve().parents[2] / "scripts" / "deploy" / "thunder"
+    agent_service = thunder / "lt-agent.service"
+    host_service = thunder / "lt-host.service"
+    fixture = _fixture(tmp_path)
+
+    agent_checks = _checks(fixture, service_file=agent_service)
+    failed = {check.name for check in agent_checks if not check.ok}
+    assert "persistent_host_unit" not in failed
+    assert "host_unit_not_boot_enabled" not in failed
+
+    assert _module._resolve_grpc_port(agent_service.read_text(encoding="utf-8"), {}, None) == 5053
+    assert _module._resolve_grpc_port(host_service.read_text(encoding="utf-8"), {}, None) == 5053
+    assert _module._resolve_grpc_port(
+        host_service.read_text(encoding="utf-8"),
+        {"LINGTU_GATEWAY_IMPL": "python"},
+        None,
+    ) == 5052
+    assert _module._resolve_grpc_port(_service_text(), {}, None) == 5052
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        env_text = fixture["env"].read_text(encoding="utf-8") + f"LINGTU_GATEWAY_GRPC_PORT={port}\n"
+        fixture["env"].write_text(env_text, encoding="utf-8")
+        checks = _checks(fixture, service_file=agent_service, expect_listening=True)
+        listen_check = next(check for check in checks if check.name == "grpc_gateway_listening")
+        assert listen_check.ok is True
+        assert f"127.0.0.1:{port}" in listen_check.detail

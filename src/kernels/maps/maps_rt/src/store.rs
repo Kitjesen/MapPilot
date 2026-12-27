@@ -1274,31 +1274,6 @@ impl MapStore {
         Ok(prev)
     }
 
-    pub fn create_map(&self, map_id: &str) -> Result<MapRecord, String> {
-        let id = Self::normalize_map_id(map_id)?;
-        let Some(_lock) = MapLock::try_acquire(&self.root_dir, &id, "create-map") else {
-            return Err(format!("map write in progress: {id}"));
-        };
-        let dir = self.root_dir.join(&id);
-        if dir.exists() {
-            return Err(format!("map exists: {id}"));
-        }
-        fs::create_dir_all(&dir).map_err(|e| format!("failed to create map dir: {e}"))?;
-        let epoch = match self.allocate_content_epoch() {
-            Ok(ep) => ep,
-            Err(e) => {
-                let _ = fs::remove_dir_all(&dir);
-                return Err(e);
-            }
-        };
-        if let Err(e) = write_text_atomic(&dir.join(CONTENT_EPOCH_FILENAME), &format!("{epoch}\n"))
-        {
-            let _ = fs::remove_dir_all(&dir);
-            return Err(e);
-        }
-        Ok(self.scan_record(&id, MapState::Draft))
-    }
-
     pub fn delete_map(&self, map_id: &str) -> Result<(), String> {
         let id = Self::normalize_map_id(map_id)?;
         let Some(_lock) = MapLock::try_acquire(&self.root_dir, &id, "delete-map") else {
@@ -1358,28 +1333,6 @@ impl MapStore {
         fs::rename(&src, &dst).map_err(|e| format!("failed to rename map: {e}"))?;
         self.get_map_record(&dst_id)
             .ok_or_else(|| format!("renamed map unreadable: {dst_id}"))
-    }
-
-    pub fn retire_map(&self, map_id: &str) -> Result<MapRecord, String> {
-        let id = Self::normalize_map_id(map_id)?;
-        let Some(_lock) = MapLock::try_acquire(&self.root_dir, &id, "retire-map") else {
-            return Err(format!("map write in progress: {id}"));
-        };
-        let dir = self.root_dir.join(&id);
-        if !dir.is_dir() {
-            return Err(format!("map not found: {id}"));
-        }
-        let Some(_active_lock) =
-            MapLock::try_acquire(&self.root_dir, ACTIVE_MAP_LOCK_ID, "retire-map-active-state")
-        else {
-            return Err("active map write in progress".into());
-        };
-        let active = self.read_active_map_id_strict()?;
-        if active == id {
-            return Err(format!("active map conflict: {id}"));
-        }
-        write_text_atomic(&dir.join(LIFECYCLE_STATE_FILENAME), "RETIRED\n")?;
-        Ok(self.scan_record(&id, MapState::Retired))
     }
 }
 

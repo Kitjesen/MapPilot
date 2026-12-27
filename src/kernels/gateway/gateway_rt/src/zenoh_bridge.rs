@@ -83,8 +83,6 @@ struct MockState {
     camera_jpeg: Option<(Vec<u8>, u32, u32)>,
     camera_seq: u64,
     prewarm_calls: Vec<(String, String, i64)>,
-    driver_damp_calls: Vec<String>,
-    fail_driver_damp: bool,
 }
 
 /// Deterministic zero-network backend used by `--no-zenoh` and integration tests.
@@ -162,14 +160,6 @@ impl OfflineMockBackend {
 
     pub fn recorded_prewarm_calls(&self) -> Vec<(String, String, i64)> {
         self.inner.lock().prewarm_calls.clone()
-    }
-
-    pub fn recorded_driver_damp_calls(&self) -> Vec<String> {
-        self.inner.lock().driver_damp_calls.clone()
-    }
-
-    pub fn set_fail_driver_damp(&self, fail: bool) {
-        self.inner.lock().fail_driver_damp = fail;
     }
 
     pub fn recorded_velocities(&self) -> Vec<RecordedVelocity> {
@@ -341,16 +331,6 @@ impl RuntimeBackend for OfflineMockBackend {
             guard.active_goal_task_id = None;
         }
         Ok(mock_outcome(true, "mock-nav", task_id, "accepted (offline mock)"))
-    }
-
-    fn send_driver_damp(&self, reason: &str) -> Result<CommandOutcome, String> {
-        let mut guard = self.inner.lock();
-        guard.driver_damp_calls.push(reason.to_owned());
-        guard.command_timeline.push("driver:damp".to_owned());
-        if guard.fail_driver_damp {
-            return Ok(mock_outcome(false, "mock-damp", "", "injected driver damp rejection"));
-        }
-        Ok(mock_outcome(true, "mock-damp", "", "motors_damped"))
     }
 
     fn configure_nav_mode(
@@ -1358,15 +1338,6 @@ impl RuntimeBackend for ZenohRuntimeBackend {
             .map(nav_ack_outcome)
     }
 
-    fn send_driver_damp(&self, reason: &str) -> Result<CommandOutcome, String> {
-        let mut req = msg::NavigationCommandRequest::default();
-        req.kind = enums::NavigationCommandKind::DAMP;
-        req.reason = reason.to_owned();
-        self.nav
-            .send_nav_command(req, Duration::from_millis(800))
-            .map(nav_ack_outcome)
-    }
-
     fn send_operator_control(
         &self,
         source_id: &str,
@@ -1591,7 +1562,6 @@ impl RuntimeBackend for ZenohRuntimeBackend {
             MapActivationOp::Stage => "stage",
             MapActivationOp::Clear => "clear",
             MapActivationOp::Restore => "stage",
-            MapActivationOp::Verify => "stage",
         };
         let req = json!({
             "action": "activate_map",
@@ -2255,6 +2225,10 @@ pub fn check_recording_catalog_active(root: &Path) -> Option<String> {
 
 /// Applies an incoming `navd` `NavigationState` to telemetry, including syncing external E-stop.
 pub fn apply_nav_state_to_telemetry(tel: &mut LiveTelemetry, nav: msg::NavigationState) {
+    let prev_updated = tel.nav.nav_state_updated_at.is_some();
+    let prev_mode = tel.nav.control_mode;
+    let prev_estop = tel.safety.estop_latched;
+    let prev_authority = tel.nav.authority.clone();
     let external_estop = nav.hold_reason == "estop_latched";
     tel.nav.control_mode = nav.control_mode;
     tel.nav.teleop_local_planner = nav.teleop_local_planner;
@@ -2289,6 +2263,20 @@ pub fn apply_nav_state_to_telemetry(tel: &mut LiveTelemetry, nav: msg::Navigatio
         tel.safety.estop_reason.clear();
         tel.safety.estop_source.clear();
         tel.safety.updated_at = Some(now);
+    }
+
+    let nav_authority_cleared = prev_updated
+        && prev_authority != tel.nav.authority
+        && matches!(
+            tel.nav.authority.trim().to_ascii_lowercase().as_str(),
+            "autonomy" | "estop" | "none"
+        );
+    if external_estop
+        || tel.safety.estop_latched != prev_estop
+        || (prev_updated && prev_mode != tel.nav.control_mode)
+        || nav_authority_cleared
+    {
+        tel.teleop.authority_epoch = tel.teleop.authority_epoch.wrapping_add(1);
     }
 }
 
@@ -3168,38 +3156,7 @@ fn run_subscription_loop(
         if let Some(sub) = &insp_evt_sub {
             while let Ok(Some((evt, _))) = sub.take() {
                 any_msg = true;
-                {
-                    let mut tel = state.telemetry.write();
-                    tel.inspection.state = evt.state;
-                    tel.inspection.task_id = evt.task_id.clone();
-                    tel.inspection.route_id = evt.route_id.clone();
-                    tel.inspection.route_revision = evt.route_revision;
-                    tel.inspection.point_index = evt.point_index;
-                    tel.inspection.point_count = evt.point_count;
-                    tel.inspection.loop_index = evt.loop_index;
-                    tel.inspection.retry_count = evt.retry_count;
-                    tel.inspection.action = evt.action.clone();
-                    tel.inspection.evidence_id = evt.evidence_id.clone();
-                    tel.inspection.reason = evt.reason.clone();
-                    tel.inspection.updated_at = Some(Instant::now());
-                }
-                state.emit_event(
-                    "inspection_task_event",
-                    json!({
-                        "task_id": evt.task_id,
-                        "route_id": evt.route_id,
-                        "route_revision": evt.route_revision,
-                        "state": evt.state,
-                        "point_index": evt.point_index,
-                        "point_count": evt.point_count,
-                        "loop_index": evt.loop_index,
-                        "retry_count": evt.retry_count,
-                        "action": evt.action,
-                        "evidence_id": evt.evidence_id,
-                        "reason": evt.reason,
-                        "ts": unix_now_s(),
-                    }),
-                );
+                apply_inspection_task_event(&state, &evt);
                 dirty = true;
             }
         }
@@ -3218,6 +3175,57 @@ fn run_subscription_loop(
         }
         thread::sleep(Duration::from_millis(idle_sleep_ms));
     }
+}
+
+/// Applies an incoming `InspectionTaskEvent` to live telemetry, persists it to the task
+/// journal with `(boot_id, event_sequence)` deduplication, and emits the SSE update.
+pub fn apply_inspection_task_event(state: &GatewayState, evt: &msg::InspectionTaskEvent) -> bool {
+    {
+        let mut tel = state.telemetry.write();
+        tel.inspection.state = evt.state;
+        tel.inspection.task_id = evt.task_id.clone();
+        tel.inspection.route_id = evt.route_id.clone();
+        tel.inspection.route_revision = evt.route_revision;
+        tel.inspection.point_index = evt.point_index;
+        tel.inspection.point_count = evt.point_count;
+        tel.inspection.loop_index = evt.loop_index;
+        tel.inspection.retry_count = evt.retry_count;
+        tel.inspection.action = evt.action.clone();
+        tel.inspection.evidence_id = evt.evidence_id.clone();
+        tel.inspection.reason = evt.reason.clone();
+        tel.inspection.updated_at = Some(Instant::now());
+    }
+    let persisted = match crate::routes::inspection::persist_inspection_task_event(
+        &state.config.inspection_dir,
+        evt,
+    ) {
+        Ok(changed) => changed,
+        Err(err) => {
+            tracing::warn!(task_id = %evt.task_id, error = %err, "failed to persist inspection task event");
+            false
+        }
+    };
+    state.emit_event(
+        "inspection_task_event",
+        json!({
+            "boot_id": evt.boot_id,
+            "event_sequence": evt.event_sequence,
+            "kind": evt.kind,
+            "task_id": evt.task_id,
+            "route_id": evt.route_id,
+            "route_revision": evt.route_revision,
+            "state": evt.state,
+            "point_index": evt.point_index,
+            "point_count": evt.point_count,
+            "loop_index": evt.loop_index,
+            "retry_count": evt.retry_count,
+            "action": evt.action,
+            "evidence_id": evt.evidence_id,
+            "reason": evt.reason,
+            "ts": unix_now_s(),
+        }),
+    );
+    persisted
 }
 
 /// Applies one `DriverControlState` sample into gateway live telemetry.
@@ -3273,6 +3281,7 @@ pub fn apply_driver_state_to_telemetry(
         };
         tel.safety.estop_source = "driver_hw_estop".to_owned();
         tel.safety.zero_output = true;
+        tel.teleop.authority_epoch = tel.teleop.authority_epoch.wrapping_add(1);
         return true;
     } else if !hw_estop
         && drv.connected
@@ -3283,6 +3292,7 @@ pub fn apply_driver_state_to_telemetry(
         tel.safety.estop_latched = false;
         tel.safety.estop_reason.clear();
         tel.safety.estop_source.clear();
+        tel.teleop.authority_epoch = tel.teleop.authority_epoch.wrapping_add(1);
     }
     false
 }

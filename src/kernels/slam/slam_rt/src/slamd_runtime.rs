@@ -1576,6 +1576,9 @@ impl MapTrackingState {
     }
 
     fn set_loaded_map(&mut self, map_path: &str, seed_file: &str) {
+        if map_path.is_empty() {
+            return;
+        }
         self.path = map_path.to_owned();
         self.seed = load_track_seed(seed_file, map_path);
         self.seed_explicit = false;
@@ -2356,7 +2359,9 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                 );
             }
             "load_map" => {
-                tracking.set_loaded_map(&req.map_path, seed_file);
+                if !req.map_path.is_empty() {
+                    tracking.set_loaded_map(&req.map_path, seed_file);
+                }
                 send_reloc(
                     bus, cache, backend, req, true, load_msg,
                     *runtime_mode == SlamMode::Localization, tracking.enabled, tracking.failures,
@@ -2374,7 +2379,9 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                 );
             }
             _ => {
-                tracking.set_loaded_map(&req.map_path, seed_file);
+                if !req.map_path.is_empty() {
+                    tracking.set_loaded_map(&req.map_path, seed_file);
+                }
                 let guess = (action != "global_relocalize").then(|| pose_from_dds(&req.initial_pose));
                 let search = if action == "global_relocalize" {
                     RelocalizationSearch::Global
@@ -3923,5 +3930,17 @@ mod tests {
         out.relocalization_state = "failed".to_owned();
         project_pending_bbs_reloc_state(&mut out, &tracking);
         assert_eq!(out.relocalization_state, "failed");
+    }
+
+    // Manual relocalization without repeating map_path must not wipe tracking map_id to "".
+    #[test]
+    fn empty_map_path_preserves_map_id() {
+        let mut tracking = MapTrackingState::new(true, "/maps/campus_west/map.pcd".into(), None, "");
+        tracking.set_loaded_map("", "");
+        assert_eq!(tracking.path, "/maps/campus_west/map.pcd");
+        assert_eq!(tracking.status(10.0, 5.0, false).map_id, "campus_west");
+
+        tracking.set_loaded_map("/maps/building_b/map.pcd", "");
+        assert_eq!(tracking.status(10.0, 5.0, false).map_id, "building_b");
     }
 }

@@ -562,7 +562,6 @@ impl NavdRuntime {
     ) -> bool {
         self.stop_evidence.on_driver_state(ds, mono_s);
         self.driver_state_seen = true;
-        self.last_driver_state_mono_s = mono_s;
         if !ds.connected {
             self.last_driver_connected = false;
             return false;
@@ -570,9 +569,6 @@ impl NavdRuntime {
         self.last_driver_connected = true;
 
         let fsm = ds.fsm.trim().to_ascii_lowercase();
-        let owner = ds.owner.trim().to_ascii_lowercase();
-        let is_yunzhuo =
-            owner == "yunzhuo" || ds.reason.eq_ignore_ascii_case("preempted_by_yunzhuo");
         let hw_estop_entered = ds.hw_estop_active && !self.last_driver_hw_estop;
         let fault_entered = ds.critical_fault && !self.last_driver_critical_fault;
         let in_managed_transition = self.pending_posture.is_some();
@@ -585,20 +581,8 @@ impl NavdRuntime {
 
         self.last_driver_motors_enabled = Some(ds.motors_enabled);
         self.last_driver_fsm = fsm;
-        self.last_driver_owner = if is_yunzhuo {
-            "yunzhuo".to_owned()
-        } else {
-            owner
-        };
         self.last_driver_critical_fault = ds.critical_fault;
         self.last_driver_hw_estop = ds.hw_estop_active;
-        self.last_driver_body_height_active = ds.body_height_active;
-        self.last_driver_max_motor_temp_c =
-            (ds.motor_temp_valid && ds.max_motor_temp_c.is_finite())
-                .then_some(ds.max_motor_temp_c);
-        if !ds.active_profile.is_empty() {
-            self.last_driver_active_profile = ds.active_profile.clone();
-        }
 
         if !(hw_estop_entered || fault_entered || motors_dropped || posture_grounded) {
             return false;
@@ -624,6 +608,7 @@ impl NavdRuntime {
             || self.last_local_path_pub_s >= 0.0;
         self.last_local_path.clear();
         self.last_local_path_points = 0;
+        self.teleop_detour_path_active = false;
         if had_published {
             if let Some(pub_) = local_path_pub {
                 let _ = pub_.publish(&build_path_msg(&[], &self.map_frame));

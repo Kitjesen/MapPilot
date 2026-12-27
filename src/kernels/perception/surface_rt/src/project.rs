@@ -6,20 +6,7 @@ pub struct RigidTransform {
     pub trans: [f64; 3],
 }
 
-impl Default for RigidTransform {
-    fn default() -> Self {
-        Self::identity()
-    }
-}
-
 impl RigidTransform {
-    pub fn identity() -> Self {
-        Self {
-            rot: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-            trans: [0.0, 0.0, 0.0],
-        }
-    }
-
     pub fn from_quat_trans(q: [f64; 4], t: [f64; 3]) -> Result<Self, String> {
         if q.iter().any(|v| !v.is_finite()) || t.iter().any(|v| !v.is_finite()) {
             return Err("non-finite rigid transform".to_owned());

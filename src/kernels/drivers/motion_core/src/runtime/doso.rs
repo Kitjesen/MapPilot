@@ -34,8 +34,11 @@ use crate::runtime::proto::{
 };
 
 // Brainstem enforces an 18 ms minimum gap between checked velocity commands;
-// 19 ms leaves margin for OS timer jitter so back-to-back calls are never rate-limited.
-const WALK_MIN_SPACING: Duration = Duration::from_millis(19);
+// 18.5 ms stamped before send leaves jitter margin without dropping 50 Hz (20 ms) ticks.
+const WALK_MIN_SPACING: Duration = Duration::from_micros(18_500);
+// Bound high-rate motion and lease RPCs well below Brainstem's 450 ms watchdog and
+// navd's 1.0 s driver-control freshness window; lifecycle/posture RPCs keep cfg.rpc_timeout_ms.
+const MOTION_RPC_TIMEOUT: Duration = Duration::from_millis(200);
 const EXTERNAL_STATUS_POLL_PERIOD: Duration = Duration::from_millis(250);
 const EXTERNAL_STREAM_CAPACITY: usize = 8;
 const DOSO_IMU_MAX_AGE: Duration = Duration::from_millis(500);
@@ -488,6 +491,8 @@ pub struct DosoBody {
     rt: Runtime,
     target: String,
     client: RobotControlClient,
+    motion_client: RobotControlClient,
+    motion_timeout: Duration,
     external: Mutex<ExternalBridge>,
     telemetry: Arc<Mutex<DosoTelemetrySnapshot>>,
     telemetry_stop: Arc<AtomicBool>,
@@ -582,10 +587,15 @@ impl DosoBody {
             &rt, stream_channel, timeout, Arc::clone(&telemetry), Arc::clone(&telemetry_stop),
         );
 
+        let motion_timeout = timeout.min(MOTION_RPC_TIMEOUT);
         Ok(Self {
             rt,
             target,
             client: RobotControlClient::new(channel.clone(), timeout),
+            // Let tokio::time::timeout(motion_timeout, ...) enforce the deterministic
+            // Code::DeadlineExceeded ("rpc_timeout") bound without racing tonic's transport timeout.
+            motion_client: RobotControlClient::new(channel.clone(), timeout),
+            motion_timeout,
             external: Mutex::new(ExternalBridge::new(channel, timeout)),
             telemetry,
             telemetry_stop,
@@ -633,6 +643,8 @@ impl DosoBody {
         self.lease_token = token;
         self.client
             .set_control_auth(Some(K_DRIVER_MOTION_PRINCIPAL), Some(&self.lease_token));
+        self.motion_client
+            .set_control_auth(Some(K_DRIVER_MOTION_PRINCIPAL), Some(&self.lease_token));
     }
 
     fn clear_lease(&mut self) {
@@ -640,6 +652,7 @@ impl DosoBody {
         self.consecutive_rpc_timeouts = 0;
         self.initial_zero_acknowledged = false;
         self.client.clear_control_auth();
+        self.motion_client.clear_control_auth();
     }
 
     fn ok_result(&self, ok: bool, accepted: bool, calls: u32, stop_confirmed: bool) -> BodyResult {
@@ -807,9 +820,18 @@ impl DosoBody {
             }),
         };
 
-        let resp = self.rt.block_on(self.client.walk_checked(req));
+        let sent_at = Instant::now();
+        let motion_timeout = self.motion_timeout;
+        let rt = &self.rt;
+        let motion_client = &mut self.motion_client;
+        let resp = match rt.block_on(async {
+            tokio::time::timeout(motion_timeout, motion_client.walk_checked(req)).await
+        }) {
+            Ok(res) => res,
+            Err(_) => Err(Status::deadline_exceeded("WalkChecked timeout")),
+        };
         if stamp_spacing {
-            self.last_walk_at = Some(Instant::now());
+            self.last_walk_at = Some(sent_at);
         }
 
         let ack = match resp {
@@ -947,7 +969,16 @@ impl Body for DosoBody {
         let req = ControlLeaseRequest {
             token: self.lease_token.clone(),
         };
-        let lease = match self.rt.block_on(self.client.renew_control_lease(req)) {
+        let motion_timeout = self.motion_timeout;
+        let rt = &self.rt;
+        let motion_client = &mut self.motion_client;
+        let lease_resp = match rt.block_on(async {
+            tokio::time::timeout(motion_timeout, motion_client.renew_control_lease(req)).await
+        }) {
+            Ok(res) => res,
+            Err(_) => Err(Status::deadline_exceeded("RenewControlLease timeout")),
+        };
+        let lease = match lease_resp {
             Ok(lease) => lease,
             Err(status) => return self.rpc_error("RenewControlLease", status, true),
         };
@@ -1496,5 +1527,263 @@ mod tests {
         let t3 = body.rpc_error("WalkChecked", Status::deadline_exceeded("t3"), true);
         assert!(!t3.state.connected && !t3.state.ready && !t3.state.control_assured);
         assert!(body.lease_token.is_empty());
+    }
+
+    // 50 Hz commands with 4 ms RPC RTT must not drop every other frame, and motion/lease RPCs
+    // must enforce the 200 ms timeout while lifecycle RPCs keep the 1000 ms timeout.
+    #[test]
+    fn walk_spacing_and_motion_timeout() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicU32, AtomicU64};
+        use std::task::{Context, Poll};
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+        use tokio_stream::wrappers::TcpListenerStream;
+        use tonic::body::Body as TonicBody;
+        use tonic::server::{NamedService, UnaryService};
+        use tonic::transport::Server;
+        use tonic::{Request, Response};
+        use tonic_prost::ProstCodec;
+        use tower_service::Service;
+
+        use crate::runtime::proto::{CmsState, CommandAck, ControlStatus, Empty};
+
+        type BoxFuture<T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'static>>;
+
+        #[derive(Default)]
+        struct DelayState {
+            walk_delay_ms: AtomicU64,
+            renew_delay_ms: AtomicU64,
+            stand_delay_ms: AtomicU64,
+            walk_calls: AtomicU32,
+        }
+
+        fn ready_status(seq: u64) -> ControlStatus {
+            ControlStatus {
+                fsm: Some(CmsState { kind: CMS_STATE_STANDING, ..Default::default() }),
+                motor_output_enabled: true,
+                owner: CONTROL_OWNER_GRPC,
+                grpc_lease_active: true,
+                lease_remaining_ms: 450,
+                last_accepted_sequence: seq,
+                ready_for_walk: true,
+                owner_id: K_DRIVER_MOTION_PRINCIPAL.to_string(),
+                ..Default::default()
+            }
+        }
+
+        #[derive(Clone)]
+        struct DelaySvc(Arc<DelayState>);
+
+        impl NamedService for DelaySvc {
+            const NAME: &'static str = "brainstem.api.v1.RobotControl";
+        }
+
+        impl Service<http::Request<TonicBody>> for DelaySvc {
+            type Response = http::Response<TonicBody>;
+            type Error = std::convert::Infallible;
+            type Future = BoxFuture<Self::Response, Self::Error>;
+
+            fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, req: http::Request<TonicBody>) -> Self::Future {
+                let st = Arc::clone(&self.0);
+                let path = req.uri().path().to_string();
+                Box::pin(async move {
+                    match path.as_str() {
+                        "/brainstem.api.v1.RobotControl/AcquireControl" => {
+                            let mut grpc = tonic::server::Grpc::new(ProstCodec::default());
+                            struct H;
+                            impl UnaryService<AcquireControlRequest> for H {
+                                type Response = ControlLease;
+                                type Future = BoxFuture<Response<ControlLease>, Status>;
+                                fn call(&mut self, _: Request<AcquireControlRequest>) -> Self::Future {
+                                    Box::pin(async {
+                                        Ok(Response::new(ControlLease {
+                                            accepted: true,
+                                            token: "tok-delay".into(),
+                                            lease_duration_ms: 450,
+                                            reason: 0,
+                                            status: Some(ready_status(0)),
+                                        }))
+                                    })
+                                }
+                            }
+                            Ok(grpc.unary(H, req).await)
+                        }
+                        "/brainstem.api.v1.RobotControl/RenewControlLease" => {
+                            let mut grpc = tonic::server::Grpc::new(ProstCodec::default());
+                            struct H(Arc<DelayState>);
+                            impl UnaryService<ControlLeaseRequest> for H {
+                                type Response = ControlLease;
+                                type Future = BoxFuture<Response<ControlLease>, Status>;
+                                fn call(&mut self, _: Request<ControlLeaseRequest>) -> Self::Future {
+                                    let st = Arc::clone(&self.0);
+                                    Box::pin(async move {
+                                        let ms = st.renew_delay_ms.load(Ordering::Relaxed);
+                                        if ms > 0 {
+                                            tokio::time::sleep(Duration::from_millis(ms)).await;
+                                        }
+                                        Ok(Response::new(ControlLease {
+                                            accepted: true,
+                                            token: "tok-delay".into(),
+                                            lease_duration_ms: 450,
+                                            reason: 0,
+                                            status: Some(ready_status(0)),
+                                        }))
+                                    })
+                                }
+                            }
+                            Ok(grpc.unary(H(st), req).await)
+                        }
+                        "/brainstem.api.v1.RobotControl/WalkChecked" => {
+                            let mut grpc = tonic::server::Grpc::new(ProstCodec::default());
+                            struct H(Arc<DelayState>);
+                            impl UnaryService<WalkRequest> for H {
+                                type Response = CommandAck;
+                                type Future = BoxFuture<Response<CommandAck>, Status>;
+                                fn call(&mut self, req: Request<WalkRequest>) -> Self::Future {
+                                    let st = Arc::clone(&self.0);
+                                    let seq = req.into_inner().sequence;
+                                    Box::pin(async move {
+                                        let ms = st.walk_delay_ms.load(Ordering::Relaxed);
+                                        if ms > 0 {
+                                            tokio::time::sleep(Duration::from_millis(ms)).await;
+                                        }
+                                        st.walk_calls.fetch_add(1, Ordering::Relaxed);
+                                        Ok(Response::new(CommandAck {
+                                            accepted: true,
+                                            reason: 0,
+                                            sequence: seq,
+                                            status: Some(ready_status(seq)),
+                                        }))
+                                    })
+                                }
+                            }
+                            Ok(grpc.unary(H(st), req).await)
+                        }
+                        "/brainstem.api.v1.RobotControl/ReleaseControl" => {
+                            let mut grpc = tonic::server::Grpc::new(ProstCodec::default());
+                            struct H;
+                            impl UnaryService<ControlLeaseRequest> for H {
+                                type Response = ControlStatus;
+                                type Future = BoxFuture<Response<ControlStatus>, Status>;
+                                fn call(&mut self, _: Request<ControlLeaseRequest>) -> Self::Future {
+                                    Box::pin(async {
+                                        Ok(Response::new(ControlStatus {
+                                            fsm: Some(CmsState { kind: CMS_STATE_STANDING, ..Default::default() }),
+                                            motor_output_enabled: true,
+                                            owner: 0,
+                                            grpc_lease_active: false,
+                                            ..Default::default()
+                                        }))
+                                    })
+                                }
+                            }
+                            Ok(grpc.unary(H, req).await)
+                        }
+                        "/brainstem.api.v1.RobotControl/StandUp" => {
+                            let mut grpc = tonic::server::Grpc::new(ProstCodec::default());
+                            struct H(Arc<DelayState>);
+                            impl UnaryService<Empty> for H {
+                                type Response = Empty;
+                                type Future = BoxFuture<Response<Empty>, Status>;
+                                fn call(&mut self, _: Request<Empty>) -> Self::Future {
+                                    let st = Arc::clone(&self.0);
+                                    Box::pin(async move {
+                                        let ms = st.stand_delay_ms.load(Ordering::Relaxed);
+                                        if ms > 0 {
+                                            tokio::time::sleep(Duration::from_millis(ms)).await;
+                                        }
+                                        Ok(Response::new(Empty {}))
+                                    })
+                                }
+                            }
+                            Ok(grpc.unary(H(st), req).await)
+                        }
+                        _ => Ok(http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/grpc")
+                            .header("grpc-status", "12")
+                            .body(TonicBody::empty())
+                            .unwrap()),
+                    }
+                })
+            }
+        }
+
+        let st = Arc::new(DelayState::default());
+        let svc_st = Arc::clone(&st);
+        let (port_tx, port_rx) = oneshot::channel();
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let srv = std::thread::spawn(move || {
+            let rt = RtBuilder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+            rt.block_on(async move {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let _ = port_tx.send(listener.local_addr().unwrap().port());
+                let _ = Server::builder()
+                    .add_service(DelaySvc(svc_st))
+                    .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+                        let _ = stop_rx.await;
+                    })
+                    .await;
+            });
+        });
+        let port = port_rx.blocking_recv().unwrap();
+
+        let cfg = DriverConfig {
+            robot: "doso".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            rpc_timeout_ms: 1000,
+            ..DriverConfig::default()
+        };
+        let mut body = DosoBody::new(&cfg).expect("doso body");
+        assert!(body.refresh().ok);
+
+        // 1. With 4 ms gRPC RTT on 20 ms ticks (50 Hz), every command must go through.
+        st.walk_delay_ms.store(4, Ordering::Relaxed);
+        let vel = Velocity { vx_mps: 0.3, vy_mps: 0.0, yaw_rps: 0.0 };
+        let before = st.walk_calls.load(Ordering::Relaxed);
+        let mut tick = Instant::now();
+        for _ in 0..4 {
+            let res = body.move_vel(vel);
+            assert!(res.ok && res.calls == 1, "50 Hz tick dropped under 4 ms RTT: {res:?}");
+            tick += Duration::from_millis(20);
+            if let Some(rem) = tick.checked_duration_since(Instant::now()) {
+                std::thread::sleep(rem);
+            }
+        }
+        assert_eq!(st.walk_calls.load(Ordering::Relaxed) - before, 4);
+
+        // Ensure WALK_MIN_SPACING elapses after the 4th 50 Hz tick so step 2 actually sends WalkChecked.
+        std::thread::sleep(WALK_MIN_SPACING + Duration::from_millis(5));
+
+        // 2. Stalled WalkChecked & RenewControlLease time out at ~200 ms, while StandUp keeps 1000 ms.
+        st.walk_delay_ms.store(450, Ordering::Relaxed);
+        let t0 = Instant::now();
+        let walk_to = body.move_vel(vel);
+        let walk_dt = t0.elapsed();
+        assert_eq!(walk_to.state.reason, "rpc_timeout");
+        assert!(walk_dt < Duration::from_millis(380), "WalkChecked timeout too slow: {walk_dt:?}");
+
+        st.renew_delay_ms.store(450, Ordering::Relaxed);
+        let t1 = Instant::now();
+        let renew_to = body.refresh();
+        let renew_dt = t1.elapsed();
+        assert_eq!(renew_to.state.reason, "rpc_timeout");
+        assert!(renew_dt < Duration::from_millis(380), "RenewControlLease timeout too slow: {renew_dt:?}");
+
+        // Restore fast walk so act(Stand)'s stop completes, then verify StandUp succeeds at 350 ms (> 200 ms).
+        st.walk_delay_ms.store(0, Ordering::Relaxed);
+        st.stand_delay_ms.store(350, Ordering::Relaxed);
+        let stand = body.act(BodyAction::Stand);
+        assert!(stand.ok && stand.accepted, "StandUp must retain 1000 ms timeout: {stand:?}");
+
+        let _ = stop_tx.send(());
+        let _ = srv.join();
     }
 }

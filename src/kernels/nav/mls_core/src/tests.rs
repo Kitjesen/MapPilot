@@ -601,7 +601,7 @@ fn planner_state_owns_source_and_artifact_together() {
         .unwrap();
     let expected = PlannerState::new(
         state.occupied().to_vec(),
-        state.known_free().to_vec(),
+        Vec::new(),
         state.surface_config,
         state.graph_config,
     );
@@ -640,7 +640,6 @@ fn surface_and_cached_graph_artifacts_reject_source_updates() {
             .update_region(RegionBounds::new(0, 0, 0, 0, 0, 0), &[], &[])
             .is_err());
         assert_eq!(state.artifact, before);
-        assert!(state.incremental_graph.is_none());
     }
 }
 
@@ -751,7 +750,6 @@ fn update_source_states() {
         (vec![], vec![]),
     ] {
         state.update_region(region, &occupied, &free).unwrap();
-        assert_eq!(state.known_free(), free.as_slice());
         assert_eq!(state.occupied().contains(&hole), occupied.contains(&hole));
         let full =
             extract_surfaces(state.occupied(), surface_config);
@@ -1333,20 +1331,33 @@ fn grid_geometry_and_steps() {
     two_cfg.support_height_tolerance_m = 0.05;
     two_cfg.body_clearance_below_m = 0.10;
     two_cfg.body_clearance_above_m = 0.10;
-    let ext = [planner::LtMlsExternalBlockedRegion {
-        center: LtMlsPoint { x: 0.025, y: 0.025, z: 0.025 },
-        radius_xy_m: 0.10,
-        min_z: 0.0,
-        max_z: 0.05,
-    }];
-    assert!(planner::is_external_preblocked_at(&two_cfg, 0.05, &ext, LtMlsPoint { x: 0.025, y: 0.025, z: 0.025 }));
-    assert!(!planner::is_external_preblocked_at(&two_cfg, 0.05, &ext, LtMlsPoint { x: 0.025, y: 0.025, z: 1.025 }));
-    let nogo = [LtMlsMetricRegion {
+    let bh = planner::body_height(&two_cfg, 0.05);
+    let ext = LtMlsMetricRegion {
+        min: LtMlsPoint { x: -0.075, y: -0.075, z: 0.0 },
+        max: LtMlsPoint { x: 0.125, y: 0.125, z: 0.05 },
+    };
+    let low_pt = LtMlsPoint { x: 0.025, y: 0.025, z: 0.025 - two_cfg.support_height_m };
+    let high_pt = LtMlsPoint { x: 0.025, y: 0.025, z: 1.025 - two_cfg.support_height_m };
+    assert!(ground_query::region_blocks_segment(ext, low_pt, low_pt, two_cfg.robot_radius, bh));
+    assert!(!ground_query::region_blocks_segment(ext, high_pt, high_pt, two_cfg.robot_radius, bh));
+    let nogo = LtMlsMetricRegion {
         min: LtMlsPoint { x: -0.05, y: -0.05, z: -0.05 },
         max: LtMlsPoint { x: 0.05, y: 0.05, z: 0.10 },
-    }];
-    assert!(planner::no_go_intersects(&two_cfg, 0.05, &nogo, LtMlsPoint { x: -0.2, y: 0.0, z: 0.025 }, LtMlsPoint { x: 0.2, y: 0.0, z: 0.025 }, 0.155));
-    assert!(!planner::no_go_intersects(&two_cfg, 0.05, &nogo, LtMlsPoint { x: -0.2, y: 0.0, z: 1.025 }, LtMlsPoint { x: 0.2, y: 0.0, z: 1.025 }, 0.155));
+    };
+    assert!(ground_query::region_blocks_segment(
+        nogo,
+        LtMlsPoint { x: -0.2, y: 0.0, z: 0.025 - two_cfg.support_height_m },
+        LtMlsPoint { x: 0.2, y: 0.0, z: 0.025 - two_cfg.support_height_m },
+        0.155,
+        bh,
+    ));
+    assert!(!ground_query::region_blocks_segment(
+        nogo,
+        LtMlsPoint { x: -0.2, y: 0.0, z: 1.025 - two_cfg.support_height_m },
+        LtMlsPoint { x: 0.2, y: 0.0, z: 1.025 - two_cfg.support_height_m },
+        0.155,
+        bh,
+    ));
 
     // 4. 20 cm step passes up/down at max_step=0.25, blocks on drop/gap/wall or max_step=0.15.
     let step_map = |drop_gap: bool, unknown_gap: bool, wall: bool| -> Vec<SurfaceCell> {
@@ -1431,11 +1442,12 @@ fn solid_pillar_wall_clearance() {
             "cardinal floor neighbor ({dx}, {dy}) of solid pillar must have wall=0"
         );
     }
+    let expected_diag = std::f32::consts::FRAC_1_SQRT_2 - 0.5;
     for (dx, dy) in [(1, 1), (1, -1), (-1, 1), (-1, -1)] {
         let wall = qs.wall_dist(SurfaceCell::new(dx, dy, 0)).unwrap_or(0.0);
         assert!(
-            wall >= 1.0,
-            "diagonal floor neighbor ({dx}, {dy}) of isolated pillar must keep wall >= 1.0, got {wall}"
+            (wall - expected_diag).abs() < 1e-4,
+            "diagonal floor neighbor ({dx}, {dy}) of isolated pillar must carry exact corner seed {expected_diag}, got {wall}"
         );
     }
     let door_wall = qs.wall_dist(SurfaceCell::new(8, 0, 0)).unwrap_or(0.0);
@@ -2457,7 +2469,7 @@ fn prod_planner_cfg(thunder_v4: bool) -> crate::planner::LtMlsPlannerConfig {
 }
 
 fn build_pcd_state(pcd: &str, cfg: &crate::planner::LtMlsPlannerConfig, res: f64) -> PlannerState {
-    let (sc, gc, step_limit_m, clearance_m) =
+    let (sc, gc, step_limit_m, clearance_m, _wall_clearance_cells) =
         crate::planner::derive_pcd_surface_and_graph_config(cfg, res).expect("pcd config");
     PlannerState::from_pcd_bytes_with_metric(
         pcd.as_bytes(),
@@ -2797,6 +2809,11 @@ fn pcd_high_box_rejected_and_cached() {
         source_file_size: 42,
         source_mtime_ns: 99,
         profile: &profile,
+        traj_present_tag: 0,
+        traj_file_size: 0,
+        traj_mtime_ns: 0,
+        traj_prior_enabled: true,
+        voxel_resolution_override_m: 0.0,
     };
     crate::cache::save_to_file(&state, 3, &cache_path, &cmeta).expect("save v5 cache");
     let (restored, rev) = crate::cache::load_from_file(&cache_path, &cmeta).expect("load v5 cache");
@@ -2887,6 +2904,11 @@ fn patch_invalidates_and_saves() {
         source_file_size: 11,
         source_mtime_ns: 22,
         profile: &profile,
+        traj_present_tag: 0,
+        traj_file_size: 0,
+        traj_mtime_ns: 0,
+        traj_prior_enabled: true,
+        voxel_resolution_override_m: 0.0,
     };
     crate::cache::save_to_file(&state, 4, &cache_path, &cmeta).expect("save patched cache");
     let (restored, rev) = crate::cache::load_from_file(&cache_path, &cmeta).expect("load patched cache");
@@ -3053,8 +3075,7 @@ fn clear_observed_keeps_metric_floor_z() {
         .expect("refresh inferred cell");
     assert!(rep.route_replan_required);
     let after_z = state
-        .query_surface
-        .get_or_init(|| crate::query::Surface::new(&state))
+        .query_surface()
         .surface_z_for_cell(hole)
         .expect("observed cell");
     assert!((after_z - 0.115).abs() < 1e-4, "expected refreshed observed z=0.115, got {after_z}");
@@ -3366,6 +3387,11 @@ fn bench_lane2_mls() {
         source_file_size: 1024,
         source_mtime_ns: 99,
         profile: &profile,
+        traj_present_tag: 0,
+        traj_file_size: 0,
+        traj_mtime_ns: 0,
+        traj_prior_enabled: true,
+        voxel_resolution_override_m: 0.0,
     };
     let t_save = Instant::now();
     for _ in 0..5 {
@@ -3949,6 +3975,11 @@ fn prewarm_alt_cold_and_cache() {
         source_file_size: pcd.len() as u64,
         source_mtime_ns: 1,
         profile: &profile,
+        traj_present_tag: 0,
+        traj_file_size: 0,
+        traj_mtime_ns: 0,
+        traj_prior_enabled: true,
+        voxel_resolution_override_m: 0.0,
     };
     let path = std::env::temp_dir().join(format!(
         "lingtu_mls_prewarm_alt_{}_{}.bin",
@@ -4248,8 +4279,13 @@ fn ghost_cleared_lintel_table_blocked() {
     cfg.search_resolution_m = 0.40;
     cfg.surface_closing_radius_m = 0.20;
     let cfg = crate::session::sanitize_planner_config(&cfg);
-    let (sc, gc, step_limit_m, clearance_m) =
+    let (sc, gc, step_limit_m, clearance_m, wall_clearance_cells) =
         crate::planner::derive_pcd_surface_and_graph_config(&cfg, res).unwrap();
+
+    let hallway_traj: Vec<[f64; 3]> = (6..=34)
+        .step_by(2)
+        .map(|ix| [ix as f64 * 0.10 + 0.05, 1.00, cfg.support_height_m])
+        .collect();
 
     let run_scene = |extra: &[(f64, f64, f64)]| -> bool {
         let mut pts = Vec::new();
@@ -4270,11 +4306,11 @@ fn ghost_cleared_lintel_table_blocked() {
         pts.extend_from_slice(extra);
         let pcd = ascii_pcd_from_points(&pts);
         let mut vmap = crate::pcd::load_pcd_voxels_from_bytes(pcd.as_bytes(), res).unwrap();
-        crate::pcd::filter_floating_ghosts(
-            &mut vmap.occupied,
-            &mut vmap.occupied_z,
-            &mut vmap.occupied_min_z,
+        crate::pcd::carve_trajectory_corridor_ghosts(
+            &mut vmap,
             res,
+            &hallway_traj,
+            cfg.support_height_m,
         );
         let state = PlannerState::from_voxel_map_with_metric_and_traj(
             vmap,
@@ -4297,6 +4333,7 @@ fn ghost_cleared_lintel_table_blocked() {
             },
             step_limit_m,
             clearance_m,
+            wall_clearance_cells,
             &[],
             cfg.support_height_m,
         );

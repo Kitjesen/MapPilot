@@ -47,9 +47,16 @@ pub async fn get_readiness(State(state): State<Arc<GatewayState>>) -> Response {
         .nav
         .nav_state_updated_at
         .is_some_and(|t| t.elapsed() <= freshness);
+    let safety_fresh = tel
+        .safety
+        .updated_at
+        .is_some_and(|t| t.elapsed() <= freshness);
     let estop = tel.safety.estop_latched;
+    let driver_ready = tel.safety.driver_motion_available();
     let ready = !state.is_shutting_down() && !estop && !mode.switching;
-    let motion_ready = ready && (!state.backend.is_live_zenoh() || (odom_fresh && nav_fresh));
+    let motion_ready = ready
+        && driver_ready
+        && (!state.backend.is_live_zenoh() || (odom_fresh && nav_fresh && safety_fresh));
 
     json_response(
         StatusCode::OK,
@@ -68,7 +75,7 @@ pub async fn get_readiness(State(state): State<Arc<GatewayState>>) -> Response {
                 "mode_stable": !mode.switching,
                 "odometry_fresh": odom_fresh,
                 "nav_state_fresh": nav_fresh,
-                "driver_ready": tel.safety.driver_motion_available(),
+                "driver_ready": driver_ready,
             },
             "uptime_s": state.uptime_s(),
         }),

@@ -299,3 +299,31 @@ def test_read_only_listener_cancel_and_shutdown_release_upstream(observation_lis
             assert closed.wait(3)
         finally:
             watch.cancel()
+
+
+# Default _NullCloudViewer reports lidar unconfigured and fails cleanly instead of AttributeError.
+def test_null_cloud_viewer_unavailable():
+    import socket
+
+    from gateway.gateway_module import GatewayModule
+    from gateway.rpc.generated import observations_pb2 as obs_pb
+    from gateway.services import robot_tools
+
+    gw = GatewayModule(host="127.0.0.1", grpc_port=0)
+    assert robot_tools.capabilities(gw)["lidar"]["configured"] is False
+    with pytest.raises(ValueError, match="LiDAR viewer source is not configured"):
+        robot_tools.lidar_snapshot(gw)
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    server = start(gw, f"127.0.0.1:{port}")
+    try:
+        with grpc.insecure_channel(f"127.0.0.1:{port}") as channel:
+            stub = observations_rpc.ObservationsStub(channel)
+            for kind in (obs_pb.CLOUD_KIND_MAP, obs_pb.CLOUD_KIND_SCAN):
+                with pytest.raises(grpc.RpcError) as caught:
+                    next(stub.WatchPointCloud(obs_pb.CloudRequest(kind=kind), timeout=3))
+                assert caught.value.code() == grpc.StatusCode.UNAVAILABLE
+    finally:
+        server.stop(0).wait(3)

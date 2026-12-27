@@ -41,7 +41,7 @@ pub const DEFAULT_BLOCKAGE_TTL_S: f64 = 20.0;
 const DEFERRED_BLOCKAGE_TTL_S: f64 = 8.0;
 const DEFAULT_BLOCK_RADIUS_M: f64 = 0.3;
 const MIN_BLOCK_RADIUS_M: f64 = 0.05;
-const START_MARGIN_M: f64 = 0.45;
+const START_MARGIN_M: f64 = 0.05;
 const BLOCK_HALF_HEIGHT_M: f64 = 1.0;
 const MERGE_DISTANCE_M: f64 = 0.15;
 
@@ -922,18 +922,6 @@ impl NavFsm {
         was_recovering
     }
 
-    pub fn cancel(&mut self, goal: &NavGoal, now_s: f64, reason: &str) -> NavDecision {
-        if !self.valid_time(now_s) {
-            return self.decision(LT_NAV_ACTION_REJECT);
-        }
-        if !self.has_goal || !self.same_key(goal) {
-            self.reason = "cancel_for_unknown_goal".to_string();
-            return self.decision(LT_NAV_ACTION_IGNORE);
-        }
-        self.cancel_attempt(if reason.is_empty() { "cancelled" } else { reason });
-        self.decision(LT_NAV_ACTION_CANCEL)
-    }
-
     pub fn reset(&mut self) {
         self.clear_goal();
         self.reset_attempt_state();
@@ -963,7 +951,7 @@ impl NavFsm {
             self.clear_blockages();
         }
 
-        let reach = robot_radius_m + body_offset_m;
+        let _ = body_offset_m;
         let recorded_at = if now_s.is_finite() {
             self.last_time_s = Some(match self.last_time_s {
                 Some(last) => last.max(now_s),
@@ -980,8 +968,8 @@ impl NavFsm {
                              obs_gen: u64,
                              stamp_s: Option<f64>|
          -> bool {
-            let clearance =
-                (point[0] - robot_pos[0]).hypot(point[1] - robot_pos[1]) - reach - START_MARGIN_M;
+            let dist_xy = (point[0] - robot_pos[0]).hypot(point[1] - robot_pos[1]);
+            let clearance = dist_xy - robot_radius_m - START_MARGIN_M;
             let radius = desired.min(clearance);
             if !radius.is_finite() || radius < MIN_BLOCK_RADIUS_M {
                 return false;
@@ -1490,7 +1478,7 @@ mod tests {
         assert_eq!(fsm.snapshot().state, LT_NAV_STATE_CONTROLLING);
 
         // Newer map_identity also recovers cleanly from CANCELLED back to CONTROLLING.
-        assert_eq!(fsm.cancel(&g_ep2, 3.5, "manual").action, LT_NAV_ACTION_CANCEL);
+        fsm.cancel_attempt("manual");
         assert_eq!(fsm.snapshot().state, LT_NAV_STATE_CANCELLED);
         let g_map3 = goal("t-map", 2, 3);
         assert_eq!(fsm.observe_goal(&g_map3, 4.0).action, LT_NAV_ACTION_NONE);
@@ -1794,5 +1782,33 @@ mod tests {
         assert_eq!(fsm.on_plan_done(&g, 40.05, true).action, LT_NAV_ACTION_NONE);
         fsm.observe_progress_toward([0.8, 0.0, 0.0], [10.0, 0.0, 0.0]);
         assert!(!fsm.has_blockages());
+    }
+
+    // Nose-front blockages at 0.42..0.98 m create blocked regions immediately, while core-footprint
+    // hits <= robot_radius_m + START_MARGIN_M still defer cleanly and promote after backing away.
+    #[test]
+    fn near_front_blockage_recorded() {
+        let mut fsm = NavFsm::new(LtNavFsmConfig::default()).unwrap();
+        let tid = trigger_id("t-near", 1);
+
+        // Nose-front obstacle at 0.50 m (r=0.31, body_offset=0.23 -> clearance = 0.14 m >= 0.05).
+        fsm.record_blockage_at(&tid, Some([0.50, 0.0, 0.4]), Some(0.30), 1, [0.0, 0.0, 0.4], 0.31, 0.23, 2.0);
+        let ov1 = fsm.build_overlay(1, 0);
+        assert_eq!(ov1.blocked_regions.len(), 1);
+        assert!((ov1.blocked_regions[0].radius_xy_m - 0.14).abs() < 1e-6);
+
+        // Mid-range nose obstacle at 0.85 m (previously dropped under 0.98 m threshold) gets full radius.
+        fsm.record_blockage_at(&tid, Some([0.85, 0.0, 0.4]), Some(0.30), 2, [0.0, 0.0, 0.4], 0.31, 0.23, 2.5);
+        let ov2 = fsm.build_overlay(2, 0);
+        assert_eq!(ov2.blocked_regions.len(), 2);
+        assert!((ov2.blocked_regions[1].radius_xy_m - 0.30).abs() < 1e-6);
+
+        // Core-footprint hit at 0.35 m (<= 0.31 + 0.05) still defers and promotes on backup.
+        let mut fsm_def = NavFsm::new(LtNavFsmConfig::default()).unwrap();
+        fsm_def.record_blockage_at(&tid, Some([0.35, 0.0, 0.4]), Some(0.30), 3, [0.0, 0.0, 0.4], 0.31, 0.23, 3.0);
+        assert!(fsm_def.has_blockages());
+        assert_eq!(fsm_def.build_overlay(1, 0).blocked_regions.len(), 0);
+        fsm_def.record_blockage_at(&tid, None, None, 0, [-0.50, 0.0, 0.4], 0.31, 0.23, 4.0);
+        assert_eq!(fsm_def.build_overlay(2, 0).blocked_regions.len(), 1);
     }
 }

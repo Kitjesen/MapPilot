@@ -30,9 +30,9 @@ Environment=LINGTU_TELEOP_LOCAL_PLANNER=1
 Environment=LINGTU_SLAM_MODE=odometry
 Environment=LINGTU_PRODUCT_SESSION_ID=persistent
 EnvironmentFile=-/opt/lingtu/current/etc/lingtu/release-runtime.env
+EnvironmentFile=-/run/lingtu/session.env
 EnvironmentFile=-/etc/lingtu/stack.env
 EnvironmentFile=-/etc/lingtu/nav.env
-EnvironmentFile=-/run/lingtu/session.env
 ExecStart=/bin/bash /opt/lingtu/current/scripts/deploy/thunder/run_nav_dds.sh
 Restart=on-failure
 RestartSec=2

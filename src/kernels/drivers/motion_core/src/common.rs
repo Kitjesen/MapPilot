@@ -2,13 +2,9 @@
 
 //! Shared motion driver domain types and constants.
 
-pub const LT_MOTION_OK: i32 = 0;
-pub const LT_MOTION_ERR_NULL_PTR: i32 = -1;
 pub const LT_MOTION_ERR_INVALID_ARG: i32 = -2;
 pub const LT_MOTION_ERR_RUNTIME: i32 = -3;
 pub const LT_MOTION_ERR_IO: i32 = -4;
-pub const LT_MOTION_ERR_CALLBACK_ABORT: i32 = -5;
-pub const LT_MOTION_ERR_PANIC: i32 = -255;
 
 pub const K_DRIVER_MOTION_PRINCIPAL: &str = "lingtu-driver@robot";
 pub const K_LEASE_REFRESH_PERIOD_MS: i64 = 100;
@@ -53,16 +49,6 @@ pub enum BodyAction {
 }
 
 impl BodyAction {
-    pub fn from_u32(v: u32) -> Option<Self> {
-        match v {
-            0 => Some(Self::Stand),
-            1 => Some(Self::Sit),
-            2 => Some(Self::Recover),
-            3 => Some(Self::Damp),
-            _ => None,
-        }
-    }
-
     pub fn name(self) -> &'static str {
         match self {
             Self::Stand => "stand",
@@ -87,18 +73,6 @@ pub enum Posture {
 }
 
 impl Posture {
-    pub fn from_u32(v: u32) -> Self {
-        match v {
-            1 => Self::Standing,
-            2 => Self::Sitting,
-            3 => Self::Lying,
-            4 => Self::Damping,
-            5 => Self::Recovering,
-            6 => Self::Transitioning,
-            _ => Self::Unknown,
-        }
-    }
-
     pub fn name(self) -> &'static str {
         match self {
             Self::Standing => "standing",

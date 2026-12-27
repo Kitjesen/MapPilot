@@ -11,14 +11,13 @@ use crate::planner::{
     self, LtMlsExternalBlockedRegion, LtMlsPlanMeta, LtMlsPlannerConfig,
     LT_MLS_ENDPOINT_FAIL_GOAL_SNAP, LT_MLS_ENDPOINT_FAIL_START_SNAP, LT_MLS_OUTCOME_CANCELLED,
     LT_MLS_OUTCOME_EXHAUSTED, LT_MLS_OUTCOME_FOUND, LT_MLS_OUTCOME_ITERATION_LIMIT,
-    LT_MLS_TRAV_FAIL_EXTERNAL_PREBLOCKED_BELOW, LT_MLS_TRAV_FAIL_EXTERNAL_PREBLOCKED_BODY,
-    LT_MLS_TRAV_FAIL_GROUND_SUPPORT, LT_MLS_TRAV_FAIL_OCCUPIED_BODY,
+    LT_MLS_TRAV_FAIL_EXTERNAL_PREBLOCKED_BODY,
 };
 use crate::route_check::{LtMlsMetricRegion, LtMlsPoint, LtMlsPose};
 use crate::{
     GraphConfig, PlannerState, SurfaceConfig, LT_MLS_QUERY_BUDGET, LT_MLS_QUERY_CANCELLED,
     LT_MLS_QUERY_EDGE_SEARCH, LT_MLS_QUERY_ENDPOINT_ATTACH, LT_MLS_QUERY_GOAL_ATTACH,
-    LT_MLS_QUERY_ROUTE_GEOMETRY, LT_MLS_QUERY_START_ATTACH,
+    LT_MLS_QUERY_START_ATTACH,
 };
 
 pub const MAX_TEMPORARY_BLOCKED_REGIONS: usize = 64;
@@ -128,8 +127,6 @@ pub struct PlanResult {
     pub rust_failure: String,
     pub rust_failure_stage: &'static str,
     pub rust_query_failures: u32,
-    pub rust_geometry_rejections: u32,
-    pub rust_other_failures: u32,
     pub overlay_revision: u64,
     pub overlay_frame_epoch: u64,
     pub overlay_obstacle_generation: u64,
@@ -147,16 +144,6 @@ pub struct LtMlsObservedClearColumn {
 }
 
 pub type ObservedClearColumn = LtMlsObservedClearColumn;
-
-/// Result of non-blocking in-memory obstacle clearing.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct LtMlsLiveClearResult {
-    pub cleared_cells: u64,
-    pub resolution_m: f64,
-    pub applied: u8,
-    pub _pad: [u8; 7],
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LiveClearResult {
@@ -312,6 +299,20 @@ pub fn profile_slot_path(
     identity: &MapIdentity,
     profile: &[f64; PREPARATION_PROFILE_LEN],
 ) -> PathBuf {
+    profile_slot_path_for_map(cache_dir, identity, profile, 0, 0, 0, true, 0.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn profile_slot_path_for_map(
+    cache_dir: &Path,
+    identity: &MapIdentity,
+    profile: &[f64; PREPARATION_PROFILE_LEN],
+    traj_present_tag: u8,
+    traj_file_size: u64,
+    traj_mtime_ns: i64,
+    traj_prior_enabled: bool,
+    voxel_resolution_override_m: f64,
+) -> PathBuf {
     let mut h: u64 = 14_695_981_039_346_656_037;
     let mut mix_bytes = |bytes: &[u8]| {
         for &b in bytes {
@@ -329,13 +330,16 @@ pub fn profile_slot_path(
         let normalized = if v == 0.0 { 0.0 } else { v };
         mix_bytes(&normalized.to_bits().to_le_bytes());
     }
+    mix_bytes(&[traj_present_tag, u8::from(traj_prior_enabled)]);
+    mix_bytes(&traj_file_size.to_le_bytes());
+    mix_bytes(&traj_mtime_ns.to_le_bytes());
+    let norm_res = if voxel_resolution_override_m == 0.0 {
+        0.0
+    } else {
+        voxel_resolution_override_m
+    };
+    mix_bytes(&norm_res.to_bits().to_le_bytes());
     cache_dir.join(format!("profile-{h:016x}.bin"))
-}
-
-pub fn pcd_voxel_resolution(_cfg: &LtMlsPlannerConfig) -> f64 {
-    // Keep PCD voxelization fixed at 0.20 m so stairs and narrow doorways stay crisp;
-    // `search_resolution_m` controls sparse Voronoi node spacing (`stride`), matching DimOS.
-    0.20
 }
 
 pub fn is_pcd_map_path(path: &Path) -> bool {
@@ -445,7 +449,6 @@ pub fn query_stage_name(stage: u32) -> &'static str {
         LT_MLS_QUERY_START_ATTACH => "start_attach",
         LT_MLS_QUERY_ENDPOINT_ATTACH => "endpoint_attach",
         LT_MLS_QUERY_EDGE_SEARCH => "edge_search",
-        LT_MLS_QUERY_ROUTE_GEOMETRY => "route_geometry",
         LT_MLS_QUERY_BUDGET => "budget",
         LT_MLS_QUERY_CANCELLED => "cancelled",
         _ => "none",
@@ -484,8 +487,6 @@ fn empty_plan_result(req: &PlanRequest) -> PlanResult {
         rust_failure: String::new(),
         rust_failure_stage: "none",
         rust_query_failures: 0,
-        rust_geometry_rejections: 0,
-        rust_other_failures: 0,
         overlay_revision: req.temporary_overlay.revision,
         overlay_frame_epoch: req.temporary_overlay.frame_epoch,
         overlay_obstacle_generation: req.temporary_overlay.obstacle_generation,
@@ -513,12 +514,10 @@ fn endpoint_failure_reason(meta: &LtMlsPlanMeta) -> &'static str {
             if meta.start_raw_outside_bounds != 0 {
                 return "start_outside_static_map";
             }
-            match meta.start_failure {
-                LT_MLS_TRAV_FAIL_OCCUPIED_BODY => "start_occupied",
-                LT_MLS_TRAV_FAIL_GROUND_SUPPORT => "start_unsupported",
-                LT_MLS_TRAV_FAIL_EXTERNAL_PREBLOCKED_BELOW
-                | LT_MLS_TRAV_FAIL_EXTERNAL_PREBLOCKED_BODY => "start_temporary_obstacle",
-                _ => "start_snap_exhausted",
+            if meta.start_failure == LT_MLS_TRAV_FAIL_EXTERNAL_PREBLOCKED_BODY {
+                "start_temporary_obstacle"
+            } else {
+                "start_snap_exhausted"
             }
         }
         LT_MLS_ENDPOINT_FAIL_GOAL_SNAP => {
@@ -554,10 +553,15 @@ pub(crate) fn build_state_from_pcd(
     let points =
         crate::pcd::load_pcd_points_from_path(map_path).map_err(|e| SessionError(e.0))?;
     let resolution = crate::pcd::select_adaptive_voxel_resolution(&points);
-    let voxel_map = crate::pcd::voxelize_loaded_points(&points, resolution)
-        .map_err(|e| SessionError(e.0))?;
     let trajectory = crate::pcd::load_sibling_trajectory(map_path);
-    let (sc, gc, step_limit_m, clearance_m) =
+    let voxel_map = crate::pcd::voxelize_loaded_points(
+        &points,
+        resolution,
+        &trajectory,
+        sanitized_cfg.support_height_m,
+    )
+    .map_err(|e| SessionError(e.0))?;
+    let (sc, gc, step_limit_m, clearance_m, wall_clearance_cells) =
         planner::derive_pcd_surface_and_graph_config(sanitized_cfg, resolution)
             .map_err(|code| SessionError(format!("invalid MLS surface/graph config: {code}")))?;
     let state = PlannerState::from_voxel_map_with_metric_and_traj(
@@ -581,6 +585,7 @@ pub(crate) fn build_state_from_pcd(
         },
         step_limit_m,
         clearance_m,
+        wall_clearance_cells,
         &trajectory,
         sanitized_cfg.support_height_m,
     );
@@ -711,6 +716,8 @@ struct PreparedState {
     resolution: f64,
     bounds: Option<LtMlsMetricRegion>,
     profile: [f64; PREPARATION_PROFILE_LEN],
+    traj_stamp: (u8, u64, i64, bool),
+    res_override_m: f64,
 }
 
 struct SessionInner {
@@ -725,20 +732,9 @@ struct SessionInner {
     cache_load_count: u64,
 }
 
-fn read_file_stamp(path: &Path) -> Option<(u64, i64)> {
-    let meta = std::fs::metadata(path).ok()?;
-    let mtime_ns = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
-        .unwrap_or(0);
-    Some((meta.len(), mtime_ns))
-}
-
 impl SessionInner {
     fn load_map(&mut self, map_path: &Path, identity: &MapIdentity) -> Result<(), SessionError> {
-        let file_stamp = read_file_stamp(map_path);
+        let file_stamp = file_cache_stamp(map_path);
         if self.map_loaded
             && self.map_identity.map_id == identity.map_id
             && self.map_identity.frame_id == identity.frame_id
@@ -766,8 +762,13 @@ impl SessionInner {
         mut cancel: impl FnMut() -> bool,
     ) -> Result<bool, SessionError> {
         let profile = preparation_profile(sanitized_cfg);
+        let traj_stamp = crate::pcd::sibling_trajectory_stamp(&self.map_path);
+        let res_override_m = crate::pcd::env_voxel_resolution_override().unwrap_or(0.0);
         if let Some(ref prep) = self.prepared {
-            if prep.profile == profile {
+            if prep.profile == profile
+                && prep.traj_stamp == traj_stamp
+                && prep.res_override_m.to_bits() == res_override_m.to_bits()
+            {
                 return Ok(true);
             }
         }
@@ -775,21 +776,30 @@ impl SessionInner {
             return Ok(false);
         }
 
+        let (traj_present_tag, traj_file_size, traj_mtime_ns, traj_prior_enabled) = traj_stamp;
         let cache_stamp = self
             .cache_dir
             .as_ref()
             .and_then(|_| file_cache_stamp(&self.map_path));
-        let cache_slot = self
-            .cache_dir
-            .as_ref()
-            .map(|dir| profile_slot_path(dir, &self.map_identity, &profile));
+        let cache_slot = self.cache_dir.as_ref().map(|dir| {
+            profile_slot_path_for_map(
+                dir,
+                &self.map_identity,
+                &profile,
+                traj_present_tag,
+                traj_file_size,
+                traj_mtime_ns,
+                traj_prior_enabled,
+                res_override_m,
+            )
+        });
 
         let mut loaded_state: Option<PlannerState> = None;
         if let (Some(slot), Some((source_file_size, source_mtime_ns))) =
             (cache_slot.as_ref(), cache_stamp)
         {
-            // Geometry cache is keyed by `(map_id, frame_id, pcd_size, pcd_mtime_ns, profile)`;
-            // no-go/POI edits bump `content_epoch` without modifying static geometry.
+            // Geometry cache is keyed by `(map_id, frame_id, pcd_size, pcd_mtime_ns, traj_stamp,
+            // res_override, profile)`; no-go/POI edits bump `content_epoch` without changing geometry.
             let meta = CacheMeta {
                 map_id: &self.map_identity.map_id,
                 content_epoch: 0,
@@ -797,6 +807,11 @@ impl SessionInner {
                 source_file_size,
                 source_mtime_ns,
                 profile: &profile,
+                traj_present_tag,
+                traj_file_size,
+                traj_mtime_ns,
+                traj_prior_enabled,
+                voxel_resolution_override_m: res_override_m,
             };
             if let Ok((state, _rev)) = cache::load_from_file(slot, &meta) {
                 self.cache_load_count += 1;
@@ -806,9 +821,7 @@ impl SessionInner {
 
         let (state, resolution) = match loaded_state {
             Some(s) => {
-                let res = s
-                    .resolution()
-                    .unwrap_or_else(|| pcd_voxel_resolution(sanitized_cfg));
+                let res = s.resolution().unwrap_or(0.20);
                 (s, res)
             }
             None => {
@@ -830,6 +843,11 @@ impl SessionInner {
                         source_file_size,
                         source_mtime_ns,
                         profile: &profile,
+                        traj_present_tag,
+                        traj_file_size,
+                        traj_mtime_ns,
+                        traj_prior_enabled,
+                        voxel_resolution_override_m: res_override_m,
                     };
                     let _ = cache::save_to_file(&built, 1, slot, &meta);
                 }
@@ -843,6 +861,8 @@ impl SessionInner {
             resolution,
             bounds,
             profile,
+            traj_stamp,
+            res_override_m,
         });
         self.prepare_count += 1;
         Ok(true)
@@ -859,7 +879,7 @@ impl SessionInner {
         }
         let same_file = content_epoch > self.map_identity.content_epoch
             && self.map_file_stamp.is_some()
-            && read_file_stamp(&self.map_path) == self.map_file_stamp;
+            && file_cache_stamp(&self.map_path) == self.map_file_stamp;
         if !same_file {
             return false;
         }
@@ -882,11 +902,7 @@ fn collect_live_cells(
     mut accept_xy: impl FnMut(f64, f64) -> bool,
 ) -> std::collections::HashMap<(i32, i32), (f64, f64, f64, f64)> {
     let res = prep.resolution;
-    // Initialize `query_surface` first so `Index::new` reuses its `Arc<ColumnGrid>` directly.
-    let surface = prep
-        .state
-        .query_surface
-        .get_or_init(|| crate::query::Surface::new(&prep.state));
+    let surface = prep.state.query_surface();
     let index = prep
         .state
         .geometry_index
@@ -1651,6 +1667,20 @@ mod tests {
         let post_heal = PlannerSession::new(Some(cache_dir.clone()));
         assert!(post_heal.prepare(&pcd, &id2, &cfg, || false).unwrap());
         assert_eq!(post_heal.stats().cache_load_count, 1);
+
+        // Adding a sibling trajectory.txt must invalidate the .nav cache cleanly.
+        let traj_path = dir.join("trajectory.txt");
+        std::fs::write(&traj_path, b"0.0 0.0 0.0 0.35 0 0 0 1\n1.0 0.4 0.0 0.35 0 0 0 1\n")
+            .unwrap();
+        let after_traj = PlannerSession::new(Some(cache_dir.clone()));
+        assert!(after_traj.prepare(&pcd, &id2, &cfg, || false).unwrap());
+        assert_eq!(after_traj.stats().map_load_count, 1);
+        assert_eq!(after_traj.stats().cache_load_count, 0);
+        // Warm hit with identical trajectory.txt succeeds.
+        let warm_traj = PlannerSession::new(Some(cache_dir.clone()));
+        assert!(warm_traj.prepare(&pcd, &id2, &cfg, || false).unwrap());
+        assert_eq!(warm_traj.stats().cache_load_count, 1);
+        let _ = std::fs::remove_file(&traj_path);
 
         // Mutating map.pcd invalidates via source_file_size/mtime.
         let mut pts2 = pts;

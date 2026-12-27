@@ -113,14 +113,17 @@ class ControlCommandService:
             return rejection
         if command == "disable_motors":
             return None
+        from gateway.services.stop import is_estop_active
+
+        if not is_estop_active(self._gw):
+            return None
         try:
             with self._gw._state_lock:
                 safety = getattr(self._gw, "_navigation_state", None)
         except Exception:
             safety = None
-
         if not safety_stop_active(safety):
-            return None
+            safety = {"authority": "estop"}
         return self.rejected_response(
             command,
             body,

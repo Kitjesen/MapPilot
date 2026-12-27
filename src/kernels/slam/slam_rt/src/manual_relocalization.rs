@@ -103,7 +103,7 @@ impl ManualRelocalization {
 mod tests {
     use super::*;
     use crate::types::{
-        GnssSample, ImuSample, LidarFrame, OdomSample, SlamConfig, SlamMode, SlamOutputs,
+        ImuSample, LidarFrame, OdomSample, SlamConfig, SlamMode, SlamOutputs,
     };
 
     struct MockBackend {
@@ -146,9 +146,6 @@ mod tests {
         }
         fn feed_lidar(&mut self, _: &LidarFrame) -> Status {
             self.scans += 1;
-            Status::ok_default()
-        }
-        fn feed_gnss(&mut self, _: &GnssSample) -> Status {
             Status::ok_default()
         }
         fn feed_visual_odom(&mut self, _: &OdomSample) -> Status {

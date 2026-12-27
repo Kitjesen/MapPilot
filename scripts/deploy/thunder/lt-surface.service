@@ -17,9 +17,9 @@ Environment=LINGTU_SURFACE_STATUS_FILE=/dev/shm/lingtu/surface_status.json
 Environment=LINGTU_SURFACE_SEG_URL=http://127.0.0.1:18088
 Environment=LINGTU_DDS_DOMAIN_ID=0
 EnvironmentFile=-/opt/lingtu/current/etc/lingtu/release-runtime.env
+EnvironmentFile=-/run/lingtu/session.env
 EnvironmentFile=-/etc/lingtu/stack.env
 EnvironmentFile=-/etc/lingtu/surface.env
-EnvironmentFile=-/run/lingtu/session.env
 ExecStartPre=/bin/rm -f -- ${LINGTU_SURFACE_STATUS_FILE}
 ExecStart=/bin/bash -lc 'source /opt/lingtu/config/thunder-runtime-env.sh; if [ ! -x "$${LINGTU_SURFACE_BIN}" ]; then echo "ERROR: surfaced binary is missing or not executable: $${LINGTU_SURFACE_BIN}" >&2; echo "Build it with: bash scripts/build/build_surfaced.sh" >&2; exit 2; fi; exec "$${LINGTU_SURFACE_BIN}" --domain-id "$${LINGTU_DDS_DOMAIN_ID}" --status-file "$${LINGTU_SURFACE_STATUS_FILE}" --seg-url "$${LINGTU_SURFACE_SEG_URL}"'
 Restart=on-failure

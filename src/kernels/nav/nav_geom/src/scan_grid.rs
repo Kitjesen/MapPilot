@@ -143,26 +143,9 @@ impl<'a> FlatOccPlane<'a> {
             0
         }
     }
-
-    /// 4-wide SoA flat twin-cylinder occupancy query matching `twin_cylinder_local`.
-    #[inline(always)]
-    pub fn twin_cylinder_local_4(
-        &self,
-        rx: [f32; 4],
-        ry: [f32; 4],
-        ox: [f32; 4],
-        oy: [f32; 4],
-    ) -> [i32; 4] {
-        [
-            self.twin_cylinder_local(rx[0], ry[0], ox[0], oy[0]),
-            self.twin_cylinder_local(rx[1], ry[1], ox[1], oy[1]),
-            self.twin_cylinder_local(rx[2], ry[2], ox[2], oy[2]),
-            self.twin_cylinder_local(rx[3], ry[3], ox[3], oy[3]),
-        ]
-    }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BodyProfile3d {
     pub support_height_m: f64,
     pub upper_half_length_m: f64,
@@ -232,9 +215,6 @@ pub enum SupportQueryFast {
 pub const SUP_VALID: u8 = 1 << 0;
 pub const SUP_RAW_CENTER: u8 = 1 << 1;
 pub const SUP_MULTI_LAYER: u8 = 1 << 2;
-pub const SUP_UNDER_AIR2: u8 = 1 << 3;
-pub const SUP_ENCLOSED_PINHOLE: u8 = 1 << 4;
-pub const SUP_SPARSE_GAP: u8 = 1 << 5;
 pub const SUP_AGREE2: u8 = 1 << 6;
 pub const SUP_DESPIKED: u8 = 1 << 7;
 
@@ -246,7 +226,7 @@ pub struct SupportLayerCell {
     pub z_smooth_q8: i16,
     /// Discrete support voxel Z index (`0..127`) for raw or recovered layer, or `u8::MAX` if empty.
     pub raw_iz: u8,
-    /// Bit flags (`SUP_VALID`, `SUP_RAW_CENTER`, `SUP_MULTI_LAYER`, `SUP_UNDER_AIR2`, etc.).
+    /// Bit flags (`SUP_VALID`, `SUP_RAW_CENTER`, `SUP_MULTI_LAYER`, `SUP_AGREE2`, `SUP_DESPIKED`).
     pub flags: u8,
     /// First-order surface slope `dz/dx` at voxel center, quantized in 1/64 m/m (Q6).
     pub gx_q6: i16,
@@ -275,6 +255,7 @@ pub struct SupportSurfaceCache {
     /// 4x4-column coarse Z-OR summary of `obstacle_z_cols` for ~6 ns empty-block early-out.
     pub obs_block4_z: Vec<u128>,
     pub has_kf: bool,
+    body_profile: Option<BodyProfile3d>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -286,7 +267,6 @@ struct BodyProfileDerived {
     inv_2wb: f64,
     tr: f64,
     inv_2tr: f64,
-    max_roll_rad: f64,
     max_tan_roll: f64,
     max_climb_pitch_sin: f64,
     tan_climb: f64,
@@ -297,13 +277,9 @@ struct BodyProfileDerived {
     max_dz_m: f64,
     compat_dz: f64,
     drop_tol: f64,
-    slab_tol: f64,
-    sub_check_off: f64,
     lat_lim: f64,
     low_bot: f64,
     low_top: f64,
-    xy_pad: f64,
-    half_occ_res: f64,
     union_hl: f64,
     union_hw: f64,
     union_z_min: f64,
@@ -335,15 +311,12 @@ impl BodyProfileDerived {
         let max_dz_m = (wb * tan_climb + profile.max_step_height_m).max(0.45);
         let compat_dz = (res * 1.5).max(0.11);
         let drop_tol = profile.max_step_height_m + 0.05;
-        let slab_tol = (res * 1.5).max(0.12);
-        let sub_check_off = (res * 1.5).max(0.12);
         let lat_lim = (2.0 * profile.max_step_height_m).max(profile.max_step_height_m + 0.10);
-        let occ_res = grid_res.max(0.01);
-        let half_occ_res = 0.5 * occ_res;
-        let ankle_margin = profile.wheel_ground_margin_m.max((occ_res + 0.02).min(0.10));
+        // Honor the robot's physical wheel-ground clearance without inflating to 10 cm on
+        // 8 cm grids (which allowed 16 cm low curbs and handrail bottom bars to slip under).
+        let ankle_margin = profile.wheel_ground_margin_m.max(0.02);
         let low_bot = -(profile.support_height_m - ankle_margin).max(0.08);
         let low_top = -profile.upper_clearance_below_m.min(low_bot.abs() - 0.01);
-        let xy_pad = half_occ_res.min(0.025);
         let union_hl = profile.lower_half_length_m.max(profile.upper_half_length_m);
         let union_hw = profile.lower_half_width_m.max(profile.upper_half_width_m);
         let union_z_min = low_bot.min(-profile.upper_clearance_below_m);
@@ -356,7 +329,6 @@ impl BodyProfileDerived {
             inv_2wb,
             tr,
             inv_2tr,
-            max_roll_rad,
             max_tan_roll,
             max_climb_pitch_sin,
             tan_climb,
@@ -367,25 +339,14 @@ impl BodyProfileDerived {
             max_dz_m,
             compat_dz,
             drop_tol,
-            slab_tol,
-            sub_check_off,
             lat_lim,
             low_bot,
             low_top,
-            xy_pad,
-            half_occ_res,
             union_hl,
             union_hw,
             union_z_min,
             union_z_max,
         }
-    }
-
-    #[inline(always)]
-    fn max_tan_pitch_for_wb(&self, wb_xy: f64) -> f64 {
-        self.tan_pitch_base
-            .max(self.tan_climb + self.step_half_plus_res / (2.0 * wb_xy))
-            .min(self.tan_pitch_cap)
     }
 
     #[inline(always)]
@@ -452,7 +413,7 @@ fn tan_to_angle_sin_cos(t: f64) -> (f64, f64, f64) {
 }
 
 #[inline(always)]
-fn closest_bit_to(bits: u128, iz_c: usize) -> Option<usize> {
+fn closest_bit_to(bits: u128, iz_c: usize, prefer_up: bool) -> Option<usize> {
     if bits == 0 {
         return None;
     }
@@ -462,26 +423,15 @@ fn closest_bit_to(bits: u128, iz_c: usize) -> Option<usize> {
     if (bits & (bits - 1)) == 0 {
         return Some(bits.trailing_zeros() as usize);
     }
-    let up_mask = if iz_c < 127 {
-        bits & (u128::MAX << (iz_c + 1))
-    } else {
-        0
-    };
-    let dn_mask = if iz_c > 0 {
-        bits & (u128::MAX >> (128 - iz_c))
-    } else {
-        0
-    };
+    let up_mask = if iz_c < 127 { bits & (u128::MAX << (iz_c + 1)) } else { 0 };
+    let dn_mask = if iz_c > 0 { bits & (u128::MAX >> (128 - iz_c)) } else { 0 };
     match (
         (up_mask != 0).then(|| up_mask.trailing_zeros() as usize),
         (dn_mask != 0).then(|| 127 - dn_mask.leading_zeros() as usize),
     ) {
         (Some(u), Some(d)) => {
-            if u - iz_c <= iz_c - d {
-                Some(u)
-            } else {
-                Some(d)
-            }
+            let (du, dd) = (u - iz_c, iz_c - d);
+            Some(if du < dd || (du == dd && prefer_up) { u } else { d })
         }
         (Some(u), None) => Some(u),
         (None, Some(d)) => Some(d),
@@ -497,7 +447,6 @@ trait ColMask: Copy + PartialEq + Eq {
     fn bit(iz: usize) -> Self;
     fn is_zero(self) -> bool;
     fn is_single_bit(self) -> bool;
-    fn has_two_or_more(self) -> bool;
     fn lowest_bit(self) -> Self;
     fn tz(self) -> usize;
     fn bitor(self, o: Self) -> Self;
@@ -516,7 +465,6 @@ impl ColMask for u64 {
     #[inline(always)] fn bit(iz: usize) -> Self { 1u64 << iz }
     #[inline(always)] fn is_zero(self) -> bool { self == 0 }
     #[inline(always)] fn is_single_bit(self) -> bool { self != 0 && (self & (self - 1)) == 0 }
-    #[inline(always)] fn has_two_or_more(self) -> bool { (self & self.wrapping_sub(1)) != 0 }
     #[inline(always)] fn lowest_bit(self) -> Self { self & self.wrapping_neg() }
     #[inline(always)] fn tz(self) -> usize { self.trailing_zeros() as usize }
     #[inline(always)] fn bitor(self, o: Self) -> Self { self | o }
@@ -557,7 +505,6 @@ impl ColMask for u128 {
     #[inline(always)] fn bit(iz: usize) -> Self { 1u128 << iz }
     #[inline(always)] fn is_zero(self) -> bool { self == 0 }
     #[inline(always)] fn is_single_bit(self) -> bool { self != 0 && (self & (self - 1)) == 0 }
-    #[inline(always)] fn has_two_or_more(self) -> bool { (self & self.wrapping_sub(1)) != 0 }
     #[inline(always)] fn lowest_bit(self) -> Self { self & self.wrapping_neg() }
     #[inline(always)] fn tz(self) -> usize { self.trailing_zeros() as usize }
     #[inline(always)] fn bitor(self, o: Self) -> Self { self | o }
@@ -569,134 +516,15 @@ impl ColMask for u128 {
     #[inline(always)] fn below_bit(self) -> Self { self - 1 }
     #[inline(always)]
     fn closest_bit(self, iz_c: usize) -> Option<usize> {
-        closest_bit_to(self, iz_c)
+        closest_bit_to(self, iz_c, true)
     }
-}
-
-/// 8-direction opposite-pair ground continuation check on column bitmasks (`u128`).
-/// Returns `Some(min(za, zb))` Z-index when continuing ground exists on opposite sides.
-#[inline]
-fn has_ground_across_gap_cols(
-    col_bits: impl Fn(usize) -> u128,
-    sx: usize,
-    sy: usize,
-    ix_u: usize,
-    iy_u: usize,
-    ref_iz: usize,
-    step_mask: u128,
-    step_cells: usize,
-    max_gap_cells: isize,
-) -> Option<usize> {
-    let sx_i = sx as isize;
-    let sy_i = sy as isize;
-    let probe_dir = |dx: isize, dy: isize, max_k: isize| -> Option<(usize, isize)> {
-        for k in 1..=max_k {
-            let nx = ix_u as isize + dx * k;
-            let ny = iy_u as isize + dy * k;
-            if nx < 0 || nx >= sx_i || ny < 0 || ny >= sy_i {
-                break;
-            }
-            let bits = col_bits((ny as usize) * sx + (nx as usize)) & step_mask;
-            if let Some(hz_iz) = closest_bit_to(bits, ref_iz) {
-                return Some((hz_iz, k));
-            }
-        }
-        None
-    };
-    const AXES4: [(isize, isize); 4] = [(1, 0), (0, 1), (1, 1), (1, -1)];
-    for &(dx, dy) in &AXES4 {
-        let max_k = if dx != 0 && dy != 0 {
-            ((max_gap_cells * 7 + 5) / 10).max(3)
-        } else {
-            max_gap_cells
-        };
-        if let (Some((za, ka)), Some((zb, kb))) =
-            (probe_dir(-dx, -dy, max_k), probe_dir(dx, dy, max_k))
-        {
-            if ka + kb <= max_k + 2 && za.abs_diff(zb) <= step_cells {
-                return Some(za.min(zb));
-            }
-        }
-    }
-    None
-}
-
-/// Enclosed 4-cardinal + `nb3 >= 5` pinhole check on column bitmasks (`u128`).
-#[inline]
-fn is_enclosed_pinhole_cols(
-    col_bits: impl Fn(usize) -> u128,
-    sx: usize,
-    sy: usize,
-    ix_u: usize,
-    iy_u: usize,
-    ref_iz: usize,
-    step_mask: u128,
-    step_cells: usize,
-) -> bool {
-    const CARD4: [(isize, isize); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
-    let sx_i = sx as isize;
-    let sy_i = sy as isize;
-    let mut z_min = usize::MAX;
-    let mut z_max = 0usize;
-    let mut card_dist = [0isize; 4];
-    for (ci, &(dx, dy)) in CARD4.iter().enumerate() {
-        let mut found = None;
-        for k in 1..=3_isize {
-            let nx = ix_u as isize + dx * k;
-            let ny = iy_u as isize + dy * k;
-            if nx < 0 || nx >= sx_i || ny < 0 || ny >= sy_i {
-                break;
-            }
-            let bits = col_bits((ny as usize) * sx + (nx as usize)) & step_mask;
-            if let Some(hz_iz) = closest_bit_to(bits, ref_iz) {
-                found = Some((hz_iz, k));
-                break;
-            }
-        }
-        let Some((hz_iz, k)) = found else {
-            return false;
-        };
-        card_dist[ci] = k;
-        z_min = z_min.min(hz_iz);
-        z_max = z_max.max(hz_iz);
-    }
-    let span_x = card_dist[0] + card_dist[1];
-    let span_y = card_dist[2] + card_dist[3];
-    let small_pinhole = (span_x <= 3 && span_y <= 3)
-        || (span_x.min(span_y) <= 2 && span_x.max(span_y) <= 4);
-    if !small_pinhole || z_max.saturating_sub(z_min) > step_cells {
-        return false;
-    }
-    let mut nb3 = 0u8;
-    for dy in -1_isize..=1 {
-        let ny = iy_u as isize + dy;
-        if ny < 0 || ny >= sy_i {
-            continue;
-        }
-        for dx in -1_isize..=1 {
-            if dx == 0 && dy == 0 {
-                continue;
-            }
-            let nx = ix_u as isize + dx;
-            if nx < 0 || nx >= sx_i {
-                continue;
-            }
-            if (col_bits((ny as usize) * sx + (nx as usize)) & step_mask) != 0 {
-                nb3 += 1;
-            }
-        }
-    }
-    nb3 >= 5
 }
 
 struct ComplexCtx<'a, M: ColMask> {
     plane: usize,
-    has_kf: bool,
-    kf_cols: &'a [u128],
     z_rel_q8: &'a [i16; 128],
     compat_mask: &'a [M; 128],
     dz_mask: &'a [M; 128],
-    under_air_mask: &'a [M; 128],
     res_q8: f32,
 }
 
@@ -729,58 +557,6 @@ fn process_complex_cell<M: ColMask>(
     const W0_LUT: [f32; 9] = [W0_2, W0_1, W0_2, W0_1, W0_C, W0_1, W0_2, W0_1, W0_2];
     const DWX_LUT: [f32; 9] = [-DW_2, 0.0, DW_2, -DW_1, 0.0, DW_1, -DW_2, 0.0, DW_2];
     const DWY_LUT: [f32; 9] = [-DW_2, -DW_1, -DW_2, 0.0, 0.0, 0.0, DW_2, DW_1, DW_2];
-
-    let kf_col = if ctx.has_kf {
-        M::from_u128(ctx.kf_cols[col])
-    } else {
-        M::ZERO
-    };
-
-    // Exact multi-layer flat interior shortcut: all 8 neighbors identical to multi-bit `raw`.
-    if !raw.is_zero()
-        && nb0 == raw
-        && nb1 == raw
-        && nb2 == raw
-        && nb3 == raw
-        && nb5 == raw
-        && nb6 == raw
-        && nb7 == raw
-        && nb8 == raw
-    {
-        let mut rem = raw;
-        let mut n_layers = 0usize;
-        while !rem.is_zero() {
-            let bit = rem.lowest_bit();
-            let iz = bit.tz();
-            rem = rem.bitxor(bit);
-            let mut flags = SUP_VALID | SUP_RAW_CENTER;
-            if kf_col.bitand(ctx.under_air_mask[iz]).has_two_or_more() {
-                flags |= SUP_UNDER_AIR2;
-            }
-            col_layers[n_layers] = SupportLayerCell {
-                z_smooth_q8: ctx.z_rel_q8[iz],
-                raw_iz: iz as u8,
-                flags,
-                gx_q6: 0,
-                gy_q6: 0,
-            };
-            n_layers += 1;
-        }
-        if extra_spans.len() < ctx.plane {
-            extra_spans.resize(ctx.plane, 0);
-        }
-        col_layers[0].flags |= SUP_MULTI_LAYER;
-        primary[col] = col_layers[0];
-        let start = extra_layers.len();
-        let extra_cnt = (n_layers - 1).min(127);
-        if extra_cnt == 1 {
-            extra_layers.push(col_layers[1]);
-        } else {
-            extra_layers.extend_from_slice(&col_layers[1..1 + extra_cnt]);
-        }
-        extra_spans[col] = ((start as u32) << 7) | (extra_cnt as u32);
-        return;
-    }
 
     let taylor_patch = |nbs: &[M; 9], ref_iz: usize, ref_bit: M| -> (i16, i16, i16) {
         let cmask = ctx.compat_mask[ref_iz];
@@ -850,9 +626,6 @@ fn process_complex_cell<M: ColMask>(
         let iz = bit.tz();
         rem_raw = rem_raw.bitxor(bit);
         let mut flags = SUP_VALID | SUP_RAW_CENTER;
-        if kf_col.bitand(ctx.under_air_mask[iz]).has_two_or_more() {
-            flags |= SUP_UNDER_AIR2;
-        }
         let mut despike_iz = None;
         if iz > 0 {
             let lo_mask = ctx.dz_mask[iz].bitand(bit.below_bit());
@@ -916,8 +689,7 @@ fn process_complex_cell<M: ColMask>(
         n_layers += 1;
     }
 
-    // B. 3x3 recovered layers for any neighbor surface missing in `col` (holes, edges,
-    // multi-floor gaps like Step 4 over Floor 1, or >= 2-voxel risers).
+    // B. 3x3 tire-patch recovered layers for neighbor surfaces missing in `col`.
     let raw_near = if !raw.is_zero() {
         raw.bitor(raw.shl1()).bitor(raw.shr1())
     } else {
@@ -971,77 +743,9 @@ fn process_complex_cell<M: ColMask>(
         primary[col] = col_layers[0];
         let start = extra_layers.len();
         let extra_cnt = (n_layers - 1).min(127);
-        if extra_cnt == 1 {
-            extra_layers.push(col_layers[1]);
-        } else {
-            extra_layers.extend_from_slice(&col_layers[1..1 + extra_cnt]);
-        }
+        extra_layers.extend_from_slice(&col_layers[1..1 + extra_cnt]);
         extra_spans[col] = ((start as u32) << 7) | (extra_cnt as u32);
     }
-}
-
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn taylor_patch_near1<M: ColMask>(
-    iz: usize,
-    c1: M,
-    bit_up: M,
-    p0: M,
-    p1: M,
-    p2: M,
-    c0: M,
-    c2: M,
-    n0: M,
-    n1: M,
-    n2: M,
-    res_q8: f32,
-) -> (i16, i16, i16) {
-    const W0_C: f32 = 1.0 / 0.65;
-    const W0_1: f32 = 1.0 / 1.65;
-    const W0_2: f32 = 1.0 / 2.65;
-    const DW_1: f32 = 2.0 * W0_1 * W0_1;
-    const DW_2: f32 = 2.0 * W0_2 * W0_2;
-    let mut w_sum = W0_C;
-    let mut wd_sum = 0.0_f32;
-    let mut gx_d = 0.0_f32;
-    let mut gx_w = 0.0_f32;
-    let mut gy_d = 0.0_f32;
-    let mut gy_w = 0.0_f32;
-    macro_rules! acc_nb {
-        ($nb:expr, $w:expr, $dwx:expr, $dwy:expr) => {
-            if !$nb.is_zero() {
-                w_sum += $w;
-                gx_w += $dwx;
-                gy_w += $dwy;
-                if $nb.bitand(c1).is_zero() {
-                    if !$nb.bitand(bit_up).is_zero() {
-                        wd_sum += $w;
-                        gx_d += $dwx;
-                        gy_d += $dwy;
-                    } else {
-                        wd_sum -= $w;
-                        gx_d -= $dwx;
-                        gy_d -= $dwy;
-                    }
-                }
-            }
-        };
-    }
-    acc_nb!(p0, W0_2, -DW_2, -DW_2);
-    acc_nb!(p1, W0_1, 0.0, -DW_1);
-    acc_nb!(p2, W0_2, DW_2, -DW_2);
-    acc_nb!(c0, W0_1, -DW_1, 0.0);
-    acc_nb!(c2, W0_1, DW_1, 0.0);
-    acc_nb!(n0, W0_2, -DW_2, DW_2);
-    acc_nb!(n1, W0_1, 0.0, DW_1);
-    acc_nb!(n2, W0_2, DW_2, DW_2);
-    let inv_w = 1.0 / w_sum;
-    let dz_v = wd_sum * inv_w;
-    let z_q8 = fast_round_i16_f32((iz as f32 + 0.5 + dz_v) * res_q8);
-    let scale_g = inv_w * 64.0;
-    let gx_q6 = fast_round_i16_f32((gx_d - dz_v * gx_w) * scale_g);
-    let gy_q6 = fast_round_i16_f32((gy_d - dz_v * gy_w) * scale_g);
-    (z_q8, gx_q6, gy_q6)
 }
 
 impl SupportSurfaceCache {
@@ -1063,17 +767,22 @@ impl SupportSurfaceCache {
 
     #[inline(always)]
     pub fn is_valid_for(&self, g: &ScanGrid) -> bool {
+        if g.size_x <= 0 || g.size_y <= 0 || g.size_z <= 0 || g.size_z > 128 {
+            return false;
+        }
+        let (Some(profile), Some(d)) = (g.body_profile, g.body_derived) else {
+            return false;
+        };
         let sx = g.size_x as usize;
         let sy = g.size_y as usize;
         let sz = g.size_z as usize;
-        sx > 0
-            && sy > 0
-            && sz > 0
-            && sz <= 128
-            && self.sx == sx
+        self.sx == sx
             && self.sy == sy
             && self.sz == sz
             && self.primary.len() == sx * sy
+            && self.aabb_min_z.to_bits() == g.aabb_min[2].to_bits()
+            && self.res.to_bits() == d.res.to_bits()
+            && self.body_profile == Some(profile)
     }
 
     pub fn rebuild_into(
@@ -1093,7 +802,7 @@ impl SupportSurfaceCache {
         } else {
             self.kf_z_cols.clear();
         }
-        self.rebuild_layers_from_cols(grid, d, support_z_cols, obstacle_z_cols);
+        self.rebuild_layers_from_cols(d, support_z_cols, obstacle_z_cols);
     }
 
     /// Zero-copy `known_free` column overload avoiding Z-major bitmap transpose when the
@@ -1115,7 +824,7 @@ impl SupportSurfaceCache {
         } else {
             self.kf_z_cols.clear();
         }
-        self.rebuild_layers_from_cols(grid, d, support_z_cols, obstacle_z_cols);
+        self.rebuild_layers_from_cols(d, support_z_cols, obstacle_z_cols);
     }
 
     fn prepare_rebuild(
@@ -1130,10 +839,11 @@ impl SupportSurfaceCache {
         let sy = grid.size_y.max(0) as usize;
         let sz = grid.size_z.max(0) as usize;
         let plane = sx.saturating_mul(sy);
-        let (Some(_profile), Some(d)) = (grid.body_profile, grid.body_derived) else {
+        let (Some(profile), Some(d)) = (grid.body_profile, grid.body_derived) else {
             self.sx = 0;
             self.sy = 0;
             self.sz = 0;
+            self.body_profile = None;
             self.primary.clear();
             self.kf_z_cols.clear();
             self.obs_block4_z.clear();
@@ -1143,6 +853,7 @@ impl SupportSurfaceCache {
             self.sx = 0;
             self.sy = 0;
             self.sz = 0;
+            self.body_profile = None;
             self.primary.clear();
             self.kf_z_cols.clear();
             self.obs_block4_z.clear();
@@ -1157,26 +868,25 @@ impl SupportSurfaceCache {
         self.by = by;
         self.aabb_min_z = grid.aabb_min[2];
         self.res = d.res;
+        self.body_profile = Some(profile);
         Some((sx, sy, sz, plane, d))
     }
 
     fn rebuild_layers_from_cols(
         &mut self,
-        grid: &ScanGrid,
         d: BodyProfileDerived,
         support_z_cols: &[u128],
         obstacle_z_cols: &[u128],
     ) {
         if self.sz <= 64 {
-            self.rebuild_layers_typed::<u64>(grid, d, support_z_cols, obstacle_z_cols);
+            self.rebuild_layers_typed::<u64>(d, support_z_cols, obstacle_z_cols);
         } else {
-            self.rebuild_layers_typed::<u128>(grid, d, support_z_cols, obstacle_z_cols);
+            self.rebuild_layers_typed::<u128>(d, support_z_cols, obstacle_z_cols);
         }
     }
 
     fn rebuild_layers_typed<M: ColMask>(
         &mut self,
-        grid: &ScanGrid,
         d: BodyProfileDerived,
         support_z_cols: &[u128],
         obstacle_z_cols: &[u128],
@@ -1188,66 +898,29 @@ impl SupportSurfaceCache {
         let by = self.by;
         let plane = sx * sy;
 
-        // 2. Build 4x4-column coarse Z-OR obstacle summary via single-write 4-row tiles.
+        // 2. Build 4x4-column coarse Z-OR obstacle summary.
         let bplane = bx * by;
-        if self.obs_block4_z.len() != bplane {
-            self.obs_block4_z.resize(bplane, 0);
-        }
+        self.obs_block4_z.resize(bplane, 0);
+        self.obs_block4_z.fill(0);
         if obstacle_z_cols.len() >= plane {
-            let full_bx = sx >> 2;
-            let full_by = sy >> 2;
-            for by_i in 0..full_by {
-                let y0 = by_i << 2;
-                let r0 = &obstacle_z_cols[y0 * sx..(y0 + 1) * sx];
-                let r1 = &obstacle_z_cols[(y0 + 1) * sx..(y0 + 2) * sx];
-                let r2 = &obstacle_z_cols[(y0 + 2) * sx..(y0 + 3) * sx];
-                let r3 = &obstacle_z_cols[(y0 + 3) * sx..(y0 + 4) * sx];
-                let brow = &mut self.obs_block4_z[by_i * bx..(by_i + 1) * bx];
-                for bx_i in 0..full_bx {
-                    let i0 = bx_i << 2;
-                    let m0 = r0[i0] | r0[i0 + 1] | r0[i0 + 2] | r0[i0 + 3];
-                    let m1 = r1[i0] | r1[i0 + 1] | r1[i0 + 2] | r1[i0 + 3];
-                    let m2 = r2[i0] | r2[i0 + 1] | r2[i0 + 2] | r2[i0 + 3];
-                    let m3 = r3[i0] | r3[i0 + 1] | r3[i0 + 2] | r3[i0 + 3];
-                    brow[bx_i] = m0 | m1 | m2 | m3;
-                }
-                if (full_bx << 2) < sx {
-                    let mut acc = 0u128;
-                    for ix in (full_bx << 2)..sx {
-                        acc |= r0[ix] | r1[ix] | r2[ix] | r3[ix];
-                    }
-                    brow[full_bx] = acc;
+            for iy in 0..sy {
+                let row = &obstacle_z_cols[iy * sx..(iy + 1) * sx];
+                let brow = &mut self.obs_block4_z[(iy >> 2) * bx..((iy >> 2) + 1) * bx];
+                for ix in 0..sx {
+                    brow[ix >> 2] |= row[ix];
                 }
             }
-            if (full_by << 2) < sy {
-                let brow = &mut self.obs_block4_z[full_by * bx..(full_by + 1) * bx];
-                brow.fill(0);
-                for iy in (full_by << 2)..sy {
-                    let row = &obstacle_z_cols[iy * sx..(iy + 1) * sx];
-                    for bx_i in 0..full_bx {
-                        let i0 = bx_i << 2;
-                        brow[bx_i] |= row[i0] | row[i0 + 1] | row[i0 + 2] | row[i0 + 3];
-                    }
-                    for ix in (full_bx << 2)..sx {
-                        brow[ix >> 2] |= row[ix];
-                    }
-                }
-            }
-        } else {
-            self.obs_block4_z.fill(0);
         }
 
         // 3. Precompute per-Z masks and centers once (sz <= 128).
         let mut z_rel_q8 = [0i16; 128];
         let mut compat_mask = [M::ZERO; 128];
         let mut dz_mask = [M::ZERO; 128];
-        let mut under_air_mask = [M::ZERO; 128];
         let compat_cells = ((d.compat_dz + 1e-9) * d.inv_res).floor() as usize;
         let max_dz_cells = ((d.max_dz_m + 1e-9) * d.inv_res).floor() as usize;
         let res_q8 = (d.res * 256.0) as f32;
         for iz in 0..sz {
             let z_rel = (iz as f64 + 0.5) * d.res;
-            let zc = self.aabb_min_z + z_rel;
             z_rel_q8[iz] = fast_round_i16(z_rel * 256.0);
             compat_mask[iz] = M::from_u128(z_range_mask_u128(
                 iz.saturating_sub(compat_cells),
@@ -1257,16 +930,6 @@ impl SupportSurfaceCache {
                 iz.saturating_sub(max_dz_cells),
                 (iz + max_dz_cells).min(sz - 1),
             ));
-            if self.has_kf {
-                let raw_lo = grid.axes[2].index(zc - d.max_dz_m - 0.15);
-                let raw_hi = grid.axes[2].index(zc - d.drop_tol);
-                if raw_hi >= 0 && raw_lo < sz as i64 && raw_lo <= raw_hi {
-                    under_air_mask[iz] = M::from_u128(z_range_mask_u128(
-                        raw_lo.clamp(0, sz as i64 - 1) as usize,
-                        raw_hi.clamp(0, sz as i64 - 1) as usize,
-                    ));
-                }
-            }
         }
 
         // Every cell is written once in the streaming interior + border pass; avoid an extra
@@ -1276,16 +939,11 @@ impl SupportSurfaceCache {
             self.primary.resize(plane, empty_cell);
         }
         let mut col_layers = [empty_cell; 128];
-        let has_kf = self.has_kf;
-        let kf_cols: &[u128] = if has_kf { &self.kf_z_cols } else { &[] };
         let cctx = ComplexCtx {
             plane,
-            has_kf,
-            kf_cols,
             z_rel_q8: &z_rel_q8,
             compat_mask: &compat_mask,
             dz_mask: &dz_mask,
-            under_air_mask: &under_air_mask,
             res_q8,
         };
         let primary = &mut self.primary;
@@ -1318,23 +976,14 @@ impl SupportSurfaceCache {
                         primary[col] = empty_cell;
                     } else if c1.is_single_bit() && all_or == c1 {
                         let iz = c1.tz();
-                        let mut flags = SUP_VALID | SUP_RAW_CENTER;
-                        if has_kf
-                            && M::from_u128(kf_cols[col])
-                                .bitand(under_air_mask[iz])
-                                .has_two_or_more()
-                        {
-                            flags |= SUP_UNDER_AIR2;
-                        }
                         primary[col] = SupportLayerCell {
                             z_smooth_q8: z_rel_q8[iz],
                             raw_iz: iz as u8,
-                            flags,
+                            flags: SUP_VALID | SUP_RAW_CENTER,
                             gx_q6: 0,
                             gy_q6: 0,
                         };
                     } else if c1.is_zero() && all_or.is_single_bit() {
-                        // Sparse 1-height recovered hole/edge: zero Taylor work, single layer.
                         let iz_nb = all_or.tz();
                         let agree = u8::from(!p0.is_zero())
                             + u8::from(!p1.is_zero())
@@ -1353,63 +1002,24 @@ impl SupportSurfaceCache {
                         };
                     } else {
                         let nb_or = v0.bitor(p1).bitor(n1).bitor(v2);
-                        let bit_up = c1.shl1();
-                        let bit_dn = c1.shr1();
-                        let near_only = c1.is_single_bit()
-                            && nb_or
-                                .bitand(c1.bitor(bit_up).bitor(bit_dn).bitnot())
-                                .is_zero();
-                        let maybe_despike = near_only
-                            && !nb_or.bitand(bit_dn).is_zero()
-                            && (u8::from(!p0.bitand(c1).is_zero())
-                                + u8::from(!p1.bitand(c1).is_zero())
-                                + u8::from(!p2.bitand(c1).is_zero())
-                                + u8::from(!c0.bitand(c1).is_zero())
-                                + u8::from(!c2.bitand(c1).is_zero())
-                                + u8::from(!n0.bitand(c1).is_zero())
-                                + u8::from(!n1.bitand(c1).is_zero())
-                                + u8::from(!n2.bitand(c1).is_zero()))
-                                <= 1;
-                        if near_only && !maybe_despike {
-                            let iz = c1.tz();
-                            let (z_q8, gx_q6, gy_q6) = taylor_patch_near1(
-                                iz, c1, bit_up, p0, p1, p2, c0, c2, n0, n1, n2, res_q8,
-                            );
-                            let mut flags = SUP_VALID | SUP_RAW_CENTER;
-                            if has_kf
-                                && M::from_u128(kf_cols[col])
-                                    .bitand(under_air_mask[iz])
-                                    .has_two_or_more()
-                            {
-                                flags |= SUP_UNDER_AIR2;
-                            }
-                            primary[col] = SupportLayerCell {
-                                z_smooth_q8: z_q8,
-                                raw_iz: iz as u8,
-                                flags,
-                                gx_q6,
-                                gy_q6,
-                            };
-                        } else {
-                            process_complex_cell(
-                                &cctx,
-                                primary,
-                                extra_layers,
-                                extra_spans,
-                                &mut col_layers,
-                                col,
-                                c1,
-                                p0,
-                                p1,
-                                p2,
-                                c0,
-                                c2,
-                                n0,
-                                n1,
-                                n2,
-                                nb_or,
-                            );
-                        }
+                        process_complex_cell(
+                            &cctx,
+                            primary,
+                            extra_layers,
+                            extra_spans,
+                            &mut col_layers,
+                            col,
+                            c1,
+                            p0,
+                            p1,
+                            p2,
+                            c0,
+                            c2,
+                            n0,
+                            n1,
+                            n2,
+                            nb_or,
+                        );
                     }
                     p0 = p1;
                     p1 = p2;
@@ -1446,18 +1056,10 @@ impl SupportSurfaceCache {
             }
             if raw.is_single_bit() && nb_or.bitand(raw.bitnot()).is_zero() {
                 let iz = raw.tz();
-                let mut flags = SUP_VALID | SUP_RAW_CENTER;
-                if has_kf
-                    && M::from_u128(kf_cols[col])
-                        .bitand(under_air_mask[iz])
-                        .has_two_or_more()
-                {
-                    flags |= SUP_UNDER_AIR2;
-                }
                 primary[col] = SupportLayerCell {
                     z_smooth_q8: z_rel_q8[iz],
                     raw_iz: iz as u8,
-                    flags,
+                    flags: SUP_VALID | SUP_RAW_CENTER,
                     gx_q6: 0,
                     gy_q6: 0,
                 };
@@ -1509,6 +1111,101 @@ impl SupportSurfaceCache {
     }
 }
 
+/// Oriented 3D box supporting exact 15-axis OBB-vs-AABB SAT intersection.
+#[derive(Clone, Copy)]
+struct Obb3d {
+    center: [f64; 3],
+    half: [f64; 3],
+    ex: [f64; 3],
+    ey: [f64; 3],
+    ez: [f64; 3],
+    aex: [f64; 3],
+    aey: [f64; 3],
+    aez: [f64; 3],
+    world_ext: [f64; 3],
+}
+
+impl Obb3d {
+    #[inline(always)]
+    fn new(center: [f64; 3], half: [f64; 3], ex: [f64; 3], ey: [f64; 3], ez: [f64; 3]) -> Self {
+        let aex = [ex[0].abs(), ex[1].abs(), ex[2].abs()];
+        let aey = [ey[0].abs(), ey[1].abs(), ey[2].abs()];
+        let aez = [ez[0].abs(), ez[1].abs(), ez[2].abs()];
+        let world_ext = [
+            half[0] * aex[0] + half[1] * aey[0] + half[2] * aez[0],
+            half[0] * aex[1] + half[1] * aey[1] + half[2] * aez[1],
+            half[0] * aex[2] + half[1] * aey[2] + half[2] * aez[2],
+        ];
+        Self { center, half, ex, ey, ez, aex, aey, aez, world_ext }
+    }
+
+    #[inline(always)]
+    fn bounds(&self) -> ([f64; 3], [f64; 3]) {
+        (
+            [
+                self.center[0] - self.world_ext[0],
+                self.center[1] - self.world_ext[1],
+                self.center[2] - self.world_ext[2],
+            ],
+            [
+                self.center[0] + self.world_ext[0],
+                self.center[1] + self.world_ext[1],
+                self.center[2] + self.world_ext[2],
+            ],
+        )
+    }
+
+    /// Exact 15-axis 3D OBB-vs-AABB separating axis test (3 world + 3 OBB + 9 edge cross axes).
+    #[inline(always)]
+    fn intersects_aabb(&self, c: [f64; 3], h: [f64; 3]) -> bool {
+        let tx = c[0] - self.center[0];
+        if tx.abs() > self.world_ext[0] + h[0] + CONTACT_EPSILON {
+            return false;
+        }
+        let ty = c[1] - self.center[1];
+        if ty.abs() > self.world_ext[1] + h[1] + CONTACT_EPSILON {
+            return false;
+        }
+        let tz = c[2] - self.center[2];
+        if tz.abs() > self.world_ext[2] + h[2] + CONTACT_EPSILON {
+            return false;
+        }
+        if (tx * self.ex[0] + ty * self.ex[1] + tz * self.ex[2]).abs()
+            > self.half[0] + h[0] * self.aex[0] + h[1] * self.aex[1] + h[2] * self.aex[2] + CONTACT_EPSILON
+        {
+            return false;
+        }
+        if (tx * self.ey[0] + ty * self.ey[1] + tz * self.ey[2]).abs()
+            > self.half[1] + h[0] * self.aey[0] + h[1] * self.aey[1] + h[2] * self.aey[2] + CONTACT_EPSILON
+        {
+            return false;
+        }
+        if (tx * self.ez[0] + ty * self.ez[1] + tz * self.ez[2]).abs()
+            > self.half[2] + h[0] * self.aez[0] + h[1] * self.aez[1] + h[2] * self.aez[2] + CONTACT_EPSILON
+        {
+            return false;
+        }
+        // 9 edge cross-product axes: world_i x e_j.
+        macro_rules! sep {
+            ($proj:expr, $r_obb:expr, $r_aabb:expr) => {
+                if ($proj).abs() > ($r_obb) + ($r_aabb) + CONTACT_EPSILON {
+                    return false;
+                }
+            };
+        }
+        sep!(-ty * self.ex[2] + tz * self.ex[1], self.half[1] * self.aez[0] + self.half[2] * self.aey[0], h[1] * self.aex[2] + h[2] * self.aex[1]);
+        sep!(-ty * self.ey[2] + tz * self.ey[1], self.half[0] * self.aez[0] + self.half[2] * self.aex[0], h[1] * self.aey[2] + h[2] * self.aey[1]);
+        sep!(-ty * self.ez[2] + tz * self.ez[1], self.half[0] * self.aey[0] + self.half[1] * self.aex[0], h[1] * self.aez[2] + h[2] * self.aez[1]);
+        sep!(tx * self.ex[2] - tz * self.ex[0], self.half[1] * self.aez[1] + self.half[2] * self.aey[1], h[0] * self.aex[2] + h[2] * self.aex[0]);
+        sep!(tx * self.ey[2] - tz * self.ey[0], self.half[0] * self.aez[1] + self.half[2] * self.aex[1], h[0] * self.aey[2] + h[2] * self.aey[0]);
+        sep!(tx * self.ez[2] - tz * self.ez[0], self.half[0] * self.aey[1] + self.half[1] * self.aex[1], h[0] * self.aez[2] + h[2] * self.aez[0]);
+        sep!(-tx * self.ex[1] + ty * self.ex[0], self.half[1] * self.aez[2] + self.half[2] * self.aey[2], h[0] * self.aex[1] + h[1] * self.aex[0]);
+        sep!(-tx * self.ey[1] + ty * self.ey[0], self.half[0] * self.aez[2] + self.half[2] * self.aex[2], h[0] * self.aey[1] + h[1] * self.aey[0]);
+        sep!(-tx * self.ez[1] + ty * self.ez[0], self.half[0] * self.aey[2] + self.half[1] * self.aex[2], h[0] * self.aez[1] + h[1] * self.aez[0]);
+        true
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct ScanGridView<'a> {
     pub grid: &'a ScanGrid,
@@ -1550,34 +1247,6 @@ impl<'a> ScanGridView<'a> {
     pub fn with_support_cache(mut self, cache: &'a SupportSurfaceCache) -> Self {
         self.support_cache = Some(cache);
         self
-    }
-
-    /// Build a `SupportSurfaceCache` directly from this view's surface layers.
-    pub fn build_support_cache(&self) -> SupportSurfaceCache {
-        let g = self.grid;
-        let sx = g.size_x.max(0) as usize;
-        let sy = g.size_y.max(0) as usize;
-        let sz = g.size_z.max(0) as usize;
-        let plane = sx.saturating_mul(sy);
-        if self.support_z_cols.len() >= plane && self.obstacle_z_cols.len() >= plane {
-            SupportSurfaceCache::build(g, self.support_z_cols, self.obstacle_z_cols, self.known_free_bits)
-        } else {
-            let mut sup_tmp = Vec::new();
-            let mut obs_tmp = Vec::new();
-            let sup_cols = if self.support_z_cols.len() >= plane {
-                self.support_z_cols
-            } else {
-                build_z_cols_u128(self.support_bits, sx, sy, sz, &mut sup_tmp);
-                &sup_tmp
-            };
-            let obs_cols = if self.obstacle_z_cols.len() >= plane {
-                self.obstacle_z_cols
-            } else {
-                build_z_cols_u128(self.obstacle_bits, sx, sy, sz, &mut obs_tmp);
-                &obs_tmp
-            };
-            SupportSurfaceCache::build(g, sup_cols, obs_cols, self.known_free_bits)
-        }
     }
 
     /// Zero-trig version of `has_step_deviation` accepting precomputed planning-frame `(cy, sy)`.
@@ -2534,20 +2203,24 @@ impl<'a> ScanGridView<'a> {
         heading: f64,
         support_height_m: f64,
     ) -> f64 {
-        let raw = self
-            .grid
-            .estimate_forward_pitch(self.bits, pos, heading, support_height_m);
-        if raw.abs() > 1e-6 || !self.has_surface_layers() {
-            return raw;
+        if self.has_surface_layers() {
+            // Prefer classified multi-level stair/ramp support before raw `bits.measured`
+            // probing (whose STEP_MAX_DZ = 0.22 can preempt 24-25 cm risers or stacked decks).
+            if let Some(p) = self
+                .tread_ahead(pos, heading, 0.0, 1.15, true)
+                .filter(|&p| p > 0.08)
+            {
+                return p;
+            }
+            if let Some(p) = self
+                .tread_ahead(pos, heading, 0.0, 1.35, false)
+                .filter(|&p| p < -0.08)
+            {
+                return p;
+            }
         }
-        // Raw measured probing aborts on riser/crest shadows; fall back to classified
-        // rising or descending stair support so flat stair approaches see true pitch.
-        if let Some(p) = self.tread_ahead(pos, heading, 0.0, 1.15, true).filter(|&p| p > 0.08) {
-            return p;
-        }
-        self.tread_ahead(pos, heading, 0.0, 1.35, false)
-            .filter(|&p| p < -0.08)
-            .unwrap_or(0.0)
+        self.grid
+            .estimate_forward_pitch(self.bits, pos, heading, support_height_m)
     }
 
     #[inline]
@@ -2600,48 +2273,20 @@ impl<'a> ScanGridView<'a> {
         ref_base_z: f64,
         ref_pitch: f64,
     ) -> SupportQuery {
-        if self.support_cache.is_some() {
-            if !yaw.is_finite() {
-                return SupportQuery::Blocked;
-            }
-            let (sy, cy) = yaw.sin_cos();
-            let ref_pitch_sin = if ref_pitch.is_finite() {
-                ref_pitch.sin()
-            } else {
-                0.0
-            };
-            return match self.query_4wheel_support_fast(xy, cy, sy, ref_base_z, ref_pitch_sin) {
-                SupportQueryFast::Supported(f) => SupportQuery::Supported(f.pose),
-                SupportQueryFast::Unobserved => SupportQuery::Unobserved,
-                SupportQueryFast::Blocked => SupportQuery::Blocked,
-            };
+        if !yaw.is_finite() {
+            return SupportQuery::Blocked;
         }
-        self.query_4wheel_support_pitched_exact(xy, yaw, ref_base_z, ref_pitch)
-    }
-
-    #[inline(always)]
-    fn eval_cache_cell_z(
-        cell: SupportLayerCell,
-        raw_z: f64,
-        wheel_ref_z: f64,
-        wx: f64,
-        wy: f64,
-        ix_u: usize,
-        iy_u: usize,
-        aabb_min: [f64; 3],
-        res: f64,
-    ) -> f64 {
-        if (cell.flags & SUP_DESPIKED) != 0 && raw_z <= wheel_ref_z + 0.5 * res {
-            return raw_z;
+        let (sy, cy) = yaw.sin_cos();
+        let ref_pitch_sin = if ref_pitch.is_finite() {
+            ref_pitch.sin()
+        } else {
+            0.0
+        };
+        match self.query_4wheel_support_fast(xy, cy, sy, ref_base_z, ref_pitch_sin) {
+            SupportQueryFast::Supported(f) => SupportQuery::Supported(f.pose),
+            SupportQueryFast::Unobserved => SupportQuery::Unobserved,
+            SupportQueryFast::Blocked => SupportQuery::Blocked,
         }
-        let mut zs = aabb_min[2] + (cell.z_smooth_q8 as f64) * (1.0 / 256.0);
-        if cell.gx_q6 != 0 || cell.gy_q6 != 0 {
-            let cx = aabb_min[0] + (ix_u as f64 + 0.5) * res;
-            let cy = aabb_min[1] + (iy_u as f64 + 0.5) * res;
-            zs += ((cell.gx_q6 as f64) * (wx - cx) + (cell.gy_q6 as f64) * (wy - cy))
-                * (1.0 / 64.0);
-        }
-        zs
     }
 
     #[inline(always)]
@@ -2663,7 +2308,6 @@ impl<'a> ScanGridView<'a> {
                 return raw_z;
             }
         }
-        // Branchless 1st-order Taylor evaluation (avoids ~33% misprediction on mixed flat/sloped ramps).
         let du = fx - (ix_u as f64 + 0.5);
         let dv = fy - (iy_u as f64 + 0.5);
         aabb_min_z
@@ -2671,65 +2315,8 @@ impl<'a> ScanGridView<'a> {
             + ((cell.gx_q6 as f64) * du + (cell.gy_q6 as f64) * dv) * res_div_64
     }
 
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    fn probe_cache_smooth_cell(
-        cache: &SupportSurfaceCache,
-        g: &ScanGrid,
-        d: BodyProfileDerived,
-        iz_lo: usize,
-        iz_hi: usize,
-        wx: f64,
-        wy: f64,
-        ref_z: f64,
-    ) -> Option<f64> {
-        let fx = g.axes[0].cell_coord(wx);
-        let fy = g.axes[1].cell_coord(wy);
-        if !(fx >= 0.0 && fx < cache.sx as f64 && fy >= 0.0 && fy < cache.sy as f64) {
-            return None;
-        }
-        let (ix_u, iy_u) = (fx as usize, fy as usize);
-        let col = iy_u * cache.sx + ix_u;
-        let p = cache.primary[col];
-        let res = d.res;
-        if (p.flags & (SUP_MULTI_LAYER | SUP_RAW_CENTER)) == SUP_RAW_CENTER {
-            let iz = p.raw_iz as usize;
-            if iz < iz_lo || iz > iz_hi {
-                return None;
-            }
-            return Some(Self::eval_cache_cell_z_uv(
-                p, ref_z, fx, fy, ix_u, iy_u, cache.aabb_min_z, res, d.res_div_64,
-            ));
-        }
-        let mut best: Option<(SupportLayerCell, f64)> = None;
-        let mut check_c = |cell: SupportLayerCell| {
-            if (cell.flags & SUP_RAW_CENTER) == 0 {
-                return;
-            }
-            let iz = cell.raw_iz as usize;
-            if iz < iz_lo || iz > iz_hi {
-                return;
-            }
-            let cz = cache.aabb_min_z + (iz as f64 + 0.5) * res;
-            let err = (cz - ref_z).abs();
-            if best.is_none_or(|(_, pe)| err < pe) {
-                best = Some((cell, err));
-            }
-        };
-        check_c(p);
-        if (p.flags & SUP_MULTI_LAYER) != 0 {
-            for &extra in cache.extra_slice(col) {
-                check_c(extra);
-            }
-        }
-        let (cell, _) = best?;
-        Some(Self::eval_cache_cell_z_uv(
-            cell, ref_z, fx, fy, ix_u, iy_u, cache.aabb_min_z, res, d.res_div_64,
-        ))
-    }
-
-    /// Zero-trig O(1) 4-wheel support query using `SupportSurfaceCache` when attached
-    /// (falls back cleanly to exact bitmap/column evaluation otherwise).
+    /// Authoritative zero-trig 4-wheel support query using `SupportSurfaceCache` when attached
+    /// and falling back through the unified slow path on multi-layer/recovered/uncached columns.
     /// `cy`, `sy` are `yaw.cos()`, `yaw.sin()` in planning frame; `ref_pitch_sin` is `ref_pitch.sin()`.
     #[inline(always)]
     pub fn query_4wheel_support_fast(
@@ -2744,12 +2331,22 @@ impl<'a> ScanGridView<'a> {
         let (Some(profile), Some(d)) = (g.body_profile, g.body_derived) else {
             return SupportQueryFast::Blocked;
         };
-        if !g.valid || !ref_base_z.is_finite() {
+        if !g.valid
+            || !xy[0].is_finite()
+            || !xy[1].is_finite()
+            || !cy.is_finite()
+            || !sy.is_finite()
+            || !ref_base_z.is_finite()
+            || g.size_x <= 0
+            || g.size_y <= 0
+            || g.size_z <= 0
+        {
             return SupportQueryFast::Blocked;
         }
-        let Some(cache) = self.support_cache.filter(|c| c.is_valid_for(g)) else {
-            return self.query_4wheel_support_fast_no_cache(xy, cy, sy, ref_base_z, ref_pitch_sin);
-        };
+        let cache = self.support_cache.filter(|c| c.is_valid_for(g));
+        if cache.is_none() && !self.has_surface_layers() {
+            return SupportQueryFast::Blocked;
+        }
 
         let grid_pt = if g.gfp_identity {
             [xy[0], xy[1], ref_base_z]
@@ -2769,8 +2366,8 @@ impl<'a> ScanGridView<'a> {
         } else {
             0.0
         };
-        let (cp_hint, tan_hint, wb_xy, inv_2wb_xy, max_tan_pitch) = if sp_hint == 0.0 {
-            (1.0, 0.0, d.wb, d.inv_2wb, d.max_tan_pitch)
+        let (tan_hint, wb_xy, inv_2wb_xy, max_tan_pitch) = if sp_hint == 0.0 {
+            (0.0, d.wb, d.inv_2wb, d.max_tan_pitch)
         } else {
             let cp = (1.0 - sp_hint * sp_hint).max(0.0).sqrt();
             let inv_cp = if cp > 1e-6 { 1.0 / cp } else { 0.0 };
@@ -2781,176 +2378,164 @@ impl<'a> ScanGridView<'a> {
                 let w = d.wb * 0.78;
                 (w, 0.5 / w)
             };
-            (cp, th, wxy, inv_2w, d.max_tan_pitch_for_inv2wb(inv_2w))
+            (th, wxy, inv_2w, d.max_tan_pitch_for_inv2wb(inv_2w))
         };
 
-        let sx_u = cache.sx;
-        let sx_f = sx_u as f64;
-        let sy_f = cache.sy as f64;
-        let sz_u = cache.sz;
+        let sz_u = g.size_z as usize;
         let sz_last = sz_u - 1;
         let res = d.res;
-        let aabb_min_z = cache.aabb_min_z;
         let ref_floor_z = grid_pt[2] - profile.support_height_m;
         let iz_lo = g.axes[2].index_clamped(ref_floor_z - d.max_dz_m, sz_last);
         let iz_hi = g.axes[2].index_clamped(ref_floor_z + d.max_dz_m, sz_last);
 
-        // Straight-line register-only 4-wheel cell coordinates (single `cvttsd2si` per coord,
-        // zero `floor()` / `fptosi.sat`, and simultaneous NaN/Inf/OOB rejection).
-        let fcx = wb_xy * cyaw;
-        let fsy = wb_xy * syaw;
-        let lcx = d.tr * cyaw;
-        let lsy = d.tr * syaw;
-        let ax0_inv = g.axes[0].inv_resolution;
-        let ax0_off = g.axes[0].origin_cell;
-        let ax1_inv = g.axes[1].inv_resolution;
-        let ax1_off = g.axes[1].origin_cell;
-        let fx0 = (grid_pt[0] + fcx - lsy) * ax0_inv - ax0_off;
-        let fy0 = (grid_pt[1] + fsy + lcx) * ax1_inv - ax1_off;
-        let fx1 = (grid_pt[0] + fcx + lsy) * ax0_inv - ax0_off;
-        let fy1 = (grid_pt[1] + fsy - lcx) * ax1_inv - ax1_off;
-        let fx2 = (grid_pt[0] - fcx - lsy) * ax0_inv - ax0_off;
-        let fy2 = (grid_pt[1] - fsy + lcx) * ax1_inv - ax1_off;
-        let fx3 = (grid_pt[0] - fcx + lsy) * ax0_inv - ax0_off;
-        let fy3 = (grid_pt[1] - fsy - lcx) * ax1_inv - ax1_off;
-        if !(fx0 >= 0.0
-            && fx0 < sx_f
-            && fy0 >= 0.0
-            && fy0 < sy_f
-            && fx1 >= 0.0
-            && fx1 < sx_f
-            && fy1 >= 0.0
-            && fy1 < sy_f
-            && fx2 >= 0.0
-            && fx2 < sx_f
-            && fy2 >= 0.0
-            && fy2 < sy_f
-            && fx3 >= 0.0
-            && fx3 < sx_f
-            && fy3 >= 0.0
-            && fy3 < sy_f)
-        {
-            return SupportQueryFast::Blocked;
-        }
-        let (u0x, u0y) = (fx0 as usize, fy0 as usize);
-        let (u1x, u1y) = (fx1 as usize, fy1 as usize);
-        let (u2x, u2y) = (fx2 as usize, fy2 as usize);
-        let (u3x, u3y) = (fx3 as usize, fy3 as usize);
-        let primary = cache.primary.as_slice();
-        let p0 = primary[u0y * sx_u + u0x];
-        let p1 = primary[u1y * sx_u + u1x];
-        let p2 = primary[u2y * sx_u + u2x];
-        let p3 = primary[u3y * sx_u + u3x];
+        if let Some(cache) = cache {
+            let sx_u = cache.sx;
+            let sx_f = sx_u as f64;
+            let sy_f = cache.sy as f64;
+            let aabb_min_z = cache.aabb_min_z;
 
-        // Hot fast-path (~95% of MPPI rollout steps): all 4 wheels sit on single-layer raw support.
-        let flags_or = p0.flags | p1.flags | p2.flags | p3.flags;
-        let flags_and = p0.flags & p1.flags & p2.flags & p3.flags;
-        if (flags_or & SUP_MULTI_LAYER) == 0 && (flags_and & SUP_RAW_CENTER) != 0 {
-            let z0i = p0.raw_iz as usize;
-            let ref_f = ref_floor_z + wb_xy * tan_hint;
-            let ref_r = ref_floor_z - wb_xy * tan_hint;
-            // Flat-equal zero-trig shortcut: all 4 wheels flat at identical elevation.
-            if (flags_or & SUP_DESPIKED) == 0
-                && (p0.gx_q6 | p0.gy_q6 | p1.gx_q6 | p1.gy_q6 | p2.gx_q6 | p2.gy_q6 | p3.gx_q6 | p3.gy_q6) == 0
-                && p0.raw_iz == p1.raw_iz
-                && p0.raw_iz == p2.raw_iz
-                && p0.raw_iz == p3.raw_iz
-                && p0.z_smooth_q8 == p1.z_smooth_q8
-                && p0.z_smooth_q8 == p2.z_smooth_q8
-                && p0.z_smooth_q8 == p3.z_smooth_q8
+            let fcx = wb_xy * cyaw;
+            let fsy = wb_xy * syaw;
+            let lcx = d.tr * cyaw;
+            let lsy = d.tr * syaw;
+            let ax0_inv = g.axes[0].inv_resolution;
+            let ax0_off = g.axes[0].origin_cell;
+            let ax1_inv = g.axes[1].inv_resolution;
+            let ax1_off = g.axes[1].origin_cell;
+            let fx0 = (grid_pt[0] + fcx - lsy) * ax0_inv - ax0_off;
+            let fy0 = (grid_pt[1] + fsy + lcx) * ax1_inv - ax1_off;
+            let fx1 = (grid_pt[0] + fcx + lsy) * ax0_inv - ax0_off;
+            let fy1 = (grid_pt[1] + fsy - lcx) * ax1_inv - ax1_off;
+            let fx2 = (grid_pt[0] - fcx - lsy) * ax0_inv - ax0_off;
+            let fy2 = (grid_pt[1] - fsy + lcx) * ax1_inv - ax1_off;
+            let fx3 = (grid_pt[0] - fcx + lsy) * ax0_inv - ax0_off;
+            let fy3 = (grid_pt[1] - fsy - lcx) * ax1_inv - ax1_off;
+            if !(fx0 >= 0.0
+                && fx0 < sx_f
+                && fy0 >= 0.0
+                && fy0 < sy_f
+                && fx1 >= 0.0
+                && fx1 < sx_f
+                && fy1 >= 0.0
+                && fy1 < sy_f
+                && fx2 >= 0.0
+                && fx2 < sx_f
+                && fy2 >= 0.0
+                && fy2 < sy_f
+                && fx3 >= 0.0
+                && fx3 < sx_f
+                && fy3 >= 0.0
+                && fy3 < sy_f)
             {
-                if z0i >= iz_lo
-                    && z0i <= iz_hi
-                    && aabb_min_z + (z0i as f64 + 0.5) * res >= ref_f.max(ref_r) - d.drop_tol
+                return SupportQueryFast::Blocked;
+            }
+            let (u0x, u0y) = (fx0 as usize, fy0 as usize);
+            let (u1x, u1y) = (fx1 as usize, fy1 as usize);
+            let (u2x, u2y) = (fx2 as usize, fy2 as usize);
+            let (u3x, u3y) = (fx3 as usize, fy3 as usize);
+            let primary = cache.primary.as_slice();
+            let p0 = primary[u0y * sx_u + u0x];
+            let p1 = primary[u1y * sx_u + u1x];
+            let p2 = primary[u2y * sx_u + u2x];
+            let p3 = primary[u3y * sx_u + u3x];
+
+            // Hot fast-path: all 4 wheels sit on single-layer raw support.
+            let flags_or = p0.flags | p1.flags | p2.flags | p3.flags;
+            let flags_and = p0.flags & p1.flags & p2.flags & p3.flags;
+            if (flags_or & SUP_MULTI_LAYER) == 0 && (flags_and & SUP_RAW_CENTER) != 0 {
+                let z0i = p0.raw_iz as usize;
+                let ref_f = ref_floor_z + wb_xy * tan_hint;
+                let ref_r = ref_floor_z - wb_xy * tan_hint;
+                if (flags_or & SUP_DESPIKED) == 0
+                    && (p0.gx_q6 | p0.gy_q6 | p1.gx_q6 | p1.gy_q6 | p2.gx_q6 | p2.gy_q6 | p3.gx_q6 | p3.gy_q6) == 0
+                    && p0.raw_iz == p1.raw_iz
+                    && p0.raw_iz == p2.raw_iz
+                    && p0.raw_iz == p3.raw_iz
+                    && p0.z_smooth_q8 == p1.z_smooth_q8
+                    && p0.z_smooth_q8 == p2.z_smooth_q8
+                    && p0.z_smooth_q8 == p3.z_smooth_q8
                 {
-                    let mean_floor = aabb_min_z + (p0.z_smooth_q8 as f64) * (1.0 / 256.0);
-                    return SupportQueryFast::Supported(SupportPoseFast {
-                        pose: SupportPose3d {
-                            base_z: mean_floor + profile.support_height_m
-                                - g.grid_from_planning_translation[2],
-                            pitch: 0.0,
-                            roll: 0.0,
-                            wheels_observed: 4,
-                        },
-                        pitch_sin: 0.0,
-                        pitch_cos: 1.0,
-                        roll_sin: 0.0,
-                        roll_cos: 1.0,
-                    });
-                }
-            } else {
-                let z1i = p1.raw_iz as usize;
-                let z2i = p2.raw_iz as usize;
-                let z3i = p3.raw_iz as usize;
-                // Integer lower-bound equivalent of `aabb_min_z + (zi + 0.5) * res >= ref - drop_tol`.
-                let ceil_iz = |z_min: f64| -> usize {
-                    let t = (z_min - aabb_min_z) * d.inv_res - 0.5 - 1e-9;
-                    if !(t > 0.0) {
-                        0
-                    } else if t >= sz_u as f64 {
-                        sz_u
-                    } else {
-                        let ti = t as usize;
-                        ti + usize::from((ti as f64) < t)
+                    if z0i >= iz_lo
+                        && z0i <= iz_hi
+                        && aabb_min_z + (z0i as f64 + 0.5) * res >= ref_f.max(ref_r) - d.drop_tol
+                    {
+                        let mean_floor = aabb_min_z + (p0.z_smooth_q8 as f64) * (1.0 / 256.0);
+                        return SupportQueryFast::Supported(SupportPoseFast {
+                            pose: SupportPose3d {
+                                base_z: mean_floor + profile.support_height_m
+                                    - g.grid_from_planning_translation[2],
+                                pitch: 0.0,
+                                roll: 0.0,
+                                wheels_observed: 4,
+                            },
+                            pitch_sin: 0.0,
+                            pitch_cos: 1.0,
+                            roll_sin: 0.0,
+                            roll_cos: 1.0,
+                        });
                     }
-                };
-                let lo_f = iz_lo.max(ceil_iz(ref_f - d.drop_tol));
-                let lo_r = iz_lo.max(ceil_iz(ref_r - d.drop_tol));
-                if z0i >= lo_f
-                    && z0i <= iz_hi
-                    && z1i >= lo_f
-                    && z1i <= iz_hi
-                    && z2i >= lo_r
-                    && z2i <= iz_hi
-                    && z3i >= lo_r
-                    && z3i <= iz_hi
-                {
-                    let r64 = d.res_div_64;
-                    let z_fl = Self::eval_cache_cell_z_uv(
-                        p0, ref_f, fx0, fy0, u0x, u0y, aabb_min_z, res, r64,
-                    );
-                    let z_fr = Self::eval_cache_cell_z_uv(
-                        p1, ref_f, fx1, fy1, u1x, u1y, aabb_min_z, res, r64,
-                    );
-                    let z_rl = Self::eval_cache_cell_z_uv(
-                        p2, ref_r, fx2, fy2, u2x, u2y, aabb_min_z, res, r64,
-                    );
-                    let z_rr = Self::eval_cache_cell_z_uv(
-                        p3, ref_r, fx3, fy3, u3x, u3y, aabb_min_z, res, r64,
-                    );
-                    return Self::finish_4wheel_fast(
-                        cache,
-                        g,
-                        profile,
-                        d,
-                        grid_pt,
-                        cyaw,
-                        syaw,
-                        wb_xy,
-                        inv_2wb_xy,
-                        max_tan_pitch,
-                        iz_lo,
-                        iz_hi,
-                        z_fl,
-                        z_fr,
-                        z_rl,
-                        z_rr,
-                        4,
-                    );
+                } else {
+                    let z1i = p1.raw_iz as usize;
+                    let z2i = p2.raw_iz as usize;
+                    let z3i = p3.raw_iz as usize;
+                    let ceil_iz = |z_min: f64| -> usize {
+                        let t = (z_min - aabb_min_z) * d.inv_res - 0.5 - 1e-9;
+                        if !(t > 0.0) {
+                            0
+                        } else if t >= sz_u as f64 {
+                            sz_u
+                        } else {
+                            let ti = t as usize;
+                            ti + usize::from((ti as f64) < t)
+                        }
+                    };
+                    let lo_f = iz_lo.max(ceil_iz(ref_f - d.drop_tol));
+                    let lo_r = iz_lo.max(ceil_iz(ref_r - d.drop_tol));
+                    if z0i >= lo_f
+                        && z0i <= iz_hi
+                        && z1i >= lo_f
+                        && z1i <= iz_hi
+                        && z2i >= lo_r
+                        && z2i <= iz_hi
+                        && z3i >= lo_r
+                        && z3i <= iz_hi
+                    {
+                        let r64 = d.res_div_64;
+                        let z_fl = Self::eval_cache_cell_z_uv(
+                            p0, ref_f, fx0, fy0, u0x, u0y, aabb_min_z, res, r64,
+                        );
+                        let z_fr = Self::eval_cache_cell_z_uv(
+                            p1, ref_f, fx1, fy1, u1x, u1y, aabb_min_z, res, r64,
+                        );
+                        let z_rl = Self::eval_cache_cell_z_uv(
+                            p2, ref_r, fx2, fy2, u2x, u2y, aabb_min_z, res, r64,
+                        );
+                        let z_rr = Self::eval_cache_cell_z_uv(
+                            p3, ref_r, fx3, fy3, u3x, u3y, aabb_min_z, res, r64,
+                        );
+                        return Self::finish_4wheel_fast(
+                            g,
+                            profile,
+                            d,
+                            inv_2wb_xy,
+                            max_tan_pitch,
+                            z_fl,
+                            z_fr,
+                            z_rl,
+                            z_rr,
+                        );
+                    }
                 }
             }
         }
 
-        self.query_4wheel_support_fast_slow(
+        self.query_4wheel_support_slow(
             cache,
             profile,
             d,
-            xy,
             grid_pt,
             cyaw,
             syaw,
-            sp_hint,
-            cp_hint,
             tan_hint,
             wb_xy,
             inv_2wb_xy,
@@ -2964,111 +2549,25 @@ impl<'a> ScanGridView<'a> {
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn finish_4wheel_fast(
-        cache: &SupportSurfaceCache,
         g: &ScanGrid,
         profile: BodyProfile3d,
         d: BodyProfileDerived,
-        grid_pt: [f64; 3],
-        cyaw: f64,
-        syaw: f64,
-        wb_xy: f64,
         inv_2wb_xy: f64,
         max_tan_pitch: f64,
-        iz_lo: usize,
-        iz_hi: usize,
         z_fl: f64,
         z_fr: f64,
         z_rl: f64,
         z_rr: f64,
-        observed: u8,
     ) -> SupportQueryFast {
         if (z_fl - z_fr).abs() > d.lat_lim || (z_rl - z_rr).abs() > d.lat_lim {
             return SupportQueryFast::Blocked;
         }
-        let res = d.res;
         let z_front = 0.5 * (z_fl + z_fr);
         let z_rear = 0.5 * (z_rl + z_rr);
         let z_left = 0.5 * (z_fl + z_rl);
         let z_right = 0.5 * (z_fr + z_rr);
-        let dz_long = z_front - z_rear;
-        let dz_lat = z_left - z_right;
-        let mut tan_pitch = dz_long * inv_2wb_xy;
-        let mut tan_roll = dz_lat * d.inv_2tr;
-
-        // Resolve narrow-track 1-voxel lateral terrace spikes (skip completely on flat ground!).
-        if dz_lat.abs() > 0.05 * res && dz_lat.abs() <= 1.5 * res && 2.0 * d.tr < 0.55 {
-            let tr_wide = (d.tr + 2.5 * res).max(0.36);
-            if let (Some(zl_w), Some(zr_w)) = (
-                Self::probe_cache_smooth_cell(
-                    cache,
-                    g,
-                    d,
-                    iz_lo,
-                    iz_hi,
-                    grid_pt[0] - tr_wide * syaw,
-                    grid_pt[1] + tr_wide * cyaw,
-                    z_left,
-                ),
-                Self::probe_cache_smooth_cell(
-                    cache,
-                    g,
-                    d,
-                    iz_lo,
-                    iz_hi,
-                    grid_pt[0] + tr_wide * syaw,
-                    grid_pt[1] - tr_wide * cyaw,
-                    z_right,
-                ),
-            ) {
-                let cont_tol = res + 1e-4;
-                if (zl_w - z_left).abs() <= cont_tol && (zr_w - z_right).abs() <= cont_tol {
-                    let tan_roll_wide = (zl_w - zr_w) / (2.0 * tr_wide);
-                    if tan_roll_wide.abs() < tan_roll.abs() {
-                        tan_roll = tan_roll_wide;
-                    }
-                }
-            }
-        }
-        // Resolve short-wheelbase quantization spikes on flat terraces or continuous ramps.
-        if 2.0 * wb_xy < 0.65 && dz_long.abs() > 0.25 * res {
-            let wb_wide = (wb_xy + 2.5 * res).max(0.42);
-            let slope_est = tan_pitch.clamp(-1.0, 1.0);
-            if let (Some(zf_w), Some(zr_w)) = (
-                Self::probe_cache_smooth_cell(
-                    cache,
-                    g,
-                    d,
-                    iz_lo,
-                    iz_hi,
-                    grid_pt[0] + wb_wide * cyaw,
-                    grid_pt[1] + wb_wide * syaw,
-                    z_front + (wb_wide - wb_xy) * slope_est,
-                ),
-                Self::probe_cache_smooth_cell(
-                    cache,
-                    g,
-                    d,
-                    iz_lo,
-                    iz_hi,
-                    grid_pt[0] - wb_wide * cyaw,
-                    grid_pt[1] - wb_wide * syaw,
-                    z_rear - (wb_wide - wb_xy) * slope_est,
-                ),
-            ) {
-                let tan_pitch_wide = (zf_w - zr_w) / (2.0 * wb_wide);
-                let flat_terrace = dz_long.abs() <= 1.25 * res
-                    && (zf_w - z_front).abs() <= res + 1e-4
-                    && (zr_w - z_rear).abs() <= res + 1e-4;
-                let sgn = dz_long.signum();
-                let continuous_slope = (zf_w - z_front) * sgn >= 0.4 * res
-                    && (z_rear - zr_w) * sgn >= 0.4 * res
-                    && tan_pitch_wide * tan_pitch > 0.0;
-                if (flat_terrace || continuous_slope) && tan_pitch_wide.abs() < tan_pitch.abs() {
-                    tan_pitch = tan_pitch_wide;
-                }
-            }
-        }
-
+        let tan_pitch = (z_front - z_rear) * inv_2wb_xy;
+        let tan_roll = (z_left - z_right) * d.inv_2tr;
         if tan_pitch.abs() > max_tan_pitch || tan_roll.abs() > d.max_tan_roll {
             return SupportQueryFast::Blocked;
         }
@@ -3080,7 +2579,7 @@ impl<'a> ScanGridView<'a> {
                 base_z: mean_floor + profile.support_height_m - g.grid_from_planning_translation[2],
                 pitch,
                 roll,
-                wheels_observed: observed,
+                wheels_observed: 4,
             },
             pitch_sin,
             pitch_cos,
@@ -3091,51 +2590,15 @@ impl<'a> ScanGridView<'a> {
 
     #[cold]
     #[inline(never)]
-    fn query_4wheel_support_fast_no_cache(
-        &self,
-        xy: [f64; 2],
-        cy: f64,
-        sy: f64,
-        ref_base_z: f64,
-        ref_pitch_sin: f64,
-    ) -> SupportQueryFast {
-        let yaw = sy.atan2(cy);
-        let ref_pitch = if ref_pitch_sin.is_finite() {
-            ref_pitch_sin.clamp(-1.0, 1.0).asin()
-        } else {
-            0.0
-        };
-        match self.query_4wheel_support_pitched_exact(xy, yaw, ref_base_z, ref_pitch) {
-            SupportQuery::Supported(pose) => {
-                let (pitch_sin, pitch_cos) = pose.pitch.sin_cos();
-                let (roll_sin, roll_cos) = pose.roll.sin_cos();
-                SupportQueryFast::Supported(SupportPoseFast {
-                    pose,
-                    pitch_sin,
-                    pitch_cos,
-                    roll_sin,
-                    roll_cos,
-                })
-            }
-            SupportQuery::Unobserved => SupportQueryFast::Unobserved,
-            SupportQuery::Blocked => SupportQueryFast::Blocked,
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn query_4wheel_support_fast_slow(
+    fn query_4wheel_support_slow(
         &self,
-        cache: &SupportSurfaceCache,
+        cache: Option<&SupportSurfaceCache>,
         profile: BodyProfile3d,
         d: BodyProfileDerived,
-        xy: [f64; 2],
         grid_pt: [f64; 3],
         cyaw: f64,
         syaw: f64,
-        sp_hint: f64,
-        cp_hint: f64,
         tan_hint: f64,
         wb_xy: f64,
         inv_2wb_xy: f64,
@@ -3148,22 +2611,102 @@ impl<'a> ScanGridView<'a> {
         let sx_i = g.size_x as i64;
         let sy_i = g.size_y as i64;
         let sz_i = g.size_z as i64;
-        let sx_u = cache.sx;
-        let sy_u = cache.sy;
-        let sz_u = cache.sz;
+        let sx_u = g.size_x as usize;
+        let sy_u = g.size_y as usize;
+        let sz_u = g.size_z as usize;
         let plane = sx_u * sy_u;
         let res = d.res;
         let inv_res = d.inv_res;
-        let aabb_min_z = cache.aabb_min_z;
+        let aabb_min_z = g.aabb_min[2];
+        let use_sup_cols = sz_u <= 128 && self.support_z_cols.len() >= plane;
+        let best_in_col = |ix: usize, iy: usize, target_z: f64| -> Option<f64> {
+            let col = iy * sx_u + ix;
+            let f_iz = (target_z - aabb_min_z) * inv_res - 0.5;
+            let iz_c = (f_iz.round() as isize).clamp(iz_lo as isize, iz_hi as isize) as usize;
+            let prefer_up = f_iz >= iz_c as f64;
+            if sz_u <= 128 {
+                let bits = self.col_support_mask(col, plane, iz_lo, iz_hi);
+                return closest_bit_to(bits, iz_c, prefer_up)
+                    .map(|chosen| aabb_min_z + (chosen as f64 + 0.5) * res);
+            }
+            let check_iz = |iz: usize| -> Option<f64> {
+                let lin = iz * plane + col;
+                ((self.support_bits[lin >> 3] & (1u8 << (lin & 7))) != 0)
+                    .then(|| aabb_min_z + (iz as f64 + 0.5) * res)
+            };
+            if let Some(z_w) = check_iz(iz_c) {
+                return Some(z_w);
+            }
+            let max_step = (iz_c - iz_lo).max(iz_hi - iz_c);
+            for step in 1..=max_step {
+                let up = (iz_c + step <= iz_hi).then_some(iz_c + step);
+                let dn = (step <= iz_c - iz_lo).then(|| iz_c - step);
+                let (a, b) = if prefer_up { (up, dn) } else { (dn, up) };
+                if let Some(z_w) = a.and_then(check_iz).or_else(|| b.and_then(check_iz)) {
+                    return Some(z_w);
+                }
+            }
+            None
+        };
+
+        let smooth_wheel_z =
+            |wx: f64, wy: f64, ix_u: usize, iy_u: usize, anchor_z: f64, wheel_ref_z: f64| -> f64 {
+                let mut ref_z = anchor_z;
+                if anchor_z > wheel_ref_z + 0.5 * res {
+                    let (mut n_ref, mut n_high) = (0u8, 0u8);
+                    for dy in -1_isize..=1 {
+                        let ny = iy_u as isize + dy;
+                        if ny < 0 || ny >= sy_u as isize {
+                            continue;
+                        }
+                        for dx in -1_isize..=1 {
+                            let nx = ix_u as isize + dx;
+                            if nx < 0 || nx >= sx_u as isize {
+                                continue;
+                            }
+                            if let Some(hz) = best_in_col(nx as usize, ny as usize, wheel_ref_z) {
+                                if (hz - wheel_ref_z).abs() <= 0.5 * res + 1e-4 {
+                                    n_ref += 1;
+                                } else if (hz - anchor_z).abs() <= 0.5 * res + 1e-4 {
+                                    n_high += 1;
+                                }
+                            }
+                        }
+                    }
+                    if n_ref >= 5 && n_high <= 2 {
+                        ref_z = wheel_ref_z;
+                    }
+                }
+                let (mut w_sum, mut wz_sum) = (0.0_f64, 0.0_f64);
+                for dy in -1_isize..=1 {
+                    let ny = iy_u as isize + dy;
+                    if ny < 0 || ny >= sy_u as isize {
+                        continue;
+                    }
+                    let uy = (g.aabb_min[1] + (ny as f64 + 0.5) * res - wy) * inv_res;
+                    for dx in -1_isize..=1 {
+                        let nx = ix_u as isize + dx;
+                        if nx < 0 || nx >= sx_u as isize {
+                            continue;
+                        }
+                        if let Some(hz) = best_in_col(nx as usize, ny as usize, ref_z) {
+                            if (hz - ref_z).abs() <= d.compat_dz {
+                                let ux = (g.aabb_min[0] + (nx as f64 + 0.5) * res - wx) * inv_res;
+                                let w = 1.0 / (0.65 + ux * ux + uy * uy);
+                                w_sum += w;
+                                wz_sum += w * hz;
+                            }
+                        }
+                    }
+                }
+                if w_sum > 0.0 { wz_sum / w_sum } else { anchor_z }
+            };
 
         let offsets = [(wb_xy, d.tr), (wb_xy, -d.tr), (-wb_xy, d.tr), (-wb_xy, -d.tr)];
         let mut wz_arr = [None::<f64>; 4];
+        let mut obs_cols: [Option<(usize, f64, f64)>; 4] = [None; 4];
+        let mut drop_cols: [Option<(usize, f64, Option<f64>, Option<f64>)>; 4] = [None; 4];
         let mut observed = 0u8;
-        let mut obs_cols: [Option<(usize, f64, bool)>; 4] = [None; 4];
-        let mut drop_cols: [Option<(usize, usize, usize, f64, Option<f64>, Option<SupportLayerCell>)>; 4] =
-            [None; 4];
-        let mut drop_count = 0u8;
-        let mut confirmed_drop_count = 0u8;
 
         for (wi, &(ox, oy)) in offsets.iter().enumerate() {
             let wx = grid_pt[0] + ox * cyaw - oy * syaw;
@@ -3176,1047 +2719,256 @@ impl<'a> ScanGridView<'a> {
             let (ix_u, iy_u) = (ix0 as usize, iy0 as usize);
             let col = iy_u * sx_u + ix_u;
             let wheel_ref_z = ref_floor_z + ox * tan_hint;
-            let p = cache.primary[col];
 
-            let mut best_raw: Option<(SupportLayerCell, f64, f64)> = None;
-            let mut best_rec: Option<(SupportLayerCell, f64, f64)> = None;
-            let f_iz = (wheel_ref_z - aabb_min_z) * inv_res - 0.5;
-            let prefer_up = f_iz >= f_iz.round();
-
-            let mut consider = |cell: SupportLayerCell| {
-                if (cell.flags & SUP_VALID) == 0 {
-                    return;
-                }
-                let iz = cell.raw_iz as usize;
-                if iz < iz_lo || iz > iz_hi {
-                    return;
-                }
-                let cz = aabb_min_z + (iz as f64 + 0.5) * res;
-                let err = (cz - wheel_ref_z).abs();
-                let target = if (cell.flags & SUP_RAW_CENTER) != 0 {
-                    &mut best_raw
-                } else {
-                    &mut best_rec
-                };
-                let replace = match *target {
-                    None => true,
-                    Some((_, prev_z, prev_err)) => {
-                        if (err - prev_err).abs() <= 1e-9 {
-                            if prefer_up { cz > prev_z } else { cz < prev_z }
-                        } else {
-                            err < prev_err
-                        }
+            let (center_hit, chosen_raw, chosen_smooth) = if let Some(cache) = cache {
+                let p = cache.primary[col];
+                let mut best_raw: Option<(SupportLayerCell, f64, f64)> = None;
+                let mut best_rec: Option<(SupportLayerCell, f64, f64)> = None;
+                let f_iz = (wheel_ref_z - aabb_min_z) * inv_res - 0.5;
+                let prefer_up = f_iz >= f_iz.round();
+                let mut consider = |cell: SupportLayerCell| {
+                    if (cell.flags & SUP_VALID) == 0 {
+                        return;
                     }
-                };
-                if replace {
-                    *target = Some((cell, cz, err));
-                }
-            };
-
-            if (p.flags & SUP_VALID) != 0 {
-                consider(p);
-            }
-            if (p.flags & SUP_MULTI_LAYER) != 0 {
-                for &extra in cache.extra_slice(col) {
-                    consider(extra);
-                }
-            }
-
-            let center_hit = best_raw.map(|(_, z, _)| z);
-            let center_dropped = center_hit.is_none_or(|hz| hz < wheel_ref_z - d.drop_tol);
-            let mut chosen = best_raw.map(|(c, z, _)| (c, z));
-            if center_hit.is_none_or(|hz| hz < wheel_ref_z - 0.12) {
-                if let Some((rc, rz, rerr)) = best_rec {
-                    let better = best_raw.is_none_or(|(_, _, cerr)| rerr < cerr);
-                    if better && (center_dropped || (rc.flags & SUP_AGREE2) != 0) {
-                        chosen = Some((rc, rz));
+                    let iz = cell.raw_iz as usize;
+                    if iz < iz_lo || iz > iz_hi {
+                        return;
                     }
-                }
-            }
-
-            if center_dropped {
-                drop_cols[wi] = Some((
-                    ix_u,
-                    iy_u,
-                    col,
-                    wheel_ref_z,
-                    center_hit,
-                    chosen.map(|(c, _)| c),
-                ));
-                drop_count += 1;
-                if center_hit.is_some() {
-                    confirmed_drop_count += 1;
-                }
-            }
-            if let Some((cell, z_w)) = chosen {
-                let z_sm = Self::eval_cache_cell_z(
-                    cell,
-                    z_w,
-                    wheel_ref_z,
-                    wx,
-                    wy,
-                    ix_u,
-                    iy_u,
-                    g.aabb_min,
-                    res,
-                );
-                wz_arr[wi] = Some(z_sm);
-                if !center_dropped {
-                    obs_cols[wi] = Some((col, z_w, (cell.flags & SUP_UNDER_AIR2) != 0));
-                }
-                observed += 1;
-            }
-        }
-
-        if cache.has_kf && drop_count > 0 {
-            let mut sparse_gap_unobs = false;
-            let max_gap_cells = ((0.80 * inv_res).ceil() as isize).clamp(4, 12);
-            let step_cells = ((profile.max_step_height_m + 1e-9) * inv_res).floor() as usize;
-            let use_sup_cols = self.support_z_cols.len() >= plane;
-            let has_meas = self.bits.measured.len().saturating_mul(8) >= g.cell_count;
-
-            let kf_count = |col: usize, z_lo: f64, z_hi: f64| -> usize {
-                let raw_lo = g.axes[2].index(z_lo);
-                let raw_hi = g.axes[2].index(z_hi);
-                if raw_hi < 0 || raw_lo >= sz_i || raw_lo > raw_hi {
-                    return 0;
-                }
-                let lo = raw_lo.clamp(0, sz_i - 1) as usize;
-                let hi = raw_hi.clamp(0, sz_i - 1) as usize;
-                (cache.kf_z_cols[col] & z_range_mask_u128(lo, hi)).count_ones() as usize
-            };
-
-            let col_has_lower = |col: usize, z_lo: f64, z_hi: f64| -> bool {
-                let raw_lo = g.axes[2].index(z_lo);
-                let raw_hi = g.axes[2].index(z_hi);
-                if raw_hi < 0 || raw_lo >= sz_i || raw_lo > raw_hi {
-                    return false;
-                }
-                let lo = raw_lo.clamp(0, sz_i - 1) as usize;
-                let hi = raw_hi.clamp(0, sz_i - 1) as usize;
-                if use_sup_cols {
-                    if (self.support_z_cols[col] & z_range_mask_u128(lo, hi)) != 0 {
-                        return true;
-                    }
-                } else {
-                    for iz in lo..=hi {
-                        let lin = iz * plane + col;
-                        if (self.support_bits[lin >> 3] & (1u8 << (lin & 7))) != 0 {
-                            return true;
-                        }
-                    }
-                }
-                if has_meas {
-                    for iz in lo..=hi {
-                        if ScanGrid::measured_linear(self.bits.measured, iz * plane + col) {
-                            return true;
-                        }
-                    }
-                }
-                false
-            };
-
-            for &(ix_u, iy_u, col, wheel_ref_z, center_hit, recovered_cell) in
-                drop_cols.iter().flatten()
-            {
-                let mut under_air_obs = 0u8;
-                for &(_ocol, z_w, uair2) in obs_cols.iter().flatten() {
-                    if uair2 && (z_w - wheel_ref_z).abs() <= d.slab_tol {
-                        under_air_obs += 1;
-                    }
-                }
-                let wheel_under_slab_air = under_air_obs >= 2;
-                let recovered_hit = recovered_cell
-                    .filter(|c| (c.flags & SUP_VALID) != 0 && c.raw_iz < sz_u as u8)
-                    .map(|c| aabb_min_z + (c.raw_iz as f64 + 0.5) * res);
-
-                let (pierced_drop, deep_drop_air) = if wheel_under_slab_air {
-                    let hit_kf = if let Some((rc, _hz)) = recovered_cell.zip(recovered_hit).filter(
-                        |&(_, hz)| (hz - wheel_ref_z).abs() <= profile.max_step_height_m,
-                    ) {
-                        (cache.kf_z_cols[col] & (1u128 << (rc.raw_iz as usize))) != 0
+                    let cz = aabb_min_z + (iz as f64 + 0.5) * res;
+                    let err = (cz - wheel_ref_z).abs();
+                    let target = if (cell.flags & SUP_RAW_CENTER) != 0 {
+                        &mut best_raw
                     } else {
-                        kf_count(col, wheel_ref_z - 0.06, wheel_ref_z) > 0
+                        &mut best_rec
                     };
-                    (hit_kf, usize::from(hit_kf) * 2)
-                } else if let Some(hz) = center_hit {
-                    let cnt = kf_count(col, hz - d.max_dz_m - 0.15, hz - d.sub_check_off);
-                    (cnt >= 2, cnt)
-                } else {
-                    let check_hi = match recovered_hit {
-                        Some(hz) if hz < wheel_ref_z => {
-                            (hz - d.sub_check_off).min(wheel_ref_z - d.drop_tol)
+                    let replace = match *target {
+                        None => true,
+                        Some((_, prev_z, prev_err)) => {
+                            if (err - prev_err).abs() <= 1e-9 {
+                                if prefer_up { cz > prev_z } else { cz < prev_z }
+                            } else {
+                                err < prev_err
+                            }
                         }
-                        _ => wheel_ref_z - d.drop_tol,
                     };
-                    let cnt = kf_count(col, wheel_ref_z - d.max_dz_m - 0.15, check_hi);
-                    (cnt > 0, cnt)
+                    if replace {
+                        *target = Some((cell, cz, err));
+                    }
                 };
-
-                if pierced_drop {
-                    confirmed_drop_count += 1;
-                    let col_sup_bits = |c: usize| -> u128 {
-                        if use_sup_cols {
-                            self.support_z_cols[c]
-                        } else {
-                            let mut m = 0u128;
-                            let p0 = cache.primary[c];
-                            if (p0.flags & (SUP_VALID | SUP_RAW_CENTER))
-                                == (SUP_VALID | SUP_RAW_CENTER)
-                                && (p0.raw_iz as usize) < sz_u
-                            {
-                                m |= 1u128 << (p0.raw_iz as usize);
-                            }
-                            if (p0.flags & SUP_MULTI_LAYER) != 0 {
-                                for &e in cache.extra_slice(c) {
-                                    if (e.flags & (SUP_VALID | SUP_RAW_CENTER))
-                                        == (SUP_VALID | SUP_RAW_CENTER)
-                                        && (e.raw_iz as usize) < sz_u
-                                    {
-                                        m |= 1u128 << (e.raw_iz as usize);
-                                    }
-                                }
-                            }
-                            m
-                        }
-                    };
-                    let ref_iz = ((wheel_ref_z - aabb_min_z) * inv_res - 0.5)
-                        .round()
-                        .clamp(0.0, (sz_u - 1) as f64) as usize;
-                    let smask = z_range_mask_u128(
-                        ref_iz.saturating_sub(step_cells),
-                        (ref_iz + step_cells).min(sz_u - 1),
-                    );
-                    let sparse_pinhole = !wheel_under_slab_air
-                        && recovered_hit
-                            .is_some_and(|hz| (hz - wheel_ref_z).abs() <= profile.max_step_height_m)
-                        && is_enclosed_pinhole_cols(
-                            col_sup_bits,
-                            sx_u,
-                            sy_u,
-                            ix_u,
-                            iy_u,
-                            ref_iz,
-                            smask,
-                            step_cells,
-                        );
-                    if !sparse_pinhole {
-                        if wheel_under_slab_air || center_hit.is_some() {
-                            return SupportQueryFast::Blocked;
-                        }
-                        if col_has_lower(
-                            col,
-                            wheel_ref_z - d.max_dz_m - 0.60,
-                            wheel_ref_z - 0.35,
-                        ) {
-                            return SupportQueryFast::Blocked;
-                        }
-                        // Wide hole with zero 3x3 support neighbors and >= 4 deep known_free
-                        // voxels below drop_tol is a confirmed cliff/chasm, not a grazing ray.
-                        if recovered_hit.is_none() && deep_drop_air >= 4 {
-                            return SupportQueryFast::Blocked;
-                        }
-                        let Some(iz_top) = has_ground_across_gap_cols(
-                            col_sup_bits,
-                            sx_u,
-                            sy_u,
-                            ix_u,
-                            iy_u,
-                            ref_iz,
-                            smask,
-                            step_cells,
-                            max_gap_cells,
-                        ) else {
-                            return SupportQueryFast::Blocked;
-                        };
-                        if recovered_hit.is_none() && deep_drop_air >= 2 {
-                            let iz_bot_r = g.axes[2].index(wheel_ref_z - d.drop_tol);
-                            if iz_bot_r >= 0 && (iz_bot_r as usize) <= iz_top {
-                                let shaft_mask = z_range_mask_u128(iz_bot_r as usize, iz_top);
-                                if (cache.kf_z_cols[col] & shaft_mask) == shaft_mask {
-                                    return SupportQueryFast::Blocked;
-                                }
-                            }
-                        }
-                        let recovered_ok = recovered_cell.zip(recovered_hit).is_some_and(
-                            |(rc, hz)| {
-                                (hz - wheel_ref_z).abs() <= profile.max_step_height_m
-                                    && (rc.flags & SUP_AGREE2) != 0
-                                    && deep_drop_air <= 5
-                            },
-                        );
-                        if !recovered_ok {
-                            sparse_gap_unobs = true;
+                if (p.flags & SUP_VALID) != 0 {
+                    consider(p);
+                }
+                if (p.flags & SUP_MULTI_LAYER) != 0 {
+                    for &extra in cache.extra_slice(col) {
+                        consider(extra);
+                    }
+                }
+                let ch = best_raw.map(|(_, z, _)| z);
+                let dropped = ch.is_none_or(|hz| hz < wheel_ref_z - d.drop_tol);
+                let mut chosen = best_raw.map(|(c, z, _)| (c, z));
+                if ch.is_none_or(|hz| hz < wheel_ref_z - 0.12) {
+                    if let Some((rc, rz, rerr)) = best_rec {
+                        let better = best_raw.is_none_or(|(_, _, cerr)| rerr < cerr);
+                        if better && (dropped || (rc.flags & SUP_AGREE2) != 0) {
+                            chosen = Some((rc, rz));
                         }
                     }
                 }
-            }
-            if sparse_gap_unobs {
-                return SupportQueryFast::Unobserved;
-            }
-        }
-
-        let pair_avg = |a: Option<f64>, b: Option<f64>| match (a, b) {
-            (Some(x), Some(y)) => Some(0.5 * (x + y)),
-            (Some(x), None) | (None, Some(x)) => Some(x),
-            (None, None) => None,
-        };
-
-        if observed < 3 {
-            let dist_sq = (xy[0] - g.robot_pos[0]).powi(2) + (xy[1] - g.robot_pos[1]).powi(2);
-            let z_l = pair_avg(wz_arr[0], wz_arr[2]);
-            let z_r_side = pair_avg(wz_arr[1], wz_arr[3]);
-            let both_sides_level = match (z_l, z_r_side) {
-                (Some(zl), Some(zr)) => (zl - zr).abs() <= profile.max_step_height_m,
-                _ => false,
-            };
-            let reach_sq = if confirmed_drop_count == 0 && both_sides_level {
-                1.50 * 1.50
+                let fx = g.axes[0].cell_coord(wx);
+                let fy = g.axes[1].cell_coord(wy);
+                let smooth = chosen.map(|(cell, _)| {
+                    Self::eval_cache_cell_z_uv(
+                        cell,
+                        wheel_ref_z,
+                        fx,
+                        fy,
+                        ix_u,
+                        iy_u,
+                        aabb_min_z,
+                        res,
+                        d.res_div_64,
+                    )
+                });
+                (ch, chosen.map(|(_, z)| z), smooth)
             } else {
-                0.85 * 0.85
-            };
-            let near_startup =
-                (observed >= 2 && z_l.is_some() && z_r_side.is_some() && dist_sq <= reach_sq)
-                    || (observed >= 1 && dist_sq <= 0.18 * 0.18);
-            if near_startup {
-                let z_f = pair_avg(wz_arr[0], wz_arr[1]);
-                let z_r = pair_avg(wz_arr[2], wz_arr[3]);
-                let (mean_floor, tan_p, use_hint) = match (z_f, z_r) {
-                    (Some(zf), Some(zr)) => (0.5 * (zf + zr), (zf - zr) / (2.0 * wb_xy), false),
-                    (None, Some(zr)) => (zr + wb_xy * tan_hint, tan_hint, true),
-                    (Some(zf), None) => (zf - wb_xy * tan_hint, tan_hint, true),
-                    (None, None) => return SupportQueryFast::Unobserved,
-                };
-                let tan_r = match (z_l, z_r_side) {
-                    (Some(zl), Some(zr)) => (zl - zr) / (2.0 * d.tr),
-                    _ => 0.0,
-                };
-                if tan_p.abs() > max_tan_pitch || tan_r.abs() > d.max_tan_roll {
-                    return SupportQueryFast::Blocked;
-                }
-                let (pitch, pitch_sin, pitch_cos) = if use_hint {
-                    (fast_atan(tan_p), sp_hint, cp_hint)
-                } else {
-                    tan_to_angle_sin_cos(tan_p)
-                };
-                let (roll, roll_sin, roll_cos) = tan_to_angle_sin_cos(tan_r);
-                return SupportQueryFast::Supported(SupportPoseFast {
-                    pose: SupportPose3d {
-                        base_z: (mean_floor + profile.support_height_m)
-                            - g.grid_from_planning_translation[2],
-                        pitch,
-                        roll,
-                        wheels_observed: observed,
-                    },
-                    pitch_sin,
-                    pitch_cos,
-                    roll_sin,
-                    roll_cos,
-                });
-            }
-            return SupportQueryFast::Unobserved;
-        }
-
-        let (z_fl, z_fr, z_rl, z_rr) = if observed == 4 {
-            (
-                wz_arr[0].unwrap(),
-                wz_arr[1].unwrap(),
-                wz_arr[2].unwrap(),
-                wz_arr[3].unwrap(),
-            )
-        } else {
-            let (lo3, hi3) = wz_arr
-                .iter()
-                .flatten()
-                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &z| {
-                    (lo.min(z), hi.max(z))
-                });
-            let infer3 = |a: f64, b: f64, c: f64| (a + b - c).clamp(lo3, hi3);
-            (
-                wz_arr[0].unwrap_or_else(|| {
-                    infer3(wz_arr[1].unwrap(), wz_arr[2].unwrap(), wz_arr[3].unwrap())
-                }),
-                wz_arr[1].unwrap_or_else(|| {
-                    infer3(wz_arr[0].unwrap(), wz_arr[3].unwrap(), wz_arr[2].unwrap())
-                }),
-                wz_arr[2].unwrap_or_else(|| {
-                    infer3(wz_arr[0].unwrap(), wz_arr[3].unwrap(), wz_arr[1].unwrap())
-                }),
-                wz_arr[3].unwrap_or_else(|| {
-                    infer3(wz_arr[1].unwrap(), wz_arr[2].unwrap(), wz_arr[0].unwrap())
-                }),
-            )
-        };
-        Self::finish_4wheel_fast(
-            cache,
-            g,
-            profile,
-            d,
-            grid_pt,
-            cyaw,
-            syaw,
-            wb_xy,
-            inv_2wb_xy,
-            max_tan_pitch,
-            iz_lo,
-            iz_hi,
-            z_fl,
-            z_fr,
-            z_rl,
-            z_rr,
-            observed,
-        )
-    }
-
-    fn query_4wheel_support_pitched_exact(
-        &self,
-        xy: [f64; 2],
-        yaw: f64,
-        ref_base_z: f64,
-        ref_pitch: f64,
-    ) -> SupportQuery {
-        let (Some(profile), Some(d)) = (self.grid.body_profile, self.grid.body_derived) else {
-            return SupportQuery::Blocked;
-        };
-        if !self.has_surface_layers()
-            || !self.grid.valid
-            || !xy[0].is_finite()
-            || !xy[1].is_finite()
-            || !yaw.is_finite()
-            || !ref_base_z.is_finite()
-        {
-            return SupportQuery::Blocked;
-        }
-        let g = self.grid;
-        let res = d.res;
-        let sx = g.size_x as isize;
-        let sy = g.size_y as isize;
-        let sz = g.size_z as isize;
-        if sx <= 0 || sy <= 0 || sz <= 0 {
-            return SupportQuery::Blocked;
-        }
-        let sx_u = sx as usize;
-        let plane = sx_u * (sy as usize);
-        let grid_pt = g.to_grid_point([xy[0], xy[1], ref_base_z]);
-        let gyaw = yaw + g.grid_from_planning_yaw;
-        let (syaw, cyaw) = gyaw.sin_cos();
-        let wb = d.wb;
-        let tr = d.tr;
-        let max_roll_rad = d.max_roll_rad;
-        let pitch_hint = if ref_pitch.is_finite() {
-            ref_pitch.clamp(-profile.max_climb_pitch_rad, profile.max_climb_pitch_rad)
-        } else {
-            0.0
-        };
-        let (tan_hint, wb_xy, max_tan_pitch) = if pitch_hint == 0.0 {
-            (0.0, wb, d.max_tan_pitch)
-        } else {
-            let (sp_h, cp_h) = pitch_hint.sin_cos();
-            let wxy = wb * cp_h.clamp(0.78, 1.0);
-            (sp_h / cp_h, wxy, d.max_tan_pitch_for_wb(wxy))
-        };
-        let ref_floor_z = grid_pt[2] - profile.support_height_m;
-        let max_dz = d.max_dz_m;
-        let iz_lo = g.axes[2].index(ref_floor_z - max_dz).clamp(0, sz as i64 - 1) as usize;
-        let iz_hi = g.axes[2].index(ref_floor_z + max_dz).clamp(0, sz as i64 - 1) as usize;
-        let has_kf = self.known_free_bits.len() * 8 >= g.cell_count;
-
-        let offsets = [(wb_xy, tr), (wb_xy, -tr), (-wb_xy, tr), (-wb_xy, -tr)];
-        let mut wz_arr = [None::<f64>; 4];
-        let mut observed = 0u8;
-
-        let use_sup_cols = (sz as usize) <= 128 && self.support_z_cols.len() >= plane;
-        let range_mask = if use_sup_cols {
-            z_range_mask_u128(iz_lo, iz_hi)
-        } else {
-            0
-        };
-        let best_in_col = |ix: usize, iy: usize, target_z: f64| -> Option<f64> {
-            let col = iy * sx_u + ix;
-            if use_sup_cols {
-                let bits_in_range = self.support_z_cols[col] & range_mask;
-                if bits_in_range == 0 {
-                    return None;
-                }
-                // Keep exact IEEE-754 division parity with the raw Z-major bitmap path.
-                let f_iz = (target_z - g.aabb_min[2]) / res - 0.5;
-                let iz_c = (f_iz.round() as isize).clamp(iz_lo as isize, iz_hi as isize) as usize;
-                if (bits_in_range & (1u128 << iz_c)) != 0 {
-                    return Some(g.aabb_min[2] + (iz_c as f64 + 0.5) * res);
-                }
-                let up_mask = if iz_c < 127 {
-                    bits_in_range & (u128::MAX << (iz_c + 1))
-                } else {
-                    0
-                };
-                let dn_mask = if iz_c > 0 {
-                    bits_in_range & (u128::MAX >> (128 - iz_c))
-                } else {
-                    0
-                };
-                let up_iz = (up_mask != 0).then(|| up_mask.trailing_zeros() as usize);
-                let dn_iz = (dn_mask != 0).then(|| 127 - dn_mask.leading_zeros() as usize);
-                let chosen = match (up_iz, dn_iz) {
-                    (Some(u), Some(d)) => {
-                        let du = u - iz_c;
-                        let dd = iz_c - d;
-                        if du < dd {
-                            u
-                        } else if dd < du {
-                            d
-                        } else if f_iz >= iz_c as f64 {
-                            u
-                        } else {
-                            d
-                        }
-                    }
-                    (Some(u), None) => u,
-                    (None, Some(d)) => d,
-                    (None, None) => return None,
-                };
-                return Some(g.aabb_min[2] + (chosen as f64 + 0.5) * res);
-            }
-            let f_iz = (target_z - g.aabb_min[2]) / res - 0.5;
-            let iz_c = (f_iz.round() as isize).clamp(iz_lo as isize, iz_hi as isize) as usize;
-            let check_iz = |iz: usize| -> Option<f64> {
-                let lin = iz * plane + col;
-                if (self.support_bits[lin >> 3] & (1u8 << (lin & 7))) != 0 {
-                    Some(g.aabb_min[2] + (iz as f64 + 0.5) * res)
-                } else {
-                    None
-                }
-            };
-            if let Some(z_w) = check_iz(iz_c) {
-                return Some(z_w);
-            }
-            let prefer_up = f_iz >= iz_c as f64;
-            let max_step = (iz_c - iz_lo).max(iz_hi - iz_c);
-            for step in 1..=max_step {
-                let up = (iz_c + step <= iz_hi).then_some(iz_c + step);
-                let down = (step <= iz_c - iz_lo).then(|| iz_c - step);
-                let (a, b) = if prefer_up { (up, down) } else { (down, up) };
-                if let Some(z_w) = a.and_then(check_iz).or_else(|| b.and_then(check_iz)) {
-                    return Some(z_w);
-                }
-            }
-            None
-        };
-
-        let mut obs_cols: [Option<(usize, f64)>; 4] = [None; 4];
-        let mut drop_cols: [Option<(usize, usize, usize, f64, Option<f64>, Option<f64>, u8)>; 4] =
-            [None; 4];
-        let mut drop_count = 0u8;
-        let mut confirmed_drop_count = 0u8;
-        let drop_tol = d.drop_tol;
-        let compat_dz = d.compat_dz;
-        let smooth_wheel_z =
-            |wx: f64, wy: f64, ix_u: usize, iy_u: usize, anchor_z: f64, wheel_ref_z: f64| -> f64 {
-                let mut ref_z = anchor_z;
-                if anchor_z > wheel_ref_z + 0.5 * res {
-                    let mut n_ref = 0u8;
-                    let mut n_high = 0u8;
+                let ch = best_in_col(ix_u, iy_u, wheel_ref_z);
+                let dropped = ch.is_none_or(|hz| hz < wheel_ref_z - d.drop_tol);
+                let mut hit = ch;
+                if hit.is_none_or(|hz| hz < wheel_ref_z - 0.12) {
+                    let mut best_nb: Option<f64> = None;
+                    let mut nb_vals = [f64::NAN; 8];
+                    let mut nb_len = 0usize;
                     for dy in -1_isize..=1 {
                         let ny = iy_u as isize + dy;
-                        if ny < 0 || ny >= sy {
+                        if ny < 0 || ny >= sy_u as isize {
                             continue;
                         }
                         for dx in -1_isize..=1 {
+                            if dx == 0 && dy == 0 {
+                                continue;
+                            }
                             let nx = ix_u as isize + dx;
-                            if nx < 0 || nx >= sx {
+                            if nx < 0 || nx >= sx_u as isize {
                                 continue;
                             }
                             if let Some(hz) = best_in_col(nx as usize, ny as usize, wheel_ref_z) {
-                                if (hz - wheel_ref_z).abs() <= 0.5 * res + 1e-4 {
-                                    n_ref += 1;
-                                } else if (hz - anchor_z).abs() <= 0.5 * res + 1e-4 {
-                                    n_high += 1;
+                                nb_vals[nb_len] = hz;
+                                nb_len += 1;
+                                if best_nb.is_none_or(|prev| {
+                                    (hz - wheel_ref_z).abs() < (prev - wheel_ref_z).abs()
+                                }) {
+                                    best_nb = Some(hz);
                                 }
                             }
                         }
                     }
-                    // Suppress isolated 1-2 cell upward noise bumps surrounded by flat ground.
-                    if n_ref >= 5 && n_high <= 2 {
-                        ref_z = wheel_ref_z;
-                    }
-                }
-                let mut w_sum = 0.0_f64;
-                let mut wz_sum = 0.0_f64;
-                for dy in -1_isize..=1 {
-                    let ny = iy_u as isize + dy;
-                    if ny < 0 || ny >= sy {
-                        continue;
-                    }
-                    let cy = g.aabb_min[1] + (ny as f64 + 0.5) * res;
-                    let uy = (cy - wy) * d.inv_res;
-                    for dx in -1_isize..=1 {
-                        let nx = ix_u as isize + dx;
-                        if nx < 0 || nx >= sx {
-                            continue;
-                        }
-                        if let Some(hz) = best_in_col(nx as usize, ny as usize, ref_z) {
-                            if (hz - ref_z).abs() <= compat_dz {
-                                let cx = g.aabb_min[0] + (nx as f64 + 0.5) * res;
-                                let ux = (cx - wx) * d.inv_res;
-                                let w = 1.0 / (0.65 + ux * ux + uy * uy);
-                                w_sum += w;
-                                wz_sum += w * hz;
+                    if let Some(nb_z) = best_nb {
+                        if hit.is_none_or(|prev| {
+                            (nb_z - wheel_ref_z).abs() < (prev - wheel_ref_z).abs()
+                        }) {
+                            let agree = nb_vals[..nb_len]
+                                .iter()
+                                .filter(|&&v| (v - nb_z).abs() <= 0.5 * res + 1e-4)
+                                .count();
+                            if dropped || agree >= 2 {
+                                hit = Some(nb_z);
                             }
                         }
                     }
                 }
-                if w_sum > 0.0 {
-                    wz_sum / w_sum
-                } else {
-                    anchor_z
-                }
+                let smooth = hit.map(|z_w| smooth_wheel_z(wx, wy, ix_u, iy_u, z_w, wheel_ref_z));
+                (ch, hit, smooth)
             };
-        for (wi, &(ox, oy)) in offsets.iter().enumerate() {
-            let wx = grid_pt[0] + ox * cyaw - oy * syaw;
-            let wy = grid_pt[1] + ox * syaw + oy * cyaw;
-            let ix0 = g.axes[0].index(wx);
-            let iy0 = g.axes[1].index(wy);
-            if ix0 < 0 || ix0 >= sx as i64 || iy0 < 0 || iy0 >= sy as i64 {
-                return SupportQuery::Blocked;
-            }
-            let (ix_u, iy_u) = (ix0 as usize, iy0 as usize);
-            let col = iy_u * sx_u + ix_u;
-            let wheel_ref_z = ref_floor_z + ox * tan_hint;
-            let center_hit = best_in_col(ix_u, iy_u, wheel_ref_z);
-            let center_dropped = center_hit.is_none_or(|hz| hz < wheel_ref_z - drop_tol);
-            let mut hit = center_hit;
-            let mut recovered_agree = 0u8;
-            // Fall back to 3x3 tire-patch recovery when the wheel center misses or drops DOWN
-            // (`hz < wheel_ref_z - 0.12`); never overwrite a valid uphill tread back down, and
-            // require >= 2 agreeing neighbors before overriding a non-dropped center hit so a
-            // single stray higher cell cannot snap a downhill road wheel upward.
-            if hit.is_none_or(|hz| hz < wheel_ref_z - 0.12) {
-                let mut best_nb: Option<f64> = None;
-                let mut nb_vals = [f64::NAN; 8];
-                let mut nb_len = 0usize;
-                for dy in -1_isize..=1 {
-                    let ny = iy0 as isize + dy;
-                    if ny < 0 || ny >= sy {
-                        continue;
-                    }
-                    for dx in -1_isize..=1 {
-                        if dx == 0 && dy == 0 {
-                            continue;
-                        }
-                        let nx = ix0 as isize + dx;
-                        if nx < 0 || nx >= sx {
-                            continue;
-                        }
-                        if let Some(hz) = best_in_col(nx as usize, ny as usize, wheel_ref_z) {
-                            nb_vals[nb_len] = hz;
-                            nb_len += 1;
-                            let closer = match best_nb {
-                                Some(prev) => (hz - wheel_ref_z).abs() < (prev - wheel_ref_z).abs(),
-                                None => true,
-                            };
-                            if closer {
-                                best_nb = Some(hz);
-                            }
-                        }
-                    }
-                }
-                if let Some(nb_z) = best_nb {
-                    let better_than_hit = match hit {
-                        Some(prev) => (nb_z - wheel_ref_z).abs() < (prev - wheel_ref_z).abs(),
-                        None => true,
-                    };
-                    if better_than_hit {
-                        let agree = nb_vals[..nb_len]
-                            .iter()
-                            .filter(|&&v| (v - nb_z).abs() <= 0.5 * res + 1e-4)
-                            .count();
-                        if center_dropped || agree >= 2 {
-                            hit = Some(nb_z);
-                            recovered_agree = agree as u8;
-                        }
-                    }
-                }
-            }
+
+            let center_dropped = center_hit.is_none_or(|hz| hz < wheel_ref_z - d.drop_tol);
             if center_dropped {
-                drop_cols[wi] =
-                    Some((ix_u, iy_u, col, wheel_ref_z, center_hit, hit, recovered_agree));
-                drop_count += 1;
-                if center_hit.is_some() {
-                    confirmed_drop_count += 1;
-                }
+                drop_cols[wi] = Some((col, wheel_ref_z, center_hit, chosen_raw));
+            } else if let Some(z_w) = center_hit {
+                obs_cols[wi] = Some((col, z_w, wheel_ref_z));
             }
-            if let Some(z_w) = hit {
-                wz_arr[wi] = Some(smooth_wheel_z(wx, wy, ix_u, iy_u, z_w, wheel_ref_z));
-                if !center_dropped {
-                    obs_cols[wi] = Some((col, z_w));
-                }
+            if let Some(z_sm) = chosen_smooth {
+                wz_arr[wi] = Some(z_sm);
                 observed += 1;
             }
         }
-        if has_kf && drop_count > 0 {
-            const CARD4: [(isize, isize); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
-            let is_enclosed_pinhole = |ix_u: usize, iy_u: usize, ref_z: f64| -> bool {
-                let tol = profile.max_step_height_m;
-                let mut z_min = f64::INFINITY;
-                let mut z_max = f64::NEG_INFINITY;
-                let mut card_dist = [0isize; 4];
-                for (ci, &(dx, dy)) in CARD4.iter().enumerate() {
-                    let mut found = None;
-                    for k in 1..=3_isize {
-                        let nx = ix_u as isize + dx * k;
-                        let ny = iy_u as isize + dy * k;
-                        if nx < 0 || nx >= sx || ny < 0 || ny >= sy {
-                            break;
-                        }
-                        if let Some(hz) = best_in_col(nx as usize, ny as usize, ref_z) {
-                            if (hz - ref_z).abs() <= tol {
-                                found = Some((hz, k));
-                                break;
-                            }
-                        }
-                    }
-                    let Some((hz, k)) = found else {
-                        return false;
-                    };
-                    card_dist[ci] = k;
-                    z_min = z_min.min(hz);
-                    z_max = z_max.max(hz);
+
+        // Strict drop-off verification: reject confirmed drop-off air or observed lower floors.
+        let has_kf = cache.map_or_else(
+            || self.known_free_bits.len().saturating_mul(8) >= g.cell_count,
+            |c| c.has_kf,
+        );
+        let has_meas = self.bits.measured.len().saturating_mul(8) >= g.cell_count;
+        let col_has_lower = |col: usize, z_lo: f64, z_hi: f64| -> bool {
+            let raw_lo = g.axes[2].index(z_lo);
+            let raw_hi = g.axes[2].index(z_hi);
+            if raw_hi < 0 || raw_lo >= sz_i || raw_lo > raw_hi {
+                return false;
+            }
+            let lo = raw_lo.clamp(0, sz_i - 1) as usize;
+            let hi = raw_hi.clamp(0, sz_i - 1) as usize;
+            if sz_u <= 128 && (!self.support_bits.is_empty() || use_sup_cols) {
+                if self.col_support_mask(col, plane, lo, hi) != 0 {
+                    return true;
                 }
-                let span_x = card_dist[0] + card_dist[1];
-                let span_y = card_dist[2] + card_dist[3];
-                let small_pinhole = (span_x <= 3 && span_y <= 3)
-                    || (span_x.min(span_y) <= 2 && span_x.max(span_y) <= 4);
-                if !small_pinhole || z_max - z_min > tol {
-                    return false;
-                }
-                let mut nb3 = 0u8;
-                for dy in -1_isize..=1 {
-                    let ny = iy_u as isize + dy;
-                    if ny < 0 || ny >= sy {
-                        continue;
-                    }
-                    for dx in -1_isize..=1 {
-                        if dx == 0 && dy == 0 {
-                            continue;
-                        }
-                        let nx = ix_u as isize + dx;
-                        if nx < 0 || nx >= sx {
-                            continue;
-                        }
-                        if best_in_col(nx as usize, ny as usize, ref_z)
-                            .is_some_and(|hz| (hz - ref_z).abs() <= tol)
-                        {
-                            nb3 += 1;
-                        }
-                    }
-                }
-                nb3 >= 5
-            };
-            // Check all 8 directions (4 cardinal + 4 diagonal opposite pairs) up to 0.80 m.
-            let max_gap_cells = ((0.80 * d.inv_res).ceil() as isize).clamp(4, 12);
-            let has_ground_across_gap = |ix_u: usize, iy_u: usize, ref_z: f64| -> Option<f64> {
-                let tol = profile.max_step_height_m;
-                let probe_dir = |dx: isize, dy: isize, max_k: isize| -> Option<(f64, isize)> {
-                    for k in 1..=max_k {
-                        let nx = ix_u as isize + dx * k;
-                        let ny = iy_u as isize + dy * k;
-                        if nx < 0 || nx >= sx || ny < 0 || ny >= sy {
-                            break;
-                        }
-                        if let Some(hz) = best_in_col(nx as usize, ny as usize, ref_z) {
-                            if (hz - ref_z).abs() <= tol {
-                                return Some((hz, k));
-                            }
-                        }
-                    }
-                    None
-                };
-                const AXES4: [(isize, isize); 4] = [(1, 0), (0, 1), (1, 1), (1, -1)];
-                for &(dx, dy) in &AXES4 {
-                    let max_k = if dx != 0 && dy != 0 {
-                        ((max_gap_cells * 7 + 5) / 10).max(3)
-                    } else {
-                        max_gap_cells
-                    };
-                    if let (Some((za, ka)), Some((zb, kb))) =
-                        (probe_dir(-dx, -dy, max_k), probe_dir(dx, dy, max_k))
-                    {
-                        if ka + kb <= max_k + 2 && (za - zb).abs() <= tol {
-                            return Some(za.min(zb));
-                        }
-                    }
-                }
-                None
-            };
-            let col_has_lower_surface = |col: usize, z_lo: f64, z_hi: f64| -> bool {
-                let raw_lo = g.axes[2].index(z_lo);
-                let raw_hi = g.axes[2].index(z_hi);
-                if raw_hi < 0 || raw_lo >= sz as i64 || raw_lo > raw_hi {
-                    return false;
-                }
-                let lo = raw_lo.clamp(0, sz as i64 - 1) as usize;
-                let hi = raw_hi.clamp(0, sz as i64 - 1) as usize;
-                if use_sup_cols {
-                    if (self.support_z_cols[col] & z_range_mask_u128(lo, hi)) != 0 {
+            } else if !self.support_bits.is_empty() {
+                for iz in lo..=hi {
+                    let lin = iz * plane + col;
+                    if (self.support_bits[lin >> 3] & (1u8 << (lin & 7))) != 0 {
                         return true;
                     }
-                } else {
-                    for iz in lo..=hi {
-                        let lin = iz * plane + col;
-                        if (self.support_bits[lin >> 3] & (1u8 << (lin & 7))) != 0 {
-                            return true;
+                }
+            }
+            if has_meas {
+                for iz in lo..=hi {
+                    if ScanGrid::measured_linear(self.bits.measured, iz * plane + col) {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+        let slab_tol = (res * 1.5).max(0.12);
+        for &(col, wheel_ref_z, center_hit, recovered_hit) in drop_cols.iter().flatten() {
+            let on_elevated_slab = has_kf
+                && obs_cols
+                    .iter()
+                    .flatten()
+                    .filter(|&&(ocol, z_w, obs_ref_z)| {
+                        (z_w - obs_ref_z).abs() <= slab_tol
+                            && self.col_known_free_count(
+                                ocol,
+                                z_w - d.max_dz_m - 0.15,
+                                z_w - d.drop_tol,
+                            ) >= 2
+                    })
+                    .count()
+                    >= 2;
+
+            if let Some(hz) = recovered_hit {
+                if has_kf {
+                    if on_elevated_slab {
+                        // On a multi-floor elevated slab over room air, block iff air pierces
+                        // the slab plane itself.
+                        if self.col_has_known_free(col, hz - 0.45 * res, hz + 0.45 * res) {
+                            return SupportQueryFast::Blocked;
                         }
-                    }
-                }
-                if self.bits.measured.len().saturating_mul(8) >= g.cell_count {
-                    for iz in lo..=hi {
-                        if ScanGrid::measured_linear(self.bits.measured, iz * plane + col) {
-                            return true;
+                    } else if let Some(cz) = center_hit {
+                        // Verified center support (e.g. descending stair tread): block only on
+                        // confirmed void strictly below `cz`.
+                        if self.col_known_free_count(col, cz - d.max_dz_m - 0.15, cz - slab_tol) >= 2
+                        {
+                            return SupportQueryFast::Blocked;
                         }
-                    }
-                }
-                false
-            };
-            let slab_tol = d.slab_tol;
-            let sub_check_off = d.sub_check_off;
-            let mut sparse_gap_unobs = false;
-            for &(ix_u, iy_u, col, wheel_ref_z, center_hit, recovered_hit, recovered_agree) in
-                drop_cols.iter().flatten()
-            {
-                let mut under_air_obs = 0u8;
-                for &(ocol, z_w) in obs_cols.iter().flatten() {
-                    if (z_w - wheel_ref_z).abs() <= slab_tol
-                        && self.col_known_free_count(ocol, z_w - max_dz - 0.15, z_w - drop_tol) >= 2
-                    {
-                        under_air_obs += 1;
-                    }
-                }
-                let wheel_under_slab_air = under_air_obs >= 2;
-                let (pierced_drop, deep_drop_air) = if wheel_under_slab_air {
-                    // Check whether known_free pierces the recovered slab plane itself (excluding
-                    // room air strictly underneath `z < hz - 0.5*res` and above `z > hz + 0.5*res`).
-                    let hit_kf = if let Some(hz) = recovered_hit
-                        .filter(|&hz| (hz - wheel_ref_z).abs() <= profile.max_step_height_m)
-                    {
-                        self.col_has_known_free(col, hz - 0.45 * res, hz + 0.45 * res)
                     } else {
-                        self.col_has_known_free(col, wheel_ref_z - 0.06, wheel_ref_z)
-                    };
-                    (hit_kf, usize::from(hit_kf) * 2)
-                } else if let Some(hz) = center_hit {
-                    // Column already has verified walkable support at `hz`; require confirmed
-                    // multi-cell void strictly below `hz` rather than 1 grazing cell at `hz - 1`.
-                    let cnt = self.col_known_free_count(col, hz - max_dz - 0.15, hz - sub_check_off);
-                    (cnt >= 2, cnt)
-                } else {
-                    // On gently downhill sparse roads, check below recovered road height `hz`
-                    // so sky air above `hz` never reads as a sub-floor cliff.
-                    let check_hi = match recovered_hit {
-                        Some(hz) if hz < wheel_ref_z => {
-                            (hz - sub_check_off).min(wheel_ref_z - drop_tol)
-                        }
-                        _ => wheel_ref_z - drop_tol,
-                    };
-                    let cnt = self.col_known_free_count(col, wheel_ref_z - max_dz - 0.15, check_hi);
-                    (cnt > 0, cnt)
-                };
-                if pierced_drop {
-                    confirmed_drop_count += 1;
-                    let sparse_pinhole = !wheel_under_slab_air
-                        && recovered_hit
-                            .is_some_and(|hz| (hz - wheel_ref_z).abs() <= profile.max_step_height_m)
-                        && is_enclosed_pinhole(ix_u, iy_u, wheel_ref_z);
-                    if !sparse_pinhole {
-                        if wheel_under_slab_air || center_hit.is_some() {
-                            return SupportQuery::Blocked;
-                        }
-                        if col_has_lower_surface(
-                            col,
-                            wheel_ref_z - max_dz - 0.60,
-                            wheel_ref_z - 0.35,
-                        ) {
-                            return SupportQuery::Blocked;
-                        }
-                        // Wide hole with zero 3x3 support neighbors and >= 4 deep known_free
-                        // voxels below drop_tol is a confirmed cliff/chasm, not a grazing ray.
-                        if recovered_hit.is_none() && deep_drop_air >= 4 {
-                            return SupportQuery::Blocked;
-                        }
-                        let Some(across_min_z) = has_ground_across_gap(ix_u, iy_u, wheel_ref_z)
-                        else {
-                            return SupportQuery::Blocked;
-                        };
-                        // Continuous vertical known_free shaft piercing straight through the floor
-                        // plane down into the deep drop zone in a wide (no 3x3 neighbor) hole
-                        // identifies a real open pit/stairwell drop rather than grazing outdoor rays.
-                        if recovered_hit.is_none() && deep_drop_air >= 2 {
-                            let iz_top_r = g.axes[2].index(across_min_z);
-                            let iz_bot_r = g.axes[2].index(wheel_ref_z - drop_tol);
-                            if iz_bot_r >= 0
-                                && iz_top_r >= iz_bot_r
-                                && iz_top_r < sz as i64
-                            {
-                                let shaft_len = (iz_top_r - iz_bot_r + 1) as usize;
-                                if self.col_known_free_count(
-                                    col,
-                                    wheel_ref_z - drop_tol,
-                                    across_min_z,
-                                ) >= shaft_len
-                                {
-                                    return SupportQuery::Blocked;
-                                }
-                            }
-                        }
-                        let recovered_ok = recovered_hit.is_some_and(|hz| {
-                            (hz - wheel_ref_z).abs() <= profile.max_step_height_m
-                        }) && recovered_agree >= 2
-                            && deep_drop_air <= 5;
-                        if !recovered_ok {
-                            sparse_gap_unobs = true;
+                        // 1-cell hole recovered from 3x3 patch on solid ground: block on any
+                        // downward drop-off air below the recovered floor.
+                        let check_hi = (hz - slab_tol).min(wheel_ref_z - d.drop_tol);
+                        if self.col_has_known_free(col, wheel_ref_z - d.max_dz_m - 0.15, check_hi) {
+                            return SupportQueryFast::Blocked;
                         }
                     }
                 }
-            }
-            if sparse_gap_unobs {
-                return SupportQuery::Unobserved;
-            }
-        }
-
-        let pair_avg = |a: Option<f64>, b: Option<f64>| match (a, b) {
-            (Some(x), Some(y)) => Some(0.5 * (x + y)),
-            (Some(x), None) | (None, Some(x)) => Some(x),
-            (None, None) => None,
-        };
-
-        if observed < 3 {
-            let dist_from_robot = (xy[0] - g.robot_pos[0]).hypot(xy[1] - g.robot_pos[1]);
-            let z_l = pair_avg(wz_arr[0], wz_arr[2]);
-            let z_r_side = pair_avg(wz_arr[1], wz_arr[3]);
-            let both_sides_level = match (z_l, z_r_side) {
-                (Some(zl), Some(zr)) => (zl - zr).abs() <= profile.max_step_height_m,
-                _ => false,
-            };
-            let two_wheel_reach = if confirmed_drop_count == 0 && both_sides_level {
-                1.50
             } else {
-                0.85
-            };
-            // Require both lateral sides for 2-wheel near-field support so a half-off side cliff
-            // beyond 0.18 m stays Unobserved while sparse outdoor horizons up to 1.50 m stay Supported.
-            let near_startup = (observed >= 2
-                && z_l.is_some()
-                && z_r_side.is_some()
-                && dist_from_robot <= two_wheel_reach)
-                || (observed >= 1 && dist_from_robot <= 0.18);
-            if near_startup {
-                let z_f = pair_avg(wz_arr[0], wz_arr[1]);
-                let z_r = pair_avg(wz_arr[2], wz_arr[3]);
-                let (mean_floor, pitch) = match (z_f, z_r) {
-                    (Some(zf), Some(zr)) => (0.5 * (zf + zr), ((zf - zr) / (2.0 * wb_xy)).atan()),
-                    (None, Some(zr)) => (zr + wb_xy * tan_hint, pitch_hint),
-                    (Some(zf), None) => (zf - wb_xy * tan_hint, pitch_hint),
-                    (None, None) => return SupportQuery::Unobserved,
-                };
-                let roll = match (z_l, z_r_side) {
-                    (Some(zl), Some(zr)) => ((zl - zr) / (2.0 * tr)).atan(),
-                    _ => 0.0,
-                };
-                if pitch.abs() > max_tan_pitch.atan() + 1e-12 || roll.abs() > max_roll_rad {
-                    return SupportQuery::Blocked;
-                }
-                return SupportQuery::Supported(SupportPose3d {
-                    base_z: (mean_floor + profile.support_height_m) - g.grid_from_planning_translation[2],
-                    pitch,
-                    roll,
-                    wheels_observed: observed,
-                });
-            }
-            return SupportQuery::Unobserved;
-        }
-
-        let (lo3, hi3) = wz_arr
-            .iter()
-            .flatten()
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &z| {
-                (lo.min(z), hi.max(z))
-            });
-        let infer3 = |a: f64, b: f64, c: f64| (a + b - c).clamp(lo3, hi3);
-        let z_fl = wz_arr[0].unwrap_or_else(|| infer3(wz_arr[1].unwrap(), wz_arr[2].unwrap(), wz_arr[3].unwrap()));
-        let z_fr = wz_arr[1].unwrap_or_else(|| infer3(wz_arr[0].unwrap(), wz_arr[3].unwrap(), wz_arr[2].unwrap()));
-        let z_rl = wz_arr[2].unwrap_or_else(|| infer3(wz_arr[0].unwrap(), wz_arr[3].unwrap(), wz_arr[1].unwrap()));
-        let z_rr = wz_arr[3].unwrap_or_else(|| infer3(wz_arr[1].unwrap(), wz_arr[2].unwrap(), wz_arr[0].unwrap()));
-        if (z_fl - z_fr).abs() > d.lat_lim || (z_rl - z_rr).abs() > d.lat_lim {
-            return SupportQuery::Blocked;
-        }
-
-        let z_front = 0.5 * (z_fl + z_fr);
-        let z_rear = 0.5 * (z_rl + z_rr);
-        let z_left = 0.5 * (z_fl + z_rl);
-        let z_right = 0.5 * (z_fr + z_rr);
-        let dz_long = z_front - z_rear;
-        let dz_lat = z_left - z_right;
-        let mut pitch = (dz_long / (2.0 * wb_xy)).atan();
-        let mut roll = (dz_lat / (2.0 * tr)).atan();
-        let probe_smooth = |ox: f64, oy: f64, ref_z: f64| -> Option<f64> {
-            let wx = grid_pt[0] + ox * cyaw - oy * syaw;
-            let wy = grid_pt[1] + ox * syaw + oy * cyaw;
-            let ix = g.axes[0].index(wx);
-            let iy = g.axes[1].index(wy);
-            if ix < 0 || ix >= sx as i64 || iy < 0 || iy >= sy as i64 {
-                return None;
-            }
-            let (ix_u, iy_u) = (ix as usize, iy as usize);
-            let hz = best_in_col(ix_u, iy_u, ref_z)?;
-            Some(smooth_wheel_z(wx, wy, ix_u, iy_u, hz, ref_z))
-        };
-        // Resolve narrow-track 1-voxel lateral terrace spikes via a wider planar baseline when
-        // ground continues smoothly outside both wheels (skip when already flat!).
-        if dz_lat.abs() > 0.05 * res && dz_lat.abs() <= 1.5 * res && 2.0 * tr < 0.55 {
-            let tr_wide = (tr + 2.5 * res).max(0.36);
-            if let (Some(zl_w), Some(zr_w)) = (
-                probe_smooth(0.0, tr_wide, z_left),
-                probe_smooth(0.0, -tr_wide, z_right),
-            ) {
-                let cont_tol = res + 1e-4;
-                if (zl_w - z_left).abs() <= cont_tol && (zr_w - z_right).abs() <= cont_tol {
-                    let roll_wide = ((zl_w - zr_w) / (2.0 * tr_wide)).atan();
-                    if roll_wide.abs() < roll.abs() {
-                        roll = roll_wide;
+                // Zero support in the entire 3x3 tire patch under this wheel.
+                if has_kf {
+                    let drop_air = if on_elevated_slab {
+                        self.col_has_known_free(col, wheel_ref_z - 0.06, wheel_ref_z + 0.45 * res)
+                    } else {
+                        self.col_has_known_free(
+                            col,
+                            wheel_ref_z - d.max_dz_m - 0.15,
+                            wheel_ref_z - d.drop_tol,
+                        )
+                    };
+                    if drop_air {
+                        return SupportQueryFast::Blocked;
                     }
                 }
-            }
-        }
-        // Resolve short-wheelbase quantization spikes on flat terraces or continuous ramps
-        // while keeping single step-to-landing chassis pitch exact.
-        if 2.0 * wb_xy < 0.65 && dz_long.abs() > 0.25 * res {
-            let wb_wide = (wb_xy + 2.5 * res).max(0.42);
-            let slope_est = (dz_long / (2.0 * wb_xy)).clamp(-1.0, 1.0);
-            if let (Some(zf_w), Some(zr_w)) = (
-                probe_smooth(wb_wide, 0.0, z_front + (wb_wide - wb_xy) * slope_est),
-                probe_smooth(-wb_wide, 0.0, z_rear - (wb_wide - wb_xy) * slope_est),
-            ) {
-                let pitch_wide = ((zf_w - zr_w) / (2.0 * wb_wide)).atan();
-                let flat_terrace = dz_long.abs() <= 1.25 * res
-                    && (zf_w - z_front).abs() <= res + 1e-4
-                    && (zr_w - z_rear).abs() <= res + 1e-4;
-                let sgn = dz_long.signum();
-                let continuous_slope = (zf_w - z_front) * sgn >= 0.4 * res
-                    && (z_rear - zr_w) * sgn >= 0.4 * res
-                    && pitch_wide * pitch > 0.0;
-                if (flat_terrace || continuous_slope) && pitch_wide.abs() < pitch.abs() {
-                    pitch = pitch_wide;
+                if !on_elevated_slab
+                    && col_has_lower(col, wheel_ref_z - d.max_dz_m - 0.60, wheel_ref_z - 0.35)
+                {
+                    return SupportQueryFast::Blocked;
                 }
             }
         }
-        if pitch.abs() > max_tan_pitch.atan() + 1e-12 || roll.abs() > max_roll_rad {
-            return SupportQuery::Blocked;
+
+        // Strict 4-wheel support requirement: never invent a 4th floating leg over a void
+        // or pass on 1-2 legs near startup.
+        if observed < 4 {
+            return SupportQueryFast::Unobserved;
         }
-        let mean_floor = 0.25 * (z_fl + z_fr + z_rl + z_rr);
-        SupportQuery::Supported(SupportPose3d {
-            base_z: mean_floor + profile.support_height_m - g.grid_from_planning_translation[2],
-            pitch,
-            roll,
-            wheels_observed: observed,
-        })
+        Self::finish_4wheel_fast(
+            g,
+            profile,
+            d,
+            inv_2wb_xy,
+            max_tan_pitch,
+            wz_arr[0].unwrap(),
+            wz_arr[1].unwrap(),
+            wz_arr[2].unwrap(),
+            wz_arr[3].unwrap(),
+        )
     }
 
     pub fn full_body_occupancy_3d(
@@ -4237,8 +2989,8 @@ impl<'a> ScanGridView<'a> {
     }
 
     /// Zero-trig fused single-pass lower+upper 3D OBB occupancy query with 4x4 `obs_block4_z`
-    /// coarse early-out (~10 ns in open space) and level-pose pure-bitmask fast path.
-    /// `cy`, `sy` are planning-frame `yaw.cos()`, `yaw.sin()`.
+    /// coarse early-out (~10 ns in open space), exact 15-axis SAT, and `NavTerrain` sub-voxel
+    /// `hit_bounds` refinement. `cy`, `sy` are planning-frame `yaw.cos()`, `yaw.sin()`.
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub fn full_body_occupancy_3d_sc(
@@ -4258,31 +3010,35 @@ impl<'a> ScanGridView<'a> {
                 && g.check_obstacle
                 && g.no_go_boxes.is_empty()
                 && sp == 0.0
+                && cp == 1.0
                 && sr == 0.0
+                && cr == 1.0
                 && base_pos[2].is_finite()
                 && cache.is_valid_for(g)
                 && cache.obs_block4_z.len() == cache.bx * cache.by
                 && self.has_surface_layers()
             {
-                let ax = d.union_hl * cy.abs() + d.union_hw * sy.abs() + d.half_occ_res;
-                let ay = d.union_hl * sy.abs() + d.union_hw * cy.abs() + d.half_occ_res;
+                let ax = d.union_hl * cy.abs() + d.union_hw * sy.abs();
+                let ay = d.union_hl * sy.abs() + d.union_hw * cy.abs();
                 let x_lo = base_pos[0] - ax;
                 let x_hi = base_pos[0] + ax;
                 let y_lo = base_pos[1] - ay;
                 let y_hi = base_pos[1] + ay;
+                let z_lo = base_pos[2] + d.union_z_min;
+                let z_hi = base_pos[2] + d.union_z_max;
                 if x_lo >= g.aabb_min[0]
                     && x_hi <= g.aabb_max[0]
                     && y_lo >= g.aabb_min[1]
                     && y_hi <= g.aabb_max[1]
+                    && z_lo >= g.aabb_min[2]
+                    && z_hi <= g.aabb_max[2]
                 {
-                    let ix0 = g.axes[0].index_clamped(x_lo, cache.sx - 1);
-                    let ix1 = g.axes[0].index_clamped(x_hi, cache.sx - 1);
-                    let iy0 = g.axes[1].index_clamped(y_lo, cache.sy - 1);
-                    let iy1 = g.axes[1].index_clamped(y_hi, cache.sy - 1);
-                    let iz0 = g.axes[2]
-                        .index_clamped(base_pos[2] + d.union_z_min - d.half_occ_res, cache.sz - 1);
-                    let iz1 = g.axes[2]
-                        .index_clamped(base_pos[2] + d.union_z_max + d.half_occ_res, cache.sz - 1);
+                    let ix0 = g.axes[0].index_clamped(x_lo - CONTACT_EPSILON, cache.sx - 1);
+                    let ix1 = g.axes[0].index_clamped(x_hi + CONTACT_EPSILON, cache.sx - 1);
+                    let iy0 = g.axes[1].index_clamped(y_lo - CONTACT_EPSILON, cache.sy - 1);
+                    let iy1 = g.axes[1].index_clamped(y_hi + CONTACT_EPSILON, cache.sy - 1);
+                    let iz0 = g.axes[2].index_clamped(z_lo - CONTACT_EPSILON, cache.sz - 1);
+                    let iz1 = g.axes[2].index_clamped(z_hi + CONTACT_EPSILON, cache.sz - 1);
                     let z_mask = z_range_mask_u128(iz0, iz1);
                     let bx0 = ix0 >> 2;
                     let bx1 = ix1 >> 2;
@@ -4403,11 +3159,6 @@ impl<'a> ScanGridView<'a> {
             return 0;
         }
 
-        let xy_pad = d.xy_pad;
-        let low_hx_lim = profile.lower_half_length_m + xy_pad;
-        let low_hy_lim = profile.lower_half_width_m + xy_pad;
-        let up_hx_lim = profile.upper_half_length_m + xy_pad;
-        let up_hy_lim = profile.upper_half_width_m + xy_pad;
         let cz_low = 0.5 * (low_bot + low_top);
         let hz_low = 0.5 * (low_top - low_bot);
         let cz_up = 0.5 * (up_bot + up_top);
@@ -4417,58 +3168,95 @@ impl<'a> ScanGridView<'a> {
         let ey = [-sp * sr * gcy - cr * gsy, -sp * sr * gsy + cr * gcy, cp * sr];
         let ez = [-sp * cr * gcy + sr * gsy, -sp * cr * gsy - sr * gcy, cp * cr];
 
-        // Compute bounds for lower and upper OBBs.
-        let box_bounds = |x_hl: f64, y_hw: f64, cz_b: f64, hz_b: f64| -> ([f64; 3], [f64; 3], bool) {
-            let cg = [
-                pos_g[0] + cz_b * ez[0],
-                pos_g[1] + cz_b * ez[1],
-                pos_g[2] + cz_b * ez[2],
-            ];
-            let ax = x_hl * ex[0].abs() + y_hw * ey[0].abs() + hz_b * ez[0].abs() + half_res;
-            let ay = x_hl * ex[1].abs() + y_hw * ey[1].abs() + hz_b * ez[1].abs() + half_res;
-            let az = x_hl * ex[2].abs() + y_hw * ey[2].abs() + hz_b * ez[2].abs() + half_res;
-            let oob = cg[0] - ax < g.aabb_min[0]
-                || cg[0] + ax > g.aabb_max[0]
-                || cg[1] - ay < g.aabb_min[1]
-                || cg[1] + ay > g.aabb_max[1];
-            ([cg[0] - ax, cg[1] - ay, cg[2] - az], [cg[0] + ax, cg[1] + ay, cg[2] + az], oob)
+        // Quadruped kinematics: `pos_g` is `base_link` (torso origin vertically above the
+        // 4 supporting feet at `pos_g - [0, 0, H]`). Keep the pitched upper torso anchored at
+        // `pos_g` (matching live SLAM odometry and preserving full vertical headroom), while
+        // centering the lower leg/ankle box vertically beneath `pos_g` (`[pos_g.x, pos_g.y,
+        // pos_g.z + cz_low]`) so steep stairs do not shove legs forward into the next riser
+        // or shift the torso backward away from real front obstacles.
+        let torso_g = pos_g;
+
+        let low_obb = Obb3d::new(
+            [pos_g[0], pos_g[1], pos_g[2] + cz_low],
+            [profile.lower_half_length_m, profile.lower_half_width_m, hz_low],
+            ex,
+            ey,
+            ez,
+        );
+        let up_obb = Obb3d::new(
+            [
+                torso_g[0] + cz_up * ez[0],
+                torso_g[1] + cz_up * ez[1],
+                torso_g[2] + cz_up * ez[2],
+            ],
+            [profile.upper_half_length_m, profile.upper_half_width_m, hz_up],
+            ex,
+            ey,
+            ez,
+        );
+        let is_oob = |lo: [f64; 3], hi: [f64; 3]| -> bool {
+            lo[0] < g.aabb_min[0]
+                || hi[0] > g.aabb_max[0]
+                || lo[1] < g.aabb_min[1]
+                || hi[1] > g.aabb_max[1]
+                || lo[2] < g.aabb_min[2]
+                || hi[2] > g.aabb_max[2]
         };
 
-        let (low_lo, low_hi, low_oob) = if has_low {
-            box_bounds(profile.lower_half_length_m, profile.lower_half_width_m, cz_low, hz_low)
-        } else {
-            ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3], false)
-        };
-        if low_oob {
-            return -1;
-        }
-        let (up_lo, up_hi, up_oob) = if has_up {
-            box_bounds(profile.upper_half_length_m, profile.upper_half_width_m, cz_up, hz_up)
-        } else {
-            ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3], false)
-        };
-
-        // Union AABB for fused check (if upper is OOB, check lower first and return -1 if clear).
-        let (u_lo, u_hi, check_up) = if up_oob {
-            (low_lo, low_hi, false)
-        } else if !has_low {
-            (up_lo, up_hi, true)
-        } else if !has_up {
-            (low_lo, low_hi, false)
-        } else {
-            (
+        let (low_lo, low_hi) = low_obb.bounds();
+        let (up_lo, up_hi) = up_obb.bounds();
+        let any_oob = (has_low && is_oob(low_lo, low_hi)) || (has_up && is_oob(up_lo, up_hi));
+        let (u_lo, u_hi) = match (has_low, has_up) {
+            (true, true) => (
                 [low_lo[0].min(up_lo[0]), low_lo[1].min(up_lo[1]), low_lo[2].min(up_lo[2])],
                 [low_hi[0].max(up_hi[0]), low_hi[1].max(up_hi[1]), low_hi[2].max(up_hi[2])],
-                true,
-            )
+            ),
+            (true, false) => (low_lo, low_hi),
+            (false, true) => (up_lo, up_hi),
+            (false, false) => return 0,
         };
+        let raw_ix0 = g.axes[0].index(u_lo[0] - CONTACT_EPSILON);
+        let raw_ix1 = g.axes[0].index(u_hi[0] + CONTACT_EPSILON);
+        let raw_iy0 = g.axes[1].index(u_lo[1] - CONTACT_EPSILON);
+        let raw_iy1 = g.axes[1].index(u_hi[1] + CONTACT_EPSILON);
+        let raw_iz0 = g.axes[2].index(u_lo[2] - CONTACT_EPSILON);
+        let raw_iz1 = g.axes[2].index(u_hi[2] + CONTACT_EPSILON);
+        if raw_ix1 < 0
+            || raw_ix0 >= g.size_x as i64
+            || raw_iy1 < 0
+            || raw_iy0 >= g.size_y as i64
+            || raw_iz1 < 0
+            || raw_iz0 >= g.size_z as i64
+        {
+            return -1;
+        }
+        let ix0 = raw_ix0.clamp(0, g.size_x as i64 - 1) as usize;
+        let ix1 = raw_ix1.clamp(0, g.size_x as i64 - 1) as usize;
+        let iy0 = raw_iy0.clamp(0, g.size_y as i64 - 1) as usize;
+        let iy1 = raw_iy1.clamp(0, g.size_y as i64 - 1) as usize;
+        let iz0 = raw_iz0.clamp(0, g.size_z as i64 - 1) as usize;
+        let iz1 = raw_iz1.clamp(0, g.size_z as i64 - 1) as usize;
 
-        let ix0 = g.axes[0].index(u_lo[0]).clamp(0, g.size_x as i64 - 1) as usize;
-        let ix1 = g.axes[0].index(u_hi[0]).clamp(0, g.size_x as i64 - 1) as usize;
-        let iy0 = g.axes[1].index(u_lo[1]).clamp(0, g.size_y as i64 - 1) as usize;
-        let iy1 = g.axes[1].index(u_hi[1]).clamp(0, g.size_y as i64 - 1) as usize;
-        let iz0 = g.axes[2].index(u_lo[2]).clamp(0, g.size_z as i64 - 1) as usize;
-        let iz1 = g.axes[2].index(u_hi[2]).clamp(0, g.size_z as i64 - 1) as usize;
+        let hit_bounds = g.hit_bounds.as_deref();
+        let hits_aabb = |c: [f64; 3], h: [f64; 3]| -> bool {
+            (has_low && low_obb.intersects_aabb(c, h))
+                || (has_up && up_obb.intersects_aabb(c, h))
+        };
+        let refine_voxel = |vc: [f64; 3]| -> bool {
+            let Some(hb) = hit_bounds else {
+                return true;
+            };
+            let cell = LtNavAabb {
+                center: LtNavVec3 { x: vc[0], y: vc[1], z: vc[2] },
+                half_size: LtNavVec3 { x: half_res, y: half_res, z: half_res },
+            };
+            !hb.hit_bounds_clear_by(&cell, |s| {
+                hits_aabb(
+                    [s.center.x, s.center.y, s.center.z],
+                    [s.half_size.x, s.half_size.y, s.half_size.z],
+                )
+            })
+        };
 
         let use_obs_cols = sz_u <= 128 && self.obstacle_z_cols.len() >= plane;
         if use_obs_cols {
@@ -4489,51 +3277,50 @@ impl<'a> ScanGridView<'a> {
                     }
                 }
                 if (any_obs & z_union_mask) == 0 {
-                    return if up_oob { -1 } else { 0 };
+                    return if any_oob { -1 } else { 0 };
                 }
             }
 
-            // Level-pose pure-bitmask fast path (zero inner Z loop!).
-            if sp.abs() <= 1e-12 && sr.abs() <= 1e-12 {
-                let exact_z_mask = |z_min: f64, z_max: f64, enabled: bool| -> u128 {
+            // Level-pose exact 5-axis SAT fast path (Z-bitmask + exact XY SAT + optional hit_bounds).
+            if sp.abs() <= 1e-12 && sr.abs() <= 1e-12 && cp > 0.0 && cr > 0.0 {
+                let z_mask_box = |obb: &Obb3d, enabled: bool| -> u128 {
                     if !enabled {
                         return 0;
                     }
-                    let cg_z = pos_g[2] + 0.5 * (z_min + z_max);
-                    let hz = 0.5 * (z_max - z_min) + 1e-9;
-                    let lo_f = (cg_z - hz - g.aabb_min[2]) * d.inv_res - 0.5;
-                    let hi_f = (cg_z + hz - g.aabb_min[2]) * d.inv_res - 0.5;
-                    let mut a = (lo_f.ceil() as isize).max(0);
-                    let mut b = (hi_f.floor() as isize).min(sz_u as isize - 1);
-                    // Tighten boundaries for 100% IEEE-754 parity with exact voxel-center test.
-                    if a > 0 && ((g.aabb_min[2] + ((a - 1) as f64 + 0.5) * res) - cg_z).abs() <= hz {
-                        a -= 1;
+                    let r_lo = g.axes[2].index(obb.center[2] - obb.half[2] - CONTACT_EPSILON);
+                    let r_hi = g.axes[2].index(obb.center[2] + obb.half[2] + CONTACT_EPSILON);
+                    if r_hi < 0 || r_lo >= sz_u as i64 || r_lo > r_hi {
+                        return 0;
                     }
-                    while a <= b && ((g.aabb_min[2] + (a as f64 + 0.5) * res) - cg_z).abs() > hz {
-                        a += 1;
+                    let lo = r_lo.clamp(0, sz_u as i64 - 1) as usize;
+                    let hi = r_hi.clamp(0, sz_u as i64 - 1) as usize;
+                    let mut mask = z_range_mask_u128(lo, hi);
+                    let lim = obb.half[2] + half_res + CONTACT_EPSILON;
+                    if ((g.aabb_min[2] + (lo as f64 + 0.5) * res) - obb.center[2]).abs() > lim {
+                        mask &= !(1u128 << lo);
                     }
-                    if b + 1 < sz_u as isize
-                        && ((g.aabb_min[2] + ((b + 1) as f64 + 0.5) * res) - cg_z).abs() <= hz
-                    {
-                        b += 1;
+                    if ((g.aabb_min[2] + (hi as f64 + 0.5) * res) - obb.center[2]).abs() > lim {
+                        mask &= !(1u128 << hi);
                     }
-                    while a <= b && ((g.aabb_min[2] + (b as f64 + 0.5) * res) - cg_z).abs() > hz {
-                        b -= 1;
-                    }
-                    if a <= b {
-                        z_range_mask_u128(a as usize, b as usize)
-                    } else {
-                        0
-                    }
+                    mask
                 };
-                let low_mask = exact_z_mask(low_bot, low_top, has_low);
-                let up_mask = exact_z_mask(up_bot, up_top, check_up);
+                let low_mask = z_mask_box(&low_obb, has_low);
+                let up_mask = z_mask_box(&up_obb, has_up);
                 let both_mask = low_mask | up_mask;
                 if both_mask == 0 {
-                    return if up_oob { -1 } else { 0 };
+                    return if any_oob { -1 } else { 0 };
                 }
-                let x_base = g.aabb_min[0] + 0.5 * res - pos_g[0];
-                let y_base = g.aabb_min[1] + 0.5 * res - pos_g[1];
+                let r_proj = half_res * (gcy.abs() + gsy.abs()) + CONTACT_EPSILON;
+                let low_hx = low_obb.half[0] + r_proj;
+                let low_hy = low_obb.half[1] + r_proj;
+                let low_wx = low_obb.world_ext[0] + half_res + CONTACT_EPSILON;
+                let low_wy = low_obb.world_ext[1] + half_res + CONTACT_EPSILON;
+                let up_hx = up_obb.half[0] + r_proj;
+                let up_hy = up_obb.half[1] + r_proj;
+                let up_wx = up_obb.world_ext[0] + half_res + CONTACT_EPSILON;
+                let up_wy = up_obb.world_ext[1] + half_res + CONTACT_EPSILON;
+                let x_base = g.aabb_min[0] + half_res - torso_g[0];
+                let y_base = g.aabb_min[1] + half_res - torso_g[1];
                 let obs_cols = self.obstacle_z_cols;
                 for iy in iy0..=iy1 {
                     let vy = y_base + (iy as f64) * res;
@@ -4554,35 +3341,45 @@ impl<'a> ScanGridView<'a> {
                             let vx = x_base + (ix as f64) * res;
                             let bx_abs = (vx * gcy + yx).abs();
                             let by_abs = (-vx * gsy + yy).abs();
-                            if ((col_bits & low_mask) != 0
-                                && bx_abs <= low_hx_lim
-                                && by_abs <= low_hy_lim)
-                                || ((col_bits & up_mask) != 0
-                                    && bx_abs <= up_hx_lim
-                                    && by_abs <= up_hy_lim)
-                            {
-                                return 1;
+                            let low_hit = (col_bits & low_mask) != 0
+                                && vx.abs() <= low_wx
+                                && vy.abs() <= low_wy
+                                && bx_abs <= low_hx
+                                && by_abs <= low_hy;
+                            let up_hit = (col_bits & up_mask) != 0
+                                && vx.abs() <= up_wx
+                                && vy.abs() <= up_wy
+                                && bx_abs <= up_hx
+                                && by_abs <= up_hy;
+                            if low_hit || up_hit {
+                                if hit_bounds.is_none() {
+                                    return 1;
+                                }
+                                let mut hit_bits = (if low_hit { col_bits & low_mask } else { 0 })
+                                    | (if up_hit { col_bits & up_mask } else { 0 });
+                                let cx = g.aabb_min[0] + (ix as f64 + 0.5) * res;
+                                let cy_v = g.aabb_min[1] + (iy as f64 + 0.5) * res;
+                                while hit_bits != 0 {
+                                    let iz = hit_bits.trailing_zeros() as usize;
+                                    hit_bits &= hit_bits - 1;
+                                    let cz = g.aabb_min[2] + (iz as f64 + 0.5) * res;
+                                    if refine_voxel([cx, cy_v, cz]) {
+                                        return 1;
+                                    }
+                                }
                             }
                         }
                         ix += 1;
                     }
                 }
-                return if up_oob { -1 } else { 0 };
+                return if any_oob { -1 } else { 0 };
             }
 
-            // Pitched/rolled fused single-pass lower + upper OBB using pos_g-relative orthonormal frame.
-            let x_base = g.aabb_min[0] + 0.5 * res - pos_g[0];
-            let y_base = g.aabb_min[1] + 0.5 * res - pos_g[1];
-            let z_base = g.aabb_min[2] + 0.5 * res - pos_g[2];
-            let max_hx = low_hx_lim.max(up_hx_lim);
-            let max_hy = low_hy_lim.max(up_hy_lim);
-            let hz_low_lim = hz_low + 1e-9;
-            let hz_up_lim = hz_up + 1e-9;
+            // Pitched/rolled exact 15-axis 3D OBB-vs-AABB SAT over column bitmasks.
             let obs_cols = self.obstacle_z_cols;
-
+            let hv = [half_res; 3];
             for iy in iy0..=iy1 {
-                let vy = y_base + (iy as f64) * res;
-                let (yx, yy, yz) = (vy * ex[1], vy * ey[1], vy * ez[1]);
+                let cy_v = g.aabb_min[1] + (iy as f64 + 0.5) * res;
                 let row_col = iy * sx;
                 let mut ix = ix0;
                 while ix <= ix1 {
@@ -4595,30 +3392,13 @@ impl<'a> ScanGridView<'a> {
                     }
                     let mut col_bits = obs_cols[row_col + ix] & z_union_mask;
                     if col_bits != 0 {
-                        let vx = x_base + (ix as f64) * res;
-                        let (vx_x, vx_y, vx_z) = (vx * ex[0], vx * ey[0], vx * ez[0]);
+                        let cx = g.aabb_min[0] + (ix as f64 + 0.5) * res;
                         while col_bits != 0 {
                             let iz = col_bits.trailing_zeros() as usize;
                             col_bits &= col_bits - 1;
-                            let vz = z_base + (iz as f64) * res;
-                            let bx_abs = (vx_x + (yx + vz * ex[2])).abs();
-                            if bx_abs > max_hx {
-                                continue;
-                            }
-                            let by_abs = (vx_y + (yy + vz * ey[2])).abs();
-                            if by_abs > max_hy {
-                                continue;
-                            }
-                            let bz_raw = vx_z + (yz + vz * ez[2]);
-                            if (has_low
-                                && bx_abs <= low_hx_lim
-                                && by_abs <= low_hy_lim
-                                && (bz_raw - cz_low).abs() <= hz_low_lim)
-                                || (check_up
-                                    && bx_abs <= up_hx_lim
-                                    && by_abs <= up_hy_lim
-                                    && (bz_raw - cz_up).abs() <= hz_up_lim)
-                            {
+                            let cz = g.aabb_min[2] + (iz as f64 + 0.5) * res;
+                            let vc = [cx, cy_v, cz];
+                            if hits_aabb(vc, hv) && refine_voxel(vc) {
                                 return 1;
                             }
                         }
@@ -4626,25 +3406,17 @@ impl<'a> ScanGridView<'a> {
                     ix += 1;
                 }
             }
-            return if up_oob { -1 } else { 0 };
+            return if any_oob { -1 } else { 0 };
         }
 
-        // Raw Z-major bitmap fallback (sz > 128 or obstacle_z_cols not attached) using identical math.
-        let x_base = g.aabb_min[0] + 0.5 * res - pos_g[0];
-        let y_base = g.aabb_min[1] + 0.5 * res - pos_g[1];
-        let z_base = g.aabb_min[2] + 0.5 * res - pos_g[2];
-        let max_hx = low_hx_lim.max(up_hx_lim);
-        let max_hy = low_hy_lim.max(up_hy_lim);
-        let hz_low_lim = hz_low + 1e-9;
-        let hz_up_lim = hz_up + 1e-9;
+        // Raw Z-major bitmap fallback (sz > 128 or obstacle_z_cols not attached) with identical SAT.
         let bits = self.obstacle_bits;
+        let hv = [half_res; 3];
         for iz in iz0..=iz1 {
-            let vz = z_base + (iz as f64) * res;
-            let (vzx, vzy, vzz) = (vz * ex[2], vz * ey[2], vz * ez[2]);
+            let cz = g.aabb_min[2] + (iz as f64 + 0.5) * res;
             let z_off = iz * plane;
             for iy in iy0..=iy1 {
-                let vy = y_base + (iy as f64) * res;
-                let (yz_x, yz_y, yz_z) = (vy * ex[1] + vzx, vy * ey[1] + vzy, vy * ez[1] + vzz);
+                let cy_v = g.aabb_min[1] + (iy as f64 + 0.5) * res;
                 let row_off = z_off + iy * sx;
                 let start_bit = row_off + ix0;
                 let end_bit = row_off + ix1;
@@ -4666,32 +3438,16 @@ impl<'a> ScanGridView<'a> {
                         let tz = byte.trailing_zeros() as usize;
                         byte &= byte - 1;
                         let ix = (bi << 3) + tz - row_off;
-                        let vx = x_base + (ix as f64) * res;
-                        let bx_abs = (vx * ex[0] + yz_x).abs();
-                        if bx_abs > max_hx {
-                            continue;
-                        }
-                        let by_abs = (vx * ey[0] + yz_y).abs();
-                        if by_abs > max_hy {
-                            continue;
-                        }
-                        let bz_raw = vx * ez[0] + yz_z;
-                        if (has_low
-                            && bx_abs <= low_hx_lim
-                            && by_abs <= low_hy_lim
-                            && (bz_raw - cz_low).abs() <= hz_low_lim)
-                            || (check_up
-                                && bx_abs <= up_hx_lim
-                                && by_abs <= up_hy_lim
-                                && (bz_raw - cz_up).abs() <= hz_up_lim)
-                        {
+                        let cx = g.aabb_min[0] + (ix as f64 + 0.5) * res;
+                        let vc = [cx, cy_v, cz];
+                        if hits_aabb(vc, hv) && refine_voxel(vc) {
                             return 1;
                         }
                     }
                 }
             }
         }
-        if up_oob { -1 } else { 0 }
+        if any_oob { -1 } else { 0 }
     }
 
     fn col_known_free_count(&self, col: usize, z_lo: f64, z_hi: f64) -> usize {
@@ -4705,7 +3461,11 @@ impl<'a> ScanGridView<'a> {
         let lo = raw_lo.clamp(0, sz - 1) as usize;
         let hi = raw_hi.clamp(0, sz - 1) as usize;
         if let Some(cache) = self.support_cache {
-            if cache.has_kf && col < cache.kf_z_cols.len() && (sz as usize) <= 128 {
+            if cache.is_valid_for(g)
+                && cache.has_kf
+                && col < cache.kf_z_cols.len()
+                && (sz as usize) <= 128
+            {
                 return (cache.kf_z_cols[col] & z_range_mask_u128(lo, hi)).count_ones() as usize;
             }
         }
@@ -4725,6 +3485,22 @@ impl<'a> ScanGridView<'a> {
 
     fn col_has_known_free(&self, col: usize, z_lo: f64, z_hi: f64) -> bool {
         self.col_known_free_count(col, z_lo, z_hi) > 0
+    }
+
+    /// Return the support Z-bitmask in `iz_lo..=iz_hi` for column `col` (`sz <= 128`).
+    #[inline]
+    fn col_support_mask(&self, col: usize, plane: usize, iz_lo: usize, iz_hi: usize) -> u128 {
+        if self.support_z_cols.len() >= plane {
+            return self.support_z_cols[col] & z_range_mask_u128(iz_lo, iz_hi);
+        }
+        let mut bits = 0u128;
+        for iz in iz_lo..=iz_hi {
+            let lin = iz * plane + col;
+            if (self.support_bits[lin >> 3] & (1u8 << (lin & 7))) != 0 {
+                bits |= 1u128 << iz;
+            }
+        }
+        bits
     }
 
     /// Detects a verified rising stair tread strictly ahead along `heading` without
@@ -4762,7 +3538,7 @@ impl<'a> ScanGridView<'a> {
         let sx = g.size_x as usize;
         let sy = g.size_y as usize;
         let sz = g.size_z as usize;
-        if sx == 0 || sy == 0 || sz == 0 {
+        if sx == 0 || sy == 0 || sz == 0 || sz > 128 {
             return None;
         }
         let plane = sx * sy;
@@ -4770,37 +3546,22 @@ impl<'a> ScanGridView<'a> {
         let gyaw = heading + g.grid_from_planning_yaw;
         let (sh, ch) = gyaw.sin_cos();
         let est_floor_z = gp[2] - profile.support_height_m;
-        let use_sup_cols = sz <= 128 && self.support_z_cols.len() >= plane;
         let c_ix = g.axes[0].index(gp[0]);
         let c_iy = g.axes[1].index(gp[1]);
         let in_center = c_ix >= 0 && c_ix < sx as i64 && c_iy >= 0 && c_iy < sy as i64;
-        // Anchor floor height to underfoot support so standing-height offsets never
-        // misclassify a flat floor as a rising or descending stair step.
         let floor_z = if in_center {
             let lo = g.axes[2].index(est_floor_z - 0.16).clamp(0, sz as i64 - 1) as usize;
             let hi = g.axes[2].index(est_floor_z + 0.16).clamp(0, sz as i64 - 1) as usize;
             let col = (c_iy as usize) * sx + (c_ix as usize);
+            let mut bits = self.col_support_mask(col, plane, lo, hi);
             let mut best: Option<(f64, f64)> = None;
-            let mut consider = |iz: usize| {
+            while bits != 0 {
+                let iz = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
                 let zc = g.aabb_min[2] + (iz as f64 + 0.5) * res;
                 let err = (zc - est_floor_z).abs();
                 if best.is_none_or(|(be, _)| err < be) {
                     best = Some((err, zc));
-                }
-            };
-            if use_sup_cols {
-                let mut bits = self.support_z_cols[col] & z_range_mask_u128(lo, hi);
-                while bits != 0 {
-                    let iz = bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    consider(iz);
-                }
-            } else {
-                for iz in lo..=hi {
-                    let lin = iz * plane + col;
-                    if (self.support_bits[lin >> 3] & (1u8 << (lin & 7))) != 0 {
-                        consider(iz);
-                    }
                 }
             }
             best.map_or(est_floor_z, |(_, zc)| zc)
@@ -4809,91 +3570,44 @@ impl<'a> ScanGridView<'a> {
         };
 
         let (band_lo_r, band_hi_r) = if ascending {
-            let min_rise = floor_z + 0.06;
-            let max_rise = floor_z + (profile.max_step_height_m * 2.2).max(0.55);
-            (g.axes[2].index(min_rise), g.axes[2].index(max_rise))
+            (
+                g.axes[2].index(floor_z + 0.06),
+                g.axes[2].index(floor_z + (profile.max_step_height_m * 2.2).max(0.55)),
+            )
         } else {
             let min_drop = 0.10_f64.max(res + 0.02);
             let max_drop = (profile.max_step_height_m * 2.5).max(0.60);
             let floor_iz_r = g.axes[2].index(floor_z);
-            let lo = g.axes[2].index(floor_z - max_drop);
             let mut hi = g.axes[2].index(floor_z - min_drop);
             if floor_iz_r >= 0 {
                 hi = hi.min(floor_iz_r - 1);
             }
-            (lo, hi)
+            (g.axes[2].index(floor_z - max_drop), hi)
         };
         if band_hi_r < 0 || band_lo_r >= sz as i64 || band_lo_r > band_hi_r {
             return None;
         }
         let band_lo = band_lo_r.clamp(0, sz as i64 - 1) as usize;
         let band_hi = band_hi_r.clamp(0, sz as i64 - 1) as usize;
-        let band_mask = if use_sup_cols {
-            z_range_mask_u128(band_lo, band_hi)
-        } else {
-            0
-        };
         let same_lo = g.axes[2].index(floor_z - 0.06).clamp(0, sz as i64 - 1) as usize;
         let same_hi = g.axes[2].index(floor_z + 0.08).clamp(0, sz as i64 - 1) as usize;
-        let same_mask = if !ascending && use_sup_cols && same_lo <= same_hi {
-            z_range_mask_u128(same_lo, same_hi)
-        } else {
-            0
-        };
-
-        // Keep drop-off known_free strictly below room air: on floating slabs check up to floor_z.
-        let (drop_lo, drop_hi) = if ascending
-            && in_center
-            && self.col_has_known_free(
-                (c_iy as usize) * sx + (c_ix as usize),
-                floor_z - 0.30,
-                floor_z - 0.10,
-            )
-        {
-            (floor_z - 0.06, floor_z)
-        } else {
-            (floor_z - 0.30, floor_z - res)
-        };
+        let (drop_lo, drop_hi) = (floor_z - 0.30, floor_z - res);
 
         let sup_band_z = |ix: usize, iy: usize| -> Option<f64> {
             let col = iy * sx + ix;
-            if use_sup_cols {
-                if !ascending && (self.support_z_cols[col] & same_mask) != 0 {
-                    return None;
-                }
-                let bits = self.support_z_cols[col] & band_mask;
-                if bits == 0 {
-                    return None;
-                }
-                let iz = if ascending {
-                    bits.trailing_zeros() as usize
-                } else {
-                    127 - bits.leading_zeros() as usize
-                };
-                return Some(g.aabb_min[2] + (iz as f64 + 0.5) * res);
+            if !ascending && same_lo <= same_hi && self.col_support_mask(col, plane, same_lo, same_hi) != 0 {
+                return None;
             }
-            if !ascending {
-                for iz in same_lo..=same_hi {
-                    let lin = iz * plane + col;
-                    if (self.support_bits[lin >> 3] & (1u8 << (lin & 7))) != 0 {
-                        return None;
-                    }
-                }
-                for iz in (band_lo..=band_hi).rev() {
-                    let lin = iz * plane + col;
-                    if (self.support_bits[lin >> 3] & (1u8 << (lin & 7))) != 0 {
-                        return Some(g.aabb_min[2] + (iz as f64 + 0.5) * res);
-                    }
-                }
+            let bits = self.col_support_mask(col, plane, band_lo, band_hi);
+            if bits == 0 {
+                return None;
+            }
+            let iz = if ascending {
+                bits.trailing_zeros() as usize
             } else {
-                for iz in band_lo..=band_hi {
-                    let lin = iz * plane + col;
-                    if (self.support_bits[lin >> 3] & (1u8 << (lin & 7))) != 0 {
-                        return Some(g.aabb_min[2] + (iz as f64 + 0.5) * res);
-                    }
-                }
-            }
-            None
+                127 - bits.leading_zeros() as usize
+            };
+            Some(g.aabb_min[2] + (iz as f64 + 0.5) * res)
         };
 
         let lat_off = (0.5 * profile.track_half_m).max(0.08);
@@ -5065,8 +3779,14 @@ impl<'a> ScanGridView<'a> {
         let mut prev_pitch = init_pitch;
         let mut prev_time = 0.0_f64;
         let bridge_m = profile.wheelbase_half_m.clamp(0.25, 0.42);
+        // Align with MPPI: tolerate a single isolated <= 1-voxel stair noise pinhole only
+        // when entered from continuous verified Support and immediately followed by Support.
+        let mut last_supported = matches!(init_pose, SupportQuery::Supported(_));
+        let mut supported_dist = if last_supported { res } else { 0.0 };
         let mut unobs_dist = 0.0_f64;
         let mut unobs_dz = 0.0_f64;
+        let mut blocked_origin: Option<[f64; 2]> = None;
+        let mut pinhole_used = false;
         let mut dyn_hit = false;
         for i in 1..=samples {
             let elapsed = duration * (i as f64) / (samples as f64);
@@ -5078,6 +3798,9 @@ impl<'a> ScanGridView<'a> {
             };
             let (nx, ny, next_yaw) =
                 braking_arc_pose(body_pos, body_yaw, body_cos, body_sin, vx, vy, wz, time);
+            let step_xy = (nx - prev_pos[0]).hypot(ny - prev_pos[1]);
+            let step_fwd = (nx - prev_pos[0]) * prev_yaw.cos()
+                + (ny - prev_pos[1]) * prev_yaw.sin();
             let (next_pos, cur_pitch, cur_roll) = match self.query_4wheel_support_pitched(
                 [nx, ny],
                 next_yaw,
@@ -5086,17 +3809,23 @@ impl<'a> ScanGridView<'a> {
             ) {
                 SupportQuery::Supported(sp) => {
                     prev_pitch = sp.pitch;
+                    if last_supported {
+                        supported_dist += step_xy;
+                    } else {
+                        supported_dist = 0.0;
+                    }
+                    last_supported = true;
                     unobs_dist = 0.0;
                     unobs_dz = 0.0;
+                    blocked_origin = None;
                     ([nx, ny, sp.base_z], sp.pitch, sp.roll)
                 }
-                // Confirmed drop-offs (`SupportQuery::Blocked`) always hard-stop; purely occluded
-                // shadows (`SupportQuery::Unobserved`, no known_free piercing below floor) are
-                // priced by soft unseen_cost in planning rather than emergency-braking here.
                 SupportQuery::Unobserved => {
-                    let step_xy = (nx - prev_pos[0]).hypot(ny - prev_pos[1]);
-                    let step_fwd = (nx - prev_pos[0]) * prev_yaw.cos()
-                        + (ny - prev_pos[1]) * prev_yaw.sin();
+                    if blocked_origin.is_some() {
+                        return (1, i32::from(dyn_hit));
+                    }
+                    last_supported = false;
+                    supported_dist = 0.0;
                     let rising_ahead = if prev_pitch <= 0.16 && step_fwd > 0.0 && unobs_dist < bridge_m {
                         let scan_dist = (profile.wheelbase_half_m + 0.45).min(1.15);
                         self.rising_tread_ahead(prev_pos, next_yaw, prev_pitch, scan_dist)
@@ -5119,8 +3848,6 @@ impl<'a> ScanGridView<'a> {
                         prev_pos[2]
                     };
                     unobs_dist += step_xy;
-                    // Decay stair climb/descent pitch gently across shadowed treads instead of
-                    // snapping instantaneously to 0.0 at `bridge_m`.
                     let eff_pitch = if unobs_dist <= bridge_m {
                         prev_pitch
                     } else if unobs_dist <= 0.65 && prev_pitch.abs() > 0.20 {
@@ -5130,7 +3857,34 @@ impl<'a> ScanGridView<'a> {
                     };
                     ([nx, ny, nz], eff_pitch, 0.0)
                 }
-                _ => return (1, i32::from(dyn_hit)),
+                SupportQuery::Blocked => {
+                    let origin = match blocked_origin {
+                        Some(o) => o,
+                        None => {
+                            if !last_supported
+                                || supported_dist < res
+                                || pinhole_used
+                                || step_xy <= 1e-6
+                            {
+                                return (1, i32::from(dyn_hit));
+                            }
+                            let o = [nx, ny];
+                            blocked_origin = Some(o);
+                            pinhole_used = true;
+                            o
+                        }
+                    };
+                    if (nx - origin[0]).hypot(ny - origin[1]) > res + 1e-6 {
+                        return (1, i32::from(dyn_hit));
+                    }
+                    let nz = if prev_pitch.abs() > 0.04 {
+                        prev_pos[2]
+                            + (step_fwd * prev_pitch.tan().clamp(-0.85, 0.85)).clamp(-0.10, 0.10)
+                    } else {
+                        prev_pos[2]
+                    };
+                    ([nx, ny, nz], prev_pitch, 0.0)
+                }
             };
             if check_dyn
                 && !dyn_hit
@@ -5150,6 +3904,31 @@ impl<'a> ScanGridView<'a> {
             prev_pos = next_pos;
             prev_yaw = next_yaw;
             prev_time = elapsed;
+        }
+        if let Some(origin) = blocked_origin {
+            // Confirm this was a <= 1-voxel noise pinhole (not the edge of a real cliff/void)
+            // by verifying solid Supported ground immediately beyond the pinhole along motion.
+            let span = (prev_pos[0] - origin[0]).hypot(prev_pos[1] - origin[1]);
+            let rem = (res - span).max(0.0) + 0.5 * res;
+            let (dx, dy) = (prev_pos[0] - body_pos[0], prev_pos[1] - body_pos[1]);
+            let norm = dx.hypot(dy);
+            if norm <= 1e-6 {
+                return (1, i32::from(dyn_hit));
+            }
+            let px = prev_pos[0] + rem * (dx / norm);
+            let py = prev_pos[1] + rem * (dy / norm);
+            let pz_ref = if prev_pitch.abs() > 0.04 {
+                let fwd = rem * ((dx / norm) * prev_yaw.cos() + (dy / norm) * prev_yaw.sin());
+                prev_pos[2] + (fwd * prev_pitch.tan().clamp(-0.85, 0.85)).clamp(-0.15, 0.15)
+            } else {
+                prev_pos[2]
+            };
+            match self.query_4wheel_support_pitched([px, py], prev_yaw, pz_ref, prev_pitch) {
+                SupportQuery::Supported(sp)
+                    if self.full_body_occupancy_3d([px, py, sp.base_z], prev_yaw, sp.pitch, sp.roll)
+                        == 0 => {}
+                _ => return (1, i32::from(dyn_hit)),
+            }
         }
         (0, i32::from(dyn_hit))
     }
@@ -5358,6 +4137,58 @@ impl<'a> ScanGridView<'a> {
         false
     }
 
+    fn has_layer_support_near(
+        &self,
+        pos: [f64; 3],
+        support_height_m: f64,
+        xy_pad: f64,
+        dz_m: f64,
+    ) -> bool {
+        let g = self.grid;
+        if !g.valid() || !finite_vec3(pos) || g.size_x <= 0 || g.size_y <= 0 || g.size_z <= 0 {
+            return false;
+        }
+        let gp = g.to_grid_point(pos);
+        let sx = g.size_x as usize;
+        let sy = g.size_y as usize;
+        let sz = g.size_z as usize;
+        let ix0 = g.axes[0].index(gp[0] - xy_pad).max(0);
+        let ix1 = g.axes[0].index(gp[0] + xy_pad).min(sx as i64 - 1);
+        let iy0 = g.axes[1].index(gp[1] - xy_pad).max(0);
+        let iy1 = g.axes[1].index(gp[1] + xy_pad).min(sy as i64 - 1);
+        let floor_z = gp[2] - support_height_m;
+        let iz0 = g.axes[2].index(floor_z - dz_m).max(0);
+        let iz1 = g.axes[2].index(floor_z + dz_m).min(sz as i64 - 1);
+        if ix0 > ix1 || iy0 > iy1 || iz0 > iz1 {
+            return false;
+        }
+        let plane = sx * sy;
+        if sz <= 128 {
+            for iy in (iy0 as usize)..=(iy1 as usize) {
+                let row = iy * sx;
+                for ix in (ix0 as usize)..=(ix1 as usize) {
+                    if self.col_support_mask(row + ix, plane, iz0 as usize, iz1 as usize) != 0 {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        for iz in (iz0 as usize)..=(iz1 as usize) {
+            let z_off = iz * plane;
+            for iy in (iy0 as usize)..=(iy1 as usize) {
+                let row_off = z_off + iy * sx;
+                for ix in (ix0 as usize)..=(ix1 as usize) {
+                    let lin = row_off + ix;
+                    if (self.support_bits[lin >> 3] & (1u8 << (lin & 7))) != 0 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// 3D terrain-aware escape-translation clearance plus OBB corner sweep and
     /// ground-support verification along the escape segment and at `target`.
     pub fn escape_clear_supported(
@@ -5370,32 +4201,23 @@ impl<'a> ScanGridView<'a> {
         if !self.grid.valid() || !finite_vec3(pos) || !yaw.is_finite() || !finite_vec3(target) {
             return false;
         }
-        if !support_height_m.is_finite()
-            || support_height_m <= 0.05
-            || self.bits.measured.is_empty()
-        {
+        if !support_height_m.is_finite() || support_height_m <= 0.05 {
             return self.escape_clear(pos, yaw, target)
                 && self.box_sweep_clear(pos, yaw, target, yaw);
         }
-        let terrain_target =
-            self.follow_surface_endpoint(pos, [target[0], target[1]], support_height_m);
-        if self.has_surface_layers() && self.grid.body_profile().is_some() {
-            if self.prediction_intersects_surface(
-                pos,
-                yaw,
-                terrain_target,
-                yaw,
-                0.0,
-                support_height_m,
-            ) || self.grid.no_go_sweep(pos, yaw, terrain_target, yaw)
-            {
-                return false;
-            }
-            let dist = (terrain_target[0] - pos[0]).hypot(terrain_target[1] - pos[1]);
+        if let Some(profile) = self.grid.body_profile().filter(|_| self.has_surface_layers()) {
+            let dx = target[0] - pos[0];
+            let dy = target[1] - pos[1];
+            let dist = dx.hypot(dy);
             let steps = ((dist / 0.10).ceil() as i32).max(1);
-            let mut cur_z = pos[2];
-            let mut cur_pitch = 0.0;
-            let mut cur_roll = 0.0;
+            let start_q = self.query_4wheel_support_pitched([pos[0], pos[1]], yaw, pos[2], 0.0);
+            let (start_z, start_pitch, start_roll) = match start_q {
+                SupportQuery::Supported(s) => (s.base_z, s.pitch, s.roll),
+                _ => (pos[2], 0.0, 0.0),
+            };
+            let mut cur_z = start_z;
+            let mut cur_pitch = start_pitch;
+            let mut cur_roll = start_roll;
             // Mirror `control.rs::try_recovery_margin_escape` and `teleop_avoid.rs`:
             // when `pos` itself already overlaps an obstacle (`start_in_collision`),
             // allow short (`<= 0.50 m`) boundary departure out of the initial overlap
@@ -5403,29 +4225,33 @@ impl<'a> ScanGridView<'a> {
             // occupancy from `t = 0.70` through `target`.
             let start_departing = self.grid.allow_boundary_departure
                 && dist <= 0.50 + 1e-6
-                && {
-                    let (sz, sp, sr) = match self.query_4wheel_support_pitched(
-                        [pos[0], pos[1]],
-                        yaw,
-                        pos[2],
-                        0.0,
-                    ) {
-                        SupportQuery::Supported(s) => (s.base_z, s.pitch, s.roll),
-                        _ => (pos[2], 0.0, 0.0),
-                    };
-                    self.full_body_occupancy_3d([pos[0], pos[1], sz], yaw, sp, sr) != 0
-                };
+                && self.full_body_occupancy_3d(
+                    [pos[0], pos[1], start_z],
+                    yaw,
+                    start_pitch,
+                    start_roll,
+                ) != 0;
+            let mut end_supported = false;
+            let mut unobs_run = 0i32;
+            let mut max_unobs_run = 0i32;
             for i in 1..=steps {
                 let t = (i as f64) / (steps as f64);
-                let sx = pos[0] + t * (terrain_target[0] - pos[0]);
-                let sy = pos[1] + t * (terrain_target[1] - pos[1]);
+                let sx = pos[0] + t * dx;
+                let sy = pos[1] + t * dy;
                 match self.query_4wheel_support_pitched([sx, sy], yaw, cur_z, cur_pitch) {
                     SupportQuery::Supported(sp) => {
                         cur_z = sp.base_z;
                         cur_pitch = sp.pitch;
                         cur_roll = sp.roll;
+                        unobs_run = 0;
+                        if i == steps {
+                            end_supported = true;
+                        }
                     }
-                    SupportQuery::Unobserved => {}
+                    SupportQuery::Unobserved => {
+                        unobs_run += 1;
+                        max_unobs_run = max_unobs_run.max(unobs_run);
+                    }
                     SupportQuery::Blocked => return false,
                 }
                 if (!start_departing || t >= 0.70 - 1e-6)
@@ -5435,11 +4261,11 @@ impl<'a> ScanGridView<'a> {
                 }
             }
             if start_departing {
-                let mx = pos[0] + 0.70 * (terrain_target[0] - pos[0]);
-                let my = pos[1] + 0.70 * (terrain_target[1] - pos[1]);
-                let mz_ref = pos[2] + 0.70 * (cur_z - pos[2]);
+                let mx = pos[0] + 0.70 * dx;
+                let my = pos[1] + 0.70 * dy;
+                let mz_ref = start_z + 0.70 * (cur_z - start_z);
                 let (mz, mp, mr) =
-                    match self.query_4wheel_support_pitched([mx, my], yaw, mz_ref, 0.0) {
+                    match self.query_4wheel_support_pitched([mx, my], yaw, mz_ref, cur_pitch) {
                         SupportQuery::Supported(sp) => (sp.base_z, sp.pitch, sp.roll),
                         SupportQuery::Unobserved => (mz_ref, 0.0, 0.0),
                         SupportQuery::Blocked => return false,
@@ -5448,9 +4274,80 @@ impl<'a> ScanGridView<'a> {
                     return false;
                 }
             }
-            return self.translation_supported(pos, terrain_target, support_height_m)
-                || self.escape_ground_supported(pos, terrain_target, support_height_m);
+            let start_pos = [pos[0], pos[1], start_z];
+            let end_pos = [target[0], target[1], cur_z];
+            if self.grid.no_go_sweep(start_pos, yaw, end_pos, yaw) {
+                return false;
+            }
+            if !self.grid.predictions.is_empty() {
+                let s_dz = self.grid.cylinder_offset * start_pitch.sin();
+                let e_dz = self.grid.cylinder_offset * cur_pitch.sin();
+                if self.grid.prediction_intersects_pitched(
+                    start_pos,
+                    yaw,
+                    [start_z - s_dz, start_z + s_dz],
+                    end_pos,
+                    yaw,
+                    [cur_z - e_dz, cur_z + e_dz],
+                ) {
+                    return false;
+                }
+            }
+            if dist <= 1e-6 {
+                return true;
+            }
+            let step_dz = profile.max_step_height_m.max(0.25);
+            let step_len = dist / (steps as f64);
+            if end_supported {
+                return (max_unobs_run as f64) * step_len <= 0.45 + 1e-6;
+            }
+            // Synthetic obstacle-only grids without classified floor under the robot
+            // footprint keep obstacle-only clearance; real scenes with floor under `pos`
+            // reject unobserved cliffs unless a short (<= 0.45 m) near-torso shadow is
+            // bridged on both wheel tracks by same-level support immediately beyond `target`.
+            let (sy, cy) = yaw.sin_cos();
+            let wb = profile.wheelbase_half_m.max(0.15);
+            let tr = profile.track_half_m.max(0.10);
+            let start_has_floor = matches!(start_q, SupportQuery::Supported(_))
+                || self.has_layer_support_near(pos, support_height_m, 0.15, step_dz)
+                || [(wb, tr), (wb, -tr), (-wb, tr), (-wb, -tr)]
+                    .into_iter()
+                    .any(|(ox, oy)| {
+                        self.has_layer_support_near(
+                            [pos[0] + ox * cy - oy * sy, pos[1] + ox * sy + oy * cy, pos[2]],
+                            support_height_m,
+                            0.10,
+                            step_dz,
+                        )
+                    });
+            if !start_has_floor {
+                return true;
+            }
+            if dist > 0.45 {
+                return false;
+            }
+            let ux = dx / dist;
+            let uy = dy / dist;
+            let lat_pad = self.grid.resolution.max(0.05);
+            for d in [(dist + 0.30).max(0.45), (dist + 0.50).max(0.65)] {
+                let fx = pos[0] + d * ux;
+                let fy = pos[1] + d * uy;
+                let left = [fx - tr * sy, fy + tr * cy, cur_z];
+                let right = [fx + tr * sy, fy - tr * cy, cur_z];
+                if self.has_layer_support_near(left, support_height_m, lat_pad, step_dz)
+                    && self.has_layer_support_near(right, support_height_m, lat_pad, step_dz)
+                {
+                    return true;
+                }
+            }
+            return false;
         }
+        if self.bits.measured.is_empty() {
+            return self.escape_clear(pos, yaw, target)
+                && self.box_sweep_clear(pos, yaw, target, yaw);
+        }
+        let terrain_target =
+            self.follow_surface_endpoint(pos, [target[0], target[1]], support_height_m);
         if self.prediction_intersects_surface(pos, yaw, terrain_target, yaw, 0.0, support_height_m)
             || self.grid.no_go_sweep(pos, yaw, terrain_target, yaw)
             || self.surface_cylinder_occupancy_pitched(terrain_target, yaw, 0.0, support_height_m)
@@ -9679,6 +8576,7 @@ mod tests {
             "clean 24x28 stairs must clear full-body 3D occupancy"
         );
 
+        // Real obstacle ahead on stair tread inside the robot's front envelope must block.
         let box_ix = ((1.92 - cfg.aabb_min[0]) / res) as usize;
         let box_iz = (1.15 / res) as usize;
         for iy in 26..=34 {
@@ -9810,19 +8708,14 @@ mod tests {
         let bits = ScanBitmaps { inflated: &inf, measured: &meas };
         let view = grid.view(bits).with_surface_layers(&sup, &obs, &kf);
 
+        // Without observed front support (only 2 rear wheels), strict 4-wheel support returns
+        // Unobserved rather than fabricating support; planners/braking extrapolate along pitch.
         let ref_pitch = 0.45;
-        let res_occluded = view.query_4wheel_support_pitched([0.50, 0.0], 0.0, 0.95, ref_pitch);
-        match res_occluded {
-            SupportQuery::Supported(sp) => {
-                assert!((sp.pitch - ref_pitch).abs() < 1e-6, "expected preserved pitch {ref_pitch}, got {}", sp.pitch);
-                assert!(
-                    sp.base_z > 0.325 + profile.support_height_m + 0.15,
-                    "expected extrapolated base_z along ref_pitch, got {}",
-                    sp.base_z
-                );
-            }
-            other => panic!("expected Supported with preserved pitch, got {other:?}"),
-        }
+        assert_eq!(
+            view.query_4wheel_support_pitched([0.50, 0.0], 0.0, 0.95, ref_pitch),
+            SupportQuery::Unobserved,
+            "2-wheel rear-only support with missing front treads must return Unobserved"
+        );
 
         let f_ix0 = grid.axes[0].index(0.80) as usize;
         let f_ix1 = grid.axes[0].index(0.95) as usize;
@@ -10014,12 +8907,11 @@ mod tests {
         paint(&mut sup1, 0.90, -0.22, 0.425);
         paint(&mut sup1, 0.10, -0.22, 0.025);
         let view1 = grid.view(bits).with_surface_layers(&sup1, &obs, &kf);
-        match view1.query_4wheel_support_pitched([0.50, 0.0], 0.0, 0.46, 0.0) {
-            SupportQuery::Supported(sp) => {
-                assert!(sp.roll.abs() < 0.55 && sp.base_z > 0.40, "unexpected 3-wheel pose: {sp:?}");
-            }
-            other => panic!("3-wheel oblique stair entry must stay Supported, got {other:?}"),
-        }
+        assert_eq!(
+            view1.query_4wheel_support_pitched([0.50, 0.0], 0.0, 0.46, 0.0),
+            SupportQuery::Unobserved,
+            "3-wheel pose with void under 4th leg must not invent phantom 4th-leg support"
+        );
 
         let mut sup2 = vec![0u8; bytes];
         paint(&mut sup2, 0.90, 0.22, 0.025);
@@ -10193,12 +9085,10 @@ mod tests {
             }
         }
         let view_shadow = grid.view(bits).with_surface_layers(&sup, &obs, &kf);
-        assert!(
-            matches!(
-                view_shadow.query_4wheel_support_pitched([0.0, 0.0], 0.0, 0.80 + profile.support_height_m, 0.0),
-                SupportQuery::Supported(sp) if sp.wheels_observed == 3
-            ),
-            "1-wheel shadow over under-slab air must stay Supported with 3 observed wheels"
+        assert_eq!(
+            view_shadow.query_4wheel_support_pitched([0.0, 0.0], 0.0, 0.80 + profile.support_height_m, 0.0),
+            SupportQuery::Unobserved,
+            "3x3 void under FR over unpierced under-slab air must not invent phantom 4th leg"
         );
         // 1-cell floating-stair ring gap right over scanned Floor 1 support (0.40 m below)
         // must snap to the adjacent stair tread in the 3x3 tire patch instead of plunging to 1F.
@@ -12774,9 +11664,10 @@ mod tests {
             "drop-off known_free in riser gap must remain blocked"
         );
 
-        // Real obstacle voxel on rising tread must also stop braking.
+        // Real obstacle voxel on rising tread (x = 0.65 m, inside the true pitched stopping bumper
+        // at x = 0.69 m for x_end = 0.20 m, pitch = 0.245 rad) must still stop braking.
         kf.fill(0);
-        let wx = grid.axes[0].index(0.70) as usize;
+        let wx = grid.axes[0].index(0.65) as usize;
         for iy in 14..26 {
             for iz in s1..(s1 + 12) {
                 set_bit(&mut obs, sx, sy, wx, iy, iz);
@@ -12912,11 +11803,22 @@ mod tests {
             buf[lin >> 3] &= !(1u8 << (lin & 7));
         };
 
-        // 1. Solid outdoor road with 2x2 sparse pinhole under FL wheel + sub-ground grazing kf.
+        // 1. Clean 1-cell sparse ring gap (no downward drop-off kf) recovers via 3x3 tire patch,
+        // while downward drop-off kf below solid ground in a 2x2 void strictly blocks.
         let mut sup = make_floor();
         let mut kf = vec![0u8; bytes];
         let fl_x = grid.axes[0].index(profile.wheelbase_half_m) as usize;
         let fl_y = grid.axes[1].index(profile.track_half_m) as usize;
+        clear_bit(&mut sup, fl_x, fl_y, fz);
+        let rl_x = grid.axes[0].index(-profile.wheelbase_half_m) as usize;
+        let view_clean = grid.view(bits).with_surface_layers(&sup, &obs, &kf);
+        assert!(
+            matches!(
+                view_clean.query_4wheel_support_pitched([0.0, 0.0], 0.0, base_z, 0.0),
+                SupportQuery::Supported(_)
+            ),
+            "clean 1-cell ring gap without downward drop kf must stay Supported"
+        );
         for dy in 0..2 {
             for dx in 0..2 {
                 clear_bit(&mut sup, fl_x + dx, fl_y + dy, fz);
@@ -12925,16 +11827,11 @@ mod tests {
                 }
             }
         }
-        // Single stray sub-ground kf cell under one other wheel must not trigger floating-slab mode.
-        let rl_x = grid.axes[0].index(-profile.wheelbase_half_m) as usize;
-        set_bit(&mut kf, sx, sy, rl_x, fl_y, fz - 4);
-        let view = grid.view(bits).with_surface_layers(&sup, &obs, &kf);
-        assert!(
-            matches!(
-                view.query_4wheel_support_pitched([0.0, 0.0], 0.0, base_z, 0.0),
-                SupportQuery::Supported(_)
-            ),
-            "2x2 enclosed solid-ground sparse pinhole must stay Supported"
+        let view_drop = grid.view(bits).with_surface_layers(&sup, &obs, &kf);
+        assert_eq!(
+            view_drop.query_4wheel_support_pitched([0.0, 0.0], 0.0, base_z, 0.0),
+            SupportQuery::Blocked,
+            "downward drop-off kf beneath 2x2 hole on solid ground must return Blocked"
         );
 
         // 2. Rising ramp: front wheels sit +24 cm higher with room-air kf below them, while a
@@ -13077,8 +11974,8 @@ mod tests {
         let mut obs_cols = Vec::new();
         build_z_cols_u128(&obs, sx, sy, sz, &mut obs_cols);
 
-        // 1. Flat road with a 1-voxel lateral quantization terrace along y = 0 must not spike
-        // roll to atan(0.08 / 0.28) = 0.278 rad.
+        // 1. Flat road with a 1-voxel lateral terrace along y = 0 reports exact physical roll
+        // atan(0.08 / 0.28) = 0.278 rad without artificial track widening outside the wheels.
         let mut sup_terrace = vec![0u8; bytes];
         for iy in 4..44 {
             let wy = cfg.aabb_min[1] + (iy as f64 + 0.5) * res;
@@ -13094,9 +11991,10 @@ mod tests {
         assert_eq!(q_t, v_fast.query_4wheel_support_pitched([0.0, 0.0], 0.0, base_z, 0.0));
         match q_t {
             SupportQuery::Supported(sp) => {
+                let expected_roll = (0.08_f64 / 0.28).atan();
                 assert!(
-                    sp.roll.abs() < 0.14 && sp.pitch.abs() < 0.05,
-                    "1-voxel lateral terrace must not spike roll: {sp:?}"
+                    (sp.roll - expected_roll).abs() < 0.03 && sp.pitch.abs() < 0.05,
+                    "1-voxel lateral terrace must match true physical roll {expected_roll:.3}: {sp:?}"
                 );
             }
             other => panic!("expected Supported on 1-voxel terrace, got {other:?}"),
@@ -13229,39 +12127,65 @@ mod tests {
         let cx = grid.axes[0].index(0.16) as usize;
         let cy = grid.axes[1].index(0.0) as usize;
 
-        let check_obs = |obs: &[u8], expected: i32, msg: &str| {
+        let check_obs_grid = |g: &ScanGrid, obs: &[u8], expected: i32, msg: &str| {
             let mut obs_cols = Vec::new();
             build_z_cols_u128(obs, sx, sy, sz, &mut obs_cols);
-            let raw = grid.view(bits).with_surface_layers(&sup, obs, &kf);
+            let raw = g.view(bits).with_surface_layers(&sup, obs, &kf);
             let fast = raw.with_surface_layer_cols(&sup_cols, &obs_cols);
             let o_raw = raw.full_body_occupancy_3d(robot, 0.0, 0.0, 0.0);
             let o_fast = fast.full_body_occupancy_3d(robot, 0.0, 0.0, 0.0);
             assert_eq!(o_raw, o_fast, "z_cols parity mismatch: {msg}");
             assert_eq!(o_raw, expected, "{msg}");
         };
+        let check_obs = |obs: &[u8], expected: i32, msg: &str| {
+            check_obs_grid(&grid, obs, expected, msg);
+        };
 
-        // 1. Ankle-height floor/skirting noise at iz = 17 (z = +0.12 m, z - gz = +0.065 m) clears.
+        // 1. Coarse 8 cm obstacle at iz = fz + 1 (z in [0.08, 0.16]) covers up to 16 cm low curb
+        // so conservative coarse SAT blocks, while sub-voxel hit_bounds skirting (z <= 0.105) clears.
         let mut obs_ankle = vec![0u8; bytes];
         set_bit(&mut obs_ankle, sx, sy, cx, cy, fz + 1);
-        check_obs(&obs_ankle, 0, "6.5 cm ankle-height skirting noise must not trigger full_occ=1");
+        check_obs(&obs_ankle, 1, "coarse 16 cm low curb voxel must not slip under ankle_margin");
+        let skirt_hit = LtNavAabb {
+            center: LtNavVec3 { x: 0.20, y: 0.04, z: 0.095 },
+            half_size: LtNavVec3 { x: 0.01, y: 0.01, z: 0.01 },
+        };
+        let grid_skirt = grid.clone().with_hit_bounds(Arc::new(
+            NavTerrain::from_hit_bounds(&[skirt_hit], res).unwrap(),
+        ));
+        check_obs_grid(&grid_skirt, &obs_ankle, 0, "sub-voxel hit_bounds skirting below ankle_margin must clear");
 
-        // 2. Overhead trim at iz = 24 (z = +0.68 m, vz = +0.275 m > upper_clearance_above 0.24 m).
+        // 2. Overhead trim in coarse voxel [0.64, 0.72] overlaps 0.645 m coarsely, clears with hit_bounds at 0.68 m.
         let mut obs_trim = vec![0u8; bytes];
         set_bit(&mut obs_trim, sx, sy, cx, cy, fz + 8);
-        check_obs(&obs_trim, 0, "+0.625 m overhead trim above upper_clearance_above must clear");
+        let trim_hit = LtNavAabb {
+            center: LtNavVec3 { x: 0.20, y: 0.04, z: 0.68 },
+            half_size: LtNavVec3 { x: 0.01, y: 0.01, z: 0.01 },
+        };
+        let grid_trim = grid.clone().with_hit_bounds(Arc::new(
+            NavTerrain::from_hit_bounds(&[trim_hit], res).unwrap(),
+        ));
+        check_obs_grid(&grid_trim, &obs_trim, 0, "hit_bounds overhead trim above upper_clearance_above must clear");
 
-        // 3. Side handrail at y = +0.20 m (by = 0.215 m > 0.18 + 0.025 m) clears.
+        // 3. Side 2 cm handrail at y = +0.20 m inside coarse voxel [0.16, 0.24] clears with hit_bounds.
         let mut obs_rail = vec![0u8; bytes];
         let rail_y = grid.axes[1].index(0.20) as usize;
         set_bit(&mut obs_rail, sx, sy, cx, rail_y, fz + 6);
-        check_obs(&obs_rail, 0, "side handrail outside upper_half_width + 2.5 cm must clear");
+        let rail_hit = LtNavAabb {
+            center: LtNavVec3 { x: 0.20, y: 0.20, z: 0.52 },
+            half_size: LtNavVec3 { x: 0.01, y: 0.01, z: 0.01 },
+        };
+        let grid_rail = grid.clone().with_hit_bounds(Arc::new(
+            NavTerrain::from_hit_bounds(&[rail_hit], res).unwrap(),
+        ));
+        check_obs_grid(&grid_rail, &obs_rail, 0, "hit_bounds 2 cm side handrail outside upper_half_width must clear");
 
-        // 4. Real 20 cm box (iz = 18, z = +0.20 m, vz = -0.205 m) blocks lower OBB.
+        // 4. Real 20 cm box (iz = 18, z = +0.20 m) blocks lower OBB.
         let mut obs_box = vec![0u8; bytes];
         set_bit(&mut obs_box, sx, sy, cx, cy, fz + 2);
         check_obs(&obs_box, 1, "real 20 cm box must block lower OBB");
 
-        // 5. Real +0.48 m low overhang (iz = 22, z = +0.52 m, vz = +0.115 m) blocks upper OBB.
+        // 5. Real +0.48 m low overhang (iz = 22, z = +0.52 m) blocks upper OBB.
         let mut obs_beam = vec![0u8; bytes];
         set_bit(&mut obs_beam, sx, sy, cx, cy, fz + 6);
         check_obs(&obs_beam, 1, "real +0.48 m low overhang beam must block upper OBB");
@@ -13300,9 +12224,10 @@ mod tests {
         let mut obs_cols = Vec::new();
         build_z_cols_u128(&obs, sx, sy, sz, &mut obs_cols);
 
-        // 1. Sparse 0.40 m (5-cell) outdoor ring gap with a single grazing known-free voxel
-        // below drop_tol and continuing same-level road on both sides -> Unobserved.
+        // 1. Clean 0.40 m (5-cell) outdoor gap without downward drop-off kf returns Unobserved;
+        // downward drop-off kf below drop_tol strictly returns Blocked.
         let mut sup_gap = vec![0u8; bytes];
+        let kf_empty = vec![0u8; bytes];
         let mut kf_gap = vec![0u8; bytes];
         let meas_empty = vec![0u8; bytes];
         for iy in 4..44 {
@@ -13316,14 +12241,20 @@ mod tests {
         let mut sup_cols = Vec::new();
         build_z_cols_u128(&sup_gap, sx, sy, sz, &mut sup_cols);
         let bits_empty = ScanBitmaps { inflated: &inf, measured: &meas_empty };
-        let v_gap_raw = grid.view(bits_empty).with_surface_layers(&sup_gap, &obs, &kf_gap);
+        let v_gap_raw = grid.view(bits_empty).with_surface_layers(&sup_gap, &obs, &kf_empty);
         let v_gap_fast = v_gap_raw.with_surface_layer_cols(&sup_cols, &obs_cols);
         let q_gap = v_gap_raw.query_4wheel_support_pitched([0.0, 0.0], 0.0, base_z, 0.0);
         assert_eq!(q_gap, v_gap_fast.query_4wheel_support_pitched([0.0, 0.0], 0.0, base_z, 0.0));
         assert_eq!(
             q_gap,
             SupportQuery::Unobserved,
-            "sparse 0.40 m outdoor gap with single grazing ray must return Unobserved"
+            "unobserved 0.40 m outdoor gap without downward drop-off kf must return Unobserved"
+        );
+        let v_kf_drop = grid.view(bits_empty).with_surface_layers(&sup_gap, &obs, &kf_gap);
+        assert_eq!(
+            v_kf_drop.query_4wheel_support_pitched([0.0, 0.0], 0.0, base_z, 0.0),
+            SupportQuery::Blocked,
+            "downward drop-off kf below drop_tol inside wide gap must return Blocked"
         );
 
         // 2. Real 0.50 m drop inside the same 0.40 m gap (observed lower surface at fz - 6)
@@ -13504,8 +12435,9 @@ mod tests {
         let mut obs_cols = Vec::new();
         build_z_cols_u128(&obs, sx, sy, sz, &mut obs_cols);
 
-        // 1. 1-cell sparse ramp/outdoor hole with kf=3 below drop_tol, lower=false, has_across=true -> Supported.
+        // 1. Clean 1-cell sparse ring gap (no downward drop kf) recovers via 3x3 tire patch -> Supported.
         let mut sup1 = vec![0u8; bytes];
+        let kf_none = vec![0u8; bytes];
         let mut kf1 = vec![0u8; bytes];
         for iy in 4..44 {
             for ix in 4..76 {
@@ -13519,28 +12451,29 @@ mod tests {
         }
         let mut sc1 = Vec::new();
         build_z_cols_u128(&sup1, sx, sy, sz, &mut sc1);
+        let cache1_clean = SupportSurfaceCache::build(&grid, &sc1, &obs_cols, &kf_none);
         let cache1 = SupportSurfaceCache::build(&grid, &sc1, &obs_cols, &kf1);
         let v1_exact = grid
             .view(bits_empty)
-            .with_surface_layers(&sup1, &obs, &kf1)
+            .with_surface_layers(&sup1, &obs, &kf_none)
             .with_surface_layer_cols(&sc1, &obs_cols);
-        let v1_cache = v1_exact.with_support_cache(&cache1);
+        let v1_cache = v1_exact.with_support_cache(&cache1_clean);
         assert!(
             matches!(
                 v1_exact.query_4wheel_support_pitched([0.0, 0.0], 0.0, base_z, 0.0),
                 SupportQuery::Supported(_)
             ),
-            "1-cell sparse hole with kf=3, lower=false, has_across=true must be Supported (exact)"
+            "clean 1-cell ring gap without downward drop kf must be Supported (exact)"
         );
         assert!(
             matches!(
                 v1_cache.query_4wheel_support_pitched([0.0, 0.0], 0.0, base_z, 0.0),
                 SupportQuery::Supported(_)
             ),
-            "1-cell sparse hole with kf=3, lower=false, has_across=true must be Supported (cache)"
+            "clean 1-cell ring gap without downward drop kf must be Supported (cache)"
         );
 
-        // 2. Wider 3-cell outdoor gap with kf=3 below drop_tol, lower=false, has_across=true -> Unobserved.
+        // 2. Wider 3-cell unobserved gap (no downward drop kf) -> Unobserved; with drop kf -> Blocked.
         let mut sup3 = vec![0u8; bytes];
         for iy in 4..44 {
             for ix in 4..76 {
@@ -13551,21 +12484,30 @@ mod tests {
         }
         let mut sc3 = Vec::new();
         build_z_cols_u128(&sup3, sx, sy, sz, &mut sc3);
-        let cache3 = SupportSurfaceCache::build(&grid, &sc3, &obs_cols, &kf1);
+        let cache3 = SupportSurfaceCache::build(&grid, &sc3, &obs_cols, &kf_none);
         let v3_exact = grid
             .view(bits_empty)
-            .with_surface_layers(&sup3, &obs, &kf1)
+            .with_surface_layers(&sup3, &obs, &kf_none)
             .with_surface_layer_cols(&sc3, &obs_cols);
         let v3_cache = v3_exact.with_support_cache(&cache3);
         assert_eq!(
             v3_exact.query_4wheel_support_pitched([0.0, 0.0], 0.0, base_z, 0.0),
             SupportQuery::Unobserved,
-            "3-cell sparse outdoor gap with kf=3, lower=false, has_across=true must be Unobserved (exact)"
+            "3-cell unobserved gap without downward drop kf must be Unobserved (exact)"
         );
         assert_eq!(
             v3_cache.query_4wheel_support_pitched([0.0, 0.0], 0.0, base_z, 0.0),
             SupportQuery::Unobserved,
-            "3-cell sparse outdoor gap with kf=3, lower=false, has_across=true must be Unobserved (cache)"
+            "3-cell unobserved gap without downward drop kf must be Unobserved (cache)"
+        );
+        let v3_drop = grid
+            .view(bits_empty)
+            .with_surface_layers(&sup3, &obs, &kf1)
+            .with_surface_layer_cols(&sc3, &obs_cols);
+        assert_eq!(
+            v3_drop.query_4wheel_support_pitched([0.0, 0.0], 0.0, base_z, 0.0),
+            SupportQuery::Blocked,
+            "3-cell gap with downward drop-off kf must return Blocked"
         );
 
         // 3. True pit/trench with observed lower floor (lower=true) -> Blocked on both paths.
@@ -13614,8 +12556,8 @@ mod tests {
             "open cliff edge with !has_across must stay Blocked (cache)"
         );
 
-        // 5. Sparse 2-wheel horizon support up to 1.50 m when both lateral sides are level,
-        // while half-off side cliff at 1.30 m stays Unobserved.
+        // 5. Strict 4-wheel requirement: 2-wheel partial support at 1.30 m stays Unobserved
+        // (never fabricates missing rear axle support), and half-off side cliff stays Unobserved.
         let mut sup_hor = vec![0u8; bytes];
         let kf_empty = vec![0u8; bytes];
         let far_x = grid.axes[0].index(1.70) as usize;
@@ -13632,19 +12574,15 @@ mod tests {
             .with_surface_layers(&sup_hor, &obs, &kf_empty)
             .with_surface_layer_cols(&sc_hor, &obs_cols);
         let v_hor_cache = v_hor_exact.with_support_cache(&cache_hor);
-        assert!(
-            matches!(
-                v_hor_exact.query_4wheel_support_pitched([1.30, 0.0], 0.0, base_z, 0.0),
-                SupportQuery::Supported(sp) if sp.wheels_observed == 2
-            ),
-            "level 2-wheel sparse horizon at 1.30 m must stay Supported (exact)"
+        assert_eq!(
+            v_hor_exact.query_4wheel_support_pitched([1.30, 0.0], 0.0, base_z, 0.0),
+            SupportQuery::Unobserved,
+            "2-wheel partial support without rear wheels must stay Unobserved (exact)"
         );
-        assert!(
-            matches!(
-                v_hor_cache.query_4wheel_support_pitched([1.30, 0.0], 0.0, base_z, 0.0),
-                SupportQuery::Supported(sp) if sp.wheels_observed == 2
-            ),
-            "level 2-wheel sparse horizon at 1.30 m must stay Supported (cache)"
+        assert_eq!(
+            v_hor_cache.query_4wheel_support_pitched([1.30, 0.0], 0.0, base_z, 0.0),
+            SupportQuery::Unobserved,
+            "2-wheel partial support without rear wheels must stay Unobserved (cache)"
         );
         // Half-off side cliff at 1.30 m (only y >= 0 supported -> z_r_side is None) -> Unobserved.
         let mut sup_half = vec![0u8; bytes];
@@ -14251,5 +13189,1067 @@ mod tests {
         set_bit(&mut obs, sx, sy, 40, 40, iz_body);
         let v_obs = g_far.view(bits).with_surface_layers(&sup, &obs, &kf);
         assert!(!v_obs.pose_clear(pos, 0.0));
+    }
+
+    // Regression (a): on a 35 deg stair climb, full_body_occupancy_3d keeps the upper torso
+    // anchored at `base_link` (`pos_g`, preserving real nose-front & overhead soffit clearance)
+    // while centering the lower leg box vertically above the feet without shoving it +12 cm
+    // forward into the next riser.
+    #[test]
+    fn slope_35deg_torso_alignment() {
+        let (sx, sy, sz, res) = (100usize, 40usize, 60usize, 0.05_f64);
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut cfg = make_cfg(sx as i32, sy as i32, sz as i32, res);
+        cfg.aabb_min = [-1.0, -1.0, -0.20];
+        cfg.aabb_max = [4.0, 1.0, 2.80];
+        let profile = BodyProfile3d::default();
+        let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new()).with_body_profile(profile);
+        let inf = vec![0u8; bytes];
+        let meas = vec![0u8; bytes];
+        let kf = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let pitch = 35.0_f64.to_radians();
+        let (sp, cp) = pitch.sin_cos();
+        let slope = pitch.tan();
+        for ix in 0..sx {
+            let wx = cfg.aabb_min[0] + (ix as f64 + 0.5) * res;
+            let fz = (0.10 + (wx + 0.5) * slope).clamp(0.0, 2.2);
+            let iz = grid.axes[2].index(fz).clamp(0, sz as i64 - 1) as usize;
+            for iy in 4..36 {
+                set_bit(&mut sup, sx, sy, ix, iy, iz);
+            }
+        }
+        let bits = ScanBitmaps { inflated: &inf, measured: &meas };
+        let x0 = 1.50;
+        let floor0 = 0.10 + (x0 + 0.5) * slope;
+        let base_pos = [x0, 0.0, floor0 + profile.support_height_m];
+        let ex = [cp, 0.0, sp];
+        let ez = [-sp, 0.0, cp];
+        let cz_low = 0.5 * (-(profile.support_height_m - profile.wheel_ground_margin_m) - profile.upper_clearance_below_m);
+
+        // 1. Lower-leg obstacle 60 cm ahead of the vertically centered leg box along `ex`
+        // (8 cm past the 0.52 m lower front bumper, yet inside the old +12.2 cm forward-shifted
+        // lower box) must CLEAR.
+        let mut obs_ahead = vec![0u8; bytes];
+        let p_ahead = [
+            base_pos[0] + 0.60 * ex[0],
+            0.0,
+            base_pos[2] + cz_low + 0.60 * ex[2],
+        ];
+        set_bit(
+            &mut obs_ahead,
+            sx,
+            sy,
+            grid.axes[0].index(p_ahead[0]) as usize,
+            grid.axes[1].index(p_ahead[1]) as usize,
+            grid.axes[2].index(p_ahead[2]) as usize,
+        );
+        let mut obs_cols = Vec::new();
+        build_z_cols_u128(&obs_ahead, sx, sy, sz, &mut obs_cols);
+        let v_ahead = grid
+            .view(bits)
+            .with_surface_layers(&sup, &obs_ahead, &kf)
+            .with_surface_layer_cols(&[], &obs_cols);
+        assert_eq!(
+            v_ahead.full_body_occupancy_3d(base_pos, 0.0, pitch, 0.0),
+            0,
+            "lower obstacle 60 cm ahead along 35 deg ramp must clear without +12 cm forward shift"
+        );
+
+        // 2. Low soffit 3 cm inside the true vertical-standing roof (`base_pos + (up_top - 0.03)*ez`)
+        // must BLOCK (never silently drop the roof by -7.9 cm on stairs).
+        let mut obs_ceil = vec![0u8; bytes];
+        let p_ceil = [
+            base_pos[0] + (profile.upper_clearance_above_m - 0.03) * ez[0],
+            0.0,
+            base_pos[2] + (profile.upper_clearance_above_m - 0.03) * ez[2],
+        ];
+        set_bit(
+            &mut obs_ceil,
+            sx,
+            sy,
+            grid.axes[0].index(p_ceil[0]) as usize,
+            grid.axes[1].index(p_ceil[1]) as usize,
+            grid.axes[2].index(p_ceil[2]) as usize,
+        );
+        build_z_cols_u128(&obs_ceil, sx, sy, sz, &mut obs_cols);
+        let v_ceil = grid
+            .view(bits)
+            .with_surface_layers(&sup, &obs_ceil, &kf)
+            .with_surface_layer_cols(&[], &obs_cols);
+        assert_eq!(
+            v_ceil.full_body_occupancy_3d(base_pos, 0.0, pitch, 0.0),
+            1,
+            "low soffit inside vertical-standing upper roof must block"
+        );
+
+        // 3. Wall directly ahead of the torso nose (`base_pos + 0.42 * ex`) must BLOCK
+        // (never silently shift the torso -25 cm backward away from a front wall).
+        let mut obs_hit = vec![0u8; bytes];
+        let p_hit = [
+            base_pos[0] + 0.42 * ex[0] + 0.10 * ez[0],
+            0.0,
+            base_pos[2] + 0.42 * ex[2] + 0.10 * ez[2],
+        ];
+        set_bit(
+            &mut obs_hit,
+            sx,
+            sy,
+            grid.axes[0].index(p_hit[0]) as usize,
+            grid.axes[1].index(p_hit[1]) as usize,
+            grid.axes[2].index(p_hit[2]) as usize,
+        );
+        build_z_cols_u128(&obs_hit, sx, sy, sz, &mut obs_cols);
+        let v_hit = grid
+            .view(bits)
+            .with_surface_layers(&sup, &obs_hit, &kf)
+            .with_surface_layer_cols(&[], &obs_cols);
+        assert_eq!(
+            v_hit.full_body_occupancy_3d(base_pos, 0.0, pitch, 0.0),
+            1,
+            "front wall ahead of base_link torso on 35 deg stair must block"
+        );
+    }
+
+    // Regression (b): 2 cm handrail hit_bounds clears 6 cm away from body edge, while
+    // 45 deg yaw XY bounds, Z half-voxel extent, Z OOB guard, and 14 cm curbs stay conservative.
+    #[test]
+    fn hit_bounds_handrail_clearance() {
+        let (sx, sy, sz, res) = (64usize, 48usize, 32usize, 0.08_f64);
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut cfg = make_cfg(sx as i32, sy as i32, sz as i32, res);
+        cfg.aabb_min = [-2.56, -1.92, -0.64];
+        cfg.aabb_max = [2.56, 1.92, 1.92];
+        let profile = BodyProfile3d::default(); // upper_half_width = 0.31 m
+        let grid_coarse =
+            ScanGrid::from_parts(&cfg, Vec::new(), Vec::new()).with_body_profile(profile);
+        let inf = vec![0u8; bytes];
+        let meas = vec![0u8; bytes];
+        let kf = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let fz = grid_coarse.axes[2].index(0.04) as usize;
+        for iy in 2..46 {
+            for ix in 2..62 {
+                set_bit(&mut sup, sx, sy, ix, iy, fz);
+            }
+        }
+        let bits = ScanBitmaps { inflated: &inf, measured: &meas };
+
+        // 2 cm stair handrail at y = 0.39 m (spans [0.38, 0.40]) inside coarse voxel y in [0.32, 0.40].
+        // Robot at y = +0.02 has body edge at y = +0.33 m (6 cm away from rail, yet overlaps coarse voxel).
+        let mut obs_rail = vec![0u8; bytes];
+        let rx = grid_coarse.axes[0].index(0.04) as usize;
+        let ry = grid_coarse.axes[1].index(0.36) as usize;
+        let rz = grid_coarse.axes[2].index(0.52) as usize;
+        set_bit(&mut obs_rail, sx, sy, rx, ry, rz);
+        let mut obs_cols = Vec::new();
+        build_z_cols_u128(&obs_rail, sx, sy, sz, &mut obs_cols);
+
+        let rail_aabb = LtNavAabb {
+            center: LtNavVec3 { x: 0.04, y: 0.39, z: 0.52 },
+            half_size: LtNavVec3 { x: 0.01, y: 0.01, z: 0.02 },
+        };
+        let grid_hb = grid_coarse.clone().with_hit_bounds(Arc::new(
+            NavTerrain::from_hit_bounds(&[rail_aabb], res).unwrap(),
+        ));
+        let pos_far = [0.0, 0.02, 0.04 + profile.support_height_m];
+        // Coarse voxel without hit_bounds conservatively blocks; refined hit_bounds clears 6 cm away.
+        assert_eq!(
+            grid_coarse
+                .view(bits)
+                .with_surface_layers(&sup, &obs_rail, &kf)
+                .with_surface_layer_cols(&[], &obs_cols)
+                .full_body_occupancy_3d(pos_far, 0.0, 0.0, 0.0),
+            1,
+            "coarse 8 cm voxel overlapping body edge must block without hit_bounds"
+        );
+        for use_cols in [false, true] {
+            let mut v = grid_hb.view(bits).with_surface_layers(&sup, &obs_rail, &kf);
+            if use_cols {
+                v = v.with_surface_layer_cols(&[], &obs_cols);
+            }
+            assert_eq!(
+                v.full_body_occupancy_3d(pos_far, 0.0, 0.0, 0.0),
+                0,
+                "2 cm handrail 6 cm away must clear with hit_bounds (use_cols={use_cols})"
+            );
+            assert_eq!(
+                v.full_body_occupancy_3d(pos_far, 0.0, 0.05, 0.0),
+                0,
+                "2 cm handrail 6 cm away must also clear in pitched SAT with hit_bounds"
+            );
+            // Moving robot edge to y = 0.385 m (overlapping [0.38, 0.40]) must block.
+            let pos_touch = [0.0, 0.075, 0.04 + profile.support_height_m];
+            assert_eq!(
+                v.full_body_occupancy_3d(pos_touch, 0.0, 0.0, 0.0),
+                1,
+                "touching 2 cm handrail must still block with hit_bounds"
+            );
+        }
+
+        // 45 deg yaw conservative XY SAT: coarse voxel center (-0.28, +0.20) has nearest corner
+        // (-0.24, +0.16) 2.7 cm INSIDE the rotated torso (projected center dist 0.3394 m > old
+        // 0.31 + 0.025 = 0.335 m, inside true 0.31 + 0.04*sqrt(2) = 0.3666 m), whereas (-0.28, +0.28)
+        // stays genuinely outside.
+        let yaw45 = std::f64::consts::FRAC_PI_4;
+        let mut obs45 = vec![0u8; bytes];
+        set_bit(
+            &mut obs45,
+            sx,
+            sy,
+            grid_coarse.axes[0].index(-0.28) as usize,
+            grid_coarse.axes[1].index(0.20) as usize,
+            rz,
+        );
+        build_z_cols_u128(&obs45, sx, sy, sz, &mut obs_cols);
+        let v45 = grid_coarse
+            .view(bits)
+            .with_surface_layers(&sup, &obs45, &kf)
+            .with_surface_layer_cols(&[], &obs_cols);
+        assert_eq!(
+            v45.full_body_occupancy_3d([0.0, 0.0, 0.04 + profile.support_height_m], yaw45, 0.0, 0.0),
+            1,
+            "45 deg yaw coarse voxel corner must not under-cover by -3.16 cm"
+        );
+        obs45.fill(0);
+        set_bit(
+            &mut obs45,
+            sx,
+            sy,
+            grid_coarse.axes[0].index(-0.28) as usize,
+            grid_coarse.axes[1].index(0.28) as usize,
+            rz,
+        );
+        build_z_cols_u128(&obs45, sx, sy, sz, &mut obs_cols);
+        let v45_out = grid_coarse
+            .view(bits)
+            .with_surface_layers(&sup, &obs45, &kf)
+            .with_surface_layer_cols(&[], &obs_cols);
+        assert_eq!(
+            v45_out.full_body_occupancy_3d(
+                [0.0, 0.0, 0.04 + profile.support_height_m],
+                yaw45,
+                0.0,
+                0.0
+            ),
+            0,
+            "45 deg yaw voxel genuinely outside rotated torso must stay clear"
+        );
+
+        // Explicit Z out-of-bounds guard: base_z near aabb_max[2] so upper box exits Z must return -1.
+        let empty_obs = vec![0u8; bytes];
+        let v_empty = grid_coarse.view(bits).with_surface_layers(&sup, &empty_obs, &kf);
+        assert_eq!(
+            v_empty.full_body_occupancy_3d([0.0, 0.0, 1.80], 0.0, 0.0, 0.0),
+            -1,
+            "upper box protruding past aabb_max[2] must return -1 (OOB)"
+        );
+        assert_eq!(
+            v_empty.full_body_occupancy_3d([0.0, 0.0, -0.40], 0.0, 0.0, 0.0),
+            -1,
+            "lower box protruding below aabb_min[2] must return -1 (OOB)"
+        );
+    }
+
+    // Regression (c): SupportSurfaceCache::is_valid_for must invalidate on aabb_min_z,
+    // resolution, or body_profile changes even when (size_x, size_y, size_z) stay identical.
+    #[test]
+    fn support_cache_invalidation() {
+        let (sx, sy, sz, res) = (16usize, 16usize, 16usize, 0.08_f64);
+        let mut cfg = make_cfg(sx as i32, sy as i32, sz as i32, res);
+        cfg.aabb_min = [-0.64, -0.64, -0.32];
+        cfg.aabb_max = [0.64, 0.64, 0.96];
+        let profile = BodyProfile3d::default();
+        let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new()).with_body_profile(profile);
+        let sup_cols = vec![1u128 << 4; sx * sy];
+        let obs_cols = vec![0u128; sx * sy];
+        let kf = vec![0u8; (sx * sy * sz).div_ceil(8)];
+        let cache = SupportSurfaceCache::build(&grid, &sup_cols, &obs_cols, &kf);
+        assert!(cache.is_valid_for(&grid));
+
+        // 1. Shift aabb_min_z -> invalid.
+        let mut cfg_z = cfg;
+        cfg_z.aabb_min[2] += 0.08;
+        cfg_z.aabb_max[2] += 0.08;
+        let grid_z = ScanGrid::from_parts(&cfg_z, Vec::new(), Vec::new()).with_body_profile(profile);
+        assert!(!cache.is_valid_for(&grid_z), "cache must invalidate on aabb_min_z change");
+
+        // 2. Change resolution -> invalid.
+        let mut cfg_res = cfg;
+        cfg_res.resolution = 0.05;
+        cfg_res.aabb_max = [
+            cfg_res.aabb_min[0] + sx as f64 * 0.05,
+            cfg_res.aabb_min[1] + sy as f64 * 0.05,
+            cfg_res.aabb_min[2] + sz as f64 * 0.05,
+        ];
+        let grid_res =
+            ScanGrid::from_parts(&cfg_res, Vec::new(), Vec::new()).with_body_profile(profile);
+        assert!(!cache.is_valid_for(&grid_res), "cache must invalidate on resolution change");
+
+        // 3. Change body_profile -> invalid.
+        let mut prof2 = profile;
+        prof2.max_step_height_m = 0.18;
+        let grid_prof = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new()).with_body_profile(prof2);
+        assert!(!cache.is_valid_for(&grid_prof), "cache must invalidate on body_profile change");
+    }
+
+    // Regression (d): real cliff with 3 legs on ledge and 1 leg over void is REJECTED
+    // (both with downward drop-off kf -> Blocked and in -7 deg blind zone kf=0 -> Unobserved,
+    // never Supported), and 1-leg near_startup is also rejected.
+    #[test]
+    fn cliff_3legs_1void_rejected() {
+        let (sx, sy, sz, res) = (64usize, 48usize, 32usize, 0.08_f64);
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut cfg = make_cfg(sx as i32, sy as i32, sz as i32, res);
+        cfg.aabb_min = [-2.56, -1.92, -1.28];
+        cfg.aabb_max = [2.56, 1.92, 1.28];
+        cfg.robot_pos = [0.0, 0.0, 0.04 + BodyProfile3d::default().support_height_m];
+        let profile = BodyProfile3d::default();
+        let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new()).with_body_profile(profile);
+        let inf = vec![0u8; bytes];
+        let meas = vec![0u8; bytes];
+        let obs = vec![0u8; bytes];
+        let bits = ScanBitmaps { inflated: &inf, measured: &meas };
+        let fz = grid.axes[2].index(0.04) as usize;
+        let base_z = 0.04 + profile.support_height_m;
+
+        // Ledge supports FL, RL, RR while the front-right quadrant (x >= 0.24, y <= -0.08) is void.
+        let mut sup = vec![0u8; bytes];
+        let mut kf_drop = vec![0u8; bytes];
+        let kf_blind = vec![0u8; bytes];
+        for iy in 4..44 {
+            let wy = cfg.aabb_min[1] + (iy as f64 + 0.5) * res;
+            for ix in 4..60 {
+                let wx = cfg.aabb_min[0] + (ix as f64 + 0.5) * res;
+                if wx >= 0.24 && wy <= -0.08 {
+                    for iz in (fz - 6)..=(fz - 4) {
+                        set_bit(&mut kf_drop, sx, sy, ix, iy, iz);
+                    }
+                } else {
+                    set_bit(&mut sup, sx, sy, ix, iy, fz);
+                }
+            }
+        }
+        let mut sup_cols = Vec::new();
+        let mut obs_cols = Vec::new();
+        build_z_cols_u128(&sup, sx, sy, sz, &mut sup_cols);
+        build_z_cols_u128(&obs, sx, sy, sz, &mut obs_cols);
+        let cache_blind = SupportSurfaceCache::build(&grid, &sup_cols, &obs_cols, &kf_blind);
+        let cache_drop = SupportSurfaceCache::build(&grid, &sup_cols, &obs_cols, &kf_drop);
+
+        let v_blind = grid
+            .view(bits)
+            .with_surface_layers(&sup, &obs, &kf_blind)
+            .with_surface_layer_cols(&sup_cols, &obs_cols);
+        let v_blind_c = v_blind.with_support_cache(&cache_blind);
+        assert_eq!(
+            v_blind.query_4wheel_support_pitched([0.0, 0.0], 0.0, base_z, 0.0),
+            SupportQuery::Unobserved,
+            "3 legs on ledge + 1 leg over blind-zone void must NOT claim Supported (exact)"
+        );
+        assert_eq!(
+            v_blind_c.query_4wheel_support_pitched([0.0, 0.0], 0.0, base_z, 0.0),
+            SupportQuery::Unobserved,
+            "3 legs on ledge + 1 leg over blind-zone void must NOT claim Supported (cache)"
+        );
+
+        let v_drop = grid
+            .view(bits)
+            .with_surface_layers(&sup, &obs, &kf_drop)
+            .with_surface_layer_cols(&sup_cols, &obs_cols);
+        let v_drop_c = v_drop.with_support_cache(&cache_drop);
+        assert_eq!(
+            v_drop.query_4wheel_support_pitched([0.0, 0.0], 0.0, base_z, 0.0),
+            SupportQuery::Blocked,
+            "3 legs on ledge + 1 leg over confirmed drop void must return Blocked (exact)"
+        );
+        assert_eq!(
+            v_drop_c.query_4wheel_support_pitched([0.0, 0.0], 0.0, base_z, 0.0),
+            SupportQuery::Blocked,
+            "3 legs on ledge + 1 leg over confirmed drop void must return Blocked (cache)"
+        );
+
+        // 1-leg near_startup check (within 0.18 m of robot_pos): only RL supported -> Unobserved.
+        let mut sup_1leg = vec![0u8; bytes];
+        let rl_x = grid.axes[0].index(-profile.wheelbase_half_m) as usize;
+        let rl_y = grid.axes[1].index(profile.track_half_m) as usize;
+        set_bit(&mut sup_1leg, sx, sy, rl_x, rl_y, fz);
+        let v_1leg = grid.view(bits).with_surface_layers(&sup_1leg, &obs, &kf_blind);
+        assert_eq!(
+            v_1leg.query_4wheel_support_pitched([0.05, 0.0], 0.0, base_z, 0.0),
+            SupportQuery::Unobserved,
+            "1-leg support near startup must never claim Supported"
+        );
+    }
+
+    // Regression (e): braking_occupancy_full_body aligns with MPPI by bridging an isolated
+    // 1-voxel noise pinhole when clear Support resumes immediately, while hard-braking on real cliffs.
+    #[test]
+    fn braking_pinhole_vs_real_cliff() {
+        let (sx, sy, sz, res) = (80usize, 48usize, 32usize, 0.08_f64);
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut cfg = make_cfg(sx as i32, sy as i32, sz as i32, res);
+        cfg.aabb_min = [-2.56, -1.92, -1.28];
+        cfg.aabb_max = [3.84, 1.92, 1.28];
+        let profile = BodyProfile3d::default();
+        let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new()).with_body_profile(profile);
+        let inf = vec![0u8; bytes];
+        let meas = vec![0u8; bytes];
+        let obs = vec![0u8; bytes];
+        let bits = ScanBitmaps { inflated: &inf, measured: &meas };
+        let fz = grid.axes[2].index(0.04) as usize;
+        let start = [0.0, 0.0, 0.04 + profile.support_height_m];
+
+        // 1. Continuous floor with a single 1-voxel noise pinhole at front-wheel x = +0.52 m.
+        let mut sup_pin = vec![0u8; bytes];
+        let mut kf_pin = vec![0u8; bytes];
+        let pin_x = grid.axes[0].index(0.52) as usize;
+        let fl_y = grid.axes[1].index(profile.track_half_m) as usize;
+        for iy in 4..44 {
+            for ix in 4..76 {
+                if ix != pin_x || iy != fl_y {
+                    set_bit(&mut sup_pin, sx, sy, ix, iy, fz);
+                }
+            }
+        }
+        for iz in (fz - 5)..=(fz - 4) {
+            set_bit(&mut kf_pin, sx, sy, pin_x, fl_y, iz);
+        }
+        let v_pin = grid.view(bits).with_surface_layers(&sup_pin, &obs, &kf_pin);
+        assert_eq!(
+            v_pin.braking_occupancy_full_body(
+                start, 0.0, 0.0, profile.support_height_m, 0.6, 0.0, 0.0, 0.15, 1.0, 2.0
+            ),
+            0,
+            "isolated 1-voxel noise pinhole with clear Support beyond must not trigger braking whiplash"
+        );
+        assert!(
+            (v_pin.braking_scale_full_body(
+                start, 0.0, 0.0, profile.support_height_m, 0.6, 0.0, 0.0, 0.15, 1.0, 2.0
+            ) - 1.0)
+                .abs()
+                < 1e-6
+        );
+
+        // 2. Real cliff starting at x = +0.52 m (no continuing support beyond) must hard-brake.
+        let mut sup_cliff = vec![0u8; bytes];
+        let mut kf_cliff = vec![0u8; bytes];
+        for iy in 4..44 {
+            for ix in 4..pin_x {
+                set_bit(&mut sup_cliff, sx, sy, ix, iy, fz);
+            }
+            for ix in pin_x..76 {
+                for iz in (fz - 5)..=(fz - 4) {
+                    set_bit(&mut kf_cliff, sx, sy, ix, iy, iz);
+                }
+            }
+        }
+        let v_cliff = grid.view(bits).with_surface_layers(&sup_cliff, &obs, &kf_cliff);
+        assert_eq!(
+            v_cliff.braking_occupancy_full_body(
+                start, 0.0, 0.0, profile.support_height_m, 0.6, 0.0, 0.0, 0.15, 1.0, 2.0
+            ),
+            1,
+            "real cliff ahead must strictly hard-brake"
+        );
+    }
+
+    // Combined yaw/pitch/roll 3D SAT parity across cached cols, uncached cols, and raw bitmap,
+    // plus non-identity grid_from_planning transform and 180-deg inverted orientation check.
+    #[test]
+    fn rot_tilt_sat_parity() {
+        let (sx, sy, sz, res) = (64usize, 64usize, 48usize, 0.08_f64);
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut cfg = make_cfg(sx as i32, sy as i32, sz as i32, res);
+        cfg.aabb_min = [-2.56, -2.56, -0.96];
+        cfg.aabb_max = [2.56, 2.56, 2.88];
+        let profile = BodyProfile3d::default();
+        let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new()).with_body_profile(profile);
+        let inf = vec![0u8; bytes];
+        let meas = vec![0u8; bytes];
+        let sup = vec![0u8; bytes];
+        let kf = vec![0u8; bytes];
+        let bits = ScanBitmaps { inflated: &inf, measured: &meas };
+        let base_pos = [0.0, 0.0, 0.80];
+
+        // 1. Combined yaw + pitch + roll (positive and negative) 3-way parity.
+        for &(yaw, pitch, roll) in &[(0.65_f64, 0.52_f64, 0.30_f64), (-0.80, -0.45, -0.25)] {
+            let (syaw, cyaw) = yaw.sin_cos();
+            let (sp, cp) = pitch.sin_cos();
+            let (sr, cr) = roll.sin_cos();
+            let ex = [cp * cyaw, cp * syaw, sp];
+            let ey = [-sp * sr * cyaw - cr * syaw, -sp * sr * syaw + cr * cyaw, cp * sr];
+            let ez = [-sp * cr * cyaw + sr * syaw, -sp * cr * syaw - sr * cyaw, cp * cr];
+            let torso = base_pos;
+            let p_in = [
+                torso[0] + 0.44 * ex[0] + 0.27 * ey[0] + 0.30 * ez[0],
+                torso[1] + 0.44 * ex[1] + 0.27 * ey[1] + 0.30 * ez[1],
+                torso[2] + 0.44 * ex[2] + 0.27 * ey[2] + 0.30 * ez[2],
+            ];
+            let p_out = [
+                torso[0] + 0.62 * ex[0] + 0.45 * ey[0] + 0.48 * ez[0],
+                torso[1] + 0.62 * ex[1] + 0.45 * ey[1] + 0.48 * ez[1],
+                torso[2] + 0.62 * ex[2] + 0.45 * ey[2] + 0.48 * ez[2],
+            ];
+            for (pt, expected, tag) in [(p_in, 1, "tilted corner hit"), (p_out, 0, "tilted corner clear")] {
+                let mut obs = vec![0u8; bytes];
+                set_bit(
+                    &mut obs,
+                    sx,
+                    sy,
+                    grid.axes[0].index(pt[0]) as usize,
+                    grid.axes[1].index(pt[1]) as usize,
+                    grid.axes[2].index(pt[2]) as usize,
+                );
+                let mut obs_cols = Vec::new();
+                let sup_cols = vec![0u128; sx * sy];
+                build_z_cols_u128(&obs, sx, sy, sz, &mut obs_cols);
+                let cache = SupportSurfaceCache::build(&grid, &sup_cols, &obs_cols, &kf);
+                let v_raw = grid.view(bits).with_surface_layers(&sup, &obs, &kf);
+                let v_cols = v_raw.with_surface_layer_cols(&sup_cols, &obs_cols);
+                let v_cache = v_cols.with_support_cache(&cache);
+                assert_eq!(v_raw.full_body_occupancy_3d(base_pos, yaw, pitch, roll), expected, "{tag} (raw)");
+                assert_eq!(v_cols.full_body_occupancy_3d(base_pos, yaw, pitch, roll), expected, "{tag} (cols)");
+                assert_eq!(v_cache.full_body_occupancy_3d(base_pos, yaw, pitch, roll), expected, "{tag} (cache)");
+            }
+        }
+
+        // 2. Non-identity grid_from_planning transform (+90 deg yaw + translation).
+        let mut cfg_rot = cfg;
+        cfg_rot.grid_from_planning_translation = [0.20, -0.30, 0.10];
+        cfg_rot.grid_from_planning_yaw = std::f64::consts::FRAC_PI_2;
+        cfg_rot.grid_from_planning_cos = 0.0;
+        cfg_rot.grid_from_planning_sin = 1.0;
+        let grid_rot = ScanGrid::from_parts(&cfg_rot, Vec::new(), Vec::new()).with_body_profile(profile);
+        let mut obs_rot = vec![0u8; bytes];
+        // Planning [0, 0, 0.50], yaw = 0 -> grid [0.20, -0.30, 0.60], facing +Y.
+        // Voxel at grid [0.20, +0.10, 0.72] sits 40 cm ahead along +Y (inside front nose).
+        set_bit(
+            &mut obs_rot,
+            sx,
+            sy,
+            grid_rot.axes[0].index(0.20) as usize,
+            grid_rot.axes[1].index(0.10) as usize,
+            grid_rot.axes[2].index(0.72) as usize,
+        );
+        let v_rot = grid_rot.view(bits).with_surface_layers(&sup, &obs_rot, &kf);
+        assert_eq!(v_rot.full_body_occupancy_3d([0.0, 0.0, 0.50], 0.0, 0.0, 0.0), 1);
+        obs_rot.fill(0);
+        // Voxel at grid [0.64, -0.30, 0.72] sits 44 cm to +X (lateral > 31 cm half-width -> clear).
+        set_bit(
+            &mut obs_rot,
+            sx,
+            sy,
+            grid_rot.axes[0].index(0.64) as usize,
+            grid_rot.axes[1].index(-0.30) as usize,
+            grid_rot.axes[2].index(0.72) as usize,
+        );
+        let v_rot_clear = grid_rot.view(bits).with_surface_layers(&sup, &obs_rot, &kf);
+        assert_eq!(v_rot_clear.full_body_occupancy_3d([0.0, 0.0, 0.50], 0.0, 0.0, 0.0), 0);
+
+        // 3. 180-deg inverted orientation (sp=0, cp=-1) must NOT take upright fast path.
+        // With `torso_g = pos_g`, upright `up_obb` spans `[base_z, base_z + 0.35]` whereas
+        // inverted `cp=-1` flips `up_obb` to `[base_z - 0.35, base_z]`.
+        let mut obs_inv = vec![0u8; bytes];
+        let z_inv = base_pos[2] + 0.20;
+        set_bit(
+            &mut obs_inv,
+            sx,
+            sy,
+            grid.axes[0].index(0.0) as usize,
+            grid.axes[1].index(0.0) as usize,
+            grid.axes[2].index(z_inv) as usize,
+        );
+        let mut obs_cols = Vec::new();
+        let sup_cols = vec![0u128; sx * sy];
+        build_z_cols_u128(&obs_inv, sx, sy, sz, &mut obs_cols);
+        let cache = SupportSurfaceCache::build(&grid, &sup_cols, &obs_cols, &kf);
+        let v_inv = grid
+            .view(bits)
+            .with_surface_layers(&sup, &obs_inv, &kf)
+            .with_surface_layer_cols(&sup_cols, &obs_cols)
+            .with_support_cache(&cache);
+        assert_eq!(v_inv.full_body_occupancy_3d_sc(base_pos, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0), 1);
+        assert_eq!(
+            v_inv.full_body_occupancy_3d_sc(base_pos, 1.0, 0.0, 0.0, -1.0, 0.0, 1.0),
+            0,
+            "inverted cp=-1 pose must flip up_obb downward instead of taking upright fast path"
+        );
+    }
+
+    // Contact-boundary verification: exact X/Z faces, 10 cm low curb on 8 cm grid, 4x4 block &
+    // 64-bit Z word boundaries, and hit_bounds exact inclusive lower face.
+    #[test]
+    fn contact_boundary_precision() {
+        let (sx, sy, sz, res) = (48usize, 48usize, 80usize, 0.08_f64);
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut cfg = make_cfg(sx as i32, sy as i32, sz as i32, res);
+        cfg.aabb_min = [-1.92, -1.92, -0.64];
+        cfg.aabb_max = [1.92, 1.92, 5.76];
+        let profile = BodyProfile3d::default();
+        let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new()).with_body_profile(profile);
+        let inf = vec![0u8; bytes];
+        let meas = vec![0u8; bytes];
+        let sup = vec![0u8; bytes];
+        let kf = vec![0u8; bytes];
+        let sup_cols = vec![0u128; sx * sy];
+        let bits = ScanBitmaps { inflated: &inf, measured: &meas };
+
+        // 1. Exact X face contact: voxel [0.64, 0.72] vs lower front bumper (hl = 0.52).
+        let mut obs = vec![0u8; bytes];
+        let ox = grid.axes[0].index(0.68) as usize;
+        let oy = grid.axes[1].index(0.0) as usize;
+        let oz = grid.axes[2].index(0.32) as usize;
+        set_bit(&mut obs, sx, sy, ox, oy, oz);
+        let mut obs_cols = Vec::new();
+        build_z_cols_u128(&obs, sx, sy, sz, &mut obs_cols);
+        let cache = SupportSurfaceCache::build(&grid, &sup_cols, &obs_cols, &kf);
+        let v = grid
+            .view(bits)
+            .with_surface_layers(&sup, &obs, &kf)
+            .with_surface_layer_cols(&sup_cols, &obs_cols)
+            .with_support_cache(&cache);
+        assert_eq!(v.full_body_occupancy_3d([0.12, 0.0, 0.50], 0.0, 0.0, 0.0), 1, "exact X face contact");
+        assert_eq!(v.full_body_occupancy_3d([0.12 - 1e-4, 0.0, 0.50], 0.0, 0.0, 0.0), 0, "0.1 mm X clearance");
+
+        // 2. Exact Z top face contact: voxel [0.96, 1.04] vs upper top (base_z + 0.35).
+        obs.fill(0);
+        let oz_top = grid.axes[2].index(1.00) as usize;
+        set_bit(&mut obs, sx, sy, grid.axes[0].index(0.0) as usize, oy, oz_top);
+        build_z_cols_u128(&obs, sx, sy, sz, &mut obs_cols);
+        let cache_z = SupportSurfaceCache::build(&grid, &sup_cols, &obs_cols, &kf);
+        let vz = grid
+            .view(bits)
+            .with_surface_layers(&sup, &obs, &kf)
+            .with_surface_layer_cols(&sup_cols, &obs_cols)
+            .with_support_cache(&cache_z);
+        assert_eq!(vz.full_body_occupancy_3d([0.0, 0.0, 0.61], 0.0, 0.0, 0.0), 1, "exact Z face contact");
+        assert_eq!(vz.full_body_occupancy_3d([0.0, 0.0, 0.61 - 1e-4], 0.0, 0.0, 0.0), 0, "0.1 mm Z clearance");
+
+        // 3. Low curb at z in [0.08, 0.16] on 8 cm grid (floor z = 0.04, low_bot = 0.10) must block.
+        obs.fill(0);
+        set_bit(&mut obs, sx, sy, grid.axes[0].index(0.30) as usize, oy, grid.axes[2].index(0.12) as usize);
+        let v_curb = grid.view(bits).with_surface_layers(&sup, &obs, &kf);
+        assert_eq!(
+            v_curb.full_body_occupancy_3d([0.0, 0.0, 0.04 + profile.support_height_m], 0.0, 0.0, 0.0),
+            1,
+            "low curb above wheel_ground_margin must not slip under lower box on 8 cm grid"
+        );
+
+        // 4. 4x4 obs_block4_z tile boundary (ix=4, iy=4) + 64-bit Z word boundary (iz=64).
+        obs.fill(0);
+        let (bx_ix, bx_iy, bx_iz) = (28usize, 28usize, 64usize);
+        set_bit(&mut obs, sx, sy, bx_ix, bx_iy, bx_iz);
+        build_z_cols_u128(&obs, sx, sy, sz, &mut obs_cols);
+        let cache64 = SupportSurfaceCache::build(&grid, &sup_cols, &obs_cols, &kf);
+        let v64 = grid
+            .view(bits)
+            .with_surface_layers(&sup, &obs, &kf)
+            .with_surface_layer_cols(&sup_cols, &obs_cols)
+            .with_support_cache(&cache64);
+        let pt64 = [
+            cfg.aabb_min[0] + (bx_ix as f64 + 0.5) * res,
+            cfg.aabb_min[1] + (bx_iy as f64 + 0.5) * res,
+            cfg.aabb_min[2] + (bx_iz as f64 + 0.5) * res,
+        ];
+        assert_eq!(v64.full_body_occupancy_3d(pt64, 0.0, 0.0, 0.0), 1, "iz=64 across u64/u128 boundary");
+
+        // 5. hit_bounds exact inclusive lower face x = 0.64 inside voxel [0.64, 0.72].
+        obs.fill(0);
+        set_bit(&mut obs, sx, sy, ox, oy, oz);
+        let hb_face = LtNavAabb {
+            center: LtNavVec3 { x: 0.64, y: 0.04, z: 0.32 },
+            half_size: LtNavVec3 { x: 0.002, y: 0.002, z: 0.002 },
+        };
+        let grid_hb = grid.clone().with_hit_bounds(Arc::new(NavTerrain::from_hit_bounds(&[hb_face], res).unwrap()));
+        let v_hb = grid_hb.view(bits).with_surface_layers(&sup, &obs, &kf);
+        assert_eq!(v_hb.full_body_occupancy_3d([0.12, 0.0, 0.50], 0.0, 0.0, 0.0), 1, "hit_bounds inclusive lower face");
+        assert_eq!(v_hb.full_body_occupancy_3d([0.10, 0.0, 0.50], 0.0, 0.0, 0.0), 0, "clear before hit_bounds face");
+    }
+
+    // Degenerate geometry safety: zero-thickness hit_bounds, NaN/Inf inputs (including fast-path
+    // cp=NaN), zero-height upper profile, and sz > 128 raw bitmap fallback.
+    #[test]
+    fn degenerate_geom_safety() {
+        let (sx, sy, sz, res) = (40usize, 40usize, 32usize, 0.08_f64);
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut cfg = make_cfg(sx as i32, sy as i32, sz as i32, res);
+        cfg.aabb_min = [-1.60, -1.60, -0.64];
+        cfg.aabb_max = [1.60, 1.60, 1.92];
+        let profile = BodyProfile3d::default();
+        let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new()).with_body_profile(profile);
+        let inf = vec![0u8; bytes];
+        let meas = vec![0u8; bytes];
+        let sup = vec![0u8; bytes];
+        let kf = vec![0u8; bytes];
+        let sup_cols = vec![0u128; sx * sy];
+        let bits = ScanBitmaps { inflated: &inf, measured: &meas };
+
+        // 1. Zero-thickness point hit_bounds (half_size == 0).
+        let mut obs = vec![0u8; bytes];
+        let (ox, oy, oz) = (
+            grid.axes[0].index(0.52) as usize,
+            grid.axes[1].index(0.04) as usize,
+            grid.axes[2].index(0.44) as usize,
+        );
+        set_bit(&mut obs, sx, sy, ox, oy, oz);
+        let pt_hit = LtNavAabb {
+            center: LtNavVec3 { x: 0.55, y: 0.04, z: 0.44 },
+            half_size: LtNavVec3 { x: 0.0, y: 0.0, z: 0.0 },
+        };
+        let grid_pt = grid.clone().with_hit_bounds(Arc::new(NavTerrain::from_hit_bounds(&[pt_hit], res).unwrap()));
+        let v_pt = grid_pt.view(bits).with_surface_layers(&sup, &obs, &kf);
+        assert_eq!(v_pt.full_body_occupancy_3d([0.0, 0.0, 0.50], 0.0, 0.0, 0.0), 0, "point hit 3 cm ahead clears");
+        assert_eq!(v_pt.full_body_occupancy_3d([0.04, 0.0, 0.50], 0.0, 0.0, 0.0), 1, "point hit inside box blocks");
+        assert_eq!(v_pt.full_body_occupancy_3d([0.04, 0.0, 0.50], 0.0, 0.08, 0.05), 0, "tilted nose lifts clear of 0.55 point");
+        assert_eq!(v_pt.full_body_occupancy_3d([0.08, 0.0, 0.50], 0.0, 0.08, 0.05), 1, "point hit inside tilted box blocks");
+
+        // 2. Non-finite inputs must fail closed (-1), including fast-path cp=NaN.
+        let obs_empty = vec![0u8; bytes];
+        let obs_cols = vec![0u128; sx * sy];
+        let cache = SupportSurfaceCache::build(&grid, &sup_cols, &obs_cols, &kf);
+        let vc = grid
+            .view(bits)
+            .with_surface_layers(&sup, &obs_empty, &kf)
+            .with_surface_layer_cols(&sup_cols, &obs_cols)
+            .with_support_cache(&cache);
+        assert_eq!(vc.full_body_occupancy_3d([f64::NAN, 0.0, 0.50], 0.0, 0.0, 0.0), -1);
+        assert_eq!(vc.full_body_occupancy_3d([0.0, 0.0, f64::INFINITY], 0.0, 0.0, 0.0), -1);
+        assert_eq!(vc.full_body_occupancy_3d([0.0, 0.0, 0.50], f64::NAN, 0.0, 0.0), -1);
+        assert_eq!(vc.full_body_occupancy_3d_sc([0.0, 0.0, 0.50], 1.0, 0.0, 0.0, f64::NAN, 0.0, 1.0), -1);
+        assert_eq!(vc.full_body_occupancy_3d_sc([0.0, 0.0, 0.50], 1.0, 0.0, 0.0, 1.0, 0.0, f64::INFINITY), -1);
+
+        // 3. Degenerate zero-height upper box: lower box still detects collisions & OOB.
+        let mut prof_no_up = profile;
+        prof_no_up.upper_clearance_below_m = 0.0;
+        prof_no_up.upper_clearance_above_m = 0.0;
+        let g_noup = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new()).with_body_profile(prof_no_up);
+        let v_noup = g_noup.view(bits).with_surface_layers(&sup, &obs, &kf);
+        assert_eq!(v_noup.full_body_occupancy_3d([0.04, 0.0, 0.50], 0.0, 0.0, 0.0), 1);
+        assert_eq!(v_noup.full_body_occupancy_3d([0.0, 0.0, -0.50], 0.0, 0.0, 0.0), -1);
+
+        // 4. Tall grid sz = 140 (> 128) forces raw Z-major bitmap fallback with hit_bounds.
+        let (sx2, sy2, sz2) = (32usize, 32usize, 140usize);
+        let bytes2 = (sx2 * sy2 * sz2).div_ceil(8);
+        let mut cfg2 = make_cfg(sx2 as i32, sy2 as i32, sz2 as i32, res);
+        cfg2.aabb_min = [-1.28, -1.28, -0.64];
+        cfg2.aabb_max = [1.28, 1.28, -0.64 + sz2 as f64 * res];
+        let mut obs2 = vec![0u8; bytes2];
+        let sup2 = vec![0u8; bytes2];
+        let kf2 = vec![0u8; bytes2];
+        let inf2 = vec![0u8; bytes2];
+        let meas2 = vec![0u8; bytes2];
+        let bits2 = ScanBitmaps { inflated: &inf2, measured: &meas2 };
+        let g2_base = ScanGrid::from_parts(&cfg2, Vec::new(), Vec::new()).with_body_profile(profile);
+        let iz_hi = 130usize;
+        let z_hi = cfg2.aabb_min[2] + (iz_hi as f64 + 0.5) * res;
+        set_bit(&mut obs2, sx2, sy2, g2_base.axes[0].index(0.52) as usize, g2_base.axes[1].index(0.04) as usize, iz_hi);
+        let hb2 = LtNavAabb {
+            center: LtNavVec3 { x: 0.55, y: 0.04, z: z_hi },
+            half_size: LtNavVec3 { x: 0.005, y: 0.005, z: 0.01 },
+        };
+        let g2 = g2_base.with_hit_bounds(Arc::new(NavTerrain::from_hit_bounds(&[hb2], res).unwrap()));
+        let v2 = g2.view(bits2).with_surface_layers(&sup2, &obs2, &kf2);
+        assert_eq!(v2.full_body_occupancy_3d([0.04, 0.0, z_hi], 0.0, 0.0, 0.0), 0, "sz>128 hit_bounds clear");
+        assert_eq!(v2.full_body_occupancy_3d([0.08, 0.0, z_hi], 0.0, 0.0, 0.0), 1, "sz>128 hit_bounds hit");
+    }
+
+    // Unknown occupancy & partial-OOB safety: unobserved hit_bounds voxels remain conservatively
+    // blocked, partial OOB still catches in-bounds obstacles (1 beats -1), and Blocked->Unobserved
+    // braking transitions hard-stop.
+    #[test]
+    fn unknown_occ_and_partial_oob() {
+        let (sx, sy, sz, res) = (48usize, 40usize, 32usize, 0.08_f64);
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut cfg = make_cfg(sx as i32, sy as i32, sz as i32, res);
+        cfg.aabb_min = [-1.92, -1.60, -0.64];
+        cfg.aabb_max = [1.92, 1.60, 1.92];
+        let profile = BodyProfile3d::default();
+        let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new()).with_body_profile(profile);
+        let inf = vec![0u8; bytes];
+        let meas = vec![0u8; bytes];
+        let sup = vec![0u8; bytes];
+        let kf = vec![0u8; bytes];
+        let bits = ScanBitmaps { inflated: &inf, measured: &meas };
+
+        // 1. Obstacle voxel without any hit_bounds sample (e.g. synthetic glass barrier) -> blocked (1).
+        let mut obs = vec![0u8; bytes];
+        set_bit(
+            &mut obs,
+            sx,
+            sy,
+            grid.axes[0].index(0.20) as usize,
+            grid.axes[1].index(0.0) as usize,
+            grid.axes[2].index(0.50) as usize,
+        );
+        let unrelated = LtNavAabb {
+            center: LtNavVec3 { x: -1.20, y: -1.20, z: 0.50 },
+            half_size: LtNavVec3 { x: 0.01, y: 0.01, z: 0.01 },
+        };
+        let g_unobs_hb = grid.clone().with_hit_bounds(Arc::new(NavTerrain::from_hit_bounds(&[unrelated], res).unwrap()));
+        let g_empty_hb = grid.clone().with_hit_bounds(Arc::new(NavTerrain::from_hit_bounds(&[], res).unwrap()));
+        for g_test in [&g_unobs_hb, &g_empty_hb] {
+            let v = g_test.view(bits).with_surface_layers(&sup, &obs, &kf);
+            assert_eq!(v.full_body_occupancy_3d([0.0, 0.0, 0.50], 0.0, 0.0, 0.0), 1, "unobserved hit_bounds must stay blocked");
+            assert_eq!(v.full_body_occupancy_3d([0.0, 0.0, 0.50], 0.0, 0.15, 0.0), 1, "unobserved hit_bounds pitched must stay blocked");
+        }
+
+        // 2. Partial OOB (upper box pokes 5 cm above aabb_max[2] = 1.92 at base_z = 1.62):
+        // empty grid returns -1, but an in-bounds obstacle hitting the upper box MUST return 1.
+        let obs_empty = vec![0u8; bytes];
+        let v_oob_empty = grid.view(bits).with_surface_layers(&sup, &obs_empty, &kf);
+        assert_eq!(v_oob_empty.full_body_occupancy_3d([0.0, 0.0, 1.62], 0.0, 0.0, 0.0), -1);
+        let mut obs_up_in = vec![0u8; bytes];
+        set_bit(
+            &mut obs_up_in,
+            sx,
+            sy,
+            grid.axes[0].index(0.0) as usize,
+            grid.axes[1].index(0.0) as usize,
+            grid.axes[2].index(1.80) as usize,
+        );
+        let mut obs_cols = Vec::new();
+        build_z_cols_u128(&obs_up_in, sx, sy, sz, &mut obs_cols);
+        let v_oob_hit = grid
+            .view(bits)
+            .with_surface_layers(&sup, &obs_up_in, &kf)
+            .with_surface_layer_cols(&[], &obs_cols);
+        assert_eq!(
+            v_oob_hit.full_body_occupancy_3d([0.0, 0.0, 1.62], 0.0, 0.0, 0.0),
+            1,
+            "partial up_oob must still catch in-bounds upper obstacle (1 beats -1)"
+        );
+        // Same for partial low_oob protruding past aabb_max[0] = 1.92 at x = 1.45 (front = 1.97).
+        assert_eq!(v_oob_empty.full_body_occupancy_3d([1.45, 0.0, 0.50], 0.0, 0.0, 0.0), -1);
+        let mut obs_low_in = vec![0u8; bytes];
+        set_bit(
+            &mut obs_low_in,
+            sx,
+            sy,
+            grid.axes[0].index(1.20) as usize,
+            grid.axes[1].index(0.0) as usize,
+            grid.axes[2].index(0.30) as usize,
+        );
+        let v_low_oob_hit = grid.view(bits).with_surface_layers(&sup, &obs_low_in, &kf);
+        assert_eq!(
+            v_low_oob_hit.full_body_occupancy_3d([1.45, 0.0, 0.50], 0.0, 0.0, 0.0),
+            1,
+            "partial low_oob must still catch in-bounds lower obstacle (1 beats -1)"
+        );
+
+        // 3. Braking transition Supported -> 1-voxel Blocked edge -> Unobserved blind-zone void
+        // must hard-brake (never bridge a cliff into unknown space).
+        let fz = grid.axes[2].index(0.04) as usize;
+        let edge_x = grid.axes[0].index(0.52) as usize;
+        let mut sup_ledge = vec![0u8; bytes];
+        let mut kf_edge = vec![0u8; bytes];
+        for iy in 4..36 {
+            for ix in 4..edge_x {
+                set_bit(&mut sup_ledge, sx, sy, ix, iy, fz);
+            }
+            // Only the 1-voxel cliff rim has kf drop-off; beyond edge_x is blind-zone Unobserved.
+            for iz in (fz - 5)..=(fz - 4) {
+                set_bit(&mut kf_edge, sx, sy, edge_x, iy, iz);
+            }
+        }
+        let v_blind_cliff = grid.view(bits).with_surface_layers(&sup_ledge, &obs_empty, &kf_edge);
+        assert_eq!(
+            v_blind_cliff.braking_occupancy_full_body(
+                [0.0, 0.0, 0.04 + profile.support_height_m],
+                0.0,
+                0.0,
+                profile.support_height_m,
+                0.6,
+                0.0,
+                0.0,
+                0.15,
+                1.0,
+                2.0,
+            ),
+            1,
+            "Blocked->Unobserved blind-zone cliff must strictly hard-brake"
+        );
+    }
+
+    // Surface-layer escape_clear_supported passes 2F slabs over 1F (with rear shadow) and
+    // 25 cm stairs while vetoing upper-deck edge drops; estimate_forward_pitch prefers
+    // classified tread_ahead over raw bits.measured STEP_MAX_DZ=0.22 preemption.
+    #[test]
+    fn escape_multifloor_and_25cm_pitch() {
+        let (sx, sy, sz, res) = (80usize, 48usize, 48usize, 0.05_f64);
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut cfg = make_cfg(sx as i32, sy as i32, sz as i32, res);
+        cfg.aabb_min = [-2.0, -1.2, 0.0];
+        cfg.aabb_max = [2.0, 1.2, 2.4];
+        let profile = BodyProfile3d {
+            support_height_m: 0.35,
+            wheelbase_half_m: 0.25,
+            track_half_m: 0.14,
+            max_step_height_m: 0.25,
+            ..BodyProfile3d::default()
+        };
+        let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new()).with_body_profile(profile);
+        let inf = vec![0u8; bytes];
+        let mut meas = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let obs = vec![0u8; bytes];
+        let mut kf = vec![0u8; bytes];
+
+        // 1F at z = 0.075 (iz = 1) everywhere; 2F slab at z = 1.475 (iz = 29) for x in [-1.4, 0.4]
+        // with a short rear shadow gap in (-0.30, -0.05) and room air underneath (below slab core).
+        let iz_1f = 1usize;
+        let iz_2f = 29usize;
+        for iy in 4..44 {
+            for ix in 4..76 {
+                let x = cfg.aabb_min[0] + (ix as f64 + 0.5) * res;
+                set_bit(&mut meas, sx, sy, ix, iy, iz_1f);
+                set_bit(&mut sup, sx, sy, ix, iy, iz_1f);
+                if (-1.40..=0.40).contains(&x) && !(-0.30..-0.05).contains(&x) {
+                    set_bit(&mut meas, sx, sy, ix, iy, iz_2f);
+                    set_bit(&mut sup, sx, sy, ix, iy, iz_2f);
+                }
+                if (-1.40..=0.40).contains(&x) {
+                    for iz in (iz_2f - 10)..(iz_2f - 1) {
+                        set_bit(&mut kf, sx, sy, ix, iy, iz);
+                    }
+                }
+            }
+        }
+        // Deck edge drop-off air at x > 0.40 piercing iz_2f.
+        for iy in 4..44 {
+            for ix in 4..76 {
+                let x = cfg.aabb_min[0] + (ix as f64 + 0.5) * res;
+                if x > 0.40 {
+                    for iz in (iz_2f - 6)..=(iz_2f + 2) {
+                        set_bit(&mut kf, sx, sy, ix, iy, iz);
+                    }
+                }
+            }
+        }
+        let bits = ScanBitmaps { inflated: &inf, measured: &meas };
+        let view = grid.view(bits).with_surface_layers(&sup, &obs, &kf);
+        let p2f = [0.0, 0.0, 1.475 + profile.support_height_m];
+        assert!(
+            view.escape_clear_supported(p2f, 0.0, [-0.30, 0.0, p2f[2]], profile.support_height_m),
+            "2F slab over 1F with short rear shadow must not be falsely vetoed as a cliff"
+        );
+        assert!(
+            !view.escape_clear_supported(p2f, 0.0, [0.40, 0.0, p2f[2]], profile.support_height_m),
+            "stepping off 2F slab edge must remain vetoed"
+        );
+
+        // 25 cm stair step (iz = 4 -> 9 -> 14, +0.25 m per step > SURFACE_MAX_DZ_M=0.23):
+        // lower raw clutter in `meas` (that yields negative raw pitch) must not preempt
+        // classified rising `tread_ahead`.
+        let mut meas_st = vec![0u8; bytes];
+        let mut sup_st = vec![0u8; bytes];
+        let kf_st = vec![0u8; bytes];
+        for iy in 6..42 {
+            for ix in 4..76 {
+                let x = cfg.aabb_min[0] + (ix as f64 + 0.5) * res;
+                let iz_s = if x < 0.25 {
+                    4
+                } else if x < 0.65 {
+                    9
+                } else {
+                    14
+                };
+                set_bit(&mut sup_st, sx, sy, ix, iy, iz_s);
+                let iz_m = if x < 0.25 {
+                    4
+                } else if x < 0.65 {
+                    2
+                } else {
+                    1
+                };
+                set_bit(&mut meas_st, sx, sy, ix, iy, iz_m);
+            }
+        }
+        let bits_st = ScanBitmaps { inflated: &inf, measured: &meas_st };
+        let v_st = grid.view(bits_st).with_surface_layers(&sup_st, &obs, &kf_st);
+        let p_st = [0.0, 0.0, 0.225 + profile.support_height_m];
+        assert!(
+            grid.estimate_forward_pitch(bits_st, p_st, 0.0, profile.support_height_m) < -0.08,
+            "raw probe fixture should produce negative pitch that previously preempted tread_ahead"
+        );
+        assert!(
+            v_st.escape_clear_supported(p_st, 0.0, [0.35, 0.0, p_st[2]], profile.support_height_m),
+            "25 cm stair escape must succeed without 0.23 m follow_surface_endpoint cap"
+        );
+        let pitch = v_st.estimate_forward_pitch(p_st, 0.0, profile.support_height_m);
+        assert!(
+            pitch > 0.25,
+            "surface-layer estimate_forward_pitch must prefer classified +25 cm tread_ahead, got {pitch:.3}"
+        );
+    }
+
+    // Elevated 35 deg switchback stair over sub-stair air compares each observed wheel
+    // against its own pitched wheel_ref_z instead of the dropped wheel's wheel_ref_z.
+    #[test]
+    fn elevated_stair_pitched_slab() {
+        let (sx, sy, sz, res) = (64usize, 48usize, 48usize, 0.08_f64);
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut cfg = make_cfg(sx as i32, sy as i32, sz as i32, res);
+        cfg.aabb_min = [-2.56, -1.92, -0.80];
+        cfg.aabb_max = [2.56, 1.92, 3.04];
+        let profile = BodyProfile3d::default();
+        let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new()).with_body_profile(profile);
+        let inf = vec![0u8; bytes];
+        let meas = vec![0u8; bytes];
+        let obs = vec![0u8; bytes];
+        let bits = ScanBitmaps { inflated: &inf, measured: &meas };
+
+        let pitch = 35.0_f64.to_radians();
+        let tan_p = pitch.tan();
+        let ref_floor_z = 1.40_f64;
+        let wb_xy = profile.wheelbase_half_m * pitch.cos();
+        let fl_x = grid.axes[0].index(wb_xy) as usize;
+        let fl_y = grid.axes[1].index(profile.track_half_m) as usize;
+
+        let mut sup = vec![0u8; bytes];
+        let mut kf = vec![0u8; bytes];
+        for iy in 4..44 {
+            for ix in 4..60 {
+                let x = cfg.aabb_min[0] + (ix as f64 + 0.5) * res;
+                let z = ref_floor_z + x * tan_p;
+                let iz = grid.axes[2].index(z);
+                if iz >= 6 && (iz as usize) + 2 < sz {
+                    let iz_u = iz as usize;
+                    // Open sub-stair room air below the elevated switchback stair.
+                    for kz in (iz_u - 6)..=(iz_u - 4) {
+                        set_bit(&mut kf, sx, sy, ix, iy, kz);
+                    }
+                    // 1-cell tread shadow directly at FL wheel center (recovered from 3x3 patch).
+                    if ix != fl_x || iy != fl_y {
+                        set_bit(&mut sup, sx, sy, ix, iy, iz_u);
+                    }
+                }
+            }
+        }
+        let mut sup_cols = Vec::new();
+        let mut obs_cols = Vec::new();
+        build_z_cols_u128(&sup, sx, sy, sz, &mut sup_cols);
+        build_z_cols_u128(&obs, sx, sy, sz, &mut obs_cols);
+        let cache = SupportSurfaceCache::build(&grid, &sup_cols, &obs_cols, &kf);
+        let v_exact = grid
+            .view(bits)
+            .with_surface_layers(&sup, &obs, &kf)
+            .with_surface_layer_cols(&sup_cols, &obs_cols);
+        let v_cache = v_exact.with_support_cache(&cache);
+        let ref_base_z = ref_floor_z + profile.support_height_m;
+        assert!(
+            matches!(
+                v_exact.query_4wheel_support_pitched([0.0, 0.0], 0.0, ref_base_z, pitch),
+                SupportQuery::Supported(_)
+            ),
+            "35 deg elevated stair over sub-stair air must stay Supported (exact)"
+        );
+        assert!(
+            matches!(
+                v_cache.query_4wheel_support_pitched([0.0, 0.0], 0.0, ref_base_z, pitch),
+                SupportQuery::Supported(_)
+            ),
+            "35 deg elevated stair over sub-stair air must stay Supported (cache)"
+        );
     }
 }

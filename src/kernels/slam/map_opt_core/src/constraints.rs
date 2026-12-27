@@ -1,15 +1,12 @@
-//! Strict parser and atomic writer for independent pose-graph constraints
+//! Strict parser for independent pose-graph constraints
 //! (`LINGTU_PGO_CONSTRAINTS_V1`), matching `constraints.cpp` and `assembly.cpp`.
 //!
 //! Pure safe Rust (`0 unsafe`, `std` only).
 
-use std::ffi::OsString;
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::fs::File;
+use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::map::publish_replace;
 use crate::pgo::{valid_information_upper, LtMapOptEdge, LT_MAP_OPT_KERNEL_L2};
 use crate::se3::LtMapOptPose;
 
@@ -124,80 +121,4 @@ pub fn read_constraints(path: &Path) -> Result<Vec<LtMapOptEdge>, String> {
         });
     }
     Ok(constraints)
-}
-
-/// Atomically writes validated pose-graph constraints via a sibling temporary file + rename.
-pub fn write_pose_graph_constraints_atomic(
-    path: &Path,
-    constraints: &[LtMapOptEdge],
-) -> Result<(), String> {
-    if path.as_os_str().is_empty() {
-        return Err("constraints path is empty".to_string());
-    }
-    if constraints.is_empty() {
-        return Err("refusing to publish an empty constraint graph".to_string());
-    }
-    for c in constraints {
-        let p = c.pose_from_to;
-        let qnorm = (p.qw * p.qw + p.qx * p.qx + p.qy * p.qy + p.qz * p.qz).sqrt();
-        if c.from_index == c.to_index
-            || !p.x.is_finite()
-            || !p.y.is_finite()
-            || !p.z.is_finite()
-            || !qnorm.is_finite()
-            || !(0.9..=1.1).contains(&qnorm)
-            || !valid_information_upper(&c.information_upper)
-        {
-            return Err("refusing to publish an invalid graph constraint".to_string());
-        }
-    }
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create constraints directory: {e}"))?;
-        }
-    }
-
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let mut tmp_os = OsString::from(path.as_os_str());
-    tmp_os.push(format!(".tmp-{nonce}"));
-    let temporary = std::path::PathBuf::from(tmp_os);
-
-    let write_res = (|| -> Result<(), String> {
-        let file = File::create(&temporary)
-            .map_err(|_| "failed to open temporary constraints file".to_string())?;
-        let mut out = BufWriter::new(file);
-        for line in CONSTRAINTS_HEADER {
-            writeln!(out, "{line}")
-                .map_err(|_| "failed while writing temporary constraints file".to_string())?;
-        }
-        for c in constraints {
-            let p = c.pose_from_to;
-            write!(
-                out,
-                "{} {} {} {} {} {} {} {} {}",
-                c.from_index, c.to_index, p.x, p.y, p.z, p.qw, p.qx, p.qy, p.qz
-            )
-            .map_err(|_| "failed while writing temporary constraints file".to_string())?;
-            for value in c.information_upper {
-                write!(out, " {value}")
-                    .map_err(|_| "failed while writing temporary constraints file".to_string())?;
-            }
-            writeln!(out)
-                .map_err(|_| "failed while writing temporary constraints file".to_string())?;
-        }
-        out.flush()
-            .map_err(|_| "failed while closing temporary constraints file".to_string())?;
-        drop(out);
-        publish_replace(&temporary, path)
-            .map_err(|e| format!("failed to publish constraints atomically: {e}"))
-    })();
-
-    if write_res.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    write_res
 }

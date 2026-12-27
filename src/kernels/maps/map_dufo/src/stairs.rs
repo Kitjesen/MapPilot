@@ -42,22 +42,6 @@ impl Default for LtMapStairRecognitionOptions {
     }
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct LtMapStairGeometryHeader {
-    pub recognized: u8,
-    pub _pad: [u8; 3],
-    pub origin: LtMapPointXyz,
-    pub lower: LtMapPointXyz,
-    pub upper: LtMapPointXyz,
-    pub axis_x: f64,
-    pub axis_y: f64,
-    pub width_m: f64,
-    pub mean_rise_m: f64,
-    pub mean_run_m: f64,
-    pub surface_count: usize,
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct StairGeometry {
     pub recognized: bool,

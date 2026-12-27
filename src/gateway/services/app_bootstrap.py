@@ -608,7 +608,6 @@ def _filter_endpoint_groups(
 
 
 def _feature_flags(gw: Any) -> dict[str, bool]:
-    explorer_available = bool(gw._explorer_available())
     registered = _compact_routes(gw)
     runtime_dataflow = (
         CLIENT_LINKS["runtime_dataflow"] in registered[0]
@@ -623,7 +622,7 @@ def _feature_flags(gw: Any) -> dict[str, bool]:
         "localization": True,
         "navigation": True,
         "runtime_dataflow": runtime_dataflow,
-        "exploration": explorer_available,
+        "exploration": False,
         "teleop": True,
         "camera_snapshot": True,
         "whep": True,
