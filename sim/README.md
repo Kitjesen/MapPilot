@@ -46,17 +46,8 @@ original illustrations, verification and the remaining navigation gates.
 
 ## Local visual asset library
 
-Current product work: the selected Factory Environment Collection production-line
-site is being integrated for inspection. The
-[factory README](tools/worlds/factory_environment_collection/README.md) records
-loading measurements, completed UI work, source-bay intake and the remaining
-physics/navigation/evidence gates. A home background is not a drivable world.
-
 Versioned industrial visual candidates are archived in [`library/`](library/README.md).
-The read-only category/search/GLB viewer starts with
-`node sim/tools/assets/library_preview/server.cjs 63426` from the repository root.
-It reuses the existing asset-review catalog format; library admission is not UE
-import, collision, or simulation qualification.
+Library admission is not UE import, collision, or simulation qualification.
 
 ## Full Pipeline
 

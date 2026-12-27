@@ -1,6 +1,6 @@
 # 视觉记忆如何处理已经变化的世界
 
-2026-12-13 · 代码接入与本机验证 · [灵途记忆链路](episodic-spatial-memory.md) · [复查工具](../../tools/datasets/README.md#reviewing-an-old-rgb-d-surface) · [按图追问与实例检索](interactive-visual-memory.md)
+2026-12-13 · 代码接入与本机验证 · [灵途记忆链路](episodic-spatial-memory.md) · [按图追问与实例检索](interactive-visual-memory.md)
 
 **灵途分别保存目击和复查。** 一张旧照片说明拍摄时看到了什么。新照片能否推翻旧位置，取决于视线、深度和附近的参照物。撤下当前候选后，前后照片仍可追溯。
 
@@ -231,7 +231,7 @@ flowchart LR
 - [时间线测试](../../tests/decision/test_visual_episodes.py)包含遮挡恢复、同款分离、主色变化、跨日查询、停机与切图、缓存淘汰、分页和归档。新一轮独立回放材料在 `artifacts/research/visual-memory-episodes-20261213/`，其中 `index.html` 直接在本机打开，沿用聊天界面的实际组件与查询结果。
 
 - 正式接入的本地实验材料在 `artifacts/research/visual-memory-rollout-20261213/`。包括两端回放、独立进程恢复、Bonn 事件序列、图文检索、配对计时和复现说明。仓库内可运行[动态记忆](../../tests/decision/test_scene_changes.py)、[同帧跟踪](../../tests/perception/test_box_association.py)和[Rust 一致性](../../tests/kernels/test_semantic_rust_kernels.py)用例。
-- 仓库内的 [TUM 复查工具](../../tools/datasets/tum_visibility_probe.py)、[Bonn 复查工具](../../tools/datasets/bonn_visibility_probe.py)和[几何用例](../../tests/tools/test_tum_visibility_probe.py)。运行方式见[数据集工具说明](../../tools/datasets/README.md#reviewing-an-old-rgb-d-surface)。TUM 使用 Freiburg 1 相机参数，Bonn 直接读取原始 ZIP。
+- 历史离线对照曾使用 `tools/datasets/tum_visibility_probe.py`、`tools/datasets/bonn_visibility_probe.py` 与 `tests/tools/test_tum_visibility_probe.py`（已于仓库清理中归档移除；TUM 使用 Freiburg 1 相机参数，Bonn 直接读取原始 ZIP）。
 - TUM `freiburg1_desk` 第 214 对图像手选显示器、键盘两小块。后续 150 帧共 300 次复查，198 次混合证据，没有一次所有旧点看穿。这是静态对照。
 - MuJoCo 固定桌面、变换机位的对照。对未动杯和空桌各注入 −5、−3、−1、0、+1、+3、+5、+8、+10 厘米的光轴位姿误差。2 厘米实验容差下，未动杯误判空位从 4 / 9 变为 0 / 9，真实空位检出从 9 / 9 变为 7 / 9。1 厘米时加参照仍误判两次。这些是刻意扰动同一组图的诊断值。
 - 独立 SQLite 原型用两个进程写入、只读重开。模拟会话部分有 28 帧、24 条检测、14 条复查，覆盖地图版本隔离、同帧重复、遮挡后判空、同款重现和晚到复核。另将真实序列 330 帧、首帧的一处人工标注和后续 329 条复查写到同一库，总计 358 帧、25 条区域记录、343 条复查。图片只存引用。正式 Host 未接入这份实验数据库。
