@@ -571,6 +571,9 @@ fn surface_chord_cost(
                 if w + 1e-4 < floor_w {
                     return None;
                 }
+            } else if w + 1e-4 < min_buf_wall {
+                // Never reduce existing wall clearance inside narrow stair_exempt zones.
+                return None;
             }
         }
         let z_m = surface.cell_z_m(idx, res);
@@ -1088,11 +1091,9 @@ fn refine_ground_route(
                 }
             }
             let min_cand_w = if wb + 1e-4 >= clearance {
-                (wb - 0.35).max(clearance)
-            } else if wb + 1e-4 >= 1.0 {
-                (wb - 0.20).max(1.0)
+                (wb - 0.15).max(clearance)
             } else {
-                0.0
+                wb
             };
             for &scale in &[1.0_f64, 0.5] {
                 let cx = cur.x + scale * (tx - cur.x);

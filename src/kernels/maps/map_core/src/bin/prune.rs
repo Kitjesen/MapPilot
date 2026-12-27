@@ -21,6 +21,7 @@ Options:
   --keyframe-step M           Skip redundant scans closer than M meters (default 0, keep all)
   --sensor-origin X Y Z       LiDAR origin in scan coordinates; otherwise read scan_origin.txt
   --keep-under-floor          Keep below-floor returns that pass through an observed floor slab
+  --keep-pose-corridor        Keep points inside the robot's swept pose corridor
   --remove-vertical-glass     Remove mirror-symmetric ghosts behind reflective vertical glass planes
   --keep-vertical-glass       Keep points behind reflective vertical glass planes (default)
   --dry-run                   Analyze and print JSON; write no files
@@ -53,6 +54,7 @@ where
         dry_run: false,
         num_threads: 0,
         remove_under_floor: true,
+        remove_pose_corridor: true,
         remove_vertical_glass: false,
         collect_kept_xyz: false,
         skip_clean_pcd_write: false,
@@ -114,6 +116,7 @@ where
             "--dry-run" => opts.dry_run = true,
             "--overwrite" => opts.overwrite = true,
             "--keep-under-floor" => opts.remove_under_floor = false,
+            "--keep-pose-corridor" => opts.remove_pose_corridor = false,
             "--remove-vertical-glass" => opts.remove_vertical_glass = true,
             "--keep-vertical-glass" => opts.remove_vertical_glass = false,
             other => return Err(format!("unknown or incomplete argument: {other}")),

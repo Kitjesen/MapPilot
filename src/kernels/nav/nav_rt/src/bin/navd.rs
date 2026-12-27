@@ -2403,7 +2403,12 @@ impl NavdRuntime {
                 };
                 let initial_turn_blocked = ref_turn_err.is_some()
                     && view.as_ref().is_some_and(|g| {
-                        !g.turn_clear(pos, yaw, yaw + 1.58) && !g.turn_clear(pos, yaw, yaw - 1.58)
+                        let step = if g.has_surface_layers() && g.grid.body_profile().is_some() {
+                            0.45
+                        } else {
+                            1.58
+                        };
+                        !g.turn_clear(pos, yaw, yaw + step) && !g.turn_clear(pos, yaw, yaw - step)
                     });
                 let mut gate_in = base_gate_in;
                 gate_in.prediction_count = corridor_preds as u64;

@@ -144,6 +144,7 @@ pub struct ObstacleScene3D {
     scratch_raw_meas: Vec<u8>,
     scratch_meas_cols: Vec<u128>,
     scratch_kf_cols: Vec<u128>,
+    scratch_rf_cols: Vec<u128>,
 }
 
 type Box3 = ([f64; 3], [f64; 3]);
@@ -323,6 +324,7 @@ impl ObstacleScene3D {
             scratch_raw_meas: Vec::new(),
             scratch_meas_cols: Vec::new(),
             scratch_kf_cols: Vec::new(),
+            scratch_rf_cols: Vec::new(),
         }
     }
 
@@ -932,6 +934,7 @@ impl ObstacleScene3D {
             scratch_raw_meas: &mut self.scratch_raw_meas,
             scratch_meas_cols: &mut self.scratch_meas_cols,
             scratch_kf_cols: &mut self.scratch_kf_cols,
+            scratch_rf_cols: &mut self.scratch_rf_cols,
             depth_points: self.depth_filter.confirmed_points(),
             glass_points,
             overlay_rev,
@@ -983,13 +986,14 @@ macro_rules! impl_scene_grid_methods {
                 f: impl FnOnce(Option<ScanGridView<'_>>) -> R,
             ) -> R {
                 let (grid, meta, pack) = self.grid_ctx(robot_pos);
-                grid.with_grid_view(
+                grid.with_grid_view_opts(
                     meta,
                     pack,
                     robot_pos,
                     robot_yaw,
                     geofence,
                     allow_boundary_departure,
+                    true,
                     true,
                     mono_s,
                     f,
@@ -2015,6 +2019,7 @@ pub(crate) struct LocalMapPackSource<'a> {
     pub(crate) scratch_raw_meas: &'a mut Vec<u8>,
     pub(crate) scratch_meas_cols: &'a mut Vec<u128>,
     pub(crate) scratch_kf_cols: &'a mut Vec<u128>,
+    pub(crate) scratch_rf_cols: &'a mut Vec<u128>,
     pub(crate) depth_points: &'a [[f64; 3]],
     pub(crate) glass_points: &'a [[f64; 3]],
     pub(crate) overlay_rev: u64,
@@ -2062,6 +2067,7 @@ fn pack_local_map_with_overlays(
     scratch_raw_meas: &mut Vec<u8>,
     scratch_meas_cols: &mut Vec<u128>,
     scratch_kf_cols: &mut Vec<u128>,
+    scratch_rf_cols: &mut Vec<u128>,
     surface_cfg: LocalSurfaceConfig,
     robot_pos: [f64; 3],
     depth_points: &[[f64; 3]],
@@ -2114,7 +2120,8 @@ fn pack_local_map_with_overlays(
             let zero_depth = depth_points.is_empty();
             let ok = if zero_depth {
                 local_map.pack_z_cols_u128(scratch_meas_cols, scratch_kf_cols);
-                classifier.classify_with_prior_cols_z(
+                local_map.pack_ray_free_z_cols_u128(scratch_rf_cols);
+                classifier.classify_with_prior_cols_z_rf(
                     meta.size_x,
                     meta.size_y,
                     meta.size_z,
@@ -2122,6 +2129,7 @@ fn pack_local_map_with_overlays(
                     meta.min_xyz,
                     scratch_meas_cols,
                     scratch_kf_cols,
+                    scratch_rf_cols,
                     robot_pos,
                     surface_cfg,
                     None,
@@ -2242,6 +2250,7 @@ pub(crate) struct SceneGridCache {
     pub(crate) support_z_cols: Arc<Vec<u128>>,
     pub(crate) obstacle_z_cols: Arc<Vec<u128>>,
     pub(crate) support_cache: Arc<SupportSurfaceCache>,
+    pub(crate) hit_bounds: Option<Arc<NavTerrain>>,
     pub(crate) predictions: Vec<LtScanPrediction>,
     pub(crate) last_motion_stamp_s: f64,
     pub(crate) last_prediction_mono_s: f64,
@@ -2274,6 +2283,7 @@ impl SceneGridCache {
             support_z_cols: Arc::new(Vec::new()),
             obstacle_z_cols: Arc::new(Vec::new()),
             support_cache: Arc::new(SupportSurfaceCache::new()),
+            hit_bounds: None,
             predictions: Vec::new(),
             last_motion_stamp_s: -1.0,
             last_prediction_mono_s: -10.0,
@@ -2304,6 +2314,7 @@ impl SceneGridCache {
         Arc::make_mut(&mut self.support_z_cols).clear();
         Arc::make_mut(&mut self.obstacle_z_cols).clear();
         invalidate_support_cache(Arc::make_mut(&mut self.support_cache));
+        self.hit_bounds = None;
         self.cached_grid = None;
         self.last_map_gen = u64::MAX;
         self.last_geofence_rev = u64::MAX;
@@ -2407,6 +2418,7 @@ impl SceneGridCache {
                 src.scratch_raw_meas,
                 src.scratch_meas_cols,
                 src.scratch_kf_cols,
+                src.scratch_rf_cols,
                 src.surface_cfg,
                 src.robot_pos,
                 src.depth_points,
@@ -2419,6 +2431,10 @@ impl SceneGridCache {
                 sup_cols,
                 obs_cols,
             );
+            self.hit_bounds = src
+                .local_map
+                .build_terrain_with_overlays(src.depth_points, src.glass_points)
+                .map(Arc::new);
             repacked = true;
         }
 
@@ -2484,6 +2500,34 @@ impl SceneGridCache {
         mono_s: f64,
         f: impl FnOnce(Option<ScanGridView<'_>>) -> R,
     ) -> R {
+        self.with_grid_view_opts(
+            meta,
+            pack_source,
+            robot_pos,
+            robot_yaw,
+            geofence,
+            allow_boundary_departure,
+            include_predictions,
+            false,
+            mono_s,
+            f,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_grid_view_opts<R>(
+        &mut self,
+        meta: LocalMapMeta,
+        pack_source: Option<LocalMapPackSource<'_>>,
+        robot_pos: [f64; 3],
+        robot_yaw: f64,
+        geofence: &GeofenceStore,
+        allow_boundary_departure: bool,
+        include_predictions: bool,
+        use_hit_bounds: bool,
+        mono_s: f64,
+        f: impl FnOnce(Option<ScanGridView<'_>>) -> R,
+    ) -> R {
         self.refresh_grid(
             meta,
             pack_source,
@@ -2494,6 +2538,13 @@ impl SceneGridCache {
             include_predictions,
             mono_s,
         );
+        if use_hit_bounds {
+            if let (Some(base), Some(hb)) = (self.cached_grid.as_ref(), self.hit_bounds.clone()) {
+                let refined = base.clone().with_hit_bounds(hb);
+                let view = Some(self.view_grid(&refined));
+                return f(view);
+            }
+        }
         let view = self.cached_grid.as_ref().map(|g| self.view_grid(g));
         f(view)
     }
@@ -2972,6 +3023,7 @@ struct LiveSceneSnapshot {
     reset_epoch: u64,
     geom_gen: u64,
     hit_bounds: Option<Arc<NavTerrain>>,
+    recovery_hit_bounds_ready: bool,
     meta: LocalMapMeta,
     cloud_count: u64,
     last_cloud_mono_s: Option<f64>,
@@ -3174,12 +3226,13 @@ fn run_scene_worker(
                 worker_scene.last_robot_z,
             ];
             let glass_pts = worker_scene.glass.overlay_points(meta.resolution_m);
-            let has_overlay = pack_local_map_with_overlays(
+            let _has_overlay = pack_local_map_with_overlays(
                 &mut worker_scene.local_map,
                 &mut worker_scene.classifier,
                 &mut worker_scene.scratch_raw_meas,
                 &mut worker_scene.scratch_meas_cols,
                 &mut worker_scene.scratch_kf_cols,
+                &mut worker_scene.scratch_rf_cols,
                 worker_scene.surface_cfg,
                 robot_pos,
                 worker_scene.depth_filter.confirmed_points(),
@@ -3192,6 +3245,13 @@ fn run_scene_worker(
                 &mut sup_cols,
                 &mut obs_cols,
             );
+            let hit_bounds = worker_scene
+                .local_map
+                .build_terrain_with_overlays(
+                    worker_scene.depth_filter.confirmed_points(),
+                    glass_pts,
+                )
+                .map(Arc::new);
             if !sup.is_empty() && !obs.is_empty() {
                 let cache_cfg = make_scan_grid_cfg(
                     worker_scene.grid.check_obstacle,
@@ -3241,13 +3301,10 @@ fn run_scene_worker(
             Some(LiveSceneSnapshot {
                 reset_epoch: worker_clear_epoch,
                 geom_gen: worker_scene.map_generation(),
-                // A virtual obstacle can share a cell with a more distant
-                // LiDAR hit. Never let the latter clear the former.
-                hit_bounds: if refine_hits && !has_overlay {
-                    worker_scene.local_map.build_terrain().map(Arc::new)
-                } else {
-                    None
-                },
+                // Build sub-voxel hit bounds unconditionally for MPPI planning (with full-voxel
+                // boxes for virtual overlays) while preserving on-demand recovery gating.
+                hit_bounds,
+                recovery_hit_bounds_ready: refine_hits,
                 meta,
                 cloud_count: worker_scene.cloud_count,
                 last_cloud_mono_s: worker_scene.last_cloud_mono_s,
@@ -3663,7 +3720,12 @@ impl AsyncObstacleScene {
             self.snapshot_gen = self.snapshot_gen.wrapping_add(1).max(1);
         }
         self.meta = snap.meta;
-        self.hit_bounds = snap.hit_bounds;
+        self.hit_bounds = if snap.recovery_hit_bounds_ready {
+            snap.hit_bounds.clone()
+        } else {
+            None
+        };
+        self.grid.hit_bounds = snap.hit_bounds;
         self.meta.generation = self.snapshot_gen;
         self.initialized = true;
         self.cloud_count = snap.cloud_count;
@@ -3826,23 +3888,36 @@ impl AsyncObstacleScene {
     ) -> R {
         self.request_hit_bounds = refine;
         let bounds = self.hit_bounds.clone().filter(|_| refine);
-        self.with_predicted_grid_view(pos, yaw, geofence, true, mono_s, |view| {
-            if let (Some(v), Some(hits)) = (view, bounds) {
-                let grid = v.grid.clone().with_hit_bounds(hits);
-                let mut next = grid.view(v.bits);
-                if v.has_surface_layers() {
-                    next = next
-                        .with_surface_layers(v.support_bits, v.obstacle_bits, v.known_free_bits)
-                        .with_surface_layer_cols(v.support_z_cols, v.obstacle_z_cols);
-                    if let Some(cache) = v.support_cache {
-                        next = next.with_support_cache(cache);
+        self.ensure_initialized(pos);
+        let meta = self.meta;
+        self.grid.with_grid_view_opts(
+            meta,
+            None,
+            pos,
+            yaw,
+            geofence,
+            true,
+            true,
+            false,
+            mono_s,
+            |view| {
+                if let (Some(v), Some(hits)) = (view, bounds) {
+                    let grid = v.grid.clone().with_hit_bounds(hits);
+                    let mut next = grid.view(v.bits);
+                    if v.has_surface_layers() {
+                        next = next
+                            .with_surface_layers(v.support_bits, v.obstacle_bits, v.known_free_bits)
+                            .with_surface_layer_cols(v.support_z_cols, v.obstacle_z_cols);
+                        if let Some(cache) = v.support_cache {
+                            next = next.with_support_cache(cache);
+                        }
                     }
+                    f(Some(next))
+                } else {
+                    f(view)
                 }
-                f(Some(next))
-            } else {
-                f(view)
-            }
-        })
+            },
+        )
     }
 }
 
@@ -4421,6 +4496,7 @@ mod tests {
             &mut sync_scene.scratch_raw_meas,
             &mut sync_scene.scratch_meas_cols,
             &mut sync_scene.scratch_kf_cols,
+            &mut sync_scene.scratch_rf_cols,
             sync_scene.surface_cfg,
             pos,
             &[],

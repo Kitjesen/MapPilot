@@ -796,7 +796,7 @@ pub fn evaluate_final_safety_with_grid_pitched(
     let pose_occ = if input.has_pose == 0 {
         1
     } else if has_layers {
-        let (p, r) = match g.query_4wheel_support_pitched(
+        let (z, p, r) = match g.query_4wheel_support_pitched(
             [input.pose_pos[0], input.pose_pos[1]],
             input.pose_yaw,
             input.pose_pos[2],
@@ -804,11 +804,11 @@ pub fn evaluate_final_safety_with_grid_pitched(
         ) {
             SupportQuery::Supported(sp) => {
                 init_support_pitch = sp.pitch;
-                (sp.pitch, sp.roll)
+                (sp.base_z, sp.pitch, sp.roll)
             }
-            _ => (eff_pitch, 0.0),
+            _ => (input.pose_pos[2], eff_pitch, 0.0),
         };
-        g.full_body_occupancy_3d(input.pose_pos, input.pose_yaw, p, r)
+        g.full_body_occupancy_3d([input.pose_pos[0], input.pose_pos[1], z], input.pose_yaw, p, r)
     } else if use_pitched {
         g.surface_cylinder_occupancy_pitched(
             input.pose_pos,

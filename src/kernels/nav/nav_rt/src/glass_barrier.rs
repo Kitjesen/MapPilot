@@ -391,6 +391,7 @@ impl GlassBarrierTracker {
         let floor_hi = (ground_z + 0.12) as f32;
         let sub_hi = (ground_z - 0.16) as f32;
         let floor_stride = (n_pts / MAX_FLOOR_PTS).max(1);
+        let sub_stride = (n_pts / MAX_SUBGROUND_PTS).max(1);
         let run_spec = self.spec_intensity_min > 0.0 && intensities.len() == n_pts;
         let mut bins = [AzBin {
             min_r: f64::INFINITY,
@@ -408,7 +409,11 @@ impl GlassBarrierTracker {
             let dy = wy as f64 - sensor_origin[1];
             let r2 = dx * dx + dy * dy;
 
-            if wz <= sub_hi && r2 <= 4.5 * 4.5 && self.cached_subground.len() < MAX_SUBGROUND_PTS {
+            if i % sub_stride == 0
+                && wz <= sub_hi
+                && r2 <= 4.5 * 4.5
+                && self.cached_subground.len() < MAX_SUBGROUND_PTS
+            {
                 self.cached_subground.push([wx, wy, wz]);
             }
             if i % floor_stride == 0

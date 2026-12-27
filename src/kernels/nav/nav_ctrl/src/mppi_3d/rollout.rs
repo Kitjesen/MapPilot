@@ -134,10 +134,6 @@ fn eval_full_body_step<const EXACT_OCC: bool>(
 ) -> (i32, bool, Option<SupportPose3d>, bool) {
     let sp_in = (*pitch_sin).clamp(-0.78, 0.78);
     let res = ctx.grid.grid.resolution().max(0.01);
-    let body_hw = ctx.grid.grid.body_profile().map_or(ctx.cyl_rad, |bp| {
-        bp.upper_half_width_m.max(bp.lower_half_width_m)
-    });
-    let bridge_esdf_min = body_hw + 0.04;
     let max_gap_m = (3.5 * res).max(0.28);
     let max_total_gap_m = if ctx.on_slope { 0.55 } else { 0.48 };
     let mid_step_moved = step_xy > 0.75 * res || abs_wz * DT > 0.08;
@@ -208,12 +204,12 @@ fn eval_full_body_step<const EXACT_OCC: bool>(
                         ctx.grid, mid[0], mid[1], mid[2], mc, ms, *pitch_sin, 0.5 * step_fwd, true,
                     ) {
                         Some((mo, _, _, _)) => mo != 0,
-                        None => !(ctx.esdf_valid && step_esdf > bridge_esdf_min && {
+                        None => !{
                             let sp_m = (*pitch_sin).clamp(-0.78, 0.78);
                             let cp_m = (1.0 - sp_m * sp_m).max(0.0).sqrt();
                             ctx.grid.full_body_occupancy_3d_sc(mid, mc, ms, sp_m, cp_m, 0.0, 1.0)
                                 == 0
-                        }),
+                        },
                     }
                 };
             (0, mid_blk, Some(sp), false)
@@ -224,7 +220,6 @@ fn eval_full_body_step<const EXACT_OCC: bool>(
                 if *gap_dist_m + step_d > max_gap_m
                     || *total_gap_dist_m + step_d > max_total_gap_m
                     || *gap_steps >= 8
-                    || !(ctx.esdf_valid && step_esdf > bridge_esdf_min)
                 {
                     return (1, true, None, true);
                 }
@@ -272,12 +267,12 @@ fn eval_full_body_step<const EXACT_OCC: bool>(
                         ctx.grid, mid[0], mid[1], mid[2], mc, ms, *pitch_sin, 0.5 * step_fwd, true,
                     ) {
                         Some((mo, _, _, _)) => mo != 0,
-                        None => !(ctx.esdf_valid && step_esdf > bridge_esdf_min && {
+                        None => !{
                             let sp_m = (*pitch_sin).clamp(-0.78, 0.78);
                             let cp_m = (1.0 - sp_m * sp_m).max(0.0).sqrt();
                             ctx.grid.full_body_occupancy_3d_sc(mid, mc, ms, sp_m, cp_m, 0.0, 1.0)
                                 == 0
-                        }),
+                        },
                     }
                 };
             (0, mid_blk, None, true)
@@ -301,8 +296,6 @@ fn eval_full_body_step<const EXACT_OCC: bool>(
                 && *gap_dist_m + step_d <= max_gap_m
                 && *total_gap_dist_m + step_d <= max_total_gap_m
                 && *gap_steps < 8
-                && ctx.esdf_valid
-                && step_esdf > bridge_esdf_min
             {
                 if *gap_dist_m == 0.0 {
                     *gap_start_t = t as u8;
@@ -1575,7 +1568,8 @@ impl Mppi3dController {
                     return RolloutEval::infeasible(last_s);
                 }
             }
-            let rect_blocked = (departed_to_free || occ == 0)
+            let rect_blocked = !has_full_body
+                && (departed_to_free || occ == 0)
                 && rect_guard_blocked(
                     if stay_on_flat { fp_opt } else { None },
                     ctx.esdf,

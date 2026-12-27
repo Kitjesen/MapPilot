@@ -1017,9 +1017,12 @@ fn has_trench_below_metric(
                         && metric.min_z[midx as usize] < oz - 0.15
                 })
             });
-        // Single-story drops (`drop < 1.80 m`) with neither a lower story beneath `oz` nor
+        // Single-story drops (`drop < 0.90 m`) with neither a lower story beneath `oz` nor
         // a thin suspended slab underside are real pits, trenches, docks, or retaining walls.
-        if drop < 1.80 && !has_lower_room && !is_suspended_underside {
+        // Deeper drops (`>= 0.90 m`, e.g. a switchback mid-landing 1.2–1.8 m above 1F with no
+        // basement) fall through to the `under_count` check below: real pits end at the pit
+        // walls (`under_count == 0`), whereas a lower story continues beneath observed upper floor.
+        if drop < 0.90 && !has_lower_room && !is_suspended_underside {
             return true;
         }
         let min_under_cols = if has_lower_room { 1usize } else { 2usize };

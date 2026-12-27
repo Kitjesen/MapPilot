@@ -1546,7 +1546,10 @@ fn pullback_grazing_ray(
     let min_dist = if dz.abs() <= 1e-6 { 1.5 } else { 2.5 * res };
     if dist_sq > min_dist * min_dist && dz * dz < GRAZING_MAX_SIN_SQ * dist_sq {
         let dist = dist_sq.sqrt();
-        let pull = (1.5 * res).min(0.35 * dist);
+        // Pull back 1.5 voxels only on downward floor/tread-grazing rays; level/upward rays
+        // use 0.5 voxel pullback so low noise glints right in front of walls still clear.
+        let pull_cells = if dz < -0.02 { 1.5 } else { 0.5 };
+        let pull = (pull_cells * res).min(0.35 * dist);
         let scale = (dist - pull) / dist;
         let ex = ox + dx * scale;
         let ey = oy + dy * scale;
@@ -2095,13 +2098,22 @@ impl LocalObstacleMap {
             let lx = t.lx as usize;
             let ly = t.ly as usize;
             let lz = t.lz as usize;
-            // 3D 26-neighbor check preserves flat floors, walls, and diagonal uphill
-            // stair/slope treads without a flat `sensor_z` exemption cutoff.
+            // If this voxel sits directly atop an occupied floor cell (`lz - 1`), require at
+            // least one same-layer or upper (`nz >= lz`) neighbor so single hovering floor-skirt
+            // noise glints defer instead of confirming on frame 1; diagonal stair treads where
+            // `(lx, ly, lz - 1)` is empty still accept `nz = lz - 1` support.
+            let dn_occupied = lz > 0
+                && test_bit(
+                    &self.occupied_bits,
+                    wrap_add(rz, lz - 1, sz) * plane
+                        + wrap_add(ry, ly, sy) * sx
+                        + wrap_add(rx, lx, sx),
+                );
             let x0 = lx.saturating_sub(1);
             let x1 = (lx + 1).min(sx - 1);
             let y0 = ly.saturating_sub(1);
             let y1 = (ly + 1).min(sy - 1);
-            let z0 = lz.saturating_sub(1);
+            let z0 = if dn_occupied { lz } else { lz.saturating_sub(1) };
             let z1 = (lz + 1).min(sz - 1);
             let mut has_nb = false;
             'nb: for nz in z0..=z1 {
@@ -4326,6 +4338,92 @@ impl LocalObstacleMap {
         );
     }
 
+    /// Pack true 3D ray-cleared air (`ray_free_bits`) into per-column `u128` Z-bitmasks
+    /// (`col = ly * sx + lx`, bit `lz`) for mid-air speckle and overhead gap filtering
+    /// without altering downward cliff evidence in `known_free_bits`.
+    pub fn pack_ray_free_z_cols_u128(&self, rf_cols: &mut Vec<u128>) {
+        let (sx, sy, sz) = (self.sx, self.sy, self.sz);
+        let plane = self.plane_xy;
+        if plane == 0 || sz == 0 || sz > 128 {
+            rf_cols.clear();
+            return;
+        }
+        rf_cols.resize(plane, 0);
+
+        let (rx, ry, rz) = (self.ring[0], self.ring[1], self.ring[2]);
+        let row_words = self.row_words;
+        let tail_mask = self.row_tail_mask;
+        let rf_bits = &self.ray_free_bits;
+        let z_rf = &self.z_has_rf;
+
+        let mut rf_z_list = [(0usize, 0u128); 128];
+        let mut rf_z_len = 0usize;
+        for lz in 0..sz {
+            let pz = wrap_add(rz, lz, sz);
+            if z_rf[pz] {
+                rf_z_list[rf_z_len] = (pz * plane, 1u128 << lz);
+                rf_z_len += 1;
+            }
+        }
+        if rf_z_len == 0 {
+            rf_cols.fill(0);
+            return;
+        }
+        let rf_active = &rf_z_list[..rf_z_len];
+
+        let mut empty_a: [u8; 0] = [];
+        let mut empty_b: [u8; 0] = [];
+        worker_pool::parallel_for_chunks_mut3(
+            sy,
+            rf_cols,
+            sx,
+            &mut empty_a,
+            0,
+            &mut empty_b,
+            0,
+            4,
+            |y_start, y_end, rf_sub, _, _| {
+                rf_sub.fill(0);
+                let mut row_stack = [0u64; 16];
+                let mut row_heap = if row_words > 16 {
+                    vec![0u64; row_words]
+                } else {
+                    Vec::new()
+                };
+                let row_buf: &mut [u64] = if row_words <= 16 {
+                    &mut row_stack[..row_words]
+                } else {
+                    &mut row_heap
+                };
+                for &(p_plane, z_bit) in rf_active {
+                    for off in 0..(y_end - y_start) {
+                        let py = wrap_add(ry, y_start + off, sy);
+                        if unpack_phys_row_words(
+                            rf_bits,
+                            p_plane + py * sx,
+                            sx,
+                            rx,
+                            row_words,
+                            tail_mask,
+                            row_buf,
+                        ) {
+                            let col_row = &mut rf_sub[off * sx..(off + 1) * sx];
+                            for (wk, &word) in row_buf.iter().enumerate() {
+                                let mut w = word;
+                                let base = wk << 6;
+                                while w != 0 {
+                                    let b = w.trailing_zeros() as usize;
+                                    w &= w - 1;
+                                    col_row[base + b] |= z_bit;
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        );
+    }
+
     // Overwrites every byte in out[..self.bitmap_bytes] (zeroing unused tail bits when
     // total_cells % 8 != 0) so callers can pass uninitialized or recycled buffers safely.
     pub fn pack_known_free(&self, out: &mut [u8]) {
@@ -4606,10 +4704,24 @@ impl LocalObstacleMap {
     /// Build a `NavTerrain` spatial index directly from retained per-cell hit
     /// bounds without copying through C++ intermediate buffers.
     pub fn build_terrain(&self) -> Option<NavTerrain> {
-        if self.hit_bounds.is_empty() {
+        self.build_terrain_with_overlays(&[], &[])
+    }
+
+    /// Build a `NavTerrain` spatial index combining per-cell LiDAR hit bounds with
+    /// conservative full-voxel boxes for any virtual overlay points (depth/glass) so
+    /// distant LiDAR hits sharing a cell never weaken virtual obstacles while all other
+    /// cells retain sub-voxel precision.
+    pub fn build_terrain_with_overlays(
+        &self,
+        depth_points: &[[f64; 3]],
+        glass_points: &[[f64; 3]],
+    ) -> Option<NavTerrain> {
+        if self.hit_bounds.is_empty() && depth_points.is_empty() && glass_points.is_empty() {
             return None;
         }
-        let mut samples = Vec::with_capacity(self.hit_bounds.len());
+        let mut samples = Vec::with_capacity(
+            self.hit_bounds.len() + depth_points.len() + glass_points.len(),
+        );
         for shard in &self.hit_bounds.shards {
             for (&mv, b) in shard.map.meta.iter().zip(shard.map.bounds.iter()) {
                 if !test_bit(&self.occupied_bits, hit_meta_phys(mv) as usize) {
@@ -4645,6 +4757,28 @@ impl LocalObstacleMap {
                         z: (max_z - min_z) * 0.5,
                     },
                 });
+            }
+        }
+        if self.initialized && (!depth_points.is_empty() || !glass_points.is_empty()) {
+            let res = self.cfg.resolution_m;
+            let half = 0.5 * res;
+            for pts in [depth_points, glass_points] {
+                for p in pts {
+                    if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+                        continue;
+                    }
+                    let Some((lx, ly, lz)) = self.world_to_logical(p[0], p[1], p[2]) else {
+                        continue;
+                    };
+                    samples.push(LtNavAabb {
+                        center: LtNavVec3 {
+                            x: ((self.origin_cell[0] + lx as i32) as f64 + 0.5) * res,
+                            y: ((self.origin_cell[1] + ly as i32) as f64 + 0.5) * res,
+                            z: ((self.origin_cell[2] + lz as i32) as f64 + 0.5) * res,
+                        },
+                        half_size: LtNavVec3 { x: half, y: half, z: half },
+                    });
+                }
             }
         }
         if samples.is_empty() {
@@ -4778,9 +4912,34 @@ impl LocalObstacleMap {
                     continue;
                 }
                 // Protect real thin vertical poles / table legs / doorway jambs with >=2-hit
-                // occupancy evidence (> L_HIT) and vertical support; 1-hit turn/drift smears prune.
-                if self.log_odds[p] > L_HIT && (dn_is_occ || up_is_occ) {
-                    continue;
+                // occupancy evidence (> L_HIT) and vertical support; do not let flat floor
+                // directly underneath (`dn_is_occ` with >=2 coplanar floor neighbors and no
+                // `up_is_occ`) freeze a 1-voxel floor-skirt noise pimple surrounded by free rays.
+                if self.log_odds[p] > L_HIT {
+                    if up_is_occ {
+                        continue;
+                    }
+                    if dn_is_occ {
+                        let pz_dn = if pz == 0 { sz - 1 } else { pz - 1 };
+                        let mut dn_floor_nb = 0u8;
+                        for ny in ny0..=ny1 {
+                            let npy = wrap_add(ry, ny, sy) * sx;
+                            for nx in nx0..=nx1 {
+                                if nx == lx && ny == ly {
+                                    continue;
+                                }
+                                if test_bit(
+                                    &self.occupied_bits,
+                                    pz_dn * plane + npy + wrap_add(rx, nx, sx),
+                                ) {
+                                    dn_floor_nb += 1;
+                                }
+                            }
+                        }
+                        if dn_floor_nb < 2 {
+                            continue;
+                        }
+                    }
                 }
                 let mut free_neighbors = 0u8;
                 let mut check_nb = |bit: u8, cond: bool, np: usize| {

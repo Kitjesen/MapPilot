@@ -1364,15 +1364,17 @@ impl Mppi3dController {
             let u0 = self.candidates[bk][0];
             u0[0].hypot(u0[1]) < 0.04 && u0[2].abs() < 0.10
         });
+        let has_full_body = grid.has_surface_layers() && grid.grid.body_profile().is_some();
         let tight_bay_turn_blocked = self.aligning_heading
             && if was_static_backing_out {
                 (start_yaw_err.abs() > 1.5 || (spin_stalled && start_yaw_err.abs() > 0.75))
                     && !can_turn_to_path()
             } else {
+                let probe_rad = if has_full_body { 0.35 } else { 0.5 * PI };
                 (spin_stalled && start_yaw_err.abs() > 0.75 && !can_turn_to_path())
                     || (start_yaw_err.abs() > 1.5
-                        && !grid.turn_clear(pos, yaw, yaw + 0.5 * PI)
-                        && !grid.turn_clear(pos, yaw, yaw - 0.5 * PI))
+                        && !grid.turn_clear(pos, yaw, yaw + probe_rad)
+                        && !grid.turn_clear(pos, yaw, yaw - probe_rad))
             };
         let non_align_backout_hold = was_static_backing_out
             && !self.aligning_heading
@@ -1395,7 +1397,7 @@ impl Mppi3dController {
                 || best.best_k.is_none()
                 || (best.best_eval.end_s - start_s) < 0.14)
             && (!in_start_margin || (grid.has_surface_layers() && best.best_k.is_none()))
-            && !tight_bay_turn_blocked
+            && (!tight_bay_turn_blocked || has_full_body)
             && !non_align_backout_hold
             && (!self.aligning_heading || best_stalled_spin || self.progress_checker.is_stalled())
             && low_static_progress
@@ -1915,7 +1917,7 @@ impl Mppi3dController {
         let mut start_support_pitch_sin = start_pitch_sin;
         let mut start_support_roll_abs = 0.0_f64;
         let mut start_supported = false;
-        let start_occ = if grid.has_surface_layers() && grid.grid.body_profile().is_some() {
+        let (start_occ, start_z_eval) = if grid.has_surface_layers() && grid.grid.body_profile().is_some() {
             let (z_occ, sp_s, sp_c, sr_s, sr_c) = match grid.query_4wheel_support_fast(
                 [pos[0], pos[1]],
                 start_cy,
@@ -1935,14 +1937,11 @@ impl Mppi3dController {
                     (pos[2], start_pitch_sin, cp, 0.0, 1.0)
                 }
             };
-            let o_pos = grid.full_body_occupancy_3d_sc(pos, start_cy, start_sy, sp_s, sp_c, sr_s, sr_c);
-            if o_pos != 0 || (z_occ - pos[2]).abs() <= 1e-4 {
-                o_pos
-            } else {
-                grid.full_body_occupancy_3d_sc([pos[0], pos[1], z_occ], start_cy, start_sy, sp_s, sp_c, sr_s, sr_c)
-            }
+            let z_eval = if start_supported { z_occ } else { pos[2] };
+            let occ = grid.full_body_occupancy_3d_sc([pos[0], pos[1], z_eval], start_cy, start_sy, sp_s, sp_c, sr_s, sr_c);
+            (occ, z_eval)
         } else {
-            grid.cylinder_occupancy_pitched(pos, yaw, start_cy, start_sy, start_z_half)
+            (grid.cylinder_occupancy_pitched(pos, yaw, start_cy, start_sy, start_z_half), pos[2])
         };
         let start_esdf = esdf.twin_cylinder_distance_pitched(pos, start_cy, start_sy, cyl_off, start_z_half) as f64;
         let base_in_start_margin = start_occ != 0;
@@ -2039,10 +2038,15 @@ impl Mppi3dController {
             + 0.75 * loc_u
             + lat_slip_vy.abs())
             .min(eff_esdf_margin);
-        let (rect_corner_guard, rect_start_blocked) = Self::build_rect_corner_guard(
-            cfg, flat_plane, esdf, esdf_res_m, pos, start_cy, start_sy,
-            start_support_pitch_sin, start_esdf,
-        );
+        let has_full_body = grid.has_surface_layers() && grid.grid.body_profile().is_some();
+        let (rect_corner_guard, rect_start_blocked) = if has_full_body {
+            (None, false)
+        } else {
+            Self::build_rect_corner_guard(
+                cfg, flat_plane, esdf, esdf_res_m, pos, start_cy, start_sy,
+                start_support_pitch_sin, start_esdf,
+            )
+        };
         let ref_blocked_ahead = self.probe_ref_blocked_ahead(
             pos, start_s, z_ref_offset, start_cross, cyl_off, on_slope,
             rect_corner_guard, esdf_exact_rect, flat_plane, flat_occ_plane, grid, esdf,
@@ -2093,7 +2097,12 @@ impl Mppi3dController {
         let departure_floor = if in_start_margin {
             let has_layers = grid.has_surface_layers();
             let hard_floor = if has_layers { 0.06 } else { cyl_rad * 0.50 };
-            if grid.grid.no_go_pose(pos, yaw, 0.0) || start_esdf < hard_floor {
+            let deep_pen = if has_full_body {
+                start_occ > 0 && (esdf.distance_m([pos[0], pos[1], start_z_eval]) as f64) < hard_floor
+            } else {
+                start_esdf < hard_floor
+            };
+            if grid.grid.no_go_pose(pos, yaw, 0.0) || deep_pen {
                 return self.fail_blocked("start_in_collision");
             }
             let slack = if cfg.rect_half_extents.is_some() { 0.015 } else { 0.04 };
@@ -2317,6 +2326,7 @@ impl Mppi3dController {
         }
         let wall_to_wall_blocked = ref_blocked_ahead
             && !escape_path_found
+            && !self.aligning_heading
             && s_gain < 0.25
             && !dynamic_yielding;
         let raw_still = max_cmd_v < 0.03 && max_cmd_w < 0.08;
@@ -2361,23 +2371,44 @@ impl Mppi3dController {
         }
         self.escape_scratch.resuming = !stalled && escape_active
             && (progress_status.is_stalled() || (self.escape_scratch.resuming && nearly_still));
-        if no_motion && !stalled && !has_preds && !on_slope && !wall_to_wall_blocked {
+        if no_motion && !stalled && !has_preds && !on_slope {
             let look_pt = self.sample_ref_at_s((start_s + 0.85).min(self.ref_total_s));
             let (ldx, ldy) = (look_pt[0] - pos[0], look_pt[1] - pos[1]);
             let align_err = if ldx.hypot(ldy) > 0.12 { normalize_angle(ldy.atan2(ldx) - yaw) } else { start_yaw_err };
             if align_err.abs() > 0.14 {
-                let mut align_seq = [[0.0; 3]; HORIZON_STEPS];
-                let wz_turn = (1.6 * align_err).clamp(-w_max, w_max);
-                let turn_steps = ((align_err.abs() / wz_turn.abs().max(0.25)) / HORIZON_DT_S).ceil().clamp(2.0, 8.0) as usize;
-                for u in align_seq.iter_mut().take(turn_steps) {
-                    u[2] = wz_turn;
+                let min_wz = cfg.actuator.min_turn_rate(w_max).max(0.28).min(w_max);
+                let base_mag = (1.6 * align_err.abs()).clamp(min_wz, w_max);
+                let long_steps = ((align_err.abs() / base_mag.max(0.25)) / HORIZON_DT_S)
+                    .ceil()
+                    .clamp(2.0, 8.0) as usize;
+                let primary_sign = align_err.signum();
+                let mut tries = [
+                    (primary_sign, long_steps),
+                    (primary_sign, 3),
+                    (-primary_sign, 0),
+                    (-primary_sign, 0),
+                ];
+                if align_err.abs() > 2.2 {
+                    tries[2] = (-primary_sign, long_steps);
+                    tries[3] = (-primary_sign, 3);
                 }
-                let align_eval = self.eval_exact(&align_seq, &ctx, false, false);
-                if align_eval.feasible {
-                    u_star = align_seq;
-                    u_warm = align_seq;
-                    star_eval = align_eval;
-                    no_motion = false;
+                for (sgn, steps) in tries {
+                    if steps == 0 {
+                        continue;
+                    }
+                    let mut align_seq = [[0.0; 3]; HORIZON_STEPS];
+                    let wz_turn = base_mag * sgn;
+                    for u in align_seq.iter_mut().take(steps) {
+                        u[2] = wz_turn;
+                    }
+                    let align_eval = self.eval_exact(&align_seq, &ctx, false, false);
+                    if align_eval.feasible {
+                        u_star = align_seq;
+                        u_warm = align_seq;
+                        star_eval = align_eval;
+                        no_motion = false;
+                        break;
+                    }
                 }
             }
         }
@@ -3142,13 +3173,9 @@ impl Mppi3dController {
                         } else {
                             0.0
                         };
-                        let body_hw = grid.grid.body_profile().map_or(cyl_r, |bp| {
-                            bp.upper_half_width_m.max(bp.lower_half_width_m)
-                        });
-                        let bridge_esdf_min = body_hw + 0.04;
                         if o_fb < 0 && d_esdf > cyl_r + 0.35 {
                             false
-                        } else if o_fb == 0 && d_esdf > bridge_esdf_min {
+                        } else if o_fb == 0 {
                             // Confirm multi-cell cliff vs 1-cell sparse-PCD pinhole by probing 0.16 m ahead.
                             let s_next = (s_val + 0.16).min(self.ref_total_s);
                             if s_next > s_val + 0.05 {
@@ -3246,7 +3273,10 @@ fn turn_clear_esdf(
     if !grid.turn_clear(pos, yaw, target_yaw) {
         return false;
     }
-    if !esdf.valid() || min_esdf <= 0.0 {
+    if (grid.has_surface_layers() && grid.grid.body_profile().is_some())
+        || !esdf.valid()
+        || min_esdf <= 0.0
+    {
         return true;
     }
     let delta = normalize_angle(target_yaw - yaw);

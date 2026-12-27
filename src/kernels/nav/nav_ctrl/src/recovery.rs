@@ -339,6 +339,11 @@ impl RotateRecovery {
         if !Self::grid_turn_clear(grid, pos, yaw, target_yaw, dur) {
             return false;
         }
+        // In 3D surface-layer mode, an open incremental rotation sweep on a tight switchback
+        // landing does not require an immediate 0.35 m straight exit at the intermediate yaw.
+        if grid.is_some_and(|g| g.has_surface_layers() && g.grid.body_profile().is_some()) {
+            return true;
+        }
         let exit_probe = [
             pos[0] + 0.35 * target_yaw.cos(),
             pos[1] + 0.35 * target_yaw.sin(),
@@ -858,7 +863,7 @@ impl RotateRecovery {
                 self.goal_unit_xy(pos)
                     .is_some_and(|(gx, gy, _)| ex * gx + ey * gy > 0.35)
             }) || self.goal_hint.is_none();
-            if escaped_m >= 0.10 && (toward_goal || self.attempt_count == 0) {
+            if escaped_m >= 0.10 && toward_goal {
                 return self.finish_attempt(LT_RECOVERY_STATUS_DONE, LT_RECOVERY_REASON_ESCAPE_DONE);
             }
             if from_escape_timeout {
@@ -955,11 +960,12 @@ impl RotateRecovery {
         self.moved_or_rotated = false;
         self.tried_escape_dirs = [false; 8];
 
+        let has_layers = grid.is_some_and(|g| g.has_surface_layers() && g.grid.body_profile().is_some());
         let turn_open = Self::any_turn_open(grid, pos, yaw, turn_probe, yaw_speed, support_height_m);
         let pose_clear = Self::grid_pose_clear(grid, pos, yaw);
         // Turn-first: rotate in place whenever pose and turn sweep are clear;
-        // translate first only when grazing an obstacle, turn-locked, or retrying.
-        if linear_enabled && (!turn_open || !pose_clear || self.attempt_count > 0) {
+        // translate first when grazing an obstacle, turn-locked, or retrying on legacy grids.
+        if linear_enabled && (!turn_open || !pose_clear || (!has_layers && self.attempt_count > 0)) {
             self.bilateral_slot_escape |= Self::in_bilateral_slot(grid, pos, yaw, support_height_m);
             if let Some(cand) = self.select_escape_direction(
                 grid, pos, yaw, turn_open, turn_probe, yaw_speed, support_height_m,
@@ -967,7 +973,17 @@ impl RotateRecovery {
                 self.begin_escape_leg(cand, pos, turn_open);
                 return None;
             }
-            if !turn_open && grid.is_some() {
+            let base_turn_open = has_layers
+                && pose_clear
+                && (Self::grid_turn_clear(grid, pos, yaw, yaw + base_step, base_step / yaw_speed)
+                    || Self::grid_turn_clear(
+                        grid,
+                        pos,
+                        yaw,
+                        yaw - base_step,
+                        base_step / yaw_speed,
+                    ));
+            if !turn_open && !base_turn_open && grid.is_some() {
                 // Recheck the next scan at hit precision only when no full-voxel
                 // turn or translation worked. Keep that precision for this attempt.
                 self.refine_hits = grid.is_some_and(|g| g.has_turn_box());
@@ -1355,10 +1371,15 @@ impl RotateRecovery {
 
         let yaw_speed = self.effective_yaw_speed(max_yaw_rate);
         let base_step = self.config.check_step.min(self.config.rotate_angle);
-        let turn_probe = self
-            .config
-            .rotate_angle
-            .min(base_step.max(self.config.early_exit_angle_rad.max(0.5 * PI)));
+        let turn_probe = if grid.is_some_and(|g| g.has_surface_layers() && g.grid.body_profile().is_some()) {
+            self.config
+                .rotate_angle
+                .min(base_step.max(self.config.early_exit_angle_rad).max(0.45))
+        } else {
+            self.config
+                .rotate_angle
+                .min(base_step.max(self.config.early_exit_angle_rad.max(0.5 * PI)))
+        };
         self.escape_speed = if max_linear_speed.is_finite() && max_linear_speed > 0.0 {
             self.config.translation_speed.min(max_linear_speed)
         } else {
@@ -1559,7 +1580,14 @@ impl BlockageGate {
             } else {
                 input.recovery_check_step
             };
-            let align_step = target_span.min(1.58);
+            let max_align_step = if turn_grid
+                .is_some_and(|g| g.has_surface_layers() && g.grid.body_profile().is_some())
+            {
+                input.recovery_check_step.max(0.35)
+            } else {
+                1.58
+            };
+            let align_step = target_span.min(max_align_step);
             align_turn_blocked = !turn_grid.is_some_and(|g| {
                 g.turn_clear(
                     input.robot_pos,

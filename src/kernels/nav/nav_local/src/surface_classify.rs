@@ -41,6 +41,7 @@ type VoxelZBoundsFn<'a> = &'a dyn Fn(usize, usize, usize) -> Option<(f32, f32)>;
 pub struct LocalSurfaceClassifier {
     meas_cols: Vec<u128>,
     kf_cols: Vec<u128>,
+    rf_cols: Vec<u128>,
     sup_cols: Vec<u128>,
     obs_cols: Vec<u128>,
     raw_top_cols: Vec<u128>,
@@ -401,6 +402,8 @@ impl LocalSurfaceClassifier {
             self.kf_cols.resize(plane, 0);
             self.kf_cols.fill(0);
         }
+        self.rf_cols.resize(plane, 0);
+        self.rf_cols[..plane].copy_from_slice(&self.kf_cols[..plane]);
         let ok = self.classify_internal(
             sx,
             sy,
@@ -426,6 +429,45 @@ impl LocalSurfaceClassifier {
     /// (world meters) for phase-invariant step height checks. Always populates `sup_cols()`
     /// and `obs_cols()`; packs `support_out` / `obstacle_out` whenever non-empty slices
     /// (`>= req_bytes`) are passed.
+    /// Same as `classify_with_prior_cols_z`, also supplying true 3D ray-cleared air
+    /// (`rf_cols`) for mid-air speckle and overhead gap rejection while keeping `kf_cols`
+    /// strictly for downward cliff detection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn classify_with_prior_cols_z_rf(
+        &mut self,
+        sx: usize,
+        sy: usize,
+        sz: usize,
+        resolution_m: f64,
+        aabb_min: [f64; 3],
+        meas_cols: &[u128],
+        kf_cols: &[u128],
+        rf_cols: &[u128],
+        robot_pos: [f64; 3],
+        cfg: LocalSurfaceConfig,
+        stair_route: Option<&[[f64; 3]]>,
+        z_bounds_at: impl Fn(usize, usize, usize) -> Option<(f32, f32)>,
+        support_out: &mut [u8],
+        obstacle_out: &mut [u8],
+    ) -> bool {
+        self.classify_cols_impl(
+            sx,
+            sy,
+            sz,
+            resolution_m,
+            aabb_min,
+            meas_cols,
+            kf_cols,
+            Some(rf_cols),
+            robot_pos,
+            cfg,
+            stair_route,
+            Some(&z_bounds_at),
+            support_out,
+            obstacle_out,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn classify_with_prior_cols_z(
         &mut self,
@@ -451,6 +493,7 @@ impl LocalSurfaceClassifier {
             aabb_min,
             meas_cols,
             kf_cols,
+            None,
             robot_pos,
             cfg,
             stair_route,
@@ -470,6 +513,7 @@ impl LocalSurfaceClassifier {
         aabb_min: [f64; 3],
         meas_cols: &[u128],
         kf_cols: &[u128],
+        rf_cols: Option<&[u128]>,
         robot_pos: [f64; 3],
         cfg: LocalSurfaceConfig,
         stair_route: Option<&[[f64; 3]]>,
@@ -499,6 +543,14 @@ impl LocalSurfaceClassifier {
             self.kf_cols[..plane].copy_from_slice(&kf_cols[..plane]);
         } else {
             self.kf_cols[..plane].fill(0);
+        }
+        self.rf_cols.resize(plane, 0);
+        if let Some(rf) = rf_cols.filter(|r| r.len() >= plane) {
+            for c in 0..plane {
+                self.rf_cols[c] = rf[c] | self.kf_cols[c];
+            }
+        } else {
+            self.rf_cols[..plane].copy_from_slice(&self.kf_cols[..plane]);
         }
         let ok = self.classify_internal(
             sx,
@@ -653,6 +705,7 @@ impl LocalSurfaceClassifier {
                     continue;
                 }
                 let kf_col = self.kf_cols[col] & all_z_mask;
+                let rf_col = self.rf_cols[col] & all_z_mask;
                 let mut head = -1i32;
                 let mut top_bits = 0u128;
                 let mut thin_bits = 0u128;
@@ -679,9 +732,9 @@ impl LocalSurfaceClassifier {
                             // Ignore overhead handrails/balustrades/twigs (>= +0.24 m above tread)
                             // separated by open air so they cannot erase the floor/tread below.
                             if oz >= iz + 3 {
-                                let kf_gap = (kf_col & z_mask(iz + 1, oz - 1, sz)).count_ones();
-                                if kf_gap >= 2
-                                    || (kf_gap >= 1
+                                let rf_gap = (rf_col & z_mask(iz + 1, oz - 1, sz)).count_ones();
+                                if rf_gap >= 2
+                                    || (rf_gap >= 1
                                         && has_horiz_meas_support(
                                             &self.meas_cols,
                                             sx,
@@ -698,7 +751,7 @@ impl LocalSurfaceClassifier {
                             }
                             if !is_isolated_air_speckle(
                                 &self.meas_cols,
-                                &self.kf_cols,
+                                &self.rf_cols,
                                 sx,
                                 sy,
                                 sz,
@@ -2172,7 +2225,7 @@ impl LocalSurfaceClassifier {
                     | (if iy > 0 { self.sup_cols[col - sx] } else { 0 })
                     | (if iy + 1 < sy { self.sup_cols[col + sx] } else { 0 });
                 let mut s_cur = self.col_sup_head[col];
-                let kf_col = self.kf_cols[col];
+                let rf_col = self.rf_cols[col];
                 while s_cur >= 0 {
                     let si = s_cur as usize;
                     let zs = self.sup_z[si] as usize;
@@ -2199,17 +2252,17 @@ impl LocalSurfaceClassifier {
                     s_cur = self.sup_next[si];
                 }
                 let mut obs_col = m_col & !walkable_mask;
-                if obs_col != 0 && kf_col != 0 {
+                if obs_col != 0 && rf_col != 0 {
                     let mut rem = obs_col;
                     while rem != 0 {
                         let iz = rem.trailing_zeros() as usize;
                         rem &= rem - 1;
                         if iz > 0 && iz + 1 < sz {
                             let ud = (1u128 << (iz - 1)) | (1u128 << (iz + 1));
-                            if (kf_col & ud) == ud
+                            if (rf_col & ud) == ud
                                 && is_isolated_air_speckle(
                                     &self.meas_cols,
-                                    &self.kf_cols,
+                                    &self.rf_cols,
                                     sx,
                                     sy,
                                     sz,

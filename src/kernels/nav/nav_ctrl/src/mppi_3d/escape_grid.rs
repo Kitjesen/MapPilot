@@ -408,11 +408,15 @@ impl Mppi3dController {
         let origin = [pos[0], pos[1]];
         let z0 = pos[2];
         let has_layers = grid.has_surface_layers() && grid.grid.body_profile().is_some();
-        let layer_yaws: [(f64, f64); 4] = [
+        let layer_yaws: [(f64, f64); 8] = [
             yaw,
+            yaw + std::f64::consts::FRAC_PI_8,
             yaw + std::f64::consts::FRAC_PI_4,
+            yaw + 3.0 * std::f64::consts::FRAC_PI_8,
             yaw + std::f64::consts::FRAC_PI_2,
+            yaw - 3.0 * std::f64::consts::FRAC_PI_8,
             yaw - std::f64::consts::FRAC_PI_4,
+            yaw - std::f64::consts::FRAC_PI_8,
         ]
         .map(|a| {
             let (s, c) = a.sin_cos();
@@ -448,11 +452,14 @@ impl Mppi3dController {
         let cyl_cert_f = (cyl_rad + cyl_off + 0.08) as f32;
 
         let ref_slice = &self.ref_local[..self.ref_len];
-        let layer_reject_r = grid
+        let esdf_res_f = esdf.resolution_m().max(0.05) as f32;
+        let layer_reject_r = (grid
             .grid
             .body_profile()
             .map_or(cyl_rad_f, |bp| bp.lower_half_width_m.min(bp.upper_half_width_m) as f32)
-            - 0.04;
+            - esdf_res_f
+            - 0.06)
+            .max(0.04);
         let layer_cert_r = grid
             .grid
             .body_profile()
@@ -513,10 +520,10 @@ impl Mppi3dController {
                             >= 0.06);
                 let mut best_clr = -1.0_f32;
                 let mut best_state = 2u8;
-                // Check 4 symmetric headings starting from current yaw (2 when far from obstacles)
-                // and exit on first observed-free heading so 3D surface cells stay within budget.
+                // Check 8 symmetric headings starting from current yaw (2 when far from obstacles)
+                // and exit on first observed-free heading so tight 22.5 deg landing slots open.
                 let probe_yaws: &[(f64, f64)] = if far_from_obs {
-                    &[layer_yaws[0], layer_yaws[2]]
+                    &[layer_yaws[0], layer_yaws[4]]
                 } else {
                     &layer_yaws
                 };

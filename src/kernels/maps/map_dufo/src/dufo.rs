@@ -23,6 +23,7 @@ use lingtu_map_io::common::{
     fast_map_with_capacity, json_escape_into, FastHashMap, LtMapPointXyz, MapError, MapResult,
 };
 use lingtu_map_io::pcd::{is_finite_point, load_pcd_file, lzf_decompress, write_binary_xyz_pcd_file};
+use crate::pose_corridor::{mark_pose_corridor, PoseCorridorStats};
 use crate::under_floor::{mark_under_floor_threads, UnderFloorStats};
 use crate::vertical_glass::{mark_vertical_glass_threads, VerticalGlassStats};
 
@@ -145,6 +146,10 @@ pub struct CleanStaticOptions {
     /// Also remove below-floor returns that pass through an observed floor
     /// slab (`under_floor`); DUFOMap's free-space test cannot reach them.
     pub remove_under_floor: bool,
+    /// Remove cross-keyframe dynamic returns inside the robot's swept pose
+    /// corridor (`pose_corridor`), such as an operator trailing behind the
+    /// robot on a one-way stairwell where no later scan raycasts through them.
+    pub remove_pose_corridor: bool,
     /// Opt-in removal of mirror-symmetric virtual ghost points behind multi-frame
     /// reflective vertical planes (`vertical_glass`). Defaults to `false` so
     /// outdoor scenes behind glass facades or guardrails are not silently pruned.
@@ -176,6 +181,7 @@ impl Default for CleanStaticOptions {
             dry_run: false,
             num_threads: 0,
             remove_under_floor: true,
+            remove_pose_corridor: true,
             remove_vertical_glass: false,
             collect_kept_xyz: false,
             skip_clean_pcd_write: false,
@@ -204,6 +210,7 @@ pub struct CleanStaticResult {
     pub removed_pcd: String,
     pub backup_pcd: String,
     pub under_floor: UnderFloorStats,
+    pub pose_corridor: PoseCorridorStats,
     pub vertical_glass: VerticalGlassStats,
     pub kept_points_xyz: Option<Vec<LtMapPointXyz>>,
 }
@@ -218,6 +225,7 @@ impl CleanStaticResult {
             removed_pcd: String::new(),
             backup_pcd: String::new(),
             under_floor: UnderFloorStats::default(),
+            pose_corridor: PoseCorridorStats::default(),
             vertical_glass: VerticalGlassStats::default(),
             kept_points_xyz: None,
         }
@@ -272,6 +280,16 @@ impl CleanStaticResult {
         out.push_str(&format!(
             ", \"frames\": {}, \"floor_frames\": {}, \"sensor_height_m\": {:.4}, \"candidates\": {}, \"removed_points\": {}, \"semantics\": \"ray_through_observed_floor_slab\"}},\n",
             uf.frames, uf.floor_frames, uf_sensor_h, uf.candidates, uf.removed,
+        ));
+        let pc = &self.pose_corridor;
+        out.push_str(&format!(
+            "  \"pose_corridor\": {{\"evaluated\": {}, \"skip_reason\": ",
+            pc.evaluated
+        ));
+        json_escape_into(&pc.skip_reason, &mut out);
+        out.push_str(&format!(
+            ", \"poses\": {}, \"samples\": {}, \"core_removed\": {}, \"halo_removed\": {}, \"removed_points\": {}}},\n",
+            pc.poses, pc.samples, pc.core_removed, pc.halo_removed, pc.removed,
         ));
         let vg = &self.vertical_glass;
         out.push_str(&format!(
@@ -3451,6 +3469,7 @@ pub fn write_cleaned_map(options: &SaveMapOptions, remove_mask: &[u8]) -> CleanS
             String::new()
         },
         under_floor: UnderFloorStats::default(),
+        pose_corridor: PoseCorridorStats::default(),
         vertical_glass: VerticalGlassStats::default(),
         kept_points_xyz: None,
     };
@@ -3821,9 +3840,11 @@ pub fn clean_static_map_with_cancel(
 
     let mut remove_mask = vec![0u8; source_map.len()];
     let mut under_floor = UnderFloorStats::default();
+    let mut pose_corridor = PoseCorridorStats::default();
     let mut vertical_glass = VerticalGlassStats::default();
 
-    let need_spans = options.remove_under_floor || options.remove_vertical_glass;
+    let need_spans =
+        options.remove_under_floor || options.remove_vertical_glass || options.remove_pose_corridor;
     let all_frames: Vec<(String, PathBuf, LtMapDufoPose)> = if need_spans {
         matched_scans
             .iter()
@@ -3996,6 +4017,7 @@ pub fn clean_static_map_with_cancel(
 
     if !need_spans {
         under_floor.skip_reason = "disabled".into();
+        pose_corridor.skip_reason = "disabled".into();
         vertical_glass.skip_reason = "disabled".into();
     } else {
         let mut scan_meta = shared_scan_meta
@@ -4076,6 +4098,26 @@ pub fn clean_static_map_with_cancel(
             } else {
                 vertical_glass.skip_reason = "disabled".into();
             }
+            if is_cancelled() {
+                return CleanStaticResult::fail("cancelled", "cancelled");
+            }
+            if options.remove_pose_corridor {
+                let sensor_h = if under_floor.evaluated {
+                    under_floor.sensor_height_m
+                } else {
+                    0.0
+                };
+                pose_corridor = mark_pose_corridor(
+                    &frame_poses,
+                    sensor_origin,
+                    sensor_h,
+                    Some(&frame_spans),
+                    &source_map,
+                    &mut remove_mask,
+                );
+            } else {
+                pose_corridor.skip_reason = "disabled".into();
+            }
         } else {
             if options.remove_under_floor {
                 under_floor.frames = all_frames.len();
@@ -4088,6 +4130,19 @@ pub fn clean_static_map_with_cancel(
                 vertical_glass.skip_reason = "map_patch_mismatch".into();
             } else {
                 vertical_glass.skip_reason = "disabled".into();
+            }
+            if options.remove_pose_corridor {
+                let all_poses: Vec<LtMapDufoPose> = all_frames.iter().map(|(_, _, p)| *p).collect();
+                pose_corridor = mark_pose_corridor(
+                    &all_poses,
+                    sensor_origin,
+                    0.0,
+                    None,
+                    &source_map,
+                    &mut remove_mask,
+                );
+            } else {
+                pose_corridor.skip_reason = "disabled".into();
             }
         }
     }
@@ -4145,6 +4200,7 @@ pub fn clean_static_map_with_cancel(
         removed_pcd: String::new(),
         backup_pcd: String::new(),
         under_floor,
+        pose_corridor,
         vertical_glass,
         kept_points_xyz,
     };

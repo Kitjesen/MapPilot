@@ -618,7 +618,10 @@ impl OccLookup for DenseMetricOcc<'_> {
 
     #[inline(always)]
     fn surface_within_clearance(self, _tz: i32, _band_hi: i32, nb_z_m: f32, base_z_m: f32) -> bool {
-        nb_z_m < base_z_m + self.clearance_m - 1e-4
+        // Ignore lower-story floors (> 1.20 m below) so a 1-cell LiDAR shadow on an upper
+        // floor/mid-landing does not stamp a fake cliff; true open drop-offs still fail
+        // `resumes_same_layer` in the shadow scan and return `Some(0.0)`.
+        nb_z_m > base_z_m - 1.20 && nb_z_m < base_z_m + self.clearance_m - 1e-4
     }
 }
 
@@ -638,7 +641,10 @@ impl OccLookup for MetricOccClearance<'_> {
 
     #[inline(always)]
     fn surface_within_clearance(self, _tz: i32, _band_hi: i32, nb_z_m: f32, base_z_m: f32) -> bool {
-        nb_z_m < base_z_m + self.clearance_m - 1e-4
+        // Ignore lower-story floors (> 1.20 m below) so a 1-cell LiDAR shadow on an upper
+        // floor/mid-landing does not stamp a fake cliff; true open drop-offs still fail
+        // `resumes_same_layer` in the shadow scan and return `Some(0.0)`.
+        nb_z_m > base_z_m - 1.20 && nb_z_m < base_z_m + self.clearance_m - 1e-4
     }
 }
 
@@ -1175,7 +1181,11 @@ pub(crate) fn compute_stair_exempt(
     } else {
         wall0_dilate_hops
     };
-    let landing_min_wall = (clearance - 0.85).max(1.0);
+    let landing_min_wall = if sz_slice.is_some() && res <= 0.12 {
+        (clearance - 0.35).max(1.0)
+    } else {
+        (clearance - 0.85).max(1.0)
+    };
     let reach_hops = ((0.42 / f64::from(res)).round() as u8).clamp(2, 5);
     let has_wall_slice = wall.len() == n;
     let xy_scale = if sz_slice.is_some() { res } else { 1.0 };
@@ -1568,11 +1578,13 @@ pub(crate) fn compute_stair_exempt(
                 };
                 for &(tz, v_u32) in lvls {
                     let v = v_u32 as usize;
+                    let flat_landing_step = sz_slice.is_some()
+                        && (z_of(v) - z_of(u)).abs() < min_step;
                     if mark[v] != 0
                         || is_narrow_elevated_crest(v)
                         || (has_wall_slice
                             && (wall[v] + 1e-6 >= clearance
-                                || (hop >= wall0_dilate_hops
+                                || ((hop >= wall0_dilate_hops || flat_landing_step)
                                     && wall[v] + 1e-4 < landing_min_wall)))
                     {
                         continue;

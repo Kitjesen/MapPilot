@@ -1868,12 +1868,15 @@ impl<'a> ScanGridView<'a> {
         let steps = ((delta.abs() / MAX_SUBSTEP_RAD).ceil() as i32).max(1);
         let check_dyn = self.grid.check_obstacle && !self.grid.predictions.is_empty();
         if self.has_surface_layers() && self.grid.body_profile().is_some() {
-            let mut cur_z = pos[2];
-            let mut cur_pitch = 0.0;
-            let mut cur_roll = 0.0;
-            let mut prev_z = pos[2];
+            let (mut cur_z, mut cur_pitch, mut cur_roll) = match self
+                .query_4wheel_support_pitched([pos[0], pos[1]], start_yaw, pos[2], 0.0)
+            {
+                SupportQuery::Supported(sp) => (sp.base_z, sp.pitch, sp.roll),
+                _ => (pos[2], 0.0, 0.0),
+            };
+            let mut prev_z = cur_z;
             let mut prev_yaw = start_yaw;
-            let mut prev_rf = [pos[2], pos[2]];
+            let mut prev_rf = [cur_z, cur_z];
             for i in 0..=steps {
                 let sample_yaw = if i == steps {
                     end_yaw
@@ -2205,15 +2208,15 @@ impl<'a> ScanGridView<'a> {
     ) -> f64 {
         if self.has_surface_layers() {
             // Prefer classified multi-level stair/ramp support before raw `bits.measured`
-            // probing (whose STEP_MAX_DZ = 0.22 can preempt 24-25 cm risers or stacked decks).
+            // probing, kept near the wheelbase nose so flat landings do not tilt prematurely.
             if let Some(p) = self
-                .tread_ahead(pos, heading, 0.0, 1.15, true)
+                .tread_ahead(pos, heading, 0.0, 0.70, true)
                 .filter(|&p| p > 0.08)
             {
                 return p;
             }
             if let Some(p) = self
-                .tread_ahead(pos, heading, 0.0, 1.35, false)
+                .tread_ahead(pos, heading, 0.0, 0.75, false)
                 .filter(|&p| p < -0.08)
             {
                 return p;
@@ -2921,10 +2924,13 @@ impl<'a> ScanGridView<'a> {
                             return SupportQueryFast::Blocked;
                         }
                     } else {
-                        // 1-cell hole recovered from 3x3 patch on solid ground: block on any
-                        // downward drop-off air below the recovered floor.
+                        // 1-cell hole recovered from 3x3 patch on solid ground: require confirmed
+                        // multi-cell downward drop-off air (matching verified center support) so
+                        // a single grazing ray bit never turns a pinhole into a cliff.
                         let check_hi = (hz - slab_tol).min(wheel_ref_z - d.drop_tol);
-                        if self.col_has_known_free(col, wheel_ref_z - d.max_dz_m - 0.15, check_hi) {
+                        if self.col_known_free_count(col, wheel_ref_z - d.max_dz_m - 0.15, check_hi)
+                            >= 2
+                        {
                             return SupportQueryFast::Blocked;
                         }
                     }
@@ -2945,7 +2951,8 @@ impl<'a> ScanGridView<'a> {
                         return SupportQueryFast::Blocked;
                     }
                 }
-                if !on_elevated_slab
+                if !has_kf
+                    && !on_elevated_slab
                     && col_has_lower(col, wheel_ref_z - d.max_dz_m - 0.60, wheel_ref_z - 0.35)
                 {
                     return SupportQueryFast::Blocked;
@@ -3754,7 +3761,8 @@ impl<'a> ScanGridView<'a> {
         };
         let mut prev_pos = [body_pos[0], body_pos[1], init_z];
         let start_occ = self.full_body_occupancy_3d(prev_pos, body_yaw, init_pitch, init_roll);
-        if start_occ != 0 {
+        let start_departing = g.allow_boundary_departure && start_occ > 0;
+        if start_occ != 0 && !start_departing {
             return (start_occ, 0);
         }
 
@@ -3898,7 +3906,7 @@ impl<'a> ScanGridView<'a> {
                 dyn_hit = true;
             }
             let occ = self.full_body_occupancy_3d(next_pos, next_yaw, cur_pitch, cur_roll);
-            if occ != 0 {
+            if occ != 0 && (!start_departing || i == samples || elapsed > 0.70 * duration) {
                 return (occ, i32::from(dyn_hit));
             }
             prev_pos = next_pos;
@@ -4329,7 +4337,7 @@ impl<'a> ScanGridView<'a> {
             let ux = dx / dist;
             let uy = dy / dist;
             let lat_pad = self.grid.resolution.max(0.05);
-            for d in [(dist + 0.30).max(0.45), (dist + 0.50).max(0.65)] {
+            for d in [dist + 0.12, (dist + 0.30).max(0.45), (dist + 0.50).max(0.65)] {
                 let fx = pos[0] + d * ux;
                 let fy = pos[1] + d * uy;
                 let left = [fx - tr * sy, fy + tr * cy, cur_z];
