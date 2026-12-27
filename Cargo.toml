@@ -106,7 +106,8 @@ opt-level = 0
 opt-level = 0
 
 [profile.test.package.lingtu_nav_core]
-opt-level = 1
+# 9-line pub-use facade crate; keep at O0 for instant test builds.
+opt-level = 0
 
 [profile.test.package.lingtu_nav_geom]
 opt-level = 1
@@ -118,7 +119,9 @@ opt-level = 1
 opt-level = 1
 
 [profile.test.package.lingtu_mls_core]
-opt-level = 1
+# O0 cuts clean test compile ~8x (316s -> 38s) with +0.35s test run (1.32s -> 1.67s);
+# use `--profile nav-opt` (O2) for heavy multi-map/sim benchmarks.
+opt-level = 0
 
 [profile.test.package.lingtu_nav_rt]
 opt-level = 0

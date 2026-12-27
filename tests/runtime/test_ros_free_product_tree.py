@@ -54,8 +54,10 @@ def test_product_control_has_no_ros2_runtime_hook() -> None:
 
 
 def test_product_python_has_no_cyclonedds_runtime() -> None:
+    from tools.validate.validate_architecture_boundaries import _walk_python_files
+
     users = []
-    for path in (ROOT / "src").rglob("*.py"):
+    for path in _walk_python_files(ROOT / "src"):
         if "/tests/" in path.as_posix():
             continue
         source = path.read_text(encoding="utf-8-sig")

@@ -5,6 +5,7 @@
 .DEFAULT_GOAL := help
 
 PYTHON ?= python3
+PYTEST_ARGS ?= -n auto --dist=load
 BUILD_TYPE ?= Release
 PROFILE ?= standard
 LINGTU_CAMERA_DRIVER ?= orbbec_native
@@ -88,7 +89,7 @@ build-rust:
 build:
 	@echo "Building native field Product ($(BUILD_TYPE))..."
 	@$(MAKE) build-rust BUILD_TYPE="$(BUILD_TYPE)"
-	@CMAKE_BUILD_TYPE="$(BUILD_TYPE)" LINGTU_LIVOX_SDK2_STREAM_BUILD_DDS=ON bash scripts/build/build_livox_sdk2_stream.sh
+	@CMAKE_BUILD_TYPE="$(BUILD_TYPE)" $(CARGO_SKIP_ENV) LINGTU_LIVOX_SDK2_STREAM_BUILD_DDS=ON bash scripts/build/build_livox_sdk2_stream.sh
 	@CMAKE_BUILD_TYPE="$(BUILD_TYPE)" $(CARGO_SKIP_ENV) LINGTU_PREBUILT_CARGO_BINS=all LINGTU_SLAM_BUILD_DDS_RUNTIME=ON bash scripts/build/build_slam_core.sh
 	@if [ -f scripts/build/build_mapd.sh ]; then CMAKE_BUILD_TYPE="$(BUILD_TYPE)" $(CARGO_SKIP_ENV) LINGTU_PREBUILT_CARGO_BINS=all bash scripts/build/build_mapd.sh; fi
 	@if [ -f scripts/build/build_map_opt.sh ]; then CMAKE_BUILD_TYPE="$(BUILD_TYPE)" $(CARGO_SKIP_ENV) bash scripts/build/build_map_opt.sh; fi
@@ -101,11 +102,11 @@ build:
 	  realsense_native) CMAKE_BUILD_TYPE="$(BUILD_TYPE)" bash scripts/build/build_realsense_native.sh ;; \
 	  *) echo "Unsupported camera driver: $(LINGTU_CAMERA_DRIVER)" >&2; exit 2 ;; \
 	esac
-	@CMAKE_BUILD_TYPE="$(BUILD_TYPE)" bash scripts/build/build_camera_dds.sh
+	@CMAKE_BUILD_TYPE="$(BUILD_TYPE)" $(CARGO_SKIP_ENV) bash scripts/build/build_camera_dds.sh
 	@if [ "$${LINGTU_SKIP_CAMERA_VIDEO:-0}" != "1" ]; then CMAKE_BUILD_TYPE="$(BUILD_TYPE)" $(CARGO_SKIP_ENV) bash scripts/build/build_camera_video.sh; fi
 	@CMAKE_BUILD_TYPE="$(BUILD_TYPE)" $(CARGO_SKIP_ENV) bash scripts/build/build_gnss_dds.sh
 	@CMAKE_BUILD_TYPE="$(BUILD_TYPE)" $(CARGO_SKIP_ENV) LINGTU_PREBUILT_CARGO_BINS=all bash scripts/build/build_nav_endpoint.sh
-	@CMAKE_BUILD_TYPE="$(BUILD_TYPE)" bash scripts/build/build_driver.sh
+	@CMAKE_BUILD_TYPE="$(BUILD_TYPE)" $(if $(filter go2,$(LINGTU_DRIVER_BACKEND)),,$(CARGO_SKIP_ENV)) bash scripts/build/build_driver.sh
 	@CMAKE_BUILD_TYPE="$(BUILD_TYPE)" $(CARGO_SKIP_ENV) LINGTU_PREBUILT_CARGO_BINS=all LINGTU_RECORDING_BUILD_DDS=ON bash scripts/build/build_native_recording.sh
 	@$(CARGO_SKIP_ENV) bash scripts/build/build_python_kernels.sh
 	@echo "Native field Product build complete."
@@ -114,7 +115,9 @@ build-web:
 	@npm --prefix web ci --silent
 	@npm --prefix web run build
 
-package-web: build-web
+package-web:
+	@npm --prefix web ci --silent
+	@LINGTU_RELEASE_COMPRESS=1 npm --prefix web run build
 	@mkdir -p dist
 	@tar -czf "dist/lingtu-$$(cat VERSION)-web.tar.gz" -C web/dist .
 
@@ -127,7 +130,7 @@ build-debug:
 test: test-python test-native
 
 test-python:
-	@$(PYTHON) -m pytest
+	@$(PYTHON) -m pytest $(PYTEST_ARGS)
 
 test-native:
 	@CARGO_TARGET_DIR="$${CARGO_TARGET_DIR:-$(CURDIR)/build/cargo-target}" cargo test

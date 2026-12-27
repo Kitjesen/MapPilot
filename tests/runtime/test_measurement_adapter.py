@@ -327,11 +327,12 @@ def test_receipt_time_must_be_explicit_finite_nonnegative_seconds(value):
         _decode(_payload(metadata, arrays), received_at_s=value)
 
 
-@pytest.mark.parametrize("kind", [1, 2, 3])
-def test_decoder_runs_without_sim_or_python_dds_packages(kind):
-    metadata, arrays = _fixture(kind)
+def test_decoder_runs_without_sim_or_python_dds_packages():
+    records = [_payload(*_fixture(kind)) for kind in (1, 2, 3)]
+    framed = b"".join(struct.pack("<I", len(raw)) + raw for raw in records)
     script = """
 import importlib.abc
+import struct
 import sys
 sys.path.insert(0, 'src')
 class NoSimulatorOrPythonDDS(importlib.abc.MetaPathFinder):
@@ -340,17 +341,27 @@ class NoSimulatorOrPythonDDS(importlib.abc.MetaPathFinder):
             raise AssertionError('Forbidden runtime dependency: ' + fullname)
 sys.meta_path.insert(0, NoSimulatorOrPythonDDS())
 from runtime.endpoints.dds.measurement import measurement_from_record
-message = measurement_from_record(
-    sys.stdin.buffer.read(), received_at_s=1800000000.5,
-    expected_product_session_id='product-run', expected_session_id='source-session',
-)
-assert message.identity.sequence == 7
-assert message.captured_at_s is None
+buf = sys.stdin.buffer.read()
+offset = 0
+count = 0
+while offset < len(buf):
+    (size,) = struct.unpack_from('<I', buf, offset)
+    offset += 4
+    raw = buf[offset:offset + size]
+    offset += size
+    message = measurement_from_record(
+        raw, received_at_s=1800000000.5,
+        expected_product_session_id='product-run', expected_session_id='source-session',
+    )
+    assert message.identity.sequence == 7
+    assert message.captured_at_s is None
+    count += 1
+assert count == 3
 assert not any(name.split('.')[0] in {'sim', 'cyclonedds', 'pydds'} for name in sys.modules)
 """
     result = subprocess.run(
         [sys.executable, "-c", script],
-        input=_payload(metadata, arrays),
+        input=framed,
         cwd=Path(__file__).resolve().parents[2],
         capture_output=True,
         timeout=30,

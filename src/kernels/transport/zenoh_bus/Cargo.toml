@@ -17,3 +17,11 @@ path = "src/bin/lingtu_dds_probe.rs"
 # WebSocket, compression, and auth stacks to cut crate count and link time.
 zenoh = { version = "1.10.2", default-features = false, features = ["transport_tcp", "transport_udp", "transport_unixsock-stream", "shared-memory", "unstable"] }
 zenoh-ext = { version = "1.10.2", default-features = false, features = ["unstable"] }
+# Unify feature flags of leaf crates already inside Zenoh's dep graph across the
+# 14 core Zenoh consumers (nav_rt, maps_rt, slam_rt, gateway, motion_core,
+# sim_adapters, etc.) so switching `-p <crate>` never triggers a 383-crate rebuild.
+anyhow = "1"
+futures-channel = "0.3"
+serde_core = "1"
+smallvec = { version = "1", features = ["const_generics", "const_new"] }
+tokio-util = { version = "0.7", features = ["codec", "io", "rt"] }

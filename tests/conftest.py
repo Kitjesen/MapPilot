@@ -135,10 +135,23 @@ def pytest_configure(config: pytest.Config) -> None:
 
 
 def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:
-    """Skip collecting tests/sim when the marker expression unconditionally excludes `sim`."""
+    """Skip collecting tests/sim under `not sim` and skip non-matching CI shard files."""
     if collection_path == _SIM_DIR:
         expr = f" {(getattr(config.option, 'markexpr', '') or '').strip().lower()} "
         if " or " not in expr and " not sim " in expr:
+            return True
+    count = int(os.environ.get("LINGTU_TEST_SHARD_COUNT", "1"))
+    if (
+        count > 1
+        and collection_path.suffix == ".py"
+        and collection_path.name != "conftest.py"
+    ):
+        index = int(os.environ["LINGTU_TEST_SHARD_INDEX"])
+        try:
+            rel = collection_path.relative_to(config.rootpath).as_posix()
+        except ValueError:
+            return None
+        if zlib.crc32(rel.encode()) % count != index:
             return True
     return None
 

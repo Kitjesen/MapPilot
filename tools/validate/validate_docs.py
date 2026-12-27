@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import sys
 from pathlib import Path
@@ -84,13 +85,24 @@ def markdown_files(root: Path = ROOT) -> list[Path]:
     """Return maintained first-party Markdown files without vendored content."""
 
     files = set(path for path in root.glob("*.md") if path.is_file())
+    excluded = tuple(EXCLUDED_MARKDOWN_PREFIXES)
     for scan_root in SCAN_ROOTS[1:]:
         if not scan_root.exists():
             continue
-        files.update(
-            path for path in scan_root.rglob("*.md") if path.is_file() and not _is_skipped(path.relative_to(root))
-        )
-    return sorted(path for path in files if path.exists())
+        for dirpath, dirnames, filenames in os.walk(scan_root):
+            cur = Path(dirpath)
+            dirnames[:] = [
+                d
+                for d in dirnames
+                if d not in SKIP_PARTS
+                and (cur / d) not in excluded
+            ]
+            for name in filenames:
+                if name.endswith(".md"):
+                    path = cur / name
+                    if not _is_skipped(path.relative_to(root)):
+                        files.add(path)
+    return sorted(files)
 
 
 def _content_without_fenced_code(text: str) -> str:

@@ -2150,6 +2150,11 @@ dependencies = [
 name = "lingtu_zenoh_bus"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "futures-channel",
+ "serde_core",
+ "smallvec",
+ "tokio-util",
  "zenoh",
  "zenoh-ext",
 ]
