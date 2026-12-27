@@ -29,8 +29,8 @@ use lingtu_slam_core::esekf::{
 };
 use lingtu_slam_core::ikd_map::{IkdMap, LtSlamIkdMapConfig};
 use lingtu_slam_core::math::{
-    add3, mat3_vec, norm3, quat_wxyz_to_rot, row_major_to_mat3, scale3, sub3, sym_eigen,
-    transpose3,
+    add3, cross3, dot3, mat3_vec, norm3, quat_wxyz_to_rot, row_major_to_mat3, scale3, sub3,
+    sym_eigen, transpose3,
 };
 use lingtu_slam_core::voxel_map::VoxelMapConfig;
 use lingtu_slam_core::voxelizer::{
@@ -870,6 +870,7 @@ impl LtlioFrontend {
                 // ZUPT velocity so stair-accumulated roll/pitch drift levels out on pauses
                 // while leaving yaw in the exact nullspace of `[R^T(-g)]_x`.
                 let mut meas_dim = 3usize;
+                let mut up_b_for_ba: Option<[f64; 3]> = None;
                 let window = self.imu.entries_in_range(scan_start_s - 0.1, scan_end_s);
                 if !window.is_empty() {
                     let inv_n = 1.0 / (window.len() as f64);
@@ -899,6 +900,7 @@ impl LtlioFrontend {
                                     r_vec[3 + row] = innov[row];
                                 }
                                 meas_dim = 6;
+                                up_b_for_ba = Some(up_b);
                             }
                         }
                     }
@@ -919,6 +921,35 @@ impl LtlioFrontend {
                     }
                 }
                 if joseph_update(state, meas_dim, &h, &r_vec, &r_cov).is_ok() {
+                    // Break the stair-descent `(roll/pitch, ba)` nullspace with a soft zero-mean
+                    // prior on the 2D component of `ba` perpendicular to gravity (`u_hat`).
+                    // Leaving `ba` along `u_hat` unconstrained preserves immunity to `acc_scale` error.
+                    if let Some(up_b) = up_b_for_ba {
+                        let u_norm = norm3(up_b);
+                        if u_norm > 1.0e-3 {
+                            let u_hat = scale3(up_b, 1.0 / u_norm);
+                            let ref_axis = if u_hat[0].abs() < 0.9 {
+                                [1.0, 0.0, 0.0]
+                            } else {
+                                [0.0, 1.0, 0.0]
+                            };
+                            let e1_raw = cross3(u_hat, ref_axis);
+                            let e1_norm = norm3(e1_raw);
+                            if e1_norm > 1.0e-6 {
+                                let e1 = scale3(e1_raw, 1.0 / e1_norm);
+                                let e2 = cross3(u_hat, e1);
+                                let mut h_ba = [0.0_f64; 2 * STATE_DIM];
+                                for col in 0..3 {
+                                    h_ba[STATE_BA + col] = e1[col];
+                                    h_ba[STATE_DIM + STATE_BA + col] = e2[col];
+                                }
+                                let r_ba = [-dot3(e1, state.ba), -dot3(e2, state.ba)];
+                                let var_ba = 0.20_f64 * 0.20_f64;
+                                let r_cov_ba = [var_ba, 0.0, 0.0, var_ba];
+                                let _ = joseph_update(state, 2, &h_ba, &r_ba, &r_cov_ba);
+                            }
+                        }
+                    }
                     let _ = self.imu.set_state_at_t(state_t, *state, false);
                     return true;
                 }
@@ -1806,5 +1837,183 @@ mod tests {
             (yaw_after - 30.0).abs() < 0.15,
             "gravity observation must not alter yaw: expected ~30 deg, got {yaw_after:.3} deg"
         );
+    }
+
+    // Adversarial: standing still on a real 20 deg slope preserves 20 deg true attitude
+    // (never flattens to 0 deg) and pulls a 24 deg drifted pose back to 20.0 deg.
+    #[test]
+    fn stress_zupt_preserves_20deg_slope() {
+        let mut cfg = LtlioFrontendConfig::default();
+        cfg.imu.imu_init_samples = 5;
+        cfg.imu.static_gyro_thresh = 0.05;
+        cfg.imu.static_acc_thresh = 0.35;
+        cfg.zupt_min_static_frames = 3;
+        cfg.zupt_min_static_duration_s = 0.2;
+        let mut fe = LtlioFrontend::new(cfg);
+
+        let g = 9.80665_f64;
+        let mut t = 1.0_f64;
+        for _ in 0..10 {
+            let _ = fe.feed_imu(&ImuSample { stamp_s: t, az: g, ..Default::default() });
+            t += 0.01;
+        }
+        assert!(fe.is_imu_initialized());
+
+        // True body attitude is pitched +20 deg (nose-down ramp); true body acc = R_true^T * [0, 0, g].
+        let true_pitch = 20.0_f64.to_radians();
+        let true_acc = [-g * true_pitch.sin(), 0.0, g * true_pitch.cos()];
+
+        // Estimated attitude drifted to +24 deg (+4 deg error on top of the 20 deg slope).
+        let drifted_pitch = 24.0_f64.to_radians();
+        let mut state = fe.latest_state().unwrap();
+        state.q_wxyz = [(0.5 * drifted_pitch).cos(), 0.0, (0.5 * drifted_pitch).sin(), 0.0];
+        for i in 0..3 {
+            state.cov[(STATE_R + i) * STATE_DIM + (STATE_R + i)] = 2.0e-3;
+            state.cov[(STATE_BA + i) * STATE_DIM + (STATE_BA + i)] = 1.0e-4;
+        }
+        let latest_t = fe.imu_process().latest_time().unwrap();
+        assert!(fe.imu.set_state_at_t(latest_t, state, false));
+
+        for _ in 0..14 {
+            let scan_start = t;
+            for _ in 0..10 {
+                let _ = fe.feed_imu(&ImuSample {
+                    stamp_s: t,
+                    ax: true_acc[0],
+                    ay: true_acc[1],
+                    az: true_acc[2],
+                    ..Default::default()
+                });
+                t += 0.01;
+            }
+            let scan_end = t - 0.01;
+            state.time = scan_end;
+            let _ = fe.observe_ground_zupt(scan_start, scan_end, scan_end, &mut state);
+        }
+
+        let r_wb = quat_wxyz_to_rot(state.q_wxyz).unwrap();
+        let est_pitch_deg = (-r_wb[2][0]).clamp(-1.0, 1.0).asin().to_degrees();
+        assert!(
+            (est_pitch_deg - 20.0).abs() < 0.6,
+            "expected ZUPT on 20 deg slope to converge to 20.0 deg (not 0 deg!), got {est_pitch_deg:.3} deg"
+        );
+    }
+
+    // Adversarial: coupled pitch + accelerometer-bias drift (`ba` absorbed 3.5 deg of gravity
+    // during violent stair descent: `R^T(-g) + ba == acc_meas`) still recovers if ba is regularized.
+    #[test]
+    fn stress_zupt_coupled_ba_pitch_nullspace() {
+        let mut cfg = LtlioFrontendConfig::default();
+        cfg.imu.imu_init_samples = 5;
+        cfg.imu.static_gyro_thresh = 0.05;
+        cfg.imu.static_acc_thresh = 0.35;
+        cfg.zupt_min_static_frames = 3;
+        cfg.zupt_min_static_duration_s = 0.2;
+        let mut fe = LtlioFrontend::new(cfg);
+
+        let g = 9.80665_f64;
+        let mut t = 1.0_f64;
+        for _ in 0..10 {
+            let _ = fe.feed_imu(&ImuSample { stamp_s: t, az: g, ..Default::default() });
+            t += 0.01;
+        }
+        assert!(fe.is_imu_initialized());
+
+        // Inject +3.5 deg pitch error AND exact compensating ba so `R^T(-g) + ba == [0, 0, g]`.
+        let err_pitch = 3.5_f64.to_radians();
+        let mut state = fe.latest_state().unwrap();
+        state.q_wxyz = [(0.5 * err_pitch).cos(), 0.0, (0.5 * err_pitch).sin(), 0.0];
+        let r_wb = quat_wxyz_to_rot(state.q_wxyz).unwrap();
+        let up_b = mat3_vec(&transpose3(&r_wb), [0.0, 0.0, g]);
+        state.ba = sub3([0.0, 0.0, g], up_b); // exact nullspace ~[+0.60, 0, +0.02] m/s^2!
+        for i in 0..3 {
+            state.cov[(STATE_R + i) * STATE_DIM + (STATE_R + i)] = 2.0e-3;
+            state.cov[(STATE_BA + i) * STATE_DIM + (STATE_BA + i)] = 2.0e-2;
+        }
+        let latest_t = fe.imu_process().latest_time().unwrap();
+        assert!(fe.imu.set_state_at_t(latest_t, state, false));
+
+        for _ in 0..20 {
+            let scan_start = t;
+            for _ in 0..10 {
+                let _ = fe.feed_imu(&ImuSample { stamp_s: t, az: g, ..Default::default() });
+                t += 0.01;
+            }
+            let scan_end = t - 0.01;
+            state.time = scan_end;
+            let _ = fe.observe_ground_zupt(scan_start, scan_end, scan_end, &mut state);
+        }
+
+        let r_after = quat_wxyz_to_rot(state.q_wxyz).unwrap();
+        let tilt_after_deg = r_after[2][2].clamp(-1.0, 1.0).acos().to_degrees();
+        assert!(
+            tilt_after_deg < 1.2,
+            "coupled (pitch + ba) stair nullspace stayed stuck at {tilt_after_deg:.2} deg (ba={:?})",
+            state.ba
+        );
+    }
+
+    // Adversarial: 2% accelerometer scale mismatch + all 4 yaw quadrants (including +/-179 deg
+    // branch cut) + elevator lockout must remain finite, non-divergent, and yaw-invariant.
+    #[test]
+    fn stress_zupt_scale_mismatch_yaws_and_elevator() {
+        let g = 9.80665_f64;
+        for &yaw_deg in &[-179.0_f64, -90.0, 90.0, 179.0] {
+            let mut cfg = LtlioFrontendConfig::default();
+            cfg.imu.imu_init_samples = 5;
+            cfg.imu.static_gyro_thresh = 0.05;
+            cfg.imu.static_acc_thresh = 0.35;
+            cfg.zupt_min_static_frames = 3;
+            cfg.zupt_min_static_duration_s = 0.2;
+            let mut fe = LtlioFrontend::new(cfg);
+
+            let mut t = 1.0_f64;
+            for _ in 0..10 {
+                let _ = fe.feed_imu(&ImuSample { stamp_s: t, az: g, ..Default::default() });
+                t += 0.01;
+            }
+            let mut state = fe.latest_state().unwrap();
+            let y = yaw_deg.to_radians();
+            let p = 3.5_f64.to_radians();
+            let r = (-2.5_f64).to_radians();
+            let qy = [(0.5 * y).cos(), 0.0, 0.0, (0.5 * y).sin()];
+            let qp = [(0.5 * p).cos(), 0.0, (0.5 * p).sin(), 0.0];
+            let qr = [(0.5 * r).cos(), (0.5 * r).sin(), 0.0, 0.0];
+            state.q_wxyz = quat_normalize(quat_mul(quat_mul(qy, qp), qr)).unwrap();
+            for i in 0..3 {
+                state.cov[(STATE_R + i) * STATE_DIM + (STATE_R + i)] = 2.0e-3;
+                state.cov[(STATE_BA + i) * STATE_DIM + (STATE_BA + i)] = 1.0e-3;
+            }
+            let latest_t = fe.imu_process().latest_time().unwrap();
+            assert!(fe.imu.set_state_at_t(latest_t, state, false));
+
+            // Feed quiet IMU with +2% scale error (az = 10.00 m/s^2).
+            for _ in 0..14 {
+                let scan_start = t;
+                for _ in 0..10 {
+                    let _ = fe.feed_imu(&ImuSample { stamp_s: t, az: g * 1.02, ..Default::default() });
+                    t += 0.01;
+                }
+                let scan_end = t - 0.01;
+                state.time = scan_end;
+                let _ = fe.observe_ground_zupt(scan_start, scan_end, scan_end, &mut state);
+            }
+            let r_wb = quat_wxyz_to_rot(state.q_wxyz).unwrap();
+            let tilt_deg = r_wb[2][2].clamp(-1.0, 1.0).acos().to_degrees();
+            let yaw_after = r_wb[1][0].atan2(r_wb[0][0]).to_degrees();
+            let mut dyaw = (yaw_after - yaw_deg).rem_euclid(360.0);
+            if dyaw > 180.0 {
+                dyaw -= 360.0;
+            }
+            assert!(tilt_deg < 0.6, "yaw={yaw_deg}: tilt stayed {tilt_deg:.3} deg");
+            assert!(dyaw.abs() < 0.2, "yaw={yaw_deg}: yaw shifted by {dyaw:.3} deg");
+            assert!(norm3(state.v) < 0.05, "yaw={yaw_deg}: velocity={:?}", state.v);
+
+            // Elevator lockout: ZUPT must never fire when in_elevator == 1.
+            state.in_elevator = 1;
+            let q_before = state.q_wxyz;
+            assert!(!fe.observe_ground_zupt(t - 0.1, t, t, &mut state));
+            assert_eq!(state.q_wxyz, q_before);
+        }
     }
 }

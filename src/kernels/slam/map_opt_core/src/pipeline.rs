@@ -789,14 +789,19 @@ pub fn assemble_pose_graph_constraints(
                 }
             }
             // When all sequential ICP bridges across a degenerate outdoor/corridor stretch
-            // fail, fall back to the raw LIO odometry edge instead of aborting global PGO.
+            // fail, fall back to LIO odometry edges (from poses.raw.txt, or poses.txt when
+            // poses.raw.txt is absent and earlier sequential ICP succeeded) instead of aborting
+            // global PGO on a single featureless transition.
             if !adjacent_ok {
                 let connected_to_prev = connected_pose_indices(n, &sequential_pairs, to_index)
                     .map(|comp| comp.binary_search(&from_index).is_ok())
                     .unwrap_or(false);
                 if !connected_to_prev {
-                    if let Some(ref raw) = raw_poses {
-                        let edge = make_lio_fallback_edge(from_index, to_index, raw);
+                    let fallback_src = raw_poses
+                        .as_deref()
+                        .or_else(|| (!sequential_constraints.is_empty()).then_some(poses.as_slice()));
+                    if let Some(src) = fallback_src {
+                        let edge = make_lio_fallback_edge(from_index, to_index, src);
                         sequential_pairs.push((edge.from_index, edge.to_index));
                         sequential_constraints.push(edge);
                     }
@@ -885,7 +890,7 @@ pub fn build_floor_gravity_priors(
         } else {
             0.0
         };
-        if slope > 0.10 || step_dz > 0.10 {
+        if slope > 0.075 || step_dz > 0.10 {
             let d_lo = i.saturating_sub(3);
             let d_hi = (i + 3).min(n - 1);
             for slot in &mut is_stair[d_lo..=d_hi] {
@@ -1010,8 +1015,14 @@ pub fn build_floor_gravity_priors(
             }
         }
 
-        // Fallback for strictly 1D corridor segments: tight floor-only patch fit rejecting baseboards.
-        if body_clouds.len() >= seg_end {
+        // Fallback for strictly 1D corridor segments: only apply when end-to-end slope stays
+        // below 0.06 (~3.4 deg) so real 5 deg ADA ramps are never flattened, and use a tight
+        // floor-only height band to reject wall baseboards.
+        let end_xy = (poses[seg_end - 1].x - poses[seg_start].x)
+            .hypot(poses[seg_end - 1].y - poses[seg_start].y)
+            .max(1.0);
+        let end_slope = (poses[seg_end - 1].z - poses[seg_start].z).abs() / end_xy;
+        if body_clouds.len() >= seg_end && end_slope <= 0.06 {
             for idx in seg_start..seg_end {
                 let rot = rot_from_pose(poses[idx]);
                 let mut floor_pts: Vec<[f64; 3]> = Vec::new();
@@ -1115,6 +1126,24 @@ fn solve_3x3(a: &[[f64; 3]; 3], b: &[f64; 3]) -> Option<[f64; 3]> {
     Some(x)
 }
 
+/// Shortest-arc roll/pitch rotation mapping unit vector `from_up` onto `[0, 0, 1]`.
+fn level_rotation_to_z(from_up: [f64; 3]) -> [[f64; 3]; 3] {
+    let n = (from_up[0] * from_up[0] + from_up[1] * from_up[1] + from_up[2] * from_up[2]).sqrt();
+    if !n.is_finite() || n <= 1e-9 {
+        return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    }
+    let u = [from_up[0] / n, from_up[1] / n, from_up[2] / n];
+    // axis = u x e_z = [u_y, -u_x, 0], sin(theta) = ||axis||, cos(theta) = u_z
+    let ax = u[1];
+    let ay = -u[0];
+    let s = ax.hypot(ay);
+    if s <= 1e-12 {
+        return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    }
+    let theta = s.atan2(u[2].clamp(-1.0, 1.0));
+    crate::se3::so3_exp([ax / s * theta, ay / s * theta, 0.0])
+}
+
 /// Levels tilted multi-floor trajectories using 6-DoF soft-gravity PGO (`solve_6dof_gravity_pgo`),
 /// allowing staircase transitions to absorb accumulated pitch drift while preserving flat-floor
 /// rigidity and any supplied loop constraints.
@@ -1132,15 +1161,38 @@ pub fn level_poses_with_floor_priors(
         return (poses.to_vec(), rep);
     }
 
+    // Pre-level the entire pose graph rigidly around pose 0's position using the anchor floor's
+    // gravity prior (preserving all relative edges and body-frame gravity priors identically) so
+    // an initially tilted pose 0 does not fight floor leveling through the fixed gauge anchor.
+    let mut leveled_init = poses.to_vec();
+    if let Some(anchor_pr) = gravity_priors
+        .iter()
+        .filter(|pr| pr.node_index <= 5)
+        .min_by_key(|pr| pr.node_index)
+    {
+        let r_anc = rot_from_pose(poses[anchor_pr.node_index]);
+        let world_up = mat3_vec(&r_anc, anchor_pr.body_gravity);
+        let r_lvl = level_rotation_to_z(world_up);
+        let p0 = [poses[0].x, poses[0].y, poses[0].z];
+        for p in &mut leveled_init {
+            let dp = [p.x - p0[0], p.y - p0[1], p.z - p0[2]];
+            let t_new = crate::se3::add3(p0, mat3_vec(&r_lvl, dp));
+            let r_new = crate::se3::mat3_mul(&r_lvl, &rot_from_pose(*p));
+            *p = crate::se3::pose_from_rt(&r_new, t_new);
+        }
+    }
+
     let mut edges = Vec::with_capacity((n - 1) + extra_loop_edges.len());
     for i in 0..(n - 1) {
-        let rel = between_poses(poses[i], poses[i + 1]);
-        let ds = ((poses[i + 1].x - poses[i].x).hypot(poses[i + 1].y - poses[i].y)).max(0.10);
-        let slope = (poses[i + 1].z - poses[i].z).abs() / ds;
+        let rel = between_poses(leveled_init[i], leveled_init[i + 1]);
+        let ds = ((leveled_init[i + 1].x - leveled_init[i].x)
+            .hypot(leveled_init[i + 1].y - leveled_init[i].y))
+        .max(0.10);
+        let slope = (leveled_init[i + 1].z - leveled_init[i].z).abs() / ds;
         // High-slope stair transitions carry ~25x higher roll/pitch drift uncertainty than
         // flat corridors, so relaxing stair roll/pitch stiffness concentrates unbending inside
         // the stairwell hinge while keeping each floor slab rigid.
-        let is_stair = slope > 0.10 || (poses[i + 1].z - poses[i].z).abs() > 0.08;
+        let is_stair = slope > 0.10 || (leveled_init[i + 1].z - leveled_init[i].z).abs() > 0.08;
         let rp_info = if is_stair {
             1.0 / (0.08_f64.powi(2))
         } else {
@@ -1175,41 +1227,34 @@ pub fn level_poses_with_floor_priors(
         lambda_factor: 10.0,
         ..LtMapOptPgoConfig::default()
     };
-    solve_6dof_gravity_pgo(poses, &edges, gravity_priors, &cfg)
+    solve_6dof_gravity_pgo(&leveled_init, &edges, gravity_priors, &cfg)
 }
 
-/// Offline-levels an existing saved map bundle (`poses.txt` + `patches/*.pcd`) into
-/// `out_map_dir` (`poses.txt` + `map.pcd`) using 6-DoF floor-normal gravity priors
-/// while keeping same-floor revisited corridor loops rigidly locked together.
-pub fn level_map_bundle(
-    src_map_dir: &Path,
-    out_map_dir: &Path,
-    prior_weight: f64,
-) -> Result<(usize, usize, LtMapOptPgoReport), String> {
-    let poses_path = src_map_dir.join("poses.txt");
-    let patches_dir = src_map_dir.join("patches");
-    let keyframes = read_poses(&poses_path)?;
-    if keyframes.len() < 2 {
-        return Err("level_map_bundle requires at least two keyframes".to_string());
-    }
-    let poses: Vec<LtMapOptPose> = keyframes.iter().map(|k| k.pose).collect();
+#[derive(Clone, Copy, Debug)]
+pub struct FloorLevelSummary {
+    pub before_max_tilt_deg: f64,
+    pub after_max_tilt_deg: f64,
+    pub priors: usize,
+    pub revisits: usize,
+    pub iterations: usize,
+}
 
-    let loaded: Vec<Result<Vec<LtMapOptPoint>, String>> = parallel_map(keyframes.len(), |i| {
-        let p = patches_dir.join(&keyframes[i].patch_name);
-        read_point_cloud(&p)
-    });
-    let mut clouds = Vec::with_capacity(keyframes.len());
-    for res in loaded {
-        clouds.push(res?);
+/// Returns the maximum plane tilt (degrees) among detected 2D flat-floor segments
+/// (`lam_max >= 9 m^2`, `lam_min >= 2 m^2`, `resid_std < 0.18 m`), or `0.0` if none.
+pub fn detect_max_2d_floor_tilt_deg(poses: &[LtMapOptPose]) -> f64 {
+    let priors = build_floor_gravity_priors(poses, &[], 1.0);
+    let mut max_tilt = 0.0_f64;
+    for pr in &priors {
+        let nw = mat3_vec(&rot_from_pose(poses[pr.node_index]), pr.body_gravity);
+        let tilt = nw[2].clamp(-1.0, 1.0).acos().to_degrees();
+        if tilt.is_finite() && tilt > max_tilt {
+            max_tilt = tilt;
+        }
     }
-    let slices: Vec<&[LtMapOptPoint]> = clouds.iter().map(|c| c.as_slice()).collect();
-    let priors = build_floor_gravity_priors(&poses, &slices, prior_weight);
-    if priors.is_empty() {
-        return Err("no flat-floor keyframes found for gravity leveling".to_string());
-    }
+    max_tilt
+}
 
-    // Preserve already-aligned same-floor revisit closures so leveling bends pitch at the
-    // stairwell hinge without splitting closed corridor loops on 2F or 1F.
+fn build_same_floor_revisit_edges(poses: &[LtMapOptPose]) -> Vec<LtMapOptEdge> {
     let mut revisit_edges = Vec::new();
     let mut info = [0.0_f64; 21];
     let rot_info = 1.0 / (0.008_f64.powi(2));
@@ -1243,7 +1288,111 @@ pub fn level_map_bundle(
             });
         }
     }
+    revisit_edges
+}
 
+/// Automatically levels a disposable map work directory in place when a 2D floor segment
+/// exceeds `min_tilt_deg` (and stays below 8 deg) and every keyframe patch is present.
+/// Returns `Ok(None)` without modifying files if already level or lacking complete patches.
+pub fn level_map_bundle_in_place_if_tilted(
+    map_dir: &Path,
+    min_tilt_deg: f64,
+) -> Result<Option<FloorLevelSummary>, String> {
+    let poses_path = map_dir.join("poses.txt");
+    let patches_dir = map_dir.join("patches");
+    if !poses_path.is_file() || !patches_dir.is_dir() {
+        return Ok(None);
+    }
+    let keyframes = read_poses(&poses_path)?;
+    if keyframes.len() < 24 {
+        return Ok(None);
+    }
+    if keyframes
+        .iter()
+        .any(|kf| !is_valid_patch_basename(&kf.patch_name) || !patches_dir.join(&kf.patch_name).is_file())
+    {
+        return Ok(None);
+    }
+    let poses: Vec<LtMapOptPose> = keyframes.iter().map(|k| k.pose).collect();
+    let before_max_tilt_deg = detect_max_2d_floor_tilt_deg(&poses);
+    if !before_max_tilt_deg.is_finite()
+        || before_max_tilt_deg < min_tilt_deg
+        || before_max_tilt_deg > 8.0
+    {
+        return Ok(None);
+    }
+    let priors = build_floor_gravity_priors(&poses, &[], 1.0 / (0.025_f64.powi(2)));
+    if priors.is_empty() {
+        return Ok(None);
+    }
+    let revisits = build_same_floor_revisit_edges(&poses);
+    let (solved, report) = level_poses_with_floor_priors(&poses, &revisits, &priors, 80);
+    if report.status != LT_MAP_OPT_PGO_OK || solved.len() != keyframes.len() {
+        return Err(format!(
+            "6-DoF floor leveling failed (status={}, iters={})",
+            report.status, report.iterations
+        ));
+    }
+    let after_max_tilt_deg = detect_max_2d_floor_tilt_deg(&solved);
+    if !(after_max_tilt_deg < before_max_tilt_deg * 0.5 && after_max_tilt_deg < 0.6) {
+        return Ok(None);
+    }
+    let leveled_kfs: Vec<Keyframe> = keyframes
+        .into_iter()
+        .zip(solved.into_iter())
+        .map(|(kf, pose)| Keyframe {
+            patch_name: kf.patch_name,
+            pose,
+        })
+        .collect();
+    let tmp_pcd = map_dir.join("map.pcd.level_tmp");
+    let tmp_poses = map_dir.join("poses.txt.level_tmp");
+    write_poses(&tmp_poses, &leveled_kfs)?;
+    write_transformed_map_pcd(&tmp_pcd, &patches_dir, &leveled_kfs)?;
+    fs::rename(&tmp_poses, &poses_path)
+        .map_err(|e| format!("failed to replace leveled poses.txt: {e}"))?;
+    fs::rename(&tmp_pcd, map_dir.join("map.pcd"))
+        .map_err(|e| format!("failed to replace leveled map.pcd: {e}"))?;
+    Ok(Some(FloorLevelSummary {
+        before_max_tilt_deg,
+        after_max_tilt_deg,
+        priors: priors.len(),
+        revisits: revisits.len(),
+        iterations: report.iterations,
+    }))
+}
+
+/// Offline-levels an existing saved map bundle (`poses.txt` + `patches/*.pcd`) into
+/// `out_map_dir` (`poses.txt` + `map.pcd`) using 6-DoF floor-normal gravity priors
+/// while keeping same-floor revisited corridor loops rigidly locked together.
+pub fn level_map_bundle(
+    src_map_dir: &Path,
+    out_map_dir: &Path,
+    prior_weight: f64,
+) -> Result<(usize, usize, LtMapOptPgoReport), String> {
+    let poses_path = src_map_dir.join("poses.txt");
+    let patches_dir = src_map_dir.join("patches");
+    let keyframes = read_poses(&poses_path)?;
+    if keyframes.len() < 2 {
+        return Err("level_map_bundle requires at least two keyframes".to_string());
+    }
+    let poses: Vec<LtMapOptPose> = keyframes.iter().map(|k| k.pose).collect();
+
+    let loaded: Vec<Result<Vec<LtMapOptPoint>, String>> = parallel_map(keyframes.len(), |i| {
+        let p = patches_dir.join(&keyframes[i].patch_name);
+        read_point_cloud(&p)
+    });
+    let mut clouds = Vec::with_capacity(keyframes.len());
+    for res in loaded {
+        clouds.push(res?);
+    }
+    let slices: Vec<&[LtMapOptPoint]> = clouds.iter().map(|c| c.as_slice()).collect();
+    let priors = build_floor_gravity_priors(&poses, &slices, prior_weight);
+    if priors.is_empty() {
+        return Err("no flat-floor keyframes found for gravity leveling".to_string());
+    }
+
+    let revisit_edges = build_same_floor_revisit_edges(&poses);
     let (solved, report) = level_poses_with_floor_priors(&poses, &revisit_edges, &priors, 80);
     if report.status != LT_MAP_OPT_PGO_OK || solved.len() != keyframes.len() {
         return Err(format!(
@@ -1373,6 +1522,19 @@ mod tests {
             "expected offline PGO to succeed across outdoor fallback: {} {}",
             solved.code,
             solved.message
+        );
+
+        // Regression for map_1226_1656LX: omitting poses.raw.txt must still bridge the
+        // degenerate stretch using poses.txt instead of failing sequential_chain_incomplete.
+        fs::remove_file(map_dir.join("poses.raw.txt")).unwrap();
+        let out_dir2 = dir.join("out_no_raw");
+        let artifacts2 = files(&map_dir, Some(&out_dir2));
+        let assembly2 = assemble_pose_graph_constraints(&artifacts2, &LtMapOptLoopOptions::default());
+        assert!(
+            assembly2.ready,
+            "expected poses.txt fallback when poses.raw.txt is absent, got {}: {}",
+            assembly2.code,
+            assembly2.message
         );
         let _ = fs::remove_dir_all(&dir);
     }

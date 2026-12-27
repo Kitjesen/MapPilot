@@ -1183,3 +1183,250 @@ fn pgo6dof_closes_tilted_loop() {
     let end_err = se3::pose_translation_distance(*solved.last().unwrap(), truth[0]);
     assert!(end_err < 0.05, "expected closed loop error <5 cm, got {end_err:.4} m");
 }
+
+// Adversarial: robot initializes on a 3 deg tilted mat (node 0 pitched 3 deg) before
+// walking onto a flat 2F loop -> stairs -> 1F loop. Both 2F and 1F must level to <0.35 deg.
+#[test]
+fn stress_tilted_anchor_node0() {
+    let mut poses = Vec::new();
+    let tilt0 = 3.0_f64.to_radians();
+    // 2F square loop (20x20 m, 80 frames) tilted by node 0's 3 deg initial pitch error.
+    let mut cur = se3::pose_with_rpy(LtMapOptPose::identity(), 0.0, tilt0, 0.0);
+    poses.push(cur);
+    let dirs = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)];
+    for &(dx, dy) in &dirs {
+        for _ in 0..20 {
+            let step = LtMapOptPose { x: dx, y: dy, z: 0.0, ..Default::default() };
+            cur = se3::compose_pose(cur, step);
+            poses.push(cur);
+        }
+    }
+    // Stairs descending 4 m with extra -2 deg pitch drift.
+    for _ in 0..10 {
+        let rel = se3::pose_with_rpy(
+            LtMapOptPose { x: 0.5, y: 0.0, z: -0.4, ..Default::default() },
+            0.0,
+            -0.2_f64.to_radians(),
+            0.0,
+        );
+        cur = se3::compose_pose(cur, rel);
+        poses.push(cur);
+    }
+    let f1_start = poses.len();
+    // 1F square loop (20x20 m, 80 frames).
+    for &(dx, dy) in &dirs {
+        for _ in 0..20 {
+            let step = LtMapOptPose { x: dx, y: dy, z: 0.0, ..Default::default() };
+            cur = se3::compose_pose(cur, step);
+            poses.push(cur);
+        }
+    }
+
+    let priors = pipeline::build_floor_gravity_priors(&poses, &[], 1.0 / (0.025_f64.powi(2)));
+    assert!(priors.len() >= 140, "expected priors on both 2F and 1F, got {}", priors.len());
+    let (solved, rep) = pipeline::level_poses_with_floor_priors(&poses, &[], &priors, 80);
+    assert_eq!(rep.status, LT_MAP_OPT_PGO_OK, "status={}", rep.status);
+
+    let f2_zspan = solved[1..80].iter().map(|p| p.z).fold(f64::NEG_INFINITY, f64::max)
+        - solved[1..80].iter().map(|p| p.z).fold(f64::INFINITY, f64::min);
+    let f1_zspan = solved[f1_start..].iter().map(|p| p.z).fold(f64::NEG_INFINITY, f64::max)
+        - solved[f1_start..].iter().map(|p| p.z).fold(f64::INFINITY, f64::min);
+    assert!(
+        f2_zspan < 0.25,
+        "2F stayed tilted because node 0 was hard-locked! f2_zspan={f2_zspan:.3} m (raw ~1.05 m)"
+    );
+    assert!(
+        f1_zspan < 0.25,
+        "1F stayed tilted under tilted node 0! f1_zspan={f1_zspan:.3} m"
+    );
+}
+
+// Adversarial: real 5.0 deg ADA straight ramp (15 m long, slope=0.087 < 0.10) between flat 1F
+// and flat B1 must NOT be flattened into 0 deg by 1D fallback floor priors.
+#[test]
+fn stress_ada_ramp_not_flattened() {
+    let mut poses = Vec::new();
+    // Flat 1F (2D square loop, 40 frames).
+    let mut cur = LtMapOptPose::identity();
+    poses.push(cur);
+    for &(dx, dy) in &[(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)] {
+        for _ in 0..10 {
+            cur = se3::compose_pose(cur, LtMapOptPose { x: dx, y: dy, z: 0.0, ..Default::default() });
+            poses.push(cur);
+        }
+    }
+    // Straight 5.0 deg ramp descending 1.31 m over 15 m (15 frames, pitched -5 deg).
+    let ramp_start = poses.len();
+    let ramp_pitch = 5.0_f64.to_radians();
+    for k in 1..=15 {
+        let p = se3::pose_with_rpy(
+            LtMapOptPose {
+                x: cur.x + (k as f64) * ramp_pitch.cos(),
+                y: cur.y,
+                z: cur.z - (k as f64) * ramp_pitch.sin(),
+                ..Default::default()
+            },
+            0.0,
+            ramp_pitch,
+            0.0,
+        );
+        poses.push(p);
+    }
+    let ramp_end = poses.len();
+    // Synthetic local floor patch on every frame (robot sees flat ramp surface directly under it).
+    let flat_patch: Vec<LtMapOptPoint> = (-8..=8)
+        .flat_map(|ix| {
+            (-8..=8).map(move |iy| LtMapOptPoint {
+                x: ix as f32 * 0.2,
+                y: iy as f32 * 0.2,
+                z: -0.39,
+                intensity: 1.0,
+            })
+        })
+        .collect();
+    let slices: Vec<&[LtMapOptPoint]> = vec![flat_patch.as_slice(); poses.len()];
+    let priors = pipeline::build_floor_gravity_priors(&poses, &slices, 1000.0);
+    let ramp_priors = priors
+        .iter()
+        .filter(|pr| pr.node_index >= ramp_start && pr.node_index < ramp_end)
+        .count();
+    assert_eq!(
+        ramp_priors, 0,
+        "real 5 deg ADA ramp received {ramp_priors} flattening gravity priors!"
+    );
+}
+
+// Adversarial: 3-floor building (3F -> stairs +3 deg -> 2F loop -> stairs -4 deg -> 1F loop)
+// with closed loops on every floor must level all 3 floors to <0.25 deg without splitting loops.
+#[test]
+fn stress_three_floor_switchback_loops() {
+    let mut poses = Vec::new();
+    let mut cur = LtMapOptPose::identity();
+    let dirs = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)];
+
+    let mut floor_ranges = Vec::new();
+    for (fl, stair_drift_deg) in [(3, 3.0_f64), (2, -4.0_f64), (1, 0.0_f64)] {
+        let start = poses.len();
+        for &(dx, dy) in &dirs {
+            for _ in 0..15 {
+                cur = se3::compose_pose(cur, LtMapOptPose { x: dx, y: dy, z: 0.0, ..Default::default() });
+                poses.push(cur);
+            }
+        }
+        floor_ranges.push((fl, start, poses.len()));
+        if fl > 1 {
+            let step_p = (stair_drift_deg / 10.0).to_radians();
+            for _ in 0..10 {
+                let rel = se3::pose_with_rpy(
+                    LtMapOptPose { x: 0.5, y: 0.0, z: -0.4, ..Default::default() },
+                    0.0,
+                    step_p,
+                    0.0,
+                );
+                cur = se3::compose_pose(cur, rel);
+                poses.push(cur);
+            }
+        }
+    }
+
+    let priors = pipeline::build_floor_gravity_priors(&poses, &[], 1.0 / (0.025_f64.powi(2)));
+    let (solved, rep) = pipeline::level_poses_with_floor_priors(&poses, &[], &priors, 80);
+    assert_eq!(rep.status, LT_MAP_OPT_PGO_OK, "3-floor PGO failed: {rep:?}");
+
+    for &(fl, a, b) in &floor_ranges {
+        let zspan = solved[a..b].iter().map(|p| p.z).fold(f64::NEG_INFINITY, f64::max)
+            - solved[a..b].iter().map(|p| p.z).fold(f64::INFINITY, f64::min);
+        assert!(zspan < 0.15, "floor {fl}F Z span after leveling = {zspan:.3} m");
+        let loop_gap = se3::pose_translation_distance(solved[a], solved[b - 1]);
+        assert!(loop_gap < 1.15, "floor {fl}F loop split: gap={loop_gap:.3} m");
+    }
+}
+
+// Adversarial: 6-DoF PGO with Cauchy robust kernel must resist a massive 8 m / 45 deg outlier
+// loop closure instead of corrupting the trajectory.
+#[test]
+fn stress_6dof_pgo_cauchy_rejects_outlier() {
+    let mut poses = Vec::new();
+    for i in 0..20 {
+        poses.push(LtMapOptPose { x: i as f64, y: 0.0, z: 0.0, ..Default::default() });
+    }
+    let mut edges = Vec::new();
+    for i in 0..19 {
+        edges.push(make_edge(i, i + 1, LtMapOptPose { x: 1.0, ..Default::default() }, 400.0));
+    }
+    // Wild false loop closure claiming pose 19 is 8 m off and 45 deg rotated from pose 0.
+    let bad_meas = se3::pose_with_rpy(
+        LtMapOptPose { x: -11.0, y: 8.0, z: 3.0, ..Default::default() },
+        0.4,
+        -0.5,
+        0.8,
+    );
+    edges.push(LtMapOptEdge {
+        from_index: 19,
+        to_index: 0,
+        pose_from_to: bad_meas,
+        information_upper: identity_info(400.0),
+        robust_kernel: LT_MAP_OPT_KERNEL_CAUCHY,
+        _pad: 0,
+        robust_delta: 1.0,
+    });
+    let priors: Vec<LtMapOptGravityPrior> = (1..20)
+        .map(|i| LtMapOptGravityPrior {
+            node_index: i,
+            body_gravity: [0.0, 0.0, 1.0],
+            weight: 200.0,
+        })
+        .collect();
+    let cfg = LtMapOptPgoConfig {
+        max_iterations: 80,
+        ..LtMapOptPgoConfig::default()
+    };
+    let (solved, rep) = pgo::solve_6dof_gravity_pgo(&poses, &edges, &priors, &cfg);
+    assert_eq!(rep.status, LT_MAP_OPT_PGO_OK, "Cauchy 6-DoF PGO failed: {rep:?}");
+    let drift_end = se3::pose_translation_distance(solved[19], poses[19]);
+    assert!(
+        drift_end < 0.25,
+        "false outlier loop corrupted trajectory by {drift_end:.3} m despite Cauchy kernel"
+    );
+}
+
+// Adversarial: degenerate/invalid inputs to solve_6dof_gravity_pgo return clean error codes
+// with zero panics or NaNs.
+#[test]
+fn stress_6dof_pgo_invalid_inputs() {
+    let p0 = LtMapOptPose::identity();
+    let p1 = LtMapOptPose { x: 1.0, ..Default::default() };
+    let e01 = make_edge(0, 1, p1, 100.0);
+    let cfg = LtMapOptPgoConfig::default();
+
+    // 1. Out-of-bounds node_index in gravity prior.
+    let (_, r1) = pgo::solve_6dof_gravity_pgo(
+        &[p0, p1],
+        &[e01],
+        &[LtMapOptGravityPrior { node_index: 5, body_gravity: [0.0, 0.0, 1.0], weight: 10.0 }],
+        &cfg,
+    );
+    assert_eq!(r1.status, LT_MAP_OPT_PGO_INVALID_GRAVITY_REF);
+
+    // 2. Zero-norm / NaN gravity prior.
+    let (_, r2) = pgo::solve_6dof_gravity_pgo(
+        &[p0, p1],
+        &[e01],
+        &[LtMapOptGravityPrior { node_index: 1, body_gravity: [0.0, 0.0, 0.0], weight: 10.0 }],
+        &cfg,
+    );
+    assert_eq!(r2.status, LT_MAP_OPT_PGO_INVALID_GRAVITY_REF);
+
+    let (_, r3) = pgo::solve_6dof_gravity_pgo(
+        &[p0, p1],
+        &[e01],
+        &[LtMapOptGravityPrior { node_index: 1, body_gravity: [f64::NAN, 0.0, 1.0], weight: 10.0 }],
+        &cfg,
+    );
+    assert_eq!(r3.status, LT_MAP_OPT_PGO_INVALID_GRAVITY_REF);
+
+    // 3. Disconnected 3-node graph.
+    let p2 = LtMapOptPose { x: 2.0, ..Default::default() };
+    let (_, r4) = pgo::solve_6dof_gravity_pgo(&[p0, p1, p2], &[e01], &[], &cfg);
+    assert_eq!(r4.status, LT_MAP_OPT_PGO_DISCONNECTED);
+}

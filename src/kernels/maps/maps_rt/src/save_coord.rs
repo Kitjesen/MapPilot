@@ -32,7 +32,9 @@ use lingtu_map_opt_core::cloud_io::{read_poses, sorted_point_cloud_files};
 use lingtu_map_opt_core::constraints::read_constraints;
 use lingtu_map_opt_core::loop_icp::LtMapOptLoopOptions;
 use lingtu_map_opt_core::map as opt_map;
-use lingtu_map_opt_core::pipeline::{assemble_pose_graph_constraints, pgo};
+use lingtu_map_opt_core::pipeline::{
+    assemble_pose_graph_constraints, level_map_bundle_in_place_if_tilted, pgo,
+};
 use lingtu_zenoh_bus::generated::messages as msg;
 use serde_json::{json, Value};
 
@@ -2303,6 +2305,36 @@ where
         return Err("cancelled".into());
     }
 
+    // 1b. Automatic 6-DoF floor leveling when a 2D floor segment exceeds 1.2 deg pitch drift
+    // (e.g. switchback stair descent with no cross-floor loop closure), before DUFO and 2D grids.
+    let mut floor_leveled = false;
+    let floor_leveling = if save_env_bool("LINGTU_SAVE_AUTO_LEVEL_FLOORS", true) {
+        match level_map_bundle_in_place_if_tilted(processed_dir, 1.2) {
+            Ok(Some(sum)) => {
+                floor_leveled = true;
+                let r2 = |v: f64| (v * 100.0).round() / 100.0;
+                json!({
+                    "performed": true,
+                    "before_max_tilt_deg": r2(sum.before_max_tilt_deg),
+                    "after_max_tilt_deg": r2(sum.after_max_tilt_deg),
+                    "priors": sum.priors,
+                    "revisits": sum.revisits,
+                    "iterations": sum.iterations,
+                })
+            }
+            Ok(None) => json!({ "performed": false }),
+            Err(err) => {
+                eprintln!("save_coord: auto floor leveling skipped for map '{id}': {err}");
+                json!({ "performed": false, "error": err })
+            }
+        }
+    } else {
+        json!({ "performed": false, "disabled": true })
+    };
+    if is_cancelled() {
+        return Err("cancelled".into());
+    }
+
     // 2. DUFOMap dynamic-point pruning against PGO-corrected poses and patches.
     on_phase("PROCESS_SOURCE", 0.55, "cleaning dynamic points");
     let has_patch_bundle =
@@ -2490,7 +2522,7 @@ where
         processed_dir,
         &source_work,
         &staging_dir,
-        pgo_outcome.performed,
+        pgo_outcome.performed || floor_leveled,
         keep_clean_backup,
     )?;
 
@@ -2533,6 +2565,7 @@ where
         "created_at": now_unix_ms().to_string(),
         "point_count": point_count,
         "orientation": orientation,
+        "floor_leveling": floor_leveling,
         "pgo": {
             "performed": pgo_outcome.performed,
             "code": pgo_outcome.code,
@@ -5986,5 +6019,176 @@ mod tests {
             max_x < 20.0,
             "expected robust_bounds_max[0] to exclude 80 m outdoor outliers, got {max_x}"
         );
+    }
+
+    // Adversarial: 45 deg circular-histogram seam, circular/isotropic clouds, NaN/Inf points,
+    // and corrupt poses must never panic or emit non-finite orientation metadata.
+    #[test]
+    fn stress_orientation_edge_cases() {
+        // 1. Exact +44.5 deg / -44.5 deg seam wrap-around.
+        for &angle_deg in &[44.5_f32, -44.5_f32, 0.0_f32] {
+            let (s, c) = angle_deg.to_radians().sin_cos();
+            let mut pts = Vec::new();
+            for k in 0..300 {
+                let t = -8.0 + (k as f32) * 0.055;
+                for iz in 0..4 {
+                    let z = 0.2 + iz as f32 * 0.3;
+                    for &(lx, ly) in &[(t, -3.0), (t, 3.0), (-8.0, t * 0.35), (8.0, t * 0.35)] {
+                        pts.push(LtMapPointXyz { x: lx * c - ly * s, y: lx * s + ly * c, z });
+                    }
+                }
+            }
+            let meta = estimate_map_orientation_json(&pts, Path::new("missing.txt"));
+            let yaw = meta["display_yaw_deg"].as_f64().unwrap();
+            assert!(yaw.is_finite() && (-45.0..=45.0).contains(&yaw), "angle={angle_deg} yaw={yaw}");
+            let mut err = (yaw + angle_deg as f64).rem_euclid(90.0);
+            if err > 45.0 {
+                err -= 90.0;
+            }
+            assert!(err.abs() <= 1.5, "angle={angle_deg}: yaw={yaw}, err={err}");
+        }
+
+        // 2. Empty, single-point, and all-NaN/Inf clouds.
+        for cloud in [
+            vec![],
+            vec![LtMapPointXyz { x: 1.0, y: 2.0, z: 3.0 }],
+            vec![
+                LtMapPointXyz { x: f32::NAN, y: 0.0, z: 0.0 },
+                LtMapPointXyz { x: f32::INFINITY, y: -f32::INFINITY, z: 1.0 },
+            ],
+        ] {
+            let meta = estimate_map_orientation_json(&cloud, Path::new("missing.txt"));
+            assert!(meta["display_yaw_deg"].as_f64().unwrap().is_finite());
+        }
+
+        // 3. Circular rotunda (no orthogonal walls) must stay finite in [-45, 45].
+        let mut ring = Vec::new();
+        for k in 0..720 {
+            let a = (k as f32) * std::f32::consts::TAU / 720.0;
+            for iz in 0..5 {
+                ring.push(LtMapPointXyz {
+                    x: 8.0 * a.cos(),
+                    y: 8.0 * a.sin(),
+                    z: iz as f32 * 0.4,
+                });
+            }
+        }
+        let meta = estimate_map_orientation_json(&ring, Path::new("missing.txt"));
+        let yaw = meta["display_yaw_deg"].as_f64().unwrap();
+        assert!(yaw.is_finite() && (-45.0..=45.0).contains(&yaw));
+    }
+
+    // End-to-end SaveMap commit auto-levels a 2-floor map whose 1F tilted 3.2 deg after stairs,
+    // updates committed poses.txt/map.pcd, and records floor_leveling in metadata.json.
+    #[test]
+    fn commit_levels_tilted_multifloor_e2e() {
+        use lingtu_map_opt_core::se3::{compose_pose, pose_with_rpy, LtMapOptPose};
+
+        let tmp = temp_root("auto_level_e2e");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let cap = tmp.join("capture");
+        let patches = cap.join("patches");
+        fs::create_dir_all(&patches).unwrap();
+
+        let mut poses = Vec::new();
+        let mut cur = LtMapOptPose::identity();
+        let dirs = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)];
+        // 2F 16x16 m loop (64 frames), flat.
+        for &(dx, dy) in &dirs {
+            for _ in 0..16 {
+                cur = compose_pose(cur, LtMapOptPose { x: dx, y: dy, z: 0.0, ..Default::default() });
+                poses.push(cur);
+            }
+        }
+        // Stairs descending 4 m with +3.2 deg pitch drift.
+        for _ in 0..10 {
+            let rel = pose_with_rpy(
+                LtMapOptPose { x: 0.5, y: 0.0, z: -0.4, ..Default::default() },
+                0.0,
+                0.32_f64.to_radians(),
+                0.0,
+            );
+            cur = compose_pose(cur, rel);
+            poses.push(cur);
+        }
+        let f1_start = poses.len();
+        // 1F 16x16 m loop (64 frames), tilted 3.2 deg.
+        for &(dx, dy) in &dirs {
+            for _ in 0..16 {
+                cur = compose_pose(cur, LtMapOptPose { x: dx, y: dy, z: 0.0, ..Default::default() });
+                poses.push(cur);
+            }
+        }
+
+        // Write valid body-frame patch PCDs, poses.txt, and initial map.pcd.
+        let patch_pts: Vec<LtMapPointXyz> = (-3..=3)
+            .flat_map(|ix| {
+                (-3..=3).map(move |iy| LtMapPointXyz {
+                    x: ix as f32 * 0.25,
+                    y: iy as f32 * 0.25,
+                    z: -0.39,
+                })
+            })
+            .collect();
+        let mut poses_txt = String::new();
+        let mut all_world = Vec::new();
+        for (i, p) in poses.iter().enumerate() {
+            let name = format!("patch_{i:06}.pcd");
+            write_binary_xyz_pcd_file(&patches.join(&name), &patch_pts).unwrap();
+            poses_txt.push_str(&format!(
+                "{name} {:.6} {:.6} {:.6} {:.6} {:.6} {:.6} {:.6}\n",
+                p.x, p.y, p.z, p.qw, p.qx, p.qy, p.qz
+            ));
+            for pt in &patch_pts {
+                all_world.push(LtMapPointXyz {
+                    x: pt.x + p.x as f32,
+                    y: pt.y + p.y as f32,
+                    z: pt.z + p.z as f32,
+                });
+            }
+        }
+        fs::write(cap.join("poses.txt"), &poses_txt).unwrap();
+        let src_pcd = cap.join("map.pcd");
+        write_binary_xyz_pcd_file(&src_pcd, &all_world).unwrap();
+
+        let mut policy = DynamicFilterPolicy::default();
+        policy.enabled = false;
+        let _summary = commit_captured_map_with_cancel_and_semantics(
+            &store,
+            "tilted_site",
+            &cap,
+            &src_pcd,
+            "map",
+            false,
+            None,
+            None,
+            policy,
+            |_, _, _| {},
+        )
+        .expect("commit tilted map");
+
+        let committed_dir = store.map_path("tilted_site").unwrap();
+        let meta: Value = serde_json::from_str(
+            &fs::read_to_string(committed_dir.join("metadata.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta["floor_leveling"]["performed"], true, "meta={meta}");
+        assert!(meta["floor_leveling"]["before_max_tilt_deg"].as_f64().unwrap() > 2.8);
+        assert!(meta["floor_leveling"]["after_max_tilt_deg"].as_f64().unwrap() < 0.3);
+
+        let committed_kfs = read_poses(&committed_dir.join("poses.txt")).unwrap();
+        let f1_zspan = committed_kfs[f1_start..]
+            .iter()
+            .map(|k| k.pose.z)
+            .fold(f64::NEG_INFINITY, f64::max)
+            - committed_kfs[f1_start..]
+                .iter()
+                .map(|k| k.pose.z)
+                .fold(f64::INFINITY, f64::min);
+        assert!(
+            f1_zspan < 0.15,
+            "expected committed 1F Z span <0.15 m after SaveMap auto-level, got {f1_zspan:.3} m"
+        );
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
