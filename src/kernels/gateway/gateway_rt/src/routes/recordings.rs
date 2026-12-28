@@ -255,6 +255,10 @@ fn builtin_topic_catalog() -> Value {
         "topics": [
             {"topic": "/slam/odometry", "wire_key": "rt/slam/odometry", "group": "localization", "default": true},
             {"topic": "/slam/localization_health", "wire_key": "rt/slam/localization_health", "group": "localization", "default": true},
+            {"topic": "/gnss/fix", "wire_key": "rt/gnss/fix", "group": "localization", "default": true},
+            {"topic": "/gnss/odom", "wire_key": "rt/gnss/odom", "group": "localization", "default": true},
+            {"topic": "/gnss/heading", "wire_key": "rt/gnss/heading", "group": "localization", "default": true},
+            {"topic": "/gnss/status", "wire_key": "rt/gnss/status", "group": "localization", "default": true},
             {"topic": "/slam/registered_cloud", "wire_key": "rt/slam/registered_cloud", "group": "perception", "default": true},
             {"topic": "/nav/state", "wire_key": "rt/nav/state", "group": "navigation", "default": true},
             {"topic": "/nav/cmd_vel", "wire_key": "rt/nav/cmd_vel", "group": "navigation", "default": true},

@@ -175,7 +175,17 @@ fn bounded_queue_accounting_and_close() {
 fn dds_plans_and_replay_safety() {
     let generic = dds_recording_plan("generic-sensors-v1", &[]).unwrap();
     assert!(generic.selected_topics.iter().any(|t| t == "/lidar/raw_frame"));
+    for gnss_topic in ["/gnss/fix", "/gnss/odom", "/gnss/heading", "/gnss/status"] {
+        assert!(generic.selected_topics.iter().any(|t| t == gnss_topic), "{gnss_topic}");
+        assert!(!generic.required_topics.iter().any(|t| t == gnss_topic), "{gnss_topic}");
+        assert!(is_sensor_replay_topic(gnss_topic), "{gnss_topic}");
+    }
     assert_eq!(generic.required_topics, vec!["/imu/raw", "/lidar/raw_frame"]);
+
+    let nav_debug = dds_recording_plan("nav-debug-v1", &[]).unwrap();
+    for gnss_topic in ["/gnss/fix", "/gnss/odom", "/gnss/heading", "/gnss/status"] {
+        assert!(nav_debug.selected_topics.iter().any(|t| t == gnss_topic), "{gnss_topic}");
+    }
 
     let custom = dds_recording_plan(
         "generic-sensors-v1",

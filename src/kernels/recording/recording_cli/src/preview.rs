@@ -202,6 +202,34 @@ pub fn numeric_preview(idl_type: &str, data: &[u8]) -> CdrResult<NumericPreview>
             out.num("altitude_m", s.altitude);
             out.num("fix_type", f64::from(s.fix_type));
             out.num("satellites", f64::from(s.num_sat));
+            out.num("satellites_used", f64::from(s.num_sat_used));
+            out.num("hdop", s.hdop);
+            out.num("rtcm_age_s", s.rtcm_age_s);
+        }
+        "lingtu.dds.GnssHeading" => {
+            let s = msg::GnssHeading::decode_cdr(data)?;
+            out.header(&s.header);
+            out.num("yaw_enu_rad", s.yaw_enu_rad);
+            out.num("yaw_std_rad", s.yaw_std_rad);
+            out.num("heading_deg", s.heading_deg);
+            out.num("pitch_rad", s.pitch_rad);
+            out.num("baseline_m", s.baseline_m);
+            out.num("heading_fix_type", f64::from(s.heading_fix_type));
+            out.num("satellites", f64::from(s.num_sat));
+            out.num("satellites_used", f64::from(s.num_sat_used));
+            out.num("rtcm_age_s", s.rtcm_age_s);
+            out.num("valid", f64::from(u8::from(s.valid)));
+        }
+        "lingtu.dds.GnssStatus" => {
+            let s = msg::GnssStatus::decode_cdr(data)?;
+            out.header(&s.header);
+            out.num("fix_type", f64::from(s.fix_type));
+            out.num("link_ok", f64::from(u8::from(s.link_ok)));
+            out.num("rtk", f64::from(u8::from(s.rtk)));
+            out.num("satellites", f64::from(s.num_sat));
+            out.num("satellites_used", f64::from(s.num_sat_used));
+            out.num("hdop", s.hdop);
+            out.num("rtcm_age_s", s.rtcm_age_s);
         }
         "lingtu.dds.CameraInfo" => {
             let s = msg::CameraInfo::decode_cdr(data)?;
@@ -254,7 +282,11 @@ pub fn numeric_field_unit(path: &str) -> &'static str {
         || path.starts_with("twist.angular.")
     {
         "rad/s"
-    } else if path.starts_with("position_rad[") {
+    } else if path.starts_with("position_rad[")
+        || path == "yaw_enu_rad"
+        || path == "yaw_std_rad"
+        || path == "pitch_rad"
+    {
         "rad"
     } else if path.starts_with("estimated_torque_nm[") {
         "N·m"
@@ -264,11 +296,12 @@ pub fn numeric_field_unit(path: &str) -> &'static str {
         || path.starts_with("start.position.")
         || path.starts_with("end.position.")
         || path == "altitude_m"
+        || path == "baseline_m"
     {
         "m"
-    } else if path == "latitude" || path == "longitude" {
+    } else if path == "latitude" || path == "longitude" || path == "heading_deg" {
         "deg"
-    } else if path == "stamp_sec" {
+    } else if path == "stamp_sec" || path == "rtcm_age_s" {
         "s"
     } else if path == "stamp_nanosec" || path == "source_wall_ns" {
         "ns"

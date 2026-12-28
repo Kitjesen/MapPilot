@@ -39,9 +39,20 @@ pub const DEFAULT_RECORDING_TOPICS: &[&str] = &[
     "/imu/raw",
     "/slam/odometry",
     "/slam/registered_cloud",
+    "/gnss/fix",
+    "/gnss/odom",
+    "/gnss/heading",
+    "/gnss/status",
 ];
 
-const RAW_ESTIMATOR_TOPICS: &[&str] = &["/imu/raw", "/lidar/raw_frame"];
+const RAW_ESTIMATOR_TOPICS: &[&str] = &[
+    "/imu/raw",
+    "/lidar/raw_frame",
+    "/gnss/fix",
+    "/gnss/odom",
+    "/gnss/heading",
+    "/gnss/status",
+];
 
 fn now_unix_ns() -> u64 {
     SystemTime::now()
@@ -839,4 +850,129 @@ pub fn replay_session(options: &ReplayOptions) -> Result<ReplaySummary, String> 
         rate: options.rate,
         dry_run: options.dry_run,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lingtu_zenoh_bus::generated::messages as msg;
+    use lingtu_zenoh_bus::CdrEncode;
+
+    // Verify GNSS fix/heading/status record into MCAP, decode in numeric preview,
+    // and survive ltplay raw-estimator replay while old SLAM odometry is skipped.
+    #[test]
+    fn gnss_mcap_preview_and_replay() {
+        let dir = std::env::temp_dir().join(format!(
+            "lt_gnss_rec_test_{}_{}",
+            std::process::id(),
+            now_unix_ns()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let mcap_path = dir.join("sensors.mcap");
+
+        let selected = [
+            "/imu/raw",
+            "/lidar/raw_frame",
+            "/gnss/fix",
+            "/gnss/heading",
+            "/gnss/status",
+            "/slam/odometry",
+        ];
+        let channels: Vec<ChannelDefinition> = selected
+            .iter()
+            .map(|t| channel_def(find_topic_contract(t).expect(t)))
+            .collect();
+        let idl = "module lingtu { module dds {}; };".to_owned();
+
+        let fix_bytes = msg::GnssFix {
+            latitude: 31.2304,
+            longitude: 121.4737,
+            altitude: 12.5,
+            fix_type: 4,
+            num_sat: 24,
+            num_sat_used: 18,
+            hdop: 0.7,
+            rtcm_age_s: 0.4,
+            ..Default::default()
+        }
+        .encode_cdr();
+        let heading_bytes = msg::GnssHeading {
+            yaw_enu_rad: 0.5,
+            yaw_std_rad: 0.01,
+            heading_deg: 61.3,
+            pitch_rad: 0.02,
+            baseline_m: 0.48,
+            heading_fix_type: 4,
+            num_sat: 20,
+            num_sat_used: 16,
+            rtcm_age_s: 0.4,
+            valid: true,
+            ..Default::default()
+        }
+        .encode_cdr();
+        let status_bytes = msg::GnssStatus {
+            device: "/dev/ttyUSB0".into(),
+            fix_type: 4,
+            link_ok: true,
+            rtk: true,
+            num_sat: 24,
+            num_sat_used: 18,
+            hdop: 0.7,
+            rtcm_age_s: 0.4,
+            ..Default::default()
+        }
+        .encode_cdr();
+        let imu_bytes = msg::Imu::default().encode_cdr();
+        let odom_bytes = msg::Odometry::default().encode_cdr();
+
+        let fix_prev = preview::numeric_preview("lingtu.dds.GnssFix", &fix_bytes).unwrap();
+        assert!(fix_prev.values.iter().any(|(k, v)| k == "hdop" && *v == Some(0.7)));
+        let hdg_prev = preview::numeric_preview("lingtu.dds.GnssHeading", &heading_bytes).unwrap();
+        assert!(hdg_prev.values.iter().any(|(k, v)| k == "baseline_m" && *v == Some(0.48)));
+        assert!(hdg_prev.values.iter().any(|(k, v)| k == "valid" && *v == Some(1.0)));
+        let st_prev = preview::numeric_preview("lingtu.dds.GnssStatus", &status_bytes).unwrap();
+        assert!(st_prev.values.iter().any(|(k, v)| k == "rtk" && *v == Some(1.0)));
+
+        let mut writer = McapSessionWriter::open(mcap_path.clone(), idl, channels, 64 * 1024).unwrap();
+        let samples = [
+            ("rt/imu/raw", 1_000_000u64, imu_bytes),
+            ("rt/gnss/fix", 2_000_000, fix_bytes),
+            ("rt/gnss/heading", 3_000_000, heading_bytes),
+            ("rt/gnss/status", 4_000_000, status_bytes),
+            ("rt/slam/odometry", 5_000_000, odom_bytes),
+        ];
+        for (idx, (wire, ts, payload)) in samples.into_iter().enumerate() {
+            writer
+                .write(&RecordedMessage {
+                    wire_topic: wire.to_owned(),
+                    log_time_ns: ts,
+                    publish_time_ns: ts,
+                    sequence: (idx + 1) as u32,
+                    payload,
+                })
+                .unwrap();
+        }
+        writer.commit().unwrap();
+
+        let info = inspect_mcap(&mcap_path).unwrap();
+        for gnss_topic in ["/gnss/fix", "/gnss/heading", "/gnss/status"] {
+            let ch = info.channels.iter().find(|c| c.canonical_topic == gnss_topic).unwrap();
+            assert!(ch.replayable, "{gnss_topic} must be replayable");
+            assert_eq!(ch.message_count, 1);
+        }
+
+        // With `prefer_raw_inputs = true` (`ltplay`), IMU + all 3 GNSS topics replay while
+        // `/slam/odometry` is skipped so live SLAM does not collide with recorded estimates.
+        let summary = replay_session(&ReplayOptions {
+            input: mcap_path,
+            dry_run: true,
+            prefer_raw_inputs: true,
+            ..ReplayOptions::default()
+        })
+        .unwrap();
+        assert_eq!(summary.replayed, 4);
+        assert_eq!(summary.skipped_record_only, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

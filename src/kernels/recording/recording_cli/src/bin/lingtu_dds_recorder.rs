@@ -34,7 +34,7 @@ fn print_help() {
 usage: lingtu_dds_recorder --output FILE [options] [TOPIC ...]
 
 Pure-Rust Zenoh MCAP v0 recorder. Default topics are /lidar/raw_frame, /imu/raw,
-/slam/odometry, and /slam/registered_cloud.
+/slam/odometry, /slam/registered_cloud, /gnss/fix, /gnss/odom, /gnss/heading, and /gnss/status.
 
   --domain N            Zenoh/DDS domain to record (default: 0)
   --seconds N           Stop after N seconds (default: 0 = until Ctrl-C / stop trigger)
