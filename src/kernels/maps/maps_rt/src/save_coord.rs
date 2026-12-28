@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use lingtu_map_core_rs::common::{fast_map_with_capacity, FastHashMap, LtMapPointXyz};
 use lingtu_map_core_rs::dufo::clean_static_map_with_cancel;
 use lingtu_map_core_rs::dufo::{clean_static_map, CleanStaticOptions};
+use lingtu_map_core_rs::pose_corridor::prune_floating_corridor_ghosts_xyz;
 use lingtu_map_core_rs::grids::{
     compute_esdf_2d_from_occupancy, fuse_traversability_2d_in_place, occupancy_to_cost_2d,
     write_esdf_npz_file, write_occupancy_npz_file, write_traversability_npz_file, LtMapGridMeta,
@@ -1707,6 +1708,36 @@ impl DynamicFilterPolicy {
     }
 }
 
+fn load_trajectory_xyz(dir: &Path) -> Vec<[f64; 3]> {
+    let poses_path = dir.join("poses.txt");
+    if let Ok(kfs) = read_poses(&poses_path) {
+        if kfs.len() >= 2 {
+            return kfs
+                .iter()
+                .map(|kf| [kf.pose.x, kf.pose.y, kf.pose.z])
+                .collect();
+        }
+    }
+    let traj_path = dir.join("trajectory.txt");
+    let Ok(text) = fs::read_to_string(&traj_path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        let _ts = it.next();
+        let (Some(xs), Some(ys), Some(zs)) = (it.next(), it.next(), it.next()) else {
+            continue;
+        };
+        if let (Ok(x), Ok(y), Ok(z)) = (xs.parse::<f64>(), ys.parse::<f64>(), zs.parse::<f64>()) {
+            if x.is_finite() && y.is_finite() && z.is_finite() {
+                out.push([x, y, z]);
+            }
+        }
+    }
+    out
+}
+
 /// Drops points outside the XY/Z envelope around spatially decimated poses.
 /// Axes with threshold <= 0.0 are disabled; missing poses or empty results keep input.
 #[cfg(test)]
@@ -2169,6 +2200,9 @@ where
     let mut vertical_glass_planes_found = 0usize;
     let mut vertical_glass_candidates = 0u64;
     let mut vertical_glass_skip_reason: Option<String> = None;
+    let mut pose_corridor_removed = 0u64;
+    let mut pose_corridor_floating_removed = 0u64;
+    let remove_pose_corridor = save_env_bool("LINGTU_SAVE_REMOVE_POSE_CORRIDOR", true);
     let mut dufo_code = if !has_patch_bundle {
         "no_patch_bundle"
     } else if !dynamic_filter_policy.enabled {
@@ -2187,6 +2221,7 @@ where
         opts.skip_clean_pcd_write = true;
         opts.skip_removed_and_backup_write = !keep_clean_backup;
         opts.remove_under_floor = save_env_bool("LINGTU_SAVE_REMOVE_UNDER_FLOOR", true);
+        opts.remove_pose_corridor = remove_pose_corridor;
         opts.remove_vertical_glass = save_env_bool("LINGTU_SAVE_REMOVE_VERTICAL_GLASS", false);
         let clean_res = match cancel {
             Some(flag) => clean_static_map_with_cancel(&opts, Some(flag)),
@@ -2204,6 +2239,8 @@ where
             dufo_kept_xyz = clean_res.kept_points_xyz;
             under_floor_removed = clean_res.under_floor.removed;
             under_floor_evaluated = clean_res.under_floor.evaluated;
+            pose_corridor_removed = clean_res.pose_corridor.removed;
+            pose_corridor_floating_removed = clean_res.pose_corridor.floating_removed;
             if !clean_res.under_floor.skip_reason.is_empty() {
                 if clean_res.under_floor.skip_reason != "disabled" {
                     eprintln!(
@@ -2291,6 +2328,16 @@ where
         env_z_below_m,
         env_z_above_m,
     );
+    // Patchless / non-DUFO saves still prune floating operator ghosts over the walked trajectory
+    // so committed `map.pcd` never retains mid-air human silhouettes along the corridor.
+    if !dufo_applied && remove_pose_corridor && dynamic_filter_policy.enabled {
+        let traj_xyz = load_trajectory_xyz(processed_dir);
+        if traj_xyz.len() >= 2 {
+            let fg_stats = prune_floating_corridor_ghosts_xyz(&mut pts, &traj_xyz, 0.0);
+            pose_corridor_removed = fg_stats.removed;
+            pose_corridor_floating_removed = fg_stats.floating_removed;
+        }
+    }
     let point_count = pts.len() as u64;
     if point_count == 0 {
         return Err("committed map.pcd has zero finite points".into());
@@ -2395,6 +2442,8 @@ where
             "under_floor_removed_points": under_floor_removed,
             "under_floor_evaluated": under_floor_evaluated,
             "under_floor_skip_reason": under_floor_skip_reason.as_deref(),
+            "pose_corridor_removed_points": pose_corridor_removed,
+            "pose_corridor_floating_removed_points": pose_corridor_floating_removed,
             "vertical_glass_removed_points": vertical_glass_removed,
             "vertical_glass_evaluated": vertical_glass_evaluated,
             "vertical_glass_planes_found": vertical_glass_planes_found,
@@ -2448,6 +2497,8 @@ where
             "under_floor_removed_points": under_floor_removed,
             "under_floor_evaluated": under_floor_evaluated,
             "under_floor_skip_reason": under_floor_skip_reason.as_deref(),
+            "pose_corridor_removed_points": pose_corridor_removed,
+            "pose_corridor_floating_removed_points": pose_corridor_floating_removed,
             "vertical_glass_removed_points": vertical_glass_removed,
             "vertical_glass_evaluated": vertical_glass_evaluated,
             "vertical_glass_planes_found": vertical_glass_planes_found,

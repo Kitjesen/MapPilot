@@ -288,8 +288,8 @@ impl CleanStaticResult {
         ));
         json_escape_into(&pc.skip_reason, &mut out);
         out.push_str(&format!(
-            ", \"poses\": {}, \"samples\": {}, \"core_removed\": {}, \"halo_removed\": {}, \"removed_points\": {}}},\n",
-            pc.poses, pc.samples, pc.core_removed, pc.halo_removed, pc.removed,
+            ", \"poses\": {}, \"samples\": {}, \"core_removed\": {}, \"halo_removed\": {}, \"floating_removed\": {}, \"removed_points\": {}}},\n",
+            pc.poses, pc.samples, pc.core_removed, pc.halo_removed, pc.floating_removed, pc.removed,
         ));
         let vg = &self.vertical_glass;
         out.push_str(&format!(
