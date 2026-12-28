@@ -1,5 +1,6 @@
 //! Minimal pure-Rust HTTP/1.1 + rustls HTTPS transport for DOSO Cloud AI Gateway.
 
+use std::io::ErrorKind;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -189,6 +190,142 @@ where
     })
 }
 
+fn is_local_host(host: &str) -> bool {
+    let h = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    matches!(h.as_str(), "127.0.0.1" | "localhost" | "::1")
+}
+
+fn host_matches_no_proxy(host: &str, no_proxy: &str) -> bool {
+    let h = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    for entry in no_proxy.split(',') {
+        let mut pat = entry.trim().to_ascii_lowercase();
+        if pat.is_empty() {
+            continue;
+        }
+        if pat == "*" {
+            return true;
+        }
+        if let Some((before_port, _)) = pat.rsplit_once(':') {
+            if !pat.starts_with('[') && !before_port.contains(':') {
+                pat = before_port.to_owned();
+            }
+        }
+        let clean = pat.trim_start_matches('.');
+        if h == clean || h.ends_with(&format!(".{clean}")) {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_proxy_url(raw: &str) -> Option<HttpEndpoint> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("://") {
+        let lower = trimmed.to_ascii_lowercase();
+        if !lower.starts_with("http://") && !lower.starts_with("https://") {
+            return None;
+        }
+        HttpEndpoint::parse(trimmed).ok()
+    } else {
+        HttpEndpoint::parse(&format!("http://{trimmed}")).ok()
+    }
+}
+
+fn resolve_proxy(endpoint: &HttpEndpoint) -> Option<HttpEndpoint> {
+    if is_local_host(&endpoint.host) {
+        return None;
+    }
+    for key in ["NO_PROXY", "no_proxy"] {
+        if let Ok(val) = std::env::var(key) {
+            if host_matches_no_proxy(&endpoint.host, &val) {
+                return None;
+            }
+        }
+    }
+    let vars: &[&str] = if endpoint.is_https {
+        &[
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ]
+    } else {
+        &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+    };
+    for key in vars {
+        if let Ok(val) = std::env::var(key) {
+            if let Some(ep) = parse_proxy_url(&val) {
+                return Some(ep);
+            }
+        }
+    }
+    None
+}
+
+async fn establish_connect_tunnel(
+    proxy: &HttpEndpoint,
+    target_authority: &str,
+) -> Result<TcpStream, String> {
+    let stream = TcpStream::connect(&proxy.authority)
+        .await
+        .map_err(|e| format!("proxy_connect_failed({}):{e}", proxy.authority))?;
+    let _ = stream.set_nodelay(true);
+
+    let req = format!(
+        "CONNECT {target_authority} HTTP/1.1\r\nHost: {target_authority}\r\nProxy-Connection: Keep-Alive\r\n\r\n"
+    );
+    let bytes = req.as_bytes();
+    let mut written = 0;
+    while written < bytes.len() {
+        stream
+            .writable()
+            .await
+            .map_err(|e| format!("proxy_write_failed:{e}"))?;
+        match stream.try_write(&bytes[written..]) {
+            Ok(0) => return Err("proxy_closed_during_connect".to_owned()),
+            Ok(n) => written += n,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
+            Err(e) => return Err(format!("proxy_write_failed:{e}")),
+        }
+    }
+
+    // Read 1 byte at a time so no bytes beyond the proxy response header are consumed before TLS.
+    let mut header_buf = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+    while !header_buf.ends_with(b"\r\n\r\n") {
+        if header_buf.len() >= 8192 {
+            return Err("proxy_header_too_large".to_owned());
+        }
+        stream
+            .readable()
+            .await
+            .map_err(|e| format!("proxy_read_failed:{e}"))?;
+        match stream.try_read(&mut byte) {
+            Ok(0) => return Err("proxy_eof_during_connect".to_owned()),
+            Ok(_) => header_buf.push(byte[0]),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
+            Err(e) => return Err(format!("proxy_read_failed:{e}")),
+        }
+    }
+
+    let head = String::from_utf8_lossy(&header_buf);
+    let status_line = head.lines().next().unwrap_or("");
+    let ok_200 = status_line
+        .split_whitespace()
+        .nth(1)
+        .map(|code| code == "200")
+        .unwrap_or(false);
+    if !ok_200 {
+        return Err(format!("proxy_connect_rejected:{status_line}"));
+    }
+    Ok(stream)
+}
+
 pub async fn send_streaming(
     endpoint: &HttpEndpoint,
     method: Method,
@@ -202,13 +339,19 @@ pub async fn send_streaming(
     let host_header = endpoint.host_header();
     let sni_host = endpoint.host.trim_matches(['[', ']']).to_owned();
     let is_https = endpoint.is_https;
+    let proxy = resolve_proxy(endpoint);
 
     let fut = async move {
-        let stream = TcpStream::connect(&authority)
-            .await
-            .map_err(|e| format!("tcp_connect_failed({authority}):{e}"))?;
-        let _ = stream.set_nodelay(true);
         if is_https {
+            let stream = if let Some(p) = proxy {
+                establish_connect_tunnel(&p, &authority).await?
+            } else {
+                let s = TcpStream::connect(&authority)
+                    .await
+                    .map_err(|e| format!("tcp_connect_failed({authority}):{e}"))?;
+                let _ = s.set_nodelay(true);
+                s
+            };
             let server_name = ServerName::try_from(sni_host)
                 .map_err(|_| "tls_invalid_server_name".to_owned())?;
             let connector = TlsConnector::from(tls_client_config());
@@ -225,7 +368,26 @@ pub async fn send_streaming(
                 payload,
             )
             .await
+        } else if let Some(p) = proxy {
+            let stream = TcpStream::connect(&p.authority)
+                .await
+                .map_err(|e| format!("proxy_connect_failed({}):{e}", p.authority))?;
+            let _ = stream.set_nodelay(true);
+            let abs_uri = format!("http://{host_header}{target_uri}");
+            send_over_io(
+                TokioIo::new(stream),
+                method,
+                &abs_uri,
+                &host_header,
+                headers,
+                payload,
+            )
+            .await
         } else {
+            let stream = TcpStream::connect(&authority)
+                .await
+                .map_err(|e| format!("tcp_connect_failed({authority}):{e}"))?;
+            let _ = stream.set_nodelay(true);
             send_over_io(
                 TokioIo::new(stream),
                 method,
@@ -268,6 +430,7 @@ pub async fn send_buffered(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::TcpListener;
 
     #[test]
     fn normalizes_gateway_url_variants() {
@@ -285,5 +448,57 @@ mod tests {
             );
             assert_eq!(urls.healthz, "https://api.dosorobotics.com/voice/healthz");
         }
+    }
+
+    #[test]
+    fn parses_proxy_and_matches_no_proxy() {
+        assert_eq!(
+            parse_proxy_url("127.0.0.1:7890").unwrap().authority,
+            "127.0.0.1:7890"
+        );
+        assert_eq!(
+            parse_proxy_url("http://127.0.0.1:7890").unwrap().authority,
+            "127.0.0.1:7890"
+        );
+        assert!(parse_proxy_url("socks5://127.0.0.1:1080").is_none());
+        assert!(is_local_host("127.0.0.1"));
+        assert!(is_local_host("localhost"));
+        assert!(host_matches_no_proxy("api.internal.local", ".local,example.com"));
+        assert!(!host_matches_no_proxy("nominatim.openstreetmap.org", ".local,example.com"));
+    }
+
+    #[tokio::test]
+    async fn connect_tunnel_handles_200_and_407() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let proxy = HttpEndpoint::parse(&format!("http://{addr}")).unwrap();
+
+        let srv = tokio::spawn(async move {
+            // First connection: accept CONNECT with 200.
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 256];
+            sock.readable().await.unwrap();
+            let _ = sock.try_read(&mut buf);
+            let ok_resp = b"HTTP/1.1 200 Connection Established\r\n\r\n";
+            sock.writable().await.unwrap();
+            let _ = sock.try_write(ok_resp);
+
+            // Second connection: reject CONNECT with 407.
+            let (sock2, _) = listener.accept().await.unwrap();
+            sock2.readable().await.unwrap();
+            let _ = sock2.try_read(&mut buf);
+            let err_resp = b"HTTP/1.1 407 Proxy Auth Required\r\n\r\n";
+            sock2.writable().await.unwrap();
+            let _ = sock2.try_write(err_resp);
+        });
+
+        let ok = establish_connect_tunnel(&proxy, "example.com:443").await;
+        assert!(ok.is_ok());
+
+        let err = establish_connect_tunnel(&proxy, "example.com:443")
+            .await
+            .unwrap_err();
+        assert!(err.contains("407"));
+        srv.await.unwrap();
     }
 }

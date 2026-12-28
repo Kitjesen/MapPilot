@@ -53,7 +53,7 @@ def test_linux_camera_shm_uses_unix_libc_posix_shm_primitives() -> None:
     camera_linux = _read(RECORDING_CLI_RS / "src" / "camera_linux.rs")
 
     assert "[target.'cfg(unix)'.dependencies]" in cargo
-    assert 'libc = "' in cargo
+    assert 'libc = "' in cargo or "libc.workspace = true" in cargo
     assert "libc::shm_open" in camera_linux
     assert "libc::mmap" in camera_linux
     assert "libc::munmap" in camera_linux

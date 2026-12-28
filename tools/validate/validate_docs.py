@@ -35,6 +35,7 @@ SKIP_PARTS = {
 }
 EXCLUDED_MARKDOWN_PREFIXES = (
     ROOT / "sim" / ".imports" / "external_robots",
+    ROOT / "sim" / "library" / "asset_hub",
     ROOT / "src" / "drivers" / "real" / "camera" / "deps",
     ROOT / "src" / "drivers" / "real" / "lidar" / "deps",
     ROOT / "tools" / "calibration" / "camera_lidar",

@@ -641,6 +641,50 @@ impl RobotToolExecutor for GatewayToolExecutor {
             jpeg
         })
     }
+
+    fn plan_walking_route(
+        &self,
+        dest_lng: f64,
+        dest_lat: f64,
+        dest_datum: &str,
+        origin_lng: Option<f64>,
+        origin_lat: Option<f64>,
+    ) -> BoxFuture<'_, Result<Value, String>> {
+        let datum = dest_datum.to_owned();
+        Box::pin(async move {
+            let (o_lng, o_lat, o_datum) = match (origin_lng, origin_lat) {
+                (Some(lng), Some(lat)) => (lng, lat, "GCJ02"),
+                _ => match crate::routes::geography::read_live_gnss_wgs84().await {
+                    Some((lon, lat)) => (lon, lat, "WGS84"),
+                    None => return Err("origin_unavailable: no live GNSS fix".to_owned()),
+                },
+            };
+            let route = lingtu_cloud_ai::geo::plan_walking_route(
+                o_lng, o_lat, o_datum, dest_lng, dest_lat, &datum,
+            )
+            .await;
+            serde_json::to_value(route).map_err(|e| e.to_string())
+        })
+    }
+
+    fn navigate_geo_route(
+        &self,
+        dest_lng: f64,
+        dest_lat: f64,
+        dest_name: &str,
+        dest_datum: &str,
+    ) -> BoxFuture<'_, Result<Value, String>> {
+        let name = dest_name.to_owned();
+        let datum = dest_datum.to_owned();
+        Box::pin(async move {
+            let state = self.upgrade()?;
+            crate::routes::geography::dispatch_geo_route_mission(
+                state, dest_lng, dest_lat, &name, &datum, None,
+            )
+            .await
+            .map_err(|(_, msg)| msg)
+        })
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]

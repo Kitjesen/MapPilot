@@ -242,13 +242,20 @@ class GnssConfig:
 
     Non-typed sub-sections (origin, rtcm, topic_fix, etc.) stay in
     ``RobotConfig.raw['gnss']`` for loose access. This config owns the
-    safety-critical bits (antenna offset, quality gate, fusion weights).
+    safety-critical bits (antenna offset, dual-antenna baseline, quality gate,
+    fusion weights).
     """
 
     enabled: bool = False
     model: str = "WTRTK-980"
     device: str = "/dev/wtrtk980"
     baud: int = 115200
+    baseline_length_m: float = 0.0
+    baseline_length_tol_m: float = 0.05
+    baseline_yaw_offset_deg: float = 0.0
+    time_offset_s: float = 0.0
+    init_um982: bool = False
+    max_rtcm_age_s: float = 5.0
     antenna_offset: GnssAntennaOffset = field(default_factory=GnssAntennaOffset)
     quality: GnssQualityConfig = field(default_factory=GnssQualityConfig)
     fusion: GnssFusionRuntime = field(default_factory=GnssFusionRuntime)
@@ -381,7 +388,15 @@ def _fill_gnss_config(data: dict[str, Any]) -> GnssConfig:
     recursively; unknown keys are tolerated (forward-compat)."""
     if not isinstance(data, dict):
         return GnssConfig()
-    antenna = _fill_dataclass(GnssAntennaOffset, data.get("antenna_offset") or {})
+    raw_offset_list = data.get("antenna_offset_m")
+    if isinstance(raw_offset_list, (list, tuple)) and len(raw_offset_list) == 3:
+        antenna = GnssAntennaOffset(
+            x=float(raw_offset_list[0]),
+            y=float(raw_offset_list[1]),
+            z=float(raw_offset_list[2]),
+        )
+    else:
+        antenna = _fill_dataclass(GnssAntennaOffset, data.get("antenna_offset") or {})
     quality = _fill_dataclass(GnssQualityConfig, data.get("quality") or {})
     fusion = _fill_dataclass(GnssFusionRuntime, data.get("fusion") or {})
     return GnssConfig(
@@ -389,6 +404,12 @@ def _fill_gnss_config(data: dict[str, Any]) -> GnssConfig:
         model=str(data.get("model", "WTRTK-980")),
         device=str(data.get("device", "/dev/wtrtk980")),
         baud=int(data.get("baud", 115200)),
+        baseline_length_m=float(data.get("baseline_length_m", 0.0)),
+        baseline_length_tol_m=float(data.get("baseline_length_tol_m", 0.05)),
+        baseline_yaw_offset_deg=float(data.get("baseline_yaw_offset_deg", 0.0)),
+        time_offset_s=float(data.get("time_offset_s", 0.0)),
+        init_um982=bool(data.get("init_um982", False)),
+        max_rtcm_age_s=float(data.get("max_rtcm_age_s", 5.0)),
         antenna_offset=antenna,
         quality=quality,
         fusion=fusion,

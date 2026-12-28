@@ -1,7 +1,7 @@
 [package]
 name = "lingtu_nav_local"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 description = "LingTu 3D local obstacle map, motion layer, dynamic clear, and ESDF"
 license = "Apache-2.0"
 
@@ -10,7 +10,6 @@ crate-type = ["rlib"]
 
 [dependencies]
 lingtu_nav_geom = { path = "../nav_geom" }
-
 
 [lints.clippy]
 field_reassign_with_default = "allow"

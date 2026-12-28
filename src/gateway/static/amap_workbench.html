@@ -1,0 +1,1441 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>灵途 · 地图搜索与路线导航</title>
+  <style>
+    :root {
+      --bg: #f6f7f9;
+      --surface: #ffffff;
+      --surface-soft: #f1f3f6;
+      --ink: #111827;
+      --ink-muted: #5b6472;
+      --ink-subtle: #8b94a3;
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+      --accent-soft: #eff6ff;
+      --ok: #15803d;
+      --ok-bg: #ecfdf3;
+      --warn: #b45309;
+      --warn-bg: #fffbeb;
+      --err: #b91c1c;
+      --err-bg: #fef2f2;
+      --border: rgba(17, 24, 39, 0.08);
+      --radius: 14px;
+      --shadow: 0 8px 24px rgba(15, 23, 42, 0.10);
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      height: 100%;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      -webkit-font-smoothing: antialiased;
+    }
+    .app {
+      display: grid;
+      grid-template-columns: 420px 1fr;
+      height: 100vh;
+      overflow: hidden;
+    }
+    @media (max-width: 960px) {
+      .app { grid-template-columns: 1fr; grid-template-rows: 52vh 48vh; }
+    }
+    .sidebar {
+      display: flex;
+      flex-direction: column;
+      background: var(--surface);
+      border-right: 1px solid var(--border);
+      overflow: hidden;
+      z-index: 2;
+    }
+    .topbar {
+      padding: 16px 20px 14px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .brand-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .brand-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--accent);
+      box-shadow: 0 0 0 4px var(--accent-soft);
+    }
+    .pills { display: flex; gap: 6px; flex-wrap: wrap; }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--surface-soft);
+      color: var(--ink-muted);
+    }
+    .pill::before {
+      content: "";
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+    .pill.ok { background: var(--ok-bg); color: var(--ok); }
+    .pill.warn { background: var(--warn-bg); color: var(--warn); }
+    .tabs {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      background: var(--surface-soft);
+      padding: 3px;
+      border-radius: 10px;
+      gap: 3px;
+    }
+    .tab-btn {
+      border: 0;
+      background: transparent;
+      color: var(--ink-muted);
+      font-size: 13px;
+      font-weight: 600;
+      padding: 8px 10px;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+    .tab-btn.active {
+      background: var(--surface);
+      color: var(--ink);
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+    }
+    .panel-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 16px 20px 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 13px;
+    }
+    .hidden { display: none !important; }
+    .step-card {
+      background: var(--bg);
+      border-radius: var(--radius);
+      padding: 14px 15px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      border: 1px solid transparent;
+    }
+    .step-card.done {
+      background: #f8fbf9;
+      border-color: rgba(21, 128, 61, 0.18);
+    }
+    .step-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .step-title {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      font-size: 14px;
+      font-weight: 700;
+    }
+    .step-num {
+      width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 12px;
+      font-weight: 700;
+      background: var(--ink);
+      color: #fff;
+      flex-shrink: 0;
+    }
+    .step-card.done .step-num { background: var(--ok); }
+    .step-desc { margin: 0; font-size: 12.5px; line-height: 1.55; color: var(--ink-muted); }
+    .step-desc b { color: var(--ink); }
+    .field { display: flex; flex-direction: column; gap: 5px; }
+    .field label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ink-muted);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .saved-tag { font-size: 11px; font-weight: 600; color: var(--ok); }
+    .input-wrap {
+      display: flex;
+      align-items: center;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+    }
+    .input-wrap:focus-within {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
+    }
+    .input-wrap input {
+      flex: 1;
+      border: 0;
+      outline: none;
+      padding: 9px 11px;
+      font-size: 13px;
+      color: var(--ink);
+      background: transparent;
+      min-width: 0;
+    }
+    .eye-btn {
+      border: 0;
+      background: transparent;
+      color: var(--ink-subtle);
+      padding: 0 10px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .eye-btn:hover { color: var(--ink); }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      border: 0;
+      border-radius: 10px;
+      font-size: 13px;
+      font-weight: 600;
+      padding: 10px 14px;
+      cursor: pointer;
+      text-decoration: none;
+    }
+    .btn:active { transform: translateY(1px); }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; transform: none; }
+    .btn-primary { background: var(--accent); color: #fff; }
+    .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
+    .btn-dark { background: var(--ink); color: #fff; }
+    .btn-dark:hover:not(:disabled) { background: #1f2937; }
+    .btn-soft { background: var(--surface); color: var(--ink); border: 1px solid var(--border); }
+    .btn-soft:hover:not(:disabled) { background: var(--surface-soft); }
+    .btn-sm { padding: 6px 10px; font-size: 12px; border-radius: 8px; }
+    .row { display: flex; gap: 8px; align-items: center; }
+    .row > * { flex: 1; }
+    .banner {
+      padding: 10px 12px;
+      border-radius: 10px;
+      font-size: 12.5px;
+      font-weight: 600;
+      line-height: 1.4;
+    }
+    .banner.ok { background: var(--ok-bg); color: var(--ok); }
+    .banner.err { background: var(--err-bg); color: var(--err); }
+    .banner.info { background: var(--accent-soft); color: var(--accent); }
+    .search-grid {
+      display: grid;
+      grid-template-columns: 82px 1fr auto;
+      gap: 6px;
+      align-items: stretch;
+    }
+    .city-input {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 9px 10px;
+      font-size: 13px;
+      color: var(--ink);
+      outline: none;
+      width: 100%;
+    }
+    .city-input:focus { border-color: var(--accent); }
+    .poi-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 240px;
+      overflow-y: auto;
+    }
+    .poi-item {
+      background: var(--bg);
+      border-radius: 10px;
+      padding: 9px 11px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      cursor: pointer;
+      border: 1px solid transparent;
+    }
+    .poi-item:hover { border-color: rgba(37, 99, 235, 0.25); background: #f8fbff; }
+    .poi-text { min-width: 0; flex: 1; }
+    .poi-name {
+      font-size: 13px;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .poi-addr {
+      font-size: 11.5px;
+      color: var(--ink-subtle);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      margin-top: 2px;
+    }
+    .poi-actions { display: flex; gap: 4px; flex-shrink: 0; }
+    .endpoint-box {
+      background: var(--bg);
+      border-radius: var(--radius);
+      padding: 12px 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .ep-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 13px;
+    }
+    .ep-tag {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 3px 7px;
+      border-radius: 6px;
+      flex-shrink: 0;
+    }
+    .ep-tag.start { background: var(--ok-bg); color: var(--ok); }
+    .ep-tag.end { background: var(--err-bg); color: var(--err); }
+    .ep-val {
+      flex: 1;
+      min-width: 0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      color: var(--ink);
+      font-weight: 500;
+    }
+    .ep-val.empty { color: var(--ink-subtle); }
+    .mode-switch { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+    .mode-chip {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--ink-muted);
+      font-size: 12px;
+      font-weight: 600;
+      padding: 7px 10px;
+      border-radius: 9px;
+      cursor: pointer;
+    }
+    .mode-chip.active {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+    .route-summary {
+      background: var(--accent-soft);
+      border-radius: var(--radius);
+      padding: 12px 14px;
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .route-metric { font-size: 20px; font-weight: 700; color: var(--accent); }
+    .route-sub { font-size: 12.5px; color: var(--ink-muted); font-weight: 600; }
+    .steps-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .steps-list li {
+      background: var(--bg);
+      border-radius: 10px;
+      padding: 9px 11px;
+      font-size: 12.5px;
+      line-height: 1.45;
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+      align-items: flex-start;
+    }
+    .step-badge {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 6px;
+      border-radius: 5px;
+      background: var(--warn-bg);
+      color: var(--warn);
+      margin-left: 6px;
+    }
+    .step-dist {
+      color: var(--ink-subtle);
+      font-size: 12px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .preview-card {
+      background: var(--bg);
+      border-radius: var(--radius);
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .preview-card img {
+      width: 100%;
+      border-radius: 10px;
+      display: block;
+      border: 1px solid var(--border);
+    }
+
+    /* Built-in high-DPI interactive tile map */
+    .map-stage {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      background: #e8edf2;
+      overflow: hidden;
+      user-select: none;
+      cursor: grab;
+    }
+    .map-stage.dragging { cursor: grabbing; }
+    .tile-layer {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      pointer-events: none;
+    }
+    .tile-img {
+      position: absolute;
+      width: 256px;
+      height: 256px;
+      pointer-events: none;
+      user-select: none;
+      -webkit-user-drag: none;
+    }
+    .vector-layer {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      z-index: 3;
+    }
+    .marker-layer {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      z-index: 4;
+    }
+    .map-pin {
+      position: absolute;
+      transform: translate(-50%, -100%);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      pointer-events: auto;
+      cursor: pointer;
+    }
+    .pin-label {
+      background: rgba(17, 24, 39, 0.9);
+      color: #fff;
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 3px 8px;
+      border-radius: 999px;
+      white-space: nowrap;
+      max-width: 180px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      margin-bottom: 4px;
+      box-shadow: 0 3px 10px rgba(0, 0, 0, 0.18);
+    }
+    .pin-label.start { background: #15803d; }
+    .pin-label.end { background: #dc2626; }
+    .pin-label.poi { background: #2563eb; }
+    .pin-label.robot { background: #7c3aed; }
+    .pin-dot {
+      width: 14px;
+      height: 14px;
+      border-radius: 50%;
+      border: 3px solid #fff;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
+    }
+    .pin-dot.start { background: #16a34a; }
+    .pin-dot.end { background: #ef4444; }
+    .pin-dot.poi { background: #2563eb; width: 12px; height: 12px; }
+    .pin-dot.robot { background: #7c3aed; }
+
+    .map-hud {
+      position: absolute;
+      top: 16px;
+      left: 16px;
+      z-index: 6;
+      background: rgba(255, 255, 255, 0.95);
+      backdrop-filter: blur(8px);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 7px 14px;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--ink);
+      box-shadow: var(--shadow);
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      pointer-events: none;
+    }
+    .map-hud-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
+    .map-hud-dot.start { background: var(--ok); }
+    .map-hud-dot.end { background: var(--err); }
+
+    .map-controls {
+      position: absolute;
+      top: 16px;
+      right: 16px;
+      z-index: 6;
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+    .layer-toggle {
+      display: flex;
+      background: rgba(255, 255, 255, 0.95);
+      backdrop-filter: blur(8px);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 3px;
+      box-shadow: var(--shadow);
+    }
+    .layer-toggle button {
+      border: 0;
+      background: transparent;
+      color: var(--ink-muted);
+      font-size: 12px;
+      font-weight: 600;
+      padding: 6px 11px;
+      border-radius: 7px;
+      cursor: pointer;
+    }
+    .layer-toggle button.active {
+      background: var(--ink);
+      color: #fff;
+    }
+    .zoom-box {
+      position: absolute;
+      right: 16px;
+      bottom: 24px;
+      z-index: 6;
+      display: flex;
+      flex-direction: column;
+      background: rgba(255, 255, 255, 0.95);
+      backdrop-filter: blur(8px);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+      box-shadow: var(--shadow);
+    }
+    .zoom-box button {
+      width: 36px;
+      height: 36px;
+      border: 0;
+      background: transparent;
+      color: var(--ink);
+      font-size: 18px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .zoom-box button:hover { background: var(--surface-soft); }
+    .zoom-box button + button { border-top: 1px solid var(--border); }
+    .map-zoom-tag {
+      position: absolute;
+      left: 16px;
+      bottom: 16px;
+      z-index: 6;
+      background: rgba(255, 255, 255, 0.88);
+      border-radius: 8px;
+      padding: 4px 9px;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--ink-muted);
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="topbar">
+        <div class="brand-row">
+          <div class="brand"><span class="brand-dot"></span>灵途导航配置台</div>
+          <div class="pills">
+            <span id="pill-map" class="pill ok">底图已就绪</span>
+            <span id="pill-route" class="pill warn">搜店未配置</span>
+          </div>
+        </div>
+        <div class="tabs">
+          <button id="tab-nav" class="tab-btn active" type="button">搜店与导航</button>
+          <button id="tab-setup" class="tab-btn" type="button">密钥设置</button>
+        </div>
+      </div>
+
+      <div id="pane-nav" class="panel-body">
+        <div class="search-grid">
+          <input id="inp-city" class="city-input" type="text" placeholder="城市" value="上海" />
+          <div class="input-wrap">
+            <input id="inp-search" type="text" placeholder="搜店铺、地标、小区，如：瑞幸咖啡" />
+          </div>
+          <button id="btn-search" class="btn btn-dark" type="button">搜索</button>
+        </div>
+        <ul id="poi-list" class="poi-list hidden"></ul>
+
+        <div class="endpoint-box">
+          <div class="ep-row">
+            <span class="ep-tag start">起点</span>
+            <span id="txt-origin" class="ep-val empty">点击地图或搜索选起点</span>
+            <button id="btn-robot-origin" class="btn btn-soft btn-sm hidden" type="button">机器人位置</button>
+          </div>
+          <div class="ep-row">
+            <span class="ep-tag end">终点</span>
+            <span id="txt-dest" class="ep-val empty">点击地图或搜索选终点</span>
+          </div>
+          <div class="mode-switch">
+            <button id="mode-origin" class="mode-chip" type="button">点击地图设起点</button>
+            <button id="mode-dest" class="mode-chip active" type="button">点击地图设终点</button>
+          </div>
+        </div>
+
+        <div class="row">
+          <button id="btn-plan" class="btn btn-primary" type="button">规划路线</button>
+          <button id="btn-preview" class="btn btn-soft" type="button" disabled>俯视路线图</button>
+          <button id="btn-clear" class="btn btn-soft" type="button">清空</button>
+        </div>
+
+        <div id="nav-msg" class="banner hidden" role="status"></div>
+
+        <div id="route-summary" class="route-summary hidden">
+          <span id="sum-dist" class="route-metric"></span>
+          <span id="sum-time" class="route-sub"></span>
+        </div>
+
+        <div id="preview-box" class="preview-card hidden">
+          <div class="step-head">
+            <strong style="font-size:13px;">导航俯视图</strong>
+            <button id="btn-close-preview" class="btn btn-soft btn-sm" type="button">收起</button>
+          </div>
+          <img id="preview-img" alt="导航俯视图" />
+        </div>
+
+        <ol id="steps-list" class="steps-list"></ol>
+      </div>
+
+      <div id="pane-setup" class="panel-body hidden">
+        <div id="step1-card" class="step-card">
+          <div class="step-head">
+            <div class="step-title"><span class="step-num">1</span>搜店与算路 Key</div>
+            <a class="btn btn-soft btn-sm" href="https://console.amap.com/dev/key/app" target="_blank" rel="noopener">打开高德控制台 ↗</a>
+          </div>
+          <p class="step-desc">在高德应用中创建 <b>Web服务</b> Key（IP 白名单留空），即可开启全国店铺检索与步行路线规划：</p>
+          <div class="field">
+            <label for="inp-webkey"><span>Web服务 Key</span><span id="tag-webkey" class="saved-tag"></span></label>
+            <div class="input-wrap">
+              <input id="inp-webkey" type="password" autocomplete="off" placeholder="粘贴 Web服务 Key" />
+              <button class="eye-btn" type="button" data-toggle="inp-webkey">显示</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="step2-card" class="step-card">
+          <div class="step-head">
+            <div class="step-title"><span class="step-num">2</span>可选：JS 矢量地图密钥</div>
+          </div>
+          <p class="step-desc">当前已内置中文高清街道与卫星底图；如需额外配置 <b>Web端(JS API)</b> 密钥可在此保存：</p>
+          <div class="field">
+            <label for="inp-key"><span>地图 Key</span><span id="tag-key" class="saved-tag"></span></label>
+            <div class="input-wrap">
+              <input id="inp-key" type="password" autocomplete="off" placeholder="选填" />
+              <button class="eye-btn" type="button" data-toggle="inp-key">显示</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="inp-scode"><span>安全密钥</span><span id="tag-scode" class="saved-tag"></span></label>
+            <div class="input-wrap">
+              <input id="inp-scode" type="password" autocomplete="off" placeholder="选填" />
+              <button class="eye-btn" type="button" data-toggle="inp-scode">显示</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="row">
+          <button id="btn-save" class="btn btn-primary" type="button">保存并测试</button>
+          <button id="btn-verify" class="btn btn-soft" type="button">仅测试连通</button>
+        </div>
+        <div id="setup-msg" class="banner hidden" role="status"></div>
+      </div>
+    </aside>
+
+    <main id="map-stage" class="map-stage">
+      <div id="tile-layer" class="tile-layer"></div>
+      <div id="label-layer" class="tile-layer"></div>
+      <svg id="vector-layer" class="vector-layer"></svg>
+      <div id="marker-layer" class="marker-layer"></div>
+
+      <div class="map-hud">
+        <span id="hud-dot" class="map-hud-dot end"></span>
+        <span id="hud-text">点击地图设置终点 · 滚轮缩放 · 拖拽移动</span>
+      </div>
+
+      <div class="map-controls">
+        <div class="layer-toggle">
+          <button id="btn-layer-street" class="active" type="button">街道图</button>
+          <button id="btn-layer-sat" type="button">卫星图</button>
+        </div>
+      </div>
+
+      <div class="zoom-box">
+        <button id="btn-zoom-in" type="button" aria-label="放大">+</button>
+        <button id="btn-zoom-out" type="button" aria-label="缩小">−</button>
+      </div>
+      <div id="zoom-tag" class="map-zoom-tag">层级 15</div>
+    </main>
+  </div>
+
+  <script>
+    const TILE_SIZE = 256;
+    const MIN_ZOOM = 4;
+    const MAX_ZOOM = 18;
+
+    // Exact WGS-84 -> GCJ-02 for live robot GNSS markers
+    function wgs84ToGcj02(lng, lat) {
+      if (lng < 72.004 || lng > 137.8347 || lat < 0.8293 || lat > 55.8271) return [lng, lat];
+      const a = 6378245.0, ee = 0.00669342162296594323;
+      const x = lng - 105.0, y = lat - 35.0;
+      let dlat = -100 + 2 * x + 3 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * Math.sqrt(Math.abs(x))
+        + (20 * Math.sin(6 * x * Math.PI) + 20 * Math.sin(2 * x * Math.PI)) * 2 / 3
+        + (20 * Math.sin(y * Math.PI) + 40 * Math.sin(y / 3 * Math.PI)) * 2 / 3
+        + (160 * Math.sin(y / 12 * Math.PI) + 320 * Math.sin(y * Math.PI / 30)) * 2 / 3;
+      let dlng = 300 + x + 2 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * Math.sqrt(Math.abs(x))
+        + (20 * Math.sin(6 * x * Math.PI) + 20 * Math.sin(2 * x * Math.PI)) * 2 / 3
+        + (20 * Math.sin(x * Math.PI) + 40 * Math.sin(x / 3 * Math.PI)) * 2 / 3
+        + (150 * Math.sin(x / 12 * Math.PI) + 300 * Math.sin(x / 30 * Math.PI)) * 2 / 3;
+      const rad = lat * Math.PI / 180;
+      const magic = 1 - ee * Math.sin(rad) ** 2;
+      const sqrtM = Math.sqrt(magic);
+      dlat = (dlat * 180) / ((a * (1 - ee)) / (magic * sqrtM) * Math.PI);
+      dlng = (dlng * 180) / (a / sqrtM * Math.cos(rad) * Math.PI);
+      return [lng + dlng, lat + dlat];
+    }
+
+    const state = {
+      config: null,
+      centerLng: 121.5092, // Default Shanghai Daxue Rd (GCJ-02)
+      centerLat: 31.3025,
+      zoom: 15,
+      layerMode: 'street', // 'street' | 'satellite'
+      pickMode: 'dest',
+      origin: null,
+      dest: null,
+      robot: null,
+      pois: [],
+      route: null,
+      tilePool: new Map(),
+      labelPool: new Map(),
+    };
+
+    const $ = id => document.getElementById(id);
+
+    function showBanner(el, kind, msg) {
+      el.className = `banner ${kind}`;
+      el.textContent = msg;
+    }
+    function hideBanner(el) {
+      el.className = 'banner hidden';
+      el.textContent = '';
+    }
+
+    function switchTab(which) {
+      const isNav = which === 'nav';
+      $('tab-nav').classList.toggle('active', isNav);
+      $('tab-setup').classList.toggle('active', !isNav);
+      $('pane-nav').classList.toggle('hidden', !isNav);
+      $('pane-setup').classList.toggle('hidden', isNav);
+    }
+    $('tab-nav').onclick = () => switchTab('nav');
+    $('tab-setup').onclick = () => switchTab('setup');
+
+    document.querySelectorAll('[data-toggle]').forEach(btn => {
+      btn.onclick = () => {
+        const inp = $(btn.dataset.toggle);
+        const hidden = inp.type === 'password';
+        inp.type = hidden ? 'text' : 'password';
+        btn.textContent = hidden ? '隐藏' : '显示';
+      };
+    });
+
+    function updatePickMode(mode) {
+      state.pickMode = mode;
+      $('mode-origin').classList.toggle('active', mode === 'origin');
+      $('mode-dest').classList.toggle('active', mode === 'dest');
+      $('hud-dot').className = `map-hud-dot ${mode === 'origin' ? 'start' : 'end'}`;
+      $('hud-text').textContent = mode === 'origin'
+        ? '点击地图设置起点 · 滚轮缩放 · 拖拽移动'
+        : '点击地图设置终点 · 滚轮缩放 · 拖拽移动';
+    }
+    $('mode-origin').onclick = () => updatePickMode('origin');
+    $('mode-dest').onclick = () => updatePickMode('dest');
+
+    // Web Mercator projection
+    function lngLatToWorld(lng, lat, zoom) {
+      const scale = TILE_SIZE * Math.pow(2, zoom);
+      const x = ((lng + 180) / 360) * scale;
+      const clampedLat = Math.max(-85.05112878, Math.min(85.05112878, lat));
+      const sin = Math.sin((clampedLat * Math.PI) / 180);
+      const y = (0.5 - Math.log((1 + sin) / (1 - sin)) / (4 * Math.PI)) * scale;
+      return [x, y];
+    }
+
+    function worldToLngLat(x, y, zoom) {
+      const scale = TILE_SIZE * Math.pow(2, zoom);
+      const lng = (x / scale) * 360 - 180;
+      const n = Math.PI - (2 * Math.PI * y) / scale;
+      const lat = (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)));
+      return [lng, lat];
+    }
+
+    function lngLatToScreen(lng, lat) {
+      const stage = $('map-stage');
+      const w = stage.clientWidth, h = stage.clientHeight;
+      const [cx, cy] = lngLatToWorld(state.centerLng, state.centerLat, state.zoom);
+      const [px, py] = lngLatToWorld(lng, lat, state.zoom);
+      return [w / 2 + (px - cx), h / 2 + (py - cy)];
+    }
+
+    function screenToLngLat(sx, sy) {
+      const stage = $('map-stage');
+      const w = stage.clientWidth, h = stage.clientHeight;
+      const [cx, cy] = lngLatToWorld(state.centerLng, state.centerLat, state.zoom);
+      return worldToLngLat(cx + (sx - w / 2), cy + (sy - h / 2), state.zoom);
+    }
+
+    function tileUrl(mode, x, y, z) {
+      const s = ((x + y) & 3) + 1;
+      if (mode === 'street') {
+        return `https://webrd0${s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=2&style=8&x=${x}&y=${y}&z=${z}`;
+      }
+      if (mode === 'satellite') {
+        return `https://webst0${s}.is.autonavi.com/appmaptile?style=6&x=${x}&y=${y}&z=${z}`;
+      }
+      return `https://webst0${s}.is.autonavi.com/appmaptile?style=8&x=${x}&y=${y}&z=${z}`;
+    }
+
+    function syncTileLayer(container, pool, mode) {
+      const stage = $('map-stage');
+      const w = stage.clientWidth, h = stage.clientHeight;
+      if (!w || !h) return;
+      const z = Math.round(state.zoom);
+      const maxIndex = Math.pow(2, z);
+      const [cx, cy] = lngLatToWorld(state.centerLng, state.centerLat, z);
+      const left = cx - w / 2;
+      const top = cy - h / 2;
+      const minTX = Math.floor(left / TILE_SIZE) - 1;
+      const maxTX = Math.floor((left + w) / TILE_SIZE) + 1;
+      const minTY = Math.max(0, Math.floor(top / TILE_SIZE) - 1);
+      const maxTY = Math.min(maxIndex - 1, Math.floor((top + h) / TILE_SIZE) + 1);
+
+      const needed = new Set();
+      for (let tx = minTX; tx <= maxTX; tx++) {
+        const wrappedX = ((tx % maxIndex) + maxIndex) % maxIndex;
+        for (let ty = minTY; ty <= maxTY; ty++) {
+          const key = `${mode}:${z}:${tx}:${ty}`;
+          needed.add(key);
+          let img = pool.get(key);
+          if (!img) {
+            img = document.createElement('img');
+            img.className = 'tile-img';
+            img.decoding = 'async';
+            img.referrerPolicy = 'no-referrer';
+            img.src = tileUrl(mode, wrappedX, ty, z);
+            pool.set(key, img);
+            container.appendChild(img);
+          }
+          img.style.transform = `translate3d(${Math.round(tx * TILE_SIZE - left)}px, ${Math.round(ty * TILE_SIZE - top)}px, 0)`;
+        }
+      }
+      for (const [k, el] of pool.entries()) {
+        if (!needed.has(k)) {
+          el.remove();
+          pool.delete(k);
+        }
+      }
+    }
+
+    function renderMap() {
+      const stage = $('map-stage');
+      const w = stage.clientWidth, h = stage.clientHeight;
+      if (!w || !h) return;
+      $('zoom-tag').textContent = `层级 ${state.zoom}`;
+
+      syncTileLayer($('tile-layer'), state.tilePool, state.layerMode);
+      const labelLayer = $('label-layer');
+      if (state.layerMode === 'satellite') {
+        syncTileLayer(labelLayer, state.labelPool, 'sat-labels');
+      } else {
+        for (const el of state.labelPool.values()) el.remove();
+        state.labelPool.clear();
+      }
+
+      // Vector SVG route polyline
+      const svg = $('vector-layer');
+      svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+      svg.innerHTML = '';
+      if (state.route && state.route.polyline_gcj02 && state.route.polyline_gcj02.length >= 2) {
+        const pts = state.route.polyline_gcj02.map(([lng, lat]) => {
+          const [sx, sy] = lngLatToScreen(lng, lat);
+          return `${sx.toFixed(1)},${sy.toFixed(1)}`;
+        }).join(' ');
+        const halo = document.createElementNS('http://www.w3.org/2000/svg', 'polyline');
+        halo.setAttribute('points', pts);
+        halo.setAttribute('fill', 'none');
+        halo.setAttribute('stroke', 'rgba(255,255,255,0.92)');
+        halo.setAttribute('stroke-width', '10');
+        halo.setAttribute('stroke-linecap', 'round');
+        halo.setAttribute('stroke-linejoin', 'round');
+        svg.appendChild(halo);
+
+        const line = document.createElementNS('http://www.w3.org/2000/svg', 'polyline');
+        line.setAttribute('points', pts);
+        line.setAttribute('fill', 'none');
+        line.setAttribute('stroke', '#2563eb');
+        line.setAttribute('stroke-width', '6');
+        line.setAttribute('stroke-linecap', 'round');
+        line.setAttribute('stroke-linejoin', 'round');
+        svg.appendChild(line);
+      }
+
+      // DOM markers
+      const mLayer = $('marker-layer');
+      mLayer.innerHTML = '';
+      const addPin = (lng, lat, kind, labelText, onClick) => {
+        const [sx, sy] = lngLatToScreen(lng, lat);
+        if (sx < -80 || sy < -80 || sx > w + 80 || sy > h + 80) return;
+        const pin = document.createElement('div');
+        pin.className = 'map-pin';
+        pin.style.left = `${sx.toFixed(1)}px`;
+        pin.style.top = `${sy.toFixed(1)}px`;
+        const lbl = document.createElement('div');
+        lbl.className = `pin-label ${kind}`;
+        lbl.textContent = labelText;
+        const dot = document.createElement('div');
+        dot.className = `pin-dot ${kind}`;
+        pin.append(lbl, dot);
+        if (onClick) {
+          pin.addEventListener('click', ev => { ev.stopPropagation(); onClick(); });
+        }
+        mLayer.appendChild(pin);
+      };
+
+      state.pois.forEach((p, idx) => {
+        const isOrigin = state.origin && Math.abs(state.origin.longitude - p.longitude) < 1e-6 && Math.abs(state.origin.latitude - p.latitude) < 1e-6;
+        const isDest = state.dest && Math.abs(state.dest.longitude - p.longitude) < 1e-6 && Math.abs(state.dest.latitude - p.latitude) < 1e-6;
+        if (isOrigin || isDest) return;
+        addPin(p.longitude, p.latitude, 'poi', `${idx + 1}. ${p.name}`, () => {
+          if (state.pickMode === 'origin') {
+            state.origin = { longitude: p.longitude, latitude: p.latitude, datum: 'GCJ02', name: p.name };
+            updatePickMode('dest');
+          } else {
+            state.dest = { longitude: p.longitude, latitude: p.latitude, datum: 'GCJ02', name: p.name };
+          }
+          renderEndpoints();
+          renderMap();
+          if (state.origin && state.dest) void planRoute();
+        });
+      });
+
+      if (state.robot) {
+        const [rlng, rlat] = state.robot.datum === 'WGS84'
+          ? wgs84ToGcj02(state.robot.longitude, state.robot.latitude)
+          : [state.robot.longitude, state.robot.latitude];
+        addPin(rlng, rlat, 'robot', '机器人');
+      }
+      if (state.origin) {
+        const [olng, olat] = state.origin.datum === 'WGS84'
+          ? wgs84ToGcj02(state.origin.longitude, state.origin.latitude)
+          : [state.origin.longitude, state.origin.latitude];
+        addPin(olng, olat, 'start', `起点 · ${state.origin.name || ''}`.replace(/ · $/, ''));
+      }
+      if (state.dest) {
+        const [dlng, dlat] = state.dest.datum === 'WGS84'
+          ? wgs84ToGcj02(state.dest.longitude, state.dest.latitude)
+          : [state.dest.longitude, state.dest.latitude];
+        addPin(dlng, dlat, 'end', `终点 · ${state.dest.name || ''}`.replace(/ · $/, ''));
+      }
+    }
+
+    function fitPoints(points) {
+      if (!points.length) return;
+      if (points.length === 1) {
+        state.centerLng = points[0][0];
+        state.centerLat = points[0][1];
+        state.zoom = Math.max(state.zoom, 16);
+        renderMap();
+        return;
+      }
+      const stage = $('map-stage');
+      const w = Math.max(240, stage.clientWidth - 140);
+      const h = Math.max(240, stage.clientHeight - 140);
+      let minLng = Infinity, maxLng = -Infinity, minLat = Infinity, maxLat = -Infinity;
+      for (const [lng, lat] of points) {
+        if (lng < minLng) minLng = lng;
+        if (lng > maxLng) maxLng = lng;
+        if (lat < minLat) minLat = lat;
+        if (lat > maxLat) maxLat = lat;
+      }
+      state.centerLng = (minLng + maxLng) / 2;
+      state.centerLat = (minLat + maxLat) / 2;
+      let chosen = MIN_ZOOM;
+      for (let z = MAX_ZOOM; z >= MIN_ZOOM; z--) {
+        const [x0, y0] = lngLatToWorld(minLng, maxLat, z);
+        const [x1, y1] = lngLatToWorld(maxLng, minLat, z);
+        if (Math.abs(x1 - x0) <= w && Math.abs(y1 - y0) <= h) {
+          chosen = z;
+          break;
+        }
+      }
+      state.zoom = chosen;
+      renderMap();
+    }
+
+    // Pan, zoom, and map click interactions
+    (() => {
+      const stage = $('map-stage');
+      let dragging = false;
+      let startX = 0, startY = 0;
+      let startWorldX = 0, startWorldY = 0;
+      let moved = false;
+
+      stage.addEventListener('pointerdown', ev => {
+        if (ev.button !== 0) return;
+        if (ev.target.closest('.map-controls, .zoom-box, .map-pin')) return;
+        dragging = true;
+        moved = false;
+        startX = ev.clientX;
+        startY = ev.clientY;
+        [startWorldX, startWorldY] = lngLatToWorld(state.centerLng, state.centerLat, state.zoom);
+        stage.classList.add('dragging');
+        stage.setPointerCapture(ev.pointerId);
+      });
+
+      stage.addEventListener('pointermove', ev => {
+        if (!dragging) return;
+        const dx = ev.clientX - startX;
+        const dy = ev.clientY - startY;
+        if (Math.hypot(dx, dy) > 4) moved = true;
+        if (!moved) return;
+        const [lng, lat] = worldToLngLat(startWorldX - dx, startWorldY - dy, state.zoom);
+        state.centerLng = lng;
+        state.centerLat = lat;
+        renderMap();
+      });
+
+      const finish = ev => {
+        if (!dragging) return;
+        dragging = false;
+        stage.classList.remove('dragging');
+        if (!moved) {
+          const rect = stage.getBoundingClientRect();
+          const [lng, lat] = screenToLngLat(ev.clientX - rect.left, ev.clientY - rect.top);
+          const pt = { longitude: lng, latitude: lat, datum: 'GCJ02', name: `${lng.toFixed(5)}, ${lat.toFixed(5)}` };
+          if (state.pickMode === 'origin') {
+            state.origin = pt;
+            updatePickMode('dest');
+          } else {
+            state.dest = pt;
+          }
+          renderEndpoints();
+          renderMap();
+          if (state.origin && state.dest) void planRoute();
+        }
+      };
+      stage.addEventListener('pointerup', finish);
+      stage.addEventListener('pointercancel', finish);
+
+      stage.addEventListener('wheel', ev => {
+        ev.preventDefault();
+        const delta = ev.deltaY < 0 ? 1 : -1;
+        const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, state.zoom + delta));
+        if (nextZoom === state.zoom) return;
+        const rect = stage.getBoundingClientRect();
+        const sx = ev.clientX - rect.left;
+        const sy = ev.clientY - rect.top;
+        const [anchorLng, anchorLat] = screenToLngLat(sx, sy);
+        state.zoom = nextZoom;
+        const [ax, ay] = lngLatToWorld(anchorLng, anchorLat, state.zoom);
+        const w = stage.clientWidth, h = stage.clientHeight;
+        const [newLng, newLat] = worldToLngLat(ax - (sx - w / 2), ay - (sy - h / 2), state.zoom);
+        state.centerLng = newLng;
+        state.centerLat = newLat;
+        renderMap();
+      }, { passive: false });
+
+      new ResizeObserver(() => renderMap()).observe(stage);
+    })();
+
+    $('btn-zoom-in').onclick = () => { state.zoom = Math.min(MAX_ZOOM, state.zoom + 1); renderMap(); };
+    $('btn-zoom-out').onclick = () => { state.zoom = Math.max(MIN_ZOOM, state.zoom - 1); renderMap(); };
+    $('btn-layer-street').onclick = () => {
+      state.layerMode = 'street';
+      $('btn-layer-street').classList.add('active');
+      $('btn-layer-sat').classList.remove('active');
+      renderMap();
+    };
+    $('btn-layer-sat').onclick = () => {
+      state.layerMode = 'satellite';
+      $('btn-layer-sat').classList.add('active');
+      $('btn-layer-street').classList.remove('active');
+      renderMap();
+    };
+
+    function renderEndpoints() {
+      const o = state.origin;
+      const d = state.dest;
+      const oEl = $('txt-origin');
+      const dEl = $('txt-dest');
+      if (o) {
+        oEl.textContent = o.name || `${o.longitude.toFixed(5)}, ${o.latitude.toFixed(5)}`;
+        oEl.classList.remove('empty');
+      } else {
+        oEl.textContent = '点击地图或搜索选起点';
+        oEl.classList.add('empty');
+      }
+      if (d) {
+        dEl.textContent = d.name || `${d.longitude.toFixed(5)}, ${d.latitude.toFixed(5)}`;
+        dEl.classList.remove('empty');
+      } else {
+        dEl.textContent = '点击地图或搜索选终点';
+        dEl.classList.add('empty');
+      }
+    }
+
+    function updateStatusPills(cfg) {
+      state.config = cfg;
+      const routeReady = Boolean(cfg.has_web_key);
+      $('pill-map').className = 'pill ok';
+      $('pill-map').textContent = '底图已就绪';
+      $('pill-route').className = `pill ${routeReady ? 'ok' : 'warn'}`;
+      $('pill-route').textContent = routeReady ? '搜店算路已就绪' : '搜店未配置';
+      $('tag-webkey').textContent = cfg.has_web_key ? '已保存' : '';
+      $('tag-key').textContent = cfg.has_key ? '已保存' : '';
+      $('tag-scode').textContent = cfg.has_security_code ? '已保存' : '';
+      $('step1-card').classList.toggle('done', routeReady);
+      $('step2-card').classList.toggle('done', cfg.state === 'configured');
+    }
+
+    async function refreshConfig(autoSwitchTab) {
+      const resp = await fetch('/api/v1/geography/map-config', { cache: 'no-store' });
+      const cfg = await resp.json();
+      updateStatusPills(cfg);
+      if (autoSwitchTab) {
+        switchTab(cfg.has_web_key ? 'nav' : 'setup');
+      }
+    }
+
+    async function verifyWebKey(explicitKey) {
+      const resp = await fetch('/api/v1/geography/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(explicitKey ? { web_key: explicitKey } : {}),
+      });
+      return resp.json();
+    }
+
+    $('btn-save').onclick = async () => {
+      const key = $('inp-key').value.trim();
+      const security_code = $('inp-scode').value.trim();
+      const web_key = $('inp-webkey').value.trim();
+      if (!key && !security_code && !web_key && !(state.config && state.config.has_web_key)) {
+        showBanner($('setup-msg'), 'err', '请先粘贴密钥');
+        return;
+      }
+      $('btn-save').disabled = true;
+      showBanner($('setup-msg'), 'info', '正在保存并测试…');
+      try {
+        const resp = await fetch('/api/v1/geography/map-config', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ key: key || null, security_code: security_code || null, web_key: web_key || null }),
+        });
+        if (!resp.ok) throw new Error('保存失败');
+        const cfg = await resp.json();
+        updateStatusPills(cfg);
+        $('inp-key').value = '';
+        $('inp-scode').value = '';
+        $('inp-webkey').value = '';
+        if (cfg.has_web_key) {
+          const check = await verifyWebKey();
+          if (!check.ok) {
+            showBanner($('setup-msg'), 'err', check.error || '连通测试失败');
+            return;
+          }
+          showBanner($('setup-msg'), 'ok', '已连通，可直接搜店与导航');
+          window.setTimeout(() => switchTab('nav'), 600);
+        } else {
+          showBanner($('setup-msg'), 'ok', '已保存');
+        }
+      } catch (err) {
+        showBanner($('setup-msg'), 'err', err.message || '保存失败');
+      } finally {
+        $('btn-save').disabled = false;
+      }
+    };
+
+    $('btn-verify').onclick = async () => {
+      $('btn-verify').disabled = true;
+      showBanner($('setup-msg'), 'info', '正在测试…');
+      try {
+        const check = await verifyWebKey($('inp-webkey').value.trim() || undefined);
+        if (check.ok) showBanner($('setup-msg'), 'ok', '搜店与算路已连通');
+        else showBanner($('setup-msg'), 'err', check.error || '测试失败');
+      } catch {
+        showBanner($('setup-msg'), 'err', '测试失败');
+      } finally {
+        $('btn-verify').disabled = false;
+      }
+    };
+
+    async function doSearch() {
+      const q = $('inp-search').value.trim();
+      if (!q) return;
+      hideBanner($('nav-msg'));
+      $('btn-search').disabled = true;
+      try {
+        const stage = $('map-stage');
+        const [minLng, maxLat] = screenToLngLat(0, 0);
+        const [maxLng, minLat] = screenToLngLat(stage.clientWidth || 800, stage.clientHeight || 600);
+        const body = {
+          keywords: q,
+          city: $('inp-city').value.trim(),
+          bounds_gcj02: [minLng, minLat, maxLng, maxLat],
+          limit: 8,
+        };
+        if (state.origin) body.location = { longitude: state.origin.longitude, latitude: state.origin.latitude };
+        const resp = await fetch('/api/v1/geography/poi-search', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        const data = await resp.json();
+        if (!data.ok) {
+          showBanner($('nav-msg'), 'err', data.error || '搜索失败');
+          return;
+        }
+        state.pois = data.pois || [];
+        const list = $('poi-list');
+        list.innerHTML = '';
+        if (!state.pois.length) {
+          list.classList.add('hidden');
+          showBanner($('nav-msg'), 'info', '未找到匹配地点');
+          renderMap();
+          return;
+        }
+        state.pois.forEach((p, idx) => {
+          const li = document.createElement('li');
+          li.className = 'poi-item';
+          li.innerHTML = `
+            <div class="poi-text">
+              <div class="poi-name"></div>
+              <div class="poi-addr"></div>
+            </div>
+            <div class="poi-actions">
+              <button class="btn btn-soft btn-sm" type="button">设起点</button>
+              <button class="btn btn-primary btn-sm" type="button">设终点</button>
+            </div>`;
+          li.querySelector('.poi-name').textContent = `${idx + 1}. ${p.name}`;
+          li.querySelector('.poi-addr').textContent = p.address || `${p.cityname} ${p.adname}`.trim();
+          li.onclick = () => {
+            state.centerLng = p.longitude;
+            state.centerLat = p.latitude;
+            state.zoom = Math.max(state.zoom, 16);
+            renderMap();
+          };
+          const [bStart, bEnd] = li.querySelectorAll('button');
+          bStart.onclick = ev => {
+            ev.stopPropagation();
+            state.origin = { longitude: p.longitude, latitude: p.latitude, datum: 'GCJ02', name: p.name };
+            renderEndpoints();
+            state.centerLng = p.longitude;
+            state.centerLat = p.latitude;
+            renderMap();
+            if (state.origin && state.dest) void planRoute();
+          };
+          bEnd.onclick = ev => {
+            ev.stopPropagation();
+            state.dest = { longitude: p.longitude, latitude: p.latitude, datum: 'GCJ02', name: p.name };
+            renderEndpoints();
+            state.centerLng = p.longitude;
+            state.centerLat = p.latitude;
+            renderMap();
+            if (state.origin && state.dest) void planRoute();
+          };
+          list.appendChild(li);
+        });
+        list.classList.remove('hidden');
+        fitPoints(state.pois.map(p => [p.longitude, p.latitude]));
+      } finally {
+        $('btn-search').disabled = false;
+      }
+    }
+    $('btn-search').onclick = () => void doSearch();
+    $('inp-search').onkeydown = ev => { if (ev.key === 'Enter') void doSearch(); };
+
+    async function planRoute() {
+      if (!state.dest) { showBanner($('nav-msg'), 'err', '请先设置终点'); return; }
+      if (!state.origin && !state.robot) { showBanner($('nav-msg'), 'err', '请先设置起点'); return; }
+      hideBanner($('nav-msg'));
+      $('btn-plan').disabled = true;
+      try {
+        const payload = {
+          destination: { longitude: state.dest.longitude, latitude: state.dest.latitude, datum: state.dest.datum || 'GCJ02' },
+        };
+        if (state.origin) {
+          payload.origin = { longitude: state.origin.longitude, latitude: state.origin.latitude, datum: state.origin.datum || 'GCJ02' };
+        }
+        const resp = await fetch('/api/v1/geography/route', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = await resp.json();
+        if (!data.ok || !data.polyline_gcj02?.length) {
+          showBanner($('nav-msg'), 'err', data.error || '路线规划失败');
+          return;
+        }
+        state.route = data;
+        const dist = Math.round(data.distance_m || 0);
+        const mins = Math.max(1, Math.round((data.duration_s || 0) / 60));
+        $('sum-dist').textContent = dist >= 1000 ? `${(dist / 1000).toFixed(2)} km` : `${dist} m`;
+        $('sum-time').textContent = `约 ${mins} 分钟 · ${(data.steps || []).length} 段`;
+        $('route-summary').classList.remove('hidden');
+        $('btn-preview').disabled = false;
+
+        const ol = $('steps-list');
+        ol.innerHTML = '';
+        (data.steps || []).forEach(st => {
+          const li = document.createElement('li');
+          const left = document.createElement('span');
+          left.textContent = st.instruction || st.road_name || '沿路前行';
+          if (st.walk_type && st.walk_type !== '0') {
+            const b = document.createElement('span');
+            b.className = 'step-badge';
+            b.textContent = st.walk_type === '1' ? '人行横道' : st.walk_type === '3' ? '地下通道' : st.walk_type === '4' ? '过街天桥' : '特殊路段';
+            left.appendChild(b);
+          }
+          const right = document.createElement('span');
+          right.className = 'step-dist';
+          right.textContent = `${Math.round(st.distance_m || 0)} m`;
+          li.append(left, right);
+          ol.appendChild(li);
+        });
+        fitPoints(data.polyline_gcj02);
+      } finally {
+        $('btn-plan').disabled = false;
+      }
+    }
+    $('btn-plan').onclick = () => void planRoute();
+
+    $('btn-preview').onclick = async () => {
+      if (!state.route) return;
+      $('btn-preview').disabled = true;
+      try {
+        const resp = await fetch('/api/v1/geography/route-preview', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ route: state.route, dest_name: state.dest?.name || '终点' }),
+        });
+        const data = await resp.json();
+        if (data.ok && data.image_data_url) {
+          $('preview-img').src = data.image_data_url;
+          $('preview-box').classList.remove('hidden');
+        } else {
+          showBanner($('nav-msg'), 'err', '俯视图生成失败');
+        }
+      } finally {
+        $('btn-preview').disabled = false;
+      }
+    };
+    $('btn-close-preview').onclick = () => $('preview-box').classList.add('hidden');
+
+    $('btn-clear').onclick = () => {
+      state.origin = null;
+      state.dest = null;
+      state.route = null;
+      state.pois = [];
+      $('poi-list').innerHTML = '';
+      $('poi-list').classList.add('hidden');
+      renderEndpoints();
+      $('route-summary').classList.add('hidden');
+      $('preview-box').classList.add('hidden');
+      $('steps-list').innerHTML = '';
+      $('btn-preview').disabled = true;
+      hideBanner($('nav-msg'));
+      renderMap();
+    };
+
+    $('btn-robot-origin').onclick = () => {
+      if (!state.robot) return;
+      state.origin = { ...state.robot, name: '机器人当前位置' };
+      renderEndpoints();
+      const [rlng, rlat] = wgs84ToGcj02(state.robot.longitude, state.robot.latitude);
+      fitPoints([[rlng, rlat]]);
+      if (state.dest) void planRoute();
+    };
+
+    async function pollRobotLocation() {
+      try {
+        const resp = await fetch('/api/v1/geography/location', { cache: 'no-store' });
+        const data = await resp.json();
+        if (data.state === 'ready' && data.location) {
+          state.robot = {
+            longitude: Number(data.location.longitude),
+            latitude: Number(data.location.latitude),
+            datum: 'WGS84',
+          };
+          $('btn-robot-origin').classList.remove('hidden');
+          renderMap();
+        }
+      } catch {}
+    }
+
+    renderEndpoints();
+    renderMap();
+    void refreshConfig(true);
+    void pollRobotLocation();
+  </script>
+</body>
+</html>

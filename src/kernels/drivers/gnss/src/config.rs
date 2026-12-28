@@ -2,12 +2,15 @@
 
 use lingtu_zenoh_bus::generated::topics;
 
+use crate::ntrip::NtripConfig;
 use crate::state::Origin;
 
 pub const USAGE: &str = "\
 usage: lingtu_gnss_dds [--device DEV] [--baud N]
                        [--domain-id N] [--frame-id FRAME]
-                       [--fix-topic TOPIC] [--status-topic TOPIC]
+                       [--fix-topic TOPIC] [--heading-topic TOPIC] [--status-topic TOPIC]
+                       [--baseline-yaw-offset-deg DEG] [--time-offset-s SEC] [--init-um982 0|1]
+                       [--ntrip-host HOST --ntrip-port PORT --ntrip-mount MOUNT]
                        [--publish-odom 0|1 --origin-lat LAT --origin-lon LON]";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -20,10 +23,15 @@ pub struct Config {
     pub map_frame_id: String,
     pub status_file: String,
     pub fix_topic: String,
+    pub heading_topic: String,
     pub status_topic: String,
     pub odom_topic: String,
     pub origin: Option<Origin>,
     pub publish_odom: bool,
+    pub baseline_yaw_offset_deg: f64,
+    pub time_offset_s: f64,
+    pub init_um982: bool,
+    pub ntrip: NtripConfig,
     pub max_samples: u64,
 }
 
@@ -38,10 +46,15 @@ impl Default for Config {
             map_frame_id: "map".to_owned(),
             status_file: "/dev/shm/lingtu/gnss_status.json".to_owned(),
             fix_topic: topics::GNSS_FIX.wire_key.to_owned(),
+            heading_topic: topics::GNSS_HEADING.wire_key.to_owned(),
             status_topic: topics::GNSS_STATUS.wire_key.to_owned(),
             odom_topic: topics::GNSS_ODOM.wire_key.to_owned(),
             origin: None,
             publish_odom: false,
+            baseline_yaw_offset_deg: 0.0,
+            time_offset_s: 0.0,
+            init_um982: false,
+            ntrip: NtripConfig::default(),
             max_samples: 0,
         }
     }
@@ -114,6 +127,9 @@ where
     if let Some(v) = env_non_empty(&get_env, "LINGTU_GNSS_FIX_TOPIC") {
         cfg.fix_topic = v;
     }
+    if let Some(v) = env_non_empty(&get_env, "LINGTU_GNSS_HEADING_TOPIC") {
+        cfg.heading_topic = v;
+    }
     if let Some(v) = env_non_empty(&get_env, "LINGTU_GNSS_STATUS_TOPIC") {
         cfg.status_topic = v;
     }
@@ -122,6 +138,35 @@ where
     }
     if let Some(v) = env_non_empty(&get_env, "LINGTU_GNSS_PUBLISH_ODOM") {
         cfg.publish_odom = parse_bool(&v);
+    }
+    if let Some(v) = env_f64(&get_env, "LINGTU_GNSS_BASELINE_YAW_OFFSET_DEG")? {
+        cfg.baseline_yaw_offset_deg = v;
+    }
+    if let Some(v) = env_f64(&get_env, "LINGTU_GNSS_TIME_OFFSET_S")? {
+        cfg.time_offset_s = v;
+    }
+    if let Some(v) = env_non_empty(&get_env, "LINGTU_GNSS_INIT_UM982") {
+        cfg.init_um982 = parse_bool(&v);
+    }
+    if let Some(v) = env_non_empty(&get_env, "LINGTU_NTRIP_HOST") {
+        cfg.ntrip.host = v;
+    }
+    let ntrip_port = env_i32(&get_env, "LINGTU_NTRIP_PORT", i32::from(cfg.ntrip.port))?;
+    if !(1..=65535).contains(&ntrip_port) {
+        return Err(format!("invalid LINGTU_NTRIP_PORT: {ntrip_port}"));
+    }
+    cfg.ntrip.port = ntrip_port as u16;
+    if let Some(v) = env_non_empty(&get_env, "LINGTU_NTRIP_MOUNTPOINT") {
+        cfg.ntrip.mountpoint = v;
+    }
+    if let Some(v) = env_non_empty(&get_env, "LINGTU_NTRIP_USER") {
+        cfg.ntrip.username = v;
+    }
+    if let Some(v) = env_non_empty(&get_env, "LINGTU_NTRIP_PASSWORD") {
+        cfg.ntrip.password = v;
+    }
+    if let Some(v) = env_f64(&get_env, "LINGTU_NTRIP_GGA_INTERVAL_S")? {
+        cfg.ntrip.gga_interval_s = v;
     }
     let mut origin_lat = env_f64(&get_env, "LINGTU_GNSS_ORIGIN_LAT")?;
     let mut origin_lon = env_f64(&get_env, "LINGTU_GNSS_ORIGIN_LON")?;
@@ -162,8 +207,35 @@ where
             "--map-frame-id" => cfg.map_frame_id = next(&mut i, arg)?,
             "--status-file" => cfg.status_file = next(&mut i, arg)?,
             "--fix-topic" => cfg.fix_topic = next(&mut i, arg)?,
+            "--heading-topic" => cfg.heading_topic = next(&mut i, arg)?,
             "--status-topic" => cfg.status_topic = next(&mut i, arg)?,
             "--odom-topic" => cfg.odom_topic = next(&mut i, arg)?,
+            "--baseline-yaw-offset-deg" => {
+                let raw = next(&mut i, arg)?;
+                cfg.baseline_yaw_offset_deg = raw
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid value for {arg}: {raw}"))?;
+            }
+            "--time-offset-s" => {
+                let raw = next(&mut i, arg)?;
+                cfg.time_offset_s = raw
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid value for {arg}: {raw}"))?;
+            }
+            "--init-um982" => {
+                let raw = next(&mut i, arg)?;
+                cfg.init_um982 = parse_bool(&raw);
+            }
+            "--ntrip-host" => cfg.ntrip.host = next(&mut i, arg)?,
+            "--ntrip-port" => {
+                let raw = next(&mut i, arg)?;
+                cfg.ntrip.port = raw
+                    .parse::<u16>()
+                    .map_err(|_| format!("invalid value for {arg}: {raw}"))?;
+            }
+            "--ntrip-mount" => cfg.ntrip.mountpoint = next(&mut i, arg)?,
+            "--ntrip-user" => cfg.ntrip.username = next(&mut i, arg)?,
+            "--ntrip-password" => cfg.ntrip.password = next(&mut i, arg)?,
             "--origin-lat" => {
                 let raw = next(&mut i, arg)?;
                 let val = raw

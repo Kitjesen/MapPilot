@@ -9,6 +9,7 @@ interface MapInstance {
 export interface AMapAPI {
   Map: new (element: HTMLElement, options: { zoom: number; viewMode: '2D' }) => MapInstance
   Marker: new (options: { position: LngLat; title: string; label: { content: string; direction: 'top' } }) => unknown
+  Polyline?: new (options: { path: LngLat[]; strokeColor: string; strokeWeight: number; strokeOpacity?: number }) => unknown
   convertFrom(points: LngLat[], source: 'gps', callback: (status: string, result: {
     locations?: { getLng(): number; getLat(): number }[]
   }) => void): void

@@ -277,6 +277,9 @@ pub struct ScaleAwareVoxelizer {
     cfg: LtSlamScaleVoxelConfig,
     initial_leaf: f64,
     leaf_size: f64,
+    min_leaf: f64,
+    max_leaf: f64,
+    last_scale_indicator: f64,
     median_window: VecDeque<f64>,
     previous_error: f64,
     previous_scan_time: f64,
@@ -305,6 +308,9 @@ impl ScaleAwareVoxelizer {
             cfg,
             initial_leaf,
             leaf_size: initial_leaf,
+            min_leaf: MIN_LEAF_SIZE,
+            max_leaf: MAX_LEAF_SIZE,
+            last_scale_indicator: 0.0,
             median_window: VecDeque::with_capacity(cfg.window_size.max(1) as usize + 1),
             previous_error: 0.0,
             previous_scan_time: 0.0,
@@ -320,11 +326,27 @@ impl ScaleAwareVoxelizer {
     }
 
     pub fn reset(&mut self) {
-        self.leaf_size = self.initial_leaf;
+        self.leaf_size = self.initial_leaf.clamp(self.min_leaf, self.max_leaf);
+        self.last_scale_indicator = 0.0;
         self.median_window.clear();
         self.previous_error = 0.0;
         self.previous_scan_time = 0.0;
         self.have_previous_scan = false;
+    }
+
+    pub fn set_leaf_bounds(&mut self, min_leaf: f64, max_leaf: f64) {
+        if !min_leaf.is_finite() || !max_leaf.is_finite() {
+            return;
+        }
+        let lo = min_leaf.clamp(MIN_LEAF_SIZE, MAX_LEAF_SIZE);
+        let hi = max_leaf.clamp(lo, MAX_LEAF_SIZE);
+        self.min_leaf = lo;
+        self.max_leaf = hi;
+        self.leaf_size = self.leaf_size.clamp(lo, hi);
+    }
+
+    pub fn last_scale_indicator(&self) -> f64 {
+        self.last_scale_indicator
     }
 
     pub fn configure(&mut self, cfg: LtSlamScaleVoxelConfig) -> bool {
@@ -396,7 +418,8 @@ impl ScaleAwareVoxelizer {
                 * (scale * ratio(error_rate, setpoint * self.cfg.error_rate_sensitivity / dt))
                     .sqrt();
         self.leaf_size = (self.leaf_size + p_gain * tracking_error + d_gain * error_rate)
-            .clamp(MIN_LEAF_SIZE, MAX_LEAF_SIZE);
+            .clamp(self.min_leaf, self.max_leaf);
+        self.last_scale_indicator = scale_indicator;
         self.previous_error = tracking_error;
         (scale_indicator, setpoint, tracking_error)
     }

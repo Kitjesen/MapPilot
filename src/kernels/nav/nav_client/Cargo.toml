@@ -1,7 +1,7 @@
 [package]
 name = "lingtu_nav_client"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 description = "Pure-Rust Zenoh navigation client and C ABI shared libraries"
 license = "Apache-2.0"
 
@@ -14,7 +14,7 @@ crate-type = ["rlib", "cdylib"]
 lingtu_zenoh_bus = { path = "../../transport/zenoh_bus" }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc.workspace = true
 
 [lints.clippy]
 field_reassign_with_default = "allow"

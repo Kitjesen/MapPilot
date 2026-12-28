@@ -15,12 +15,14 @@ from __future__ import annotations
 import json
 import math
 import os
+import sys
 import urllib.parse
 import urllib.request
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
 from itertools import pairwise
+from pathlib import Path
 from typing import Any
 
 _EARTH_A = 6_378_245.0
@@ -275,6 +277,25 @@ class AmapAPIError(RuntimeError):
     """Raised when an Amap-compatible REST call fails or returns non-OK status."""
 
 
+def _read_amap_web_key_from_disk() -> str:
+    """Fallback lookup for ``web_key`` saved in local ``amap.json``."""
+    override = os.environ.get("LINGTU_AMAP_CONFIG", "").strip()
+    if override:
+        path = Path(override).expanduser()
+    elif sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA", "").strip()
+        path = (Path(base) if base else Path.home()) / "LingTu" / "amap.json"
+    else:
+        path = Path("/etc/lingtu/amap.json")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return ""
+    if isinstance(data, dict) and isinstance(data.get("web_key"), str):
+        return data["web_key"].strip()
+    return ""
+
+
 class AmapRouteClient:
     """Drop-in Amap Web Service v5/v3 HTTP client (real Amap or local sim mirror)."""
 
@@ -288,7 +309,15 @@ class AmapRouteClient:
     ) -> None:
         raw_url = base_url or os.environ.get("AMAP_BASE_URL") or "https://restapi.amap.com"
         self.base_url = raw_url.strip().rstrip("/")
-        self.api_key = api_key if api_key is not None else os.environ.get("AMAP_API_KEY", "")
+        self.api_key = (
+            api_key
+            if api_key is not None
+            else (
+                os.environ.get("AMAP_WEB_KEY", "").strip()
+                or os.environ.get("AMAP_API_KEY", "").strip()
+                or _read_amap_web_key_from_disk()
+            )
+        )
         self.georef = georef
         self.timeout_s = max(0.5, float(timeout_s))
 

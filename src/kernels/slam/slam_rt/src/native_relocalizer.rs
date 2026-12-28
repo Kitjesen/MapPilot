@@ -1581,6 +1581,23 @@ impl NativeRelocalizer {
         odom_body: &Pose3d,
         guess_map_body: &Pose3d,
     ) -> RelocalizeOutcome {
+        self.local_bbs3d_relocalize_bounded(
+            scan_body,
+            odom_body,
+            guess_map_body,
+            LOCAL_RECOVERY_HALF_XY_M,
+        )
+    }
+
+    /// Bounded `+- [half_xy_m, half_xy_m, 2] m` local BBS3D + ambiguity-checked 6-DoF ICP
+    /// recovery around `guess_map_body` (used by local recovery and GNSS-seeded localization).
+    pub fn local_bbs3d_relocalize_bounded(
+        &mut self,
+        scan_body: &[ChunkPoint],
+        odom_body: &Pose3d,
+        guess_map_body: &Pose3d,
+        half_xy_m: f64,
+    ) -> RelocalizeOutcome {
         if !self.has_map() {
             return RelocalizeOutcome {
                 engine: "local_bbs3d_gicp".to_owned(),
@@ -1602,18 +1619,23 @@ impl NativeRelocalizer {
                 ..RelocalizeOutcome::default()
             };
         }
+        let half_xy = if half_xy_m.is_finite() {
+            half_xy_m.clamp(4.0, 28.0)
+        } else {
+            LOCAL_RECOVERY_HALF_XY_M
+        };
         let odom_lt = pose_to_lt(odom_body);
         let filtered = filter_scan_by_range(scan_body, self.cfg.scan_max_range_m);
         let icp_scan = filtered.as_deref().unwrap_or(scan_body);
         let (z_min, z_max) = self.local_recovery_z_bounds(guess_map_body.z);
         let local_min = [
-            guess_map_body.x - LOCAL_RECOVERY_HALF_XY_M,
-            guess_map_body.y - LOCAL_RECOVERY_HALF_XY_M,
+            guess_map_body.x - half_xy,
+            guess_map_body.y - half_xy,
             z_min,
         ];
         let local_max = [
-            guess_map_body.x + LOCAL_RECOVERY_HALF_XY_M,
-            guess_map_body.y + LOCAL_RECOVERY_HALF_XY_M,
+            guess_map_body.x + half_xy,
+            guess_map_body.y + half_xy,
             z_max,
         ];
         let body_to_level = body_to_gravity_frame(&odom_lt);

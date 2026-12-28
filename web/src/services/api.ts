@@ -2009,3 +2009,109 @@ export async function clearRuntimeLogs(): Promise<{ ok: boolean; ts: number }> {
 export function runtimeLogsExportUrl(): string {
   return '/api/v1/logs/export'
 }
+
+export interface GeographicRouteStep {
+  instruction: string
+  road_name: string
+  distance_m: number
+  duration_s: number
+  walk_type: string
+}
+
+export interface GeographicRouteResponse {
+  ok: boolean
+  distance_m?: number
+  duration_s?: number
+  origin_gcj02?: [number, number]
+  destination_gcj02?: [number, number]
+  polyline_gcj02?: [number, number][]
+  steps?: GeographicRouteStep[]
+  error?: string
+}
+
+export async function planGeographicRoute(params: {
+  origin?: { longitude: number; latitude: number; datum: string }
+  destination: { longitude: number; latitude: number; datum: string }
+}): Promise<GeographicRouteResponse> {
+  return postJson<GeographicRouteResponse>('/api/v1/geography/route', params)
+}
+
+export interface AMapConfigState {
+  state: string
+  key: string | null
+  has_key?: boolean
+  has_security_code?: boolean
+  has_web_key?: boolean
+  service_host: string
+}
+
+export async function saveAMapConfig(params: {
+  key?: string | null
+  security_code?: string | null
+  web_key?: string | null
+}): Promise<AMapConfigState> {
+  return readJsonResponse<AMapConfigState>(
+    await dashboardFetch('/api/v1/geography/map-config', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    }),
+  )
+}
+
+export async function verifyAMapWebKey(webKey?: string): Promise<{ ok: boolean; error?: string }> {
+  return postJson<{ ok: boolean; error?: string }>(
+    '/api/v1/geography/verify',
+    webKey ? { web_key: webKey } : {},
+  )
+}
+
+export interface GeographicPoiItem {
+  poi_id: string
+  name: string
+  address: string
+  cityname: string
+  adname: string
+  longitude: number
+  latitude: number
+  datum: string
+}
+
+export interface GeographicPoiSearchResponse {
+  ok: boolean
+  source?: string
+  pois: GeographicPoiItem[]
+  error?: string
+}
+
+export async function searchGeographicPois(params: {
+  keywords: string
+  city?: string
+  location?: { longitude: number; latitude: number }
+  bounds_gcj02?: [number, number, number, number]
+  limit?: number
+}): Promise<GeographicPoiSearchResponse> {
+  return postJson<GeographicPoiSearchResponse>('/api/v1/geography/poi-search', params)
+}
+
+export interface OpenXNavStatusResponse {
+  running: boolean
+  run_id: string | null
+  last_event: Record<string, unknown> | null
+}
+
+export async function startOpenXNav(params: {
+  instruction?: string
+  destination?: { name?: string; longitude: number; latitude: number; datum: string }
+  polyline_gcj02?: [number, number][]
+}): Promise<Record<string, unknown>> {
+  return postJson<Record<string, unknown>>('/api/v1/openxnav/start', params)
+}
+
+export async function stopOpenXNav(): Promise<Record<string, unknown>> {
+  return postJson<Record<string, unknown>>('/api/v1/openxnav/stop')
+}
+
+export async function fetchOpenXNavStatus(): Promise<OpenXNavStatusResponse> {
+  return fetchJson<OpenXNavStatusResponse>('/api/v1/openxnav/status')
+}

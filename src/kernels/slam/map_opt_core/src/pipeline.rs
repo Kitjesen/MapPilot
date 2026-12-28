@@ -23,9 +23,19 @@ use crate::loop_icp::{
 use crate::map::{
     check, json_escape, path_is_within, read_patch_bundle_manifest, MapArtifacts, MapResult,
 };
+use crate::georef::{
+    read_georef_json, read_gnss_priors_txt, write_georef_json, GnssKeyframePrior, MapGeoRef,
+    GEOREF_FILENAME, GNSS_PRIORS_FILENAME,
+};
+use crate::gnss_adaptive::{
+    adapt_gnss_priors_by_lio_consistency, GnssAdaptiveConfig, GnssAdaptiveReport,
+};
+use crate::lidar_ba::{run_lidar_ba, LidarBaConfig};
 use crate::pgo::{
-    connected_pose_indices, solve_6dof_gravity_pgo, solve_gravity_pgo, valid_information_upper,
-    LtMapOptEdge, LtMapOptGravityPrior, LtMapOptPgoConfig, LtMapOptPgoReport, LT_MAP_OPT_KERNEL_L2,
+    connected_pose_indices, solve_6dof_gravity_pgo, solve_6dof_gravity_pgo_with_gnss_alignment,
+    solve_gravity_pgo, solve_gravity_pgo_with_gnss_alignment, valid_information_upper,
+    LtMapOptEdge,
+    LtMapOptGravityPrior, LtMapOptPgoConfig, LtMapOptPgoReport, LT_MAP_OPT_KERNEL_L2,
     LT_MAP_OPT_PGO_GRAVITY_INCONSISTENT, LT_MAP_OPT_PGO_INVALID_GRAVITY_REF, LT_MAP_OPT_PGO_OK,
     LT_MAP_OPT_PGO_QUALITY_FAILED, LT_MAP_OPT_SOLVER_SPARSE_CHOLESKY,
 };
@@ -42,6 +52,11 @@ pub struct OptimizeOptions {
     pub geometric_constraints: Vec<LtMapOptEdge>,
     pub gravity_reference: Vec<Keyframe>,
     pub max_gravity_error_rad: f64,
+    pub gnss_priors: Vec<GnssKeyframePrior>,
+    pub georef: Option<MapGeoRef>,
+    pub gnss_cauchy_delta: f64,
+    pub enable_lidar_ba: bool,
+    pub lidar_ba: LidarBaConfig,
 }
 
 impl Default for OptimizeOptions {
@@ -52,6 +67,11 @@ impl Default for OptimizeOptions {
             geometric_constraints: Vec::new(),
             gravity_reference: Vec::new(),
             max_gravity_error_rad: 0.03,
+            gnss_priors: Vec::new(),
+            georef: None,
+            gnss_cauchy_delta: 2.5,
+            enable_lidar_ba: false,
+            lidar_ba: LidarBaConfig::default(),
         }
     }
 }
@@ -63,6 +83,8 @@ pub struct GraphSolution {
     pub message: String,
     pub keyframes: Vec<Keyframe>,
     pub report: LtMapOptPgoReport,
+    pub georef: Option<MapGeoRef>,
+    pub gnss_adaptive_report: Option<GnssAdaptiveReport>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -129,6 +151,60 @@ where
         slots[i] = Some(val);
     }
     slots.into_iter().map(|v| v.unwrap()).collect()
+}
+
+/// Unlock 6-DoF soft-gravity leveling only when GNSS spans a broad baseline (`>= 40 m`)
+/// without deep GPS-denied cantilevers extending far outside the GNSS bounding box
+/// (`max_outside <= 0.35 * gnss_diag`). When GNSS covers only a small outdoor entry yard
+/// before a deep indoor hall, stay in 4-DoF gravity-locked PGO to avoid lever-arm tilt
+/// amplification into the blind interior.
+fn gnss_supports_6dof_leveling(
+    poses: &[LtMapOptPose],
+    priors: &[GnssKeyframePrior],
+) -> bool {
+    if priors.len() < 10 || poses.len() < 10 {
+        return false;
+    }
+    let mut g_min_x = f64::INFINITY;
+    let mut g_max_x = f64::NEG_INFINITY;
+    let mut g_min_y = f64::INFINITY;
+    let mut g_max_y = f64::NEG_INFINITY;
+    let mut valid = 0usize;
+    for gp in priors {
+        if let Some(p) = poses.get(gp.node_index) {
+            g_min_x = g_min_x.min(p.x);
+            g_max_x = g_max_x.max(p.x);
+            g_min_y = g_min_y.min(p.y);
+            g_max_y = g_max_y.max(p.y);
+            valid += 1;
+        }
+    }
+    if valid < 10 {
+        return false;
+    }
+    let gnss_diag = (g_max_x - g_min_x).hypot(g_max_y - g_min_y);
+    if gnss_diag < 40.0 {
+        return false;
+    }
+    let mut max_outside = 0.0_f64;
+    for p in poses {
+        let ox = if p.x < g_min_x {
+            g_min_x - p.x
+        } else if p.x > g_max_x {
+            p.x - g_max_x
+        } else {
+            0.0
+        };
+        let oy = if p.y < g_min_y {
+            g_min_y - p.y
+        } else if p.y > g_max_y {
+            p.y - g_max_y
+        } else {
+            0.0
+        };
+        max_outside = max_outside.max(ox.hypot(oy));
+    }
+    max_outside <= 0.35 * gnss_diag
 }
 
 // ============================================================================
@@ -212,11 +288,17 @@ pub fn optimize_graph(keyframes: &[Keyframe], options: &OptimizeOptions) -> Grap
     let edges: Vec<LtMapOptEdge> = options
         .geometric_constraints
         .iter()
-        .map(|c| LtMapOptEdge {
-            robust_kernel: LT_MAP_OPT_KERNEL_L2,
-            _pad: 0,
-            robust_delta: 0.0,
-            ..*c
+        .map(|c| {
+            if c.robust_kernel != LT_MAP_OPT_KERNEL_L2 && c.robust_delta > 0.0 && c.robust_delta.is_finite() {
+                *c
+            } else {
+                LtMapOptEdge {
+                    robust_kernel: LT_MAP_OPT_KERNEL_L2,
+                    _pad: 0,
+                    robust_delta: 0.0,
+                    ..*c
+                }
+            }
         })
         .collect();
     let cfg = LtMapOptPgoConfig {
@@ -234,8 +316,48 @@ pub fn optimize_graph(keyframes: &[Keyframe], options: &OptimizeOptions) -> Grap
         pcg_tolerance: 1e-10,
     };
 
-    let (solved, report) = solve_gravity_pgo(&init_poses, &ref_poses, &edges, &cfg);
+    let (adapted_gnss, gnss_adapt_report) = if !options.gnss_priors.is_empty() {
+        let (priors, rep) = adapt_gnss_priors_by_lio_consistency(
+            &init_poses,
+            &options.gnss_priors,
+            &GnssAdaptiveConfig::default(),
+        );
+        (priors, Some(rep))
+    } else {
+        (Vec::new(), None)
+    };
+    result.gnss_adaptive_report = gnss_adapt_report;
+
+    let (solved, refined_georef, report) = if gnss_supports_6dof_leveling(&init_poses, &adapted_gnss) {
+        let base_georef = options.georef.clone().unwrap_or_default();
+        let (s, g, r) = solve_6dof_gravity_pgo_with_gnss_alignment(
+            &init_poses,
+            &ref_poses,
+            &edges,
+            &adapted_gnss,
+            base_georef,
+            options.gnss_cauchy_delta,
+            &cfg,
+        );
+        (s, Some(g), r)
+    } else if !adapted_gnss.is_empty() {
+        let base_georef = options.georef.clone().unwrap_or_default();
+        let (s, g, r) = solve_gravity_pgo_with_gnss_alignment(
+            &init_poses,
+            &ref_poses,
+            &edges,
+            &adapted_gnss,
+            base_georef,
+            options.gnss_cauchy_delta,
+            &cfg,
+        );
+        (s, Some(g), r)
+    } else {
+        let (s, r) = solve_gravity_pgo(&init_poses, &ref_poses, &edges, &cfg);
+        (s, options.georef.clone(), r)
+    };
     result.report = report;
+    result.georef = refined_georef;
     match report.status {
         LT_MAP_OPT_PGO_OK => {}
         LT_MAP_OPT_PGO_GRAVITY_INCONSISTENT => {
@@ -439,6 +561,22 @@ pub fn optimize_map(map: &MapArtifacts, options: &OptimizeOptions) -> MapResult 
         }
 
         let mut measured_options = options.clone();
+        if measured_options.gnss_priors.is_empty() {
+            let priors_path = map.map_dir.join(GNSS_PRIORS_FILENAME);
+            if priors_path.is_file() {
+                if let Ok(loaded_priors) = read_gnss_priors_txt(&priors_path) {
+                    measured_options.gnss_priors = loaded_priors;
+                }
+            }
+        }
+        if measured_options.georef.is_none() {
+            let georef_path = map.map_dir.join(GEOREF_FILENAME);
+            if georef_path.is_file() {
+                if let Ok(loaded_georef) = read_georef_json(&georef_path) {
+                    measured_options.georef = Some(loaded_georef);
+                }
+            }
+        }
         if measured_options.gravity_reference.is_empty() {
             let raw_poses = map.map_dir.join("poses.raw.txt");
             measured_options.gravity_reference = if raw_poses.is_file() {
@@ -459,6 +597,65 @@ pub fn optimize_map(map: &MapArtifacts, options: &OptimizeOptions) -> MapResult 
         }
         keyframes = solution.keyframes;
         let report = solution.report;
+        let mut solved_georef = solution.georef;
+
+        if measured_options.enable_lidar_ba && keyframes.len() >= 2 {
+            let loaded: Vec<Result<Vec<LtMapOptPoint>, String>> =
+                parallel_map(keyframes.len(), |i| {
+                    read_point_cloud(&map.patches_dir.join(&keyframes[i].patch_name))
+                });
+            let mut clouds_local = Vec::with_capacity(keyframes.len());
+            let mut all_loaded = true;
+            for res in loaded {
+                match res {
+                    Ok(pts) => clouds_local.push(pts),
+                    Err(_) => {
+                        all_loaded = false;
+                        break;
+                    }
+                }
+            }
+            if all_loaded {
+                if let Ok((ba_kfs, ba_rep)) =
+                    run_lidar_ba(&keyframes, &clouds_local, &measured_options.lidar_ba)
+                {
+                    if ba_rep.converged && ba_rep.final_plane_cost <= ba_rep.initial_plane_cost {
+                        keyframes = ba_kfs;
+                        // Re-anchor BA-refined geometry back onto GNSS ENU so BALM2's improved
+                        // internal planarity does not carry a keyframe-0 datum shift.
+                        if !measured_options.gnss_priors.is_empty() {
+                            let mut seq_edges = Vec::with_capacity(keyframes.len().saturating_sub(1));
+                            let mut info = [0.0_f64; 21];
+                            info[0] = 200_000.0;
+                            info[6] = 200_000.0;
+                            info[11] = 200_000.0;
+                            info[15] = 2_500.0;
+                            info[18] = 2_500.0;
+                            info[20] = 2_500.0;
+                            for i in 0..keyframes.len().saturating_sub(1) {
+                                seq_edges.push(LtMapOptEdge {
+                                    from_index: i,
+                                    to_index: i + 1,
+                                    pose_from_to: between_poses(keyframes[i].pose, keyframes[i + 1].pose),
+                                    information_upper: info,
+                                    ..Default::default()
+                                });
+                            }
+                            let mut reanchor_opts = measured_options.clone();
+                            reanchor_opts.geometric_constraints = seq_edges;
+                            reanchor_opts.gravity_reference = keyframes.clone();
+                            reanchor_opts.georef = solved_georef.clone();
+                            reanchor_opts.enable_lidar_ba = false;
+                            let reanchored = optimize_graph(&keyframes, &reanchor_opts);
+                            if reanchored.ok {
+                                keyframes = reanchored.keyframes;
+                                solved_georef = reanchored.georef;
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         for kf in &keyframes {
             let patch_path = map.patches_dir.join(&kf.patch_name);
@@ -483,6 +680,11 @@ pub fn optimize_map(map: &MapArtifacts, options: &OptimizeOptions) -> MapResult 
 
         write_transformed_map_pcd(&staging_dir.join("map.pcd"), &map.patches_dir, &keyframes)?;
         write_poses(&staging_dir.join("poses.txt"), &keyframes)?;
+        if let Some(ref georef) = solved_georef {
+            if georef.locked && georef.is_valid() {
+                write_georef_json(&staging_dir.join(GEOREF_FILENAME), georef)?;
+            }
+        }
         for patch in &patches {
             let fname = patch
                 .file_name()
@@ -690,10 +892,10 @@ pub fn assemble_pose_graph_constraints(
             let idx = prep_begin + offset;
             match read_point_cloud(&referenced_patches[idx]) {
                 Ok(raw) => {
-                    let sampled =
-                        voxel_downsample(&raw, options.voxel_size_m, options.max_points_per_submap);
-                    let prep = PreparedCloud::from_body_patch(&sampled, poses[idx], options);
-                    Ok((sampled, prep))
+                    let voxelized = voxel_downsample(&raw, options.voxel_size_m, usize::MAX);
+                    let prep =
+                        PreparedCloud::from_body_patch_with_budget(&voxelized, poses[idx], options);
+                    Ok((voxelized, prep))
                 }
                 Err(err) => Err(err),
             }

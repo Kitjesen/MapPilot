@@ -163,6 +163,20 @@ struct GnssStatus {
   string error;
 };
 @final
+struct GnssHeading {
+  Header header;
+  double yaw_enu_rad;
+  double yaw_std_rad;
+  double heading_deg;
+  double pitch_rad;
+  double baseline_m;
+  long heading_fix_type;
+  unsigned long num_sat;
+  unsigned long num_sat_used;
+  double rtcm_age_s;
+  boolean valid;
+};
+@final
 struct JointState {
   Header header;
   string robot_model;

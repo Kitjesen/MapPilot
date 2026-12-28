@@ -432,25 +432,17 @@ frame; its independent JPEG fallback is blue. This verifies software integration
 and recovery, not camera capture, hardware encoding or throughput. The fixture
 does not start Host, Product processes or a physical camera.
 
-From the repository root in WSL/Linux, build with the pinned runtime prepared by
-[`prepare_camera_video.sh`](../scripts/build/prepare_camera_video.sh), then run the
-source in its own terminal:
+From the repository root in WSL/Linux, build the pure-Rust native camera video
+binaries via [`build_camera_video.sh`](../scripts/build/build_camera_video.sh):
 
 ```bash
-source build/deps/video/prefix/env.sh
-cmake -S src/drivers/real/camera/native/video -B build/camera_video_check -DBUILD_TESTING=ON
-cmake --build build/camera_video_check --target video_fixture lingtu_camera_webrtc
-printf '501\n' > build/video-check-control.txt
-python3 web/tests/fixtures/video-check.py source \
-  --fixture build/camera_video_check/video_fixture --control build/video-check-control.txt
+bash scripts/build/build_camera_video.sh
 ```
 
-In another WSL/Linux terminal at the repository root, start the native media
-endpoint explicitly with the software encoder:
+Start the native media endpoint explicitly with the software encoder:
 
 ```bash
-source build/deps/video/prefix/env.sh
-build/camera_video_check/lingtu_camera_webrtc \
+build/camera_video/lingtu_camera_webrtc \
   --color-shm /lingtu_video_browser_check --encoder x264enc \
   --listen http://127.0.0.1:9090 --idle-timeout-ms 60000
 ```

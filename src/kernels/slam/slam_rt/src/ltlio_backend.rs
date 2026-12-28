@@ -24,6 +24,10 @@ use lingtu_slam_core::math::{
 };
 
 use crate::frames::{compose_poses, inverse_pose};
+use crate::gnss_fusion::{
+    GnssFusionConfig, GnssFusionEngine, GnssRelocSeed, GnssSaveSnapshot, GnssScanContext,
+    FIX_TYPE_RTK_FIXED,
+};
 use crate::ltlio_frontend::{localizability_category_name, LtlioFrontend, LtlioFrontendConfig};
 use crate::ltlio_geometry_json::ltlio_geometry_json;
 use crate::map_chunks::{ChunkPoint, SpatialChunkStore};
@@ -38,10 +42,10 @@ use crate::relocalization_gate::{
     evaluate_relocalization_gate, RelocalizationGateConfig, RelocalizationGateInput,
 };
 use crate::types::{
-    new_source_epoch, BodyTwist, Cloud, ImuSample, LidarFrame, LoadedMapMetadata,
-    MapGeometrySnapshot, OdomSample, PointXyzit, Pose3d, RelocalizationProgressSnapshot,
-    RelocalizationSearch, SlamBackend, SlamConfig, SlamMode, SlamOutputs, SlamState, Status,
-    Transform3d,
+    new_source_epoch, BodyTwist, Cloud, GnssFixSample, GnssHeadingSample, ImuSample, LidarFrame,
+    LoadedMapMetadata, MapGeometrySnapshot, OdomSample, PointXyzit, Pose3d,
+    RelocalizationProgressSnapshot, RelocalizationSearch, SlamBackend, SlamConfig, SlamMode,
+    SlamOutputs, SlamState, Status, Transform3d,
 };
 
 const DEFAULT_MAP_BOUNDS_MARGIN_M: f64 = 2.0;
@@ -57,6 +61,7 @@ struct BackendRuntimeParams {
     map_bounds_margin_m: f64,
     max_lidar_buffer: usize,
     max_sensor_time_jump_s: f64,
+    gnss_fusion: GnssFusionConfig,
 }
 
 impl Default for BackendRuntimeParams {
@@ -67,6 +72,7 @@ impl Default for BackendRuntimeParams {
             map_bounds_margin_m: DEFAULT_MAP_BOUNDS_MARGIN_M,
             max_lidar_buffer: DEFAULT_MAX_LIDAR_BUFFER,
             max_sensor_time_jump_s: DEFAULT_MAX_SENSOR_TIME_JUMP_S,
+            gnss_fusion: GnssFusionConfig::default(),
         }
     }
 }
@@ -117,12 +123,14 @@ struct AsyncLoadMapJob {
     result: Arc<Mutex<Option<Result<NativeRelocalizer, String>>>>,
     handle: Option<JoinHandle<()>>,
     started_at: Instant,
+    map_path: PathBuf,
 }
 
 pub struct LtlioBackend {
     slam_config: SlamConfig,
     frontend: LtlioFrontend,
     online_loop: OnlineLoopBackend,
+    gnss_fusion: GnssFusionEngine,
     relocalizer: Arc<Mutex<NativeRelocalizer>>,
     reloc_cfg_cache: NativeRelocalizerConfig,
     global_localizer_enabled: bool,
@@ -267,6 +275,59 @@ fn apply_online_env(om: &mut OnlineMappingConfig, get_env: impl Fn(&str) -> Opti
     }
 }
 
+fn parse_env_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Apply per-robot GNSS physical calibration overrides compiled from `robot.yaml` into `session.env`.
+fn apply_gnss_env(gf: &mut GnssFusionConfig, get_env: impl Fn(&str) -> Option<String>) {
+    if let Some(raw) = get_env("LINGTU_SLAM_GNSS_ENABLED") {
+        if let Some(v) = parse_env_bool(&raw) {
+            gf.enabled = v;
+        }
+    }
+    if let Some(raw) = get_env("LINGTU_SLAM_GNSS_ANTENNA_OFFSET_M") {
+        let parts: Vec<f64> = raw
+            .split(',')
+            .filter_map(|p| p.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .collect();
+        if parts.len() == 3 {
+            gf.antenna_offset_body_m = [parts[0], parts[1], parts[2]];
+        }
+    }
+    if let Some(raw) = get_env("LINGTU_SLAM_GNSS_BASELINE_LENGTH_M") {
+        if let Ok(v) = raw.trim().parse::<f64>() {
+            if v.is_finite() && v >= 0.0 {
+                gf.baseline_length_nominal_m = v;
+            }
+        }
+    }
+    if let Some(raw) = get_env("LINGTU_SLAM_GNSS_BASELINE_LENGTH_TOL_M") {
+        if let Ok(v) = raw.trim().parse::<f64>() {
+            if v.is_finite() && v > 0.0 {
+                gf.baseline_length_tol_m = v;
+            }
+        }
+    }
+    if let Some(raw) = get_env("LINGTU_SLAM_GNSS_MAX_RTCM_AGE_S") {
+        if let Ok(v) = raw.trim().parse::<f64>() {
+            if v.is_finite() && v > 0.0 {
+                gf.max_rtcm_age_s = v;
+            }
+        }
+    }
+    if let Some(raw) = get_env("LINGTU_SLAM_GNSS_INDOOR_CEILING_GUARD") {
+        if let Some(v) = parse_env_bool(&raw) {
+            gf.indoor_ceiling_guard = v;
+        }
+    }
+}
+
 fn parse_profile_configs(
     doc: &YamlValue,
 ) -> (
@@ -277,6 +338,8 @@ fn parse_profile_configs(
     RelocalizationGateConfig,
     BackendRuntimeParams,
 ) {
+    // Support both resolved profiles (flat keys) and standalone `slam.yaml` files (`slam: { ... }`).
+    let doc = doc.get("slam").filter(|v| v.is_map()).unwrap_or(doc);
     let mut fe = LtlioFrontendConfig::default();
     let mut om = OnlineMappingConfig::default();
     let mut reloc = NativeRelocalizerConfig::default();
@@ -388,6 +451,7 @@ fn parse_profile_configs(
     {
         fe.point_filter_num = v.max(1) as i32;
     }
+    set_bool(doc, "check_livox_tag", &mut fe.check_livox_tag);
     set_f64(doc, "scan_resolution", &mut fe.scan_resolution);
     if let Some(v) = yaml_f64(doc, "map_resolution").filter(|v| *v > 0.0) {
         fe.map_resolution = v;
@@ -594,6 +658,61 @@ fn parse_profile_configs(
         }
     }
 
+    if let Some(sec) = doc.get("gnss_fusion") {
+        let gf = &mut rt.gnss_fusion;
+        set_bool(sec, "enabled", &mut gf.enabled);
+        if let Some(off) = yaml_vec_f64(sec, "antenna_offset_m", 3) {
+            if off.iter().all(|v| v.is_finite()) {
+                gf.antenna_offset_body_m = [off[0], off[1], off[2]];
+            }
+        }
+        set_nonneg_f64(sec, "baseline_length_m", &mut gf.baseline_length_nominal_m);
+        set_pos_f64(sec, "baseline_length_tol_m", &mut gf.baseline_length_tol_m);
+        set_pos_f64(sec, "max_rtcm_age_s", &mut gf.max_rtcm_age_s);
+        set_pos_f64(sec, "max_heading_age_s", &mut gf.max_heading_age_s);
+        set_pos_f64(sec, "max_fix_age_s", &mut gf.max_fix_age_s);
+        set_pos_f64(sec, "outage_gap_s", &mut gf.outage_gap_s);
+        set_pos_f64(sec, "max_delta_pos_err_m", &mut gf.max_delta_pos_err_m);
+        set_pos_f64(sec, "z_variance_scale", &mut gf.z_variance_scale);
+        set_pos_f64(
+            sec,
+            "sky_occlusion_elevation_deg",
+            &mut gf.sky_occlusion_elevation_deg,
+        );
+        set_pos_f64(
+            sec,
+            "max_sky_occlusion_variance_scale",
+            &mut gf.max_sky_occlusion_variance_scale,
+        );
+        set_bool(sec, "indoor_ceiling_guard", &mut gf.indoor_ceiling_guard);
+        if let Some(v) = yaml_f64(sec, "indoor_occlusion_threshold").filter(|v| (0.1..=1.0).contains(v)) {
+            gf.indoor_occlusion_threshold = v;
+        }
+        if let Some(v) = yaml_i64(sec, "sliding_window_size").filter(|v| *v >= 3) {
+            gf.sliding_window_size = (v as usize).min(60);
+        }
+        set_pos_f64(sec, "cauchy_delta_m", &mut gf.cauchy_delta_m);
+        set_pos_f64(
+            sec,
+            "max_smooth_trans_step_m",
+            &mut gf.max_smooth_trans_step_m,
+        );
+        if let Some(v) = yaml_f64(sec, "max_smooth_yaw_step_deg").filter(|v| *v > 0.0 && v.is_finite()) {
+            gf.max_smooth_yaw_step_rad = v.to_radians();
+        }
+        set_bool(sec, "mapless_auto_anchor", &mut gf.mapless_auto_anchor);
+        set_nonneg_f64(
+            sec,
+            "reloc_false_lock_veto_m",
+            &mut gf.reloc_false_lock_veto_m,
+        );
+        set_pos_f64(
+            sec,
+            "min_traj_lock_distance_m",
+            &mut gf.min_traj_lock_distance_m,
+        );
+    }
+
     (fe, om, reloc, gate, track_gate, rt)
 }
 
@@ -645,6 +764,7 @@ impl LtlioBackend {
             slam_config: SlamConfig::default(),
             frontend: LtlioFrontend::new(LtlioFrontendConfig::default()),
             online_loop,
+            gnss_fusion: GnssFusionEngine::default(),
             relocalizer: Arc::new(Mutex::new(relocalizer)),
             reloc_cfg_cache: reloc_cfg,
             global_localizer_enabled,
@@ -872,6 +992,26 @@ impl LtlioBackend {
         self.outputs.state
     }
 
+    pub fn gnss_georef(&self) -> Option<&lingtu_map_opt_core::georef::MapGeoRef> {
+        self.gnss_fusion.georef()
+    }
+
+    pub fn gnss_is_indoor(&self) -> bool {
+        self.gnss_fusion.is_indoor_occluded()
+    }
+
+    pub fn gnss_sky_occlusion(&self) -> f64 {
+        self.gnss_fusion.sky_occlusion_ratio()
+    }
+
+    pub fn gnss_config(&self) -> &GnssFusionConfig {
+        self.gnss_fusion.config()
+    }
+
+    pub fn gnss_antenna_offset_m(&self) -> [f64; 3] {
+        self.gnss_fusion.config().antenna_offset_body_m
+    }
+
     pub fn geometry_diagnostics_json(&self) -> String {
         ltlio_geometry_json(&self.outputs)
     }
@@ -1011,6 +1151,19 @@ impl LtlioBackend {
                     self.outputs.relocalization_state = "failed".to_owned();
                 }
                 return Status::error(reason);
+            }
+        }
+
+        if !alignment_update {
+            let now_s = if self.outputs.scan_end_s > 0.0 {
+                self.outputs.scan_end_s
+            } else {
+                self.outputs.stamp_s
+            };
+            if let Some(veto_reason) = self.gnss_fusion.veto_false_reloc(&outcome.map_body, now_s) {
+                self.outputs.last_relocalization_message = veto_reason.clone();
+                self.outputs.relocalization_state = "failed".to_owned();
+                return Status::error(veto_reason);
             }
         }
 
@@ -1318,12 +1471,14 @@ impl LtlioBackend {
             [f64; 3],
             f32,
             usize,
+            GnssSaveSnapshot,
         ),
         String,
     > {
         let map_dir = Self::resolve_save_map_dir(pcd_path)?;
         let snapshot = self.online_loop.snapshot_for_save();
         let fallback_cloud = self.snapshot_fallback_cloud_if_needed();
+        let gnss_snapshot = self.gnss_fusion.snapshot_for_save();
         Ok((
             map_dir,
             snapshot,
@@ -1331,6 +1486,7 @@ impl LtlioBackend {
             self.t_bl,
             self.chunk_size_m,
             self.min_points_for_chunking,
+            gnss_snapshot,
         ))
     }
 
@@ -1341,6 +1497,7 @@ impl LtlioBackend {
         lidar_origin_in_patch: [f64; 3],
         chunk_size_m: f32,
         min_points_for_chunking: usize,
+        gnss_snapshot: &GnssSaveSnapshot,
     ) -> (Status, usize) {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1359,6 +1516,11 @@ impl LtlioBackend {
                 return (Status::error(err), 0);
             }
         };
+
+        if let Err(err) = gnss_snapshot.write_for_saved_map(&stage_dir) {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return (Status::error(err), 0);
+        }
 
         // Skip redundant `.chunks/` pre-warm inside temporary SaveMap `.save_jobs` capture dirs;
         // `maps_rt::save_coord` runs PGO + DUFO and pre-warms `.chunks/` on the final committed map.
@@ -1483,6 +1645,7 @@ impl LtlioBackend {
         if clear_relocalizer {
             // Free previously loaded localization map RAM before mapping a new site.
             self.clear_loaded_relocalizer();
+            self.gnss_fusion.clear_map_georef();
         } else {
             // Clear preview cloud so saves never leak it while preserving relocalizer for fast nav re-entry.
             self.outputs.saved_map_cloud_map = None;
@@ -1748,16 +1911,57 @@ impl LtlioBackend {
             self.apply_online_loop_summary(scan_out.scan_end_s, sum, preview);
         }
 
-        // Feed online loop-closure backend when actively mapping. Always pass raw
-        // odom-frame `scan_body_pose` so loop-closure corrections are not re-injected
-        // as odometry jumps; anchor explicitly at `map_body` on relocalized/first links.
-        if scan_out.map_ready
+        // Fuse dual-antenna RTK GNSS (active mapping records priors & locks georef without
+        // fighting online_loop; mapless / localization modes smoothly steer `map -> odom`).
+        let active_mapping = scan_out.map_ready
             && scan_out.update_accepted
             && !self.mapping_paused
             && !self.odometry_only
             && self.mode == SlamMode::Mapping
-            && !scan_out.elevator.active
-        {
+            && !scan_out.elevator.active;
+        if scan_out.map_ready && !scan_out.elevator.active {
+            let gnss_ctx = GnssScanContext {
+                stamp_s: scan_out.scan_end_s,
+                odom_body: scan_body_pose,
+                current_map_odom: self.outputs.map_odom_tf.as_ref().map(|tf| tf.pose),
+                scan_body: &self.latest_registered_body,
+                map_loaded: self.outputs.map_loaded,
+                active_mapping,
+                lidar_degenerate: loc.detected != 0 || !scan_out.update_accepted,
+                map_tracking_degraded: self.outputs.state == SlamState::Degraded
+                    || self.outputs.state == SlamState::Lost,
+            };
+            if let Some(upd) = self.gnss_fusion.on_lidar_scan(&gnss_ctx) {
+                self.outputs.map_odom_tf = Some(Transform3d {
+                    frame_id: self.slam_config.map_frame.clone(),
+                    child_frame_id: self.slam_config.odom_frame.clone(),
+                    pose: upd.map_odom,
+                });
+                let new_map_body = compose_poses(&upd.map_odom, &scan_body_pose);
+                self.outputs.map_cloud_map = Some(Arc::new(Self::transform_body_to_map(
+                    &self.latest_registered_body,
+                    &new_map_body,
+                    scan_out.scan_end_s,
+                    &self.slam_config.map_frame,
+                )));
+                if upd.jump {
+                    self.outputs.source_epoch = new_source_epoch();
+                    self.outputs.map_frame_jump = true;
+                    self.outputs.map_frame_jump_sequence += 1;
+                }
+                if !self.outputs.map_loaded && self.mode == SlamMode::Localization {
+                    self.outputs.state = SlamState::Tracking;
+                    self.outputs.confidence = self.outputs.confidence.max(0.8);
+                    self.outputs.reason = upd.reason.to_owned();
+                }
+            }
+            self.outputs.gnss_fusion_health = self.gnss_fusion.health(scan_out.scan_end_s);
+        }
+
+        // Feed online loop-closure backend when actively mapping. Always pass raw
+        // odom-frame `scan_body_pose` so loop-closure corrections are not re-injected
+        // as odometry jumps; anchor explicitly at `map_body` on relocalized/first links.
+        if active_mapping {
             let is_first = !self.online_loop.has_submitted_keyframe();
             let force = is_first || self.pending_relocalized_link;
             if self
@@ -1835,6 +2039,9 @@ impl SlamBackend for LtlioBackend {
             self.map_bounds_margin_m = rt_params.map_bounds_margin_m;
             self.max_lidar_buffer = rt_params.max_lidar_buffer;
             self.max_sensor_time_jump_s = rt_params.max_sensor_time_jump_s;
+            let mut gnss_cfg = rt_params.gnss_fusion;
+            apply_gnss_env(&mut gnss_cfg, |k| std::env::var(k).ok());
+            self.gnss_fusion.configure(gnss_cfg);
         } else {
             let mut om_cfg = OnlineMappingConfig::default();
             apply_online_env(&mut om_cfg, |k| std::env::var(k).ok());
@@ -1845,6 +2052,9 @@ impl SlamBackend for LtlioBackend {
                 self.online_loop
                     .enable_async_worker(self.slam_config.map_frame.clone());
             }
+            let mut gnss_cfg = GnssFusionConfig::default();
+            apply_gnss_env(&mut gnss_cfg, |k| std::env::var(k).ok());
+            self.gnss_fusion.configure(gnss_cfg);
         }
         self.recompute_extrinsics();
         self.frontend
@@ -1968,6 +2178,7 @@ impl SlamBackend for LtlioBackend {
         if let Err(err) = self.online_loop.restore_archive(map_dir) {
             return Status::error(format!("restore_archive_failed: {err}"));
         }
+        self.gnss_fusion.load_map_georef(map_dir, true);
         self.mode = SlamMode::Localization;
         self.frontend.set_lockout_recovery_enabled(false);
         if self.outputs.map_loaded && self.outputs.saved_map_cloud_map.is_none() {
@@ -2148,6 +2359,22 @@ impl SlamBackend for LtlioBackend {
         self.relocalize(Some(pose), RelocalizationSearch::Automatic)
     }
 
+    fn feed_gnss_fix(&mut self, sample: &GnssFixSample) -> Status {
+        self.gnss_fusion.feed_fix(sample);
+        let now_s = if self.outputs.stamp_s > 0.0 {
+            self.outputs.stamp_s
+        } else {
+            sample.stamp_s
+        };
+        self.outputs.gnss_fusion_health = self.gnss_fusion.health(now_s);
+        Status::ok_default()
+    }
+
+    fn feed_gnss_heading(&mut self, sample: &GnssHeadingSample) -> Status {
+        self.gnss_fusion.feed_heading(sample);
+        Status::ok_default()
+    }
+
     fn relocalize(&mut self, guess: Option<&Pose3d>, search: RelocalizationSearch) -> Status {
         if !self.outputs.map_loaded {
             return Status::error("map_not_loaded");
@@ -2172,23 +2399,31 @@ impl SlamBackend for LtlioBackend {
                 alignment_update = !local_recovery;
             }
         }
+        let now_s = if self.outputs.scan_end_s > 0.0 {
+            self.outputs.scan_end_s
+        } else {
+            self.outputs.stamp_s
+        };
+        let gnss_seed = if !global_search && !local_recovery && effective_guess.is_none() {
+            self.gnss_fusion.reloc_seed(now_s, &odom_body)
+        } else {
+            None
+        };
         let outcome = {
             let Ok(mut reloc) = self.relocalizer.lock() else {
                 return Status::error("relocalizer_lock_poisoned");
             };
             reloc.clear_cancel();
-            match effective_guess {
-                Some(seed) if local_recovery => {
-                    reloc.local_bbs3d_relocalize(&self.latest_registered_body, &odom_body, &seed)
-                }
-                Some(seed) if !global_search => reloc.relocalize(
-                    &self.latest_registered_body,
-                    &odom_body,
-                    &seed,
-                    alignment_update,
-                ),
-                _ => reloc.global_relocalize(&self.latest_registered_body, &odom_body),
-            }
+            run_relocalize_strategy(
+                &mut reloc,
+                &self.latest_registered_body,
+                &odom_body,
+                effective_guess,
+                gnss_seed,
+                global_search,
+                local_recovery,
+                alignment_update,
+            )
         };
         self.apply_relocalize_outcome(outcome, alignment_update, Some(odom_body))
     }
@@ -2229,6 +2464,16 @@ impl SlamBackend for LtlioBackend {
                 alignment_update = !local_recovery;
             }
         }
+        let now_s = if self.outputs.scan_end_s > 0.0 {
+            self.outputs.scan_end_s
+        } else {
+            self.outputs.stamp_s
+        };
+        let gnss_seed = if !global_search && !local_recovery && effective_guess.is_none() {
+            self.gnss_fusion.reloc_seed(now_s, &odom_body)
+        } else {
+            None
+        };
 
         // Reset progress state before spawning so the worker's first phase write is never clobbered.
         if !alignment_update {
@@ -2264,15 +2509,16 @@ impl SlamBackend for LtlioBackend {
                         // Safe to clear cancel flags once we hold `reloc` exclusively
                         // (any prior cancelled worker on this instance has already exited).
                         reloc.clear_cancel();
-                        match effective_guess {
-                            Some(seed) if local_recovery => {
-                                reloc.local_bbs3d_relocalize(&scan_clone, &odom_body, &seed)
-                            }
-                            Some(seed) if !global_search => {
-                                reloc.relocalize(&scan_clone, &odom_body, &seed, alignment_update)
-                            }
-                            _ => reloc.global_relocalize(&scan_clone, &odom_body),
-                        }
+                        run_relocalize_strategy(
+                            &mut reloc,
+                            &scan_clone,
+                            &odom_body,
+                            effective_guess,
+                            gnss_seed,
+                            global_search,
+                            local_recovery,
+                            alignment_update,
+                        )
                     }
                 }
                 Err(_) => RelocalizeOutcome {
@@ -2376,7 +2622,7 @@ impl SlamBackend for LtlioBackend {
     }
 
     fn save_map(&mut self, pcd_path: &str) -> Status {
-        let (map_dir, snapshot, fallback_cloud, origin_z, chunk_size, min_pts) =
+        let (map_dir, snapshot, fallback_cloud, origin_z, chunk_size, min_pts, gnss_snapshot) =
             match self.prepare_save_inputs(pcd_path) {
                 Ok(v) => v,
                 Err(err) => return Status::error(err),
@@ -2388,6 +2634,7 @@ impl SlamBackend for LtlioBackend {
             origin_z,
             chunk_size,
             min_pts,
+            &gnss_snapshot,
         );
         if status.ok {
             self.outputs.saved_map_points = saved_points.min(i32::MAX as usize) as i32;
@@ -2410,6 +2657,7 @@ impl SlamBackend for LtlioBackend {
         // `slamd` tick never blocks behind an in-flight loop-closure PGO/ICP cycle.
         let pending_snapshot = self.online_loop.request_snapshot_for_save();
         let fallback_cloud = self.snapshot_fallback_cloud_if_needed();
+        let gnss_snapshot = self.gnss_fusion.snapshot_for_save();
         let origin = self.t_bl;
         let chunk_size = self.chunk_size_m;
         let min_pts = self.min_points_for_chunking;
@@ -2427,6 +2675,7 @@ impl SlamBackend for LtlioBackend {
                 origin,
                 chunk_size,
                 min_pts,
+                &gnss_snapshot,
             );
             if let Ok(mut guard) = res_w.lock() {
                 *guard = Some(outcome);
@@ -2493,12 +2742,14 @@ impl SlamBackend for LtlioBackend {
         };
         match load_res {
             Ok(true) => {
+                self.gnss_fusion.load_map_georef(target, false);
                 if self.outputs.saved_map_cloud_map.is_none() {
                     self.update_saved_map_outputs();
                 }
                 Status::ok("map_already_loaded")
             }
             Ok(false) => {
+                self.gnss_fusion.load_map_georef(target, false);
                 self.update_saved_map_outputs();
                 Status::ok("map_loaded")
             }
@@ -2559,6 +2810,7 @@ impl SlamBackend for LtlioBackend {
         self.outputs.source_epoch = new_source_epoch();
 
         let path_owned = PathBuf::from(pcd_path);
+        let job_map_path = path_owned.clone();
         let done = Arc::new(AtomicBool::new(false));
         let cancel = Arc::new(AtomicBool::new(false));
         let result = Arc::new(Mutex::new(None));
@@ -2597,6 +2849,7 @@ impl SlamBackend for LtlioBackend {
             result,
             handle: Some(handle),
             started_at: Instant::now(),
+            map_path: job_map_path,
         });
         Status::ok("async_load_map_started")
     }
@@ -2630,6 +2883,7 @@ impl SlamBackend for LtlioBackend {
         match outcome {
             Ok(fresh) => {
                 self.install_relocalizer(fresh);
+                self.gnss_fusion.load_map_georef(&job.map_path, false);
                 self.update_saved_map_outputs();
                 Some(Status::ok("map_loaded"))
             }
@@ -2740,6 +2994,7 @@ impl SlamBackend for LtlioBackend {
         self.localizing_since = None;
         self.frontend.reset();
         self.online_loop.reset();
+        self.gnss_fusion.reset_session(self.outputs.map_loaded);
         self.last_imu_stamp_s = f64::NEG_INFINITY;
         self.last_lidar_stamp_s = f64::NEG_INFINITY;
         self.consecutive_imu_rollbacks = 0;
@@ -2780,6 +3035,51 @@ impl SlamBackend for LtlioBackend {
             self.reloc_gate_cfg.min_evaluated_points;
         self.outputs.elevator = self.frontend.elevator_status().clone();
         Status::ok("reset")
+    }
+}
+
+// Shared relocalization dispatch supporting explicit guesses, local recovery,
+// dual-antenna UM982 RTK seeds (fast verify_seed ICP with bounded local BBS3D fallback),
+// and blind global BBS3D.
+#[allow(clippy::too_many_arguments)]
+fn run_relocalize_strategy(
+    reloc: &mut NativeRelocalizer,
+    scan: &[ChunkPoint],
+    odom_body: &Pose3d,
+    effective_guess: Option<Pose3d>,
+    gnss_seed: Option<GnssRelocSeed>,
+    global_search: bool,
+    local_recovery: bool,
+    alignment_update: bool,
+) -> RelocalizeOutcome {
+    match effective_guess {
+        Some(seed) if local_recovery => reloc.local_bbs3d_relocalize(scan, odom_body, &seed),
+        Some(seed) if !global_search => reloc.relocalize(scan, odom_body, &seed, alignment_update),
+        None if !global_search => {
+            if let Some(seed) = gnss_seed {
+                if seed.effective_fix_type == FIX_TYPE_RTK_FIXED && seed.has_fixed_heading {
+                    let fast = reloc.relocalize(scan, odom_body, &seed.map_body, false);
+                    if fast.ok || fast.cancelled {
+                        return fast;
+                    }
+                    return reloc.local_bbs3d_relocalize_bounded(
+                        scan,
+                        odom_body,
+                        &seed.map_body,
+                        6.0,
+                    );
+                }
+                let radius = (seed.horizontal_std_m * 3.5).clamp(6.0, 20.0);
+                return reloc.local_bbs3d_relocalize_bounded(
+                    scan,
+                    odom_body,
+                    &seed.map_body,
+                    radius,
+                );
+            }
+            reloc.global_relocalize(scan, odom_body)
+        }
+        _ => reloc.global_relocalize(scan, odom_body),
     }
 }
 
@@ -3362,6 +3662,9 @@ mod tests {
         let shipped_raw = read_profile(&shipped).expect("read slam.yaml");
         let shipped_doc = shipped_raw.get("slam").expect("slam section");
         let (s_fe, s_om, s_reloc, _, s_track, _) = parse_profile_configs(shipped_doc);
+        let (raw_fe, _, _, _, _, raw_rt) = parse_profile_configs(&shipped_raw);
+        assert!((raw_fe.max_range_m - 45.0).abs() < 1e-9);
+        assert!(raw_rt.gnss_fusion.enabled);
         assert!((s_fe.max_range_m - 45.0).abs() < 1e-9);
         assert_eq!(s_fe.imu.imu_init_samples, 100);
         assert!((s_fe.imu.noise.acc_noise_var - 0.02236_f64.powi(2)).abs() < 1e-12);
@@ -3818,5 +4121,261 @@ mod tests {
         assert!((track_gate.max_alignment_tilt_rad - expected).abs() < 1e-12);
         assert!((gate.max_alignment_tilt_rad - expected).abs() < 1e-12);
         assert!((reloc.map_icp.max_refine_tilt_rad - expected).abs() < 1e-12);
+    }
+
+    // End-to-end LtlioBackend test: mapping records GNSS priors & georef.json on save_map,
+    // load_map restores georef.json, RTK-seeded relocalize succeeds WITHOUT global BBS3D,
+    // and a 12 m false-corridor relocalization candidate is vetoed.
+    #[test]
+    fn gnss_save_load_rtk_seed_and_veto() {
+        use lingtu_map_opt_core::georef::{
+            enu_to_lla, read_georef_json, read_gnss_priors_txt, GEOREF_FILENAME,
+            GNSS_PRIORS_FILENAME,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "lingtu_gnss_e2e_{}_{}",
+            std::process::id(),
+            new_source_epoch()
+        ));
+        let map_dir = dir.join("outdoor_map");
+        fs::create_dir_all(&map_dir).expect("mkdir");
+
+        // Build a consistent 3D outdoor courtyard (ground + 4 vertical walls at +-4 m)
+        // with deterministic in-plane jitter to avoid periodic lattice aliasing in ICP.
+        let mut world_pts: Vec<[f32; 3]> = Vec::new();
+        let mut h_idx: u32 = 1;
+        let mut jitter = || -> f32 {
+            h_idx = h_idx.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (((h_idx >> 8) as f32) / ((1u32 << 24) as f32) - 0.5) * 0.18
+        };
+        for ix in -16..=16 {
+            for iy in -16..=16 {
+                world_pts.push([ix as f32 * 0.25 + jitter(), iy as f32 * 0.25 + jitter(), 0.0]);
+            }
+        }
+        for i in -16..=16 {
+            for iz in 1..=10 {
+                let c = i as f32 * 0.25;
+                let z = iz as f32 * 0.25;
+                world_pts.push([c + jitter(), 4.0, z + jitter() * 0.4]);
+                world_pts.push([c + jitter(), -4.0, z + jitter() * 0.4]);
+                world_pts.push([4.0, c + jitter(), z + jitter() * 0.4]);
+                world_pts.push([-4.0, c + jitter(), z + jitter() * 0.4]);
+            }
+        }
+        let scan_at_x = |robot_x: f32| -> (Vec<PointXyzit>, Vec<ChunkPoint>) {
+            let mut b = Vec::with_capacity(world_pts.len());
+            let mut c = Vec::with_capacity(world_pts.len());
+            for &[wx, wy, wz] in &world_pts {
+                let x = wx - robot_x;
+                b.push(PointXyzit {
+                    x,
+                    y: wy,
+                    z: wz,
+                    intensity: 15.0,
+                    offset_time_ns: 0,
+                    line: 0,
+                    tag: 0,
+                });
+                c.push(ChunkPoint { x, y: wy, z: wz, intensity: 15.0 });
+            }
+            (b, c)
+        };
+        let (_, chunk_pts_origin) = scan_at_x(0.0);
+
+        // Use UnavailableGlobalLocalizer to prove blind global BBS3D is NOT used!
+        let mut backend =
+            LtlioBackend::with_global_localizer(Box::new(UnavailableGlobalLocalizer));
+        assert!(backend.configure(&SlamConfig::default()).ok);
+        assert!(backend.set_mode(SlamMode::Mapping, "").ok);
+
+        let origin = [31.3025, 121.5092, 6.0];
+        let make_fix = |stamp_s: f64, enu: [f64; 3]| {
+            let (lat, lon, alt) = enu_to_lla(enu, origin[0], origin[1], origin[2]);
+            GnssFixSample {
+                stamp_s,
+                latitude: lat,
+                longitude: lon,
+                altitude: alt,
+                fix_type: FIX_TYPE_RTK_FIXED,
+                position_covariance: [0.0004, 0.0, 0.0, 0.0, 0.0004, 0.0, 0.0, 0.0, 0.0008],
+                num_sat: 28,
+                num_sat_used: 22,
+                hdop: 0.7,
+                rtcm_age_s: 0.4,
+            }
+        };
+        let make_hdg = |stamp_s: f64, yaw_enu: f64| GnssHeadingSample {
+            stamp_s,
+            yaw_enu_rad: yaw_enu,
+            yaw_std_rad: 0.5_f64.to_radians(),
+            heading_deg: 90.0,
+            pitch_rad: 0.0,
+            baseline_m: 0.50,
+            heading_fix_type: FIX_TYPE_RTK_FIXED,
+            num_sat: 24,
+            num_sat_used: 20,
+            rtcm_age_s: 0.4,
+            valid: true,
+        };
+
+        // Record 2 mapping keyframes with synchronized UM982 RTK fixes + dual-antenna heading.
+        for (t, x) in [(10.0_f64, 0.0_f64), (12.0_f64, 1.5_f64)] {
+            let (kf_body_pts, kf_chunk_pts) = scan_at_x(x as f32);
+            let pose = Pose3d::translation(x, 0.0, 0.0);
+            backend.feed_gnss_heading(&make_hdg(t, 0.0));
+            backend.feed_gnss_fix(&make_fix(t, [x, 0.0, 0.0]));
+            let ctx = GnssScanContext {
+                stamp_s: t,
+                odom_body: pose,
+                current_map_odom: Some(Pose3d::default()),
+                scan_body: &kf_chunk_pts,
+                map_loaded: false,
+                active_mapping: true,
+                lidar_degenerate: false,
+                map_tracking_degraded: false,
+            };
+            assert!(backend.gnss_fusion.on_lidar_scan(&ctx).is_none());
+            backend
+                .online_loop
+                .append_keyframe(t, &pose, (x == 0.0).then_some(&pose), &kf_body_pts, false)
+                .expect("append kf");
+        }
+
+        let map_pcd = map_dir.join("map.pcd");
+        let save_st = backend.save_map(map_pcd.to_str().unwrap());
+        assert!(save_st.ok, "save_map failed: {}", save_st.message);
+
+        let georef = read_georef_json(&map_dir.join(GEOREF_FILENAME)).expect("georef.json");
+        assert!(georef.locked);
+        let priors =
+            read_gnss_priors_txt(&map_dir.join(GNSS_PRIORS_FILENAME)).expect("gnss_priors.txt");
+        assert_eq!(priors.len(), 2, "expected 2 timestamp-matched GNSS priors");
+
+        // Switch to Localization mode, load saved map, feed live RTK fix near x=0.15 m,
+        // and verify relocalize(None, Automatic) succeeds using ONLY the RTK seed (no BBS3D).
+        let loc_st = backend.set_mode(SlamMode::Localization, map_pcd.to_str().unwrap());
+        assert!(loc_st.ok, "set_mode(Localization) failed: {}", loc_st.message);
+        backend.outputs.stamp_s = 20.0;
+        backend.outputs.scan_end_s = 20.0;
+        backend.outputs.odometry_odom_body = Some(Pose3d::default());
+        backend.outputs.state_estimation_at_scan = Some(Pose3d::default());
+        backend.latest_registered_body = chunk_pts_origin.clone();
+
+        // Feed 2 consecutive RTK fixes with 0.35 m offset from true origin (0,0,0) so ICP must
+        // genuinely converge from the RTK seed back to (0,0,0) without global BBS3D.
+        for t in [19.5_f64, 20.0_f64] {
+            backend.feed_gnss_heading(&make_hdg(t, 0.0));
+            backend.feed_gnss_fix(&make_fix(t, [0.35, -0.20, 0.0]));
+            let ctx = GnssScanContext {
+                stamp_s: t,
+                odom_body: Pose3d::default(),
+                current_map_odom: None,
+                scan_body: &chunk_pts_origin,
+                map_loaded: true,
+                active_mapping: false,
+                lidar_degenerate: false,
+                map_tracking_degraded: false,
+            };
+            backend.gnss_fusion.on_lidar_scan(&ctx);
+        }
+
+        let reloc_st = backend.relocalize(None, RelocalizationSearch::Automatic);
+        assert!(
+            reloc_st.ok,
+            "RTK-seeded relocalization without BBS3D failed: {}",
+            reloc_st.message
+        );
+        let map_body = backend
+            .outputs()
+            .relocalization_map_body
+            .expect("localized map_body");
+        assert!(
+            map_body.x.hypot(map_body.y) < 0.08,
+            "expected RTK-seeded ICP lock within 8 cm of origin, got ({:.3}, {:.3})",
+            map_body.x,
+            map_body.y
+        );
+
+        // A 5 m in-bounds false-corridor lock (> 3.5 m from verified RTK Fixed) must be vetoed.
+        let mut fake = RelocalizeOutcome::default();
+        fake.ok = true;
+        fake.engine = "global_bbs3d".to_owned();
+        fake.map_body = Pose3d::translation(5.0, 0.0, 0.0);
+        fake.map_odom = Pose3d::translation(5.0, 0.0, 0.0);
+        fake.icp.converged = true;
+        fake.icp.fitness = 0.01;
+        fake.icp.inliers = 200;
+        fake.icp.evaluated_points = 250;
+        fake.icp.pos_cov_trace = 0.01;
+        let veto_st = backend.apply_relocalize_outcome(fake, false, Some(Pose3d::default()));
+        assert!(!veto_st.ok, "12 m false corridor lock must be vetoed");
+        assert!(
+            veto_st.message.starts_with("gnss_relocalization_veto"),
+            "unexpected rejection reason: {}",
+            veto_st.message
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gnss_fusion_yaml_profile_parsed() {
+        let mut gf_map = std::collections::BTreeMap::new();
+        gf_map.insert("enabled".to_owned(), YamlValue::Bool(true));
+        gf_map.insert(
+            "antenna_offset_m".to_owned(),
+            YamlValue::Seq(vec![
+                YamlValue::Float(0.18),
+                YamlValue::Float(-0.05),
+                YamlValue::Float(0.32),
+            ]),
+        );
+        gf_map.insert("baseline_length_m".to_owned(), YamlValue::Float(0.48));
+        gf_map.insert("baseline_length_tol_m".to_owned(), YamlValue::Float(0.04));
+        gf_map.insert("max_rtcm_age_s".to_owned(), YamlValue::Float(4.5));
+        gf_map.insert("mapless_auto_anchor".to_owned(), YamlValue::Bool(false));
+        gf_map.insert("reloc_false_lock_veto_m".to_owned(), YamlValue::Float(2.8));
+
+        let mut root = std::collections::BTreeMap::new();
+        root.insert("gnss_fusion".to_owned(), YamlValue::Map(gf_map));
+        let (_, _, _, _, _, rt) = parse_profile_configs(&YamlValue::Map(root));
+        assert!(rt.gnss_fusion.enabled);
+        assert_eq!(rt.gnss_fusion.antenna_offset_body_m, [0.18, -0.05, 0.32]);
+        assert!((rt.gnss_fusion.baseline_length_nominal_m - 0.48).abs() < 1e-12);
+        assert!((rt.gnss_fusion.baseline_length_tol_m - 0.04).abs() < 1e-12);
+        assert!((rt.gnss_fusion.max_rtcm_age_s - 4.5).abs() < 1e-12);
+        assert!(!rt.gnss_fusion.mapless_auto_anchor);
+        assert!((rt.gnss_fusion.reloc_false_lock_veto_m - 2.8).abs() < 1e-12);
+
+        // Per-robot env overrides compiled from robot.yaml override shared slam.yaml defaults.
+        let mut gf = rt.gnss_fusion;
+        apply_gnss_env(&mut gf, |k| match k {
+            "LINGTU_SLAM_GNSS_ENABLED" => Some("0".to_owned()),
+            "LINGTU_SLAM_GNSS_ANTENNA_OFFSET_M" => Some("0.10,0.02,0.35".to_owned()),
+            "LINGTU_SLAM_GNSS_BASELINE_LENGTH_M" => Some("0.52".to_owned()),
+            "LINGTU_SLAM_GNSS_BASELINE_LENGTH_TOL_M" => Some("0.03".to_owned()),
+            "LINGTU_SLAM_GNSS_MAX_RTCM_AGE_S" => Some("3.5".to_owned()),
+            "LINGTU_SLAM_GNSS_INDOOR_CEILING_GUARD" => Some("false".to_owned()),
+            _ => None,
+        });
+        assert!(!gf.enabled);
+        assert_eq!(gf.antenna_offset_body_m, [0.10, 0.02, 0.35]);
+        assert!((gf.baseline_length_nominal_m - 0.52).abs() < 1e-12);
+        assert!((gf.baseline_length_tol_m - 0.03).abs() < 1e-12);
+        assert!((gf.max_rtcm_age_s - 3.5).abs() < 1e-12);
+        assert!(!gf.indoor_ceiling_guard);
+    }
+
+    #[test]
+    fn check_livox_tag_yaml_override() {
+        let mut root = std::collections::BTreeMap::new();
+        let (fe_def, _, _, _, _, _) = parse_profile_configs(&YamlValue::Map(root.clone()));
+        assert!(fe_def.check_livox_tag);
+
+        root.insert("check_livox_tag".to_owned(), YamlValue::Bool(false));
+        let (fe_off, _, _, _, _, _) = parse_profile_configs(&YamlValue::Map(root));
+        assert!(!fe_off.check_livox_tag);
     }
 }

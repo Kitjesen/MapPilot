@@ -8,7 +8,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::nmea::FixSample;
 
-const EARTH_RADIUS_M: f64 = 6_378_137.0;
+const WGS84_A: f64 = 6_378_137.0;
+const WGS84_F: f64 = 1.0 / 298.257_223_563;
+const WGS84_E2: f64 = WGS84_F * (2.0 - WGS84_F);
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Origin {
@@ -30,8 +32,10 @@ pub struct Location {
 pub struct Status {
     pub nmea_lines: u64,
     pub fixes: u64,
+    pub headings: u64,
     pub statuses: u64,
     pub odometry: u64,
+    pub ntrip_bytes: u64,
     pub last_ts: f64,
     pub last_fix_type: i32,
     pub device: String,
@@ -55,12 +59,18 @@ impl Status {
         if error.is_empty() && fix.has_fix && (1..=8).contains(&fix.fix_type) {
             if let (Some(lat), Some(lon)) = (fix.latitude_deg, fix.longitude_deg) {
                 if lat.is_finite() && lat.abs() <= 90.0 && lon.is_finite() && lon.abs() <= 180.0 {
+                    let accuracy_m = match (fix.lon_std_m, fix.lat_std_m) {
+                        (Some(sx), Some(sy)) if sx.is_finite() && sy.is_finite() => {
+                            Some(sx.hypot(sy))
+                        }
+                        _ => None,
+                    };
                     self.location = Some(Location {
                         lat,
                         lon,
                         fix_type: fix.fix_type,
                         ts: stamp_s,
-                        accuracy_m: None,
+                        accuracy_m,
                     });
                 }
             }
@@ -76,6 +86,27 @@ pub fn now_seconds() -> f64 {
 }
 
 pub fn covariance_for(fix: &FixSample) -> [f64; 9] {
+    // Prefer real NMEA GST standard deviations when available, floored by physical
+    // receiver limits so zero/corrupt GST fields never produce infinite weights.
+    if let (Some(sx), Some(sy)) = (fix.lon_std_m, fix.lat_std_m) {
+        if sx.is_finite() && sy.is_finite() && (sx > 0.0 || sy > 0.0) {
+            let min_var = match fix.fix_type {
+                4 => 0.0001, // 1 cm RTK Fixed floor
+                5 => 0.01,   // 10 cm RTK Float floor
+                2 => 0.25,   // 0.5 m DGPS floor
+                _ => 1.0,    // 1 m Single floor
+            };
+            let var_e = (sx * sx).max(min_var);
+            let var_n = (sy * sy).max(min_var);
+            let var_u = fix
+                .alt_std_m
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|sz| (sz * sz).max(min_var * 2.0))
+                .unwrap_or_else(|| (var_e + var_n).max(min_var * 2.0));
+            return [var_e, 0.0, 0.0, 0.0, var_n, 0.0, 0.0, 0.0, var_u];
+        }
+    }
+
     let mut horizontal_var = 9.0;
     if let Some(hdop) = fix.hdop {
         horizontal_var = (hdop * hdop).max(0.0004);
@@ -99,16 +130,75 @@ pub fn covariance_for(fix: &FixSample) -> [f64; 9] {
     ]
 }
 
-pub fn lla_to_enu(fix: &FixSample, origin: &Origin) -> Enu {
-    let lat = fix.latitude_deg.unwrap_or(origin.latitude_deg).to_radians();
-    let lon = fix.longitude_deg.unwrap_or(origin.longitude_deg).to_radians();
+/// Convert WGS-84 geodetic `(lat_deg, lon_deg, alt_m)` to ECEF `(x, y, z)` in meters.
+pub fn lla_to_ecef(lat_deg: f64, lon_deg: f64, alt_m: f64) -> [f64; 3] {
+    let lat = lat_deg.to_radians();
+    let lon = lon_deg.to_radians();
+    let (slat, clat) = lat.sin_cos();
+    let (slon, clon) = lon.sin_cos();
+    let n = WGS84_A / (1.0 - WGS84_E2 * slat * slat).sqrt();
+    [
+        (n + alt_m) * clat * clon,
+        (n + alt_m) * clat * slon,
+        (n * (1.0 - WGS84_E2) + alt_m) * slat,
+    ]
+}
+
+/// Exact WGS-84 ellipsoidal LLA -> ECEF -> ENU conversion relative to `origin`.
+pub fn lla_to_enu_coords(lat_deg: f64, lon_deg: f64, alt_m: f64, origin: &Origin) -> Enu {
+    let p = lla_to_ecef(lat_deg, lon_deg, alt_m);
+    let p0 = lla_to_ecef(origin.latitude_deg, origin.longitude_deg, origin.altitude_m);
+    let dx = p[0] - p0[0];
+    let dy = p[1] - p0[1];
+    let dz = p[2] - p0[2];
+
     let lat0 = origin.latitude_deg.to_radians();
     let lon0 = origin.longitude_deg.to_radians();
+    let (slat, clat) = lat0.sin_cos();
+    let (slon, clon) = lon0.sin_cos();
+
     Enu {
-        east: (lon - lon0) * lat0.cos() * EARTH_RADIUS_M,
-        north: (lat - lat0) * EARTH_RADIUS_M,
-        up: fix.altitude_m.unwrap_or(origin.altitude_m) - origin.altitude_m,
+        east: -slon * dx + clon * dy,
+        north: -slat * clon * dx - slat * slon * dy + clat * dz,
+        up: clat * clon * dx + clat * slon * dy + slat * dz,
     }
+}
+
+/// Exact inverse WGS-84 ENU -> ECEF -> LLA conversion matching `sim/runtime/sensors/gnss.py`.
+pub fn enu_to_lla_coords(enu: Enu, origin: &Origin) -> (f64, f64, f64) {
+    let p0 = lla_to_ecef(origin.latitude_deg, origin.longitude_deg, origin.altitude_m);
+    let lat0 = origin.latitude_deg.to_radians();
+    let lon0 = origin.longitude_deg.to_radians();
+    let (slat, clat) = lat0.sin_cos();
+    let (slon, clon) = lon0.sin_cos();
+
+    let x = p0[0] - slon * enu.east - slat * clon * enu.north + clat * clon * enu.up;
+    let y = p0[1] + clon * enu.east - slat * slon * enu.north + clat * slon * enu.up;
+    let z = p0[2] + clat * enu.north + slat * enu.up;
+
+    let p = x.hypot(y);
+    if p < 1e-8 {
+        let lat = if z >= 0.0 { 90.0 } else { -90.0 };
+        let alt = z.abs() - WGS84_A * (1.0 - WGS84_E2).sqrt();
+        return (lat, origin.longitude_deg, alt);
+    }
+    let mut lat = z.atan2(p * (1.0 - WGS84_E2));
+    for _ in 0..12 {
+        let s = lat.sin();
+        let n = WGS84_A / (1.0 - WGS84_E2 * s * s).sqrt();
+        lat = (z + WGS84_E2 * n * s).atan2(p);
+    }
+    let (s, c) = lat.sin_cos();
+    let n = WGS84_A / (1.0 - WGS84_E2 * s * s).sqrt();
+    let alt = p * c + z * s - n * (1.0 - WGS84_E2 * s * s);
+    (lat.to_degrees(), y.atan2(x).to_degrees(), alt)
+}
+
+pub fn lla_to_enu(fix: &FixSample, origin: &Origin) -> Enu {
+    let lat = fix.latitude_deg.unwrap_or(origin.latitude_deg);
+    let lon = fix.longitude_deg.unwrap_or(origin.longitude_deg);
+    let alt = fix.altitude_m.unwrap_or(origin.altitude_m);
+    lla_to_enu_coords(lat, lon, alt, origin)
 }
 
 fn push_json_str_utf8(out: &mut String, value: &str) {
@@ -379,13 +469,33 @@ mod tests {
         assert!((cov_single[8] - 18.0).abs() < 1e-12);
 
         let origin = Origin {
-            latitude_deg: 48.0,
-            longitude_deg: 11.0,
-            altitude_m: 500.0,
+            latitude_deg: 31.304120,
+            longitude_deg: 121.508210,
+            altitude_m: 10.0,
         };
-        let enu = lla_to_enu(&rtk_fixed, &origin);
-        assert!(enu.east > 30_000.0 && enu.east < 45_000.0);
-        assert!(enu.north > 12_000.0 && enu.north < 14_000.0);
-        assert!((enu.up - 45.4).abs() < 1e-9);
+        let target = Enu {
+            east: 1200.0,
+            north: -450.0,
+            up: 18.5,
+        };
+        let (lat, lon, alt) = enu_to_lla_coords(target, &origin);
+        let roundtrip = lla_to_enu_coords(lat, lon, alt, &origin);
+        assert!((roundtrip.east - target.east).abs() < 1e-6);
+        assert!((roundtrip.north - target.north).abs() < 1e-6);
+        assert!((roundtrip.up - target.up).abs() < 1e-6);
+
+        // GST real error stds override coarse HDOP estimate with safe RTK floor.
+        let gst_fix = FixSample {
+            has_fix: true,
+            fix_type: 4,
+            lon_std_m: Some(0.018),
+            lat_std_m: Some(0.024),
+            alt_std_m: Some(0.040),
+            ..rtk_fixed
+        };
+        let cov_gst = covariance_for(&gst_fix);
+        assert!((cov_gst[0] - 0.018 * 0.018).abs() < 1e-12);
+        assert!((cov_gst[4] - 0.024 * 0.024).abs() < 1e-12);
+        assert!((cov_gst[8] - 0.040 * 0.040).abs() < 1e-12);
     }
 }

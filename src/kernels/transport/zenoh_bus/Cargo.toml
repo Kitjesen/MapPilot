@@ -1,12 +1,12 @@
 [package]
 name = "lingtu_zenoh_bus"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 description = "LingTu Zenoh 1.x + SHM + OMG XCDR1 transport core (Rust native + C ABI)"
 
 [lib]
 name = "lingtu_zenoh_bus"
-crate-type = ["rlib", "cdylib"]
+crate-type = ["rlib", "staticlib"]
 
 [[bin]]
 name = "lingtu_dds_probe"
@@ -15,5 +15,8 @@ path = "src/bin/lingtu_dds_probe.rs"
 [dependencies]
 # LingTu uses local TCP/UDP/UnixSock + shared memory; disable unused QUIC, TLS,
 # WebSocket, compression, and auth stacks to cut crate count and link time.
-zenoh = { version = "1.10.2", default-features = false, features = ["transport_tcp", "transport_udp", "transport_unixsock-stream", "shared-memory", "unstable"] }
+zenoh.workspace = true
 zenoh-ext = { version = "1.10.2", default-features = false, features = ["unstable"] }
+
+[profile.release]
+opt-level = 3

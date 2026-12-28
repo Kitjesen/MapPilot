@@ -1,7 +1,7 @@
 [package]
 name = "lingtu_map_dufo"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 description = "LingTu DUFOMap dynamic-point pruning, surface, stairs, and under-floor analysis"
 license = "Apache-2.0"
 

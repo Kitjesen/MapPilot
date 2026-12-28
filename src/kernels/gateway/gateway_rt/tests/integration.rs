@@ -8690,3 +8690,105 @@ async fn navd_gateway_sync_contracts() {
         assert_eq!(ready_blk["motion_ready"], false);
     }
 }
+
+#[tokio::test]
+async fn pure_rust_geo_routes_and_navd_waypoint_dispatch() {
+    // End-to-end zero-Python verification:
+    // PUT/GET /api/v1/geography/map-config -> POST /api/v1/openxnav/start ->
+    // native WaypointMissionCommand -> status -> stop -> /_AMapService traversal guard.
+    let srv = spawn_server("pure_rust_geo", |_, _| {}).await;
+    assert!(srv.state.agent_upstream.is_none(), "must run without Python sidecar");
+
+    // Create active georeferenced map so geo-to-map projection works deterministically.
+    let maps_dir = srv.state.config.maps_dir.clone();
+    let map_dir = maps_dir.join("campus_geo");
+    std::fs::create_dir_all(&map_dir).unwrap();
+    std::fs::write(maps_dir.join("active_map.txt"), "campus_geo").unwrap();
+    std::fs::write(
+        map_dir.join("georef.json"),
+        serde_json::to_string_pretty(&json!({
+            "schema": "lingtu.map_georef.v1",
+            "datum": "WGS84",
+            "origin_lat_deg": 31.3025,
+            "origin_lon_deg": 121.5092,
+            "origin_alt_m": 5.0,
+            "t_enu_to_map_m": [0.0, 0.0, 0.0],
+            "yaw_enu_to_map_rad": 0.0,
+            "locked": true,
+            "source": "rtk_fixed"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Verify map-config save + masked read using a temp config file.
+    let cfg_path = maps_dir.join("amap_test.json");
+    std::env::set_var("LINGTU_AMAP_CONFIG", &cfg_path);
+    let (st, saved) = http_json(
+        srv.addr,
+        Method::PUT,
+        "/api/v1/geography/map-config",
+        &[],
+        Some(json!({"key": "js-k", "security_code": "sec-k", "web_key": "web-k"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "saved={saved}");
+    assert_eq!(saved["state"], "configured");
+    assert_eq!(saved["has_web_key"], true);
+    assert!(!saved.to_string().contains("sec-k"));
+    assert!(!saved.to_string().contains("web-k"));
+
+    // Dispatch a geographic walking route directly to navd via /api/v1/openxnav/start.
+    let (o_lng, o_lat) = lingtu_cloud_ai::geo::wgs84_to_gcj02(121.5092, 31.3025);
+    let poly = vec![
+        [o_lng, o_lat],
+        [o_lng + 0.00025, o_lat],
+        [o_lng + 0.00050, o_lat],
+        [o_lng + 0.00050, o_lat + 0.00025],
+    ];
+    let dest = poly.last().copied().unwrap();
+    let (st, started) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/openxnav/start",
+        &[],
+        Some(json!({
+            "destination": {
+                "name": "大学路咖啡店",
+                "longitude": dest[0],
+                "latitude": dest[1],
+                "datum": "GCJ02"
+            },
+            "polyline_gcj02": poly
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "started={started}");
+    assert_eq!(started["ok"], true);
+    assert_eq!(started["running"], true);
+    assert_eq!(started["anchor_source"], "rtk_fixed");
+    assert!(started["waypoint_count"].as_u64().unwrap_or(0) >= 2);
+
+    // Confirm status reports active mission and stop cancels cleanly.
+    let (st, status_on) =
+        http_json(srv.addr, Method::GET, "/api/v1/openxnav/status", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(status_on["running"], true);
+
+    let (st, stopped) =
+        http_json(srv.addr, Method::POST, "/api/v1/openxnav/stop", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(stopped["running"], false);
+
+    // Path traversal on /_AMapService must fail with 400.
+    let (st, _) = http_json(
+        srv.addr,
+        Method::GET,
+        "/_AMapService/..%2Fetc%2Fpasswd",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    std::env::remove_var("LINGTU_AMAP_CONFIG");
+}

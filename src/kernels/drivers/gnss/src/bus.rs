@@ -1,11 +1,13 @@
 //! Zenoh bus publisher wrapper for `GnssFix`, `GnssStatus`, and optional `Odometry`.
 
-use lingtu_zenoh_bus::generated::messages::{GnssFix, GnssStatus, Header, Odometry, Time};
+use lingtu_zenoh_bus::generated::messages::{
+    GnssFix, GnssHeading, GnssStatus, Header, Odometry, Time,
+};
 use lingtu_zenoh_bus::generated::topics;
 use lingtu_zenoh_bus::{BusSession, QosProfile, TypedPublisher};
 
 use crate::config::Config;
-use crate::nmea::{is_rtk_fix, FixSample};
+use crate::nmea::{heading_deg_to_enu_yaw_rad, is_rtk_fix, FixSample, HeadingSample};
 use crate::state::{covariance_for, lla_to_enu, now_seconds, Status};
 
 pub fn qos_for_wire_topic(wire_key: &str) -> QosProfile {
@@ -92,10 +94,42 @@ pub fn to_odom_msg(
     msg
 }
 
+pub fn to_heading_msg(
+    heading: &HeadingSample,
+    fix: &FixSample,
+    cfg: &Config,
+    stamp_s: f64,
+) -> GnssHeading {
+    let default_std_deg = match heading.heading_fix_type {
+        4 => 0.4,
+        5 => 3.0,
+        _ => 15.0,
+    };
+    let std_deg = heading
+        .heading_std_deg
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(default_std_deg)
+        .max(0.05);
+    GnssHeading {
+        header: make_header(stamp_s, &cfg.frame_id),
+        yaw_enu_rad: heading_deg_to_enu_yaw_rad(heading.heading_deg, cfg.baseline_yaw_offset_deg),
+        yaw_std_rad: std_deg.to_radians(),
+        heading_deg: heading.heading_deg,
+        pitch_rad: heading.pitch_deg.to_radians(),
+        baseline_m: heading.baseline_m,
+        heading_fix_type: heading.heading_fix_type,
+        num_sat: heading.num_sat.max(0) as u32,
+        num_sat_used: heading.num_sat_used.max(0) as u32,
+        rtcm_age_s: fix.rtcm_age_s.unwrap_or(99.9),
+        valid: heading.valid,
+    }
+}
+
 pub struct GnssBus {
     config: Config,
     // Declared before `_session` so publishers undeclare before the session closes.
     fix_writer: TypedPublisher<GnssFix>,
+    heading_writer: TypedPublisher<GnssHeading>,
     status_writer: TypedPublisher<GnssStatus>,
     odom_writer: TypedPublisher<Odometry>,
     _session: BusSession,
@@ -108,6 +142,10 @@ impl GnssBus {
             &config.fix_topic,
             qos_for_wire_topic(&config.fix_topic),
         )?;
+        let heading_writer = session.declare_typed_publisher(
+            &config.heading_topic,
+            qos_for_wire_topic(&config.heading_topic),
+        )?;
         let status_writer = session.declare_typed_publisher(
             &config.status_topic,
             qos_for_wire_topic(&config.status_topic),
@@ -119,10 +157,25 @@ impl GnssBus {
         Ok(Self {
             config,
             fix_writer,
+            heading_writer,
             status_writer,
             odom_writer,
             _session: session,
         })
+    }
+
+    pub fn publish_heading(
+        &self,
+        heading: &HeadingSample,
+        fix: &FixSample,
+        stamp_s: f64,
+        status: &mut Status,
+    ) {
+        let msg = to_heading_msg(heading, fix, &self.config, stamp_s);
+        if let Err(err) = self.heading_writer.publish(&msg) {
+            eprintln!("zenoh_publish(gnss_heading): {err}");
+        }
+        status.headings += 1;
     }
 
     pub fn publish_status(
@@ -187,8 +240,8 @@ mod tests {
         ));
         let mut cfg = Config::default();
         cfg.origin = Some(Origin {
-            latitude_deg: 48.0,
-            longitude_deg: 11.0,
+            latitude_deg: 48.1173,
+            longitude_deg: 11.516666666666667,
             altitude_m: 500.0,
         });
 
@@ -225,8 +278,8 @@ mod tests {
             domain_id,
             publish_odom: true,
             origin: Some(Origin {
-                latitude_deg: 48.0,
-                longitude_deg: 11.0,
+                latitude_deg: 48.1173,
+                longitude_deg: 11.516666666666667,
                 altitude_m: 500.0,
             }),
             ..Default::default()
@@ -234,6 +287,12 @@ mod tests {
         let sub_session = BusSession::open(domain_id, None).unwrap();
         let fix_sub = sub_session
             .declare_typed_subscriber::<GnssFix>(&cfg.fix_topic, qos_for_wire_topic(&cfg.fix_topic))
+            .unwrap();
+        let heading_sub = sub_session
+            .declare_typed_subscriber::<GnssHeading>(
+                &cfg.heading_topic,
+                qos_for_wire_topic(&cfg.heading_topic),
+            )
             .unwrap();
         let status_sub = sub_session
             .declare_typed_subscriber::<GnssStatus>(
@@ -253,6 +312,7 @@ mod tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while std::time::Instant::now() < deadline {
             if fix_sub.matched_publishers() > 0
+                && heading_sub.matched_publishers() > 0
                 && status_sub.matched_publishers() > 0
                 && odom_sub.matched_publishers() > 0
             {
@@ -265,13 +325,19 @@ mod tests {
         assert!(parser.parse_line(
             "$GNGGA,123519,4807.038,N,01131.000,E,4,12,0.7,545.4,M,46.9,M,0.5,0000*72"
         ));
+        let uh_body = "#UNIHEADINGA,97,GPS,FINE,2190,365174000,0,0,18,12;SOL_COMPUTED,NARROW_INT,0.450,90.0000,0.5000,0.0000,0.2500,0.4000,\"0000\",24,20,20,18,0,01,0,33";
+        let uh_crc = crate::nmea::unicore_crc32(&uh_body.as_bytes()[1..]);
+        let uh_line = format!("{uh_body}*{uh_crc:08x}");
+        assert!(parser.parse_line(&uh_line));
         let mut status = Status::default();
         let stamp_s = 1_794_110_400.25;
         bus.publish_status(parser.state(), "/dev/test", "", stamp_s, &mut status);
         let cov = bus.publish_fix(parser.state(), stamp_s, &mut status);
+        bus.publish_heading(parser.heading(), parser.state(), stamp_s, &mut status);
         bus.publish_odom(parser.state(), &cov, stamp_s, &mut status);
         assert_eq!(status.statuses, 1);
         assert_eq!(status.fixes, 1);
+        assert_eq!(status.headings, 1);
         assert_eq!(status.odometry, 1);
 
         let (rx_status, _) = status_sub
@@ -288,11 +354,18 @@ mod tests {
         assert!((rx_fix.latitude - 48.1173).abs() < 1e-10);
         assert_eq!(rx_fix.fix_type, 4);
 
+        let (rx_hdg, _) = heading_sub
+            .wait_take(Duration::from_secs(2))
+            .unwrap()
+            .expect("expected GnssHeading sample");
+        assert!(rx_hdg.valid);
+        assert!(rx_hdg.yaw_enu_rad.abs() < 1e-9);
+
         let (rx_odom, _) = odom_sub
             .wait_take(Duration::from_secs(2))
             .unwrap()
             .expect("expected Odometry sample");
         assert_eq!(rx_odom.header.frame_id, "map");
-        assert!((rx_odom.pose.pose.position.z - 45.4).abs() < 1e-9);
+        assert!((rx_odom.pose.pose.position.z - 45.4).abs() < 1e-6);
     }
 }

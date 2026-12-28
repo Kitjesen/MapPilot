@@ -272,6 +272,35 @@ pub struct BodyTwist {
     pub wz: f64,
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GnssFixSample {
+    pub stamp_s: f64,
+    pub latitude: f64,
+    pub longitude: f64,
+    pub altitude: f64,
+    pub fix_type: i32,
+    pub position_covariance: [f64; 9],
+    pub num_sat: u32,
+    pub num_sat_used: u32,
+    pub hdop: f64,
+    pub rtcm_age_s: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GnssHeadingSample {
+    pub stamp_s: f64,
+    pub yaw_enu_rad: f64,
+    pub yaw_std_rad: f64,
+    pub heading_deg: f64,
+    pub pitch_rad: f64,
+    pub baseline_m: f64,
+    pub heading_fix_type: i32,
+    pub num_sat: u32,
+    pub num_sat_used: u32,
+    pub rtcm_age_s: f64,
+    pub valid: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cloud {
     pub stamp_s: f64,
@@ -709,6 +738,12 @@ pub trait SlamBackend {
     fn feed_imu(&mut self, sample: &ImuSample) -> Status;
     fn feed_lidar(&mut self, frame: &LidarFrame) -> Status;
     fn feed_visual_odom(&mut self, sample: &OdomSample) -> Status;
+    fn feed_gnss_fix(&mut self, _sample: &GnssFixSample) -> Status {
+        Status::ok_default()
+    }
+    fn feed_gnss_heading(&mut self, _sample: &GnssHeadingSample) -> Status {
+        Status::ok_default()
+    }
 
     fn set_initial_pose(&mut self, pose: &Pose3d) -> Status;
     fn relocalize(&mut self, guess: Option<&Pose3d>, search: RelocalizationSearch) -> Status;

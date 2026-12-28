@@ -4,6 +4,7 @@ pub mod agent;
 pub mod commands;
 pub mod diagnostics;
 pub mod follow;
+pub mod geography;
 pub mod health;
 pub mod inspection;
 pub mod localization;
@@ -555,8 +556,25 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         )
         .route(
             "/api/v1/geography/map-config",
-            get(diagnostics::get_geography_map_config),
+            get(geography::get_geography_map_config).put(geography::put_geography_map_config),
         )
+        .route(
+            "/api/v1/geography/verify",
+            post(geography::post_geography_verify),
+        )
+        .route(
+            "/api/v1/geography/poi-search",
+            post(geography::post_geography_poi_search),
+        )
+        .route(
+            "/api/v1/geography/route",
+            post(geography::post_geography_route),
+        )
+        .route(
+            "/api/v1/geography/navigate",
+            post(geography::post_geo_navigate),
+        )
+        .route("/_AMapService/{*path}", get(geography::proxy_amap_js_service))
         .route("/api/v1/measurements", get(diagnostics::get_measurements))
         .route(
             "/api/v1/measurements/{id}",
@@ -628,6 +646,9 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         // Optional semantic AI sidecar reverse proxy for remaining agent/conversation routes
         .route("/api/v1/agent", any(realtime::proxy_agent_upstream))
         .route("/api/v1/agent/{*path}", any(realtime::proxy_agent_upstream))
+        .route("/api/v1/openxnav/start", post(geography::post_geo_navigate))
+        .route("/api/v1/openxnav/stop", post(geography::post_geo_stop))
+        .route("/api/v1/openxnav/status", get(geography::get_geo_status))
         .route("/api/v1/conversations", any(realtime::proxy_agent_upstream))
         .route(
             "/api/v1/conversations/{*path}",

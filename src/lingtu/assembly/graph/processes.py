@@ -676,7 +676,7 @@ def resolve_env_implementation(
 
 
 def optional_process_roles(spec: Mapping[str, Any], *, product: str) -> frozenset[str]:
-    """Read the Product's explicitly nonblocking preview roles."""
+    """Read the Product's explicitly nonblocking optional hardware/preview roles."""
 
     value = spec.get("optional_processes", [])
     if value == []:
@@ -685,8 +685,8 @@ def optional_process_roles(spec: Mapping[str, Any], *, product: str) -> frozense
     selected = set(_process_names(spec.get("processes"), product=product))
     if not roles <= selected:
         raise ValueError(f"Product {product} optional_processes must be selected process roles")
-    if roles - {"video"}:
-        raise ValueError(f"Product {product} only video preview may be optional")
+    if roles - {"video", "gnss"}:
+        raise ValueError(f"Product {product} only video preview or gnss may be optional")
     return roles
 
 

@@ -13,6 +13,7 @@
 pub mod agent;
 pub mod auth;
 pub mod client;
+pub mod geo;
 pub mod http_client;
 
 pub use agent::{

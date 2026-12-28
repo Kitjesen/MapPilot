@@ -197,6 +197,12 @@ pub const GNSS_FIX: TopicContract = TopicContract {
     idl_type: "lingtu.dds.GnssFix",
     qos: QosProfile::HighFreqState,
 };
+pub const GNSS_HEADING: TopicContract = TopicContract {
+    topic: "/gnss/heading",
+    wire_key: "rt/gnss/heading",
+    idl_type: "lingtu.dds.GnssHeading",
+    qos: QosProfile::HighFreqState,
+};
 pub const GNSS_ODOM: TopicContract = TopicContract {
     topic: "/gnss/odom",
     wire_key: "rt/gnss/odom",
@@ -692,6 +698,7 @@ pub const ALL_TOPICS: &[TopicContract] = &[
     GEOFENCE_RESPONSE,
     GLOBAL_PATH,
     GNSS_FIX,
+    GNSS_HEADING,
     GNSS_ODOM,
     GNSS_STATUS,
     IMU,

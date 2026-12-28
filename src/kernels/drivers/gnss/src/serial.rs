@@ -5,7 +5,7 @@ mod linux {
     use std::collections::BTreeSet;
     use std::ffi::{c_int, c_ulong};
     use std::fs::{self, File, OpenOptions};
-    use std::io::{ErrorKind, Read};
+    use std::io::{ErrorKind, Read, Write};
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
     use std::path::Path;
@@ -153,6 +153,20 @@ mod linux {
         String::new()
     }
 
+    /// Cloneable writer handle sharing the open serial fd so an NTRIP thread can feed RTCM3.
+    pub struct SerialWriter {
+        file: File,
+        device: String,
+    }
+
+    impl SerialWriter {
+        pub fn write_all_bytes(&mut self, data: &[u8]) -> Result<(), String> {
+            self.file
+                .write_all(data)
+                .map_err(|e| format!("serial write failed on {}: {e}", self.device))
+        }
+    }
+
     pub struct SerialReader {
         device: String,
         baud: i32,
@@ -180,6 +194,27 @@ mod linux {
 
         pub fn close(&mut self) {
             self.file = None;
+        }
+
+        pub fn write_all_bytes(&mut self, data: &[u8]) -> Result<(), String> {
+            self.open()?;
+            let file = self.file.as_mut().expect("file open after open()");
+            file.write_all(data)
+                .map_err(|e| format!("serial write failed on {}: {e}", self.device))
+        }
+
+        pub fn try_clone_writer(&self) -> Result<SerialWriter, String> {
+            let file = self
+                .file
+                .as_ref()
+                .ok_or_else(|| format!("serial port not open: {}", self.device))?;
+            let cloned = file
+                .try_clone()
+                .map_err(|e| format!("serial fd clone failed on {}: {e}", self.device))?;
+            Ok(SerialWriter {
+                file: cloned,
+                device: self.device.clone(),
+            })
         }
 
         pub fn open(&mut self) -> Result<(), String> {
@@ -416,6 +451,14 @@ mod stub {
         String::new()
     }
 
+    pub struct SerialWriter;
+
+    impl SerialWriter {
+        pub fn write_all_bytes(&mut self, _data: &[u8]) -> Result<(), String> {
+            Err("GNSS serial writer is only supported on Linux POSIX targets".to_owned())
+        }
+    }
+
     pub struct SerialReader {
         device: String,
     }
@@ -439,14 +482,30 @@ mod stub {
             Err("WTRTK-980 serial reader is only supported on Linux POSIX targets".to_owned())
         }
 
+        pub fn write_all_bytes(&mut self, _data: &[u8]) -> Result<(), String> {
+            Err("WTRTK-980 serial writer is only supported on Linux POSIX targets".to_owned())
+        }
+
+        pub fn try_clone_writer(&self) -> Result<SerialWriter, String> {
+            Err("WTRTK-980 serial writer is only supported on Linux POSIX targets".to_owned())
+        }
+
         pub fn read_line(&mut self) -> Result<Option<String>, String> {
             Err("WTRTK-980 serial reader is only supported on Linux POSIX targets".to_owned())
         }
     }
 }
 
+/// Recommended Unicore UM982 startup commands enabling fixed-baseline dual-antenna heading + GST.
+pub const UM982_INIT_COMMANDS: &[&str] = &[
+    "CONFIG HEADING FIXLENGTH\r\n",
+    "GPGGA COM1 0.1\r\n",
+    "GPGST COM1 0.1\r\n",
+    "UNIHEADINGA COM1 0.1\r\n",
+];
+
 #[cfg(target_os = "linux")]
-pub use linux::{find_wtrtk980_device, list_serial_devices, SerialReader};
+pub use linux::{find_wtrtk980_device, list_serial_devices, SerialReader, SerialWriter};
 
 #[cfg(not(target_os = "linux"))]
-pub use stub::{find_wtrtk980_device, list_serial_devices, SerialReader};
+pub use stub::{find_wtrtk980_device, list_serial_devices, SerialReader, SerialWriter};

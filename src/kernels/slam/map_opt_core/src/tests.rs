@@ -1430,3 +1430,299 @@ fn stress_6dof_pgo_invalid_inputs() {
     let (_, r4) = pgo::solve_6dof_gravity_pgo(&[p0, p1, p2], &[e01], &[], &cfg);
     assert_eq!(r4.status, LT_MAP_OPT_PGO_DISCONNECTED);
 }
+
+// Open-loop 1 km outdoor traverse with severe yaw drift (>30 m error, ZERO LiDAR loops)
+// + 20% urban-canyon multipath outliers (5 m spikes) + heading glitch is straightened to <5 cm RMSE
+// by dual-antenna RTK priors and Cauchy robust weighting.
+#[test]
+fn gnss_pgo_open_loop_1km_drift_and_multipath_rejection() {
+    use crate::georef::{
+        enu_to_lla, lla_to_enu, read_georef_json, read_gnss_priors_txt, write_georef_json,
+        write_gnss_priors_txt, GnssKeyframePrior, MapGeoRef,
+    };
+
+    let n = 100usize;
+    let step_m = 10.0; // 990 m total open-loop road
+    let true_yaw_enu_to_map = 0.62_f64; // ~35.5 deg arbitrary initial startup heading
+    let (sy, cy) = true_yaw_enu_to_map.sin_cos();
+    let true_t_enu_to_map = [-12.5, 4.2, -0.8];
+
+    // Ground truth trajectory in map frame (straight 990 m along +X with gentle 2 m hill).
+    let mut gt_poses = Vec::with_capacity(n);
+    for i in 0..n {
+        let s = (i as f64) * step_m;
+        let z = 2.0 * (s / 300.0).sin();
+        gt_poses.push(se3::pose_with_rpy(
+            LtMapOptPose { x: s, y: 0.0, z, ..Default::default() },
+            0.0,
+            0.0,
+            0.0,
+        ));
+    }
+
+    // Drifted LTLIO odometry: 0.25 deg yaw bias per 10 m step -> 25 deg total bend (~210 m error!).
+    let yaw_bias_per_step = 0.25_f64.to_radians();
+    let mut drifted = vec![gt_poses[0]];
+    let mut edges = Vec::with_capacity(n - 1);
+    for i in 0..(n - 1) {
+        let true_rel = se3::between_poses(gt_poses[i], gt_poses[i + 1]);
+        let biased_rel = se3::pose_with_rpy(
+            LtMapOptPose { x: true_rel.x, y: true_rel.y, z: true_rel.z, ..Default::default() },
+            0.0,
+            0.0,
+            yaw_bias_per_step,
+        );
+        drifted.push(se3::compose_pose(drifted[i], biased_rel));
+        edges.push(make_edge(i, i + 1, biased_rel, 100.0));
+    }
+    let pre_err = se3::pose_translation_distance(drifted[n - 1], gt_poses[n - 1]);
+    assert!(pre_err > 150.0, "expected severe open-loop drift, got {pre_err:.1} m");
+
+    // Simulate indoor start (nodes 0..15 have NO GNSS) -> outdoor UM982 dual-antenna RTK (15..100),
+    // with 20% gross 5 m urban-canyon multipath position jumps and 5% 90 deg heading glitches.
+    let mut enu_priors = Vec::new();
+    for i in 15..n {
+        let gt = gt_poses[i];
+        let dx = gt.x - true_t_enu_to_map[0];
+        let dy = gt.y - true_t_enu_to_map[1];
+        let dz = gt.z - true_t_enu_to_map[2];
+        let mut enu = [cy * dx + sy * dy, -sy * dx + cy * dy, dz];
+        let mut yaw_enu = crate::georef::wrap_pi(-true_yaw_enu_to_map);
+
+        if i % 5 == 0 {
+            // 20% gross multipath position spike (5 m lateral).
+            enu[1] += 5.0;
+        }
+        if i % 20 == 3 {
+            // 5% heading glitch (90 deg).
+            yaw_enu = crate::georef::wrap_pi(yaw_enu + std::f64::consts::FRAC_PI_2);
+        }
+        enu_priors.push(GnssKeyframePrior {
+            node_index: i,
+            enu_xyz: enu,
+            pos_info: [2500.0, 2500.0, 250.0], // sigma_xy = 2 cm, sigma_z = 6.3 cm
+            has_yaw: true,
+            yaw_enu_rad: yaw_enu,
+            yaw_info: 1.0 / (0.007_f64.powi(2)), // ~0.4 deg dual-antenna std
+            fix_type: 4,
+        });
+    }
+
+    let base_georef = MapGeoRef {
+        origin_lat_deg: 31.304120,
+        origin_lon_deg: 121.508210,
+        origin_alt_m: 10.0,
+        source: "dual_rtk".to_owned(),
+        ..Default::default()
+    };
+    let cfg = LtMapOptPgoConfig {
+        max_iterations: 80,
+        ..Default::default()
+    };
+    let (solved, refined_georef, report) = pgo::solve_gravity_pgo_with_gnss_alignment(
+        &drifted,
+        &drifted,
+        &edges,
+        &enu_priors,
+        base_georef,
+        2.0,
+        &cfg,
+    );
+    assert_eq!(report.status, LT_MAP_OPT_PGO_OK, "report={report:?}");
+    assert!(refined_georef.locked);
+    assert_eq!(solved.len(), n);
+
+    // Verify georeferenced ENU accuracy across the entire 850 m outdoor segment (nodes 15..100):
+    // projecting solved map poses into ENU via refined_georef must match true ENU to < 5 cm RMSE
+    // despite 210 m open-loop drift, 20% 5 m multipath spikes, and 5% 90 deg heading glitches!
+    let mut enu_sq_err = 0.0;
+    for i in 15..n {
+        let gt = gt_poses[i];
+        let dx = gt.x - true_t_enu_to_map[0];
+        let dy = gt.y - true_t_enu_to_map[1];
+        let dz = gt.z - true_t_enu_to_map[2];
+        let true_enu = [cy * dx + sy * dy, -sy * dx + cy * dy, dz];
+        let est_enu = refined_georef.map_to_enu_point([solved[i].x, solved[i].y, solved[i].z]);
+        let d2 = (est_enu[0] - true_enu[0]).powi(2)
+            + (est_enu[1] - true_enu[1]).powi(2)
+            + (est_enu[2] - true_enu[2]).powi(2);
+        enu_sq_err += d2;
+    }
+    let enu_rmse = (enu_sq_err / ((n - 15) as f64)).sqrt();
+    assert!(
+        enu_rmse < 0.05,
+        "outdoor 850m georeferenced ENU RMSE too large (pre={pre_err:.1}m, post_enu_rmse={enu_rmse:.4}m)"
+    );
+    assert!(refined_georef.rms_m < 0.05, "georef rms too high: {}", refined_georef.rms_m);
+
+    // Also test outdoor-native ENU optimization (fix_pose_zero = false): 0..100 directly in ENU -> < 3 cm absolute!
+    let mut all_enu_priors = Vec::new();
+    for i in 0..n {
+        let gt = gt_poses[i];
+        let mut p_xyz = [gt.x, gt.y, gt.z];
+        let mut yaw_m = 0.0;
+        if i > 0 && i % 5 == 0 {
+            p_xyz[1] += 5.0; // 20% 5 m multipath spikes
+        }
+        if i > 0 && i % 20 == 3 {
+            yaw_m = std::f64::consts::FRAC_PI_2;
+        }
+        all_enu_priors.push(pgo::LtMapOptGnssPrior {
+            node_index: i,
+            position_xyz: p_xyz,
+            position_info: [2500.0, 2500.0, 250.0],
+            yaw_rad: yaw_m,
+            yaw_info: 1.0 / (0.007_f64.powi(2)),
+            robust_kernel: pgo::LT_MAP_OPT_KERNEL_HUBER,
+            _pad: 0,
+            robust_delta: 15.0,
+        });
+    }
+    let (huber_poses, hrep) = pgo::solve_gravity_pgo_with_priors(
+        &drifted,
+        &drifted,
+        &edges,
+        &all_enu_priors,
+        false,
+        &cfg,
+    );
+    assert_eq!(hrep.status, LT_MAP_OPT_PGO_OK);
+    for gp in &mut all_enu_priors {
+        gp.robust_kernel = pgo::LT_MAP_OPT_KERNEL_CAUCHY;
+        gp.robust_delta = 2.0;
+    }
+    let (enu_native, erep) = pgo::solve_gravity_pgo_with_priors(
+        &huber_poses,
+        &drifted,
+        &edges,
+        &all_enu_priors,
+        false,
+        &cfg,
+    );
+    assert_eq!(erep.status, LT_MAP_OPT_PGO_OK);
+    let mut abs_sq = 0.0;
+    for i in 0..n {
+        let e = se3::pose_translation_distance(enu_native[i], gt_poses[i]);
+        abs_sq += e * e;
+    }
+    let abs_rmse = (abs_sq / (n as f64)).sqrt();
+    assert!(abs_rmse < 0.03, "ENU-native 1km absolute RMSE too large: {abs_rmse:.4}m");
+
+    // WGS-84 LLA <-> ENU + georef.json / gnss_priors.txt round-trip verification.
+    let (lat, lon, alt) = enu_to_lla([340.5, -125.25, 4.75], 31.30412, 121.50821, 10.0);
+    let enu_rt = lla_to_enu(lat, lon, alt, 31.30412, 121.50821, 10.0);
+    assert!((enu_rt[0] - 340.5).abs() < 1e-6);
+    assert!((enu_rt[1] + 125.25).abs() < 1e-6);
+    assert!((enu_rt[2] - 4.75).abs() < 1e-6);
+
+    let tmp_dir = std::env::temp_dir().join("lingtu_georef_roundtrip_test");
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let gpath = tmp_dir.join("georef.json");
+    let ppath = tmp_dir.join("gnss_priors.txt");
+    write_georef_json(&gpath, &refined_georef).unwrap();
+    write_gnss_priors_txt(&ppath, &enu_priors).unwrap();
+    let g_read = read_georef_json(&gpath).unwrap();
+    let p_read = read_gnss_priors_txt(&ppath).unwrap();
+    assert_eq!(g_read.locked, true);
+    assert!((g_read.yaw_enu_to_map_rad - refined_georef.yaw_enu_to_map_rad).abs() < 1e-6);
+    assert_eq!(p_read.len(), enu_priors.len());
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+// 6-DoF soft-gravity GNSS PGO eliminates a 0.5 deg initial IMU gravity tilt across an
+// outdoor + GPS-denied indoor hall trajectory while rejecting 20% gross multipath spikes.
+#[test]
+fn gnss_pgo_6dof_removes_initial_imu_tilt() {
+    use crate::georef::{GnssKeyframePrior, MapGeoRef};
+
+    let n = 100usize;
+    let step_m = 1.0; // 40 m outdoor RTK + 60 m GPS-denied flat indoor hall
+    let gt_poses: Vec<LtMapOptPose> = (0..n)
+        .map(|i| LtMapOptPose { x: i as f64 * step_m, y: 0.0, z: 0.0, ..Default::default() })
+        .collect();
+
+    // Inject 0.50 deg initial IMU pitch tilt at node 0: raw trajectory rises linearly to +0.86 m!
+    let tilt_rad = -0.50_f64.to_radians();
+    let r_tilt = se3::pose_with_rpy(LtMapOptPose::identity(), 0.0, tilt_rad, 0.0);
+    let mut tilted = Vec::with_capacity(n);
+    for &p in &gt_poses {
+        tilted.push(se3::compose_pose(r_tilt, p));
+    }
+    let mut edges = Vec::with_capacity(n - 1);
+    for i in 0..(n - 1) {
+        let rel = se3::between_poses(tilted[i], tilted[i + 1]);
+        let mut info = [0.0; 21];
+        info[0] = 100_000.0;
+        info[6] = 100_000.0;
+        info[11] = 100_000.0;
+        info[15] = 1_600.0;
+        info[18] = 1_600.0;
+        info[20] = 1_600.0;
+        edges.push(LtMapOptEdge {
+            from_index: i,
+            to_index: i + 1,
+            pose_from_to: rel,
+            information_upper: info,
+            robust_kernel: LT_MAP_OPT_KERNEL_L2,
+            _pad: 0,
+            robust_delta: 0.0,
+        });
+    }
+
+    let z_rmse_raw = (tilted.iter().map(|p| p.z * p.z).sum::<f64>() / n as f64).sqrt();
+    assert!(z_rmse_raw > 0.40, "expected tilted raw Z RMSE > 0.40 m, got {z_rmse_raw:.3}");
+
+    // Outdoor GNSS priors only on nodes 0..40 (nodes 40..100 are completely GPS-denied indoor hall),
+    // with 20% gross 4 m multipath Z/Y spikes.
+    let mut priors = Vec::new();
+    for i in 0..40 {
+        let mut enu = [gt_poses[i].x, gt_poses[i].y, gt_poses[i].z];
+        if i > 0 && i % 5 == 0 {
+            enu[1] += 4.0;
+            enu[2] += 4.0;
+        }
+        priors.push(GnssKeyframePrior {
+            node_index: i,
+            enu_xyz: enu,
+            pos_info: [2500.0, 2500.0, 625.0],
+            has_yaw: false,
+            yaw_enu_rad: 0.0,
+            yaw_info: 0.0,
+            fix_type: 4,
+        });
+    }
+
+    let cfg = LtMapOptPgoConfig {
+        max_iterations: 80,
+        ..Default::default()
+    };
+    let (solved, georef, rep) = pgo::solve_6dof_gravity_pgo_with_gnss_alignment(
+        &tilted,
+        &tilted,
+        &edges,
+        &priors,
+        MapGeoRef {
+            origin_lat_deg: 48.78,
+            origin_lon_deg: 9.17,
+            origin_alt_m: 250.0,
+            ..Default::default()
+        },
+        2.0,
+        &cfg,
+    );
+    assert_eq!(rep.status, LT_MAP_OPT_PGO_OK, "6-DoF GNSS PGO failed: {rep:?}");
+    let z_rmse_post = (solved
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let enu = georef.map_to_enu_point([p.x, p.y, p.z]);
+            (enu[2] - gt_poses[i].z).powi(2)
+        })
+        .sum::<f64>()
+        / n as f64)
+        .sqrt();
+    assert!(
+        z_rmse_post < 0.05,
+        "6-DoF GNSS PGO failed to level 0.5 deg IMU tilt across indoor hall: raw={z_rmse_raw:.3}m post={z_rmse_post:.4}m"
+    );
+}

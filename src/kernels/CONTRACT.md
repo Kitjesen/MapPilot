@@ -1,34 +1,41 @@
-# LingTu Compute Kernel Contract
+# LingTu Compute Kernel & Native Runtime Contract
 
-This directory is the convergence point for deployable LingTu compute kernels.
-The goal is not to rewrite every algorithm at once. The goal is to make every
-core algorithm runnable behind a small, stable, language-neutral boundary.
+This directory is the Rust workspace root for LingTu's deployable compute
+kernels and pure-Rust native runtime services. Core algorithms stay behind
+small, deterministic, language-neutral boundaries independent of Python Host
+orchestration.
 
 ## What Belongs Here
 
-Portable compute kernels:
+1. **Portable compute kernels** (`*_core`, `nav_geom`, `nav_local`, `nav_ctrl`,
+   `map_io`, `map_occ`, `map_dufo`, `pointcloud_codec`, `vision_core`,
+   `camera_lidar_optimizer`):
+   - Localization math, LiDAR-inertial update, ICP/GICP registration, and PGO.
+   - Terrain, elevation, DUFOMap pruning, occupancy, MLS routing, and safety kernels.
+   - Local planning (ESDF-MPPI), path safety, exploration, inspection, and tracking kernels.
+   - Zero-copy codec, perception, and calibration kernels behind C ABI or PyO3 boundaries.
+2. **Native Rust runtime services** (`*_rt`, `drivers/*`, `media/*`,
+   `recording_cli`, `sim_adapters`, `transport/zenoh_bus`):
+   - Pure-Rust Zenoh/SHM/XCDR1 daemons, sensor/driver bridges, and field CLIs
+     that consume the compute kernels above over typed cross-process contracts.
 
-- Localization math, LiDAR-inertial update, ICP-style registration.
-- Terrain, elevation, obstacle, traversability, and safety scoring kernels.
-- Local planning, path scoring, path following, and waypoint state kernels.
-- Thin adapter kernels that normalize native planner outputs.
+What does **not** belong here:
 
-Runtime integration does not belong here:
-
-- ROS2 nodes, launch files, systemd services, shell deployment scripts.
-- Gateway, CLI, REST, WebSocket, LCM, DDS, or hardware drivers.
+- ROS2 nodes, launch files, systemd unit files, or shell deployment scripts.
 - Python Module lifecycle, HostBuilder wiring, logging dashboards, or UI code.
 
 ## Required Boundary
 
-Every kernel must declare one of these boundaries:
+Every in-process or cross-process kernel exposes one of these boundaries:
 
-- `c_abi`: hot-path in-process ABI for Python, Rust, Dart FFI, or C++ callers.
-- `process_abi`: coarse planner/optimizer ABI over files, JSON lines, CBOR, or a
-  local service process.
+- `rlib`: internal pure-Rust dependency consumed by native `*_rt` services.
+- `c_abi`: hot-path in-process ABI (`cdylib` / `staticlib`, or safe PyO3 in
+  `vision_core`) for Python, Rust, Dart FFI, or C++ callers.
+- `process_abi`: coarse planner/optimizer or daemon boundary over Zenoh/XCDR1,
+  files, JSON lines, or a local service process.
 
 Do not expose C++ classes, Python objects, STL containers, exceptions, or
-allocator ownership across the stable boundary.
+allocator ownership across a stable `c_abi` boundary.
 
 ## C ABI Rules
 
@@ -55,13 +62,17 @@ Required lifecycle:
 - `step` or `process`
 - `last_error` or diagnostic output
 
-## Language Strategy
+## Language & Workspace Strategy
 
-- C++ portable remains valid for existing heavy kernels.
-- Rust is preferred for new small deterministic kernels such as path safety,
-  waypoint tracking, geometry validation, and path follower pilots.
-- Dart should consume kernels through FFI or process ABI. It should not own
-  real-time robot compute loops.
+- Pure Rust (`edition = "2021"`) is the default implementation language for
+  both compute kernels and native field runtimes, with `#![forbid(unsafe_code)]`
+  preferred on pure algorithm modules.
+- Legacy C++ compute kernels in `nav/`, `maps/`, `slam/`, and `recording/` have
+  been retired; only thin vendor C/C++ shims remain where required by hardware
+  SDKs (`drivers/motion_core/cpp/`, `media/camera_rt/cpp/`).
+- Shared crate metadata (`version`, `edition`) and multi-crate external
+  dependencies are managed centrally via `[workspace.package]` and
+  `[workspace.dependencies]` in root [`Cargo.toml`](../../Cargo.toml).
 - Python remains orchestration and fallback. Python fallback is useful for dev
   and smoke tests, but it is not the production hot path.
 
@@ -72,13 +83,13 @@ Each migrated kernel needs golden fixtures before replacement:
 - `manifest.json` with schema version, units, frames, tolerances, and source.
 - Binary arrays as `.npy` or `.npz` when NumPy is already available in tests.
 - A small JSON fixture is acceptable for scalar/state-machine kernels.
-- The C++ reference, Python fallback, and any Rust candidate must run the same
-  fixture and produce equivalent output within the declared tolerance.
+- The reference implementation, Python fallback, and Rust kernel must run the
+  same fixture and produce equivalent output within the declared tolerance.
 
 ## Current Kernel Catalog
 
 The Python-facing kernel migration catalog is defined in
-`src/kernels/catalog.py`, and the full 24-crate Rust workspace inventory is
-maintained in `Cargo.toml` and `src/kernels/FILES.md`.
+[`catalog.py`](catalog.py), and the full 34-crate Rust workspace inventory is
+maintained in root [`Cargo.toml`](../../Cargo.toml) and [`FILES.md`](FILES.md).
 
 Do not add placeholder target directories here for speculative rewrites.

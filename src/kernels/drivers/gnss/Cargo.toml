@@ -1,7 +1,7 @@
 [package]
 name = "lingtu_gnss_dds"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 description = "LingTu pure-Rust WTRTK-980 NMEA-0183 serial to Zenoh GNSS publisher"
 license = "Apache-2.0"
 

@@ -43,6 +43,7 @@ class RuntimeTopics:
     geofence_response: str = "/nav/geofence/response"
     global_path: str = "/nav/global_path"
     gnss_fix: str = "/gnss/fix"
+    gnss_heading: str = "/gnss/heading"
     gnss_odom: str = "/gnss/odom"
     gnss_status: str = "/gnss/status"
     goal_point: str = "/nav/goal_point"
@@ -334,6 +335,12 @@ TOPIC_SPECS = {
         "/gnss/fix",
         "rt/gnss/fix",
         "lingtu.dds.GnssFix",
+        "HighFreqState",
+    ),
+    "/gnss/heading": TopicSpec(
+        "/gnss/heading",
+        "rt/gnss/heading",
+        "lingtu.dds.GnssHeading",
         "HighFreqState",
     ),
     "/gnss/odom": TopicSpec(

@@ -459,6 +459,37 @@ pub fn to_odom_sample(raw: &msg::Odometry) -> OdomSample {
     }
 }
 
+pub fn to_gnss_fix_sample(raw: &msg::GnssFix) -> crate::types::GnssFixSample {
+    crate::types::GnssFixSample {
+        stamp_s: stamp_seconds(&raw.header.stamp),
+        latitude: raw.latitude,
+        longitude: raw.longitude,
+        altitude: raw.altitude,
+        fix_type: raw.fix_type,
+        position_covariance: raw.position_covariance,
+        num_sat: raw.num_sat,
+        num_sat_used: raw.num_sat_used,
+        hdop: raw.hdop,
+        rtcm_age_s: raw.rtcm_age_s,
+    }
+}
+
+pub fn to_gnss_heading_sample(raw: &msg::GnssHeading) -> crate::types::GnssHeadingSample {
+    crate::types::GnssHeadingSample {
+        stamp_s: stamp_seconds(&raw.header.stamp),
+        yaw_enu_rad: raw.yaw_enu_rad,
+        yaw_std_rad: raw.yaw_std_rad,
+        heading_deg: raw.heading_deg,
+        pitch_rad: raw.pitch_rad,
+        baseline_m: raw.baseline_m,
+        heading_fix_type: raw.heading_fix_type,
+        num_sat: raw.num_sat,
+        num_sat_used: raw.num_sat_used,
+        rtcm_age_s: raw.rtcm_age_s,
+        valid: raw.valid,
+    }
+}
+
 pub fn to_dds_pose(pose: &Pose3d) -> msg::Pose {
     msg::Pose {
         position: msg::Point {
@@ -1094,6 +1125,7 @@ pub fn health_json(
         "odom_prior_age_s": out.odom_prior_age_s,
         "odom_prior_error_xy_m": out.odom_prior_error_xy_m,
         "odom_prior_map_points": out.odom_prior_map_points,
+        "gnss_fusion_health": gnss_fusion_health_val(&out.gnss_fusion_health),
         "imu_input": imu_frame_input_val(imu_frame_input),
     })
     .to_string()
@@ -1940,6 +1972,8 @@ struct ZenohSlamBus {
     lidar_reader: TypedSubscriber<msg::LivoxFrame>,
     imu_reader: TypedSubscriber<msg::Imu>,
     odom_prior_reader: TypedSubscriber<msg::Odometry>,
+    gnss_fix_reader: TypedSubscriber<msg::GnssFix>,
+    gnss_heading_reader: TypedSubscriber<msg::GnssHeading>,
     map_snapshot_request_reader: TypedSubscriber<msg::SlamMapSnapshotRequest>,
     geometry_applied_reader: TypedSubscriber<msg::SlamMapGeometryApplied>,
     relocalization_request_reader: TypedSubscriber<msg::RelocalizationRequest>,
@@ -1976,6 +2010,14 @@ impl ZenohSlamBus {
         let odom_prior_reader = session.declare_typed_subscriber::<msg::Odometry>(
             topics::ODOM_PRIOR.wire_key,
             topics::ODOM_PRIOR.qos,
+        )?;
+        let gnss_fix_reader = session.declare_typed_subscriber::<msg::GnssFix>(
+            topics::GNSS_FIX.wire_key,
+            topics::GNSS_FIX.qos,
+        )?;
+        let gnss_heading_reader = session.declare_typed_subscriber::<msg::GnssHeading>(
+            topics::GNSS_HEADING.wire_key,
+            topics::GNSS_HEADING.qos,
         )?;
         let map_snapshot_request_reader = session
             .declare_typed_subscriber::<msg::SlamMapSnapshotRequest>(
@@ -2051,6 +2093,8 @@ impl ZenohSlamBus {
             lidar_reader,
             imu_reader,
             odom_prior_reader,
+            gnss_fix_reader,
+            gnss_heading_reader,
             map_snapshot_request_reader,
             geometry_applied_reader,
             relocalization_request_reader,
@@ -2091,6 +2135,24 @@ impl ZenohSlamBus {
             &self.odom_prior_reader,
             "odom_prior",
             SENSOR_STREAM_MAX_SAMPLES,
+            handler,
+        );
+    }
+
+    fn drain_gnss_fix(&self, handler: impl FnMut(msg::GnssFix)) {
+        drain_latest_subscriber(
+            &self.gnss_fix_reader,
+            "gnss_fix",
+            SENSOR_STREAM_BATCH_SAMPLES,
+            handler,
+        );
+    }
+
+    fn drain_gnss_heading(&self, handler: impl FnMut(msg::GnssHeading)) {
+        drain_latest_subscriber(
+            &self.gnss_heading_reader,
+            "gnss_heading",
+            SENSOR_STREAM_BATCH_SAMPLES,
             handler,
         );
     }
@@ -2494,13 +2556,21 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
             }
         });
 
-        // 3. Drain odom prior.
+        // 3. Drain odom prior and dual-antenna RTK GNSS streams.
         bus.drain_odom_prior(|raw| {
             let sample = to_odom_sample(&raw);
             let s = backend.feed_visual_odom(&sample);
             if !s.ok {
                 eprintln!("feedOdomPrior: {}", s.message);
             }
+        });
+        bus.drain_gnss_heading(|raw| {
+            let sample = to_gnss_heading_sample(&raw);
+            let _ = backend.feed_gnss_heading(&sample);
+        });
+        bus.drain_gnss_fix(|raw| {
+            let sample = to_gnss_fix_sample(&raw);
+            let _ = backend.feed_gnss_fix(&sample);
         });
 
         // 4. Drain typed SlamMapSnapshotRequest (/slam/map_command).

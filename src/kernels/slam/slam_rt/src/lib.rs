@@ -8,6 +8,7 @@
 
 pub mod distance;
 pub mod frames;
+pub mod gnss_fusion;
 pub mod imu_frame_contract;
 pub mod imu_process;
 pub mod json_escape;

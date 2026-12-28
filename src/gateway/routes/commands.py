@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from typing import Any
 
-from fastapi import HTTPException, Query
+from fastapi import HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
 
 from gateway.navigation.commands import (
@@ -279,6 +280,161 @@ def register_command_routes(app, gw, *, profile: str = "full") -> None:
     )
     async def post_instruction(body: InstructionRequest):
         return await asyncio.to_thread(send, gw, body)
+
+    @app.get("/api/v1/geography/map-config", summary="Read browser-safe Amap configuration state")
+    async def get_geography_map_config():
+        from gateway.services.geography import load_amap_config
+
+        data = await asyncio.to_thread(load_amap_config)
+        return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+    @app.put("/api/v1/geography/map-config", summary="Save local Amap JS and Web Service keys")
+    async def put_geography_map_config(body: dict[str, Any]):
+        from gateway.services.geography import save_amap_config
+
+        try:
+            data = await asyncio.to_thread(
+                save_amap_config,
+                key=body.get("key"),
+                security_code=body.get("security_code"),
+                web_key=body.get("web_key"),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/v1/geography/verify", summary="Verify Amap Web Service key with a lightweight probe")
+    async def post_geography_verify(body: dict[str, Any] | None = None):
+        from gateway.services.geography import verify_amap_web_key
+
+        explicit = str(body.get("web_key") or "").strip() if isinstance(body, dict) else ""
+        result = await asyncio.to_thread(verify_amap_web_key, explicit or None)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/v1/geography/poi-search", summary="Search Amap POIs by keyword")
+    async def post_geography_poi_search(body: dict[str, Any]):
+        from gateway.services.geography import search_geographic_pois
+
+        keywords = str(body.get("keywords") or "").strip()
+        if not keywords:
+            raise HTTPException(status_code=422, detail="keywords are required")
+        city = str(body.get("city") or "").strip()
+        loc_raw = body.get("location")
+        loc: tuple[float, float] | None = None
+        if isinstance(loc_raw, dict) and loc_raw.get("longitude") is not None and loc_raw.get("latitude") is not None:
+            try:
+                lng_v, lat_v = float(loc_raw["longitude"]), float(loc_raw["latitude"])
+                if math.isfinite(lng_v) and math.isfinite(lat_v):
+                    loc = (lng_v, lat_v)
+            except (TypeError, ValueError):
+                loc = None
+        bounds_raw = body.get("bounds_gcj02")
+        bounds: tuple[float, float, float, float] | None = None
+        if isinstance(bounds_raw, list) and len(bounds_raw) == 4:
+            try:
+                vals = tuple(float(v) for v in bounds_raw)
+                if all(math.isfinite(v) for v in vals):
+                    bounds = vals  # type: ignore[assignment]
+            except (TypeError, ValueError):
+                bounds = None
+        limit = int(body.get("limit") or 8)
+        result = await asyncio.to_thread(
+            search_geographic_pois,
+            keywords=keywords,
+            city=city,
+            location_gcj02=loc,
+            bounds_gcj02=bounds,
+            limit=limit,
+        )
+        status_code = 200 if result.get("ok") else 503
+        return JSONResponse(result, status_code=status_code, headers={"Cache-Control": "no-store"})
+
+    @app.get("/_AMapService/{path:path}", summary="Amap JS API 2.0 security proxy")
+    async def proxy_amap_js_service(path: str, request: Request):
+        from gateway.services.geography import proxy_amap_service
+
+        status_code, content, media_type = await asyncio.to_thread(
+            proxy_amap_service, path, request.url.query
+        )
+        return Response(
+            content=content,
+            status_code=status_code,
+            media_type=media_type,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.post("/api/v1/geography/route", summary="Plan outdoor walking route via Amap")
+    async def post_geography_route(body: dict[str, Any]):
+        from gateway.services.geography import plan_geographic_route
+
+        origin = body.get("origin") if isinstance(body.get("origin"), dict) else {}
+        dest = body.get("destination") if isinstance(body.get("destination"), dict) else {}
+        try:
+            dest_lng = float(dest["longitude"])
+            dest_lat = float(dest["latitude"])
+            origin_lng = float(origin["longitude"]) if origin.get("longitude") is not None else None
+            origin_lat = float(origin["latitude"]) if origin.get("latitude") is not None else None
+        except (KeyError, TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail="valid destination coordinates are required") from exc
+        if not (math.isfinite(dest_lng) and math.isfinite(dest_lat)):
+            raise HTTPException(status_code=422, detail="destination coordinates must be finite")
+        if (origin_lng is not None and not math.isfinite(origin_lng)) or (
+            origin_lat is not None and not math.isfinite(origin_lat)
+        ):
+            raise HTTPException(status_code=422, detail="origin coordinates must be finite")
+        result = await asyncio.to_thread(
+            plan_geographic_route,
+            origin_lng=origin_lng,
+            origin_lat=origin_lat,
+            dest_lng=dest_lng,
+            dest_lat=dest_lat,
+            origin_datum=str(origin.get("datum") or "GCJ02"),
+            dest_datum=str(dest.get("datum") or "GCJ02"),
+        )
+        status_code = 200 if result.get("ok") else 503
+        return JSONResponse(result, status_code=status_code, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/v1/openxnav/start", summary="Start OpenXNav open-world navigation run")
+    async def post_openxnav_start(body: dict[str, Any]):
+        instruction = str(body.get("instruction") or "").strip()
+        dest = body.get("destination") if isinstance(body.get("destination"), dict) else None
+        if not instruction and dest is not None:
+            dest_name = str(dest.get("name") or "").strip()
+            if dest_name:
+                instruction = f"导航前往 {dest_name}"
+            elif dest.get("longitude") is not None and dest.get("latitude") is not None:
+                instruction = f"导航前往 ({dest['longitude']}, {dest['latitude']})"
+        if not instruction:
+            raise HTTPException(status_code=422, detail="instruction or destination is required")
+
+        runtime = getattr(gw, "_openxnav_runtime", None)
+        if runtime is not None and callable(getattr(runtime, "start", None)):
+            result = await asyncio.to_thread(runtime.start, instruction, body)
+            return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+        # Fallback: dispatch through existing Agent instruction boundary so Host handles it cleanly.
+        req = InstructionRequest(text=instruction)
+        resp = await asyncio.to_thread(send, gw, req)
+        return resp
+
+    @app.post("/api/v1/openxnav/stop", summary="Stop active OpenXNav navigation run")
+    async def post_openxnav_stop():
+        runtime = getattr(gw, "_openxnav_runtime", None)
+        if runtime is not None and callable(getattr(runtime, "stop", None)):
+            result = await asyncio.to_thread(runtime.stop)
+            return JSONResponse(result, headers={"Cache-Control": "no-store"})
+        return await asyncio.to_thread(stop, gw, None)
+
+    @app.get("/api/v1/openxnav/status", summary="Inspect active OpenXNav navigation state")
+    async def get_openxnav_status():
+        runtime = getattr(gw, "_openxnav_runtime", None)
+        if runtime is not None and callable(getattr(runtime, "status", None)):
+            result = await asyncio.to_thread(runtime.status)
+            return JSONResponse(result, headers={"Cache-Control": "no-store"})
+        return JSONResponse(
+            {"running": False, "run_id": None, "last_event": None},
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.get("/api/v1/agent/runs/{run_id}", summary="Read the current Agent run by identity")
     async def get_agent_run(run_id: str):

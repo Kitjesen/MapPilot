@@ -28,13 +28,14 @@ const DEFAULT_MAX_TURNS: usize = 8;
 
 const SYSTEM_PROMPT: &str = "\
 你是灵途（LingTu）具身四足机器人导航与巡检决策大脑。\
-你可以调用工具查看机器人当前状态、地图兴趣点（POI）、下发单点或多点连续导航/循环巡逻/往返/返航任务、跳过阻塞点、停止运动、开启视觉跟随、自主探索或调用摄像头视觉检查。\
+你可以调用工具查看机器人当前状态、地图兴趣点（POI）、搜索室外真实地点/商铺、规划步行路线、下发室内外连续导航/循环巡逻/往返/返航任务、跳过阻塞点、停止运动、开启视觉跟随、自主探索或调用摄像头视觉检查。\
 规则：\
-1. 涉及具体地点名称（如厨房、门口、充电桩）时，先调用 list_pois 查询坐标，再调用 navigate_to_poi、navigate_to_pose 或 navigate_waypoints。\
-2. 用户要求依次去多个地点、途经多点、循环巡逻、往返或最后返回起点时，直接调用 navigate_waypoints 一次下发完整多点任务。\
-3. 若急停已触发或用户要求停止，立即调用 stop_robot 并如实反馈。\
-4. 需要看清前方环境或确认物体状态时，调用 inspect_camera。\
-5. 回复简洁直白，不编造未执行的物理动作。";
+1. 涉及室内已建图地点名称（如厨房、门口、充电桩）时，先调用 list_pois 查询坐标，再调用 navigate_to_poi、navigate_to_pose 或 navigate_waypoints。\
+2. 涉及室外街区、店铺、大厦、驿站等外部地点时，先调用 search_place 查询经纬度，再按需调用 plan_walking_route 查看路线或 navigate_geo_route 直接沿步行路线导航。\
+3. 用户要求依次去多个地点、途经多点、循环巡逻、往返或最后返回起点时，直接调用 navigate_waypoints 一次下发完整多点任务。\
+4. 若急停已触发或用户要求停止，立即调用 stop_robot 并如实反馈。\
+5. 需要看清前方环境或确认物体状态时，调用 inspect_camera。\
+6. 回复简洁直白，不编造未执行的物理动作。";
 
 /// Native Rust robot capability boundary wired directly onto `GatewayState`.
 pub trait RobotToolExecutor: Send + Sync + 'static {
@@ -58,6 +59,40 @@ pub trait RobotToolExecutor: Send + Sync + 'static {
     fn stop_exploration(&self, reason: &str) -> BoxFuture<'_, Result<Value, String>>;
     fn posture_command(&self, posture: &str) -> BoxFuture<'_, Result<Value, String>>;
     fn capture_camera_jpeg(&self) -> BoxFuture<'_, Option<Vec<u8>>>;
+    fn search_place(&self, keywords: &str, city: &str) -> BoxFuture<'_, Result<Value, String>> {
+        let kw = keywords.to_owned();
+        let c = city.to_owned();
+        Box::pin(async move {
+            let resp = crate::geo::search_pois(&crate::geo::PoiSearchRequest {
+                keywords: kw,
+                city: c,
+                location_gcj02: None,
+                bounds_gcj02: None,
+                limit: 6,
+            })
+            .await;
+            serde_json::to_value(resp).map_err(|e| e.to_string())
+        })
+    }
+    fn plan_walking_route(
+        &self,
+        _dest_lng: f64,
+        _dest_lat: f64,
+        _dest_datum: &str,
+        _origin_lng: Option<f64>,
+        _origin_lat: Option<f64>,
+    ) -> BoxFuture<'_, Result<Value, String>> {
+        Box::pin(async { Err("plan_walking_route unsupported".to_owned()) })
+    }
+    fn navigate_geo_route(
+        &self,
+        _dest_lng: f64,
+        _dest_lat: f64,
+        _dest_name: &str,
+        _dest_datum: &str,
+    ) -> BoxFuture<'_, Result<Value, String>> {
+        Box::pin(async { Err("navigate_geo_route unsupported".to_owned()) })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -449,6 +484,58 @@ impl RobotAgentRuntime {
                     .ok_or("missing 'posture'")?;
                 self.executor.posture_command(posture).await
             }
+            "search_place" => {
+                let keywords = args
+                    .get("keywords")
+                    .or_else(|| args.get("query"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("missing 'keywords'")?;
+                let city = args.get("city").and_then(Value::as_str).unwrap_or("");
+                self.executor.search_place(keywords, city).await
+            }
+            "plan_walking_route" => {
+                let dest_lng = args
+                    .get("dest_lng")
+                    .or_else(|| args.get("longitude"))
+                    .and_then(Value::as_f64)
+                    .ok_or("missing numeric 'dest_lng'")?;
+                let dest_lat = args
+                    .get("dest_lat")
+                    .or_else(|| args.get("latitude"))
+                    .and_then(Value::as_f64)
+                    .ok_or("missing numeric 'dest_lat'")?;
+                let dest_datum = args
+                    .get("dest_datum")
+                    .and_then(Value::as_str)
+                    .unwrap_or("GCJ02");
+                let origin_lng = args.get("origin_lng").and_then(Value::as_f64);
+                let origin_lat = args.get("origin_lat").and_then(Value::as_f64);
+                self.executor
+                    .plan_walking_route(dest_lng, dest_lat, dest_datum, origin_lng, origin_lat)
+                    .await
+            }
+            "navigate_geo_route" => {
+                let dest_lng = args
+                    .get("dest_lng")
+                    .or_else(|| args.get("longitude"))
+                    .and_then(Value::as_f64)
+                    .ok_or("missing numeric 'dest_lng'")?;
+                let dest_lat = args
+                    .get("dest_lat")
+                    .or_else(|| args.get("latitude"))
+                    .and_then(Value::as_f64)
+                    .ok_or("missing numeric 'dest_lat'")?;
+                let dest_name = args.get("dest_name").and_then(Value::as_str).unwrap_or("");
+                let dest_datum = args
+                    .get("dest_datum")
+                    .and_then(Value::as_str)
+                    .unwrap_or("GCJ02");
+                self.executor
+                    .navigate_geo_route(dest_lng, dest_lat, dest_name, dest_datum)
+                    .await
+            }
             "inspect_camera" => {
                 let question = args
                     .get("question")
@@ -617,6 +704,56 @@ fn robot_tool_definitions() -> Vec<Value> {
                 "name": "get_waypoint_mission_status",
                 "description": "查询当前多点导航任务的进度、剩余距离和点位状态。",
                 "parameters": { "type": "object", "properties": {} }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "search_place",
+                "description": "查询外部城市地图中的真实店铺、建筑或地标，返回名称、地址与 GCJ02 经纬度。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "keywords": { "type": "string", "description": "店铺或地点关键词" },
+                        "city": { "type": "string", "description": "可选城市名称，如 上海" }
+                    },
+                    "required": ["keywords"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "plan_walking_route",
+                "description": "规划从当前卫星定位（或指定起点）到目标经纬度的步行路线，返回距离、耗时与逐段指引。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "dest_lng": { "type": "number" },
+                        "dest_lat": { "type": "number" },
+                        "dest_datum": { "type": "string", "enum": ["GCJ02", "WGS84"] },
+                        "origin_lng": { "type": "number" },
+                        "origin_lat": { "type": "number" }
+                    },
+                    "required": ["dest_lng", "dest_lat"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "navigate_geo_route",
+                "description": "规划室外步行路线并直接转为局部连续航点任务下发给底层避障导航执行。",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "dest_lng": { "type": "number" },
+                        "dest_lat": { "type": "number" },
+                        "dest_name": { "type": "string" },
+                        "dest_datum": { "type": "string", "enum": ["GCJ02", "WGS84"] }
+                    },
+                    "required": ["dest_lng", "dest_lat"]
+                }
             }
         }),
         json!({

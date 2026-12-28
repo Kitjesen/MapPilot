@@ -139,3 +139,29 @@ slam:
     consistency_m: 0.4
     consistency_rad: 0.1
     odom_variance: [0.000001, 0.000001, 0.000001, 0.0001, 0.0001, 0.0001]
+
+  # Dual-antenna RTK GNSS fusion (Unicore UM982). Passive when no /gnss/fix arrives.
+  gnss_fusion:
+    enabled: true
+    # Primary antenna (ANT1) position in body frame [x, y, z] (m). Override per robot rig.
+    antenna_offset_m: [0.0, 0.0, 0.0]
+    # Dual-antenna baseline length ANT1->ANT2 (m); 0.0 disables rigid baseline-length gating.
+    baseline_length_m: 0.0
+    baseline_length_tol_m: 0.05
+    max_rtcm_age_s: 5.0
+    max_heading_age_s: 1.0
+    max_fix_age_s: 1.5
+    outage_gap_s: 3.0
+    max_delta_pos_err_m: 0.35
+    z_variance_scale: 4.0
+    sky_occlusion_elevation_deg: 30.0
+    max_sky_occlusion_variance_scale: 16.0
+    indoor_ceiling_guard: true
+    indoor_occlusion_threshold: 0.80
+    sliding_window_size: 15
+    cauchy_delta_m: 0.50
+    max_smooth_trans_step_m: 0.15
+    max_smooth_yaw_step_deg: 3.0
+    mapless_auto_anchor: true
+    reloc_false_lock_veto_m: 3.5
+    min_traj_lock_distance_m: 10.0

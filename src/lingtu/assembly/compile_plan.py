@@ -202,6 +202,21 @@ def compile_run_plan(
     process_control = str(
         implementation.get("process_control") or "module"
     ).strip()
+    if (
+        env_name == "real"
+        and env_spec.robot_config is not None
+        and env_spec.robot_config.gnss.enabled
+        and "gnss" in set(implementation.get("provided_roles") or ())
+    ):
+        product_spec = copy.deepcopy(dict(product_spec))
+        proc_list = list(product_spec.get("processes") or ())
+        if "gnss" not in proc_list:
+            proc_list.append("gnss")
+            product_spec["processes"] = proc_list
+        opt_list = list(product_spec.get("optional_processes") or ())
+        if "gnss" not in opt_list:
+            opt_list.append("gnss")
+            product_spec["optional_processes"] = opt_list
     resolved_product_variant = resolved.product_variant
     required_topics, required_capabilities = product_requirements(resolved_product, product_spec)
 
@@ -791,6 +806,32 @@ def _process_environment(
                 env_spec.slam_config_ref.relative_to(_REPO_ROOT).as_posix()
                 if env_spec.slam_config_ref is not None
                 else None
+            )
+            if robot_config.gnss.enabled:
+                gnss = robot_config.gnss
+                off = gnss.antenna_offset
+                values.update(
+                    {
+                        "LINGTU_SLAM_GNSS_ENABLED": "1",
+                        "LINGTU_SLAM_GNSS_ANTENNA_OFFSET_M": f"{off.x},{off.y},{off.z}",
+                        "LINGTU_SLAM_GNSS_BASELINE_LENGTH_M": gnss.baseline_length_m,
+                        "LINGTU_SLAM_GNSS_BASELINE_LENGTH_TOL_M": gnss.baseline_length_tol_m,
+                        "LINGTU_SLAM_GNSS_MAX_RTCM_AGE_S": gnss.max_rtcm_age_s,
+                    }
+                )
+            else:
+                values["LINGTU_SLAM_GNSS_ENABLED"] = "0"
+        if "gnss" in roles:
+            gnss = robot_config.gnss
+            values.update(
+                {
+                    "LINGTU_GNSS_DEVICE": gnss.device,
+                    "LINGTU_GNSS_BAUD": gnss.baud,
+                    "LINGTU_GNSS_BASELINE_YAW_OFFSET_DEG": gnss.baseline_yaw_offset_deg,
+                    "LINGTU_GNSS_TIME_OFFSET_S": gnss.time_offset_s,
+                    "LINGTU_GNSS_INIT_UM982": "1" if gnss.init_um982 else "0",
+                    "LINGTU_GNSS_STATUS_FILE": "/dev/shm/lingtu/gnss_status.json",
+                }
             )
         if "lidar" in roles:
             environment.update(lidar_environment(settings["lidar"], robot_config))

@@ -587,6 +587,21 @@ pub fn voxel_downsample(
     output
 }
 
+pub(crate) fn stride_points(points: &[LtMapOptPoint], max_points: usize) -> Vec<LtMapOptPoint> {
+    let limit = max_points.max(1);
+    if points.len() <= limit {
+        return points.to_vec();
+    }
+    let stride = ((points.len() as f64) / (limit as f64)).ceil() as usize;
+    let mut out = Vec::with_capacity(limit);
+    let mut idx = 0usize;
+    while idx < points.len() && out.len() < limit {
+        out.push(points[idx]);
+        idx += stride;
+    }
+    out
+}
+
 pub fn gravity_aligned_cloud(
     body_cloud: &[LtMapOptPoint],
     map_body: LtMapOptPose,
@@ -595,7 +610,7 @@ pub fn gravity_aligned_cloud(
     body_cloud.iter().map(|&p| tf.apply_point(p)).collect()
 }
 
-pub fn build_submap_cached(
+pub(crate) fn build_submap_unstrided(
     body_clouds: &[&[LtMapOptPoint]],
     poses: &[LtMapOptPose],
     anchor: usize,
@@ -617,7 +632,17 @@ pub fn build_submap_cached(
             }
         }
     }
-    voxel_downsample(&accumulated, options.voxel_size_m, options.max_points_per_submap)
+    voxel_downsample(&accumulated, options.voxel_size_m, usize::MAX)
+}
+
+pub fn build_submap_cached(
+    body_clouds: &[&[LtMapOptPoint]],
+    poses: &[LtMapOptPose],
+    anchor: usize,
+    options: &LtMapOptLoopOptions,
+) -> Vec<LtMapOptPoint> {
+    let dense = build_submap_unstrided(body_clouds, poses, anchor, options);
+    stride_points(&dense, options.max_points_per_submap)
 }
 
 // ============================================================================
@@ -1149,13 +1174,14 @@ fn estimate_normal_from_neighbors(
 }
 
 fn compute_normals_parallel(
-    points: &[LtMapOptPoint],
+    query_points: &[LtMapOptPoint],
+    support_points: &[LtMapOptPoint],
     grid: &VoxelRadiusGrid,
     options: &LtMapOptLoopOptions,
 ) -> Vec<NormalEstimate> {
-    let mut normals = vec![NormalEstimate::default(); points.len()];
+    let mut normals = vec![NormalEstimate::default(); query_points.len()];
     let radius_sq = options.normal_radius_m * options.normal_radius_m;
-    let threads = if points.len() >= 2048 {
+    let threads = if query_points.len() >= 2048 {
         std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
@@ -1165,23 +1191,23 @@ fn compute_normals_parallel(
     };
     if threads <= 1 {
         let mut neighbors = Vec::with_capacity(64);
-        for (i, &center) in points.iter().enumerate() {
-            grid.radius_search(points, center, radius_sq, &mut neighbors);
-            normals[i] = estimate_normal_from_neighbors(points, &neighbors, options);
+        for (i, &center) in query_points.iter().enumerate() {
+            grid.radius_search(support_points, center, radius_sq, &mut neighbors);
+            normals[i] = estimate_normal_from_neighbors(support_points, &neighbors, options);
         }
         return normals;
     }
 
-    let chunk_size = points.len().div_ceil(threads);
+    let chunk_size = query_points.len().div_ceil(threads);
     std::thread::scope(|s| {
         for (chunk_idx, out_chunk) in normals.chunks_mut(chunk_size).enumerate() {
             let start = chunk_idx * chunk_size;
             s.spawn(move || {
                 let mut neighbors = Vec::with_capacity(64);
                 for (offset, dst) in out_chunk.iter_mut().enumerate() {
-                    let center = points[start + offset];
-                    grid.radius_search(points, center, radius_sq, &mut neighbors);
-                    *dst = estimate_normal_from_neighbors(points, &neighbors, options);
+                    let center = query_points[start + offset];
+                    grid.radius_search(support_points, center, radius_sq, &mut neighbors);
+                    *dst = estimate_normal_from_neighbors(support_points, &neighbors, options);
                 }
             });
         }
@@ -1196,18 +1222,23 @@ pub struct PreparedCloud {
 }
 
 impl PreparedCloud {
-    pub fn build(points: Vec<LtMapOptPoint>, options: &LtMapOptLoopOptions) -> Self {
-        if let Some(grid) = VoxelRadiusGrid::build(&points, options.normal_radius_m) {
+    fn build_with_support_inner(
+        points: Vec<LtMapOptPoint>,
+        support: Option<&[LtMapOptPoint]>,
+        options: &LtMapOptLoopOptions,
+    ) -> Self {
+        let support_pts = support.unwrap_or(&points);
+        if let Some(grid) = VoxelRadiusGrid::build(support_pts, options.normal_radius_m) {
             let (match_index, normals) = if points.len() >= 2048 {
                 std::thread::scope(|s| {
                     let kd_handle = s.spawn(|| FlatKdTree::build(&points));
-                    let normals = compute_normals_parallel(&points, &grid, options);
+                    let normals = compute_normals_parallel(&points, support_pts, &grid, options);
                     let match_index = kd_handle.join().expect("kd-tree builder panicked");
                     (match_index, normals)
                 })
             } else {
                 let match_index = FlatKdTree::build(&points);
-                let normals = compute_normals_parallel(&points, &grid, options);
+                let normals = compute_normals_parallel(&points, support_pts, &grid, options);
                 (match_index, normals)
             };
             return Self {
@@ -1218,18 +1249,34 @@ impl PreparedCloud {
         }
 
         let match_index = FlatKdTree::build(&points);
+        let support_kd = support.map(FlatKdTree::build);
+        let kd_ref = support_kd.as_ref().unwrap_or(&match_index);
         let mut normals = vec![NormalEstimate::default(); points.len()];
         let radius_sq = options.normal_radius_m * options.normal_radius_m;
         let mut neighbors = Vec::with_capacity(64);
         for (i, &center) in points.iter().enumerate() {
-            match_index.radius_search(center, radius_sq, &mut neighbors);
-            normals[i] = estimate_normal_from_neighbors(&points, &neighbors, options);
+            kd_ref.radius_search(center, radius_sq, &mut neighbors);
+            normals[i] = estimate_normal_from_neighbors(support_pts, &neighbors, options);
         }
         Self {
             points,
             match_index,
             normals,
         }
+    }
+
+    pub fn build(points: Vec<LtMapOptPoint>, options: &LtMapOptLoopOptions) -> Self {
+        Self::build_with_support_inner(points, None, options)
+    }
+
+    /// Builds KD-tree on `points` (bounded ICP cloud) while estimating PCA normals against
+    /// `support` (unstrided voxel cloud) so submap striding never starves `normal_min_neighbors`.
+    pub fn build_with_support(
+        points: Vec<LtMapOptPoint>,
+        support: &[LtMapOptPoint],
+        options: &LtMapOptLoopOptions,
+    ) -> Self {
+        Self::build_with_support_inner(points, Some(support), options)
     }
 
     pub fn from_body_patch(
@@ -1239,6 +1286,20 @@ impl PreparedCloud {
     ) -> Self {
         let gravity_points = gravity_aligned_cloud(body_cloud, map_body_pose);
         Self::build(gravity_points, options)
+    }
+
+    pub fn from_body_patch_with_budget(
+        unstrided_body_cloud: &[LtMapOptPoint],
+        map_body_pose: LtMapOptPose,
+        options: &LtMapOptLoopOptions,
+    ) -> Self {
+        let dense_grav = gravity_aligned_cloud(unstrided_body_cloud, map_body_pose);
+        if dense_grav.len() <= options.max_points_per_submap {
+            Self::build(dense_grav, options)
+        } else {
+            let sampled = stride_points(&dense_grav, options.max_points_per_submap);
+            Self::build_with_support(sampled, &dense_grav, options)
+        }
     }
 }
 
@@ -2346,24 +2407,26 @@ fn register_4dof(
 
     let mut planar_corrs: Vec<&Correspondence> = Vec::with_capacity(corrs.len());
     let mut used_target = vec![0u8; target.len()];
+    let mut unique_targets = 0usize;
     let mut planar_centroid = [0.0; 2];
     for c in &corrs {
-        if c.target_index >= prepared_target.normals.len()
-            || used_target[c.target_index] != 0
-            || !prepared_target.normals[c.target_index].valid
-        {
+        if c.target_index >= prepared_target.normals.len() || used_target[c.target_index] != 0 {
             continue;
         }
         used_target[c.target_index] = 1;
+        unique_targets += 1;
+        if !prepared_target.normals[c.target_index].valid {
+            continue;
+        }
         planar_corrs.push(c);
         planar_centroid[0] += c.source_transformed[0];
         planar_centroid[1] += c.source_transformed[1];
     }
     result.planar_inliers = planar_corrs.len();
-    result.planar_inlier_ratio = if corrs.is_empty() {
+    result.planar_inlier_ratio = if unique_targets == 0 {
         0.0
     } else {
-        (result.planar_inliers as f64) / (corrs.len() as f64)
+        (result.planar_inliers as f64) / (unique_targets as f64)
     };
     if !planar_corrs.is_empty() {
         let inv_p = 1.0 / (planar_corrs.len() as f64);
@@ -2892,19 +2955,23 @@ pub fn verify_loop_constraints_cached(
 
     let anchor_data = parallel_fill(needed_anchors.len(), |k| {
         let index = needed_anchors[k];
+        let dense = build_submap_unstrided(body_clouds, poses, index, options);
+        let was_strided = dense.len() > options.max_points_per_submap;
         let submap = gravity_aligned_cloud(
-            &build_submap_cached(body_clouds, poses, index, options),
+            &stride_points(&dense, options.max_points_per_submap),
             poses[index],
         );
         let desc = make_descriptor(&submap, options);
-        (index, submap, desc)
+        (index, submap, desc, was_strided)
     });
 
     let mut gravity_submaps: Vec<Vec<LtMapOptPoint>> = vec![Vec::new(); poses.len()];
     let mut descriptors: Vec<Descriptor> = vec![Descriptor::default(); poses.len()];
-    for (idx, submap, desc) in anchor_data {
+    let mut submap_strided: Vec<bool> = vec![false; poses.len()];
+    for (idx, submap, desc, strided) in anchor_data {
         gravity_submaps[idx] = submap;
         descriptors[idx] = desc;
+        submap_strided[idx] = strided;
     }
 
     let path = cumulative_path(poses);
@@ -2914,8 +2981,21 @@ pub fn verify_loop_constraints_cached(
     let prepared_submaps: Vec<OnceLock<PreparedCloud>> =
         (0..poses.len()).map(|_| OnceLock::new()).collect();
     let get_prepared = |index: usize| -> &PreparedCloud {
-        prepared_submaps[index]
-            .get_or_init(|| PreparedCloud::build(gravity_submaps[index].clone(), options))
+        prepared_submaps[index].get_or_init(|| {
+            if submap_strided[index] {
+                let dense_grav = gravity_aligned_cloud(
+                    &build_submap_unstrided(body_clouds, poses, index, options),
+                    poses[index],
+                );
+                PreparedCloud::build_with_support(
+                    gravity_submaps[index].clone(),
+                    &dense_grav,
+                    options,
+                )
+            } else {
+                PreparedCloud::build(gravity_submaps[index].clone(), options)
+            }
+        })
     };
 
     // Work-stealing parallel verification across candidates.

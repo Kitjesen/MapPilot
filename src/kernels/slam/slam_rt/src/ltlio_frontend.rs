@@ -429,8 +429,18 @@ impl LtlioFrontend {
             .unwrap_or_else(|| IkdMap::new(LtSlamIkdMapConfig::default()).expect("default ikd map"));
         let _ = ikd_map.init(cfg.map_resolution);
         let _ = ikd_map.enable_voxel_map(build_voxel_map_config(&cfg));
-        let scale_voxelizer = ScaleAwareVoxelizer::new(cfg.scale_voxel)
+        let max_scale_leaf = if cfg.scan_resolution > 0.0 {
+            (cfg.scan_resolution * 1.4).clamp(0.25, 0.40)
+        } else {
+            0.35
+        };
+        let mut scale_cfg = cfg.scale_voxel;
+        if cfg.scan_resolution > 0.0 {
+            scale_cfg.initial_leaf = cfg.scan_resolution.clamp(0.05, max_scale_leaf);
+        }
+        let mut scale_voxelizer = ScaleAwareVoxelizer::new(scale_cfg)
             .unwrap_or_else(|| ScaleAwareVoxelizer::new(LtSlamScaleVoxelConfig::default()).expect("default scale voxelizer"));
+        scale_voxelizer.set_leaf_bounds(0.05, max_scale_leaf);
         let adaptive_voxel_size = if cfg.scan_resolution > 0.0 {
             cfg.scan_resolution
         } else {
@@ -511,7 +521,17 @@ impl LtlioFrontend {
         let _ = self.ikd_map.init(self.cfg.map_resolution);
         let _ = self.ikd_map.enable_voxel_map(build_voxel_map_config(&self.cfg));
         self.match_cache = ScanMatchCache::new();
-        let _ = self.scale_voxelizer.configure(self.cfg.scale_voxel);
+        let max_scale_leaf = if self.cfg.scan_resolution > 0.0 {
+            (self.cfg.scan_resolution * 1.4).clamp(0.25, 0.40)
+        } else {
+            0.35
+        };
+        let mut scale_cfg = self.cfg.scale_voxel;
+        if self.cfg.scan_resolution > 0.0 {
+            scale_cfg.initial_leaf = self.cfg.scan_resolution.clamp(0.05, max_scale_leaf);
+        }
+        let _ = self.scale_voxelizer.configure(scale_cfg);
+        self.scale_voxelizer.set_leaf_bounds(0.05, max_scale_leaf);
         self.scale_voxelizer.reset();
         self.adaptive_voxel_size = if self.cfg.scan_resolution > 0.0 {
             self.cfg.scan_resolution
@@ -993,8 +1013,17 @@ impl LtlioFrontend {
         }
         let scan_end_s = scan_start_s + (max_offset_ns as f64) * 1.0e-9;
 
+        // Near-field retention down to 0.20 m in confined spaces is only safe when
+        // body_self_filter_box explicitly strips robot chassis/limb hits in body frame.
+        let adaptive_near_field =
+            self.cfg.scale_aware_sampling_enabled && self.cfg.body_self_filter_box.is_some();
+        let intake_blind_m = if adaptive_near_field {
+            self.cfg.blind_m.min(0.20)
+        } else {
+            self.cfg.blind_m
+        };
         let deskew_cfg = LtSlamDeskewConfig {
-            blind_m: self.cfg.blind_m,
+            blind_m: intake_blind_m,
             max_range_m: self.cfg.max_range_m,
             stride: self.cfg.point_filter_num.max(1),
             skip_first: u8::from(self.cfg.skip_first),
@@ -1137,12 +1166,24 @@ impl LtlioFrontend {
         };
         let mut est_pts = vec![LtSlamPoint::default(); selected.len()];
         let (mapping_pts, sampling_leaf_size_m, sampling_scale_m) = if scale_aware {
+            let effective_blind_m = if adaptive_near_field {
+                let s = self.scale_voxelizer.last_scale_indicator();
+                let t = if s > 0.0 {
+                    ((s - 2.5) / 1.5).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let narrow_min = self.cfg.blind_m.min(0.20);
+                narrow_min + t * (self.cfg.blind_m - narrow_min)
+            } else {
+                self.cfg.blind_m
+            };
             let stats = self
                 .scale_voxelizer
                 .process_points(
                     &selected,
                     scan_end_s,
-                    self.cfg.blind_m,
+                    effective_blind_m,
                     &mut mapping_buffer,
                     &mut est_pts,
                 )

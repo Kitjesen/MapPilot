@@ -1,7 +1,7 @@
 [package]
 name = "lingtu_livox_lidar"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 description = "LingTu pure-Rust Livox MID-360 / MID-360S SDK2 driver and Zenoh/LTU1 streamer"
 license = "Apache-2.0"
 
@@ -16,8 +16,8 @@ path = "src/bin/livox_sdk2_stream.rs"
 
 [dependencies]
 lingtu_zenoh_bus = { path = "../../transport/zenoh_bus" }
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde.workspace = true
+serde_json.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc.workspace = true

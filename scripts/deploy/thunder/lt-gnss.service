@@ -18,12 +18,23 @@ Environment=LINGTU_GNSS_FRAME_ID=gnss_antenna
 Environment=LINGTU_GNSS_MAP_FRAME_ID=map
 Environment=LINGTU_GNSS_STATUS_FILE=/dev/shm/lingtu/gnss_status.json
 Environment=LINGTU_GNSS_FIX_TOPIC=rt/gnss/fix
+Environment=LINGTU_GNSS_HEADING_TOPIC=rt/gnss/heading
 Environment=LINGTU_GNSS_STATUS_TOPIC=rt/gnss/status
 Environment=LINGTU_GNSS_ODOM_TOPIC=rt/gnss/odom
 Environment=LINGTU_GNSS_PUBLISH_ODOM=0
+Environment=LINGTU_GNSS_BASELINE_YAW_OFFSET_DEG=0
+Environment=LINGTU_GNSS_TIME_OFFSET_S=0
+Environment=LINGTU_GNSS_INIT_UM982=0
 Environment=LINGTU_GNSS_ORIGIN_LAT=
 Environment=LINGTU_GNSS_ORIGIN_LON=
 Environment=LINGTU_GNSS_ORIGIN_ALT=0
+# Optional NTRIP RTK differential caster (supply credentials via /etc/lingtu/stack.env).
+Environment=LINGTU_NTRIP_HOST=
+Environment=LINGTU_NTRIP_PORT=2101
+Environment=LINGTU_NTRIP_MOUNT=
+Environment=LINGTU_NTRIP_USER=
+Environment=LINGTU_NTRIP_PASSWORD=
+Environment=LINGTU_NTRIP_GGA_INTERVAL_S=5
 Environment=LINGTU_DDS_DOMAIN_ID=0
 EnvironmentFile=-/opt/lingtu/current/etc/lingtu/release-runtime.env
 EnvironmentFile=-/run/lingtu/session.env

@@ -1,16 +1,73 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowDown, ArrowUp, Calendar, Download, Globe2, LocateFixed, MapPin, Plus, Trash2, Upload, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, Calendar, Download, Globe2, KeyRound, LocateFixed, MapPin, Navigation, Plus, Route, Search, Square, Trash2, Upload, X } from 'lucide-react'
 import { ModalShell } from './Modal'
 import { InspectionCalendar } from './InspectionCalendar'
 import * as api from '../services/api'
 import type { InspectionRoute, InspectionTaskStatusResponse, MapInfo } from '../types'
 import { text, type Locale } from '../i18n'
 import { dashboardFetch } from '../services/observationMode'
-import { fetchAMapConfig, amapPositions, loadAMap, type AMapAPI } from '../services/amap'
 import { GEOGRAPHIC_DRAFT_KEY, MAX_GEOGRAPHIC_POINTS, geographicPoint, parseGeographicPoints,
   serializeGeographicPoints, type GeographicDatum, type GeographicPoint } from '../services/geographicPoints'
 import { operatorReasonMessage } from '../services/navigationStatus'
 import styles from './GeographicPlanner.module.css'
+
+const TILE_SIZE = 256
+const MIN_ZOOM = 4
+const MAX_ZOOM = 18
+
+function wgs84ToGcj02(lng: number, lat: number): [number, number] {
+  if (lng < 72.004 || lng > 137.8347 || lat < 0.8293 || lat > 55.8271) return [lng, lat]
+  const a = 6378245.0
+  const ee = 0.00669342162296594323
+  const x = lng - 105.0
+  const y = lat - 35.0
+  let dlat = -100 + 2 * x + 3 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * Math.sqrt(Math.abs(x))
+    + (20 * Math.sin(6 * x * Math.PI) + 20 * Math.sin(2 * x * Math.PI)) * 2 / 3
+    + (20 * Math.sin(y * Math.PI) + 40 * Math.sin(y / 3 * Math.PI)) * 2 / 3
+    + (160 * Math.sin(y / 12 * Math.PI) + 320 * Math.sin(y * Math.PI / 30)) * 2 / 3
+  let dlng = 300 + x + 2 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * Math.sqrt(Math.abs(x))
+    + (20 * Math.sin(6 * x * Math.PI) + 20 * Math.sin(2 * x * Math.PI)) * 2 / 3
+    + (20 * Math.sin(x * Math.PI) + 40 * Math.sin(x / 3 * Math.PI)) * 2 / 3
+    + (150 * Math.sin(x / 12 * Math.PI) + 300 * Math.sin(x / 30 * Math.PI)) * 2 / 3
+  const rad = (lat * Math.PI) / 180
+  const magic = 1 - ee * Math.sin(rad) ** 2
+  const sqrtM = Math.sqrt(magic)
+  dlat = (dlat * 180) / (((a * (1 - ee)) / (magic * sqrtM)) * Math.PI)
+  dlng = (dlng * 180) / ((a / sqrtM) * Math.cos(rad) * Math.PI)
+  return [lng + dlng, lat + dlat]
+}
+
+function toGcj02(pt: { longitude: number; latitude: number; datum: string }): [number, number] {
+  return pt.datum === 'WGS84' ? wgs84ToGcj02(pt.longitude, pt.latitude) : [pt.longitude, pt.latitude]
+}
+
+function lngLatToWorld(lng: number, lat: number, zoom: number): [number, number] {
+  const scale = TILE_SIZE * Math.pow(2, zoom)
+  const x = ((lng + 180) / 360) * scale
+  const clamped = Math.max(-85.05112878, Math.min(85.05112878, lat))
+  const sin = Math.sin((clamped * Math.PI) / 180)
+  const y = (0.5 - Math.log((1 + sin) / (1 - sin)) / (4 * Math.PI)) * scale
+  return [x, y]
+}
+
+function worldToLngLat(x: number, y: number, zoom: number): [number, number] {
+  const scale = TILE_SIZE * Math.pow(2, zoom)
+  const lng = (x / scale) * 360 - 180
+  const n = Math.PI - (2 * Math.PI * y) / scale
+  const lat = (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n)))
+  return [lng, lat]
+}
+
+function tileUrl(mode: 'street' | 'satellite' | 'sat-labels', x: number, y: number, z: number): string {
+  const s = ((x + y) & 3) + 1
+  if (mode === 'street') {
+    return `https://webrd0${s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=2&style=8&x=${x}&y=${y}&z=${z}`
+  }
+  if (mode === 'satellite') {
+    return `https://webst0${s}.is.autonavi.com/appmaptile?style=6&x=${x}&y=${y}&z=${z}`
+  }
+  return `https://webst0${s}.is.autonavi.com/appmaptile?style=8&x=${x}&y=${y}&z=${z}`
+}
 
 function isDebugMode(): boolean {
   return typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('debug') === '1'
@@ -111,52 +168,208 @@ function InspectionPlans({ locale }: { locale: Locale }) {
   </>
 }
 
-function CityMap({ points, onPick }: { points: GeographicPoint[]; onPick: (longitude: number, latitude: number) => void }) {
-  const container = useRef<HTMLDivElement>(null)
-  const pick = useRef(onPick)
-  const [instance, setInstance] = useState<{ api: AMapAPI; map: InstanceType<AMapAPI['Map']> } | null>(null)
-  const [error, setError] = useState('')
-  useEffect(() => { pick.current = onPick }, [onPick])
-  const [mapState, setMapState] = useState('loading')
+function CityMap({
+  points,
+  pois,
+  routePolyline,
+  robotPosition,
+  onBoundsChange,
+  onPick,
+}: {
+  points: GeographicPoint[]
+  pois: api.GeographicPoiItem[]
+  routePolyline: [number, number][]
+  robotPosition: { longitude: number; latitude: number; datum: string } | null
+  onBoundsChange: (bounds: [number, number, number, number]) => void
+  onPick: (longitude: number, latitude: number) => void
+}) {
+  const stageRef = useRef<HTMLDivElement>(null)
+  const [size, setSize] = useState({ width: 520, height: 320 })
+  const [view, setView] = useState({ lng: 121.5092, lat: 31.3025, zoom: 15 })
+  const [layer, setLayer] = useState<'street' | 'satellite'>('street')
+  const lastFitKey = useRef('')
+  const dragRef = useRef<{ active: boolean; moved: boolean; sx: number; sy: number; wx: number; wy: number }>({
+    active: false, moved: false, sx: 0, sy: 0, wx: 0, wy: 0,
+  })
+
   useEffect(() => {
-    let stopped = false
-    const controller = new AbortController()
-    const timeout = window.setTimeout(() => controller.abort(), 6000)
-    let map: InstanceType<AMapAPI['Map']> | undefined
-    void fetchAMapConfig(controller.signal).then(async config => {
-      window.clearTimeout(timeout)
-      if (stopped) return
-      setMapState(config.state)
-      if (config.state !== 'configured') return
-      const api = await loadAMap(config)
-      if (stopped || !container.current) return
-      map = new api.Map(container.current, { zoom: 17, viewMode: '2D' })
-      map.on('click', event => pick.current(event.lnglat.getLng(), event.lnglat.getLat()))
-      setInstance({ api, map })
-    }).catch(reason => { if (!stopped) { setMapState('failed'); setError(controller.signal.aborted ? '地图配置读取超时' : String(reason.message)) } })
-    return () => { stopped = true; window.clearTimeout(timeout); controller.abort(); map?.destroy() }
+    const el = stageRef.current
+    if (!el) return
+    const updateSize = () => setSize({ width: el.clientWidth || 520, height: el.clientHeight || 320 })
+    updateSize()
+    const obs = new ResizeObserver(updateSize)
+    obs.observe(el)
+    return () => obs.disconnect()
   }, [])
+
   useEffect(() => {
-    if (!instance) return
-    let stopped = false
-    instance.map.clearMap()
-    void amapPositions(instance.api, points).then(positions => {
-      if (stopped) return
-      setError('')
-      instance.map.add(positions.map((position, index) => new instance.api.Marker({ position,
-        title: points[index].name, label: { content: String(index + 1), direction: 'top' } })))
-      if (positions.length) instance.map.setFitView()
-    }).catch(reason => { if (!stopped) setError(String(reason.message)) })
-    return () => { stopped = true }
-  }, [instance, points])
+    const [cx, cy] = lngLatToWorld(view.lng, view.lat, view.zoom)
+    const [minLng, maxLat] = worldToLngLat(cx - size.width / 2, cy - size.height / 2, view.zoom)
+    const [maxLng, minLat] = worldToLngLat(cx + size.width / 2, cy + size.height / 2, view.zoom)
+    onBoundsChange([minLng, minLat, maxLng, maxLat])
+  }, [view, size, onBoundsChange])
+
+  useEffect(() => {
+    const fitTargets: [number, number][] = [
+      ...routePolyline,
+      ...points.map(toGcj02),
+      ...pois.map(p => [p.longitude, p.latitude] as [number, number]),
+      ...(robotPosition ? [toGcj02(robotPosition)] : []),
+    ]
+    if (!fitTargets.length) return
+    const fitKey = `${points.map(p => `${p.longitude.toFixed(5)},${p.latitude.toFixed(5)}`).join(';')}|${routePolyline.length}|${pois.length}|${robotPosition ? 'r' : ''}`
+    if (fitKey === lastFitKey.current) return
+    lastFitKey.current = fitKey
+    if (fitTargets.length === 1) {
+      setView(prev => ({ lng: fitTargets[0][0], lat: fitTargets[0][1], zoom: Math.max(prev.zoom, 16) }))
+      return
+    }
+    let minLng = Infinity, maxLng = -Infinity, minLat = Infinity, maxLat = -Infinity
+    for (const [lng, lat] of fitTargets) {
+      if (lng < minLng) minLng = lng
+      if (lng > maxLng) maxLng = lng
+      if (lat < minLat) minLat = lat
+      if (lat > maxLat) maxLat = lat
+    }
+    const w = Math.max(180, size.width - 96)
+    const h = Math.max(160, size.height - 96)
+    let chosen = MIN_ZOOM
+    for (let z = MAX_ZOOM; z >= MIN_ZOOM; z--) {
+      const [x0, y0] = lngLatToWorld(minLng, maxLat, z)
+      const [x1, y1] = lngLatToWorld(maxLng, minLat, z)
+      if (Math.abs(x1 - x0) <= w && Math.abs(y1 - y0) <= h) { chosen = z; break }
+    }
+    setView({ lng: (minLng + maxLng) / 2, lat: (minLat + maxLat) / 2, zoom: chosen })
+  }, [points, pois, routePolyline, robotPosition, size.width, size.height])
+
+  const [cx, cy] = lngLatToWorld(view.lng, view.lat, view.zoom)
+  const left = cx - size.width / 2
+  const top = cy - size.height / 2
+  const maxIndex = Math.pow(2, view.zoom)
+  const minTX = Math.floor(left / TILE_SIZE) - 1
+  const maxTX = Math.floor((left + size.width) / TILE_SIZE) + 1
+  const minTY = Math.max(0, Math.floor(top / TILE_SIZE) - 1)
+  const maxTY = Math.min(maxIndex - 1, Math.floor((top + size.height) / TILE_SIZE) + 1)
+
+  const tiles: { key: string; url: string; labelUrl?: string; x: number; y: number }[] = []
+  for (let tx = minTX; tx <= maxTX; tx++) {
+    const wrappedX = ((tx % maxIndex) + maxIndex) % maxIndex
+    for (let ty = minTY; ty <= maxTY; ty++) {
+      tiles.push({
+        key: `${layer}:${view.zoom}:${tx}:${ty}`,
+        url: tileUrl(layer, wrappedX, ty, view.zoom),
+        labelUrl: layer === 'satellite' ? tileUrl('sat-labels', wrappedX, ty, view.zoom) : undefined,
+        x: Math.round(tx * TILE_SIZE - left),
+        y: Math.round(ty * TILE_SIZE - top),
+      })
+    }
+  }
+
+  const project = (lng: number, lat: number): [number, number] => {
+    const [px, py] = lngLatToWorld(lng, lat, view.zoom)
+    return [size.width / 2 + (px - cx), size.height / 2 + (py - cy)]
+  }
+
+  const routeSvgPoints = routePolyline.length >= 2
+    ? routePolyline.map(([lng, lat]) => {
+        const [sx, sy] = project(lng, lat)
+        return `${sx.toFixed(1)},${sy.toFixed(1)}`
+      }).join(' ')
+    : ''
+
   return <div className={styles.mapPanel}>
-    <div ref={container} className={styles.mapCanvas} />
-    {['missing', 'incomplete', 'invalid'].includes(mapState) && <div className={styles.mapPlaceholder}>
-      <Globe2 size={36} strokeWidth={1.2} /><strong>{mapState === 'invalid' ? '地图配置有误' : '底图未配置'}</strong><span>可导入点位或手动输入经纬度</span>
-    </div>}
-    {['loading', 'configured'].includes(mapState) && !instance && !error && <span className={styles.mapMessage}>正在加载地图…</span>}
-    {error && <span className={styles.mapMessage} role="status">{error}</span>}
-    {instance && !error && <span className={styles.mapMessage}>点击地图选点</span>}
+    <div
+      ref={stageRef}
+      className={styles.tileStage}
+      onPointerDown={event => {
+        if (event.button !== 0) return
+        const [wx, wy] = lngLatToWorld(view.lng, view.lat, view.zoom)
+        dragRef.current = { active: true, moved: false, sx: event.clientX, sy: event.clientY, wx, wy }
+        event.currentTarget.setPointerCapture(event.pointerId)
+      }}
+      onPointerMove={event => {
+        if (!dragRef.current.active) return
+        const dx = event.clientX - dragRef.current.sx
+        const dy = event.clientY - dragRef.current.sy
+        if (Math.hypot(dx, dy) > 4) dragRef.current.moved = true
+        if (!dragRef.current.moved) return
+        const [lng, lat] = worldToLngLat(dragRef.current.wx - dx, dragRef.current.wy - dy, view.zoom)
+        setView(prev => ({ ...prev, lng, lat }))
+      }}
+      onPointerUp={event => {
+        if (!dragRef.current.active) return
+        const moved = dragRef.current.moved
+        dragRef.current.active = false
+        if (!moved) {
+          const rect = event.currentTarget.getBoundingClientRect()
+          const [lng, lat] = worldToLngLat(
+            cx + (event.clientX - rect.left - size.width / 2),
+            cy + (event.clientY - rect.top - size.height / 2),
+            view.zoom,
+          )
+          onPick(lng, lat)
+        }
+      }}
+      onWheel={event => {
+        event.preventDefault()
+        const delta = event.deltaY < 0 ? 1 : -1
+        const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, view.zoom + delta))
+        if (nextZoom === view.zoom) return
+        const rect = event.currentTarget.getBoundingClientRect()
+        const sx = event.clientX - rect.left
+        const sy = event.clientY - rect.top
+        const [anchorLng, anchorLat] = worldToLngLat(cx + (sx - size.width / 2), cy + (sy - size.height / 2), view.zoom)
+        const [ax, ay] = lngLatToWorld(anchorLng, anchorLat, nextZoom)
+        const [newLng, newLat] = worldToLngLat(ax - (sx - size.width / 2), ay - (sy - size.height / 2), nextZoom)
+        setView({ lng: newLng, lat: newLat, zoom: nextZoom })
+      }}
+    >
+      <div className={styles.tileLayer}>
+        {tiles.map(t => <img key={t.key} className={styles.tileImg} src={t.url} alt="" referrerPolicy="no-referrer" style={{ transform: `translate3d(${t.x}px, ${t.y}px, 0)` }} />)}
+        {layer === 'satellite' && tiles.map(t => t.labelUrl && <img key={`${t.key}:lbl`} className={styles.tileImg} src={t.labelUrl} alt="" referrerPolicy="no-referrer" style={{ transform: `translate3d(${t.x}px, ${t.y}px, 0)` }} />)}
+      </div>
+      <svg className={styles.vectorLayer} viewBox={`0 0 ${size.width} ${size.height}`}>
+        {routeSvgPoints && <>
+          <polyline points={routeSvgPoints} fill="none" stroke="rgba(255,255,255,0.92)" strokeWidth={9} strokeLinecap="round" strokeLinejoin="round" />
+          <polyline points={routeSvgPoints} fill="none" stroke="#2563eb" strokeWidth={5} strokeLinecap="round" strokeLinejoin="round" />
+        </>}
+      </svg>
+      <div className={styles.markerLayer}>
+        {pois.map((p, idx) => {
+          const [sx, sy] = project(p.longitude, p.latitude)
+          return <div key={`poi-${p.poi_id || idx}`} className={styles.pin} style={{ left: `${sx}px`, top: `${sy}px` }}>
+            <span className={`${styles.pinTag} ${styles.pinTagPoi}`}>{p.name}</span>
+            <span className={styles.pinDot} />
+          </div>
+        })}
+        {points.map((pt, idx) => {
+          const [glng, glat] = toGcj02(pt)
+          const [sx, sy] = project(glng, glat)
+          const isEnd = idx === points.length - 1
+          return <div key={`pt-${idx}`} className={styles.pin} style={{ left: `${sx}px`, top: `${sy}px` }}>
+            <span className={styles.pinTag}>{idx + 1}. {pt.name}</span>
+            <span className={`${styles.pinDot} ${isEnd ? styles.pinDotEnd : ''}`} />
+          </div>
+        })}
+        {robotPosition && (() => {
+          const [glng, glat] = toGcj02(robotPosition)
+          const [sx, sy] = project(glng, glat)
+          return <div className={`${styles.pin} ${styles.pinRobot}`} style={{ left: `${sx}px`, top: `${sy}px` }}>
+            <span className={`${styles.pinTag} ${styles.pinTagRobot}`}>机器人</span>
+            <span className={`${styles.pinDot} ${styles.pinDotRobot}`} />
+          </div>
+        })()}
+      </div>
+    </div>
+    <div className={styles.mapControls}>
+      <button type="button" data-active={layer === 'street'} onClick={() => setLayer('street')}>街道图</button>
+      <button type="button" data-active={layer === 'satellite'} onClick={() => setLayer('satellite')}>卫星图</button>
+    </div>
+    <div className={styles.zoomControls}>
+      <button type="button" aria-label="放大" onClick={() => setView(v => ({ ...v, zoom: Math.min(MAX_ZOOM, v.zoom + 1) }))}>+</button>
+      <button type="button" aria-label="缩小" onClick={() => setView(v => ({ ...v, zoom: Math.max(MIN_ZOOM, v.zoom - 1) }))}>−</button>
+    </div>
+    <span className={styles.mapMessage}>点击地图选点</span>
   </div>
 }
 
@@ -175,9 +388,143 @@ function GeographicPlanner({ locale, onClose }: { locale: Locale; onClose: () =>
   const [latitude, setLatitude] = useState('')
   const [datum, setDatum] = useState<GeographicDatum>('WGS84')
   const [locating, setLocating] = useState(false)
+  const [robotPos, setRobotPos] = useState<{ longitude: number; latitude: number; datum: string } | null>(null)
+  const [routePolyline, setRoutePolyline] = useState<[number, number][]>([])
+  const [routeSummary, setRouteSummary] = useState('')
+  const [routing, setRouting] = useState(false)
+  const [navRunning, setNavRunning] = useState(false)
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [searchCity, setSearchCity] = useState('上海')
+  const [searchQuery, setSearchQuery] = useState('')
+  const [searching, setSearching] = useState(false)
+  const [pois, setPois] = useState<api.GeographicPoiItem[]>([])
+  const mapBoundsRef = useRef<[number, number, number, number] | undefined>(undefined)
+  const [amapKey, setAmapKey] = useState('')
+  const [amapScode, setAmapScode] = useState('')
+  const [amapWebKey, setAmapWebKey] = useState('')
+  const [savingKeys, setSavingKeys] = useState(false)
   const fileInput = useRef<HTMLInputElement>(null)
   const locationRequest = useRef<AbortController | null>(null)
   useEffect(() => () => locationRequest.current?.abort(), [])
+  useEffect(() => {
+    let active = true
+    const poll = () => {
+      void dashboardFetch('/api/v1/geography/location', { cache: 'no-store' })
+        .then(r => (r.ok ? r.json() : null))
+        .then(data => {
+          if (!active || !data || data.state !== 'ready' || !data.location) return
+          setRobotPos({
+            longitude: Number(data.location.longitude),
+            latitude: Number(data.location.latitude),
+            datum: 'WGS84',
+          })
+        })
+        .catch(() => {})
+    }
+    poll()
+    const timer = window.setInterval(poll, 1000)
+    return () => { active = false; window.clearInterval(timer) }
+  }, [])
+
+  async function planRoute() {
+    const dest = points[points.length - 1]
+    if (!dest) { setError('请先添加终点'); return }
+    const origin = robotPos ?? (points.length >= 2 ? points[0] : undefined)
+    setRouting(true)
+    setError('')
+    try {
+      const res = await api.planGeographicRoute({
+        ...(origin ? { origin } : {}),
+        destination: { longitude: dest.longitude, latitude: dest.latitude, datum: dest.datum },
+      })
+      if (!res.ok || !res.polyline_gcj02?.length) throw new Error(res.error || '路线规划失败')
+      setRoutePolyline(res.polyline_gcj02)
+      const dist = Math.round(res.distance_m ?? 0)
+      const mins = Math.max(1, Math.round((res.duration_s ?? 0) / 60))
+      setRouteSummary(`${dist} m · ${mins} 分钟`)
+      setNotice('路线已就绪')
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : '路线规划失败')
+    } finally {
+      setRouting(false)
+    }
+  }
+
+  async function toggleOpenXNav() {
+    setError('')
+    if (navRunning) {
+      try {
+        await api.stopOpenXNav()
+        setNavRunning(false)
+        setNotice('已停止')
+      } catch (reason) {
+        setError(reason instanceof Error ? reason.message : '停止失败')
+      }
+      return
+    }
+    const dest = points[points.length - 1]
+    if (!dest) { setError('请先添加终点'); return }
+    try {
+      await api.startOpenXNav({
+        destination: { name: dest.name, longitude: dest.longitude, latitude: dest.latitude, datum: dest.datum },
+        ...(routePolyline.length ? { polyline_gcj02: routePolyline } : {}),
+      })
+      setNavRunning(true)
+      setNotice('已开始导航')
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : '启动失败')
+    }
+  }
+
+  async function searchPlaces(event: React.FormEvent) {
+    event.preventDefault()
+    if (!searchQuery.trim()) return
+    setSearching(true)
+    setError('')
+    try {
+      const res = await api.searchGeographicPois({
+        keywords: searchQuery.trim(),
+        city: searchCity.trim(),
+        bounds_gcj02: mapBoundsRef.current,
+        limit: 6,
+      })
+      if (!res.ok) throw new Error(res.error || '搜索失败')
+      setPois(res.pois)
+      if (!res.pois.length) setNotice('未找到地点')
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : '搜索失败')
+    } finally {
+      setSearching(false)
+    }
+  }
+
+  async function saveMapKeys(event: React.FormEvent) {
+    event.preventDefault()
+    if (!amapKey.trim() && !amapScode.trim() && !amapWebKey.trim()) {
+      setError('请填入密钥')
+      return
+    }
+    setSavingKeys(true)
+    setError('')
+    try {
+      const cfg = await api.saveAMapConfig({
+        key: amapKey.trim() || null,
+        security_code: amapScode.trim() || null,
+        web_key: amapWebKey.trim() || null,
+      })
+      setAmapKey(''); setAmapScode(''); setAmapWebKey('')
+      if (cfg.has_web_key) {
+        const check = await api.verifyAMapWebKey()
+        if (!check.ok) throw new Error(check.error || '算路校验失败')
+      }
+      setSettingsOpen(false)
+      setNotice('密钥已生效')
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : '保存失败')
+    } finally {
+      setSavingKeys(false)
+    }
+  }
 
   function update(next: GeographicPoint[]) {
     if (next.length > MAX_GEOGRAPHIC_POINTS) throw new Error('最多保存 500 个点位')
@@ -228,15 +575,47 @@ function GeographicPlanner({ locale, onClose }: { locale: Locale; onClose: () =>
   return <ModalShell open title={text(locale, 'City map', '城市地图')} onClose={onClose} className={styles.dialog}
     headerAction={<button className={styles.close} data-modal-cancel onClick={onClose} aria-label="关闭城市地图"><X size={18} /></button>}>
     <div className={styles.toolbar}>
-      <span>园区／街区 <b>{points.length} 个点位</b></span>
-      <div><button onClick={() => fileInput.current?.click()}><Upload size={15} />导入点位</button>
-        <button onClick={exportDraft} disabled={!points.length} aria-label="导出点位"><Download size={15} /></button></div>
+      <span>园区／街区 <b>{points.length} 个点位</b>{routeSummary ? ` · ${routeSummary}` : ''}</span>
+      <div>
+        <button type="button" onClick={() => setSettingsOpen(open => !open)}><KeyRound size={15} />地图密钥</button>
+        <button type="button" disabled={!points.length || routing} onClick={() => void planRoute()}><Route size={15} />{routing ? '规划中' : '规划路线'}</button>
+        <button type="button" disabled={!points.length && !navRunning} onClick={() => void toggleOpenXNav()}>{navRunning ? <><Square size={14} />停止导航</> : <><Navigation size={15} />开始导航</>}</button>
+        <button onClick={() => fileInput.current?.click()}><Upload size={15} />导入点位</button>
+        <button onClick={exportDraft} disabled={!points.length} aria-label="导出点位"><Download size={15} /></button>
+      </div>
       <input ref={fileInput} type="file" hidden accept=".json,.geojson,application/json,application/geo+json" onChange={event => {
         const file = event.target.files?.[0]; if (file) void importFile(file); event.target.value = ''
       }} />
     </div>
+    {settingsOpen && <form className={styles.entry} onSubmit={event => void saveMapKeys(event)}>
+      <label><span>地图 Key</span><input type="password" autoComplete="off" placeholder="选填" value={amapKey} onChange={e => setAmapKey(e.target.value)} /></label>
+      <label><span>安全密钥</span><input type="password" autoComplete="off" placeholder="选填" value={amapScode} onChange={e => setAmapScode(e.target.value)} /></label>
+      <label><span>算路 Key</span><input type="password" autoComplete="off" placeholder="Web服务" value={amapWebKey} onChange={e => setAmapWebKey(e.target.value)} /></label>
+      <button type="submit" disabled={savingKeys} className={styles.add}>{savingKeys ? '校验中' : '保存并测试'}</button>
+    </form>}
+    <form className={styles.searchBar} onSubmit={event => void searchPlaces(event)}>
+      <input aria-label="城市" placeholder="城市" value={searchCity} onChange={e => setSearchCity(e.target.value)} />
+      <input aria-label="搜索地点" placeholder="搜店铺、建筑或地标" value={searchQuery} onChange={e => setSearchQuery(e.target.value)} />
+      <button type="submit" disabled={searching}><Search size={14} />{searching ? '搜索中' : '搜索'}</button>
+    </form>
+    {pois.length > 0 && <ul className={styles.poiResults}>
+      {pois.map((poi, idx) => <li key={poi.poi_id || idx}>
+        <div className={styles.poiMeta}><strong>{poi.name}</strong><span>{poi.address || `${poi.cityname} ${poi.adname}`.trim()}</span></div>
+        <button type="button" onClick={() => {
+          change([...points, geographicPoint({ name: poi.name, longitude: poi.longitude, latitude: poi.latitude, datum: 'GCJ02' })])
+          setPois([])
+        }}><Plus size={13} />加入路线</button>
+      </li>)}
+    </ul>}
     <div className={styles.layout}>
-      <CityMap points={points} onPick={(lng, lat) => { setLongitude(lng.toFixed(7)); setLatitude(lat.toFixed(7)); setDatum('GCJ02'); setNotice('已填入地图选点') }} />
+      <CityMap
+        points={points}
+        pois={pois}
+        routePolyline={routePolyline}
+        robotPosition={robotPos}
+        onBoundsChange={bounds => { mapBoundsRef.current = bounds }}
+        onPick={(lng, lat) => { setLongitude(lng.toFixed(7)); setLatitude(lat.toFixed(7)); setDatum('GCJ02'); setNotice('已填入地图选点') }}
+      />
       <section className={styles.points} aria-label="巡检地理点草稿">
         <header><strong>巡检点位</strong><span>{points.length}</span></header>
         <ol>{points.map((point, index) => <li key={index}>
@@ -273,15 +652,6 @@ function GeographicPlanner({ locale, onClose }: { locale: Locale; onClose: () =>
 
 export function GeographicPlannerButton({ locale, className }: { locale: Locale; className?: string }) {
   const [open, setOpen] = useState(false)
-  const [configured, setConfigured] = useState(false)
-  useEffect(() => {
-    const controller = new AbortController()
-    void fetchAMapConfig(controller.signal)
-      .then(config => setConfigured(config.state === 'configured' && Boolean(config.key)))
-      .catch(() => setConfigured(false))
-    return () => controller.abort()
-  }, [])
-  if (!configured && !open) return null
   return <><button type="button" className={className} onClick={() => setOpen(true)}><Globe2 size={15} />{text(locale, 'City map', '城市地图')}</button>
     {open && <GeographicPlanner locale={locale} onClose={() => setOpen(false)} />}</>
 }

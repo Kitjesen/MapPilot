@@ -1,7 +1,7 @@
 [package]
 name = "lingtu_camera_lidar_optimizer"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 description = "Portable LingTu camera-LiDAR calibration optimizer math kernel"
 license = "Proprietary"
 

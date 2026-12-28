@@ -319,6 +319,215 @@
     color: var(--hud-ok);
 }
 
+.searchBar {
+    display: grid;
+    grid-template-columns: 78px 1fr auto;
+    gap: 8px;
+    margin-bottom: 10px;
+}
+
+.searchBar input {
+    height: 36px;
+    border: 0;
+    border-radius: 8px;
+    background: var(--hud-field);
+    color: var(--hud-fg);
+    padding: 6px 10px;
+    font: inherit;
+    font-size: 13px;
+    min-width: 0;
+}
+
+.poiResults {
+    list-style: none;
+    margin: 0 0 10px;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 150px;
+    overflow-y: auto;
+}
+
+.poiResults li {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 10px;
+    border-radius: 8px;
+    background: var(--hud-field);
+    font-size: 12.5px;
+}
+
+.poiMeta {
+    min-width: 0;
+    flex: 1;
+    display: grid;
+    gap: 1px;
+}
+
+.poiMeta strong,
+.poiMeta span {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.poiMeta span {
+    font-size: 11px;
+    color: var(--hud-muted);
+}
+
+.tileStage {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    user-select: none;
+    cursor: grab;
+    background: #e8edf2;
+}
+
+.tileStage:active {
+    cursor: grabbing;
+}
+
+.tileLayer,
+.vectorLayer,
+.markerLayer {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+}
+
+.tileImg {
+    position: absolute;
+    width: 256px;
+    height: 256px;
+    pointer-events: none;
+    user-select: none;
+    -webkit-user-drag: none;
+}
+
+.vectorLayer {
+    width: 100%;
+    height: 100%;
+    z-index: 2;
+}
+
+.markerLayer {
+    z-index: 3;
+}
+
+.pin {
+    position: absolute;
+    transform: translate(-50%, -100%);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    pointer-events: auto;
+}
+
+.pinRobot {
+    z-index: 4;
+}
+
+.pinTag {
+    background: rgba(17, 24, 39, 0.9);
+    color: #fff;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 999px;
+    white-space: nowrap;
+    max-width: 140px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    margin-bottom: 3px;
+}
+
+.pinTagRobot {
+    background: #7c3aed;
+}
+
+.pinTagPoi {
+    background: #2563eb;
+}
+
+.pinDot {
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    border: 2.5px solid #fff;
+    background: #2563eb;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
+}
+
+.pinDotRobot {
+    background: #7c3aed;
+}
+
+.pinDotEnd {
+    background: #dc2626;
+}
+
+.mapControls {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    z-index: 5;
+    display: flex;
+    gap: 4px;
+}
+
+.mapControls button {
+    min-height: 28px;
+    padding: 4px 10px;
+    font-size: 11.5px;
+    font-weight: 500;
+    background: rgba(255, 255, 255, 0.94);
+    color: #111827;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.22);
+}
+
+.mapControls button:hover {
+    background: #fff;
+}
+
+.mapControls button[data-active="true"] {
+    background: #2563eb;
+    color: #fff;
+}
+
+.mapControls button[data-active="true"]:hover {
+    background: #1d4ed8;
+}
+
+.zoomControls {
+    position: absolute;
+    right: 8px;
+    bottom: 44px;
+    z-index: 5;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.zoomControls button {
+    min-height: 28px;
+    width: 28px;
+    padding: 0;
+    font-size: 15px;
+    font-weight: 600;
+    background: rgba(255, 255, 255, 0.94);
+    color: #111827;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.22);
+}
+
+.zoomControls button:hover {
+    background: #fff;
+}
+
 @media (max-width: 700px) {
     .layout {
         grid-template-columns: 1fr;

@@ -6,6 +6,9 @@
 pub mod assembly;
 pub mod cloud_io;
 pub mod constraints;
+pub mod georef;
+pub mod gnss_adaptive;
+pub mod lidar_ba;
 pub mod loop_icp;
 pub mod map;
 pub mod online_backend;
@@ -13,6 +16,16 @@ pub mod pgo;
 pub mod pipeline;
 pub mod pose_math;
 pub mod se3;
+
+pub use georef::{
+    enu_to_lla, estimate_4dof_enu_to_map, lla_to_ecef, lla_to_enu, read_georef_json,
+    read_gnss_priors_txt, write_georef_json, write_gnss_priors_txt, GnssKeyframePrior, MapGeoRef,
+    GEOREF_FILENAME, GNSS_PRIORS_FILENAME,
+};
+pub use gnss_adaptive::{
+    adapt_gnss_priors_by_lio_consistency, GnssAdaptiveConfig, GnssAdaptiveReport,
+};
+pub use lidar_ba::{run_lidar_ba, LidarBaConfig, LidarBaReport};
 
 pub use loop_icp::{
     FlatKdTree, LoopBatchOutput, LtMapOptCandidateDiag, LtMapOptIcp6Config, LtMapOptIcp6Result,
@@ -29,13 +42,16 @@ pub use online_backend::{
     LT_MAP_OPT_ONLINE_REASON_OVERLAP_REJECTED, LT_MAP_OPT_ONLINE_REASON_VALID_GEOMETRY,
 };
 pub use pgo::{
-    evaluate_gravity_prior, solve_6dof_gravity_pgo, solve_gravity_pgo, LtMapOptEdge,
-    LtMapOptGravityPrior, LtMapOptPgoConfig, LtMapOptPgoReport, LT_MAP_OPT_KERNEL_CAUCHY,
-    LT_MAP_OPT_KERNEL_HUBER, LT_MAP_OPT_KERNEL_L2, LT_MAP_OPT_PGO_DISCONNECTED,
-    LT_MAP_OPT_PGO_GRAVITY_INCONSISTENT, LT_MAP_OPT_PGO_INVALID_CONSTRAINT,
-    LT_MAP_OPT_PGO_INVALID_GRAVITY_REF, LT_MAP_OPT_PGO_INVALID_INPUT, LT_MAP_OPT_PGO_INVALID_POSE,
-    LT_MAP_OPT_PGO_NO_CONSTRAINTS, LT_MAP_OPT_PGO_OK, LT_MAP_OPT_PGO_QUALITY_FAILED,
-    LT_MAP_OPT_PGO_SOLVER_FAILED, LT_MAP_OPT_SOLVER_PCG, LT_MAP_OPT_SOLVER_SPARSE_CHOLESKY,
+    evaluate_gravity_prior, solve_6dof_gravity_pgo, solve_6dof_gravity_pgo_with_gnss_alignment,
+    solve_6dof_gravity_pgo_with_priors, solve_gravity_pgo, solve_gravity_pgo_with_gnss_alignment,
+    solve_gravity_pgo_with_priors, LtMapOptEdge,
+    LtMapOptGnssPrior, LtMapOptGravityPrior, LtMapOptPgoConfig, LtMapOptPgoReport,
+    LT_MAP_OPT_KERNEL_CAUCHY, LT_MAP_OPT_KERNEL_HUBER, LT_MAP_OPT_KERNEL_L2,
+    LT_MAP_OPT_PGO_DISCONNECTED, LT_MAP_OPT_PGO_GRAVITY_INCONSISTENT,
+    LT_MAP_OPT_PGO_INVALID_CONSTRAINT, LT_MAP_OPT_PGO_INVALID_GRAVITY_REF,
+    LT_MAP_OPT_PGO_INVALID_INPUT, LT_MAP_OPT_PGO_INVALID_POSE, LT_MAP_OPT_PGO_NO_CONSTRAINTS,
+    LT_MAP_OPT_PGO_OK, LT_MAP_OPT_PGO_QUALITY_FAILED, LT_MAP_OPT_PGO_SOLVER_FAILED,
+    LT_MAP_OPT_SOLVER_PCG, LT_MAP_OPT_SOLVER_SPARSE_CHOLESKY,
 };
 pub use se3::{LtMapOptPoint, LtMapOptPose};
 

@@ -65,7 +65,7 @@ fn json_no_store(status: StatusCode, payload: Value) -> Response {
     resp
 }
 
-fn read_gnss_location_blocking() -> Value {
+pub(crate) fn read_gnss_location_blocking() -> Value {
     let path = env_nonempty(&["LINGTU_GNSS_STATUS_FILE"])
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/dev/shm/lingtu/gnss_status.json"));
@@ -159,54 +159,6 @@ fn read_gnss_location_blocking() -> Value {
             "accuracy_m": accuracy,
         }),
     )
-}
-
-fn read_amap_config_blocking() -> Value {
-    let amap_reply = |state: &str, key: Value| {
-        json!({"state": state, "key": key, "service_host": "/_AMapService"})
-    };
-    let mut key = std::env::var("LINGTU_AMAP_KEY").unwrap_or_default();
-    let mut code = std::env::var("LINGTU_AMAP_SECURITY_CODE").unwrap_or_default();
-    if key.is_empty() && code.is_empty() {
-        let path = env_nonempty(&["LINGTU_AMAP_CONFIG"])
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                if cfg!(windows) {
-                    env_nonempty(&["LOCALAPPDATA"])
-                        .map(PathBuf::from)
-                        .or_else(home_dir)
-                        .unwrap_or_else(|| PathBuf::from("."))
-                        .join("LingTu")
-                        .join("amap.json")
-                } else {
-                    PathBuf::from("/etc/lingtu/amap.json")
-                }
-            });
-        let raw = match fs::read_to_string(&path) {
-            Ok(s) => s,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return amap_reply("missing", Value::Null);
-            }
-            Err(_) => return amap_reply("invalid", Value::Null),
-        };
-        let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) else {
-            return amap_reply("invalid", Value::Null);
-        };
-        let (Some(k), Some(c)) = (
-            obj.get("key").and_then(Value::as_str),
-            obj.get("security_code").and_then(Value::as_str),
-        ) else {
-            return amap_reply("invalid", Value::Null);
-        };
-        key = k.to_owned();
-        code = c.to_owned();
-    }
-    let (key, code) = (key.trim(), code.trim());
-    if !key.is_empty() && !code.is_empty() {
-        amap_reply("configured", Value::String(key.to_owned()))
-    } else {
-        amap_reply("incomplete", Value::Null)
-    }
 }
 
 fn build_imu_live_payload(state: &GatewayState, after: u64) -> Value {
@@ -1332,12 +1284,7 @@ pub async fn get_geography_location() -> Response {
 }
 
 pub async fn get_geography_map_config() -> Response {
-    let payload = tokio::task::spawn_blocking(read_amap_config_blocking)
-        .await
-        .unwrap_or_else(|_| {
-            json!({"state": "missing", "key": Value::Null, "service_host": "/_AMapService"})
-        });
-    json_no_store(StatusCode::OK, payload)
+    crate::routes::geography::get_geography_map_config().await
 }
 
 fn build_measurement_entries(state: &GatewayState) -> Vec<Value> {

@@ -225,16 +225,16 @@ def _catalog() -> tuple[ServiceSpec, ...]:
         ServiceSpec(
             name="gnss",
             role="sensor_input",
-            units=("lt-gnss.service",),
+            units=units.get("gnss", ("lt-gnss.service",)),
             group="hardware",
             optional=True,
             checks=("systemd", "native_binary", "dds", "status_file"),
-            topics=(TOPICS.gnss_fix, TOPICS.gnss_status),
+            topics=(TOPICS.gnss_fix, TOPICS.gnss_heading, TOPICS.gnss_status),
             files=("/dev/shm/lingtu/gnss_status.json",),
             binaries=(
                 ("gnss_dds", "LINGTU_GNSS_DDS_BIN", "/opt/lingtu/current/bin/lingtu_gnss_dds"),
             ),
-            description="Optional native WTRTK-980 GNSS stream service.",
+            description="Optional native UM982 / WTRTK-980 GNSS stream service.",
         ),
         ServiceSpec(
             name="nav",

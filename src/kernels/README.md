@@ -60,4 +60,7 @@ cargo build --profile field
 Keep Python Module lifecycle, HostBuilder wiring, and deployment scripts out of
 `src/kernels/`. Cross-process boundaries use typed DDS/Zenoh contracts;
 in-process Python boundaries use C ABI (`cdylib`) or safe PyO3 (`vision_core`)
-with pure-Python fallbacks preserved where required.
+with pure-Python fallbacks preserved where required. All 34 workspace crates
+inherit shared `version`, `edition`, and multi-crate external dependencies from
+`[workspace.package]` and `[workspace.dependencies]` in root
+[`Cargo.toml`](../../Cargo.toml).

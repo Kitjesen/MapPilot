@@ -1,7 +1,7 @@
 [package]
 name = "lingtu_map_opt_core"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 description = "LingTu zero-dependency Rust SLAM pose-graph optimization, loop-closure ICP, and map assembly compute kernel"
 license = "Apache-2.0"
 

@@ -1,7 +1,7 @@
 [package]
 name = "lingtu_surface_rt"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 description = "Pure-Rust surface semantics perception daemon (surfaced) with fast/slow VLM-segmentation dual channel and water/LiDAR 3D projection"
 license = "Apache-2.0"
 
@@ -14,16 +14,16 @@ name = "surfaced"
 path = "src/bin/surfaced.rs"
 
 [dependencies]
-base64 = "0.22"
+base64.workspace = true
 crc32fast = { version = "1.5", default-features = false, features = ["std"] }
 flate2 = "1.1"
 lingtu_map_core_rs = { path = "../../maps/map_core" }
 lingtu_zenoh_bus = { path = "../../transport/zenoh_bus" }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-pki-types = "1"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-webpki-roots = "1"
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+webpki-roots.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc.workspace = true

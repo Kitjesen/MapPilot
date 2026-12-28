@@ -1843,6 +1843,78 @@ impl CdrDecode for GnssStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
+pub struct GnssHeading {
+    pub header: Header,
+    pub yaw_enu_rad: f64,
+    pub yaw_std_rad: f64,
+    pub heading_deg: f64,
+    pub pitch_rad: f64,
+    pub baseline_m: f64,
+    pub heading_fix_type: i32,
+    pub num_sat: u32,
+    pub num_sat_used: u32,
+    pub rtcm_age_s: f64,
+    pub valid: bool,
+}
+
+impl GnssHeading {
+    #[inline]
+    pub(crate) fn cdr_size_into(&self, s: &mut CdrSize) {
+        self.header.cdr_size_into(s);
+        s.add_prim(8, 8);
+        s.add_prim(8, 8);
+        s.add_prim(8, 8);
+        s.add_prim(8, 8);
+        s.add_prim(8, 8);
+        s.add_prim(4, 4);
+        s.add_prim(4, 4);
+        s.add_prim(4, 4);
+        s.add_prim(8, 8);
+        s.add_prim(1, 1);
+    }
+}
+
+impl CdrEncode for GnssHeading {
+    fn encode_cdr_into(&self, w: &mut CdrWriter<'_>) {
+        self.header.encode_cdr_into(w);
+        w.write_f64(self.yaw_enu_rad);
+        w.write_f64(self.yaw_std_rad);
+        w.write_f64(self.heading_deg);
+        w.write_f64(self.pitch_rad);
+        w.write_f64(self.baseline_m);
+        w.write_i32(self.heading_fix_type);
+        w.write_u32(self.num_sat);
+        w.write_u32(self.num_sat_used);
+        w.write_f64(self.rtcm_age_s);
+        w.write_bool(self.valid);
+    }
+    #[inline]
+    fn cdr_size_exact(&self) -> Option<usize> {
+        let mut s = CdrSize::new();
+        self.cdr_size_into(&mut s);
+        Some(s.finish())
+    }
+}
+
+impl CdrDecode for GnssHeading {
+    fn decode_cdr_from(r: &mut CdrReader<'_>) -> CdrResult<Self> {
+        Ok(Self {
+            header: Header::decode_cdr_from(r)?,
+            yaw_enu_rad: r.read_f64()?,
+            yaw_std_rad: r.read_f64()?,
+            heading_deg: r.read_f64()?,
+            pitch_rad: r.read_f64()?,
+            baseline_m: r.read_f64()?,
+            heading_fix_type: r.read_i32()?,
+            num_sat: r.read_u32()?,
+            num_sat_used: r.read_u32()?,
+            rtcm_age_s: r.read_f64()?,
+            valid: r.read_bool()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct JointState {
     pub header: Header,
     pub robot_model: String,

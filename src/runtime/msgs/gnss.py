@@ -288,3 +288,53 @@ class GnssStatus:
             f"hdop={self.hdop:.2f}, age={self.age_s:.2f}s, "
             f"link={'OK' if self.link_ok else 'DOWN'})"
         )
+
+
+@dataclass
+class GnssHeading:
+    """Dual-antenna RTK heading measurement (UM982 UNIHEADINGA / KSXT / HDT)."""
+
+    msg_name: ClassVar[str] = "lingtu_msgs.GnssHeading"
+    yaw_enu_rad: float = 0.0
+    yaw_std_rad: float = 0.0
+    heading_deg: float = 0.0
+    pitch_rad: float = 0.0
+    baseline_m: float = 0.0
+    heading_fix_type: GnssFixType = GnssFixType.NO_FIX
+    num_sat: int = 0
+    num_sat_used: int = 0
+    rtcm_age_s: float = 99.9
+    valid: bool = False
+    ts: float = field(default_factory=time.time)
+    frame_id: str = field(default="gnss_antenna")
+
+    def __post_init__(self) -> None:
+        if isinstance(self.heading_fix_type, int) and not isinstance(
+            self.heading_fix_type, GnssFixType
+        ):
+            self.heading_fix_type = GnssFixType(self.heading_fix_type)
+
+    @property
+    def is_fixed(self) -> bool:
+        return self.valid and self.heading_fix_type is GnssFixType.RTK_FIXED
+
+    @property
+    def header(self) -> Header:
+        return Header.from_stamp(self.ts, self.frame_id)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "yaw_enu_rad": self.yaw_enu_rad,
+            "yaw_std_rad": self.yaw_std_rad,
+            "heading_deg": self.heading_deg,
+            "pitch_rad": self.pitch_rad,
+            "baseline_m": self.baseline_m,
+            "heading_fix_type": self.heading_fix_type.name,
+            "heading_fix_type_int": int(self.heading_fix_type),
+            "num_sat": self.num_sat,
+            "num_sat_used": self.num_sat_used,
+            "rtcm_age_s": self.rtcm_age_s,
+            "valid": self.valid,
+            "ts": self.ts,
+            "frame_id": self.frame_id,
+        }

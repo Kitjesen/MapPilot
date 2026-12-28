@@ -23,6 +23,7 @@ MESSAGE_FIELDS = {
     'lingtu.dds.GeofenceCommandRequest': ('header', 'request_id', 'action', 'name', 'polygon'),
     'lingtu.dds.GeofenceZoneSummary': ('name', 'enabled', 'vertex_count'),
     'lingtu.dds.GnssFix': ('header', 'latitude', 'longitude', 'altitude', 'fix_type', 'position_covariance', 'num_sat', 'num_sat_used', 'hdop', 'rtcm_age_s'),
+    'lingtu.dds.GnssHeading': ('header', 'yaw_enu_rad', 'yaw_std_rad', 'heading_deg', 'pitch_rad', 'baseline_m', 'heading_fix_type', 'num_sat', 'num_sat_used', 'rtcm_age_s', 'valid'),
     'lingtu.dds.GnssStatus': ('header', 'device', 'fix_type', 'link_ok', 'rtk', 'num_sat', 'num_sat_used', 'hdop', 'rtcm_age_s', 'error'),
     'lingtu.dds.Header': ('stamp', 'frame_id'),
     'lingtu.dds.Image': ('header', 'height', 'width', 'encoding', 'is_bigendian', 'step', 'data'),

@@ -1490,7 +1490,12 @@ fn run_pgo_stage(
 
     let map_files = opt_map::files(source_work, Some(optimized_work));
     let assembly = assemble_pose_graph_constraints(&map_files, &LtMapOptLoopOptions::default());
-    if !assembly.ready {
+    let has_gnss_priors = source_work.join(lingtu_map_opt_core::GNSS_PRIORS_FILENAME).is_file()
+        && lingtu_map_opt_core::read_gnss_priors_txt(
+            &source_work.join(lingtu_map_opt_core::GNSS_PRIORS_FILENAME),
+        )
+        .is_ok_and(|priors| priors.len() >= 2);
+    if !assembly.ready && !(has_gnss_priors && keyframes.len() >= 2) {
         if assembly.evidence_insufficient && !force_reoptimize {
             write_pgo_skip_report(
                 source_work,
@@ -1515,12 +1520,50 @@ fn run_pgo_stage(
         ));
     }
 
+    let pgo_constraints = if assembly.ready {
+        assembly.constraints
+    } else {
+        // Open-loop outdoor map with RTK priors: prefer pure continuous LTLIO odometry
+        // (`poses.raw.txt`) over `poses.txt` so unverified online loop warps do not corrupt
+        // sequential edges.
+        let raw_poses_path = source_work.join("poses.raw.txt");
+        let odom_kfs = if raw_poses_path.is_file() {
+            lingtu_map_opt_core::cloud_io::read_poses(&raw_poses_path)
+                .ok()
+                .filter(|raw| raw.len() == keyframes.len())
+        } else {
+            None
+        };
+        let chain = odom_kfs.as_deref().unwrap_or(&keyframes);
+        let mut seq_edges = Vec::with_capacity(chain.len().saturating_sub(1));
+        for i in 0..chain.len().saturating_sub(1) {
+            let rel = lingtu_map_opt_core::se3::between_poses(chain[i].pose, chain[i + 1].pose);
+            let mut info = [0.0_f64; 21];
+            // Calibrated LTLIO sequential odometry information (sigma_rot ~= 0.18 deg/kf,
+            // sigma_trans ~= 2.5 cm/kf) so GNSS priors cannot hinge-bend yaw at tunnel portals.
+            info[0] = 100_000.0;
+            info[6] = 100_000.0;
+            info[11] = 100_000.0;
+            info[15] = 1_600.0;
+            info[18] = 1_600.0;
+            info[20] = 1_600.0;
+            seq_edges.push(lingtu_map_opt_core::LtMapOptEdge {
+                from_index: i,
+                to_index: i + 1,
+                pose_from_to: rel,
+                information_upper: info,
+                ..Default::default()
+            });
+        }
+        seq_edges
+    };
+
     // `optimize_map` requires `patch_bundle.manifest`; synthesize one only inside the isolated work copy
     // when the capture omitted it (explicitly incomplete manifests were already honored above).
     if !manifest_path.exists() {
         write_synthetic_manifest(source_work, keyframes.len())?;
     }
-    let res = pgo(&map_files, assembly.constraints);
+    let res = pgo(&map_files, pgo_constraints);
     if !res.ok || !res.changed {
         return Err(format!("PGO optimization failed ({}): {}", res.code, res.message));
     }
@@ -1590,6 +1633,8 @@ fn copy_saved_aux_artifacts(
         "sam_loops.json",
         "mapping_state.yaml",
         "semantic_map.bin",
+        "georef.json",
+        "gnss_priors.txt",
         TERRAIN_SEMANTICS_FILENAME,
     ] {
         let dst = staging_dir.join(name);
@@ -2590,6 +2635,22 @@ where
     });
     if let Some(ref err) = occ_err {
         metadata["grid_build_error"] = json!(err);
+    }
+    let georef_staged = staging_dir.join("georef.json");
+    if georef_staged.is_file() {
+        if let Ok(georef) = lingtu_map_opt_core::read_georef_json(&georef_staged) {
+            metadata["georef"] = json!({
+                "path": "georef.json",
+                "datum": georef.datum,
+                "origin_lat_deg": georef.origin_lat_deg,
+                "origin_lon_deg": georef.origin_lon_deg,
+                "origin_alt_m": georef.origin_alt_m,
+                "yaw_enu_to_map_rad": georef.yaw_enu_to_map_rad,
+                "rms_m": georef.rms_m,
+                "sample_count": georef.sample_count,
+                "locked": georef.locked,
+            });
+        }
     }
 
     // 4. Acquire per-map write lock only for final annotation preservation, verification, and swap.

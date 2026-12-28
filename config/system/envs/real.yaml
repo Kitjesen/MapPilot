@@ -27,6 +27,7 @@ process_manager: systemd
 provided_roles:
   - lidar
   - imu
+  - gnss
   - slam
   - maps
   - traversability
@@ -43,6 +44,11 @@ processes:
     order: 10
     timeout_s: 20
     provides: [lidar, imu]
+  gnss:
+    target: lt-gnss.service
+    lifecycle: mode
+    order: 15
+    timeout_s: 15
   slam:
     target: lt-slam.service
     lifecycle: mode
@@ -103,6 +109,7 @@ stop_before_start:
   - lt-terrain.service
   - lt-maps.service
   - lt-slam.service
+  - lt-gnss.service
   - lt-lidar.service
 conflicts:
   - lingtu-teleop-dds.service

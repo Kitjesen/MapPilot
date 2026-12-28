@@ -289,6 +289,25 @@ topics:
       port: status
       direction: out
       boundary: endpoint
+  gnss_heading:
+    topic: /gnss/heading
+    transport: dds
+    dds_topic: rt/gnss/heading
+    message_type: lingtu.dds.GnssHeading
+    qos_profile: HighFreqState
+    cpp_name: kGnssHeading
+    role: gnss_heading
+    frame: gnss_antenna
+    producer: gnss_endpoint
+    consumers:
+    - localization
+    - gateway
+    real_equivalent_required: false
+    port_bindings:
+    - owner: gnss_endpoint
+      port: heading
+      direction: out
+      boundary: endpoint
   imu:
     topic: /imu/raw
     transport: dds
