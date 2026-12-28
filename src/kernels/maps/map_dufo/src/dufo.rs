@@ -25,7 +25,7 @@ use lingtu_map_io::common::{
 use lingtu_map_io::pcd::{is_finite_point, load_pcd_file, lzf_decompress, write_binary_xyz_pcd_file};
 use crate::pose_corridor::{mark_pose_corridor, PoseCorridorStats};
 use crate::under_floor::{mark_under_floor_threads, UnderFloorStats};
-use crate::vertical_glass::{mark_vertical_glass_threads, VerticalGlassStats};
+use crate::vertical_glass::{mark_vertical_glass_with_barrier, VerticalGlassStats};
 
 pub const DUFO_DEPTH_LEVELS: u8 = 20;
 pub const DUFO_HALF_MAX_VALUE: u32 = 1u32 << (DUFO_DEPTH_LEVELS - 2);
@@ -154,6 +154,9 @@ pub struct CleanStaticOptions {
     /// reflective vertical planes (`vertical_glass`). Defaults to `false` so
     /// outdoor scenes behind glass facades or guardrails are not silently pruned.
     pub remove_vertical_glass: bool,
+    /// Opt-in synthesis of dense 0.08 m obstacle barriers across confirmed
+    /// transparent vertical glass planes (requires `remove_vertical_glass = true`).
+    pub fill_vertical_glass_barrier: bool,
     /// Return surviving finite XYZ points in memory so callers avoid re-reading `map.pcd`.
     pub collect_kept_xyz: bool,
     /// Skip writing `map.clean.pcd` and replacing `map.pcd` when the caller
@@ -183,6 +186,7 @@ impl Default for CleanStaticOptions {
             remove_under_floor: true,
             remove_pose_corridor: true,
             remove_vertical_glass: false,
+            fill_vertical_glass_barrier: false,
             collect_kept_xyz: false,
             skip_clean_pcd_write: false,
             skip_removed_and_backup_write: false,
@@ -298,8 +302,8 @@ impl CleanStaticResult {
         ));
         json_escape_into(&vg.skip_reason, &mut out);
         out.push_str(&format!(
-            ", \"frames\": {}, \"planes_found\": {}, \"candidates\": {}, \"removed_points\": {}}},\n",
-            vg.frames, vg.planes_found, vg.candidates, vg.removed,
+            ", \"frames\": {}, \"planes_found\": {}, \"candidates\": {}, \"restored_points\": {}, \"barrier_added_points\": {}, \"removed_points\": {}}},\n",
+            vg.frames, vg.planes_found, vg.candidates, vg.restored, vg.barrier_added, vg.removed,
         ));
         out.push_str("  \"algorithm\": \"dufomap.9e239ddd_ufomap.fcb20f44\",\n");
         out.push_str(
@@ -4015,6 +4019,7 @@ pub fn clean_static_map_with_cancel(
         );
     }
 
+    let mut glass_barrier_pts: Vec<LtMapPointXyz> = Vec::new();
     if !need_spans {
         under_floor.skip_reason = "disabled".into();
         pose_corridor.skip_reason = "disabled".into();
@@ -4087,14 +4092,17 @@ pub fn clean_static_map_with_cancel(
                 return CleanStaticResult::fail("cancelled", "cancelled");
             }
             if options.remove_vertical_glass {
-                vertical_glass = mark_vertical_glass_threads(
+                let (vg_stats, barrier) = mark_vertical_glass_with_barrier(
                     &frame_poses,
                     sensor_origin,
                     &frame_spans,
                     &source_map,
                     &mut remove_mask,
                     dufo_cfg.num_threads,
+                    options.fill_vertical_glass_barrier,
                 );
+                vertical_glass = vg_stats;
+                glass_barrier_pts = barrier;
             } else {
                 vertical_glass.skip_reason = "disabled".into();
             }
@@ -4155,7 +4163,7 @@ pub fn clean_static_map_with_cancel(
     let kept_points = source_points - removed_points;
 
     let kept_points_xyz = if options.collect_kept_xyz {
-        let mut pts = Vec::with_capacity(kept_points as usize);
+        let mut pts = Vec::with_capacity(kept_points as usize + glass_barrier_pts.len());
         for (p, &m) in source_map.iter().zip(remove_mask.iter()) {
             if m == 0 {
                 let xyz = LtMapPointXyz {
@@ -4168,6 +4176,7 @@ pub fn clean_static_map_with_cancel(
                 }
             }
         }
+        pts.extend(glass_barrier_pts);
         Some(pts)
     } else {
         None

@@ -2197,6 +2197,8 @@ where
     let mut under_floor_evaluated = false;
     let mut under_floor_skip_reason: Option<String> = None;
     let mut vertical_glass_removed = 0u64;
+    let mut vertical_glass_restored = 0u64;
+    let mut vertical_glass_barrier_added = 0u64;
     let mut vertical_glass_evaluated = false;
     let mut vertical_glass_planes_found = 0usize;
     let mut vertical_glass_candidates = 0u64;
@@ -2224,6 +2226,8 @@ where
         opts.remove_under_floor = save_env_bool("LINGTU_SAVE_REMOVE_UNDER_FLOOR", true);
         opts.remove_pose_corridor = remove_pose_corridor;
         opts.remove_vertical_glass = save_env_bool("LINGTU_SAVE_REMOVE_VERTICAL_GLASS", false);
+        opts.fill_vertical_glass_barrier =
+            opts.remove_vertical_glass && save_env_bool("LINGTU_SAVE_FILL_GLASS_BARRIER", true);
         let clean_res = match cancel {
             Some(flag) => clean_static_map_with_cancel(&opts, Some(flag)),
             None => clean_static_map(&opts),
@@ -2254,6 +2258,8 @@ where
                 under_floor_skip_reason = Some(clean_res.under_floor.skip_reason);
             }
             vertical_glass_removed = clean_res.vertical_glass.removed;
+            vertical_glass_restored = clean_res.vertical_glass.restored;
+            vertical_glass_barrier_added = clean_res.vertical_glass.barrier_added;
             vertical_glass_evaluated = clean_res.vertical_glass.evaluated;
             vertical_glass_planes_found = clean_res.vertical_glass.planes_found;
             vertical_glass_candidates = clean_res.vertical_glass.candidates;
@@ -2459,6 +2465,8 @@ where
             "speckle_removed_points": speckle_removed,
             "floor_pinholes_filled_points": floor_pinholes_filled,
             "vertical_glass_removed_points": vertical_glass_removed,
+            "vertical_glass_restored_points": vertical_glass_restored,
+            "vertical_glass_barrier_added_points": vertical_glass_barrier_added,
             "vertical_glass_evaluated": vertical_glass_evaluated,
             "vertical_glass_planes_found": vertical_glass_planes_found,
             "vertical_glass_candidates": vertical_glass_candidates,
@@ -2516,6 +2524,8 @@ where
             "speckle_removed_points": speckle_removed,
             "floor_pinholes_filled_points": floor_pinholes_filled,
             "vertical_glass_removed_points": vertical_glass_removed,
+            "vertical_glass_restored_points": vertical_glass_restored,
+            "vertical_glass_barrier_added_points": vertical_glass_barrier_added,
             "vertical_glass_evaluated": vertical_glass_evaluated,
             "vertical_glass_planes_found": vertical_glass_planes_found,
             "vertical_glass_candidates": vertical_glass_candidates,
