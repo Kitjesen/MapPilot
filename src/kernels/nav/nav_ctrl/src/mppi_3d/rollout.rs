@@ -278,7 +278,7 @@ pub(super) struct EvalBest {
 
 impl EvalBest {
     #[inline(always)]
-    pub(super) fn new(_start_s: f64, _end_goal_dist: f64) -> Self {
+    pub(super) fn new() -> Self {
         Self {
             min_cost: INFEASIBLE_COST,
             best_k: None,
@@ -891,14 +891,7 @@ impl Mppi3dController {
         let fp_opt = ctx.flat_plane;
         let has_full_body = ctx.grid.has_surface_layers() && ctx.grid.grid.body_profile().is_some();
         let has_3d_ref = fp_opt.is_none() && ctx.flat_z_slice.is_none();
-        let preds = ctx.grid.grid.predictions();
-        let (pred_age, pred_horizon) = ctx.grid.grid.prediction_timing();
         let cached_preds = &self.pred_cache[..self.pred_cache_len];
-        let extra_preds = if HAS_PREDS && preds.len() > MAX_FAST_PREDS {
-            &preds[MAX_FAST_PREDS..]
-        } else {
-            &[]
-        };
 
         let mut last_s = ctx.start_s;
         let mut last_signed_cross = 0.0_f64;
@@ -1161,51 +1154,6 @@ impl Mppi3dController {
                     };
                     cost += delta;
                 }
-                if !extra_preds.is_empty() && pred_horizon > 0.0 {
-                    let inv_h = 1.0 / pred_horizon;
-                    let age_hard_pad = (pred_age.max(0.0) * 0.30).min(0.08);
-                    let age_pad = (pred_age.max(0.0) * 0.20).min(0.10);
-                    let max_f = (2.02 * inv_h).min(1.35);
-                    let f_mid = ((pred_age + (t as f64 + 0.5) * DT) * inv_h).clamp(0.0, max_f);
-                    let f_end = ((pred_age + (t as f64 + 1.0) * DT) * inv_h).clamp(0.0, max_f);
-                    for pred in extra_preds {
-                        if cyl_z_max < pred.min_z || cyl_z_min > pred.max_z {
-                            continue;
-                        }
-                        let f_end_z = z_front >= pred.min_z && z_front <= pred.max_z;
-                        let r_end_z = z_rear >= pred.min_z && z_rear <= pred.max_z;
-                        let f_mid_z = mz_front >= pred.min_z && mz_front <= pred.max_z;
-                        let r_mid_z = mz_rear >= pred.min_z && mz_rear <= pred.max_z;
-                        if !(f_end_z || r_end_z || f_mid_z || r_mid_z) {
-                            continue;
-                        }
-                        let (pdx, pdy) = (pred.end_x - pred.start_x, pred.end_y - pred.start_y);
-                        let (px_m, py_m) = (pred.start_x + f_mid * pdx, pred.start_y + f_mid * pdy);
-                        let (px, py) = (pred.start_x + f_end * pdx, pred.start_y + f_end * pdy);
-                        let d_dyn_sq = cyl_min_sq(mfx, mfy, mrx, mry, px_m, py_m, f_mid_z, r_mid_z)
-                            .min(cyl_min_sq(fx, fy, rx, ry, px, py, f_end_z, r_end_z));
-                        let hard_r = pred.radius + age_hard_pad;
-                        if d_dyn_sq <= hard_r * hard_r {
-                            if !ctx.soft_dyn && t < 11 {
-                                return RolloutEval::infeasible();
-                            }
-                            let pen = (hard_r - d_dyn_sq.sqrt()) * (1.0 / 0.25);
-                            if ctx.soft_dyn {
-                                let time_decay = (1.0 - (t as f64) * 0.05).clamp(0.50, 1.0);
-                                max_relaxed_pen = max_relaxed_pen.max(pen * (1.0 + 0.15 * time_decay));
-                                cost += (260.0 + 260.0 * time_decay + 900.0 * pen * pen) * DT;
-                            } else {
-                                cost += (140.0 + 360.0 * pen * pen) * DT;
-                            }
-                        } else {
-                            let dyn_buf = hard_r + 0.42 + age_pad;
-                            if d_dyn_sq < dyn_buf * dyn_buf {
-                                let pen = (dyn_buf - d_dyn_sq.sqrt()) / (dyn_buf - hard_r).max(0.05);
-                                cost += 22.0 * pen * pen * DT;
-                            }
-                        }
-                    }
-                }
             }
 
             let cos_yaw_diff = (cy * tc + sy * ts).clamp(-1.0, 1.0);
@@ -1384,10 +1332,28 @@ impl Mppi3dController {
                 }
             }
         }
+        let mut exec_u = ctx.init_exec_u;
         out.push(ctx.start_pos);
-        for &u in u_star {
+        for (t, &u) in u_star.iter().enumerate() {
+            let act_vx = if self.pred_cache_len > 0 && t == 0 && ctx.delay_frac > 0.0 && ctx.inflight_u[0] > u[0] + 0.10 {
+                ctx.delay_frac * ctx.inflight_u[0] + (1.0 - ctx.delay_frac) * u[0]
+            } else {
+                u[0]
+            };
+            let target_u = [act_vx, u[1] * ctx.vy_gain, u[2]];
+            for ax in 0..3 {
+                exec_u[ax] += ctx.lag_alpha * (target_u[ax] - exec_u[ax]);
+            }
             let (prev_x, prev_y) = (x, y);
-            step_se2(&mut x, &mut y, &mut cy, &mut sy, u[0], u[1], u[2]);
+            step_se2(
+                &mut x,
+                &mut y,
+                &mut cy,
+                &mut sy,
+                exec_u[0],
+                exec_u[1] + ctx.lat_slip_vy,
+                exec_u[2],
+            );
             let step_d = (x - prev_x).hypot(y - prev_y);
             if use_support {
                 match g.query_4wheel_support_fast([x, y], cy, sy, z, cur_pitch_sin) {

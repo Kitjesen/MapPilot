@@ -34,7 +34,7 @@ const K_NOISE_TOTAL: usize = K_FINE_NOISE + K_BROAD_NOISE;
 const K_MAX_SEEDS: usize = 64;
 const K_MAX_TOTAL: usize = K_NOISE_TOTAL + K_MAX_SEEDS;
 const RNG_INIT_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
-const MAX_FAST_PREDS: usize = 16;
+const MAX_FAST_PREDS: usize = 32;
 const INFEASIBLE_COST: f64 = 1.0e18;
 const REF_WINDOW_M: f64 = 3.6;
 const REF_SAMPLE_STEP_M: f64 = 0.15;
@@ -1117,7 +1117,7 @@ impl Mppi3dController {
         let mut core_k = self.build_core_seeds(
             pos, start_cy, start_sy, v_lo, v_max, vy_max, w_max, on_slope, shoulder_lat,
         );
-        let mut best = EvalBest::new(start_s, d_goal_3d);
+        let mut best = EvalBest::new();
         self.eval_range(0..core_k, &ctx, has_preds, &mut best);
         // When pure pursuit collides with a 3D obstacle ahead, probe exact 3D open bypass lanes
         // laterally and shift `ctx.target_pt` onto the verified-clear shoulder gate so MPPI steers
@@ -1149,7 +1149,7 @@ impl Mppi3dController {
                     };
                     core_k += 1;
                 }
-                best = EvalBest::new(start_s, d_goal_3d);
+                best = EvalBest::new();
                 self.eval_range(0..core_k, &ctx, false, &mut best);
             }
         }
@@ -1185,7 +1185,7 @@ impl Mppi3dController {
         };
         let (relaxed_dyn, reverse_yielding) = if has_preds {
             self.resolve_dynamic_yield(
-                &mut ctx, pos, start_cy, start_sy, start_s, d_goal_3d, start_cross,
+                &mut ctx, pos, start_cy, start_sy, start_s, start_cross,
                 start_tan_cos, start_tan_sin, ref_here_pt, ref_here_esdf,
                 cyl_rad, v_rev_max, vy_max, w_max, now_s, on_slope, threat_hits_pos,
                 grid, esdf, &mut best, &mut total_k,
@@ -1390,7 +1390,6 @@ impl Mppi3dController {
         start_cy: f64,
         start_sy: f64,
         start_s: f64,
-        d_goal_3d: f64,
         start_cross: f64,
         start_tan_cos: f64,
         start_tan_sin: f64,
@@ -1488,7 +1487,7 @@ impl Mppi3dController {
         );
 
         // Pass 1: strict collision-free reverse-yield (preferred over relaxing hard_r).
-        let mut rev_best = EvalBest::new(start_s, d_goal_3d);
+        let mut rev_best = EvalBest::new();
         ctx.reverse_yield = true;
         self.eval_range(rev_start..rev_end, ctx, true, &mut rev_best);
         if rev_best.best_k.is_some() {
@@ -1505,7 +1504,7 @@ impl Mppi3dController {
         }
         ctx.soft_dyn = true;
         if lane_sealed {
-            let mut rel_rev = EvalBest::new(start_s, d_goal_3d);
+            let mut rel_rev = EvalBest::new();
             ctx.reverse_yield = true;
             self.eval_range(rev_start..rev_end, ctx, true, &mut rel_rev);
             if rel_rev.best_k.is_some() {
@@ -1526,7 +1525,7 @@ impl Mppi3dController {
             && best.best_k.is_some_and(|fk| {
                 self.candidates[fk][0][0].hypot(self.candidates[fk][0][1]) < 0.12
             });
-        let mut rel_rev = EvalBest::new(start_s, d_goal_3d);
+        let mut rel_rev = EvalBest::new();
         ctx.reverse_yield = true;
         self.eval_range(rev_start..rev_end, ctx, true, &mut rel_rev);
         let take_rev = match (best.best_k, rel_rev.best_k) {
