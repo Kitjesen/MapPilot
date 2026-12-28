@@ -381,6 +381,17 @@ def test_planner_stack_prefers_registered_modules_with_canonical_aliases():
             "llm_base_url": "",
             "llm_api_key_env": "",
             "llm_timeout_sec": 10.0,
+            "approach_distance": 0.5,
+            "verification_timeout_s": 20.0,
+            "visual_search": False,
+            "allow_live_mapless": False,
+            "visual_search_timeout_s": 20.0,
+            "visual_search_recheck_s": 7.0,
+            "streaming_visual_search": False,
+            "visual_search_prefetch_m": 3.0,
+            "fast_vision_url": "",
+            "vla_policy_url": "",
+            "persist_scene_memory": True,
             "product_session_id": "",
         }
         assert bp._entries[2].config == {
@@ -389,6 +400,8 @@ def test_planner_stack_prefers_registered_modules_with_canonical_aliases():
             "llm_base_url": "",
             "llm_api_key_env": "",
             "llm_timeout_sec": 10.0,
+            "timeout": 120.0,
+            "scout_enabled": True,
         }
     finally:
         restore(saved)

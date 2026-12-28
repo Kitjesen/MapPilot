@@ -104,8 +104,9 @@ def test_unified_rust_driver_has_one_body_trait_and_two_backends() -> None:
     assert "RecoveryStand()" in go2_bridge
     assert "Damp()" in go2_bridge
     assert "vel.vx_mps *" not in go2
-    assert "matches!(mode, 0..=3)" in go2
-    assert "mode == 8" not in go2
+    ready_fn = go2[go2.index("fn ready_mode(") : go2.index("fn mode_name(")]
+    assert "matches!(mode, 0..=3)" in ready_fn
+    assert "mode == 8" not in ready_fn
     assert "stand_up()" in doso
     assert "sit_down()" in doso
     assert "control_lease: true" in doso

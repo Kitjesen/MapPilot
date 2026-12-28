@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -40,8 +41,7 @@ def test_save_waits_for_the_first_loop_too() -> None:
 def test_native_driver_consumes_backend_configuration_from_product_session() -> None:
     unit = DRIVER_UNIT.read_text(encoding="utf-8")
 
-    assert "brainstem.service" not in unit
-    assert "robot-brainstem.service" not in unit
+    assert not re.search(r"(?:^|[\s=])(robot-)?brainstem\.service(?:\s|$)", unit)
     assert "EnvironmentFile=-/run/lingtu/session.env" in unit
     assert "brainstem.env" not in unit
     assert "run_status_file_watchdog.sh" in unit

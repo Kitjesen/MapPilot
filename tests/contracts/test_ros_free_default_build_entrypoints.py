@@ -100,7 +100,9 @@ def test_makefile_exposes_the_native_product_workflow() -> None:
     assert "npm --prefix web run build" in makefile
     native_build = makefile.split("\nbuild:\n", 1)[1].split("\nbuild-web:", 1)[0]
     assert "npm" not in native_build
-    assert "package-web: build-web" in makefile
+    package_web = makefile.split("\npackage-web:", 1)[1].split("\n\n", 1)[0]
+    assert "npm --prefix web run build" in package_web
+    assert "dist/lingtu-$$(cat VERSION)-web.tar.gz" in package_web
     assert "$(PYTHON) -m pytest" in makefile
     assert "scripts/deploy/thunder/install_services.sh field-cpp" in makefile
     assert "$(PYTHON) -m lingtu.control up --profile" in makefile

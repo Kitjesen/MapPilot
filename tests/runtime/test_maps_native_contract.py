@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -120,14 +119,14 @@ def test_python_map_management_layers_are_absent() -> None:
 
 
 def test_retired_python_artifact_validator_is_absent() -> None:
-    files = (
+    retired = (
         REPO / "src" / "gateway" / "routes" / "diagnostics.py",
         REPO / "src" / "diagnostics" / "field" / "field_check.py",
         REPO / "src" / "diagnostics" / "field" / "map_artifacts.py",
+        REPO / "src" / "diagnostics" / "field" / "map_acceptance.py",
     )
-    for path in files:
-        assert "validate_saved_map_artifact_dir" not in path.read_text(encoding="utf-8")
-    assert not (REPO / "src" / "diagnostics" / "field" / "map_acceptance.py").exists()
+    for path in retired:
+        assert not path.exists(), path
 
 
 def test_retired_map_c_apis_are_absent() -> None:
@@ -158,10 +157,11 @@ def test_retired_map_c_apis_are_absent() -> None:
 
 
 def test_gateway_uses_public_maps_contract() -> None:
+    assert not (REPO / "src" / "gateway" / "routes" / "session.py").exists()
+    assert not (REPO / "src" / "gateway" / "routes" / "diagnostics.py").exists()
     files = (
         REPO / "src" / "gateway" / "maps" / "transport.py",
-        REPO / "src" / "gateway" / "routes" / "session.py",
-        REPO / "src" / "gateway" / "routes" / "diagnostics.py",
+        REPO / "src" / "gateway" / "maps" / "routes.py",
     )
     forbidden = (
         "_map_list",
@@ -199,42 +199,31 @@ def test_retired_abstract_map_api_is_absent() -> None:
 
 def test_gateway_map_routes_use_typed_maps_boundary() -> None:
     route = (REPO / "src" / "gateway" / "maps" / "routes.py").read_text(encoding="utf-8")
+    rust_route = (
+        REPO / "src" / "kernels" / "gateway" / "gateway_rt" / "src" / "routes" / "maps.rs"
+    ).read_text(encoding="utf-8")
     assert "mapd_request(" in route
     assert "MapControlRequest" not in route
     assert 'pathlib.Path(str(resp.get("map_dir")' not in route
-    tree = ast.parse(route)
-    pcd_handler = next(
-        node for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef) and node.name == "get_map_pcd"
-    )
-    pcd_source = ast.unparse(pcd_handler)
-    assert "stream_map_artifact(name, 'source_pointcloud', 'map.pcd', lod=lod, requested_epoch=epoch)" in pcd_source
-    stream_handler = next(
-        node for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef) and node.name == "stream_map_artifact"
-    )
-    stream_source = ast.unparse(stream_handler)
-    assert "open_artifact" in stream_source
-    assert "_artifact_response(artifact, filename, cache_control=cache_control)" in stream_source
-    response_handler = next(
-        node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "_artifact_response"
-    )
-    assert "StreamingResponse" in ast.unparse(response_handler)
-    assert "_mapd_http_request" not in pcd_source
-    assert "artifact_path" not in pcd_source
-    assert "resolve_exchange_path(" in route
-    assert "map_import_root(" in route
-    assert ".read_bytes()" not in pcd_source and ".read_bytes()" not in stream_source
+    assert "pub async fn get_map_pcd(" in rust_route
+    assert "open_stream_file_response(" in rust_route
+    assert "fn resolve_import_source_path(" in rust_route
+    assert '"path_forbidden"' in rust_route
 
 
 def test_map_package_exchange_paths_are_confined() -> None:
     assert not (REPO / "src" / "maps" / "cpp" / "service_jobs.cpp").exists()
     paths = (REPO / "src" / "runtime" / "endpoints" / "map_paths.py").read_text(encoding="utf-8")
-    routes = (REPO / "src" / "gateway" / "maps" / "routes.py").read_text(encoding="utf-8")
+    rust_routes = (
+        REPO / "src" / "kernels" / "gateway" / "gateway_rt" / "src" / "routes" / "maps.rs"
+    ).read_text(encoding="utf-8")
     store = (REPO / "src" / "kernels" / "maps" / "maps_rt" / "src" / "store.rs").read_text(
         encoding="utf-8"
     )
     assert "LINGTU_MAP_IMPORT_DIR" in paths
     assert "resolve_exchange_path" in paths
-    assert "resolve_exchange_path(" in routes
+    assert "resolve_import_source_path(" in rust_routes
+    assert '"path_forbidden"' in rust_routes
     assert "normalize_map_id" in store
 
 
@@ -253,12 +242,15 @@ def test_maps_core_declares_optional_native_octomap_builder() -> None:
 
 def test_gateway_map_routes_delegate_remaining_persistent_mutations() -> None:
     route = (REPO / "src" / "gateway" / "maps" / "routes.py").read_text(encoding="utf-8")
+    rust_route = (
+        REPO / "src" / "kernels" / "gateway" / "gateway_rt" / "src" / "routes" / "maps.rs"
+    ).read_text(encoding="utf-8")
     assert '"action": "restore_source"' not in route
-    assert '"action": "rename_map"' in route
+    assert '"action": "restore_source"' not in rust_route
+    assert '"action": "rename_map"' in rust_route
     assert "shutil.copy" not in route
     assert "os.rename" not in route
-    session_route = (REPO / "src" / "gateway" / "routes" / "session.py").read_text(encoding="utf-8")
-    assert "os.symlink" not in session_route
+    assert not (REPO / "src" / "gateway" / "routes" / "session.py").exists()
 
 
 def test_runtime_uses_maps_service_alias() -> None:

@@ -143,7 +143,7 @@ def test_nav_uses_practical_terminal_tolerances(monkeypatch) -> None:
     plan = compile_run_plan("nav", "sim", robot="doso/thunder_v4")
 
     expected_tolerances = {
-        "LINGTU_NAV_GOAL_REACHED_M": "0.15",
+        "LINGTU_NAV_GOAL_REACHED_M": "0.28",
         "LINGTU_NAV_OCTO_TERMINAL_GOAL_TOLERANCE_M": "0.5",
         "LINGTU_NAV_OCTO_TERMINAL_GOAL_XY_TOLERANCE_M": "0.35",
         "LINGTU_NAV_OCTO_TERMINAL_GOAL_Z_TOLERANCE_M": "0.75",

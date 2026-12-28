@@ -75,8 +75,8 @@ def test_linux_endpoint_build_requires_input_projector_regression_test() -> None
     build_script = _read(ENDPOINT_BUILD_SCRIPT)
     workflow = _read(NATIVE_MOTION_WORKFLOW)
     assert "cargo test -p lingtu_nav_client -p lingtu_nav_rt -p lingtu_inspection_core_rs" in build_script
-    assert (NAV_RT_ROOT / "tests/navd_e2e.rs").is_file()
-    assert (NAV_RT_ROOT / "tests/traversability_e2e.rs").is_file()
+    assert (NAV_RT_ROOT / "tests/integration/navd_e2e.rs").is_file()
+    assert (NAV_RT_ROOT / "tests/integration/traversability_e2e.rs").is_file()
     assert "bash scripts/build/build_nav_endpoint.sh" in workflow
 
 

@@ -93,7 +93,7 @@ def test_camera_image_shm_inherits_the_latest_camera_info_calibration() -> None:
 def test_default_camera_encoder_is_generic_software_not_a_platform_sdk() -> None:
     camera_linux = _read(RECORDING_CLI_RS / "src" / "camera_linux.rs")
     recorder = _read(RECORDING_CLI_RS / "src" / "bin" / "lingtu_camera_recorder.rs")
-    tests = _read(RECORDING_CLI_RS / "tests" / "camera_recording_e2e.rs")
+    tests = _read(RECORDING_CLI_RS / "tests" / "integration" / "camera_recording_e2e.rs")
     cargo = _read(RECORDING_CLI_RS / "Cargo.toml")
 
     assert 'DEFAULT_CODEC: &str = "libx264"' in camera_linux

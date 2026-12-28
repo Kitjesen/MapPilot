@@ -354,7 +354,7 @@ def test_inspection_product_only_loads_declared_semantic_planning_modules() -> N
         "PerceptionModule.observation->SemanticPlannerModule.observation",
         "PerceptionModule.robot_pose->AgentPlannerModule.robot_pose",
         "PerceptionModule.observation_image->AgentPlannerModule.observation_image",
-        "PerceptionModule.robot_pose->VectorMemoryModule.robot_pose",
+        "PerceptionModule.observation->VectorMemoryModule.observation",
         "host.bus.navigation_state->VectorMemoryModule.navigation_state",
     } <= wires
     assert not any(wire.endswith("->SemanticPlannerModule.odometry") for wire in wires)
@@ -420,7 +420,7 @@ def test_tracking_product_builds_person_following_and_conversation(
         "camera.color_image->PerceptionModule.color_image",
         "camera.depth_image->PerceptionModule.depth_image",
         "camera.camera_info->PerceptionModule.camera_info",
-        "PerceptionModule.observation->VisualServoModule.observation",
+        "PerceptionModule.follow_observation->VisualServoModule.observation",
         "PerceptionModule.scene_graph->GatewayModule.scene_graph",
         "GatewayModule.servo_target->VisualServoModule.servo_target",
         "VisualServoModule.goal_pose->nav.goals.visual_goal_request",

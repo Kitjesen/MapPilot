@@ -466,7 +466,6 @@ class CppSlamStatusAdapterModule(Module, layer=1):
                     "ieskf_converged": ltlio_degeneracy["converged"],
                 }
             )
-        prev_tf = self._last_map_odom_tf
         tf_invalid_state = faulted or state in {"STALE", "LOST", "FAULT"}
         map_from_odom_transform = None
         if not tf_invalid_state and isinstance(payload.get("map_odom_tf"), Mapping):
@@ -475,7 +474,7 @@ class CppSlamStatusAdapterModule(Module, layer=1):
                 status["map_odom_tf"] = map_from_odom_transform_to_dict(map_from_odom_transform)
 
         invalidation: dict[str, Any] | None = None
-        if source_boundary_reason is not None and map_from_odom_transform is None:
+        if source_boundary_reason is not None:
             invalidation = self._invalidate_map_odom_tf(
                 reason=source_boundary_reason,
                 stamp_s=stamp_s,
@@ -510,10 +509,7 @@ class CppSlamStatusAdapterModule(Module, layer=1):
             status["gnss_fusion_health"] = dict(payload["gnss_fusion_health"])
         if isinstance(payload.get("elevator"), Mapping):
             status["elevator"] = dict(payload["elevator"])
-        if status["map_frame_jump"] or (
-            source_boundary_reason is not None and map_from_odom_transform is not None
-        ):
-            self._last_map_odom_tf = prev_tf
+        if status["map_frame_jump"]:
             jump_event = self._map_frame_jump_event(status, stamp_s)
             if jump_event:
                 status["map_frame_jump_event"] = jump_event

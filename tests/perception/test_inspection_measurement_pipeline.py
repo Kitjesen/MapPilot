@@ -182,17 +182,22 @@ def test_physical_measurements_capture_to_reloaded_public_report(tmp_path, monke
     # Reload both durable stores; report projection cannot rely on worker-local objects.
     reloaded = InspectionEvidenceStore(root).get("capture")
     assert reloaded.analysis_verdict == verdict
-    rgb_bytes = (reloaded.directory / reloaded.manifest["artifacts"]["rgb"]["path"]).read_bytes()
+    artifacts = reloaded.manifest["persistence"]["artifacts"]
+    rgb_record = next(item for item in artifacts if item["kind"] == "rgb")
+    rgb_bytes = (reloaded.evidence_dir / rgb_record["path"]).read_bytes()
     image = cv2.imdecode(np.frombuffer(rgb_bytes, np.uint8), cv2.IMREAD_COLOR)
     assert image.shape == (8, 8, 3)
-    for sensor_id, meta in (reloaded.manifest.get("artifacts", {}).get("measurements") or {}).items():
-        source = samples[sensor_id]
+    measurement_records = [item for item in artifacts if item["kind"] == "measurement"]
+    assert len(measurement_records) == len(samples)
+    for record in measurement_records:
+        source = samples[record["sensor_id"]]
+        meta = record["metadata"]
         assert meta["product_session_id"] == "product"
         assert meta["stamp"] == source.metadata["stamp"]
-        with np.load(reloaded.directory / meta["path"], allow_pickle=False) as arrays:
-            for name in ("valid_mask", "temperature_k" if meta["modality"] == "thermal" else "pressure_pa"):
+        with np.load(reloaded.evidence_dir / record["path"], allow_pickle=False) as arrays:
+            for name in ("valid_mask", "temperature_k" if record["modality"] == "thermal" else "pressure_pa"):
                 np.testing.assert_array_equal(arrays[name], getattr(source, name))
-            has_voltage = meta["modality"] == "acoustic" and physical.get("calibrated", True)
+            has_voltage = record["modality"] == "acoustic" and physical.get("calibrated", True)
             assert ("voltage_v" in arrays.files) == has_voltage
             if has_voltage:
                 np.testing.assert_array_equal(arrays["voltage_v"], source.voltage_v)

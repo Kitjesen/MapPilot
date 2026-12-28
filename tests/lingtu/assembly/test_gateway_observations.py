@@ -33,4 +33,4 @@ def test_compiled_doso_plan_injects_the_exact_driver_configuration():
     assert source_environment == plan.process_environment
     assert source_environment["LINGTU_DRIVER_BACKEND"] == "doso"
     assert source_environment["LINGTU_DRIVER_TARGET"]
-    assert all(f"LINGTU_DRIVER_TLS_{name}_FILE" in source_environment for name in ("CA", "CERT", "KEY"))
+    assert all(f"LINGTU_DRIVER_TLS_{name}_FILE" not in source_environment for name in ("CA", "CERT", "KEY"))

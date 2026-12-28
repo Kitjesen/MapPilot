@@ -16,6 +16,11 @@ from perception.tracking.person_counting import PersonTrackCounter
 from runtime.msgs.semantic import SemanticObservation
 from runtime.msgs.sensor import CameraIntrinsics, Image, ImageFormat
 
+pytestmark = pytest.mark.skipif(
+    not is_vision_core_disabled() and load_vision_core() is None,
+    reason="lingtu_vision_core extension not built",
+)
+
 
 def _track(tid: int, bottom_y: float, label: str = "person", class_id: int = 0):
     return SimpleNamespace(

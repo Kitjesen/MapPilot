@@ -44,8 +44,9 @@ def test_thunder_service_installer_has_no_s100p_ros2_dispatch():
 def test_explore_endpoint_exit_always_requests_native_motion_stop():
     unit = _read("scripts/deploy/thunder/lt-explore.service")
     assert (
-        "ExecStopPost=/opt/lingtu/current/bin/"
-        "lingtu_nav_control stop explore_endpoint_exit --timeout-ms 7000"
+        "ExecStopPost=/bin/sh -c 'if systemctl is-active --quiet lt-nav.service; "
+        "then exec /opt/lingtu/current/bin/lingtu_nav_control stop "
+        "explore_endpoint_exit --timeout-ms 7000; fi'"
     ) in unit
     assert "TimeoutStopSec=30" in unit
 

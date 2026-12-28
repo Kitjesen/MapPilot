@@ -99,6 +99,8 @@ def test_field_launcher_passes_resolved_acquisition_values(tmp_path, imu_hz):
         "LINGTU_LIVOX_NET_IFACE": "test0",
         "LINGTU_LIVOX_HOST_IP": "192.0.2.11",
         "LINGTU_LIVOX_LIDAR_IP": "192.0.2.10",
+        "LINGTU_LIDAR_AUTO_DETECT": "0",
+        "LINGTU_LIDAR_DISABLE_FLAG": "/nonexistent",
     })
     command = f"chmod +x {shlex.quote(environment['LINGTU_LIVOX_BIN'])} && env "
     command += " ".join(f"{key}={shlex.quote(value)}" for key, value in environment.items())

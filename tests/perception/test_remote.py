@@ -268,6 +268,7 @@ def test_runtime_detection_dino_dict_summary_omits_raw_vectors() -> None:
 
 def test_perception_stack_passes_remote_service_url_to_detector_spec() -> None:
     detector_config = SimpleNamespace(
+        backend="",
         model_size="l",
         confidence_threshold=0.3,
         iou_threshold=0.45,
