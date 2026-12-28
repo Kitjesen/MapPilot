@@ -936,6 +936,7 @@ pub(crate) fn mark_floating_corridor_ghosts(
     let mut queue: Vec<usize> = Vec::with_capacity(256);
     let mut members: Vec<usize> = Vec::with_capacity(256);
     let mut xy_seen: FastHashSet<u64> = fast_set_with_capacity(128);
+    let mut torso_shadow: FastHashMap<u64, f32> = fast_map_with_capacity(128);
 
     for seed in 0..n {
         if !cand_dxy[seed].is_finite() || seen[seed] || vox_removed[seed] {
@@ -1089,6 +1090,98 @@ pub(crate) fn mark_floating_corridor_ghosts(
             for &u in &members {
                 vox_removed[u] = true;
                 vox_fz[u] = cand_fz[u];
+            }
+            if is_operator_torso {
+                for &u in &members {
+                    let c = vox[u];
+                    let fz = cand_fz[u];
+                    for dx in -1..=1 {
+                        for dy in -1..=1 {
+                            torso_shadow.entry(pack_vox_xy(c.cx + dx, c.cy + dy)).or_insert(fz);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Sweep isolated lower-leg/ankle stubs directly underneath removed operator torsos
+    // (dxy outside Zone 1 core), while aborting if the component extends into a wall or desk.
+    if !torso_shadow.is_empty() {
+        let mut stub_seen = vec![false; n];
+        for (&xy_key, &fz) in &torso_shadow {
+            let Some(&cidx) = col_map.get(&xy_key) else {
+                continue;
+            };
+            let (_, _, cs, ce) = cols[cidx as usize];
+            for seed in cs as usize..ce as usize {
+                if vox_removed[seed] || stub_seen[seed] {
+                    continue;
+                }
+                let sv = vox[seed];
+                if sv.min_z < fz + 0.12 || sv.max_z > fz + 0.85 {
+                    continue;
+                }
+                queue.clear();
+                members.clear();
+                xy_seen.clear();
+                stub_seen[seed] = true;
+                queue.push(seed);
+                let mut q_head = 0usize;
+                let mut attached_to_static = false;
+                while q_head < queue.len() {
+                    let u = queue[q_head];
+                    q_head += 1;
+                    let c = vox[u];
+                    if c.max_z > fz + 0.90 {
+                        attached_to_static = true;
+                        break;
+                    }
+                    members.push(u);
+                    xy_seen.insert(pack_vox_xy(c.cx, c.cy));
+                    if members.len() > 28 || xy_seen.len() > 12 {
+                        attached_to_static = true;
+                        break;
+                    }
+                    for dx in -1..=1 {
+                        for dy in -1..=1 {
+                            for dz in -1..=1 {
+                                if dx == 0 && dy == 0 && dz == 0 {
+                                    continue;
+                                }
+                                let Some(key) = try_pack_vox(c.cx + dx, c.cy + dy, c.cz + dz) else {
+                                    continue;
+                                };
+                                let Some(&nb_u32) = vox_map.get(&key) else {
+                                    continue;
+                                };
+                                let nb = nb_u32 as usize;
+                                if vox_removed[nb] || stub_seen[nb] {
+                                    continue;
+                                }
+                                let nb_v = vox[nb];
+                                // Stay above the floor slab so the floor itself never connects stubs.
+                                if nb_v.max_z < fz + 0.12 {
+                                    continue;
+                                }
+                                stub_seen[nb] = true;
+                                queue.push(nb);
+                            }
+                        }
+                    }
+                }
+                if !attached_to_static {
+                    let outside_shadow = xy_seen
+                        .iter()
+                        .filter(|k| !torso_shadow.contains_key(k))
+                        .count();
+                    if outside_shadow <= 2 {
+                        for &u in &members {
+                            vox_removed[u] = true;
+                            vox_fz[u] = fz;
+                        }
+                    }
+                }
             }
         }
     }

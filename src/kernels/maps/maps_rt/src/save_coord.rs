@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use lingtu_map_core_rs::common::{fast_map_with_capacity, FastHashMap, LtMapPointXyz};
 use lingtu_map_core_rs::dufo::clean_static_map_with_cancel;
 use lingtu_map_core_rs::dufo::{clean_static_map, CleanStaticOptions};
+use lingtu_map_core_rs::map_polish::{fill_floor_pinholes_xyz, prune_isolated_speckles_xyz};
 use lingtu_map_core_rs::pose_corridor::prune_floating_corridor_ghosts_xyz;
 use lingtu_map_core_rs::grids::{
     compute_esdf_2d_from_occupancy, fuse_traversability_2d_in_place, occupancy_to_cost_2d,
@@ -2330,14 +2331,25 @@ where
     );
     // Patchless / non-DUFO saves still prune floating operator ghosts over the walked trajectory
     // so committed `map.pcd` never retains mid-air human silhouettes along the corridor.
-    if !dufo_applied && remove_pose_corridor && dynamic_filter_policy.enabled {
-        let traj_xyz = load_trajectory_xyz(processed_dir);
-        if traj_xyz.len() >= 2 {
-            let fg_stats = prune_floating_corridor_ghosts_xyz(&mut pts, &traj_xyz, 0.0);
-            pose_corridor_removed = fg_stats.removed;
-            pose_corridor_floating_removed = fg_stats.floating_removed;
-        }
+    let traj_xyz = load_trajectory_xyz(processed_dir);
+    if !dufo_applied && remove_pose_corridor && dynamic_filter_policy.enabled && traj_xyz.len() >= 2
+    {
+        let fg_stats = prune_floating_corridor_ghosts_xyz(&mut pts, &traj_xyz, 0.0);
+        pose_corridor_removed = fg_stats.removed;
+        pose_corridor_floating_removed = fg_stats.floating_removed;
     }
+    let clean_speckles = save_env_bool("LINGTU_SAVE_CLEAN_SPECKLES", true);
+    let fill_pinholes = save_env_bool("LINGTU_SAVE_FILL_FLOOR_PINHOLES", true);
+    let speckle_removed = if clean_speckles && dynamic_filter_policy.enabled {
+        prune_isolated_speckles_xyz(&mut pts).removed
+    } else {
+        0
+    };
+    let floor_pinholes_filled = if fill_pinholes && traj_xyz.len() >= 2 {
+        fill_floor_pinholes_xyz(&mut pts, &traj_xyz).points_added
+    } else {
+        0
+    };
     let point_count = pts.len() as u64;
     if point_count == 0 {
         return Err("committed map.pcd has zero finite points".into());
@@ -2444,6 +2456,8 @@ where
             "under_floor_skip_reason": under_floor_skip_reason.as_deref(),
             "pose_corridor_removed_points": pose_corridor_removed,
             "pose_corridor_floating_removed_points": pose_corridor_floating_removed,
+            "speckle_removed_points": speckle_removed,
+            "floor_pinholes_filled_points": floor_pinholes_filled,
             "vertical_glass_removed_points": vertical_glass_removed,
             "vertical_glass_evaluated": vertical_glass_evaluated,
             "vertical_glass_planes_found": vertical_glass_planes_found,
@@ -2499,6 +2513,8 @@ where
             "under_floor_skip_reason": under_floor_skip_reason.as_deref(),
             "pose_corridor_removed_points": pose_corridor_removed,
             "pose_corridor_floating_removed_points": pose_corridor_floating_removed,
+            "speckle_removed_points": speckle_removed,
+            "floor_pinholes_filled_points": floor_pinholes_filled,
             "vertical_glass_removed_points": vertical_glass_removed,
             "vertical_glass_evaluated": vertical_glass_evaluated,
             "vertical_glass_planes_found": vertical_glass_planes_found,
