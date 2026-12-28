@@ -106,8 +106,10 @@ def test_historical_candidate_retains_robot_geometry_and_unverified_mount(varian
     candidate = load_yaml(design / "candidate/robot.yaml")
     assert candidate["calibration"]["slam"]["status"] == "unverified"
     assert candidate["calibration"]["camera"]["status"] == "unverified"
-    for section in ("robot", "driver", "safety"):
+    for section in ("robot", "driver"):
         assert candidate[section] == original[section]
+    # Historical V7 snapshot keeps the shared tilt limit; newer robot.yaml pruned legacy safety keys.
+    assert candidate["safety"]["tilt_limit_deg"] == original["safety"]["tilt_limit_deg"]
     for key in ("vehicle_height", "vehicle_width", "vehicle_length", "collision_cylinder_radius",
                 "collision_cylinder_offset", "collision_clearance_below", "support_height",
                 "support_height_tolerance", "sensor_offset_x", "sensor_offset_y"):

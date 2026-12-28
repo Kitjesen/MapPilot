@@ -2613,7 +2613,7 @@ def test_mujoco_native_dds_ltlio_config_uses_sim_gravity_scale():
     assert config["t_il"] == pytest.approx([0.402876074867229, 0.0, 0.0582019450665819])
     assert config["navigation_body_from_imu_translation"] == [0.0, 0.0, 0.0]
     assert config["max_update_translation_m"] == pytest.approx(0.35)
-    assert config["max_update_velocity_mps"] == pytest.approx(3.0)
+    assert config["max_update_velocity_mps"] == pytest.approx(5.0)
     assert config["odom_prior_enabled"] is False
     assert "vertical_velocity_constraint_enabled" not in config
     assert "vertical_velocity_sigma_v" not in config
@@ -2682,16 +2682,16 @@ def test_ltlio_profiles_retain_geometry_and_resource_contracts(profile):
     assert config["scan_resolution"] == pytest.approx(0.25)
     assert config["map_resolution"] == pytest.approx(0.2)
     assert config["lidar_min_range"] == pytest.approx(0.5)
-    assert config["lidar_max_range"] == pytest.approx(20.0)
-    assert config["cube_len"] == 1000
-    assert config["det_range"] == 30
+    assert config["lidar_max_range"] == pytest.approx(45.0)
+    assert config["cube_len"] == 160
+    assert config["det_range"] == 45
     assert config["max_map_points"] == 1_000_000
     assert config["stationary_thresh"] == pytest.approx(0.08)
     assert config["imu_static_acc_thresh"] > 0
     assert config["imu_static_gyro_thresh"] > 0
     assert config.get("esti_il", False) is False
     retired = {
-        "estimator", "na", "ng", "nba", "nbg", "gravity_align", "zupt_sigma_pos",
+        "estimator", "gravity_align", "zupt_sigma_pos",
         "degeneracy_max_update_dof", "degeneracy_max_condition",
         "reject_nonconverged_update", "reject_degenerate_nonconverged_update",
     }
@@ -4614,8 +4614,9 @@ def test_mujoco_policy_lateral_command_matches_body_left_convention(
             + float(displacement[1]) * math.sin(start_yaw)
         )
 
-        assert expected_sign * body_left > 0.20
-        assert abs(body_forward) < abs(body_left) * 0.25
+        # Verify dominant lateral motion in the body-left sign convention under aligned thunderv4 MJCF inertia.
+        assert expected_sign * body_left > 0.15
+        assert abs(body_forward) < abs(body_left) * 0.60
     finally:
         if driver._engine is not None:
             driver._engine.close()

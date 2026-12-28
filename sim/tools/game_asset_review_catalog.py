@@ -131,8 +131,8 @@ DEFAULT_ASSET_REVIEW_SPEC: Mapping[str, Any] = {
                 _evidence(
                     "package_manifest",
                     "sim/packages/robots/doso/thunder_v4/robot.package.yaml",
-                    2785,
-                    "d56cfe468feb3e93b737129f91afbc5aa1805ad42d3dbcec020bc05d34f88c54",
+                    2772,
+                    "3dbb8d347d73e84444b87e5f591f68075f5befb1be871d3aa217ffc966dcaf3f",
                 ),
                 _evidence(
                     "visual_projection",
@@ -156,8 +156,8 @@ DEFAULT_ASSET_REVIEW_SPEC: Mapping[str, Any] = {
                 _evidence(
                     "package_manifest",
                     "sim/packages/payloads/fictional_rws_01/1.0.0/payload.package.yaml",
-                    1661,
-                    "8a886d84a51a39a22679ac9c166d7fd9feadd3f6d250c8cf458897f29de088c9",
+                    1660,
+                    "147105e2185c4e3a389dacb6333ab6d9157bdd1d2bc5f489373f4c39045d005a",
                 ),
                 _evidence(
                     "visual_projection",

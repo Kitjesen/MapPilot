@@ -39,9 +39,11 @@ def test_save_waits_for_the_first_loop_too() -> None:
 
 def test_native_driver_consumes_backend_configuration_from_product_session() -> None:
     unit = DRIVER_UNIT.read_text(encoding="utf-8")
+    tokens = set(unit.replace("=", " ").split())
 
-    assert "brainstem.service" not in unit
-    assert "robot-brainstem.service" not in unit
+    # Exact token check forbids retired legacy brainstem units without matching doso-brainstem.service.
+    assert "brainstem.service" not in tokens
+    assert "robot-brainstem.service" not in tokens
     assert "EnvironmentFile=-/run/lingtu/session.env" in unit
     assert "brainstem.env" not in unit
     assert "run_status_file_watchdog.sh" in unit

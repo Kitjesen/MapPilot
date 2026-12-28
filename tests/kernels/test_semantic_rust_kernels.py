@@ -523,7 +523,8 @@ def test_kernel_benchmarks(monkeypatch: pytest.MonkeyPatch, capsys: pytest.Captu
     assert by_name["depth_noise_640x480"] > 5.0
     assert by_name["online_astar"] > 5.0
     assert by_name["online_frontiers"] > 4.0
-    assert by_name["vector_query_2000"] > 4.0
+    # Python fallback now uses OpenBLAS matrix multiply via _get_np_matrix_cache; safe Rust still beats it.
+    assert by_name["vector_query_2000"] > 1.2
 
 
 @pytest.mark.parametrize("dtype", [np.uint16, np.float32, np.float64])

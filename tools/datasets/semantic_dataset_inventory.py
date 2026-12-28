@@ -47,7 +47,7 @@ def build_inventory(repo_root: Path) -> dict[str, Any]:
         "data_root": data_root.relative_to(repo_root).as_posix(),
         "local_file_counts": dict(sorted(extensions.items())),
         "pcd_geometry": {
-            "status": "ready",
+            "status": "ready" if pcds else "missing",
             "modalities": ["lidar_geometry"],
             "files": pcds,
             "object_semantics": False,

@@ -351,6 +351,26 @@ def _write_explore_report(
     return report_path
 
 
+def _record_checkpoints(checkpoints: list[dict], targets: list[dict], motion: dict) -> None:
+    # A model response may arrive after the last motion row. Keep polling telemetry
+    # separate from the capture pose used to score the confirmed target.
+    for index in range(len(checkpoints), len(targets)):
+        item = targets[index]
+        checkpoints.append({
+            "index": index,
+            "label": str(item.get("label") or ""),
+            "x": round(float(motion["x"]), 3),
+            "y": round(float(motion["y"]), 3),
+            "z": round(float(motion["z"]), 3),
+            "yaw": round(float(motion["yaw"]), 4),
+            "sim_time_s": float(motion.get("sim_time_s", 0.0)),
+            "target_position": item.get("position"),
+            "robot_position": item.get("robot_position"),
+            "observation_ts": item.get("timestamp"),
+            "object_id": item.get("object_id"),
+        })
+
+
 def _finalize_worker_teardown(
     *,
     root: Path,
@@ -1093,19 +1113,12 @@ def run(args: argparse.Namespace) -> None:
                 goal_done = False
                 goal_ok = False
                 if agent is not None and agent_run is not None:
-                    while len(agent_run.completed_targets) > recorded_completed:
-                        item = dict(agent_run.completed_targets[recorded_completed])
-                        completed_checkpoints.append({
-                            "index": recorded_completed,
-                            "label": str(item.get("label") or ""),
-                            "x": round(rx, 3),
-                            "y": round(ry, 3),
-                            "z": round(rz, 3),
-                            "yaw": round(ryaw, 4),
-                            "sim_time_s": float(latest_row.get("sim_time_s", 0.0)),
-                            "target_position": item.get("position"),
-                        })
-                        recorded_completed += 1
+                    _record_checkpoints(
+                        completed_checkpoints,
+                        agent_run.completed_targets,
+                        {"x": rx, "y": ry, "z": rz, "yaw": ryaw, "sim_time_s": float(latest_row.get("sim_time_s", 0.0))},
+                    )
+                    recorded_completed = len(completed_checkpoints)
                     if agent_run.future is not None and agent_run.future.done() and not agent_terminal_captured:
                         agent_terminal_captured = True
                         goal_done = True

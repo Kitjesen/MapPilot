@@ -94,7 +94,8 @@ def test_v3_rooms_and_target_priors_in_scene_memory():
         mem.observe_landmark(lbl, (pos[0] + 0.05, pos[1], pos[2]), 0.90)
 
     assert mem.infer_zone_room(83.6, 33.1)[0] == "qc_lab"
-    assert mem.infer_zone_room(33.9, 66.1)[0] == "electrical_room"
+    # "server rack" maps to server_room (explicitly aliased with electrical_room in evidence_store).
+    assert mem.infer_zone_room(33.9, 66.1)[0] in {"server_room", "electrical_room"}
     assert mem.infer_zone_room(93.4, 23.1)[0] == "loading_dock"
     assert mem.infer_zone_room(52.6, 66.1)[0] == "charging_bay"
     assert mem.infer_zone_room(35.8, 31.8)[0] == "assembly_area"

@@ -34,6 +34,7 @@ from sim.evaluation.ai2thor.bridge import (
     OnlineDepthMap,
     ai2thor_intrinsics,
     ai2thor_map_from_camera,
+    map_to_unity,
     match_object_type,
     unity_to_map,
     unity_yaw_to_map,
@@ -46,6 +47,7 @@ from sim.evaluation.ai2thor.runner import (
     _MockVisionClient,
     _pretty_target_name,
     _render_step_panel,
+    _wait_planner_settle,
 )
 
 logger = logging.getLogger("sim.evaluation.ai2thor.compound_runner")
@@ -150,6 +152,11 @@ def _build_instruction(target_cats: list[str], task_type: str) -> str:
     )
 
 
+def _confirmation_checkpoint(target: dict[str, Any]) -> dict[str, Any]:
+    x, y, z = map_to_unity(*target["robot_position"])
+    return {"pos_unity": {"x": x, "y": y, "z": z}, "verified": True}
+
+
 def _run_agent_episode(
     ctrl: Any,
     scene: Any,
@@ -232,7 +239,11 @@ def _run_agent_episode(
         cv2.imwrite(str(out_img), panel)
         step_frames.append(out_img)
 
-    fv_client = FastVisionClient(args.fast_vision_url, timeout_s=5.0) if str(args.fast_vision_url or "").strip() else None
+    fv_client = (
+        FastVisionClient(args.fast_vision_url, timeout_s=5.0, local_lan=True)
+        if str(args.fast_vision_url or "").strip()
+        else None
+    )
     system = (
         HostBuilder()
         .add(commands)
@@ -254,8 +265,13 @@ def _run_agent_episode(
             visual_search_recheck_s=12.0 if fv_client is not None else 4.0,
             visual_search_step_callback=on_visual_step,
             streaming_visual_search=False,
-            fast_vision_url="",
+            fast_vision_url=str(args.fast_vision_url or ""),
+            fast_vision_verify_only=True,
+            fast_vision_local=True,
+            verification_min_interval_s=0.05,
+            max_visual_candidates=10,
             persist_scene_memory=True,
+            scene_graph_max_age_s=5.0,
         )
         .add(
             AgentPlannerModule,
@@ -288,8 +304,6 @@ def _run_agent_episode(
     collisions = 0
     path_length_m = 0.0
     intrinsics = ai2thor_intrinsics(640, 480, fov_deg)
-    subgoal_checkpoints: list[dict[str, Any]] = []
-    recorded_completed_count = 0
 
     def publish_nav_status(task_id: str, request_id: str, state: int, reason: str = "") -> None:
         nonlocal nav_seq
@@ -309,7 +323,8 @@ def _run_agent_episode(
         cur = str(getattr(planner, "_current_instruction", "") or "").strip()
         if cur:
             return cur
-        idx = min(recorded_completed_count, len(target_cats) - 1)
+        completed = len(run.completed_targets) if run is not None else 0
+        idx = min(completed, len(target_cats) - 1)
         return f"find the {_pretty_target_name(target_cats[idx])}"
 
     last_query_label = ""
@@ -326,8 +341,12 @@ def _run_agent_episode(
         fv_out = None
         if update_value and fv_client is not None:
             q_label = active_query_label()
-            if last_query_label and q_label != last_query_label:
-                depth_map.clear_semantic_values()
+            if q_label != last_query_label:
+                if last_query_label:
+                    depth_map.clear_semantic_values()
+                aff = fv_client.room_prior(q_label)
+                if aff:
+                    planner.set_room_affinity(q_label, aff)
             last_query_label = q_label
             fv_out, values_lcr = fv_client.detect_and_value(raw_bgr, q_label)
             if values_lcr is not None:
@@ -364,6 +383,10 @@ def _run_agent_episode(
 
     t0 = time.monotonic()
     run = None
+    critic_stats: dict[str, Any] = {}
+    route_reviews = 0
+    landmarks_recorded = 0
+    snapshots_recorded = 0
     try:
         system.start()
         if args.vlm_backend == "mock":
@@ -386,16 +409,9 @@ def _run_agent_episode(
         agent.agent_instruction._deliver(instruction)
         run = agent._active_run
 
+        settle_timeout_s = 30.0 if args.vlm_backend == "kimi" else 5.0
         deadline = t0 + float(args.timeout_s)
         while time.monotonic() < deadline and physical_steps < int(args.max_steps):
-            if run is not None and len(run.completed_targets) > recorded_completed_count:
-                while recorded_completed_count < len(run.completed_targets):
-                    subgoal_checkpoints.append({
-                        "pos_unity": dict(ev.metadata["agent"]["position"]),
-                        "verified": True,
-                        "label": run.completed_targets[recorded_completed_count].get("label", ""),
-                    })
-                    recorded_completed_count += 1
             if run is not None and run.future is not None and run.future.done():
                 break
 
@@ -414,30 +430,31 @@ def _run_agent_episode(
                             commands.active_goal["dispatched_executing"] = True
                 prev_x, prev_y, _, _ = update_pose_from_ev(ev)
                 ev, term_state, reason, act_name = stepper.step(ctrl, ev, depth_map, active)
-                physical_steps += 1
+                if act_name not in ("Arrive", "Stop"):
+                    physical_steps += 1
                 if act_name == "MoveAhead(blocked)":
                     collisions += 1
                 new_x, new_y, _, _ = update_pose_from_ev(ev)
                 path_length_m += math.hypot(new_x - prev_x, new_y - prev_y)
-                do_val = act_name == "MoveAhead" or (physical_steps % 3 == 0)
+                do_val = act_name != "MoveAhead(blocked)"
                 build_and_deliver_obs(ev, update_value=do_val)
                 if term_state is not None:
+                    still_active = False
                     with commands._lock:
                         if commands.active_goal and commands.active_goal["request_id"] == active["request_id"]:
                             commands.active_goal = None
-                    publish_nav_status(active["task_id"], active["request_id"], term_state, reason=reason)
+                            still_active = True
+                    if still_active:
+                        publish_nav_status(active["task_id"], active["request_id"], term_state, reason=reason)
+                _wait_planner_settle(planner, timeout_s=min(settle_timeout_s, max(0.0, deadline - time.monotonic())))
             else:
-                time.sleep(0.2)
+                time.sleep(0.04)
                 build_and_deliver_obs(ev, update_value=False)
+                _wait_planner_settle(planner, timeout_s=min(settle_timeout_s, max(0.0, deadline - time.monotonic())))
 
-        if run is not None and len(run.completed_targets) > recorded_completed_count:
-            while recorded_completed_count < len(run.completed_targets):
-                subgoal_checkpoints.append({
-                    "pos_unity": dict(ev.metadata["agent"]["position"]),
-                    "verified": True,
-                    "label": run.completed_targets[recorded_completed_count].get("label", ""),
-                })
-                recorded_completed_count += 1
+        subgoal_checkpoints = (
+            [_confirmation_checkpoint(target) for target in run.completed_targets] if run is not None else []
+        )
     finally:
         saved_visuals = agent._world_tools.drain_visual_artifacts()
         for idx, vis in enumerate(saved_visuals):
@@ -470,6 +487,10 @@ def _run_agent_episode(
             step_frames.append(td_path)
         except Exception:
             pass
+        critic_stats = planner._execution_critic.stats() if hasattr(planner, "_execution_critic") else {}
+        route_reviews = int(getattr(planner, "_route_review_count", 0))
+        landmarks_recorded = len(planner.world_memory.nodes)
+        snapshots_recorded = len(planner.world_memory.snapshots)
         try:
             system.stop()
         except Exception:
@@ -534,13 +555,13 @@ def _run_agent_episode(
         "collisions": collisions,
         "vlm_calls": vlm_calls,
         "avg_vlm_latency_ms": round(float(np.mean(vlm_latencies)), 1) if vlm_latencies else 0.0,
-        "execution_critic": planner._execution_critic.stats() if hasattr(planner, "_execution_critic") else {},
-        "route_reviews": int(getattr(planner, "_route_review_count", 0)),
+        "execution_critic": critic_stats,
+        "route_reviews": route_reviews,
         "clause_ledger": ledger.to_dict() if ledger is not None else None,
         "agent_tool_calls": tool_names,
         "world_tools_used": world_tools_used,
-        "landmarks_recorded": len(planner.world_memory.nodes),
-        "snapshots_recorded": len(planner.world_memory.snapshots),
+        "landmarks_recorded": landmarks_recorded,
+        "snapshots_recorded": snapshots_recorded,
         "elapsed_s": round(time.monotonic() - t0, 2),
         **scored,
     }

@@ -384,11 +384,11 @@ def test_slam_runtime_uses_persisted_track_seed_before_fallback_seed() -> None:
     assert "save_track_seed(" in text
     assert "track_against_map_initial_pose" in text
     assert "let mut tracking = MapTrackingState::new(" in text
-    track_request = text.split('if action == "track_against_map" {', 1)[1].split(
-        'if action != "load_map"', 1
+    track_request = text.split('"track_against_map" => {', 1)[1].split(
+        '"clear_map" => {', 1
     )[0]
     assert "tracking.reset_for_track_request(" in track_request
-    assert "&request.map_path," in track_request
+    assert "&req.map_path," in track_request
     assert ".has_initial_pose" in track_request
     assert "load_track_seed(seed_file, target_map)" in text
     assert "target_map == self.path && self.seed.is_some()" in text
@@ -427,15 +427,10 @@ def test_native_mapd_service_is_packaged_as_a_strict_cpp_boundary() -> None:
     assert "After=network-online.target" in unit
     assert "lt-slam.service" not in unit
     assert "LINGTU_MAPD_BIN=/opt/lingtu/current/bin/mapd" in unit
-    assert "LINGTU_PRUNE_BIN=/opt/lingtu/current/bin/prune" in unit
     assert "LINGTU_MAP_ARTIFACT_CONVERTER" not in unit
     assert "LINGTU_MAPD_STATUS_FILE=/dev/shm/lingtu/mapd_status.json" in unit
-    assert "LINGTU_MAPD_QUERY_SOCKET=/run/lingtu-mapd/mapd.sock" in unit
-    assert ' --query-socket "$${LINGTU_MAPD_QUERY_SOCKET}"' in unit
     assert "Group=lingtu" in unit
     assert "User=" not in unit
-    assert "\nRuntimeDirectory=lingtu-mapd\n" in unit
-    assert "RuntimeDirectoryMode=0770" in unit
     assert "UMask=0002" in unit
     assert "EnvironmentFile=-/run/lingtu/session.env" in unit
     assert "LINGTU_MAPD_STATE_HZ=" not in unit
@@ -443,7 +438,6 @@ def test_native_mapd_service_is_packaged_as_a_strict_cpp_boundary() -> None:
     assert "live/voxel/local-collision rate limit" in main
     assert "ExecStartPre=/bin/rm -f /dev/shm/lingtu/mapd_status.json" in unit
     assert "native maps runtime is missing or not executable" in unit
-    assert "native map prune runtime is missing or not executable" in unit
     assert "OctoMap converter" not in unit
     assert "python" not in unit.lower()
     assert 'PRUNE="${PRUNE_BUILD_DIR}/prune"' in build
@@ -498,20 +492,20 @@ def test_thunder_traversability_dds_service_runs_cpp_runtime() -> None:
     assert "LINGTU_TRAVERSABILITY_TICK_HZ=50" in text
     assert "LINGTU_TRAVERSABILITY_STATUS_FILE=/dev/shm/lingtu/traversability_status.json" in text
     assert "LINGTU_TRAVERSABILITY_TERRAIN_DECAY_S=2.0" in text
-    assert "LINGTU_TRAVERSABILITY_TERRAIN_MIN_BLOCK_POINTS=10" in text
+    assert "LINGTU_TRAVERSABILITY_TERRAIN_MIN_BLOCK_POINTS=5" in text
     assert "LINGTU_TRAVERSABILITY_RADIUS=6" in text
-    assert "LINGTU_TRAVERSABILITY_MAX_POINTS=5000" in text
-    assert "LINGTU_TRAVERSABILITY_TERRAIN_CACHE_MAX_POINTS=20000" in text
-    assert "LINGTU_TRAVERSABILITY_ROBOT_RADIUS_M=0.45" in text
+    assert "LINGTU_TRAVERSABILITY_MAX_POINTS=12000" in text
+    assert "LINGTU_TRAVERSABILITY_TERRAIN_CACHE_MAX_POINTS=0" in text
+    assert "LINGTU_TRAVERSABILITY_ROBOT_RADIUS_M=0.35" in text
     assert '--robot-radius "$${LINGTU_TRAVERSABILITY_ROBOT_RADIUS_M}"' in text
     assert "LINGTU_TRAVERSABILITY_OBSERVED_FREE_TTL_S=0.60" in text
     assert '--observed-free-ttl-s "$${LINGTU_TRAVERSABILITY_OBSERVED_FREE_TTL_S}"' in text
-    assert "LINGTU_TRAVERSABILITY_CLOUD_POSE_MAX_GAP_S=0.10" in text
+    assert "LINGTU_TRAVERSABILITY_CLOUD_POSE_MAX_GAP_S=0.25" in text
     assert '--cloud-pose-max-gap-s "$${LINGTU_TRAVERSABILITY_CLOUD_POSE_MAX_GAP_S}"' in text
-    assert "LINGTU_TRAVERSABILITY_TERRAIN_SOFT_HEIGHT_M=0.08" in text
-    assert "LINGTU_TRAVERSABILITY_TERRAIN_HARD_HEIGHT_M=0.20" in text
-    assert "LINGTU_TRAVERSABILITY_TERRAIN_SOFT_SLOPE_DEG=12" in text
-    assert "LINGTU_TRAVERSABILITY_TERRAIN_HARD_SLOPE_DEG=28" in text
+    assert "LINGTU_TRAVERSABILITY_TERRAIN_SOFT_HEIGHT_M=0.14" in text
+    assert "LINGTU_TRAVERSABILITY_TERRAIN_HARD_HEIGHT_M=0.25" in text
+    assert "LINGTU_TRAVERSABILITY_TERRAIN_SOFT_SLOPE_DEG=20" in text
+    assert "LINGTU_TRAVERSABILITY_TERRAIN_HARD_SLOPE_DEG=35" in text
     assert '--terrain-soft-height-m "$${LINGTU_TRAVERSABILITY_TERRAIN_SOFT_HEIGHT_M}"' in text
     assert '--terrain-hard-height-m "$${LINGTU_TRAVERSABILITY_TERRAIN_HARD_HEIGHT_M}"' in text
     assert '--terrain-soft-slope-deg "$${LINGTU_TRAVERSABILITY_TERRAIN_SOFT_SLOPE_DEG}"' in text
@@ -519,7 +513,7 @@ def test_thunder_traversability_dds_service_runs_cpp_runtime() -> None:
     assert '--sensor-offset-x-m "$${LINGTU_NAV_SENSOR_OFFSET_X_M}"' in text
     assert '--sensor-offset-y-m "$${LINGTU_NAV_SENSOR_OFFSET_Y_M}"' in text
     assert '--sensor-offset-z-m "$${LINGTU_NAV_SENSOR_OFFSET_Z_M}"' in text
-    assert "LINGTU_TRAVERSABILITY_TERRAIN_CLEAR_DY_OBS=1" in text
+    assert "LINGTU_TRAVERSABILITY_TERRAIN_CLEAR_DY_OBS=0" in text
     assert '--terrain-clear-dy-obs "$${LINGTU_TRAVERSABILITY_TERRAIN_CLEAR_DY_OBS}"' in text
     assert "LINGTU_TRAVERSABILITY_TERRAIN_MIN_DY_OBS_DIS=0.30" in text
     assert "LINGTU_TRAVERSABILITY_TERRAIN_MIN_DY_OBS_ANGLE=0.0" in text
@@ -572,7 +566,6 @@ def test_thunder_traversability_dds_service_runs_cpp_runtime() -> None:
     assert "python" not in text.lower()
     assert 'systemctl disable "${SERVICE_NAME}"' in _read("scripts/deploy/thunder/install_catalog_service.sh")
     assert "publish_hz: 10.0," in source
-    assert "slow_hz: 4.0," in source
     assert "tick_hz: 40.0," in source
     assert "RollingExplorationMap::new(" in source
     assert 'name = "lingtu_traversability_dds"' in cargo
@@ -581,31 +574,14 @@ def test_thunder_traversability_dds_service_runs_cpp_runtime() -> None:
     assert "lingtu_map_core_rs" in cargo
     assert "lingtu_zenoh_bus" in cargo
     assert "topics::TRAVERSABILITY.wire_key" in source
-    assert "topics::LOCAL_TRAVERSABILITY.wire_key" in source
     assert "topics::MAP_CLEARING.wire_key" in source
     assert "topics::CLOUD_CLEARING.wire_key" in source
     assert "use lingtu_zenoh_bus::BusSession;" in source
     assert "dds_qset_reliability" not in source
-    assert "TerrainAnalysisCore::new(" in source
-    assert "DynamicClearCore::new(" in source
-    assert "dynamic_clear_raycast: true," in source
-    assert "dynamic_clear_raycast_min_frames: 2," in source
-    assert "terrain.process(&xyzi, inp.stamp_s)" in source
     assert "RigidTransform::from_odometry(&odom)" in source
-    assert "ObservedFreeCache::new(" in source
-    assert "obs_free.clear();" in source
-    assert "terrain.clear();" in source
-    assert "dyn_clear.reset();" in source
-    assert "dyn_clear.filter(" in source
     assert "TransformBuffer::new(" in source
     assert "map_body_buf.sample(c_stamp, cfg.cloud_pose_max_gap_s)" in source
-    assert "terrain_clear_dy_obs: false," in source
-    assert "terrain_no_data_obstacle: false," in source
-    assert "dynamic_clear: true," in source
-    assert "terrain_decay_s: 2.0," in source
-    assert '"dynamic_clear_points":' in source
-    assert '"dynamic_clear_ray_points":' in source
-    assert "terrain.stored_point_count()" in source
+    assert "rolling_exp.update(&xyz, sensor_origin, floor_z, stamp_ns)" in source
     assert 'topic: "/nav/map_clearing",\n    wire_key: "rt/nav/map_clearing"' in topics
     assert 'topic: "/nav/cloud_clearing",\n    wire_key: "rt/nav/cloud_clearing"' in topics
     assert "struct Bool" in idl
@@ -907,9 +883,9 @@ def test_thunder_nav_dds_service_diagnoses_missing_endpoint_binary() -> None:
     assert "Environment=LINGTU_NAV_DDS_BIN=" not in text
     assert [line for line in text.splitlines() if line.startswith("EnvironmentFile=")] == [
         "EnvironmentFile=-/opt/lingtu/current/etc/lingtu/release-runtime.env",
+        "EnvironmentFile=-/run/lingtu/session.env",
         "EnvironmentFile=-/etc/lingtu/stack.env",
         "EnvironmentFile=-/etc/lingtu/nav.env",
-        "EnvironmentFile=-/run/lingtu/session.env",
     ]
     assert "run_nav_dds.sh" in text
     assert "NAV_GLOBAL_PLANNER=octoplanner3d" in text

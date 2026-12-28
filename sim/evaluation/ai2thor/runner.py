@@ -10,6 +10,7 @@ import random
 import re
 import threading
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -46,6 +47,56 @@ from sim.evaluation.ai2thor.bridge import (
 logger = logging.getLogger("sim.evaluation.ai2thor.runner")
 
 _DEFAULT_CATEGORIES = "Bed,Chair,Sofa,Toilet,Television,HousePlant"
+
+
+class _FastVisionPlannerClient(LLMClientBase):
+    """Zero-cloud-call local planner adapter backed by SigLIP2 frontier values and crop verify."""
+
+    is_fast_vision_local = True
+
+    def __init__(self) -> None:
+        super().__init__(LLMConfig(backend="fast_vision", model="fast-vision:siglip2"))
+
+    @property
+    def supports_vision(self) -> bool:
+        return True
+
+    def is_available(self) -> bool:
+        return True
+
+    async def chat(self, messages: list[dict[str, Any]], temperature: float | None = None, **kwargs: Any) -> str:
+        del temperature, kwargs
+        text_parts: list[str] = []
+        for msg in messages:
+            content = msg.get("content", "")
+            if isinstance(content, str):
+                text_parts.append(content)
+            elif isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "text":
+                        text_parts.append(str(part.get("text", "")))
+        joined = "\n".join(text_parts)
+        if "verdict" in joined.lower() and "target_id" in joined.lower():
+            m_tid = re.search(r'"target_id"\s*:\s*"([^"]+)"', joined)
+            tid = m_tid.group(1) if m_tid else "fv-target"
+            return json.dumps({
+                "target_id": tid,
+                "verdict": "uncertain",
+                "reason": "fast_vision_crop_inconclusive",
+            })
+        labels = re.findall(r"^([A-F]):\s", joined, re.M)
+        if not labels:
+            labels = re.findall(r"\b([A-Z])\s*[:(]", joined)
+        cand = labels[0] if labels else "A"
+        return json.dumps({
+            "scene": "fast_vision_local",
+            "target_visible": False,
+            "confidence": "low",
+            "object_point": None,
+            "candidate_id": cand,
+            "candidate_scores": {cand: 8},
+            "reason": f"fast_vision semantic+geometric frontier {cand}",
+        })
 
 
 class _MockVisionClient(LLMClientBase):
@@ -101,12 +152,42 @@ def _iter_house_objects(house: dict[str, Any]) -> list[dict[str, Any]]:
     return found
 
 
+def _find_target_room(house: Mapping[str, Any], category: str) -> str:
+    """Return lowercase roomType containing a matching target object, or '' if unavailable."""
+    rooms = house.get("rooms") or []
+    objs = _iter_house_objects(dict(house))
+    matches = [o for o in objs if match_object_type(str(o.get("id", "")).split("|")[0], category)]
+    for obj in matches:
+        pos = obj.get("position")
+        if not isinstance(pos, dict):
+            continue
+        px, pz = float(pos["x"]), float(pos["z"])
+        for room in rooms:
+            poly = room.get("floorPolygon") or []
+            if len(poly) < 3:
+                continue
+            inside = False
+            j = len(poly) - 1
+            for i, pt in enumerate(poly):
+                xi, zi = float(pt["x"]), float(pt["z"])
+                xj, zj = float(poly[j]["x"]), float(poly[j]["z"])
+                if ((zi > pz) != (zj > pz)) and (px < (xj - xi) * (pz - zi) / ((zj - zi) or 1e-9) + xi):
+                    inside = not inside
+                j = i
+            if inside:
+                rtype = str(room.get("roomType") or "").strip()
+                spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", rtype)
+                return spaced.lower()
+    return ""
+
+
 def _select_procthor_episodes(
     houses: Any,
     categories: list[str],
     num_episodes: int,
     seed: int,
     house_indices: list[int] | None,
+    min_dist_m: float = 0.0,
 ) -> list[tuple[int, str, dict[str, Any]]]:
     total = len(houses)
     if house_indices:
@@ -115,6 +196,7 @@ def _select_procthor_episodes(
         order = list(range(total))
         random.Random(seed).shuffle(order)
 
+    req_dist = max(2.5, float(min_dist_m))
     selected: list[tuple[int, str, dict[str, Any]]] = []
     cat_offset = 0
     for idx in order:
@@ -131,7 +213,7 @@ def _select_procthor_episodes(
             matches = [o for o in objs if match_object_type(str(o.get("id", "")).split("|")[0], cat)]
             for o in matches:
                 pos = o.get("position")
-                if isinstance(pos, dict) and math.hypot(float(pos["x"]) - float(agent_pos["x"]), float(pos["z"]) - float(agent_pos["z"])) >= 2.5:
+                if isinstance(pos, dict) and math.hypot(float(pos["x"]) - float(agent_pos["x"]), float(pos["z"]) - float(agent_pos["z"])) >= req_dist:
                     chosen_cat = cat
                     break
             if chosen_cat:
@@ -228,8 +310,22 @@ def _make_storyboard(frame_paths: list[Path], out_path: Path, max_tiles: int = 8
     cv2.imwrite(str(out_path), np.vstack(grid_rows))
 
 
+_PRETTY_OVERRIDES = {
+    "HousePlant": "houseplant",
+    "Television": "television",
+    "Fridge": "refrigerator",
+    "TVStand": "tv stand",
+    "ArmChair": "armchair",
+    "CounterTop": "countertop",
+}
+
+
 def _pretty_target_name(category: str) -> str:
-    return {"HousePlant": "houseplant", "Television": "television"}.get(category, category.lower())
+    if category in _PRETTY_OVERRIDES:
+        return _PRETTY_OVERRIDES[category]
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", str(category or ""))
+    spaced = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", spaced)
+    return " ".join(spaced.split()).lower()
 
 
 def _render_step_panel(
@@ -253,6 +349,63 @@ def _render_step_panel(
     return np.hstack([som_bgr, side])
 
 
+def _frame_is_valid(ev: Any) -> bool:
+    """Return True only when rendered RGB has variance and depth is finite and positive."""
+    if ev.frame is None:
+        return False
+    if float(np.asarray(ev.frame).std()) < 1.0:
+        return False
+    if ev.depth_frame is None:
+        return False
+    df = np.asarray(ev.depth_frame, dtype=np.float32)
+    return bool(df.size > 0 and np.isfinite(df).all() and float(df.max()) > 0.05)
+
+
+def _wait_planner_settle(planner: Any, *, timeout_s: float = 5.0) -> None:
+    """Block until in-flight planner observation, search, or verification threads settle."""
+    end = time.monotonic() + max(0.0, float(timeout_s))
+    while time.monotonic() < end:
+        search = getattr(planner, "_search", None)
+        ver = getattr(planner, "_verification", None)
+        busy = (
+            getattr(planner, "_pending_observation", None) is not None
+            or bool(getattr(planner, "_visual_search_preparing", False))
+            or getattr(planner, "_visual_search_pending", None) is not None
+            or (search is not None and bool(getattr(search, "pending", False)))
+            or (ver is not None and not getattr(ver, "terminal", True) and bool(getattr(ver, "request_id", "")))
+            or bool(getattr(planner, "_fast_vision_pending", False))
+        )
+        if not busy:
+            return
+        time.sleep(0.005)
+
+
+def _finish_stationary_verify(
+    planner: Any,
+    owner_id: str,
+    commands: Any,
+    deliver_obs: Any,
+    *,
+    settle_timeout_s: float,
+    deadline: float,
+    max_ticks: int = 6,
+) -> dict[str, Any]:
+    """Finish an already-started stationary VERIFYING_TARGET check without moving."""
+    owned = planner.owned_instruction_status(owner_id)
+    for _ in range(max(0, int(max_ticks))):
+        if owned.get("terminal") or owned.get("state") != "VERIFYING_TARGET" or time.monotonic() >= deadline:
+            break
+        with commands._lock:
+            has_motion = commands.active_goal is not None
+        if has_motion:
+            break
+        time.sleep(0.02)
+        deliver_obs()
+        _wait_planner_settle(planner, timeout_s=min(settle_timeout_s, max(0.0, deadline - time.monotonic())))
+        owned = planner.owned_instruction_status(owner_id)
+    return owned
+
+
 def _run_episode(
     ctrl: Any,
     scene: Any,
@@ -261,18 +414,22 @@ def _run_episode(
     args: argparse.Namespace,
     fov_deg: float = 79.0,
 ) -> dict[str, Any]:
-    episode_dir.mkdir(parents=True, exist_ok=True)
     ev = ctrl.reset(scene=scene)
     if float(ev.metadata["agent"].get("cameraHorizon", 0.0)) > 15.0:
         up_ev = ctrl.step(action="LookUp")
         if up_ev.metadata.get("lastActionSuccess"):
             ev = up_ev
+    if not _frame_is_valid(ev):
+        return {"skipped": True, "corrupt_frame": True, "reason": "corrupt_unity_frame"}
 
     rp = ctrl.step(action="GetReachablePositions").metadata.get("actionReturn") or []
     start_unity = dict(ev.metadata["agent"]["position"])
     evaluator = ObjectNavEvaluator(rp, ev.metadata.get("objects") or [], category, start_unity)
     if evaluator.l_star_1_5 == float("inf"):
         return {"skipped": True, "reason": "unreachable_target"}
+    if float(getattr(args, "min_geodesic_m", 0.0) or 0.0) > 0.0 and evaluator.l_star_1_5 < float(args.min_geodesic_m):
+        return {"skipped": True, "reason": "below_min_geodesic"}
+    episode_dir.mkdir(parents=True, exist_ok=True)
 
     proj_check = None
     if args.self_check_projection:
@@ -297,10 +454,15 @@ def _run_episode(
             return tuple(latest_pose)  # type: ignore[return-value]
 
     commands = AI2ThorNavCommands(depth_map=depth_map, pose_provider=get_pose)
-    vlm_model = args.vlm_model.strip() or ("kimi-k3.1-pro-highspeed" if args.vlm_backend == "kimi" else "mock")
+    if args.vlm_backend == "fast_vision":
+        vlm_model = "fast-vision:siglip2"
+    else:
+        vlm_model = args.vlm_model.strip() or ("kimi-k3.1-pro-highspeed" if args.vlm_backend == "kimi" else "mock")
     session_id = f"ai2thor-{episode_dir.name}"
     owner_id = f"objnav-{episode_dir.name}"
-    instruction = f"find the {_pretty_target_name(category)}"
+    room_hint = _find_target_room(scene, category) if getattr(args, "room_conditioned", False) and isinstance(scene, Mapping) else ""
+    base_name = _pretty_target_name(category)
+    instruction = f"find the {base_name} in the {room_hint}" if room_hint else f"find the {base_name}"
 
     trace_path = episode_dir / "trace.jsonl"
     step_frames: list[Path] = []
@@ -353,12 +515,20 @@ def _run_episode(
                 "target_3d": [round(x, 3) for x in target.position] if target else None,
             }, ensure_ascii=False) + "\n")
 
-    fv_client = FastVisionClient(args.fast_vision_url, timeout_s=5.0) if str(args.fast_vision_url or "").strip() else None
+    fv_client = (
+        FastVisionClient(args.fast_vision_url, timeout_s=5.0, local_lan=True)
+        if str(args.fast_vision_url or "").strip()
+        else None
+    )
+    if args.vlm_backend == "fast_vision" and fv_client is None:
+        raise RuntimeError("--fast-vision-url is required with --vlm-backend fast_vision")
+    planner_llm_backend = "mock" if args.vlm_backend == "fast_vision" else args.vlm_backend
+    recheck_s = 60.0 if args.vlm_backend == "fast_vision" else (12.0 if fv_client is not None else 4.0)
     system = (
         HostBuilder()
         .add(commands)
         .add(GoalService, command_module="nav.commands", product_session_id=session_id)
-        .add(LLMModule, backend=args.vlm_backend, model=vlm_model, timeout_sec=60.0)
+        .add(LLMModule, backend=planner_llm_backend, model=vlm_model, timeout_sec=60.0)
         .add(
             SemanticPlannerModule,
             map_query=SimpleNamespace(),
@@ -366,17 +536,22 @@ def _run_episode(
             approach_distance=float(args.approach_distance),
             verification_timeout_s=90.0,
             max_frontiers=25,
-            llm_backend=args.vlm_backend,
+            llm_backend=planner_llm_backend,
             llm_model=vlm_model,
             llm_timeout_sec=60.0,
             visual_search=True,
             allow_live_mapless=True,
             visual_search_timeout_s=60.0,
-            visual_search_recheck_s=12.0 if fv_client is not None else 4.0,
+            visual_search_recheck_s=recheck_s,
             visual_search_step_callback=on_visual_step,
             streaming_visual_search=bool(args.streaming),
             visual_search_prefetch_m=1.2,
-            fast_vision_url="" if fv_client is not None else str(args.fast_vision_url or ""),
+            fast_vision_url=str(args.fast_vision_url or ""),
+            fast_vision_verify_only=True,
+            fast_vision_local=True,
+            verification_min_interval_s=0.05,
+            max_visual_candidates=10,
+            scene_graph_max_age_s=5.0,
         )
         .wire("SemanticPlannerModule", "nav_command", "nav.goals", "goal_command")
         .wire("nav.goals", "goal_status", "SemanticPlannerModule", "goal_status")
@@ -398,6 +573,7 @@ def _run_episode(
     physical_steps = 0
     collisions = 0
     path_length_m = 0.0
+    fv_latencies: list[float] = []
     intrinsics = ai2thor_intrinsics(640, 480, fov_deg)
 
     def publish_nav_status(task_id: str, request_id: str, state: int, reason: str = "") -> None:
@@ -426,6 +602,8 @@ def _run_episode(
         fv_out = None
         if update_value and fv_client is not None:
             fv_out, values_lcr = fv_client.detect_and_value(raw_bgr, instruction)
+            if fv_out is not None and fv_out.latency_ms > 0.0:
+                fv_latencies.append(float(fv_out.latency_ms))
             if values_lcr is not None:
                 depth_map.update_semantic_value(values_lcr, intrinsics, mat, depth_f32, (rx, ry), max_range=5.5)
         now_ts = time.time()
@@ -456,10 +634,18 @@ def _run_episode(
             planner.ingest_fast_vision_hit(obs_msg, fv_out, allow_lock=True)
 
     t0 = time.monotonic()
+    owned: dict[str, Any] = {}
+    fv_verify_hits = 0
     try:
         system.start()
         if args.vlm_backend == "mock":
             llm_mod._client = _MockVisionClient()
+        elif args.vlm_backend == "fast_vision":
+            llm_mod._client = _FastVisionPlannerClient()
+        if fv_client is not None:
+            aff = fv_client.room_prior(instruction)
+            if aff:
+                planner.set_room_affinity(instruction, aff)
         nav_state = NavigationState(boot_id="ai2thor-nav", sequence=1, map_id="", map_content_epoch=0, frame_id="map", ts=time.time())
         goals.navigation_state._deliver(nav_state)
         planner.navigation_state._deliver(nav_state)
@@ -475,15 +661,17 @@ def _run_episode(
                 ev = ctrl.step(action="RotateRight", degrees=30.0)
                 scan_steps += 1
 
+        settle_timeout_s = 30.0 if args.vlm_backend == "kimi" else 5.0
         planner.submit_owned_instruction(instruction, owner_id)
         for obs_s, out_s in scan_obs:
             planner.record_view_snapshot(obs_s, landmarks=out_s.landmarks if out_s is not None else ())
         build_and_deliver_obs(ev, update_value=False)
+        _wait_planner_settle(planner, timeout_s=settle_timeout_s)
         if scan_hits:
-            time.sleep(0.06)
             for obs_h, out_h in scan_hits:
                 if planner.ingest_fast_vision_hit(obs_h, out_h, allow_lock=True):
                     break
+            _wait_planner_settle(planner, timeout_s=settle_timeout_s)
 
         deadline = t0 + float(args.timeout_s)
         while time.monotonic() < deadline and physical_steps < int(args.max_steps):
@@ -506,23 +694,38 @@ def _run_episode(
                             commands.active_goal["dispatched_executing"] = True
                 prev_x, prev_y, _, _ = update_pose_from_ev(ev)
                 ev, term_state, reason, act_name = stepper.step(ctrl, ev, depth_map, active)
-                physical_steps += 1
+                if act_name not in ("Arrive", "Stop"):
+                    physical_steps += 1
                 if act_name == "MoveAhead(blocked)":
                     collisions += 1
                 new_x, new_y, _, _ = update_pose_from_ev(ev)
                 path_length_m += math.hypot(new_x - prev_x, new_y - prev_y)
-                do_val = act_name == "MoveAhead" or (physical_steps % 3 == 0)
+                evaluator.track_pose(ev.metadata["agent"]["position"])
+                do_val = act_name != "MoveAhead(blocked)"
                 build_and_deliver_obs(ev, update_value=do_val)
                 if term_state is not None:
+                    still_active = False
                     with commands._lock:
                         if commands.active_goal and commands.active_goal["request_id"] == active["request_id"]:
                             commands.active_goal = None
-                    publish_nav_status(active["task_id"], active["request_id"], term_state, reason=reason)
+                            still_active = True
+                    if still_active:
+                        publish_nav_status(active["task_id"], active["request_id"], term_state, reason=reason)
+                _wait_planner_settle(planner, timeout_s=min(settle_timeout_s, max(0.0, deadline - time.monotonic())))
             else:
-                time.sleep(0.2)
+                time.sleep(0.02)
                 build_and_deliver_obs(ev, update_value=False)
+                _wait_planner_settle(planner, timeout_s=min(settle_timeout_s, max(0.0, deadline - time.monotonic())))
 
-        owned = planner.owned_instruction_status(owner_id)
+        owned = _finish_stationary_verify(
+            planner,
+            owner_id,
+            commands,
+            lambda: build_and_deliver_obs(ev, update_value=False),
+            settle_timeout_s=settle_timeout_s,
+            deadline=deadline,
+        )
+        fv_verify_hits = int(getattr(planner, "_fast_vision_verify_hits", 0))
     finally:
         try:
             system.stop()
@@ -570,6 +773,8 @@ def _run_episode(
         "collisions": collisions,
         "vlm_calls": vlm_calls,
         "avg_vlm_latency_ms": round(float(np.mean(vlm_latencies)), 1) if vlm_latencies else 0.0,
+        "avg_fv_latency_ms": round(float(np.mean(fv_latencies)), 1) if fv_latencies else 0.0,
+        "fast_vision_verify_hits": fv_verify_hits,
         "elapsed_s": round(time.monotonic() - t0, 2),
         "projection_self_check": proj_check,
         **scored,
@@ -583,20 +788,27 @@ def _build_controller(scene: Any, platform_mode: str) -> Any:
     if platform_mode == "cloud":
         from ai2thor.platform import CloudRendering
         kw["platform"] = CloudRendering
-    return Controller(
-        scene=scene,
-        agentMode="locobot",
-        width=640,
-        height=480,
-        fieldOfView=79,
-        gridSize=0.25,
-        snapToGrid=False,
-        rotateStepDegrees=30,
-        visibilityDistance=1.5,
-        renderDepthImage=True,
-        renderInstanceSegmentation=True,
-        **kw,
-    )
+    for attempt in range(2):
+        try:
+            return Controller(
+                scene=scene,
+                agentMode="locobot",
+                width=640,
+                height=480,
+                fieldOfView=79,
+                gridSize=0.25,
+                snapToGrid=False,
+                rotateStepDegrees=30,
+                visibilityDistance=1.5,
+                renderDepthImage=True,
+                renderInstanceSegmentation=True,
+                **kw,
+            )
+        except TimeoutError:
+            if attempt == 1:
+                raise
+            logger.warning("AI2-THOR Controller init timed out; retrying once")
+            time.sleep(2.0)
 
 
 def main() -> int:
@@ -607,16 +819,19 @@ def main() -> int:
     parser.add_argument("--house-indices", default="")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--categories", default=_DEFAULT_CATEGORIES)
-    parser.add_argument("--vlm-backend", choices=("kimi", "mock"), default="kimi")
+    parser.add_argument("--vlm-backend", choices=("kimi", "mock", "fast_vision"), default="kimi")
     parser.add_argument("--vlm-model", default="")
     parser.add_argument("--platform", choices=("auto", "linux64", "cloud"), default="auto")
     parser.add_argument("--max-steps", type=int, default=160)
     parser.add_argument("--timeout-s", type=float, default=360.0)
     parser.add_argument("--approach-distance", type=float, default=0.72)
+    parser.add_argument("--min-geodesic-m", type=float, default=0.0)
+    parser.add_argument("--room-conditioned", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--fast-vision-url", default="")
     parser.add_argument("--scan-360", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--streaming", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--self-check-projection", action="store_true")
+    parser.add_argument("--recycle-every", type=int, default=8)
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
 
@@ -632,43 +847,79 @@ def main() -> int:
             houses = prior.load_dataset("procthor-10k", offline=True)[args.split]
         except Exception:
             houses = prior.load_dataset("procthor-10k")[args.split]
-        pool = _select_procthor_episodes(houses, cats, args.num_episodes, args.seed, h_indices)
+        pool = _select_procthor_episodes(
+            houses, cats, args.num_episodes, args.seed, h_indices, min_dist_m=args.min_geodesic_m
+        )
     else:
-        pool = [(i, cats[i % len(cats)], f"FloorPlan{i + 1}") for i in range(max(args.num_episodes * 2, 1))]
+        pool = [(i, cats[i % len(cats)], f"FloorPlan{i + 1}") for i in range(max(args.num_episodes * 2, len(cats)))]
 
     if not pool:
         raise RuntimeError("No matching benchmark episodes found")
 
     ctrl = _build_controller(pool[0][2], args.platform)
+    resets_on_ctrl = 0
     results: list[dict[str, Any]] = []
     try:
         for h_idx, cat, scene in pool:
             if len(results) >= args.num_episodes:
                 break
+            if args.recycle_every > 0 and resets_on_ctrl >= args.recycle_every:
+                try:
+                    ctrl.stop()
+                except Exception:
+                    pass
+                ctrl = _build_controller(scene, args.platform)
+                resets_on_ctrl = 0
             ep_name = f"ep_{len(results):02d}_house_{h_idx}_{cat}"
             res = _run_episode(ctrl, scene, cat, args.output_dir / ep_name, args)
+            resets_on_ctrl += 1
+            if res.get("corrupt_frame"):
+                logger.warning("Corrupt Unity frame on %s; recycling Controller once", ep_name)
+                try:
+                    ctrl.stop()
+                except Exception:
+                    pass
+                ctrl = _build_controller(scene, args.platform)
+                res = _run_episode(ctrl, scene, cat, args.output_dir / ep_name, args)
+                resets_on_ctrl = 1
             if not res.get("skipped"):
                 results.append(res)
                 logger.info("Finished %s: %s", ep_name, res)
                 with (args.output_dir / "results.jsonl").open("a", encoding="utf-8") as rfh:
                     rfh.write(json.dumps(res, ensure_ascii=False) + "\n")
     finally:
-        ctrl.stop()
+        try:
+            ctrl.stop()
+        except Exception:
+            pass
 
     n = len(results)
+    final_dists = [float(r["final_dist_to_target_m"]) for r in results if r.get("final_dist_to_target_m") is not None]
+    false_stops = sum(1 for r in results if r.get("found_verified") and not r.get("success_1_5m"))
+    default_model = (
+        "fast-vision:siglip2"
+        if args.vlm_backend == "fast_vision"
+        else ("kimi-k3.1-pro-highspeed" if args.vlm_backend == "kimi" else "mock")
+    )
     summary = {
         "suite": args.suite,
         "split": args.split,
         "vlm_backend": args.vlm_backend,
-        "vlm_model": args.vlm_model or ("kimi-k3.1-pro-highspeed" if args.vlm_backend == "kimi" else "mock"),
+        "vlm_model": args.vlm_model or default_model,
         "episodes": n,
         "sr_1_5m": round(sum(1 for r in results if r["success_1_5m"]) / max(1, n), 4),
         "sr_1_0m": round(sum(1 for r in results if r["success_1_0m"]) / max(1, n), 4),
+        "osr_1_5m": round(sum(1 for r in results if r.get("oracle_success_1_5m")) / max(1, n), 4),
         "spl_1_5m": round(sum(r["spl_1_5m"] for r in results) / max(1, n), 4),
         "spl_1_0m": round(sum(r["spl_1_0m"] for r in results) / max(1, n), 4),
+        "avg_ne_m": round(sum(final_dists) / len(final_dists), 3) if final_dists else None,
+        "false_stop_rate": round(false_stops / max(1, n), 4),
         "avg_steps": round(sum(r["physical_steps"] for r in results) / max(1, n), 2),
         "avg_path_m": round(sum(r["path_length_m"] for r in results) / max(1, n), 2),
         "avg_vlm_calls": round(sum(r["vlm_calls"] for r in results) / max(1, n), 2),
+        "avg_fv_latency_ms": round(sum(r.get("avg_fv_latency_ms", 0.0) for r in results) / max(1, n), 2),
+        "fast_vision_verify_hits": sum(int(r.get("fast_vision_verify_hits", 0)) for r in results),
+        "avg_elapsed_s": round(sum(r.get("elapsed_s", 0.0) for r in results) / max(1, n), 2),
         "avg_collisions": round(sum(r["collisions"] for r in results) / max(1, n), 2),
         "results": results,
     }

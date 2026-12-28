@@ -34,13 +34,30 @@ _OCCUPIED = 2
 _OBJECT_ALIASES: dict[str, tuple[str, ...]] = {
     "bed": ("bed",),
     "chair": ("chair", "armchair", "deskchair", "diningchair", "officechair", "stool"),
+    "armchair": ("armchair",),
     "sofa": ("sofa", "couch"),
     "toilet": ("toilet",),
     "television": ("television", "tv", "monitor"),
+    "tvstand": ("tvstand",),
     "houseplant": ("houseplant", "plant", "pottedplant"),
-    "diningtable": ("diningtable", "table", "coffeetable", "sidetable"),
+    "diningtable": ("diningtable",),
+    "sidetable": ("sidetable", "coffeetable"),
+    "table": ("diningtable", "table", "coffeetable", "sidetable"),
     "refrigerator": ("refrigerator", "fridge"),
-    "sink": ("sink",),
+    "sink": ("sink", "sinkbasin"),
+    "garbagecan": ("garbagecan", "trashcan"),
+    "desklamp": ("desklamp", "floorlamp", "lamp"),
+    "floorlamp": ("floorlamp", "desklamp", "lamp"),
+    "shelvingunit": ("shelvingunit", "shelf"),
+    "coffeemachine": ("coffeemachine",),
+    "microwave": ("microwave",),
+    "toaster": ("toaster",),
+    "bathtub": ("bathtub", "bathtubbasin"),
+    "dresser": ("dresser",),
+    "laptop": ("laptop",),
+    "painting": ("painting",),
+    "vase": ("vase",),
+    "countertop": ("countertop",),
 }
 
 
@@ -111,6 +128,8 @@ def match_object_type(obj_type: str, target_category: str) -> bool:
         return False
     if norm_obj == norm_tgt:
         return True
+    if norm_tgt in _OBJECT_ALIASES:
+        return norm_obj in _OBJECT_ALIASES[norm_tgt]
     for aliases in _OBJECT_ALIASES.values():
         if norm_tgt in aliases and norm_obj in aliases:
             return True
@@ -221,8 +240,8 @@ class OnlineDepthMap:
             free_pts = world_pts[free_mask]
             ray_x = sx + (free_pts[:, 0:1] - sx) * self._ray_t[None, :]
             ray_y = sy + (free_pts[:, 1:2] - sy) * self._ray_t[None, :]
-            f_ix = np.clip(np.floor((ray_x - self.origin) / self.res).astype(np.int32), 0, self.dim - 1)
-            f_iy = np.clip(np.floor((ray_y - self.origin) / self.res).astype(np.int32), 0, self.dim - 1)
+            f_ix = np.clip(np.floor((ray_x - self.origin) / self.res).astype(np.int32), 0, self.dim - 1).ravel()
+            f_iy = np.clip(np.floor((ray_y - self.origin) / self.res).astype(np.int32), 0, self.dim - 1).ravel()
 
         obs_mask = is_hit & (world_pts[:, 2] >= 0.22) & (world_pts[:, 2] <= 1.75)
         o_pts = world_pts[obs_mask]
@@ -401,6 +420,8 @@ class OnlineDepthMap:
     ) -> list[dict[str, Any]]:
         candidates: list[dict[str, Any]] = []
         for wx, wy, yaw, route_cost_m, vis_cells, sem_val in raw_cands:
+            if float(route_cost_m) < 0.35:
+                continue
             geom_raw = float(vis_cells) / (1.0 + 0.35 * route_cost_m)
             if room_prior_fn is not None:
                 try:
@@ -473,13 +494,7 @@ class OnlineDepthMap:
                 candidates = self._finalize_frontiers(raw_cands, robot_z, max_candidates, room_prior_fn)
                 if candidates:
                     return candidates
-            cands = self._fallback_candidates(robot_xy, robot_yaw, robot_z, max_candidates)
-            with self._lock:
-                for item in cands:
-                    item["semantic_value"] = round(
-                        self._query_value_from_arrays(self.value_sum, self.weight_sum, item["x"], item["y"]), 4
-                    )
-            return cands
+            return self._fallback_candidates(robot_xy, robot_yaw, robot_z, max_candidates)
         return self._py_extract_frontiers(robot_xy, robot_yaw, robot_z, max_candidates, room_prior_fn)
 
     def _py_extract_frontiers(
@@ -496,12 +511,9 @@ class OnlineDepthMap:
             weight_sum = self.weight_sum.copy()
         start = self._snap_free(grid, self.world_to_cell(robot_xy[0], robot_xy[1]))
         if start is None:
-            cands = self._fallback_candidates(robot_xy, robot_yaw, robot_z, max_candidates)
-            for item in cands:
-                item["semantic_value"] = round(
-                    self._query_value_from_arrays(value_sum, weight_sum, item["x"], item["y"]), 4
-                )
-            return cands
+            return self._fallback_candidates(
+                robot_xy, robot_yaw, robot_z, max_candidates, grid=grid, value_sum=value_sum, weight_sum=weight_sum
+            )
 
         dists = self._bfs_free_distances(grid, start)
         reachable_free = dists >= 0
@@ -553,12 +565,9 @@ class OnlineDepthMap:
 
         candidates = self._finalize_frontiers(raw_cands, robot_z, max_candidates, room_prior_fn)
         if not candidates:
-            cands = self._fallback_candidates(robot_xy, robot_yaw, robot_z, max_candidates)
-            for item in cands:
-                item["semantic_value"] = round(
-                    self._query_value_from_arrays(value_sum, weight_sum, item["x"], item["y"]), 4
-                )
-            return cands
+            return self._fallback_candidates(
+                robot_xy, robot_yaw, robot_z, max_candidates, grid=grid, value_sum=value_sum, weight_sum=weight_sum
+            )
         return candidates
 
     def _fallback_candidates(
@@ -567,25 +576,99 @@ class OnlineDepthMap:
         robot_yaw: float,
         robot_z: float,
         max_candidates: int,
+        *,
+        grid: np.ndarray | None = None,
+        value_sum: np.ndarray | None = None,
+        weight_sum: np.ndarray | None = None,
     ) -> list[dict[str, Any]]:
-        """Synthesize >= 1.4m look-around candidates when step-0 grid lacks frontier clusters."""
-        out: list[dict[str, Any]] = []
+        """Generate reachable mapped viewpoints or initial look-around candidates."""
+        if grid is None or value_sum is None or weight_sum is None:
+            with self._lock:
+                grid = self.grid.copy()
+                value_sum = self.value_sum.copy()
+                weight_sum = self.weight_sum.copy()
+
+        start = self._snap_free(grid, self.world_to_cell(robot_xy[0], robot_xy[1]))
+        if start is not None:
+            dists = self._bfs_free_distances(grid, start)
+            ys, xs = np.where(dists >= 3)
+            if len(xs) == 0:
+                ys, xs = np.where(dists >= 2)
+            if len(xs) > 0:
+                occupied = grid == _OCCUPIED
+                adj_occ = np.zeros_like(occupied)
+                adj_occ[1:, :] |= occupied[:-1, :]
+                adj_occ[:-1, :] |= occupied[1:, :]
+                adj_occ[:, 1:] |= occupied[:, :-1]
+                adj_occ[:, :-1] |= occupied[:, 1:]
+                clear = ~adj_occ[ys, xs]
+                if np.any(clear):
+                    xs, ys = xs[clear], ys[clear]
+
+                occ_ys, occ_xs = np.where(occupied)
+                scored_cells: list[tuple[float, int, int, float, float, float, float]] = []
+                for fx_u, fy_u in zip(xs.tolist(), ys.tolist()):
+                    fx, fy = int(fx_u), int(fy_u)
+                    wx, wy = self.cell_to_world(fx, fy)
+                    route_cost_m = float(dists[fy, fx]) * self.res
+                    sem_val = self._query_value_from_arrays(value_sum, weight_sum, wx, wy, radius_m=1.0)
+                    rank = sem_val + 0.15 * min(route_cost_m, 3.0) / 3.0
+                    scored_cells.append((rank, fx, fy, wx, wy, route_cost_m, sem_val))
+                scored_cells.sort(key=lambda item: item[0], reverse=True)
+
+                out: list[dict[str, Any]] = []
+                for _rank, fx, fy, wx, wy, route_cost_m, sem_val in scored_cells:
+                    if any(math.hypot(wx - item["x"], wy - item["y"]) < 0.75 for item in out):
+                        continue
+                    yaw = math.atan2(wy - float(robot_xy[1]), wx - float(robot_xy[0]))
+                    if len(occ_xs) > 0:
+                        d2 = (occ_xs - fx) ** 2 + (occ_ys - fy) ** 2
+                        idx_min = int(np.argmin(d2))
+                        if 0 < int(d2[idx_min]) <= 36:
+                            yaw = math.atan2(float(occ_ys[idx_min] - fy), float(occ_xs[idx_min] - fx))
+                    out.append({
+                        "x": round(wx, 3),
+                        "y": round(wy, 3),
+                        "z": round(float(robot_z), 3),
+                        "yaw": round(wrap_angle(yaw), 4),
+                        "route_cost_m": round(route_cost_m, 2),
+                        "visible_cells": 6,
+                        "semantic_value": round(sem_val, 4),
+                        "score": round(50.0 * sem_val + 10.0 * min(route_cost_m, 3.0), 2),
+                    })
+                    if len(out) >= max_candidates:
+                        return out
+
+                target_min = min(max_candidates, 8)
+                for base in list(out):
+                    if len(out) >= target_min:
+                        break
+                    rev = dict(base)
+                    rev["yaw"] = round(wrap_angle(float(base["yaw"]) + math.pi), 4)
+                    rev["score"] = round(float(base["score"]) - 5.0, 2)
+                    out.append(rev)
+                if out:
+                    return out[:max_candidates]
+
+        out_init: list[dict[str, Any]] = []
         for idx, offset in enumerate((0.0, math.pi / 3.0, -math.pi / 3.0, 2.0 * math.pi / 3.0)):
             yaw = wrap_angle(float(robot_yaw) + offset)
             gx = float(robot_xy[0]) + 1.5 * math.cos(yaw)
             gy = float(robot_xy[1]) + 1.5 * math.sin(yaw)
             ix, iy = self.world_to_cell(gx, gy)
-            if self.grid[iy, ix] != _OCCUPIED:
-                out.append({
+            if grid[iy, ix] != _OCCUPIED:
+                sem_val = self._query_value_from_arrays(value_sum, weight_sum, gx, gy)
+                out_init.append({
                     "x": round(gx, 3),
                     "y": round(gy, 3),
                     "z": round(float(robot_z), 3),
                     "yaw": round(yaw, 4),
                     "route_cost_m": 1.5,
                     "visible_cells": max(4, 12 - idx * 2),
+                    "semantic_value": round(sem_val, 4),
                     "score": round(6.0 - idx * 0.8, 2),
                 })
-        return out[:max_candidates]
+        return out_init[:max_candidates]
 
     def plan_path(
         self,
@@ -926,6 +1009,7 @@ class MotionStepper:
     def __init__(self, rotate_deg: float = 30.0) -> None:
         self.rotate_deg = float(rotate_deg)
         self._blocked_streak = 0
+        self._goal_blocked_total = 0
         self._goal_id = ""
         self.latest_path: list[tuple[float, float]] = []
 
@@ -954,6 +1038,7 @@ class MotionStepper:
         if task_key != self._goal_id:
             self._goal_id = task_key
             self._blocked_streak = 0
+            self._goal_blocked_total = 0
 
         agent = ev.metadata["agent"]
         rx, ry, _ = unity_to_map(agent["position"])
@@ -972,7 +1057,7 @@ class MotionStepper:
 
         path = depth_map.plan_path((rx, ry), (gx, gy), allow_unknown=True)
         if not path:
-            if dist_to_goal <= 0.95:
+            if dist_to_goal <= 0.55:
                 return self._finish_near_obstacle(ctrl, ev, ryaw, gyaw)
             self.latest_path = []
             return ev, int(NavigationGoalState.FAILED), "no_path", "Stop"
@@ -995,12 +1080,17 @@ class MotionStepper:
             return new_ev, None, "", "MoveAhead"
 
         self._blocked_streak += 1
+        self._goal_blocked_total += 1
         bx = rx + 0.28 * math.cos(ryaw)
         by = ry + 0.28 * math.sin(ryaw)
         depth_map.mark_blocked(bx, by)
-        if self._blocked_streak >= 2 and dist_to_goal <= 0.95:
+        if self._blocked_streak >= 2 or self._goal_blocked_total >= 3:
+            lat_x, lat_y = -0.22 * math.sin(ryaw), 0.22 * math.cos(ryaw)
+            depth_map.mark_blocked(bx + lat_x, by + lat_y)
+            depth_map.mark_blocked(bx - lat_x, by - lat_y)
+        if (self._blocked_streak >= 2 or self._goal_blocked_total >= 4) and dist_to_goal <= 0.65:
             return self._finish_near_obstacle(ctrl, new_ev, ryaw, gyaw)
-        if self._blocked_streak >= 4:
+        if self._blocked_streak >= 4 or self._goal_blocked_total >= 5:
             return new_ev, int(NavigationGoalState.FAILED), "motion_blocked", "MoveAhead(blocked)"
         return new_ev, None, "", "MoveAhead(blocked)"
 
@@ -1057,6 +1147,13 @@ class ObjectNavEvaluator:
         )
         self.l_star_1_5 = self._shortest_to_threshold(1.5)
         self.l_star_1_0 = self._shortest_to_threshold(1.0)
+        self.min_seen_dist = self.min_distance(start_pos_unity)
+
+    def track_pose(self, agent_pos_unity: Mapping[str, float]) -> float:
+        d = self.min_distance(agent_pos_unity)
+        if d < self.min_seen_dist:
+            self.min_seen_dist = d
+        return d
 
     def _nearest_node(self, pt: tuple[float, float, float]) -> int:
         if not self.nodes:
@@ -1098,6 +1195,7 @@ class ObjectNavEvaluator:
         instance_detections_2d: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         final_dist = self.min_distance(final_pos_unity)
+        min_dist = min(self.min_seen_dist, final_dist)
         det_ids = set(instance_detections_2d or ())
         visible_at_stop = any(
             str(obj.get("objectId", "")) in det_ids or bool(obj.get("visible"))
@@ -1107,6 +1205,9 @@ class ObjectNavEvaluator:
         ok_1_0 = bool(found_verified and final_dist <= 1.0)
         return {
             "final_dist_to_target_m": round(final_dist, 3) if math.isfinite(final_dist) else None,
+            "min_dist_to_target_m": round(min_dist, 3) if math.isfinite(min_dist) else None,
+            "oracle_success_1_5m": bool(min_dist <= 1.5),
+            "oracle_success_1_0m": bool(min_dist <= 1.0),
             "target_visible_at_stop": visible_at_stop,
             "l_star_1_5m": round(self.l_star_1_5, 3) if math.isfinite(self.l_star_1_5) else None,
             "l_star_1_0m": round(self.l_star_1_0, 3) if math.isfinite(self.l_star_1_0) else None,

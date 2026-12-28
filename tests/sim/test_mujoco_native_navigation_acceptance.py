@@ -1320,11 +1320,16 @@ def test_cpp_driver_bridge_timestamps_command_after_dds_take():
         / "lingtu_mujoco_driver_bridge.rs"
     ).read_text(encoding="utf-8")
 
+    take_latest_with = source.split("fn take_latest_with(", 1)[1].split(
+        "fn take_latest(&self)", 1
+    )[0]
     take_latest = source.split("fn take_latest(&self)", 1)[1].split(
         "fn take_profile_request", 1
     )[0]
     assert "self.command_reader.take()" in take_latest
-    assert "let arrival_time_ns = bridge_now_ns()?;" in take_latest
+    assert "Self::take_latest_with(" in take_latest
+    assert "bridge_now_ns" in take_latest
+    assert "Self::build_nav_command(m, now_ns()?)" in take_latest_with
     assert "take_latest(command_arrival)" not in source
 
 

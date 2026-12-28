@@ -342,7 +342,11 @@ def assess(
             aabbs = _TARGET_PRESETS[sub_name]
             agent_confirmed = idx < len(checkpoints)
             if agent_confirmed:
-                cx, cy = float(checkpoints[idx]["x"]), float(checkpoints[idx]["y"])
+                checkpoint = checkpoints[idx]
+                if "robot_position" in checkpoint:
+                    cx, cy, _ = checkpoint["robot_position"]
+                else:
+                    cx, cy = float(checkpoint["x"]), float(checkpoint["y"])
                 dist_m, obj_name = _nearest_surface_dist(cx, cy, aabbs)
                 pt = [round(cx, 3), round(cy, 3)]
             elif idx == len(subgoal_names) - 1:

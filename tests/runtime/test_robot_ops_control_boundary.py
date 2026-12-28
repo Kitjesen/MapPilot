@@ -17,10 +17,10 @@ def test_python_acceptance_implementations_live_with_diagnostics() -> None:
     field = ROOT / "src/diagnostics/field"
     for module in (
         "runtime_evidence.py",
-        "map_artifacts.py",
     ):
         assert (field / module).is_file()
     for retired in (
+        "map_artifacts.py",
         "map_acceptance.py",
         "system_acceptance.py",
         "ble.py",

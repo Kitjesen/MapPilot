@@ -149,6 +149,7 @@ def test_rejected_native_previews_never_dispatch_object_center(navigation_harnes
     for thread in harness.threads:
         thread.join(2.0)
 
-    assert harness.preview.call_count == 8
+    # Three standoff radii x 8 bearings = 24 candidate previews, never dispatching object center.
+    assert harness.preview.call_count == 24
     assert harness.commands == []
     assert harness.statuses[-1] == "OBSERVATION_PATH_BLOCKED"
