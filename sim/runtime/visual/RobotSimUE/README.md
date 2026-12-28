@@ -14,10 +14,9 @@ progress.
 The selected site is the licensed **Factory Environment Collection** production
 line, not the older FactoryPark map or the separate native factory_workshop.
 The product home already uses its real UE render. Migration into a drivable
-world, matched MuJoCo collision, and inspection qualification remain unfinished.
-The [factory integration README](../../../tools/worlds/factory_environment_collection/README.md)
-records completed items, loading evidence, the three-point route, ownership,
-and the remaining gates. The [roadmap](../../../../docs/roadmap.md#current-delivery-cycle)
+world, matched MuJoCo collision, and inspection qualification remain unfinished;
+the legacy offline `sim/tools/worlds/factory_environment_collection/` generator
+was retired. The [roadmap](../../../../docs/roadmap.md#current-delivery-cycle)
 tracks the wider delivery.
 
 The current UI-only flow passed home → robot → category → 3D inspection → map

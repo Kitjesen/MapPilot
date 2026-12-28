@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
@@ -39,7 +40,23 @@ SKIPPED_PATH_PARTS = {
     ".venv",
     "vendor",
     "legacy_ros",
+    "target",
+    "build",
+    "node_modules",
 }
+
+
+def _walk_files(root: Path, *, py_only: bool = False):
+    if not root.exists():
+        return
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in SKIPPED_PATH_PARTS]
+        for fname in filenames:
+            if py_only:
+                if fname.endswith(".py"):
+                    yield Path(dirpath) / fname
+            else:
+                yield Path(dirpath) / fname
 
 ACTIVE_TEXT_SUFFIXES = {
     "",
@@ -126,14 +143,12 @@ def test_removed_source_domain_imports_do_not_return() -> None:
     offenders: list[str] = []
     this_file = Path(__file__).resolve()
     for root in SCAN_ROOTS:
-        if not root.exists():
-            continue
-        for path in root.rglob("*.py"):
+        for path in _walk_files(root, py_only=True):
             if path.resolve() == this_file:
                 continue
-            if set(path.relative_to(ROOT).parts) & SKIPPED_PATH_PARTS:
-                continue
             source = path.read_text(encoding="utf-8", errors="ignore")
+            if not any(tok in source for tok in REMOVED_IMPORT_ROOTS):
+                continue
             for line_number, line in enumerate(source.splitlines(), start=1):
                 for module in _imported_modules_from_line(line):
                     if _is_removed_import(module):
@@ -144,6 +159,7 @@ def test_removed_source_domain_imports_do_not_return() -> None:
 
 def test_removed_source_domain_tokens_do_not_return_to_active_surfaces() -> None:
     offenders: list[str] = []
+    all_tokens = (*OLD_PATH_TOKENS, *OLD_NAME_TOKENS)
     forbidden_patterns = [
         (
             token,
@@ -159,20 +175,16 @@ def test_removed_source_domain_tokens_do_not_return_to_active_surfaces() -> None
     ]
 
     for root in ACTIVE_TEXT_ROOTS:
-        if not root.exists():
-            continue
-        for path in root.rglob("*"):
-            if not path.is_file():
+        for path in _walk_files(root):
+            if path.suffix.lower() not in ACTIVE_TEXT_SUFFIXES:
                 continue
             rel = _repo_rel(path)
             if rel in TOKEN_SCAN_ALLOWLIST:
                 continue
-            if set(path.relative_to(ROOT).parts) & SKIPPED_PATH_PARTS:
-                continue
-            if path.suffix.lower() not in ACTIVE_TEXT_SUFFIXES:
-                continue
             source = path.read_text(encoding="utf-8", errors="ignore")
             normalized = source.replace("\\", "/")
+            if not any(token in normalized for token in all_tokens):
+                continue
             for token, pattern in forbidden_patterns:
                 if pattern.search(normalized):
                     offenders.append(f"{rel} contains {token}")

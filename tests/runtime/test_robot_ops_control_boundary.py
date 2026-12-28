@@ -15,9 +15,7 @@ def test_lingtu_shell_is_only_a_product_control_adapter() -> None:
 
 def test_python_acceptance_implementations_live_with_diagnostics() -> None:
     field = ROOT / "src/diagnostics/field"
-    for module in (
-        "runtime_evidence.py",
-    ):
+    for module in ("runtime_evidence.py",):
         assert (field / module).is_file()
     for retired in (
         "map_artifacts.py",

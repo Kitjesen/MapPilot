@@ -10,8 +10,10 @@ from __future__ import annotations
 import copy
 import json
 import math
+import os
 import re
 import struct
+import threading
 import xml.etree.ElementTree as ET
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -446,9 +448,12 @@ def _relative_path(path: Path, repo_root: Path) -> str:
         raise CatalogError(f"path escapes repository root: {path}") from exc
 
 
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
 def _load_yaml(path: Path) -> dict[str, Any]:
     try:
-        value = yaml.safe_load(path.read_text(encoding="utf-8"))
+        value = yaml.load(path.read_text(encoding="utf-8"), Loader=_YAML_LOADER)
     except (OSError, yaml.YAMLError) as exc:
         raise CatalogError(f"cannot read YAML {path}: {exc}") from exc
     return _mapping(value, str(path))
@@ -530,6 +535,41 @@ def resolve_robot_default_policy(repo_root: Path, robot_ref: str) -> dict[str, P
     }
 
 
+_SCAN_CACHE_LOCK = threading.Lock()
+_SCAN_CACHE_MAX = 8
+# Cache validated catalog snapshots keyed by (repo_root, catalog_roots).
+# Every entry stores stat fingerprints (path, mtime_ns, size) for all scanned
+# directories, manifests, and referenced package files so any create/delete/edit
+# invalidates immediately while eliminating repeated XML/YAML re-parsing in tests.
+_SCAN_CACHE: dict[
+    tuple[Path, tuple[Path, ...]],
+    tuple[
+        tuple[tuple[Path, int, int], ...],
+        dict[Path, PackageRecord],
+        dict[tuple[str, str, str], PackageRecord],
+    ],
+] = {}
+
+
+def _stat_signature(paths: Iterable[Path]) -> tuple[tuple[Path, int, int], ...]:
+    sig: list[tuple[Path, int, int]] = []
+    for p in sorted(set(paths)):
+        st = os.stat(p)
+        sig.append((p, st.st_mtime_ns, st.st_size))
+    return tuple(sig)
+
+
+def _signature_matches(sig: tuple[tuple[Path, int, int], ...]) -> bool:
+    try:
+        for p, mtime_ns, size in sig:
+            st = os.stat(p)
+            if st.st_mtime_ns != mtime_ns or st.st_size != size:
+                return False
+    except OSError:
+        return False
+    return True
+
+
 class CatalogResolver:
     """Discover and resolve exact-version local simulation packages."""
 
@@ -538,6 +578,7 @@ class CatalogResolver:
         self.catalog_roots = tuple(Path(root).resolve() for root in catalog_roots)
         self._records_by_path: dict[Path, PackageRecord] = {}
         self._records_by_ref: dict[tuple[str, str, str], PackageRecord] = {}
+        self._scan_deps: set[Path] | None = None
         self._scan_catalog()
 
     @classmethod
@@ -546,28 +587,65 @@ class CatalogResolver:
         return cls(root, (root / "sim" / "packages",))
 
     def _scan_catalog(self) -> None:
+        cache_key = (self.repo_root, self.catalog_roots)
+        with _SCAN_CACHE_LOCK:
+            cached = _SCAN_CACHE.get(cache_key)
+        if cached is not None:
+            sig, cached_by_path, cached_by_ref = cached
+            if _signature_matches(sig):
+                self._records_by_path = dict(cached_by_path)
+                self._records_by_ref = dict(cached_by_ref)
+                return
+
+        deps: set[Path] = set()
         candidates: set[Path] = set()
+        all_roots_exist = True
         for root in self.catalog_roots:
             if root.is_dir():
-                for suffix in _PACKAGE_SUFFIXES:
-                    candidates.update(path.resolve() for path in root.rglob(f"*{suffix}"))
-        for path in sorted(candidates):
-            record = self._load_record(path)
-            key = (record.kind, record.id, record.version)
-            if key in self._records_by_ref:
-                other = self._records_by_ref[key]
-                raise CatalogError(
-                    f"duplicate package {record.ref} ({record.kind}): {other.manifest_path} and {path}",
-                    code=DiagnosticCode.DUPLICATE_IDENTITY,
-                    context=record.ref,
-                    details={
-                        "kind": record.kind,
-                        "first_manifest": str(other.manifest_path),
-                        "second_manifest": str(path),
-                    },
+                for dirpath, _, filenames in os.walk(root):
+                    deps.add(Path(dirpath))
+                    for filename in filenames:
+                        if filename.endswith(_PACKAGE_SUFFIXES):
+                            resolved = (Path(dirpath) / filename).resolve()
+                            candidates.add(resolved)
+                            deps.add(resolved)
+            else:
+                all_roots_exist = False
+        self._scan_deps = deps
+        try:
+            for path in sorted(candidates):
+                record = self._load_record(path)
+                key = (record.kind, record.id, record.version)
+                if key in self._records_by_ref:
+                    other = self._records_by_ref[key]
+                    raise CatalogError(
+                        f"duplicate package {record.ref} ({record.kind}): {other.manifest_path} and {path}",
+                        code=DiagnosticCode.DUPLICATE_IDENTITY,
+                        context=record.ref,
+                        details={
+                            "kind": record.kind,
+                            "first_manifest": str(other.manifest_path),
+                            "second_manifest": str(path),
+                        },
+                    )
+                self._records_by_path[path] = record
+                self._records_by_ref[key] = record
+        finally:
+            self._scan_deps = None
+
+        if all_roots_exist and deps:
+            try:
+                sig = _stat_signature(deps)
+            except OSError:
+                return
+            with _SCAN_CACHE_LOCK:
+                if len(_SCAN_CACHE) >= _SCAN_CACHE_MAX and cache_key not in _SCAN_CACHE:
+                    _SCAN_CACHE.pop(next(iter(_SCAN_CACHE)))
+                _SCAN_CACHE[cache_key] = (
+                    sig,
+                    dict(self._records_by_path),
+                    dict(self._records_by_ref),
                 )
-            self._records_by_path[path] = record
-            self._records_by_ref[key] = record
 
     def _load_record(self, path: Path) -> PackageRecord:
         if not path.is_file():
@@ -1606,6 +1684,8 @@ class CatalogResolver:
             ) from exc
         if not candidate.is_file():
             raise CatalogError(f"{record.manifest_path}.{field} does not exist: {relative}")
+        if self._scan_deps is not None:
+            self._scan_deps.add(candidate)
         return candidate
 
     def _package_relative_file(self, record: PackageRecord, value: Any, field: str) -> Path:
@@ -1625,7 +1705,8 @@ class CatalogResolver:
                 code=DiagnosticCode.PATH_TRAVERSAL,
                 context=f"{record.manifest_path}.{field}",
             )
-        package_dir = record.manifest_path.parent.resolve()
+        # manifest_path is already resolved when PackageRecord is constructed.
+        package_dir = record.manifest_path.parent
         raw_candidate = package_dir / Path(*parts)
         if raw_candidate.is_symlink():
             raise CatalogError(
@@ -1644,6 +1725,8 @@ class CatalogResolver:
             ) from exc
         if not candidate.is_file():
             raise CatalogError(f"{record.manifest_path}.{field} does not exist: {relative}")
+        if self._scan_deps is not None:
+            self._scan_deps.add(candidate)
         return candidate
 
     def _validate_robot_visual_projection(self, record: PackageRecord) -> dict[str, str]:

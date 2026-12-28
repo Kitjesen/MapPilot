@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -167,6 +166,7 @@ def test_gateway_uses_public_maps_contract() -> None:
     assert not (REPO / "src" / "gateway" / "routes" / "diagnostics.py").exists()
     files = (
         REPO / "src" / "gateway" / "maps" / "transport.py",
+        REPO / "src" / "gateway" / "maps" / "routes.py",
         *sorted((REPO / "src" / "gateway" / "routes").glob("*.py")),
     )
     forbidden = (
@@ -215,6 +215,10 @@ def test_gateway_map_routes_use_typed_maps_boundary() -> None:
     assert "mapd_rpc(" in rust_routes
     assert "map_dir_existing(" in rust_routes
     assert "post_rename_map" in rust_routes
+    assert "pub async fn get_map_pcd(" in rust_routes
+    assert "open_stream_file_response(" in rust_routes
+    assert "fn resolve_import_source_path(" in rust_routes
+    assert '"path_forbidden"' in rust_routes
 
 
 def test_map_package_exchange_paths_are_confined() -> None:
@@ -229,6 +233,8 @@ def test_map_package_exchange_paths_are_confined() -> None:
     assert "LINGTU_MAP_IMPORT_DIR" in paths
     assert "resolve_exchange_path" in paths
     assert "map_dir_checked(" in rust_routes
+    assert "resolve_import_source_path(" in rust_routes
+    assert '"path_forbidden"' in rust_routes
     assert "normalize_map_id" in store
 
 
@@ -251,6 +257,7 @@ def test_gateway_map_routes_delegate_remaining_persistent_mutations() -> None:
         REPO / "src" / "kernels" / "gateway" / "gateway_rt" / "src" / "routes" / "maps.rs"
     ).read_text(encoding="utf-8")
     assert '"action": "restore_source"' not in route
+    assert '"action": "restore_source"' not in rust_routes
     assert '"action": "rename_map"' in rust_routes
     assert "shutil.copy" not in route
     assert "os.rename" not in route

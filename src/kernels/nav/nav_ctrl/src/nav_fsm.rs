@@ -42,7 +42,7 @@ const DEFERRED_BLOCKAGE_TTL_S: f64 = 8.0;
 const DEFAULT_BLOCK_RADIUS_M: f64 = 0.3;
 const MIN_BLOCK_RADIUS_M: f64 = 0.05;
 const START_MARGIN_M: f64 = 0.05;
-const BLOCK_HALF_HEIGHT_M: f64 = 1.0;
+const BLOCK_HALF_HEIGHT_M: f64 = 0.45;
 const MERGE_DISTANCE_M: f64 = 0.15;
 
 #[repr(C)]
@@ -968,8 +968,15 @@ impl NavFsm {
                              obs_gen: u64,
                              stamp_s: Option<f64>|
          -> bool {
-            let dist_xy = (point[0] - robot_pos[0]).hypot(point[1] - robot_pos[1]);
-            let clearance = dist_xy - robot_radius_m - START_MARGIN_M;
+            // Match mls_core square AABB inflation (center +/- (radius + robot_radius_m))
+            // so 45-deg diagonal blockages never overlap the robot start pose.
+            let dx = point[0] - robot_pos[0];
+            let dy = point[1] - robot_pos[1];
+            if !dx.is_finite() || !dy.is_finite() {
+                return false;
+            }
+            let dist_linf = dx.abs().max(dy.abs());
+            let clearance = dist_linf - robot_radius_m - START_MARGIN_M;
             let radius = desired.min(clearance);
             if !radius.is_finite() || radius < MIN_BLOCK_RADIUS_M {
                 return false;
@@ -1810,5 +1817,64 @@ mod tests {
         assert_eq!(fsm_def.build_overlay(1, 0).blocked_regions.len(), 0);
         fsm_def.record_blockage_at(&tid, None, None, 0, [-0.50, 0.0, 0.4], 0.31, 0.23, 4.0);
         assert_eq!(fsm_def.build_overlay(2, 0).blocked_regions.len(), 1);
+    }
+
+    // 45-deg diagonal blockages clamp by L-infinity distance so mls_core square AABB
+    // inflation (center +/- (radius + robot_radius_m)) never self-blocks the start pose.
+    #[test]
+    fn diag_blockage_clears_start_linf() {
+        let mut fsm = NavFsm::new(LtNavFsmConfig::default()).unwrap();
+        let tid = trigger_id("t-diag", 1);
+        let robot_radius = 0.31;
+
+        fsm.record_blockage_at(
+            &tid,
+            Some([0.50, 0.50, 0.4]),
+            Some(0.30),
+            1,
+            [0.0, 0.0, 0.4],
+            robot_radius,
+            0.23,
+            2.0,
+        );
+        let ov = fsm.build_overlay(1, 0);
+        assert_eq!(ov.blocked_regions.len(), 1);
+        let r = ov.blocked_regions[0].radius_xy_m;
+        assert!((r - 0.14).abs() < 1e-6, "expected L-inf clamped radius 0.14, got {r}");
+        assert!(
+            r < 0.50_f64.max(0.50) - robot_radius,
+            "inflated AABB must stay strictly outside start pose in L-inf"
+        );
+
+        // Closer 45-deg point (L-inf=0.38, Euclidean=0.537) must defer instead of self-blocking.
+        let mut fsm_close = NavFsm::new(LtNavFsmConfig::default()).unwrap();
+        fsm_close.record_blockage_at(
+            &tid,
+            Some([0.38, 0.38, 0.4]),
+            Some(0.30),
+            2,
+            [0.0, 0.0, 0.4],
+            robot_radius,
+            0.23,
+            3.0,
+        );
+        assert!(fsm_close.has_blockages());
+        assert!(fsm_close.build_overlay(1, 0).blocked_regions.is_empty());
+
+        // Negative-dx 45-deg quadrant from offset robot pose applies identical L-inf clamping.
+        let mut fsm_quad = NavFsm::new(LtNavFsmConfig::default()).unwrap();
+        fsm_quad.record_blockage_at(
+            &tid,
+            Some([0.50, -1.50, 0.4]),
+            Some(0.30),
+            3,
+            [1.0, -2.0, 0.4],
+            robot_radius,
+            0.23,
+            4.0,
+        );
+        let ov_q = fsm_quad.build_overlay(1, 0);
+        assert_eq!(ov_q.blocked_regions.len(), 1);
+        assert!((ov_q.blocked_regions[0].radius_xy_m - 0.14).abs() < 1e-6);
     }
 }

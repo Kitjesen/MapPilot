@@ -1,6 +1,6 @@
 # Build and test the pure-Rust saved-map optimization library (lingtu_map_opt_core) on Windows.
 param(
-    [ValidateRange(1, 16)][int]$Jobs = 4,
+    [ValidateRange(0, 32)][int]$Jobs = 0,
     [switch]$SkipTests
 )
 
@@ -19,7 +19,14 @@ if (-not $cargoCmd) {
 }
 
 $env:CARGO_TARGET_DIR = $targetDir
-$env:CARGO_BUILD_JOBS = "$Jobs"
+if ($Jobs -gt 0) {
+    $env:CARGO_BUILD_JOBS = "$Jobs"
+}
+
+$RustEnvScript = Join-Path $PSScriptRoot 'rust_env.ps1'
+if (Test-Path -LiteralPath $RustEnvScript -PathType Leaf) {
+    . $RustEnvScript
+}
 
 Push-Location $repo
 try {

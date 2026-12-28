@@ -7,7 +7,7 @@ NAVD_BIN = NAV_RT / "src" / "bin" / "navd.rs"
 NAVD_GOAL_FLOW = NAV_RT / "src" / "bin" / "navd" / "goal_flow.rs"
 NAVD_LIFECYCLE = NAV_RT / "src" / "bin" / "navd" / "lifecycle.rs"
 NAVD_CARGO = NAV_RT / "Cargo.toml"
-NAVD_E2E = NAV_RT / "tests" / "navd_e2e.rs"
+NAVD_E2E = NAV_RT / "tests" / "integration" / "navd_e2e.rs"
 BUILD_SCRIPT = ROOT / "scripts" / "build" / "build_nav_endpoint.sh"
 
 

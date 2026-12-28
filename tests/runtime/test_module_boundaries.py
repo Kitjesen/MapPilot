@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+from functools import lru_cache
 from pathlib import Path
 
 import pytest
@@ -8,8 +9,11 @@ from tools.validate.validate_architecture_boundaries import (
     ARCHITECTURE_LAYER_ORDER,
     BOUNDARY_RULES,
     COMPOSITION_EXCEPTIONS,
+    _all_src_python_files,
+    _file_source_and_imports,
     _is_scan_excluded_path,
     _iter_imports,
+    _walk_python_files,
     architecture_layer_for_path,
     validate_architecture_layer_manifest,
 )
@@ -19,7 +23,16 @@ SRC = ROOT / "src"
 
 
 def _python_files(package: str) -> list[Path]:
-    return sorted(path for path in (SRC / package).rglob("*.py") if not _is_scan_excluded_path(path))
+    return _walk_python_files(SRC / package)
+
+
+@lru_cache(maxsize=2048)
+def _cached_all_abs_imports(path: Path) -> tuple[str, ...] | None:
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
+    except (SyntaxError, UnicodeDecodeError):
+        return None
+    return tuple(_all_absolute_imports(tree))
 
 
 def _imported_modules(tree: ast.AST) -> list[str]:
@@ -110,12 +123,11 @@ def test_package_does_not_import_forbidden_layers_directly(
         rel = path.relative_to(ROOT).as_posix()
         if _is_test_file(path) or _is_example_file(path) or _is_composition_exception(rel):
             continue
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
-        except SyntaxError as exc:
-            violations.append(f"{rel}: cannot parse Python source: {exc}")
+        _text, imports_tuple, err = _file_source_and_imports(path)
+        if err is not None or imports_tuple is None:
+            violations.append(f"{rel}: cannot parse Python source: {err}")
             continue
-        for module in _iter_imports(tree):
+        for module in imports_tuple:
             if _top_level(module) in forbidden:
                 violations.append(f"{rel}: imports {module}")
 
@@ -351,21 +363,13 @@ def test_removed_bus_package_is_not_imported_by_runtime_sources() -> None:
     removed_bus = "lc" + "m"
     violations: list[str] = []
 
-    for path in SRC.rglob("*.py"):
-        if _is_scan_excluded_path(path) or _is_test_file(path) or _is_example_file(path):
+    for path in _all_src_python_files():
+        if _is_test_file(path) or _is_example_file(path):
             continue
         rel = path.relative_to(ROOT).as_posix()
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
-        except (SyntaxError, UnicodeDecodeError):
+        imports = _cached_all_abs_imports(path)
+        if imports is None:
             continue
-
-        imports: set[str] = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                imports.update(alias.name for alias in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.module and (node.level or 0) == 0:
-                imports.add(node.module)
         has_lcm_import = any(module == removed_bus or module.startswith(f"{removed_bus}.") for module in imports)
         if has_lcm_import:
             violations.append(f"{rel}: imports LCM package directly")
@@ -451,14 +455,14 @@ def test_domain_adapters_do_not_live_under_runtime() -> None:
         "runtime.adapters.native.relocalization",
     }
     violations: list[str] = []
-    for path in SRC.rglob("*.py"):
-        if _is_scan_excluded_path(path) or path.resolve() == Path(__file__).resolve():
+    this_file = Path(__file__).resolve()
+    for path in _all_src_python_files():
+        if path.resolve() == this_file:
             continue
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
-        except (SyntaxError, UnicodeDecodeError):
+        imports = _cached_all_abs_imports(path)
+        if imports is None:
             continue
-        for module in _all_absolute_imports(tree):
+        for module in imports:
             if module in retired_modules or module.startswith("runtime.adapters.native."):
                 violations.append(f"{path.relative_to(ROOT)}: imports {module}")
 
@@ -474,6 +478,7 @@ def test_native_navigation_has_one_canonical_runtime_location() -> None:
     assert (nav_root / "nav_ctrl/src/control.rs").is_file()
     assert (nav_root / "nav_ctrl/src/recovery.rs").is_file()
     assert (nav_root / "nav_ctrl/src/nav_fsm.rs").is_file()
+    assert (nav_root / "nav_geom/src/scan_grid.rs").is_file()
     assert (nav_root / "nav_rt/src/bin/navd.rs").is_file()
     assert (nav_root / "mls_core/src/bin/headless.rs").is_file()
 
@@ -521,17 +526,12 @@ def test_production_ros_bridges_use_external_adapter_context_import_path() -> No
 
     violations: list[str] = []
 
-    for path in SRC.rglob("*.py"):
-        if (
-            "__pycache__" in path.parts
-            or _is_scan_excluded_path(path)
-            or _is_test_or_example(path)
-            or _is_ros_scan_excluded(path)
-        ):
+    for path in _all_src_python_files():
+        if _is_test_or_example(path) or _is_ros_scan_excluded(path):
             continue
         rel = path.relative_to(ROOT).as_posix()
-        tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
-        if "runtime.ros2_context" in set(_iter_imports(tree)):
+        _text, imports_tuple, _err = _file_source_and_imports(path)
+        if imports_tuple and "runtime.ros2_context" in imports_tuple:
             violations.append(f"{rel}: imports runtime.ros2_context")
 
     assert violations == [], "\n".join(violations)

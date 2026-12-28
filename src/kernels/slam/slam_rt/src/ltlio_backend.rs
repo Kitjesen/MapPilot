@@ -620,6 +620,7 @@ fn parse_profile_configs(
     set_pos_f64(doc, "patch_min_translation_m", &mut om.keyframe_distance_m);
     set_pos_f64(doc, "patch_min_rotation_rad", &mut om.keyframe_angle_rad);
     set_nonneg_f64(doc, "patch_min_interval_s", &mut om.keyframe_min_interval_s);
+    set_nonneg_f64(doc, "patch_voxel_m", &mut om.patch_voxel_m);
 
     if let Some(sec) = doc.get("online_mapping") {
         set_bool(sec, "enabled", &mut om.enabled);
@@ -630,6 +631,7 @@ fn parse_profile_configs(
             om.keyframe_angle_rad = v.max(0.01);
         }
         set_pos_f64(sec, "preview_voxel_m", &mut om.preview_voxel_m);
+        set_nonneg_f64(sec, "patch_voxel_m", &mut om.patch_voxel_m);
         set_pos_f64(sec, "radius_m", &mut om.online_config.radius_m);
         set_nonneg_f64(sec, "min_time_s", &mut om.online_config.min_time_s);
         if let Some(v) = yaml_i64(sec, "submap_half_window") {
@@ -3676,9 +3678,13 @@ mod tests {
         assert!((s_fe.lidar_range_sigma_m - 0.02).abs() < 1e-9);
         assert!((s_fe.lidar_angle_sigma_deg - 0.15).abs() < 1e-9);
         assert_eq!(s_om.max_patch_snapshots, 12_000);
-        assert!((s_om.keyframe_distance_m - 0.50).abs() < 1e-9);
-        assert!((s_om.keyframe_min_interval_s - 2.0).abs() < 1e-9);
-        assert_eq!(s_om.online_config.submap_half_window, 12);
+        assert!((s_om.keyframe_distance_m - 0.25).abs() < 1e-9);
+        assert!((s_om.keyframe_min_interval_s - 0.35).abs() < 1e-9);
+        assert!((s_om.patch_voxel_m - 0.06).abs() < 1e-9);
+        assert_eq!(s_om.online_config.submap_half_window, 16);
+        assert!((s_om.online_config.voxel_m - 0.25).abs() < 1e-9);
+        assert!((s_om.online_config.min_time_s - 12.0).abs() < 1e-9);
+        assert!((s_om.online_config.confirm_distance_m - 0.6).abs() < 1e-9);
         assert!((s_track.max_alignment_translation_m - 1.50).abs() < 1e-9);
         assert!((s_reloc.global_max_fitness - 0.045).abs() < 1e-9);
         assert!((s_reloc.global_min_overlap - 0.62).abs() < 1e-9);

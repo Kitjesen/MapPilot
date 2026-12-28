@@ -30,24 +30,15 @@ pub(crate) fn build_graph_with_cache(
     config: GraphConfig,
     forced_nodes: &[SurfaceCell],
 ) -> (SurfaceGraph, BuiltGraphCache) {
-    build_graph_with_cache_occupied(cells.to_vec(), config, forced_nodes, None)
-}
-
-pub(crate) fn build_graph_with_cache_occupied(
-    cells: Vec<SurfaceCell>,
-    config: GraphConfig,
-    forced_nodes: &[SurfaceCell],
-    occupied_clearance: Option<(&ColumnGrid<i32>, i32)>,
-) -> (SurfaceGraph, BuiltGraphCache) {
     build_graph_with_cache_occupied_metric_cols(
-        cells,
+        cells.to_vec(),
         None,
         0.0,
         0.0,
         0.20,
         config,
         forced_nodes,
-        occupied_clearance,
+        None,
         None,
         None,
         None,
@@ -56,35 +47,6 @@ pub(crate) fn build_graph_with_cache_occupied(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_graph_with_cache_occupied_metric_cols(
-    cells: Vec<SurfaceCell>,
-    surface_z: Option<Vec<f32>>,
-    metric_step_limit_m: f32,
-    metric_wall_clearance_cells: f32,
-    resolution: f64,
-    config: GraphConfig,
-    forced_nodes: &[SurfaceCell],
-    occupied_clearance: Option<(&ColumnGrid<i32>, i32)>,
-    metric_occ: Option<nodes::MetricOccClearance<'_>>,
-    precomputed_columns: Option<Arc<ColumnGrid<(i32, u32)>>>,
-    precomputed_adjacency: Option<CsrAdjacency>,
-) -> (SurfaceGraph, BuiltGraphCache) {
-    build_graph_core(
-        cells,
-        surface_z,
-        metric_step_limit_m,
-        metric_wall_clearance_cells,
-        resolution,
-        config,
-        forced_nodes,
-        occupied_clearance,
-        metric_occ,
-        precomputed_columns,
-        precomputed_adjacency,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_graph_core(
     mut sorted: Vec<SurfaceCell>,
     mut surface_z: Option<Vec<f32>>,
     metric_step_limit_m: f32,
@@ -708,20 +670,16 @@ pub(crate) fn hop_clears_wall(
     let z_hi = a.z.max(b.z);
     if steps <= 1 {
         // 1-cell diagonal corner guard: orthogonal corner cells lie up to 1/sqrt(2) (~0.71)
-        // cells closer to a 45-degree wall than the diagonal chord itself, so requiring
-        // `wall >= (clearance - 0.75).max(0.5)` blocks wall-corner grazing and 2-cell cracks
-        // without severing 45-degree corridors at exact robot_radius.
+        // cells closer to a 45-degree wall than the diagonal chord, so allow
+        // `(clearance - 0.85).max(0.15).min(clearance)` to pass 45-degree corridors
+        // (`DIAG_CORNER_SEED ≈ 0.2071`) while still blocking `wall == 0.0` corners.
         if dx != 0 && dy != 0 {
-            let corner_min = if clearance >= 1.0 {
-                (clearance - 0.75).max(0.5)
-            } else {
-                clearance
-            };
+            let corner_min = (clearance - 0.85).max(0.15).min(clearance);
             let corner_ok = |mx: i32, my: i32| {
                 columns.get(mx, my).is_some_and(|levels| {
                     levels.iter().any(|&(z, idx)| {
-                        z >= z_lo
-                            && z <= z_hi
+                        z >= z_lo - 1
+                            && z <= z_hi + 1
                             && nodes::cell_allowed(idx as usize, wall, corner_min, stair_exempt)
                     })
                 })
@@ -1103,5 +1061,36 @@ mod tests {
             checked += 1;
         }
         assert!(checked > 60_000);
+    }
+
+    // 45-degree corridors on 0.20 m maps (`DIAG_CORNER_SEED ≈ 0.2071`, `clearance = 0.30`)
+    // and 2 mm Z-boundary corners (`z_lo - 1`) must pass while `wall == 0.0` remains blocked.
+    #[test]
+    fn hop_clears_diag_corridor_020m() {
+        const DIAG_CORNER_SEED: f32 = std::f32::consts::FRAC_1_SQRT_2 - 0.5;
+        let clearance = 0.30_f32;
+        let a = SurfaceCell::new(0, 0, 0);
+        let b = SurfaceCell::new(1, 1, 0);
+
+        let flat_cells = [a, SurfaceCell::new(0, 1, 0), SurfaceCell::new(1, 0, 0), b];
+        let flat_cols = ColumnGrid::from_sorted_indexed(&flat_cells);
+        let diag_wall = [0.35_f32, DIAG_CORNER_SEED, DIAG_CORNER_SEED, 0.35];
+        assert!(
+            hop_clears_wall(a, b, &flat_cols, &diag_wall, &[], clearance),
+            "45-deg corridor corner (DIAG_CORNER_SEED) must pass at clearance=0.30"
+        );
+
+        let z_cells = [a, SurfaceCell::new(0, 1, -1), SurfaceCell::new(1, 0, 0), b];
+        let z_cols = ColumnGrid::from_sorted_indexed(&z_cells);
+        assert!(
+            hop_clears_wall(a, b, &z_cols, &diag_wall, &[], clearance),
+            "2 mm Z-boundary corner (z_lo - 1) must pass diagonal corner guard"
+        );
+
+        let blocked_wall = [0.35_f32, DIAG_CORNER_SEED, 0.0, 0.35];
+        assert!(
+            !hop_clears_wall(a, b, &flat_cols, &blocked_wall, &[], clearance),
+            "wall == 0.0 corner must remain blocked"
+        );
     }
 }

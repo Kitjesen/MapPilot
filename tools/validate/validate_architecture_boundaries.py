@@ -16,10 +16,14 @@ from __future__ import annotations
 
 import argparse
 import ast
+import os
 import sys
+from functools import lru_cache
 from pathlib import Path
 
 import yaml
+
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 SRC_DIR = ROOT_DIR / "src"
@@ -59,7 +63,7 @@ ROS_SCAN_EXCLUDED_PREFIXES: tuple[str, ...] = (
 def load_architecture_layers(path: Path = ARCHITECTURE_LAYERS_PATH) -> dict:
     """Load the repository architecture layer manifest."""
 
-    data = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
+    data = yaml.load(path.read_text(encoding="utf-8-sig"), Loader=_YAML_LOADER)
     if not isinstance(data, dict):
         raise ValueError(f"{path} must contain a YAML mapping")
     return data
@@ -164,6 +168,9 @@ SCAN_EXCLUDED_PARTS = {
     "build_nb",
     "build_nb_win",
     "_deps",
+    "target",
+    "node_modules",
+    "vendor",
 }
 
 
@@ -242,15 +249,47 @@ def _iter_imports(node: ast.AST, *, in_type_checking: bool = False):
         yield from _iter_imports(child, in_type_checking=in_type_checking)
 
 
-def _python_files(package: str) -> list[Path]:
-    package_dir = SRC_DIR / package
-    if not package_dir.exists():
+def _walk_python_files(root: Path) -> list[Path]:
+    if not root.exists():
         return []
-    return sorted(path for path in package_dir.rglob("*.py") if not _is_scan_excluded_path(path))
+    found: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [
+            d for d in dirnames
+            if d not in SCAN_EXCLUDED_PARTS and not d.startswith(".")
+        ]
+        for fname in filenames:
+            if fname.endswith(".py"):
+                found.append(Path(dirpath) / fname)
+    found.sort()
+    return found
+
+
+@lru_cache(maxsize=4096)
+def _cached_source_and_imports(
+    path_str: str,
+    mtime_ns: int,
+    size: int,
+) -> tuple[str, tuple[str, ...] | None, str | None]:
+    text = Path(path_str).read_text(encoding="utf-8-sig")
+    try:
+        tree = ast.parse(text, filename=path_str)
+    except SyntaxError as exc:
+        return text, None, str(exc)
+    return text, tuple(_iter_imports(tree)), None
+
+
+def _file_source_and_imports(path: Path) -> tuple[str, tuple[str, ...] | None, str | None]:
+    st = path.stat()
+    return _cached_source_and_imports(str(path), st.st_mtime_ns, st.st_size)
+
+
+def _python_files(package: str) -> list[Path]:
+    return _walk_python_files(SRC_DIR / package)
 
 
 def _all_src_python_files() -> list[Path]:
-    return sorted(path for path in SRC_DIR.rglob("*.py") if not _is_scan_excluded_path(path))
+    return _walk_python_files(SRC_DIR)
 
 
 def _manifest_owned_paths(manifest: dict) -> list[tuple[str, str]]:
@@ -281,24 +320,40 @@ def _owned_path_matches(relpath: str, owned_path: str) -> bool:
     return owned_path.endswith("/") and relpath.startswith(owned_path)
 
 
+_DEFAULT_LAYERS_BY_ID: dict[str, dict] = {
+    str(layer.get("id")): layer
+    for layer in _ARCHITECTURE_LAYERS.get("layers") or ()
+    if isinstance(layer, dict)
+}
+_DEFAULT_OWNED_PATHS: tuple[tuple[str, str], ...] = tuple(_manifest_owned_paths(_ARCHITECTURE_LAYERS))
+
+
 def architecture_layer_for_path(
     path: Path | str,
     manifest: dict | None = None,
 ) -> dict | None:
     """Return the most specific manifest layer owning a repository path."""
 
-    manifest = manifest or _ARCHITECTURE_LAYERS
     relpath = _manifest_relpath(path)
-    layers_by_id = {str(layer.get("id")): layer for layer in manifest.get("layers") or () if isinstance(layer, dict)}
-    matches = [
-        (owned_path.rstrip("/"), layer_id)
-        for layer_id, owned_path in _manifest_owned_paths(manifest)
-        if _owned_path_matches(relpath, owned_path)
-    ]
-    if not matches:
-        return None
-    _owned_path, layer_id = max(matches, key=lambda item: len(item[0]))
-    return layers_by_id.get(layer_id)
+    if manifest is None or manifest is _ARCHITECTURE_LAYERS:
+        layers_by_id = _DEFAULT_LAYERS_BY_ID
+        owned_entries = _DEFAULT_OWNED_PATHS
+    else:
+        layers_by_id = {
+            str(layer.get("id")): layer
+            for layer in manifest.get("layers") or ()
+            if isinstance(layer, dict)
+        }
+        owned_entries = _manifest_owned_paths(manifest)
+    best_len = -1
+    best_id: str | None = None
+    for layer_id, owned_path in owned_entries:
+        if _owned_path_matches(relpath, owned_path):
+            n = len(owned_path) - (1 if owned_path.endswith("/") else 0)
+            if n > best_len:
+                best_len = n
+                best_id = layer_id
+    return layers_by_id.get(best_id) if best_id is not None else None
 
 
 def _src_root_is_claimed(src_root: Path, owned_paths: list[str]) -> bool:
@@ -424,26 +479,20 @@ def validate_architecture_layer_manifest(
 def _hardware_boundary_files() -> list[Path]:
     files: set[Path] = set()
     for package_dir in HARDWARE_COMPAT_FORBIDDEN_DIRS:
-        if not package_dir.exists():
-            continue
-        files.update(
-            path
-            for path in package_dir.rglob("*.py")
-            if not _is_scan_excluded_path(path) and architecture_layer_for_path(path).get("id") != "L3_adapter_layer"
-        )
+        for path in _walk_python_files(package_dir):
+            layer = architecture_layer_for_path(path)
+            if layer is None or layer.get("id") != "L3_adapter_layer":
+                files.add(path)
     return sorted(files)
 
 
 def _core_boundary_files() -> list[Path]:
     files: set[Path] = set()
     for package_dir in CORE_COMPAT_FORBIDDEN_DIRS:
-        if not package_dir.exists():
-            continue
-        files.update(
-            path
-            for path in package_dir.rglob("*.py")
-            if not _is_scan_excluded_path(path) and architecture_layer_for_path(path).get("id") != "L3_adapter_layer"
-        )
+        for path in _walk_python_files(package_dir):
+            layer = architecture_layer_for_path(path)
+            if layer is None or layer.get("id") != "L3_adapter_layer":
+                files.add(path)
     return sorted(files)
 
 
@@ -455,13 +504,12 @@ def validate_ros_import_boundaries() -> tuple[list[str], int, int]:
         if _is_test_or_example(path) or _is_ros_scan_excluded(path):
             continue
         rel = path.relative_to(ROOT_DIR).as_posix()
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
-        except SyntaxError as exc:
-            violations.append(f"{rel}: cannot parse Python source for ROS boundary scan: {exc}")
+        _text, imports_tuple, err = _file_source_and_imports(path)
+        if err is not None or imports_tuple is None:
+            violations.append(f"{rel}: cannot parse Python source for ROS boundary scan: {err}")
             continue
         scanned += 1
-        ros_imports = sorted({module for module in _iter_imports(tree) if _is_ros_import(module)})
+        ros_imports = sorted({module for module in imports_tuple if _is_ros_import(module)})
         if not ros_imports:
             continue
         classified += 1
@@ -477,13 +525,12 @@ def validate_hardware_compat_boundaries() -> tuple[list[str], int]:
         if _is_test_or_example(path):
             continue
         rel = path.relative_to(ROOT_DIR).as_posix()
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
-        except SyntaxError as exc:
-            violations.append(f"{rel}: cannot parse Python source for hardware boundary scan: {exc}")
+        _text, imports_tuple, err = _file_source_and_imports(path)
+        if err is not None or imports_tuple is None:
+            violations.append(f"{rel}: cannot parse Python source for hardware boundary scan: {err}")
             continue
         scanned += 1
-        imports = sorted({module for module in _iter_imports(tree) if _is_forbidden_hardware_compat_import(module)})
+        imports = sorted({module for module in imports_tuple if _is_forbidden_hardware_compat_import(module)})
         if imports:
             violations.append(
                 f"{rel}: hardware package must not import ROS compatibility modules: {', '.join(imports)}"
@@ -498,13 +545,12 @@ def validate_core_compat_boundaries() -> tuple[list[str], int]:
         if _is_test_or_example(path):
             continue
         rel = path.relative_to(ROOT_DIR).as_posix()
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
-        except SyntaxError as exc:
-            violations.append(f"{rel}: cannot parse Python source for core compat scan: {exc}")
+        _text, imports_tuple, err = _file_source_and_imports(path)
+        if err is not None or imports_tuple is None:
+            violations.append(f"{rel}: cannot parse Python source for core compat scan: {err}")
             continue
         scanned += 1
-        imports = sorted({module for module in _iter_imports(tree) if _is_forbidden_core_compat_import(module)})
+        imports = sorted({module for module in imports_tuple if _is_forbidden_core_compat_import(module)})
         if imports:
             violations.append(f"{rel}: core package must not import ROS compatibility modules: {', '.join(imports)}")
     return violations, scanned
@@ -536,7 +582,7 @@ def validate_ros_coupling_touchpoints() -> tuple[list[str], int]:
         if _is_test_or_example(path) or _is_ros_coupling_allowlisted(path):
             continue
         rel = path.relative_to(ROOT_DIR).as_posix()
-        text = path.read_text(encoding="utf-8-sig")
+        text, _imports, _err = _file_source_and_imports(path)
         scanned += 1
         markers: list[str] = []
         if any(marker in text for marker in ROS_SUBPROCESS_MARKERS):
@@ -558,13 +604,12 @@ def validate(verbose: bool = False) -> tuple[list[str], int]:
             if _is_test_or_example(path) or _is_composition_exception(path):
                 continue
             rel = path.relative_to(ROOT_DIR).as_posix()
-            try:
-                tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
-            except SyntaxError as exc:
-                violations.append(f"{rel}: cannot parse Python source: {exc}")
+            _text, imports_tuple, err = _file_source_and_imports(path)
+            if err is not None or imports_tuple is None:
+                violations.append(f"{rel}: cannot parse Python source: {err}")
                 continue
             scanned += 1
-            for module in _iter_imports(tree):
+            for module in imports_tuple:
                 imported_top = _top_level(module)
                 if imported_top in forbidden:
                     violations.append(f"{rel}: imports forbidden layer {module}")

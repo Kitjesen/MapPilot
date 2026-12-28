@@ -281,8 +281,8 @@ pub(crate) fn slope_ok_for_segment(
     }
     // Align 1-cell metric-Z stair transitions with `adjacency::allows_metric_slope`
     // so 16x28 cm treads admitted by the prepared graph are preserved.
-    if has_surface_z && run <= 1.5 * res + EPS {
-        rise <= max_slope * run.max(0.28) + 0.02
+    if has_surface_z && run <= 3.0 * res + EPS {
+        rise <= max_slope * run.max(0.32) + 0.02
     } else {
         rise <= max_slope * run + EPS
     }
@@ -324,9 +324,7 @@ fn endpoint_surface_line_clear(
     let dz = surface_pt.z - raw_end.z;
     let run = dx.hypot(dy);
     let has_surface_z = surface.surface_z().is_some();
-    if require_first
-        && !slope_ok_for_segment(run, dz.abs(), res, config.max_slope, has_surface_z)
-    {
+    if !slope_ok_for_segment(run, dz.abs(), res, config.max_slope, has_surface_z) {
         return false;
     }
     let ax = (raw_end.x / res).floor() as i32;
@@ -357,7 +355,9 @@ fn endpoint_surface_line_clear(
     let mut cy = ay;
     let mut t_cur = 0.0_f64;
     let mut prev: Option<(SurfaceCell, f64)> = None;
-    let max_missing = usize::from(!require_first && (bx - ax).abs().max((by - ay).abs()) <= 2);
+    // Allow up to 2 unobstructed sparse-scan floor pinholes on endpoint snaps while still
+    // strictly rejecting any `body_blocked` obstacle/wall cell along the connector line.
+    let max_missing = if (bx - ax).abs().max((by - ay).abs()) <= 6 { 2 } else { 1 };
     let mut missing = 0usize;
 
     loop {
@@ -377,20 +377,27 @@ fn endpoint_surface_line_clear(
             {
                 let z_m = surface.cell_z_m(idx, res);
                 if let Some((pc, pz_m)) = prev {
-                    let diff = (cell.z - pc.z).abs();
-                    if diff > step_cells {
-                        return false;
-                    }
-                    if config.max_step > 0.0 && (diff > 0 || coarse_metric) {
-                        let rise_m = if has_surface_z {
-                            (z_m - pz_m).abs()
-                        } else {
-                            diff as f64 * res
-                        };
-                        if rise_m > step_limit + EPS {
+                    if config.max_step > 0.0 {
+                        let diff = (cell.z - pc.z).abs();
+                        if diff > step_cells {
                             return false;
                         }
+                        if diff > 0 || coarse_metric {
+                            let rise_m = if has_surface_z {
+                                (z_m - pz_m).abs()
+                            } else {
+                                diff as f64 * res
+                            };
+                            if rise_m > step_limit + EPS {
+                                return false;
+                            }
+                        }
                     }
+                } else if !require_first
+                    && config.max_step > 0.0
+                    && (z_m - raw_end.z).abs() > step_limit + EPS
+                {
+                    return false;
                 }
                 prev = Some((cell, z_m));
             } else {
@@ -578,12 +585,15 @@ fn surface_chord_cost(
         }
         let z_m = surface.cell_z_m(idx, res);
         if let Some((pc, pz_m)) = prev {
-            let diff = (cell.z - pc.z).abs();
-            if diff > step_cells {
-                return None;
-            }
-            if has_surface_z && config.max_step > 0.0 && (diff > 0 || coarse_metric) {
-                if (z_m - pz_m).abs() > step_tol + EPS {
+            if config.max_step > 0.0 {
+                let diff = (cell.z - pc.z).abs();
+                if diff > step_cells {
+                    return None;
+                }
+                if has_surface_z
+                    && (diff > 0 || coarse_metric)
+                    && (z_m - pz_m).abs() > step_tol + EPS
+                {
                     return None;
                 }
             }
@@ -1267,25 +1277,24 @@ fn smooth_ground_route(
     if route.len() <= 2 {
         return Ok(route);
     }
-    // Keep off-surface or wall-adjacent snapped connectors anchored during string-pulling,
-    // then unpin redundant snap elbows when direct endpoint sightlines are clear.
+    // Keep an off-surface or wall-adjacent start connector anchored during string-pulling,
+    // then unpin its redundant snap elbow when the direct start sightline is clear.
     let (step_tol, _) = step_limits_for_surface(config, surface.has_metric_z());
     let dev_tol = step_tol + 0.5 * config.resolution;
-    let on_clear = |p: LtMlsPoint| {
-        column_ground_surface_indexed(index, surface, p, config.resolution, dev_tol)
-            .is_some_and(|(_, idx)| surface.allowed(idx))
-    };
-    let begin = usize::from(!on_clear(route[0].point));
-    let end = if route.len() - begin > 2 && !on_clear(route[route.len() - 1].point) {
-        route.len() - 1
-    } else {
-        route.len()
-    };
-    let mut smoothed = if end > begin + 2 {
+    let start_clear = column_ground_surface_indexed(
+        index,
+        surface,
+        route[0].point,
+        config.resolution,
+        dev_tol,
+    )
+    .is_some_and(|(_, idx)| surface.allowed(idx));
+    let begin = usize::from(!start_clear);
+    let mut smoothed = if route.len() > begin + 2 {
         let mut s = string_pull_surface(
             index,
             surface,
-            &route[begin..end],
+            &route[begin..],
             config,
             blocked,
             cost_scale,
@@ -1293,14 +1302,14 @@ fn smooth_ground_route(
         )?;
         // A reverse pass over the compact forward-pulled waypoints removes greedy forward
         // corner doglegs without relaxing any safety or cost check.
-        if s.len() > 2 && s.len() < end - begin {
+        if s.len() > 2 && s.len() < route.len() - begin {
             s.reverse();
             s = string_pull_surface(index, surface, &s, config, blocked, cost_scale, cancel)?;
             s.reverse();
         }
         s
     } else {
-        route[begin..end].to_vec()
+        route[begin..].to_vec()
     };
     if begin > 0 {
         smoothed.insert(0, route[0]);
@@ -1318,27 +1327,6 @@ fn smooth_ground_route(
                 blocked,
             ) {
                 smoothed.remove(1);
-            }
-        }
-    }
-    if end < route.len() {
-        let tail = route[route.len() - 1];
-        smoothed.push(tail);
-        if smoothed.len() >= 3 && cost_scale.is_none() {
-            let n = smoothed.len();
-            let snap_d = (smoothed[n - 2].point.x - tail.point.x)
-                .hypot(smoothed[n - 2].point.y - tail.point.y);
-            if endpoint_unpin_clear(
-                state,
-                index,
-                surface,
-                tail.point,
-                smoothed[n - 3].point,
-                snap_d,
-                config,
-                blocked,
-            ) {
-                smoothed.remove(n - 2);
             }
         }
     }
@@ -1459,12 +1447,12 @@ pub(crate) fn query_ground_with_cost(
     let start_on_surface = start_attach.filter(|&c| {
         let p = cell_surface_point(surface, c, res);
         surface.is_cell_allowed(c)
-            && !blocked.blocks(p, p, config.robot_radius, config.body_height)
+            && !blocked.blocks(start_ground, p, config.robot_radius, config.body_height)
     });
     let goal_on_surface = goal_attach.filter(|&c| {
         let p = cell_surface_point(surface, c, res);
         surface.is_cell_allowed(c)
-            && !blocked.blocks(p, p, config.robot_radius, config.body_height)
+            && !blocked.blocks(p, goal_ground, config.robot_radius, config.body_height)
     });
 
     let (step_limit, step_cells) = step_limits_for_surface(&config, surface.has_metric_z());
@@ -1679,13 +1667,10 @@ pub(crate) fn query_ground_with_cost(
         }
     }
     let last_cell = *path.last().unwrap();
-    if goal_attach == Some(last_cell) {
-        let goal_ground = LtMlsPoint {
-            x: goal.point.x,
-            y: goal.point.y,
-            z: surface.cell_z_m_by_cell(last_cell, res),
-        };
-        let last_p = poses.last().unwrap().point;
+    let last_p = poses.last().unwrap().point;
+    if goal_attach == Some(last_cell)
+        && !blocked.blocks(last_p, goal_ground, config.robot_radius, config.body_height)
+    {
         if (goal_ground.x - last_p.x)
             .hypot(goal_ground.y - last_p.y)
             .hypot(goal_ground.z - last_p.z)
@@ -2630,5 +2615,79 @@ mod tests {
             "noisy 0.10 m corridor should pull cleanly to <= 3 waypoints, got {}",
             route.len()
         );
+    }
+
+    // A goal inside a blocked region's robot_radius margin whose cell center is clear
+    // must stop at the clear cell center rather than appending a margin-violating endpoint.
+    #[test]
+    fn goal_in_blocked_margin_stops_clear() {
+        let mut occupied = Vec::new();
+        for x in 0..=15 {
+            for y in 0..=6 {
+                occupied.push(SurfaceCell::new(x, y, 0));
+            }
+        }
+        let state = PlannerState::new(
+            occupied,
+            Vec::new(),
+            SurfaceConfig {
+                clearance_cells: 3,
+                ..SurfaceConfig::default()
+            },
+            GraphConfig {
+                node_spacing_cells: 1,
+                max_link_cells: 1,
+                wall_clearance_cells: 0,
+                ..GraphConfig::default()
+            },
+        );
+        // Cell (10, 3, 0) spans x=[2.00, 2.20] with center x=2.10; inflated min.x is 2.15,
+        // so the cell center is clear while goal x=2.18 sits inside robot_radius margin.
+        let region = LtMlsMetricRegion {
+            min: pt(2.40, 0.00, 0.00),
+            max: pt(3.00, 1.40, 1.00),
+        };
+        let start = pose(0.50, 0.70, 0.20);
+        let goal = pose(2.18, 0.70, 0.20);
+        for smooth in [0u8, 1u8] {
+            let cfg = LtMlsGroundConfig {
+                resolution: 0.20,
+                robot_radius: 0.25,
+                body_height: 0.60,
+                max_step: 0.25,
+                max_slope: 0.0,
+                z_tolerance: 0.40,
+                max_snap_cells: 2,
+                max_iterations: 50_000,
+                smooth,
+            };
+            let route = state
+                .query_ground(start, goal, cfg, &[region], || false)
+                .unwrap_or_else(|e| panic!("smooth={smooth}: expected clear terminal route, got {e:?}"));
+            let tail = route.last().unwrap().point;
+            assert!(
+                !region_blocks_segment(region, tail, tail, cfg.robot_radius, cfg.body_height),
+                "smooth={smooth}: terminal waypoint {tail:?} violated robot_radius margin"
+            );
+            for w in route.windows(2) {
+                assert!(
+                    !region_blocks_segment(
+                        region,
+                        w[0].point,
+                        w[1].point,
+                        cfg.robot_radius,
+                        cfg.body_height,
+                    ),
+                    "smooth={smooth}: segment {:?} -> {:?} violated robot_radius margin",
+                    w[0].point,
+                    w[1].point
+                );
+            }
+            assert!(
+                (tail.x - 2.10).abs() <= 1e-4,
+                "smooth={smooth}: expected terminal x=2.10 cell center, got {}",
+                tail.x
+            );
+        }
     }
 }

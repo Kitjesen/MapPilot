@@ -758,7 +758,12 @@ impl ObstacleScene3D {
                 body_height,
             )
             .into_iter()
-            .filter(|c| !self.glass.overlaps_active_xy(c[0], c[1], c[2], 0.30))
+            // Fall back to ground_z when floor_z is NaN so another floor's glass never
+            // suppresses clearing on this floor.
+            .filter(|c| {
+                let z = if c[2].is_finite() { c[2] } else { ground_z };
+                !self.glass.overlaps_active_xy(c[0], c[1], z, 0.30)
+            })
             .map(|c| ObservedClearColumn {
                 x: c[0],
                 y: c[1],
@@ -1410,6 +1415,15 @@ impl PlanJobQueue {
         if self.shutdown {
             self.shutdown = false;
             return Some(PlanWorkerJob::Shutdown);
+        }
+        // Prepare target map before applying ClearObserved so startup/map-switch
+        // clears are not silently dropped before the session loads that map.
+        if let Some(idx) = self
+            .normal
+            .iter()
+            .position(|j| matches!(j, PlanWorkerJob::Prewarm { .. }))
+        {
+            return self.normal.remove(idx);
         }
         // Apply pending ray-cleared static columns before running any replan or query.
         if let Some((map_id, content_epoch, columns)) = self.clear.take() {
@@ -2118,8 +2132,17 @@ fn pack_local_map_with_overlays(
             sup.resize(meta.bitmap_bytes, 0);
             obs.resize(meta.bitmap_bytes, 0);
             let zero_depth = depth_points.is_empty();
-            let ok = if zero_depth {
+            let ok = {
                 local_map.pack_z_cols_u128(scratch_meas_cols, scratch_kf_cols);
+                if !zero_depth {
+                    lingtu_nav_core::scan_grid::build_z_cols_u128(
+                        meas,
+                        meta.size_x,
+                        meta.size_y,
+                        meta.size_z,
+                        scratch_meas_cols,
+                    );
+                }
                 local_map.pack_ray_free_z_cols_u128(scratch_rf_cols);
                 classifier.classify_with_prior_cols_z_rf(
                     meta.size_x,
@@ -2137,30 +2160,10 @@ fn pack_local_map_with_overlays(
                     sup,
                     obs,
                 )
-            } else {
-                kf.resize(meta.bitmap_bytes, 0);
-                local_map.pack_known_free(kf);
-                classifier.classify_with_prior_z(
-                    meta.size_x,
-                    meta.size_y,
-                    meta.size_z,
-                    meta.resolution_m,
-                    meta.min_xyz,
-                    meas,
-                    kf,
-                    robot_pos,
-                    surface_cfg,
-                    None,
-                    |lx, ly, lz| local_map.hit_z_bounds_m(lx, ly, lz),
-                    sup,
-                    obs,
-                )
             };
             if ok {
-                if zero_depth {
-                    kf.resize(meta.bitmap_bytes, 0);
-                    local_map.pack_known_free(kf);
-                }
+                kf.resize(meta.bitmap_bytes, 0);
+                local_map.pack_known_free(kf);
                 sup_cols.resize(plane, 0);
                 sup_cols.copy_from_slice(&classifier.sup_cols()[..plane]);
                 obs_cols.resize(plane, 0);
@@ -2172,10 +2175,8 @@ fn pack_local_map_with_overlays(
                 classifier.kf_cols(),
                 robot_pos[2] - surface_cfg.support_height_m - 0.15,
             ) {
-                if zero_depth {
-                    kf.resize(meta.bitmap_bytes, 0);
-                    local_map.pack_known_free(kf);
-                }
+                kf.resize(meta.bitmap_bytes, 0);
+                local_map.pack_known_free(kf);
                 sup.fill(0);
                 obs.copy_from_slice(&meas[..meta.bitmap_bytes]);
                 sup_cols.resize(plane, 0);
@@ -4362,6 +4363,79 @@ mod tests {
             _ => panic!("expected coalesced ClearObserved first"),
         }
         assert!(matches!(q.pop_next(), Some(PlanWorkerJob::PlanGoal { goal_epoch: 7, .. })));
+        assert!(matches!(q.pop_next(), Some(PlanWorkerJob::PlanQuery { ref request_id, .. }) if request_id == "q1"));
+        assert!(q.pop_next().is_none());
+    }
+
+    // Startup or map-switch Prewarm must run before queued ClearObserved so cleared columns
+    // are applied onto the prepared target map instead of being discarded.
+    #[test]
+    fn prewarm_runs_before_clear_observed() {
+        let mut q = PlanJobQueue::default();
+        let col = |x: f64| ObservedClearColumn {
+            x,
+            y: 0.0,
+            floor_z: 0.0,
+            clear_min_z: 0.22,
+            clear_max_z: 0.99,
+        };
+        let id = MlsMapIdentity::new("m2", 2, "map");
+        let opts = default_planner_config();
+        let zero_pose = mls_pose([0.0, 0.0, 0.35], 0.0);
+
+        q.push(PlanWorkerJob::PlanQuery {
+            request_id: "q1".into(),
+            map_path: PathBuf::from("m2.pcd"),
+            identity: id.clone(),
+            start: zero_pose,
+            goal: zero_pose,
+            options: opts,
+            no_go: Vec::new(),
+            live_obstacles: Vec::new(),
+            terrain_semantics: None,
+        });
+        q.push(PlanWorkerJob::ClearObserved {
+            map_id: "m2".into(),
+            content_epoch: 2,
+            columns: vec![col(1.0)],
+        });
+        q.push(PlanWorkerJob::Prewarm {
+            request_id: "pw1".into(),
+            map_path: PathBuf::from("m2.pcd"),
+            identity: id.clone(),
+            options: opts,
+        });
+        q.push(PlanWorkerJob::PlanGoal {
+            goal_epoch: 9,
+            task_id: "t2".into(),
+            request_id: "g2".into(),
+            map_path: PathBuf::from("m2.pcd"),
+            identity: id,
+            start: zero_pose,
+            goal: zero_pose,
+            options: opts,
+            no_go: Vec::new(),
+            temporary_overlay: TemporaryOverlay::default(),
+            live_obstacles: Vec::new(),
+            terrain_semantics: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        q.push(PlanWorkerJob::ClearObserved {
+            map_id: "m2".into(),
+            content_epoch: 2,
+            columns: vec![col(2.0)],
+        });
+
+        assert!(matches!(q.pop_next(), Some(PlanWorkerJob::Prewarm { ref request_id, .. }) if request_id == "pw1"));
+        match q.pop_next() {
+            Some(PlanWorkerJob::ClearObserved { map_id, content_epoch, columns }) => {
+                assert_eq!(map_id, "m2");
+                assert_eq!(content_epoch, 2);
+                assert_eq!(columns.len(), 2);
+            }
+            _ => panic!("expected coalesced ClearObserved immediately after Prewarm"),
+        }
+        assert!(matches!(q.pop_next(), Some(PlanWorkerJob::PlanGoal { goal_epoch: 9, .. })));
         assert!(matches!(q.pop_next(), Some(PlanWorkerJob::PlanQuery { ref request_id, .. }) if request_id == "q1"));
         assert!(q.pop_next().is_none());
     }

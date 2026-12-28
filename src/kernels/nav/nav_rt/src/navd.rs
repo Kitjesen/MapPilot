@@ -1196,10 +1196,21 @@ impl NavdConfig {
             (base_hw * 0.72).max(0.14)
         };
         let support_h = self.effective_support_height_m();
-        let upper_hl = (self.collision_cylinder_offset_m + self.collision_cylinder_radius_m).max(0.30);
-        let upper_half_length_m = self
-            .turn_half_extents_m
-            .map_or(upper_hl, |e| upper_hl.max(e[0]));
+        let upper_half_length_m = if self.lower_body_half_length_m.is_finite()
+            && self.lower_body_half_length_m > 0.0
+        {
+            let margin = if self.collision_hard_margin_m.is_finite() {
+                self.collision_hard_margin_m.clamp(0.0, 0.02)
+            } else {
+                0.0
+            };
+            (lower_hl + margin).max(lower_hl)
+        } else {
+            let upper_hl =
+                (self.collision_cylinder_offset_m + self.collision_cylinder_radius_m).max(0.30);
+            self.turn_half_extents_m
+                .map_or(upper_hl, |e| upper_hl.max(e[0]))
+        };
         let upper_half_width_m = if self.vehicle_width_m.is_finite()
             && self.vehicle_width_m > 0.0
             && self.lower_body_half_width_m.is_finite()
@@ -1224,7 +1235,7 @@ impl NavdConfig {
             upper_clearance_above_m: self.collision_clearance_above_m.max(0.18),
             lower_half_length_m: lower_hl,
             lower_half_width_m: lower_hw,
-            wheel_ground_margin_m: 0.06,
+            wheel_ground_margin_m: (self.obstacle_voxel_size_m + 0.03).clamp(0.06, 0.11),
             wheelbase_half_m,
             track_half_m,
             max_step_height_m: self.max_step_height_m.clamp(0.12, 0.35),
@@ -2198,7 +2209,12 @@ pub fn build_final_eval_input(
     LtNavFinalEvalInput {
         params: LtNavFinalSafetyParams {
             active_max_speed_mps: base_safety.max_speed_mps,
-            teleop_cmd_max_age_s: cfg.teleop_cmd_max_age_s,
+            // Autonomy runs on-board without a wireless teleop deadman; cap reaction latency.
+            teleop_cmd_max_age_s: if is_autonomy && !operator_takeover {
+                cfg.teleop_cmd_max_age_s.min(0.20)
+            } else {
+                cfg.teleop_cmd_max_age_s
+            },
             tick_hz: cfg.tick_hz,
             smoother_x_decel: sm.x.deceleration,
             smoother_y_decel: sm.y.deceleration,

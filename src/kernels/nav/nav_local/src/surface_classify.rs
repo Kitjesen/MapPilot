@@ -53,7 +53,6 @@ pub struct LocalSurfaceClassifier {
     col_head: Vec<i32>,
     col_sup_head: Vec<i32>,
     sup_z: Vec<u16>,
-    sup_bot: Vec<u16>,
     sup_next: Vec<i32>,
     raw_col_head: Vec<i32>,
     raw_z: Vec<u16>,
@@ -665,7 +664,6 @@ impl LocalSurfaceClassifier {
         self.col_sup_head.fill(-1);
         self.raw_col_head.resize(plane, -1);
         self.sup_z.clear();
-        self.sup_bot.clear();
         self.sup_next.clear();
         self.raw_z.clear();
         self.raw_bot.clear();
@@ -1293,6 +1291,50 @@ impl LocalSurfaceClassifier {
             }
         }
 
+        // Mid-360 stationary startup blind cone (-7 deg bottom FoV at h=0.55 m reaches ~4.5 m):
+        // when the 1.35 m inner ring has zero floor hits, seed from exact foot-plane cells up
+        // to 4.6 m with zero intervening below-floor known_free void so flat rooms stay in 3D
+        // surface-layer mode instead of falling back to the legacy inflated-cylinder engine.
+        if self.bfs_queue.is_empty() {
+            let wide_r = ((4.60 / res).ceil() as isize).max(crest_seed_r);
+            let wide_r2 = wide_r * wide_r;
+            for dy in -wide_r..=wide_r {
+                let iy = ry_i + dy;
+                if iy < 0 || iy >= sy as isize {
+                    continue;
+                }
+                for dx in -wide_r..=wide_r {
+                    let ix = rx_i + dx;
+                    if ix < 0 || ix >= sx as isize {
+                        continue;
+                    }
+                    let d2 = dx * dx + dy * dy;
+                    if d2 <= crest_r2 || d2 > wide_r2 {
+                        continue;
+                    }
+                    let col = (iy as usize) * sx + (ix as usize);
+                    let mut cur = self.col_head[col];
+                    while cur >= 0 {
+                        let c = cur as usize;
+                        if (self.cand_reached[c] & CAND_STATE_MASK) == 0 {
+                            let cz = self.cand_z[c] as isize;
+                            if (cz - rz_i).abs() <= 1
+                                && !path_has_drop_air(dx, dy)
+                                && !is_wall_skirt(&self.meas_cols, ix, iy, cz as usize)
+                            {
+                                let score = (cz - rz_i).abs() * 12 + d2;
+                                if best_seed.is_none_or(|b| score < b.0) {
+                                    best_seed = Some((score, cz as usize));
+                                }
+                                push_seed(ix, iy, c, &mut self.bfs_queue, &mut self.cand_reached);
+                            }
+                        }
+                        cur = self.cand_next[c];
+                    }
+                }
+            }
+        }
+
         // Fill physical underbody LiDAR blind-zone footprint (<= 0.30 m) projected along
         // local ground slope ONLY when real ground seeds exist; never cantilever off cliffs.
         if !self.bfs_queue.is_empty() {
@@ -1389,7 +1431,7 @@ impl LocalSurfaceClassifier {
                     if cell_drop_mask != 0 && (self.kf_cols[col] & cell_drop_mask) != 0 {
                         continue;
                     }
-                    self.record_support(col, z_cell, z_cell as u16, z_cell as u16);
+                    self.record_support(col, z_cell, z_cell as u16);
                 }
             }
         }
@@ -1549,7 +1591,7 @@ impl LocalSurfaceClassifier {
             let z1_isize = z1 as isize;
             let u_col = (uy as usize) * sx + (ux as usize);
             bfs_reached += 1;
-            self.record_support(u_col, z1_i, z1, self.cand_bot[ci]);
+            self.record_support(u_col, z1_i, z1);
 
             let step_cand_mask =
                 z_mask(z1_i.saturating_sub(step_search_cells), z1_i + step_search_cells, sz);
@@ -1577,31 +1619,29 @@ impl LocalSurfaceClassifier {
                     while cur >= 0 {
                         let nc = cur as usize;
                         let st = self.cand_reached[nc] & CAND_STATE_MASK;
-                        if st != 2 {
-                            let z2 = self.cand_z[nc];
-                            let bot2 = self.cand_bot[nc];
-                            let dz = z2 as isize - z1_isize;
-                            if dz.unsigned_abs() <= step_search_cells
-                                && metric_step_ok(
-                                    ux as usize,
-                                    uy as usize,
-                                    z1_i,
-                                    nx as usize,
-                                    ny as usize,
-                                    z2 as usize,
-                                )
-                                && direct_slope_ok(ix, iy, z1_i, dx, dy, z2 as usize, &self.cand_any_cols)
-                            {
-                                // A stair riser from z1 up to z2 never exceeds riser_tol_cells above z1.
-                                let local_rise =
-                                    z2.saturating_sub(bot2.max(z1.saturating_sub(1))) as usize;
-                                if dz <= 1 || local_rise <= riser_tol_cells {
-                                    direct_connected = true;
-                                    if st == 0 {
-                                        self.cand_reached[nc] =
-                                            (self.cand_reached[nc] & !CAND_STATE_MASK) | 1;
-                                        self.bfs_queue.push((nx as u16, ny as u16, nc as u32));
-                                    }
+                        let z2 = self.cand_z[nc];
+                        let bot2 = self.cand_bot[nc];
+                        let dz = z2 as isize - z1_isize;
+                        if dz.unsigned_abs() <= step_search_cells
+                            && metric_step_ok(
+                                ux as usize,
+                                uy as usize,
+                                z1_i,
+                                nx as usize,
+                                ny as usize,
+                                z2 as usize,
+                            )
+                            && direct_slope_ok(ix, iy, z1_i, dx, dy, z2 as usize, &self.cand_any_cols)
+                        {
+                            // A stair riser from z1 up to z2 never exceeds riser_tol_cells above z1.
+                            let local_rise =
+                                z2.saturating_sub(bot2.max(z1.saturating_sub(1))) as usize;
+                            if dz <= 1 || local_rise <= riser_tol_cells {
+                                direct_connected = true;
+                                if st == 0 {
+                                    self.cand_reached[nc] =
+                                        (self.cand_reached[nc] & !CAND_STATE_MASK) | 1;
+                                    self.bfs_queue.push((nx as u16, ny as u16, nc as u32));
                                 }
                             }
                         }
@@ -1660,90 +1700,86 @@ impl LocalSurfaceClassifier {
                     let mut bridged_up_or_flat = false;
                     let mut min_bridged_z: Option<usize> = None;
                     let mut bridge_top_z = z1_i;
-                    let mut bridge_bot_z = z1_i;
                     let mut t_cur = self.col_head[t_col];
                     while t_cur >= 0 {
                         let nc = t_cur as usize;
                         let st = self.cand_reached[nc] & CAND_STATE_MASK;
-                        if st != 2 {
-                            let z2 = self.cand_z[nc];
-                            let bot2 = self.cand_bot[nc];
-                            let dz = z2 as isize - z1_isize;
-                            let z2_i = z2 as usize;
-                            // Never bridge across an already-rejected wall/box rim at target height.
-                            if (cum_rej_cols & z_mask(z2_i.saturating_sub(1), z2_i + 1, sz)) != 0 {
-                                t_cur = self.cand_next[nc];
-                                continue;
+                        let z2 = self.cand_z[nc];
+                        let bot2 = self.cand_bot[nc];
+                        let dz = z2 as isize - z1_isize;
+                        let z2_i = z2 as usize;
+                        // Never bridge across an already-rejected wall/box rim at target height.
+                        if (cum_rej_cols & z_mask(z2_i.saturating_sub(1), z2_i + 1, sz)) != 0 {
+                            t_cur = self.cand_next[nc];
+                            continue;
+                        }
+                        let below_tread_mask = if z2_i >= 2 {
+                            z_mask(z2_i.saturating_sub(4), z2_i - 2, sz)
+                        } else {
+                            0
+                        };
+                        let slab_over_air = u_has_under_air
+                            || (below_tread_mask != 0 && (t_kf & below_tread_mask) != 0);
+                        let flat_air_ok =
+                            !plane_pierced && (slab_over_air || !flat_up_sub_air_blocked);
+                        let flat_speckle =
+                            flat_hr_ok && flat_air_ok && k_flat_ok && dz.abs() <= 1;
+                        let uphill_hr_ok =
+                            (cum_meas_m & z_mask(z2_i + 1, z2_i + headroom_cells, sz)) == 0;
+                        // Never veto uphill tread bridging on `kf_cols` at `z2_i` (rays hitting
+                        // the higher riser naturally cross open air at `z2_i` above the lower tread);
+                        // enforce headroom, clean slope (`k_max_dz`), and exact metric step height.
+                        let uphill_air_ok = slab_over_air || !flat_up_sub_air_blocked;
+                        let uphill_riser = uphill_hr_ok
+                            && uphill_air_ok
+                            && dz > 0
+                            && (dz as usize) <= k_max_dz
+                            && metric_step_ok(
+                                ux as usize,
+                                uy as usize,
+                                z1_i,
+                                tx as usize,
+                                ty as usize,
+                                z2_i,
+                            )
+                            && (z2.saturating_sub(bot2.max(z1.saturating_sub(1))) as usize)
+                                <= riser_tol_cells;
+                        let downhill_below_z2_mask = if z2_i >= 1 {
+                            z_mask(z2_i.saturating_sub(4), z2_i - 1, sz)
+                        } else {
+                            0
+                        };
+                        // Symmetric with uphill_riser: on floating/switchback flights
+                        // (`slab_over_air`), rays down to the lower tread naturally graze `z2_i`
+                        // through open air; enforce headroom, `k_max_dz`, and `metric_step_ok`.
+                        let downhill_air_below = !slab_over_air
+                            && downhill_below_z2_mask != 0
+                            && (cum_kf_cols & downhill_below_z2_mask) != 0;
+                        let downhill_riser = flat_hr_ok
+                            && !downhill_air_below
+                            && dz < 0
+                            && ((-dz) as usize) <= k_max_dz
+                            && metric_step_ok(
+                                ux as usize,
+                                uy as usize,
+                                z1_i,
+                                tx as usize,
+                                ty as usize,
+                                z2_i,
+                            );
+                        if flat_speckle || uphill_riser || downhill_riser {
+                            bridged = true;
+                            if dz >= 0 {
+                                bridged_up_or_flat = true;
+                                bridge_top_z = bridge_top_z.max(z2_i);
+                            } else {
+                                min_bridged_z =
+                                    Some(min_bridged_z.map_or(z2_i, |p| p.min(z2_i)));
                             }
-                            let below_tread_mask = if z2_i >= 2 {
-                                z_mask(z2_i.saturating_sub(4), z2_i - 2, sz)
-                            } else {
-                                0
-                            };
-                            let slab_over_air = u_has_under_air
-                                || (below_tread_mask != 0 && (t_kf & below_tread_mask) != 0);
-                            let flat_air_ok =
-                                !plane_pierced && (slab_over_air || !flat_up_sub_air_blocked);
-                            let flat_speckle =
-                                flat_hr_ok && flat_air_ok && k_flat_ok && dz.abs() <= 1;
-                            let uphill_hr_ok =
-                                (cum_meas_m & z_mask(z2_i + 1, z2_i + headroom_cells, sz)) == 0;
-                            // Never veto uphill tread bridging on `kf_cols` at `z2_i` (rays hitting
-                            // the higher riser naturally cross open air at `z2_i` above the lower tread);
-                            // enforce headroom, clean slope (`k_max_dz`), and exact metric step height.
-                            let uphill_air_ok = slab_over_air || !flat_up_sub_air_blocked;
-                            let uphill_riser = uphill_hr_ok
-                                && uphill_air_ok
-                                && dz > 0
-                                && (dz as usize) <= k_max_dz
-                                && metric_step_ok(
-                                    ux as usize,
-                                    uy as usize,
-                                    z1_i,
-                                    tx as usize,
-                                    ty as usize,
-                                    z2_i,
-                                )
-                                && (z2.saturating_sub(bot2.max(z1.saturating_sub(1))) as usize)
-                                    <= riser_tol_cells;
-                            let downhill_below_z2_mask = if z2_i >= 1 {
-                                z_mask(z2_i.saturating_sub(4), z2_i - 1, sz)
-                            } else {
-                                0
-                            };
-                            // Symmetric with uphill_riser: on floating/switchback flights
-                            // (`slab_over_air`), rays down to the lower tread naturally graze `z2_i`
-                            // through open air; enforce headroom, `k_max_dz`, and `metric_step_ok`.
-                            let downhill_air_below = !slab_over_air
-                                && downhill_below_z2_mask != 0
-                                && (cum_kf_cols & downhill_below_z2_mask) != 0;
-                            let downhill_riser = flat_hr_ok
-                                && !downhill_air_below
-                                && dz < 0
-                                && ((-dz) as usize) <= k_max_dz
-                                && metric_step_ok(
-                                    ux as usize,
-                                    uy as usize,
-                                    z1_i,
-                                    tx as usize,
-                                    ty as usize,
-                                    z2_i,
-                                );
-                            if flat_speckle || uphill_riser || downhill_riser {
-                                bridged = true;
-                                if dz >= 0 {
-                                    bridged_up_or_flat = true;
-                                    bridge_top_z = bridge_top_z.max(z2_i);
-                                } else {
-                                    min_bridged_z =
-                                        Some(min_bridged_z.map_or(z2_i, |p| p.min(z2_i)));
-                                    bridge_bot_z = bridge_bot_z.min(z2_i);
-                                }
-                                if st == 0 {
-                                    self.cand_reached[nc] =
-                                        (self.cand_reached[nc] & !CAND_STATE_MASK) | 1;
-                                    self.bfs_queue.push((tx as u16, ty as u16, nc as u32));
-                                }
+                            if st == 0 {
+                                self.cand_reached[nc] =
+                                    (self.cand_reached[nc] & !CAND_STATE_MASK) | 1;
+                                self.bfs_queue.push((tx as u16, ty as u16, nc as u32));
                             }
                         }
                         t_cur = self.cand_next[nc];
@@ -1755,11 +1791,10 @@ impl LocalSurfaceClassifier {
                             min_bridged_z.unwrap_or(z1_i)
                         };
                         let sup_top = bridge_top_z.max(fill_z) as u16;
-                        let sup_bot = bridge_bot_z.min(fill_z) as u16;
                         for m in 1..k_i {
                             let fx = (ix + dx * m) as usize;
                             let fy = (iy + dy * m) as usize;
-                            self.record_support(fy * sx + fx, fill_z, sup_top, sup_bot);
+                            self.record_support(fy * sx + fx, fill_z, sup_top);
                         }
                         break;
                     }
@@ -2201,7 +2236,7 @@ impl LocalSurfaceClassifier {
             }
             for i in 0..self.pinholes.len() {
                 let (col, z_fill) = self.pinholes[i];
-                self.record_support(col, z_fill as usize, z_fill, z_fill);
+                self.record_support(col, z_fill as usize, z_fill);
             }
         }
 
@@ -2288,13 +2323,12 @@ impl LocalSurfaceClassifier {
     }
 
     #[inline(always)]
-    fn record_support(&mut self, col: usize, bit_z: usize, top_z: u16, bot_z: u16) {
+    fn record_support(&mut self, col: usize, bit_z: usize, top_z: u16) {
         self.sup_cols[col] |= 1u128 << bit_z;
         let s_idx = self.sup_z.len();
         let s_next = self.col_sup_head[col];
         self.col_sup_head[col] = s_idx as i32;
         self.sup_z.push(top_z);
-        self.sup_bot.push(bot_z);
         self.sup_next.push(s_next);
     }
 }

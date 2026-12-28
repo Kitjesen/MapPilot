@@ -44,30 +44,22 @@ Push-Location $Root
 try {
     $env:CARGO_TARGET_DIR = $CargoTargetDir
 
-    $LldLink = Get-Command "lld-link.exe" -ErrorAction SilentlyContinue
-    if ($LldLink -and -not $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER) {
-        $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = "lld-link.exe"
+    $RustEnvScript = Join-Path $PSScriptRoot "rust_env.ps1"
+    if (Test-Path -LiteralPath $RustEnvScript -PathType Leaf) {
+        . $RustEnvScript
     }
 
-    $BinBuildArgs = @(
+    $BuildArgs = @(
         "build",
         "-p", "lingtu_nav_rt",
-        "--bins"
-    ) + $CargoProfileArgs
-    & $CargoCommand.Source @BinBuildArgs
-    if ($LASTEXITCODE -ne 0) {
-        throw "cargo build (nav_rt bins) failed with exit code $LASTEXITCODE"
-    }
-
-    $LibBuildArgs = @(
-        "build",
         "-p", "lingtu_nav_client",
         "-p", "lingtu_inspection_core_rs",
+        "--bins",
         "--lib"
     ) + $CargoProfileArgs
-    & $CargoCommand.Source @LibBuildArgs
+    & $CargoCommand.Source @BuildArgs
     if ($LASTEXITCODE -ne 0) {
-        throw "cargo build (cdylibs) failed with exit code $LASTEXITCODE"
+        throw "cargo build (nav_rt bins + cdylibs) failed with exit code $LASTEXITCODE"
     }
 
     $OutDir = Join-Path $CargoTargetDir $CargoOutSubdir

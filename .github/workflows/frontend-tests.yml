@@ -48,6 +48,8 @@ jobs:
         working-directory: ${{ matrix.directory }}
       - run: npm run build
         working-directory: ${{ matrix.directory }}
+        env:
+          LINGTU_RELEASE_COMPRESS: '1'
       - name: Preserve the independently deployable Web build
         if: matrix.directory == 'web'
         uses: actions/upload-artifact@v4

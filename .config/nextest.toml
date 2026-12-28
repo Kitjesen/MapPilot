@@ -1,0 +1,10 @@
+[profile.default]
+# Run across all logical cores and surface/abort hung DDS/SHM tests cleanly.
+test-threads = "num-cpus"
+slow-timeout = { period = "20s", terminate-after = 6 }
+status-level = "pass"
+final-status-level = "flaky"
+
+[profile.ci]
+fail-fast = false
+slow-timeout = { period = "30s", terminate-after = 6 }

@@ -93,58 +93,6 @@ pub struct ScanBitmaps<'a> {
     pub measured: &'a [u8],
 }
 
-#[derive(Clone, Copy)]
-pub struct FlatOccPlane<'a> {
-    inflated: &'a [u8],
-    z_plane_off: usize,
-    sx: usize,
-    sy: usize,
-    origin_x: f32,
-    origin_y: f32,
-    inv_res: f32,
-    min_gx: f32,
-    max_gx: f32,
-    min_gy: f32,
-    max_gy: f32,
-}
-
-impl<'a> FlatOccPlane<'a> {
-    #[inline(always)]
-    pub fn twin_cylinder_local(&self, rx: f32, ry: f32, ox: f32, oy: f32) -> i32 {
-        let fx = self.origin_x + (rx + ox) * self.inv_res;
-        let fy = self.origin_y + (ry + oy) * self.inv_res;
-        if !(fx >= self.min_gx && fx <= self.max_gx && fy >= self.min_gy && fy <= self.max_gy) {
-            return -1;
-        }
-        let ix = fx as usize;
-        let iy = fy as usize;
-        if ix >= self.sx || iy >= self.sy {
-            return -1;
-        }
-        let lin = self.z_plane_off + iy * self.sx + ix;
-        if (self.inflated[lin >> 3] & (1u8 << (lin & 7))) != 0 {
-            return 1;
-        }
-
-        let bx = self.origin_x + (rx - ox) * self.inv_res;
-        let by = self.origin_y + (ry - oy) * self.inv_res;
-        if !(bx >= self.min_gx && bx <= self.max_gx && by >= self.min_gy && by <= self.max_gy) {
-            return -1;
-        }
-        let rix = bx as usize;
-        let riy = by as usize;
-        if rix >= self.sx || riy >= self.sy {
-            return -1;
-        }
-        let rlin = self.z_plane_off + riy * self.sx + rix;
-        if (self.inflated[rlin >> 3] & (1u8 << (rlin & 7))) != 0 {
-            1
-        } else {
-            0
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BodyProfile3d {
     pub support_height_m: f64,
@@ -1259,9 +1207,22 @@ impl<'a> ScanGridView<'a> {
         sp: SupportPose3d,
         ref_base_z: f64,
     ) -> bool {
-        if (sp.base_z - ref_base_z).abs() >= 0.08
-            || sp.pitch.abs() >= 0.14
-            || sp.roll.abs() >= 0.14
+        let res = self.grid.effective_resolution();
+        let tr = self
+            .grid
+            .body_profile
+            .map_or(0.20, |p| p.track_half_m.max(0.10));
+        let (z_thr, ang_thr) = if res > 0.055 {
+            (
+                (res + 0.02).max(0.08),
+                ((res / (2.0 * tr)).atan() + 0.02).clamp(0.14, 0.24),
+            )
+        } else {
+            (0.08, 0.14)
+        };
+        if (sp.base_z - ref_base_z).abs() >= z_thr
+            || sp.pitch.abs() >= ang_thr
+            || sp.roll.abs() >= ang_thr
         {
             return true;
         }
@@ -1325,9 +1286,22 @@ impl<'a> ScanGridView<'a> {
         sp: SupportPose3d,
         ref_base_z: f64,
     ) -> bool {
-        if (sp.base_z - ref_base_z).abs() >= 0.08
-            || sp.pitch.abs() >= 0.14
-            || sp.roll.abs() >= 0.14
+        let res = self.grid.effective_resolution();
+        let tr = self
+            .grid
+            .body_profile
+            .map_or(0.20, |p| p.track_half_m.max(0.10));
+        let (z_thr, ang_thr) = if res > 0.055 {
+            (
+                (res + 0.02).max(0.08),
+                ((res / (2.0 * tr)).atan() + 0.02).clamp(0.14, 0.24),
+            )
+        } else {
+            (0.08, 0.14)
+        };
+        if (sp.base_z - ref_base_z).abs() >= z_thr
+            || sp.pitch.abs() >= ang_thr
+            || sp.roll.abs() >= ang_thr
         {
             return true;
         }
@@ -1374,25 +1348,6 @@ impl<'a> ScanGridView<'a> {
             pose_pitch,
             support_height_m,
         )
-    }
-
-    #[inline]
-    pub fn flat_occ_plane(&self, start_pos: [f64; 3]) -> Option<FlatOccPlane<'a>> {
-        let z_plane_off = self.grid.flat_occ_z_plane(self.bits, start_pos[2])?;
-        let inv = self.grid.inv_resolution;
-        Some(FlatOccPlane {
-            inflated: self.bits.inflated,
-            z_plane_off,
-            sx: self.grid.size_x as usize,
-            sy: self.grid.size_y as usize,
-            origin_x: ((start_pos[0] - self.grid.axis_origin[0]) * inv) as f32,
-            origin_y: ((start_pos[1] - self.grid.axis_origin[1]) * inv) as f32,
-            inv_res: inv as f32,
-            min_gx: ((self.grid.aabb_min_eps[0] - self.grid.axis_origin[0]) * inv) as f32,
-            max_gx: ((self.grid.aabb_max_eps[0] - self.grid.axis_origin[0]) * inv) as f32,
-            min_gy: ((self.grid.aabb_min_eps[1] - self.grid.axis_origin[1]) * inv) as f32,
-            max_gy: ((self.grid.aabb_max_eps[1] - self.grid.axis_origin[1]) * inv) as f32,
-        })
     }
 
     #[inline]
@@ -2051,6 +2006,11 @@ impl<'a> ScanGridView<'a> {
             || expected_floor_z < self.grid.aabb_min[2]
             || expected_floor_z > self.grid.aabb_max[2]
         {
+            return false;
+        }
+        // Solid floor at the current level means the robot stands on an upper floor or
+        // landing rather than mid-air over a lower drop-off.
+        if self.has_ground_support(pos, support_height_m) {
             return false;
         }
         let ix0 = self.grid.axes[0].index(gp[0] - 0.15).max(0);
@@ -3016,23 +2976,33 @@ impl<'a> ScanGridView<'a> {
                 && g.gfp_identity
                 && g.check_obstacle
                 && g.no_go_boxes.is_empty()
-                && sp == 0.0
-                && cp == 1.0
-                && sr == 0.0
-                && cr == 1.0
+                && cp >= 0.0
+                && cr >= 0.0
+                && cy.is_finite()
+                && sy.is_finite()
+                && sp.is_finite()
+                && cp.is_finite()
+                && sr.is_finite()
+                && cr.is_finite()
                 && base_pos[2].is_finite()
                 && cache.is_valid_for(g)
                 && cache.obs_block4_z.len() == cache.bx * cache.by
                 && self.has_surface_layers()
             {
-                let ax = d.union_hl * cy.abs() + d.union_hw * sy.abs();
-                let ay = d.union_hl * sy.abs() + d.union_hw * cy.abs();
+                let z_max_abs = d.union_z_min.abs().max(d.union_z_max.abs());
+                let ax = d.union_hl * (cp * cy).abs()
+                    + d.union_hw * (-sp * sr * cy - cr * sy).abs()
+                    + z_max_abs * (-sp * cr * cy + sr * sy).abs();
+                let ay = d.union_hl * (cp * sy).abs()
+                    + d.union_hw * (-sp * sr * sy + cr * cy).abs()
+                    + z_max_abs * (-sp * cr * sy - sr * cy).abs();
+                let pad_z = d.union_hl * sp.abs() + d.union_hw * (cp * sr).abs();
                 let x_lo = base_pos[0] - ax;
                 let x_hi = base_pos[0] + ax;
                 let y_lo = base_pos[1] - ay;
                 let y_hi = base_pos[1] + ay;
-                let z_lo = base_pos[2] + d.union_z_min;
-                let z_hi = base_pos[2] + d.union_z_max;
+                let z_lo = base_pos[2] + d.union_z_min - pad_z;
+                let z_hi = base_pos[2] + d.union_z_max + pad_z;
                 if x_lo >= g.aabb_min[0]
                     && x_hi <= g.aabb_max[0]
                     && y_lo >= g.aabb_min[1]
@@ -4337,7 +4307,13 @@ impl<'a> ScanGridView<'a> {
             let ux = dx / dist;
             let uy = dy / dist;
             let lat_pad = self.grid.resolution.max(0.05);
-            for d in [dist + 0.12, (dist + 0.30).max(0.45), (dist + 0.50).max(0.65)] {
+            for d in [
+                dist + 0.12,
+                dist + 0.24,
+                (dist + 0.36).max(0.45),
+                (dist + 0.48).max(0.56),
+                (dist + 0.60).max(0.65),
+            ] {
                 let fx = pos[0] + d * ux;
                 let fy = pos[1] + d * uy;
                 let left = [fx - tr * sy, fy + tr * cy, cur_z];
@@ -5149,9 +5125,7 @@ pub struct ScanGrid {
     size_z: i32,
     cell_count: usize,
     resolution: f64,
-    inv_resolution: f64,
     axes: [GridAxis; 3],
-    axis_origin: [f64; 3],
     aabb_min: [f64; 3],
     aabb_max: [f64; 3],
     aabb_min_eps: [f64; 3],
@@ -5209,7 +5183,6 @@ impl ScanGrid {
             GridAxis::new(cfg.aabb_min[1], safe_res),
             GridAxis::new(cfg.aabb_min[2], safe_res),
         ];
-        let inv_resolution = 1.0 / safe_res;
         let axis_origin = [
             (axes[0].base as f64 + axes[0].phase) * safe_res,
             (axes[1].base as f64 + axes[1].phase) * safe_res,
@@ -5248,9 +5221,7 @@ impl ScanGrid {
             size_z: cfg.size_z,
             cell_count,
             resolution: cfg.resolution,
-            inv_resolution,
             axes,
-            axis_origin,
             aabb_min: cfg.aabb_min,
             aabb_max: cfg.aabb_max,
             aabb_min_eps,
@@ -14258,6 +14229,54 @@ mod tests {
                 SupportQuery::Supported(_)
             ),
             "35 deg elevated stair over sub-stair air must stay Supported (cache)"
+        );
+    }
+
+    // Dense bridge probes detect a narrow observed floor strip beyond a near-torso shadow
+    // while still vetoing an actual unobserved drop with no floor beyond the target.
+    #[test]
+    fn escape_bridge_dense_floor_strip() {
+        let (sx, sy, sz, res) = (80usize, 48usize, 32usize, 0.05_f64);
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut cfg = make_cfg(sx as i32, sy as i32, sz as i32, res);
+        cfg.aabb_min = [-2.0, -1.2, 0.0];
+        cfg.aabb_max = [2.0, 1.2, 1.6];
+        let profile = BodyProfile3d {
+            support_height_m: 0.35,
+            wheelbase_half_m: 0.25,
+            track_half_m: 0.14,
+            max_step_height_m: 0.25,
+            ..BodyProfile3d::default()
+        };
+        let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new()).with_body_profile(profile);
+        let inf = vec![0u8; bytes];
+        let obs = vec![0u8; bytes];
+        let kf = vec![0u8; bytes];
+        let mut meas = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let iz_f = 2usize; // z = 0.125
+        // Floor under front wheels at x in [0.15, 0.35] so start_has_floor is true,
+        // and a narrow observed floor strip at x = -0.725 (caught by d = dist + 0.36 = 0.71,
+        // missed by the previous sparse probes at 0.47, 0.65, 0.85).
+        for iy in 6..42 {
+            for ix in 4..76 {
+                let x = cfg.aabb_min[0] + (ix as f64 + 0.5) * res;
+                if (0.15..=0.35).contains(&x) || (-0.75..=-0.70).contains(&x) {
+                    set_bit(&mut meas, sx, sy, ix, iy, iz_f);
+                    set_bit(&mut sup, sx, sy, ix, iy, iz_f);
+                }
+            }
+        }
+        let bits = ScanBitmaps { inflated: &inf, measured: &meas };
+        let view = grid.view(bits).with_surface_layers(&sup, &obs, &kf);
+        let pos = [0.0, 0.0, 0.125 + profile.support_height_m];
+        assert!(
+            view.escape_clear_supported(pos, 0.0, [-0.35, 0.0, pos[2]], profile.support_height_m),
+            "dense bridge probe must detect observed floor strip at x=-0.725"
+        );
+        assert!(
+            !view.escape_clear_supported(pos, 0.0, [0.35, 0.0, pos[2]], profile.support_height_m),
+            "true unobserved drop with no floor beyond +0.35 must stay vetoed"
         );
     }
 }

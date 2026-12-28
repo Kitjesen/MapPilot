@@ -47,6 +47,7 @@ jobs:
       CARGO_BUILD_JOBS: '4'
       LINGTU_SLAM_BUILD_TESTS: 'ON'
       LINGTU_SLAM_BUILD_DDS_RUNTIME: 'ON'
+      RUSTFLAGS: '-C link-arg=-fuse-ld=lld'
 
     steps:
       - name: Checkout
@@ -57,6 +58,16 @@ jobs:
 
       - name: Configure stable Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Install lld linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lld
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: slam-aarch64
 
       - name: Verify native aarch64 runner
         run: |

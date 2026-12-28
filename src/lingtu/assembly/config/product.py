@@ -452,10 +452,13 @@ def resolve_product_host_runtime(
     )
 
 
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
 def _model_config(root: Path, backend: str) -> dict[str, Any]:
     path = root / "models.yaml"
     try:
-        models = yaml.safe_load(path.read_text(encoding="utf-8"))
+        models = yaml.load(path.read_text(encoding="utf-8"), Loader=_YAML_LOADER)
     except (OSError, yaml.YAMLError) as exc:
         raise ValueError(f"Cannot read model settings from {path}") from exc
     if not isinstance(models, Mapping) or backend not in models:
@@ -561,7 +564,7 @@ def _load_robot_model(
     path = models.get(requested)
     if path is None:
         raise ValueError(f"unknown Robot {requested!r}")
-    payload = yaml.safe_load(path.read_text(encoding="utf-8"))
+    payload = yaml.load(path.read_text(encoding="utf-8"), Loader=_YAML_LOADER)
     if not isinstance(payload, Mapping):
         raise TypeError(f"Robot model must be a mapping: {path}")
     return requested, path.parent, payload

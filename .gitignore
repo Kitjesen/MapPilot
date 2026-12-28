@@ -122,6 +122,8 @@ src/nav/services/plan/**/CMakeFiles/
 *.onnx
 *.engine
 *.bin
+!sim/packages/worlds/daxuerd_forma/1.0.0/generated/heightfield_f32.bin
+!sim/packages/worlds/disaster_urban_earthquake_fire_l3/1.0.0/generated/heightfield_f32.bin
 !sim/packages/worlds/factory_park_hf/generated/heightfield_f32.bin
 !sim/packages/controllers/doso/thunder_v4/locomotion/policy/policy_1119.onnx
 !sim/packages/controllers/doso/thunder_v4/locomotion/policy/policy_4998.onnx

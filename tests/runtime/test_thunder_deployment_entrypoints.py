@@ -384,12 +384,18 @@ def test_slam_runtime_uses_persisted_track_seed_before_fallback_seed() -> None:
     assert "save_track_seed(" in text
     assert "track_against_map_initial_pose" in text
     assert "let mut tracking = MapTrackingState::new(" in text
-    track_request = text.split('"track_against_map" => {', 1)[1].split(
-        '"clear_map" => {', 1
+    track_request = text.split('if action == "track_against_map" {', 1)[1].split(
+        'if action != "load_map"', 1
     )[0]
-    assert "tracking.reset_for_track_request(" in track_request
-    assert "&req.map_path," in track_request
-    assert ".has_initial_pose" in track_request
+    assert "finish_loaded_map(" in track_request
+    finish_track = (
+        text.split("let finish_loaded_map =", 1)[1]
+        .split('"track_against_map" => {', 1)[1]
+        .split("_ => {", 1)[0]
+    )
+    assert "tracking.reset_for_track_request(" in finish_track
+    assert "&req.map_path," in finish_track
+    assert ".has_initial_pose" in finish_track
     assert "load_track_seed(seed_file, target_map)" in text
     assert "target_map == self.path && self.seed.is_some()" in text
 
@@ -568,12 +574,17 @@ def test_thunder_traversability_dds_service_runs_cpp_runtime() -> None:
     assert "publish_hz: 10.0," in source
     assert "tick_hz: 40.0," in source
     assert "RollingExplorationMap::new(" in source
+    assert ".with_terrain_thresholds(" in source
+    assert "rolling_exp.update(&xyz, sensor_origin, floor_z, stamp_ns)" in source
     assert 'name = "lingtu_traversability_dds"' in cargo
     assert 'path = "src/bin/lingtu_traversability_dds.rs"' in cargo
     assert "lingtu_nav_core" in cargo
     assert "lingtu_map_core_rs" in cargo
     assert "lingtu_zenoh_bus" in cargo
     assert "topics::TRAVERSABILITY.wire_key" in source
+    assert "topics::EXPLORATION_GRID.wire_key" in source
+    assert "topics::EXPLORATION_SNAPSHOT.wire_key" in source
+    assert "topics::EXPLORATION_EXECUTION_SNAPSHOT.wire_key" in source
     assert "topics::MAP_CLEARING.wire_key" in source
     assert "topics::CLOUD_CLEARING.wire_key" in source
     assert "use lingtu_zenoh_bus::BusSession;" in source
@@ -581,7 +592,11 @@ def test_thunder_traversability_dds_service_runs_cpp_runtime() -> None:
     assert "RigidTransform::from_odometry(&odom)" in source
     assert "TransformBuffer::new(" in source
     assert "map_body_buf.sample(c_stamp, cfg.cloud_pose_max_gap_s)" in source
-    assert "rolling_exp.update(&xyz, sensor_origin, floor_z, stamp_ns)" in source
+    assert "terrain_soft_height_m: 0.14," in source
+    assert "terrain_hard_height_m: 0.25," in source
+    assert "terrain_soft_slope_deg: 20.0," in source
+    assert "terrain_hard_slope_deg: 35.0," in source
+    assert "re.clear();" in source
     assert 'topic: "/nav/map_clearing",\n    wire_key: "rt/nav/map_clearing"' in topics
     assert 'topic: "/nav/cloud_clearing",\n    wire_key: "rt/nav/cloud_clearing"' in topics
     assert "struct Bool" in idl
@@ -1189,7 +1204,7 @@ def test_native_nav_endpoint_uses_shared_dds_qos_catalog() -> None:
     assert "lingtu_zenoh_bus" in cargo
     assert "lingtu_nav_core" in cargo
     assert "lingtu_mls_core" in cargo
-    assert (ROOT / "src/kernels/nav/nav_rt/tests/navd_e2e.rs").is_file()
+    assert (ROOT / "src/kernels/nav/nav_rt/tests/integration/navd_e2e.rs").is_file()
 
 
 def test_native_motion_publishers_use_canonical_body_frame() -> None:

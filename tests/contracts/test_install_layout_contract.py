@@ -204,27 +204,9 @@ def test_gateway_rust_opt_in_and_release_staging_contract() -> None:
 
 
 def _bash_path(path: Path) -> str:
-    if os.name != "nt":
-        return str(path)
-    quoted = shlex.quote(str(path))
-    script = (
-        f"if command -v wslpath >/dev/null 2>&1; then wslpath -a {quoted}; "
-        f"elif command -v cygpath >/dev/null 2>&1; then cygpath -u {quoted}; "
-        "else exit 127; fi"
-    )
-    res = subprocess.run(
-        ["bash", "-lc", script],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-    if res.returncode == 127:
-        pytest.skip("bash with wslpath or cygpath is required")
-    res.check_returncode()
-    return res.stdout.strip()
+    from tests._bash_paths import to_bash_path
+
+    return to_bash_path(path)
 
 
 # Verify lt-agent unit, catalog entry, installer wiring, pure LF, and POSIX ExecStart rules.
@@ -333,7 +315,7 @@ def test_gateway_rust_launcher_wiring(tmp_path: Path) -> None:
         exports = " ".join(f"{k}={shlex.quote(v)}" for k, v in base.items())
         cmd = f"chmod +x {shlex.quote(stub_sh)} && env -i PATH=/usr/bin:/bin {exports} bash {shlex.quote(launcher_sh)}"
         res = subprocess.run(
-            ["bash", "-lc", cmd],
+            ["bash", "-c", cmd],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -397,7 +379,7 @@ def test_agent_sidecar_launcher(tmp_path: Path) -> None:
         exports = " ".join(f"{k}={shlex.quote(v)}" for k, v in env_map.items())
         cmd = f"chmod +x {shlex.quote(stub_sh)} && env -i PATH=/usr/bin:/bin {exports} bash {shlex.quote(launcher_sh)}"
         return subprocess.run(
-            ["bash", "-lc", cmd],
+            ["bash", "-c", cmd],
             capture_output=True,
             text=True,
             encoding="utf-8",

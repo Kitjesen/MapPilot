@@ -49,6 +49,8 @@ on:
 jobs:
   test:
     runs-on: ubuntu-22.04
+    env:
+      RUSTFLAGS: '-C link-arg=-fuse-ld=lld'
     steps:
       - uses: actions/checkout@v7
         with:
@@ -57,12 +59,24 @@ jobs:
 
       - name: Configure stable Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Install lld linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lld
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: nav-core-tests
 
       - name: Test Rust navigation and exploration crates
         run: cargo test -p lingtu_nav_rt -p lingtu_nav_geom -p lingtu_nav_local -p lingtu_nav_ctrl -p lingtu_nav_core -p lingtu_inspection_core_rs -p lingtu_explore_core_rs -p lingtu_nav_client -p lingtu_maps_rt -p lingtu_map_io -p lingtu_map_dufo -p lingtu_map_occ -p lingtu_map_core_rs
 
   global:
     runs-on: ubuntu-22.04
+    env:
+      RUSTFLAGS: '-C link-arg=-fuse-ld=lld'
     steps:
       - uses: actions/checkout@v7
         with:
@@ -72,10 +86,15 @@ jobs:
       - name: Configure stable Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install Python YAML dependency
+      - name: Install lld and Python YAML dependency
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends python3-yaml
+          sudo apt-get install -y --no-install-recommends lld python3-yaml
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: nav-global
 
       - name: Test Rust MLS
         run: cargo test -p lingtu_mls_core

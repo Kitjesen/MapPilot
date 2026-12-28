@@ -15,6 +15,7 @@ from lingtu.assembly.config.camera import camera_environment
 from lingtu.real.service_catalog import service_spec
 from lingtu.real.systemd import _ServiceInspector
 from runtime.config import CameraConfig
+from tests._bash_paths import to_bash_path
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -24,27 +25,7 @@ def _read(relative: str) -> str:
 
 
 def _bash_path(path: Path) -> str:
-    if os.name != "nt":
-        return str(path)
-    quoted = shlex.quote(str(path))
-    script = (
-        f"if command -v cygpath >/dev/null 2>&1; then cygpath -u {quoted}; "
-        f"elif command -v wslpath >/dev/null 2>&1; then wslpath -a {quoted}; "
-        "else exit 127; fi"
-    )
-    result = subprocess.run(
-        ["bash", "-lc", script],
-        check=False,
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    if result.returncode == 127:
-        pytest.skip("bash with cygpath or wslpath is required")
-    result.check_returncode()
-    return result.stdout.strip()
+    return to_bash_path(path)
 
 
 class _Systemd:
@@ -133,7 +114,7 @@ def test_video_launcher_fails_clearly_without_target_runtime(tmp_path: Path) -> 
     )
 
     result = subprocess.run(
-        ["bash", "-lc", command],
+        ["bash", "-c", command],
         check=False,
         cwd=ROOT,
         capture_output=True,
@@ -166,7 +147,7 @@ def test_video_launcher_defaults_encoder_to_auto(tmp_path: Path) -> None:
     )
 
     result = subprocess.run(
-        ["bash", "-lc", command],
+        ["bash", "-c", command],
         check=False,
         cwd=ROOT,
         capture_output=True,
@@ -218,7 +199,7 @@ def test_yaml_settings_reach_native_launcher_arguments(tmp_path: Path, video: bo
         + f" bash {shlex.quote(launcher)}"
     )
     result = subprocess.run(
-        ["bash", "-lc", command], cwd=ROOT, capture_output=True, text=True,
+        ["bash", "-c", command], cwd=ROOT, capture_output=True, text=True,
         encoding="utf-8", errors="replace", check=False,
     )
 

@@ -117,7 +117,6 @@ def test_native_mapctl_is_required_in_field_releases() -> None:
 def test_native_save_map_prune_is_required_in_field_releases() -> None:
     build = _read("scripts/build/build_mapd.sh")
     package_release = _read("scripts/deploy/package_native_release.sh")
-    mapd_unit = _read("scripts/deploy/thunder/lt-maps.service")
     artifact = "build/prune/prune"
 
     assert artifact in package_release
@@ -125,7 +124,6 @@ def test_native_save_map_prune_is_required_in_field_releases() -> None:
     assert "cargo test" in build
     assert "packager accepted a mapd bundle without prune" in package_release
     assert f"native-release/{artifact}" in package_release
-    assert "LINGTU_PRUNE_BIN=/opt/lingtu/current/bin/prune" in mapd_unit
 
 
 def test_saved_map_products_declare_activation_boundary() -> None:

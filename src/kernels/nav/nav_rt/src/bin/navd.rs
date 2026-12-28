@@ -1001,7 +1001,7 @@ impl NavdRuntime {
     ) -> lingtu_mls_core::planner::LtMlsPlannerConfig {
         let mut opts = self.cfg.octo_options;
         if requested_radius_m.is_finite() && requested_radius_m > 0.01 {
-            let max_snap = (requested_radius_m - 0.05).max(0.05);
+            let max_snap = requested_radius_m.max(0.30);
             let base_xy = if opts.terminal_goal_xy_tolerance_m > 0.0 {
                 opts.terminal_goal_xy_tolerance_m
             } else {

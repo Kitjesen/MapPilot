@@ -75,13 +75,10 @@ def test_explicit_robot_config_does_not_inherit_product_snapshot(tmp_path, monke
 @pytest.mark.skipif(shutil.which("bash") is None, reason="bash is required")
 @pytest.mark.parametrize("imu_hz", [0.0, 60.0])
 def test_field_launcher_passes_resolved_acquisition_values(tmp_path, imu_hz):
+    from tests._bash_paths import to_bash_path
+
     def shell_path(path):
-        if os.name != "nt":
-            return str(path)
-        return subprocess.check_output(
-            ["bash", "-lc", f"wslpath -a {shlex.quote(str(path))}"],
-            text=True, encoding="utf-8", errors="replace",
-        ).strip()
+        return to_bash_path(path)
 
     source = (ROOT / "scripts/deploy/thunder/run_livox_dds.sh").read_text(encoding="utf-8")
     source = source.replace("source /opt/lingtu/current/scripts/deploy/thunder/require_product_session.sh lidar", ":")
@@ -103,11 +100,12 @@ def test_field_launcher_passes_resolved_acquisition_values(tmp_path, imu_hz):
         "LINGTU_LIVOX_HOST_IP": "192.0.2.11",
         "LINGTU_LIVOX_LIDAR_IP": "192.0.2.10",
         "LINGTU_LIDAR_AUTO_DETECT": "0",
+        "LINGTU_LIDAR_DISABLE_FLAG": "/nonexistent",
     })
     command = f"chmod +x {shlex.quote(environment['LINGTU_LIVOX_BIN'])} && env "
     command += " ".join(f"{key}={shlex.quote(value)}" for key, value in environment.items())
     command += " bash " + shlex.quote(shell_path(launcher))
-    result = subprocess.run(["bash", "-lc", command], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+    result = subprocess.run(["bash", "-c", command], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
     assert result.returncode == 0, result.stderr
     args = result.stdout.splitlines()
     assert args[args.index("--publish-freq") + 1] == "12"

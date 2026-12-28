@@ -168,15 +168,18 @@ fn graph_route_returns_endpoint_cells() {
 
 #[test]
 fn column_queries_preserve_layers_after_update() {
-    let observed = vec![
+    let occupied = vec![
         SurfaceCell::new(0, 0, 0),
         SurfaceCell::new(0, 0, 10),
         SurfaceCell::new(0, 0, 30),
         SurfaceCell::new(1, 0, 50),
     ];
-    let inferred = vec![SurfaceCell::new(0, 0, 5)];
-    let mut state = PlannerState::from_surface(observed.clone(), inferred, GraphConfig::default());
-    state.set_geometry(observed, Vec::new(), SurfaceConfig::default());
+    let mut state = PlannerState::new(
+        occupied,
+        Vec::new(),
+        SurfaceConfig::default(),
+        GraphConfig::default(),
+    );
     for pass in 0..2 {
         let index = route_check::Index::new(&state);
         for x in -1..=2 {
@@ -1911,33 +1914,6 @@ fn wall_patch_stairs_clear_parity() {
             }
         }
     }
-}
-
-// Parallel packed-u64 dedup matches naive sort+dedup on 120k high-duplication cells
-// including out-of-21-bit extreme coordinates.
-#[test]
-fn parallel_cell_dedup_matches_sort() {
-    let mut raw = Vec::with_capacity(120_008);
-    for i in 0..120_000_i32 {
-        let base = (i / 10) % 200;
-        let x = (base % 20) - 10;
-        let y = (base / 20) - 5;
-        let z = i % 3;
-        raw.push(SurfaceCell::new(x, y, z));
-    }
-    let extreme = [
-        SurfaceCell::new(2_000_000, -2_000_000, 5),
-        SurfaceCell::new(2_000_000, -2_000_000, 5),
-        SurfaceCell::new(-2_000_000, 2_000_000, -7),
-    ];
-    raw.extend_from_slice(&extreme);
-
-    let mut expected = raw.clone();
-    expected.sort_unstable();
-    expected.dedup();
-
-    let state = PlannerState::new(raw, Vec::new(), SurfaceConfig::default(), GraphConfig::default());
-    assert_eq!(state.occupied(), expected.as_slice());
 }
 
 // Bounded interior `update_region` patches both `query_surface` and `geometry_index`

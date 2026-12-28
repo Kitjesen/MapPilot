@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import os
 import shutil
 import sys
@@ -15,6 +16,7 @@ from pathlib import Path
 import pytest
 
 _REPO = Path(__file__).resolve().parents[1]
+_SIM_DIR = _REPO / "tests" / "sim"
 _WINDOWS_BASETEMP_ROOT = "ltp"
 
 for _path in (_REPO, _REPO / "src"):
@@ -44,18 +46,26 @@ class _CompatEventLoopPolicy(asyncio.DefaultEventLoopPolicy):
 asyncio.set_event_loop_policy(_CompatEventLoopPolicy())
 
 
+_CREDS_SEQ = itertools.count()
+
+
+@pytest.fixture(scope="session")
+def _session_creds_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return tmp_path_factory.mktemp("lingtu_creds")
+
+
 @pytest.fixture(autouse=True)
 def _isolate_operator_model_connections(
-    tmp_path_factory: pytest.TempPathFactory,
+    _session_creds_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Keep host ~/.lingtu/model_connections.json from leaking keys/defaults into tests."""
     if "LINGTU_MODEL_CONNECTIONS_PATH" not in os.environ:
-        isolated = tmp_path_factory.mktemp("lingtu_creds") / "model_connections.json"
+        isolated = _session_creds_dir / f"t{next(_CREDS_SEQ)}" / "model_connections.json"
         monkeypatch.setenv("LINGTU_MODEL_CONNECTIONS_PATH", str(isolated))
-    from decision.llm import provider_credentials
-
-    provider_credentials._ORIGINAL_ENV.clear()
+    creds = sys.modules.get("decision.llm.provider_credentials")
+    if creds is not None:
+        creds._ORIGINAL_ENV.clear()
 
 
 @pytest.fixture
@@ -102,7 +112,11 @@ def _should_assign_windows_basetemp(
     *,
     platform: str | None = None,
 ) -> bool:
-    return (platform or sys.platform) == "win32" and getattr(config.option, "basetemp", None) is None
+    return (
+        (platform or sys.platform) == "win32"
+        and getattr(config.option, "basetemp", None) is None
+        and not hasattr(config, "workerinput")
+    )
 
 
 @pytest.hookimpl(tryfirst=True)
@@ -120,8 +134,35 @@ def pytest_configure(config: pytest.Config) -> None:
         config.option.basetemp = _make_windows_basetemp()
 
 
+def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:
+    """Skip collecting tests/sim under `not sim` and skip non-matching CI shard files."""
+    if collection_path == _SIM_DIR:
+        expr = f" {(getattr(config.option, 'markexpr', '') or '').strip().lower()} "
+        if " or " not in expr and " not sim " in expr:
+            return True
+    count = int(os.environ.get("LINGTU_TEST_SHARD_COUNT", "1"))
+    if (
+        count > 1
+        and collection_path.suffix == ".py"
+        and collection_path.name != "conftest.py"
+    ):
+        index = int(os.environ["LINGTU_TEST_SHARD_INDEX"])
+        try:
+            rel = collection_path.relative_to(config.rootpath).as_posix()
+        except ValueError:
+            return None
+        if zlib.crc32(rel.encode()) % count != index:
+            return True
+    return None
+
+
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    """Keep one CI shard: every test file lands in exactly one of N shards."""
+    """Auto-mark tests/sim/* as `sim` and apply optional CI file sharding."""
+    for item in items:
+        rel_path = item.nodeid.split("::", 1)[0].replace("\\", "/")
+        if rel_path.startswith("tests/sim/"):
+            item.add_marker(pytest.mark.sim)
+
     count = int(os.environ.get("LINGTU_TEST_SHARD_COUNT", "1"))
     if count <= 1:
         return

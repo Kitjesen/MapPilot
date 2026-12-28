@@ -929,7 +929,7 @@ impl TeleopAvoidPlanner {
         let min_disp = if dead_end_probing {
             0.58
         } else if on_stair_detour {
-            0.20
+            0.15
         } else if turn_first_detour {
             0.28
         } else if continuing {

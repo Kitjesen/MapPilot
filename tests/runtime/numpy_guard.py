@@ -13,12 +13,14 @@ NUMPY_UNSAFE_REASON = "NumPy import is unsafe in this host Python"
 
 @lru_cache(maxsize=1)
 def numpy_import_is_safe() -> bool:
+    if "numpy" in sys.modules:
+        return True
     try:
         completed = subprocess.run(
             [sys.executable, "-c", "import numpy"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            timeout=10,
+            timeout=30,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
