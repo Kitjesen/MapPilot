@@ -5126,12 +5126,19 @@ impl LocalObstacleMap {
         let mut x_spans = Vec::with_capacity(n_gx);
         for gx in gx0..=gx1 {
             let wx = (gx as f64 + 0.5) * col_res_m;
-            let lx0 =
+            let mut lx0 =
                 (((gx as f64 * col_res_m) / res).floor() as i32 - self.origin_cell[0]).max(0);
-            let lx1 = ((((gx + 1) as f64 * col_res_m) / res).floor() as i32
+            let mut lx1 = ((((gx + 1) as f64 * col_res_m) / res).floor() as i32
                 - 1
                 - self.origin_cell[0])
                 .min(sx as i32 - 1);
+            if lx0 > lx1 {
+                let lc = (wx / res).floor() as i32 - self.origin_cell[0];
+                if (0..sx as i32).contains(&lc) {
+                    lx0 = lc;
+                    lx1 = lc;
+                }
+            }
             if lx0 > lx1 {
                 x_spans.push(XSpan { wx, px_start: 0, x_first: 0, x_second: 0 });
             } else {
@@ -5168,6 +5175,7 @@ impl LocalObstacleMap {
         }
 
         const BLOCKED_OR_SKIP: u8 = u8::MAX;
+        const MAX_MIN_FREE: u8 = 12;
         let mut free_hits = vec![BLOCKED_OR_SKIP; n_gx * n_gy];
         let mut free_z_mask = vec![0u64; n_gx * n_gy];
         let mut y_rows = Vec::with_capacity(n_gy);
@@ -5175,12 +5183,19 @@ impl LocalObstacleMap {
             let wy = (gy as f64 + 0.5) * col_res_m;
             let dy = wy - sensor_origin[1];
             let dy2 = dy * dy;
-            let ly0 =
+            let mut ly0 =
                 (((gy as f64 * col_res_m) / res).floor() as i32 - self.origin_cell[1]).max(0);
-            let ly1 = ((((gy + 1) as f64 * col_res_m) / res).floor() as i32
+            let mut ly1 = ((((gy + 1) as f64 * col_res_m) / res).floor() as i32
                 - 1
                 - self.origin_cell[1])
                 .min(sy as i32 - 1);
+            if ly0 > ly1 {
+                let lc = (wy / res).floor() as i32 - self.origin_cell[1];
+                if (0..sy as i32).contains(&lc) {
+                    ly0 = lc;
+                    ly1 = lc;
+                }
+            }
             if dy2 > max_r_sq || ly0 > ly1 {
                 y_rows.push(YRow { wy, py_start: 0, y_first: 0, y_second: 0, ix_lo: 1, ix_hi: 0 });
                 continue;
@@ -5286,10 +5301,12 @@ impl LocalObstacleMap {
                             let ix = ix_u16 as usize;
                             let fh = col_row[ix];
                             let xs = x_spans[ix];
-                            if fh < 12 {
+                            if fh < MAX_MIN_FREE {
                                 let c = xspan_count(free_bits, py_row, xs);
                                 if c > 0 {
-                                    col_row[ix] = fh.saturating_add(c.min(12) as u8).min(12);
+                                    col_row[ix] = fh
+                                        .saturating_add(c.min(MAX_MIN_FREE as usize) as u8)
+                                        .min(MAX_MIN_FREE);
                                     mask_row[ix] |= z_bit;
                                 }
                             } else if (mask_row[ix] & z_bit) == 0 && xspan_any(free_bits, py_row, xs)
@@ -5333,15 +5350,26 @@ impl LocalObstacleMap {
             }
         }
 
+        let n_z_slices = ((z_clear_hi - z_clear_lo + 1) as usize).min(64);
         let mut survivors: Vec<(usize, usize)> = Vec::new();
         for (iy, yr) in y_rows.iter().enumerate() {
             if yr.ix_lo > yr.ix_hi {
                 continue;
             }
             let row_base = iy * n_gx;
+            let ny = yr.y_first + yr.y_second;
             for ix in yr.ix_lo..=yr.ix_hi {
                 let fh = free_hits[row_base + ix];
-                if fh != BLOCKED_OR_SKIP && fh >= 12 {
+                if fh == BLOCKED_OR_SKIP {
+                    continue;
+                }
+                let xs = x_spans[ix];
+                let col_xy = (xs.x_first + xs.x_second) * ny;
+                let col_voxels = col_xy * n_z_slices;
+                // Scale threshold to actual column voxel count so 1x1 columns at 0.08 m / 0.10 m
+                // are not impossible to clear under the legacy 4x4 threshold of 12.
+                let min_free = (col_voxels / 3).clamp(3, MAX_MIN_FREE as usize) as u8;
+                if fh >= min_free {
                     survivors.push((iy, ix));
                 }
             }
@@ -5370,7 +5398,6 @@ impl LocalObstacleMap {
         }
 
         let mut out = Vec::with_capacity(survivors.len());
-        let n_z_slices = ((z_clear_hi - z_clear_lo + 1) as usize).min(64);
         for (si, &(iy, ix)) in survivors.iter().enumerate() {
             let mask = free_z_mask[iy * n_gx + ix];
             // Report only the longest contiguous ray-observed free Z span so rays
@@ -5404,12 +5431,16 @@ impl LocalObstacleMap {
             if obs_max_z <= obs_min_z {
                 continue;
             }
-            let floor_z = if floor_cnt[si] >= 2 {
+            let xs = x_spans[ix];
+            let yr = y_rows[iy];
+            let col_xy = (xs.x_first + xs.x_second) * (yr.y_first + yr.y_second);
+            // A flat floor inside a 1x1 XY column spans a single voxel; keep >= 2 for wider columns.
+            let floor_z = if floor_cnt[si] >= if col_xy <= 1 { 1 } else { 2 } {
                 floor_sum[si] / (floor_cnt[si] as f64)
             } else {
                 f64::NAN
             };
-            out.push([x_spans[ix].wx, y_rows[iy].wy, floor_z, obs_min_z, obs_max_z]);
+            out.push([xs.wx, yr.wy, floor_z, obs_min_z, obs_max_z]);
         }
         out
     }
@@ -7920,5 +7951,106 @@ mod tests {
             !map.is_measured_at(-1.32, 0.04, -0.36),
             "floating downhill ghost above lower tread must prune even below scalar min_z_world"
         );
+    }
+
+    // Production 0.08 m voxel grid sampled at 0.10 m columns (Thunder 0.74 m & Go2 0.59 m)
+    // must emit 100% of ray-cleared columns (including 1x1 XY columns) with finite floor_z,
+    // and coarser voxels (res > col_res_m) must fall back to column center cells cleanly.
+    #[test]
+    fn clear_cols_008m_voxel_010m_grid() {
+        let cfg = LocalMapConfig {
+            resolution_m: 0.08,
+            size_x: 136,
+            size_y: 136,
+            size_z: 48,
+            max_ray_range_m: 5.0,
+            min_range_m: 0.20,
+            inflation_radius_m: 0.25,
+            inflate_z_min_m: -0.25,
+            inflate_z_max_m: 0.10,
+            roll_slide_m: 0.16,
+        };
+        let mut map = LocalObstacleMap::new(cfg).unwrap();
+        let origin = [0.04, 0.20, 0.52];
+        let mut cloud = Vec::new();
+        // 1-voxel-thick flat floor at z = 0.02 m (iz = 0, center = 0.04 m).
+        for ix in 8..=22 {
+            for iy in -2..=7 {
+                push_pt(&mut cloud, (ix as f64 + 0.5) * 0.08, (iy as f64 + 0.5) * 0.08, 0.02);
+            }
+        }
+        // Dense back wall at x = 2.44 m sweeping rays across x in [0.80, 1.60), y in [0.00, 0.40).
+        for wy_i in 0..=20 {
+            let wy = -0.60 + wy_i as f64 * 0.08;
+            for wz_i in 0..=22 {
+                let wz = 0.12 + wz_i as f64 * 0.08;
+                push_pt(&mut cloud, 2.44, wy, wz);
+            }
+        }
+        map.update(origin, &cloud);
+
+        for (label, body_height) in [("thunder", 0.74_f64), ("go2", 0.59_f64)] {
+            let cols = map.extract_observed_clear_columns(0.10, origin, 4.0, 0.0, body_height);
+            for gx in 8..=15 {
+                let wx = (gx as f64 + 0.5) * 0.10;
+                for gy in 0..=3 {
+                    let wy = (gy as f64 + 0.5) * 0.10;
+                    let col = cols
+                        .iter()
+                        .find(|c| (c[0] - wx).abs() < 1e-6 && (c[1] - wy).abs() < 1e-6)
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "{label}: missing ray-cleared column ({wx:.2}, {wy:.2}); emitted={}",
+                                cols.len()
+                            )
+                        });
+                    assert!(
+                        col[2].is_finite() && (col[2] - 0.04).abs() < 0.05,
+                        "{label}: expected finite floor_z near 0.04 at ({wx:.2}, {wy:.2}), got {}",
+                        col[2]
+                    );
+                    assert!(col[4] > col[3], "{label}: invalid clear Z span at ({wx:.2}, {wy:.2})");
+                }
+            }
+        }
+
+        // Coarser voxel (res = 0.12 m > col_res_m = 0.10 m) resolves center cell when lx0 > lx1.
+        let cfg12 = LocalMapConfig {
+            resolution_m: 0.12,
+            size_x: 96,
+            size_y: 96,
+            size_z: 40,
+            ..cfg
+        };
+        let mut map12 = LocalObstacleMap::new(cfg12).unwrap();
+        let origin12 = [0.06, 0.20, 0.52];
+        let mut cloud12 = Vec::new();
+        for ix in 6..=15 {
+            for iy in -2..=5 {
+                push_pt(&mut cloud12, (ix as f64 + 0.5) * 0.12, (iy as f64 + 0.5) * 0.12, 0.02);
+            }
+        }
+        for wy_i in 0..=20 {
+            let wy = -0.60 + wy_i as f64 * 0.08;
+            for wz_i in 0..=22 {
+                let wz = 0.12 + wz_i as f64 * 0.08;
+                push_pt(&mut cloud12, 2.44, wy, wz);
+            }
+        }
+        map12.update(origin12, &cloud12);
+        let cols12 = map12.extract_observed_clear_columns(0.10, origin12, 4.0, 0.0, 0.74);
+        for gx in 8..=15 {
+            let wx = (gx as f64 + 0.5) * 0.10;
+            for gy in 0..=3 {
+                let wy = (gy as f64 + 0.5) * 0.10;
+                let col = cols12
+                    .iter()
+                    .find(|c| (c[0] - wx).abs() < 1e-6 && (c[1] - wy).abs() < 1e-6)
+                    .unwrap_or_else(|| {
+                        panic!("res=0.12: missing center-mapped column ({wx:.2}, {wy:.2})")
+                    });
+                assert!(col[2].is_finite() && (col[2] - 0.06).abs() < 0.07);
+            }
+        }
     }
 }

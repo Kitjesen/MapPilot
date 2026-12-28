@@ -758,7 +758,12 @@ impl ObstacleScene3D {
                 body_height,
             )
             .into_iter()
-            .filter(|c| !self.glass.overlaps_active_xy(c[0], c[1], c[2], 0.30))
+            // Fall back to ground_z when floor_z is NaN so another floor's glass never
+            // suppresses clearing on this floor.
+            .filter(|c| {
+                let z = if c[2].is_finite() { c[2] } else { ground_z };
+                !self.glass.overlaps_active_xy(c[0], c[1], z, 0.30)
+            })
             .map(|c| ObservedClearColumn {
                 x: c[0],
                 y: c[1],
@@ -1410,6 +1415,15 @@ impl PlanJobQueue {
         if self.shutdown {
             self.shutdown = false;
             return Some(PlanWorkerJob::Shutdown);
+        }
+        // Prepare target map before applying ClearObserved so startup/map-switch
+        // clears are not silently dropped before the session loads that map.
+        if let Some(idx) = self
+            .normal
+            .iter()
+            .position(|j| matches!(j, PlanWorkerJob::Prewarm { .. }))
+        {
+            return self.normal.remove(idx);
         }
         // Apply pending ray-cleared static columns before running any replan or query.
         if let Some((map_id, content_epoch, columns)) = self.clear.take() {
@@ -4349,6 +4363,79 @@ mod tests {
             _ => panic!("expected coalesced ClearObserved first"),
         }
         assert!(matches!(q.pop_next(), Some(PlanWorkerJob::PlanGoal { goal_epoch: 7, .. })));
+        assert!(matches!(q.pop_next(), Some(PlanWorkerJob::PlanQuery { ref request_id, .. }) if request_id == "q1"));
+        assert!(q.pop_next().is_none());
+    }
+
+    // Startup or map-switch Prewarm must run before queued ClearObserved so cleared columns
+    // are applied onto the prepared target map instead of being discarded.
+    #[test]
+    fn prewarm_runs_before_clear_observed() {
+        let mut q = PlanJobQueue::default();
+        let col = |x: f64| ObservedClearColumn {
+            x,
+            y: 0.0,
+            floor_z: 0.0,
+            clear_min_z: 0.22,
+            clear_max_z: 0.99,
+        };
+        let id = MlsMapIdentity::new("m2", 2, "map");
+        let opts = default_planner_config();
+        let zero_pose = mls_pose([0.0, 0.0, 0.35], 0.0);
+
+        q.push(PlanWorkerJob::PlanQuery {
+            request_id: "q1".into(),
+            map_path: PathBuf::from("m2.pcd"),
+            identity: id.clone(),
+            start: zero_pose,
+            goal: zero_pose,
+            options: opts,
+            no_go: Vec::new(),
+            live_obstacles: Vec::new(),
+            terrain_semantics: None,
+        });
+        q.push(PlanWorkerJob::ClearObserved {
+            map_id: "m2".into(),
+            content_epoch: 2,
+            columns: vec![col(1.0)],
+        });
+        q.push(PlanWorkerJob::Prewarm {
+            request_id: "pw1".into(),
+            map_path: PathBuf::from("m2.pcd"),
+            identity: id.clone(),
+            options: opts,
+        });
+        q.push(PlanWorkerJob::PlanGoal {
+            goal_epoch: 9,
+            task_id: "t2".into(),
+            request_id: "g2".into(),
+            map_path: PathBuf::from("m2.pcd"),
+            identity: id,
+            start: zero_pose,
+            goal: zero_pose,
+            options: opts,
+            no_go: Vec::new(),
+            temporary_overlay: TemporaryOverlay::default(),
+            live_obstacles: Vec::new(),
+            terrain_semantics: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        q.push(PlanWorkerJob::ClearObserved {
+            map_id: "m2".into(),
+            content_epoch: 2,
+            columns: vec![col(2.0)],
+        });
+
+        assert!(matches!(q.pop_next(), Some(PlanWorkerJob::Prewarm { ref request_id, .. }) if request_id == "pw1"));
+        match q.pop_next() {
+            Some(PlanWorkerJob::ClearObserved { map_id, content_epoch, columns }) => {
+                assert_eq!(map_id, "m2");
+                assert_eq!(content_epoch, 2);
+                assert_eq!(columns.len(), 2);
+            }
+            _ => panic!("expected coalesced ClearObserved immediately after Prewarm"),
+        }
+        assert!(matches!(q.pop_next(), Some(PlanWorkerJob::PlanGoal { goal_epoch: 9, .. })));
         assert!(matches!(q.pop_next(), Some(PlanWorkerJob::PlanQuery { ref request_id, .. }) if request_id == "q1"));
         assert!(q.pop_next().is_none());
     }
