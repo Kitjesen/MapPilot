@@ -1593,48 +1593,41 @@ fn inject_trajectory_ground_prior(
     let mut added: Vec<(SurfaceCell, f32)> = Vec::new();
     // Returns `false` when the column is blocked by a wall/obstacle/trench so outward
     // lateral sweeps stop immediately instead of jumping across thin walls or railings.
-    let mut try_emit = |x: f64, y: f64, gz: f32, reject_under_ring: bool| -> bool {
+    let mut try_emit = |x: f64, y: f64, gz: f32| -> bool {
         let cx = (x / res).floor() as i32;
         let cy = (y / res).floor() as i32;
         if has_trench_below(cx, cy, gz) || !metric.is_standable_at(cx, cy, gz) {
             return false;
         }
         if !has_obs_near(cx, cy, gz) {
-            if reject_under_ring && is_under_ring_floor(cx, cy, gz) {
-                return false;
-            }
             let cz = (f64::from(gz) / res - 0.5).floor() as i32;
             added.push((SurfaceCell::new(cx, cy, cz), gz));
         }
         true
     };
-    let mut emit_with_rays =
-        |x: f64, y: f64, gz: f32, dirs: &[(f64, f64)], reject_under_ring: bool| {
-            if !try_emit(x, y, gz, reject_under_ring) {
-                return;
-            }
-            for &(dir_x, dir_y) in dirs {
-                for step in 1..=lat_steps {
-                    let dist = f64::from(step) * 0.5 * res;
-                    if dist > MAX_LATERAL_HW + 1e-6 {
-                        break;
-                    }
-                    let wx = x + dir_x * dist;
-                    let wy = y + dir_y * dist;
-                    if dist > BLIND_CENTER_HW + 1e-6
-                        && !has_outward_floor(wx, wy, dir_x, dir_y, gz)
-                    {
-                        break;
-                    }
-                    if !try_emit(wx, wy, gz, reject_under_ring) {
-                        break;
-                    }
+    let mut emit_with_rays = |x: f64, y: f64, gz: f32, dirs: &[(f64, f64)]| {
+        if !try_emit(x, y, gz) {
+            return;
+        }
+        for &(dir_x, dir_y) in dirs {
+            for step in 1..=lat_steps {
+                let dist = f64::from(step) * 0.5 * res;
+                if dist > MAX_LATERAL_HW + 1e-6 {
+                    break;
+                }
+                let wx = x + dir_x * dist;
+                let wy = y + dir_y * dist;
+                if dist > BLIND_CENTER_HW + 1e-6 && !has_outward_floor(wx, wy, dir_x, dir_y, gz) {
+                    break;
+                }
+                if !try_emit(wx, wy, gz) {
+                    break;
                 }
             }
-        };
+        }
+    };
 
-    // Drop un-snapped crouched/underground poses before emitting points or segments so
-    // segment endpoints cannot bypass the ring-floor crater guard.
+    // Drop un-snapped crouched/underground poses before emitting points or segments.
     for k in 0..trajectory.len() {
         if !pose_witness[k] {
             continue;
@@ -1651,7 +1644,7 @@ fn inject_trajectory_ground_prior(
     for k in 0..trajectory.len() {
         if pose_witness[k] {
             let [px, py, _] = trajectory[k];
-            emit_with_rays(px, py, pose_gz[k], &POSE_DIRS, true);
+            emit_with_rays(px, py, pose_gz[k], &POSE_DIRS);
         }
         if k + 1 >= trajectory.len() || !(pose_witness[k] && pose_witness[k + 1]) {
             continue;
@@ -1677,7 +1670,7 @@ fn inject_trajectory_ground_prior(
             let x = a[0] + dx * t;
             let y = a[1] + dy * t;
             let gz = pose_gz[k] + (pose_gz[k + 1] - pose_gz[k]) * (t as f32);
-            emit_with_rays(x, y, gz, &seg_dirs, false);
+            emit_with_rays(x, y, gz, &seg_dirs);
         }
     }
 

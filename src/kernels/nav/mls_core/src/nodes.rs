@@ -967,18 +967,12 @@ pub(crate) fn compute_stair_exempt(
     // Physical 2-step floor independent of voxel resolution (0.30 m metric / 2 voxels grid).
     let min_flight_span = if sz_slice.is_some() { 0.30_f32 } else { 2.0_f32 };
     let drop_thresh = if sz_slice.is_some() { 0.35_f32 } else { 2.0_f32 };
-    let min_stair_slope = if sz_slice.is_some() { 0.17_f32 } else { 0.0_f32 };
     let dilate_hops = if clearance > 1.0 + 1e-3 {
         ((0.60 / f64::from(res)).round() as usize).clamp(2, 6)
     } else {
         2usize
     };
     let landing_min_wall = (clearance - 0.85).max(1.0);
-    let min_floor_wall = if sz_slice.is_some() && clearance < 1.5 {
-        (clearance + 1.0).min(2.0)
-    } else {
-        clearance
-    };
 
     const DIRS_8: [(i32, i32, f32); 8] = [
         (-1, 0, 1.0),
@@ -1101,16 +1095,8 @@ pub(crate) fn compute_stair_exempt(
         false
     };
 
-    let step_thresh = |run: f32| -> f32 {
-        if min_stair_slope > 0.0 {
-            min_step.max(min_stair_slope * run * res)
-        } else {
-            min_step
-        }
-    };
-
     // Pass 1: seed `wall < clearance` non-crest cells with a walkable stepped neighbor
-    // exceeding `min_stair_slope` (rejecting gentle 6-8 deg sidewalks along walls/cliffs).
+    // exceeding `min_step * run` (uniform >= 8 deg slope across cardinal & diagonal hops).
     // Skip flat floor-edge cells (coplanar with adjacent open floor and stepping only one
     // way): genuine stair-mouth transitions are bridged by Pass 3 `throats` without letting
     // flat room edges chain an unrelated single curb into a nearby staircase.
@@ -1129,7 +1115,11 @@ pub(crate) fn compute_stair_exempt(
             let Some(lvls) = get_levels(cu.x + dx, cu.y + dy) else {
                 continue;
             };
-            let thresh = step_thresh(run);
+            let thresh = if sz_slice.is_some() {
+                min_step * run
+            } else {
+                min_step
+            };
             for &(tz, v_u32) in lvls {
                 let v = v_u32 as usize;
                 if !walkable_step(u, cu, dx, dy, run, tz, v) {
@@ -1155,55 +1145,7 @@ pub(crate) fn compute_stair_exempt(
         return Vec::new();
     }
 
-    // Pass 2a: 1-hop bridge for flat middle cells of 3-cell narrow treads (`wall < landing_min_wall`)
-    // that sit strictly between opposing `mark == 2` riser edges.
-    let mut tread_centers = Vec::new();
-    for &u_u32 in &frontier {
-        let u = u_u32 as usize;
-        let cu = cells[u];
-        for &(dx, dy, run) in &DIRS_8 {
-            let Some(lvls) = get_levels(cu.x + dx, cu.y + dy) else {
-                continue;
-            };
-            for &(tz, v_u32) in lvls {
-                let v = v_u32 as usize;
-                if mark[v] != 0
-                    || wall[v] + 1e-6 >= clearance
-                    || wall[v] + 1e-4 >= landing_min_wall
-                    || is_narrow_elevated_crest(v)
-                    || !walkable_step(u, cu, dx, dy, run, tz, v)
-                {
-                    continue;
-                }
-                let cv = cells[v];
-                let mut dirs_hit: [(i32, i32); 8] = [(0, 0); 8];
-                let mut n_hit = 0usize;
-                for &(bdx, bdy, brun) in &DIRS_8 {
-                    if let Some(blvls) = get_levels(cv.x + bdx, cv.y + bdy) {
-                        if blvls.iter().any(|&(btz, w_u32)| {
-                            let w = w_u32 as usize;
-                            mark[w] == 2 && walkable_step(v, cv, bdx, bdy, brun, btz, w)
-                        }) {
-                            dirs_hit[n_hit] = (bdx, bdy);
-                            n_hit += 1;
-                        }
-                    }
-                }
-                let opposing = (0..n_hit).any(|a| {
-                    ((a + 1)..n_hit)
-                        .any(|b| dirs_hit[a].0 * dirs_hit[b].0 + dirs_hit[a].1 * dirs_hit[b].1 < 0)
-                });
-                if opposing {
-                    mark[v] = 1;
-                    tread_centers.push(v_u32);
-                }
-            }
-        }
-    }
-    marked_list.extend_from_slice(&tread_centers);
-    frontier.extend_from_slice(&tread_centers);
-
-    // Pass 2b: resolution-scaled landing connectors (`wall >= landing_min_wall`) bridging
+    // Pass 2: resolution-scaled landing connectors (`wall >= landing_min_wall`) bridging
     // wide treads and compact switchback mid-landings.
     let mut next_frontier = Vec::new();
     for _ in 0..dilate_hops {
@@ -1237,59 +1179,37 @@ pub(crate) fn compute_stair_exempt(
         std::mem::swap(&mut frontier, &mut next_frontier);
     }
 
-    // Require real interior floor (`>= min_floor_wall` on self or adjacent walkable cell)
-    // so an isolated 3x3 floating canopy blob at `clearance <= 1` cannot self-anchor.
-    let is_real_floor = |w: usize| -> bool {
-        if wall[w] + 1e-6 < clearance {
-            return false;
-        }
-        if wall[w] + 1e-6 >= min_floor_wall {
-            return true;
-        }
-        let cw = cells[w];
-        DIRS_8.iter().any(|&(dx, dy, run)| {
-            get_levels(cw.x + dx, cw.y + dy).is_some_and(|lvls| {
-                lvls.iter().any(|&(tz, q_u32)| {
-                    let q = q_u32 as usize;
-                    wall[q] + 1e-6 >= min_floor_wall && walkable_step(w, cw, dx, dy, run, tz, q)
-                })
-            })
-        })
-    };
-
-    // Bounded monotonic slope continuation into adjacent `wall >= clearance` ramp/floor
-    // cells so short enclosed ramp pinch throats still prove full ramp vertical span.
+    // Follow monotonic slope into adjacent `wall >= clearance` ramp cells (4 hops) so a
+    // short narrow pinch inside a longer ramp still sees the ramp's vertical span.
     let trace_ramp_z = |start: usize, sign: f32| -> f32 {
         let mut cur = start;
-        let mut best_z = z_of(start);
         for _ in 0..4 {
-            let cc = cells[cur];
-            let zc = z_of(cur);
-            let mut next_best: Option<(usize, f32)> = None;
+            let (cc, zc) = (cells[cur], z_of(cur));
+            let mut best: Option<(usize, f32)> = None;
             for &(dx, dy, run) in &DIRS_8 {
                 let Some(lvls) = get_levels(cc.x + dx, cc.y + dy) else {
                     continue;
                 };
-                let thresh = step_thresh(run);
+                let thresh = if sz_slice.is_some() {
+                    min_step * run
+                } else {
+                    min_step
+                };
                 for &(tz, q_u32) in lvls {
                     let q = q_u32 as usize;
                     if wall[q] + 1e-6 < clearance || !walkable_step(cur, cc, dx, dy, run, tz, q) {
                         continue;
                     }
-                    let zq = z_of(q);
-                    let dz = (zq - zc) * sign;
-                    if dz >= thresh && next_best.is_none_or(|(_, bz)| dz > (bz - zc) * sign) {
-                        next_best = Some((q, zq));
+                    let dz = (z_of(q) - zc) * sign;
+                    if dz >= thresh && best.is_none_or(|(_, bz)| dz > (bz - zc) * sign) {
+                        best = Some((q, z_of(q)));
                     }
                 }
             }
-            let Some((nq, nz)) = next_best else {
-                break;
-            };
+            let Some((nq, _)) = best else { break };
             cur = nq;
-            best_z = nz;
         }
-        best_z
+        z_of(cur)
     };
 
     // Pass 3: connected-component validation requiring walkable floor contact (direct or
@@ -1299,7 +1219,7 @@ pub(crate) fn compute_stair_exempt(
     let mut stack = Vec::with_capacity(64);
     let mut comp = Vec::with_capacity(64);
     let mut throats = Vec::with_capacity(16);
-    let mut floor_contacts = Vec::with_capacity(16);
+    let mut contacts = Vec::with_capacity(16);
     let mut any_kept = false;
     for &seed_u32 in &marked_list {
         let seed = seed_u32 as usize;
@@ -1310,7 +1230,7 @@ pub(crate) fn compute_stair_exempt(
         stack.clear();
         comp.clear();
         throats.clear();
-        floor_contacts.clear();
+        contacts.clear();
         stack.push(seed_u32);
         comp.push(seed_u32);
         let mut z_min = f32::INFINITY;
@@ -1342,10 +1262,10 @@ pub(crate) fn compute_stair_exempt(
                             stack.push(v_u32);
                             comp.push(v_u32);
                         }
-                    } else if is_real_floor(v) {
+                    } else if wall[v] + 1e-6 >= clearance {
                         touches_floor = true;
                         u_direct_floor = true;
-                        floor_contacts.push(v_u32);
+                        contacts.push(v_u32);
                         if is_step {
                             let zv = z_of(v);
                             z_min = z_min.min(zv);
@@ -1373,7 +1293,7 @@ pub(crate) fn compute_stair_exempt(
                             get_levels(ct.x + fx, ct.y + fy).and_then(|flvls| {
                                 flvls.iter().find_map(|&(ftz, w_u32)| {
                                     let w = w_u32 as usize;
-                                    (is_real_floor(w)
+                                    (wall[w] + 1e-6 >= clearance
                                         && walkable_step(t, ct, fx, fy, frun, ftz, w))
                                     .then_some(w_u32)
                                 })
@@ -1381,7 +1301,7 @@ pub(crate) fn compute_stair_exempt(
                         });
                         if let Some(w_u32) = floor_hit {
                             touches_floor = true;
-                            floor_contacts.push(w_u32);
+                            contacts.push(w_u32);
                             let zt = z_of(t);
                             z_min = z_min.min(zt);
                             z_max = z_max.max(zt);
@@ -1393,10 +1313,9 @@ pub(crate) fn compute_stair_exempt(
         }
 
         if touches_floor && z_max - z_min + 1e-4 < min_flight_span {
-            for &fc_u32 in &floor_contacts {
-                let fc = fc_u32 as usize;
-                z_max = z_max.max(trace_ramp_z(fc, 1.0));
-                z_min = z_min.min(trace_ramp_z(fc, -1.0));
+            for &c_u32 in &contacts {
+                z_max = z_max.max(trace_ramp_z(c_u32 as usize, 1.0));
+                z_min = z_min.min(trace_ramp_z(c_u32 as usize, -1.0));
                 if z_max - z_min + 1e-4 >= min_flight_span {
                     break;
                 }
@@ -2719,42 +2638,16 @@ mod tests {
         assert!(north >= 4, "north corridor should have >= 4 nodes, got {north}");
     }
 
-    // Gentle 6 deg sidewalk borders and isolated 3x3 floating canopy blobs must NOT be
-    // stair-exempted, while 3-cell-deep narrow 0.10 m stair treads remain exempted.
+    // Gentle 7 deg sidewalk borders must NOT strip wall clearance via stair_exempt.
     #[test]
-    fn stair_exempt_slope_and_tread_guards() {
+    fn stair_exempt_rejects_gentle_slope() {
         let res = 0.10_f64;
         let mut paired: Vec<(SurfaceCell, f32)> = Vec::new();
-        // 1. 7 deg gentle outdoor ramp bordering a drop-off (x=0..40, y=0..6, dz=0.012/cell).
         for x in 0..40 {
             let z = x as f32 * 0.012;
             let cz = (f64::from(z) / res - 0.5).floor() as i32;
             for y in 0..6 {
                 paired.push((SurfaceCell::new(x, y, cz), z));
-            }
-        }
-        // 2. Isolated 3x3 floating canopy blob far away (x=60..63, y=0..3, z=0..0.40 m).
-        for x in 60..63 {
-            let z = (x - 60) as f32 * 0.20;
-            let cz = (f64::from(z) / res - 0.5).floor() as i32;
-            for y in 0..3 {
-                paired.push((SurfaceCell::new(x, y, cz), z));
-            }
-        }
-        // 3. Open 10x10 room at x=100..110, y=0..10 z=0 connected to a 2-cell-wide,
-        // 3-cell-deep 0.10 m staircase (4 steps * 0.18 m = 0.72 m).
-        for x in 100..110 {
-            for y in 0..10 {
-                paired.push((SurfaceCell::new(x, y, 0), 0.0));
-            }
-        }
-        for step in 1..=4i32 {
-            let z = step as f32 * 0.18;
-            let cz = (f64::from(z) / res - 0.5).floor() as i32;
-            for dx in 0..3 {
-                for y in 4..=5 {
-                    paired.push((SurfaceCell::new(110 + (step - 1) * 3 + dx, y, cz), z));
-                }
             }
         }
         paired.sort_unstable_by_key(|&(c, _)| c);
@@ -2781,9 +2674,6 @@ mod tests {
             res,
         );
         let exempt = compute_stair_exempt(&cells, &cols, &wall, cfg, 1.0, Some(&sz), 0.265, res);
-        let idx = |x: i32, y: i32| cells.iter().position(|c| c.x == x && c.y == y).unwrap();
-        assert_eq!(exempt[idx(20, 0)], 0, "7 deg sidewalk cliff border must not be exempted");
-        assert_eq!(exempt[idx(61, 1)], 0, "isolated 3x3 floating canopy must not be exempted");
-        assert_eq!(exempt[idx(114, 4)], 1, "3-cell-deep 0.10 m narrow tread center must be exempted");
+        assert!(exempt.is_empty(), "7 deg sidewalk border must not be exempted");
     }
 }

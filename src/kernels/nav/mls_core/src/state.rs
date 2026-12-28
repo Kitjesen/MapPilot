@@ -923,64 +923,20 @@ impl PlannerState {
                 if stack_top_z.saturating_sub(stack_base_z) <= step_lim {
                     continue;
                 }
-                // Require an 8-connected observed lower step (directly or across a same-height
-                // multi-cell tread) so solid stair treads stay intact while flat-topped movable
-                // boxes beside clutter or taller walls still clear cleanly.
-                let has_step = |qx: i32, qy: i32, sign: i32| -> bool {
-                    for ddx in -1..=1 {
-                        for ddy in -1..=1 {
-                            if ddx == 0 && ddy == 0 {
-                                continue;
-                            }
-                            for step in 1..=step_lim {
-                                let tz = if sign < 0 {
-                                    stack_top_z.saturating_sub(step)
-                                } else {
-                                    stack_top_z.saturating_add(step)
-                                };
-                                let nb = SurfaceCell::new(qx + ddx, qy + ddy, tz);
-                                if self.artifact.surface.observed.binary_search(&nb).is_ok() {
-                                    return true;
-                                }
-                            }
+                // Require an 8-connected lower tread/floor step so a flat-topped movable box
+                // beside noisy clutter or a taller wall still clears cleanly.
+                let mut part_of_stair = false;
+                'stair_nb: for dx in -1..=1 {
+                    for dy in -1..=1 {
+                        if dx == 0 && dy == 0 {
+                            continue;
                         }
-                    }
-                    false
-                };
-                let same_obs = |qx: i32, qy: i32| {
-                    self.artifact
-                        .surface
-                        .observed
-                        .binary_search(&SurfaceCell::new(qx, qy, stack_top_z))
-                        .is_ok()
-                };
-                let mut part_of_stair = has_step(x, y, -1);
-                if !part_of_stair {
-                    let near_upper = has_step(x, y, 1);
-                    'tread_nb: for dx in -1..=1 {
-                        for dy in -1..=1 {
-                            if (dx == 0 && dy == 0) || !same_obs(x + dx, y + dy) {
-                                continue;
-                            }
-                            if has_step(x + dx, y + dy, -1) {
+                        for step in 1..=step_lim {
+                            let nb =
+                                SurfaceCell::new(x + dx, y + dy, stack_top_z.saturating_sub(step));
+                            if self.artifact.surface.observed.binary_search(&nb).is_ok() {
                                 part_of_stair = true;
-                                break 'tread_nb;
-                            }
-                            if near_upper {
-                                for dx2 in -1..=1 {
-                                    for dy2 in -1..=1 {
-                                        if (dx2 == 0 && dy2 == 0)
-                                            || (dx + dx2 == 0 && dy + dy2 == 0)
-                                        {
-                                            continue;
-                                        }
-                                        let (nx2, ny2) = (x + dx + dx2, y + dy + dy2);
-                                        if same_obs(nx2, ny2) && has_step(nx2, ny2, -1) {
-                                            part_of_stair = true;
-                                            break 'tread_nb;
-                                        }
-                                    }
-                                }
+                                break 'stair_nb;
                             }
                         }
                     }
@@ -1614,48 +1570,5 @@ mod tests {
             .expect("clear movable box");
         assert_eq!(cleared, 2, "movable box must clear despite 40 cm clutter and adjacent wall");
         assert!(rep.is_some());
-    }
-
-    // Back cells of a 3-cell-deep solid stair tread must not be erased by live clear.
-    #[test]
-    fn clear_preserves_multicell_tread() {
-        let mut occupied = Vec::new();
-        for x in 0..=12 {
-            for y in 0..=4 {
-                occupied.push(SurfaceCell::new(x, y, 0));
-            }
-        }
-        // Solid 3-step staircase, each tread 3 cells deep (x=3..5 z=1, x=6..8 z=2, x=9..11 z=3).
-        for step in 1..=3i32 {
-            for x in (step * 3)..(step * 3 + 3) {
-                for y in 1..=3 {
-                    for z in 1..=step {
-                        occupied.push(SurfaceCell::new(x, y, z));
-                    }
-                }
-            }
-        }
-        let mut state = PlannerState::new(
-            occupied,
-            Vec::new(),
-            SurfaceConfig {
-                clearance_cells: 4,
-                closing_passes: 0,
-                closing_radius_cells: 0.0,
-            },
-            GraphConfig {
-                node_spacing_cells: 1,
-                max_link_cells: 2,
-                wall_clearance_cells: 1,
-                max_step_cells: 1,
-                horizontal_hop_cells: 1,
-                ..GraphConfig::default()
-            },
-        );
-        // Attempt to clear the middle (x=7) and back (x=8) cells of step 2 (z=2).
-        let (cleared, _) = state
-            .clear_observed_columns(&[(7, 2, 0, 1, 5), (8, 2, 0, 1, 5)])
-            .expect("clear across solid stair tread");
-        assert_eq!(cleared, 0, "middle/back cells of 3-cell solid stair tread must stay intact");
     }
 }
