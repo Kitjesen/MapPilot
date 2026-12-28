@@ -176,7 +176,6 @@ fn make_rollout_ctx<'a>(
         in_start_margin: false,
         on_slope: false,
         turn_blocked: false,
-        narrow_rev_ok: false,
         reverse_yield: false,
         soft_dyn: false,
         departure_floor: (start_esdf - 0.04).max(0.15),
@@ -3125,12 +3124,12 @@ fn launch_respects_limits() {
     };
     for limit in [0.0, 0.045] {
         let mut ctrl = Mppi3dController::new();
-        let cmd = ctrl.shape_command(raw, 0.01, 0.0, 0.1, limit, 1.0, 0.08, 0.75, 4.0);
+        let cmd = ctrl.shape_command(raw, 0.01, 0.0, 0.1, limit, 1.0, 0.08, 0.75, 4.0, false);
         assert!(cmd.vy.abs() <= limit, "{cmd:?}");
     }
     let lateral = LtNavTwist { vx: 0.0, vy: 0.12, wz: 0.0 };
     let mut ctrl = Mppi3dController::new();
-    let cmd = ctrl.shape_command(lateral, 0.01, 0.0, 0.1, 0.045, 1.0, 0.08, 0.75, 4.0);
+    let cmd = ctrl.shape_command(lateral, 0.01, 0.0, 0.1, 0.045, 1.0, 0.08, 0.75, 4.0, false);
     assert!(cmd.vy.abs() <= 0.045, "{cmd:?}");
 }
 
@@ -5641,12 +5640,12 @@ fn shaper_tracks_output() {
     let mut ctrl = Mppi3dController::new();
     let fast = LtNavTwist { vx: 0.68, ..Default::default() };
     let checked = LtNavTwist { vx: 0.08, ..Default::default() };
-    ctrl.shape_command(fast, 0.09, 0.0, 1.0, 0.35, 1.0, 0.08, 4.0, 4.0);
+    ctrl.shape_command(fast, 0.09, 0.0, 1.0, 0.35, 1.0, 0.08, 4.0, 4.0, false);
     ctrl.record_applied(checked);
     assert_eq!(ctrl.last_cmd, checked);
     ctrl.reset_shaper();
     ctrl.record_applied(fast);
-    let next = ctrl.shape_command(fast, 0.01, 0.0, 1.0, 0.35, 1.0, 0.08, 4.0, 4.0);
+    let next = ctrl.shape_command(fast, 0.01, 0.0, 1.0, 0.35, 1.0, 0.08, 4.0, 4.0, false);
     assert_eq!(next, fast);
 }
 
@@ -5658,7 +5657,7 @@ fn shaper_crosses_zero() {
         ctrl.last_cmd.vx = sign * 0.08;
         let raw = LtNavTwist { vx: -sign * 0.17, ..Default::default() };
         let mut step = || {
-            ctrl.shape_command(raw, 0.01, -0.3, 1.0, 0.35, 1.0, 0.08, 0.75, 4.0)
+            ctrl.shape_command(raw, 0.01, -0.3, 1.0, 0.35, 1.0, 0.08, 0.75, 4.0, false)
         };
         let mut crossed = false;
         for _ in 0..8 {
@@ -6512,7 +6511,8 @@ fn dyn_cost_monotonic() {
         let x = -dist;
         let mut mrp = 0.0;
         rollout::eval_cached_pred(
-            p, 11, x, 0.0, x, 0.0, x, 0.0, x, 0.0, x, 0.0, true, true, true, true, false, 0.0, None, &mut mrp,
+            p, 11, x, 0.0, x, 0.0, x, 0.0, x, 0.0, x, 0.0, true, true, true, true, false, 0.0,
+            &[[0.0; 2]; 2], &[[1.0, 0.0]; 2], None, &mut mrp,
         )
         .expect("t=11 must evaluate soft cost")
     };

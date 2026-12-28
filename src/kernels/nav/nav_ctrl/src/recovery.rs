@@ -287,17 +287,19 @@ impl RotateRecovery {
                     continue;
                 }
                 let goal_dot = goal_unit.map_or(0.0, |(gx, gy)| wx * gx + wy * gy);
-                // Mild preference for non-reverse and goal-aligned sidesteps.
-                let score = dist + 0.6 * goal_dot + if deg.abs() < 120.0 { 0.15 } else { 0.0 };
+                let opens_fwd = if Self::forward_open(grid, target, yaw, support_height_m) {
+                    0.55
+                } else {
+                    0.0
+                };
+                // Prefer steps that open a clear forward doorway/lane, then goal-aligned sidesteps.
+                let score = opens_fwd + dist + 0.6 * goal_dot + if deg.abs() < 120.0 { 0.15 } else { 0.0 };
                 if best.is_none_or(|(bs, _, _, _)| score > bs) {
                     best = Some((score, wx, wy, dist));
                 }
             }
-            if let Some((_, wx, wy, d)) = best {
-                return Some((wx, wy, d));
-            }
         }
-        None
+        best.map(|(_, wx, wy, d)| (wx, wy, d))
     }
 
     pub fn step(
@@ -386,9 +388,11 @@ impl RotateRecovery {
                 }
             }
 
-            // If already facing goal and forward space is open, translate slightly if possible or done.
+            // If already facing the corridor/doorway, sidestep/escape into an open lane first
+            // instead of spinning +-90 deg away from the doorway; fall back to spin every 3rd try.
             if let Some(e) = goal_err {
-                if e.abs() <= 0.45 && Self::forward_open(grid, pos, yaw, support_height_m) {
+                let fwd_open = Self::forward_open(grid, pos, yaw, support_height_m);
+                if e.abs() <= 0.60 && (fwd_open || self.attempt_count % 3 != 2) {
                     if linear_enabled {
                         if let Some((wx, wy, dist)) = self.pick_escape_dir(grid, pos, yaw, support_height_m) {
                             self.active = true;
@@ -405,7 +409,7 @@ impl RotateRecovery {
                             );
                         }
                     }
-                    if self.attempt_count == 0 {
+                    if fwd_open && self.attempt_count == 0 {
                         return self.finish(LT_RECOVERY_STATUS_DONE, LT_RECOVERY_REASON_ROTATE_DONE);
                     }
                 }
@@ -903,5 +907,34 @@ mod tests {
         assert_eq!(st.status, LT_RECOVERY_STATUS_RUNNING);
         assert_eq!(st.phase, LT_RECOVERY_PHASE_ESCAPE_TRANSLATE);
         assert!(st.cmd.vx > 0.0, "expected +x 0.14 m escape, got {:?}", st.cmd);
+    }
+
+    // Off-center in front of a doorway jamb while facing the goal: sidestep into the open
+    // doorway instead of spinning +-90 deg away from it.
+    #[test]
+    fn facing_doorway_sidesteps_to_open() {
+        let (sx, sy, sz) = (40, 40, 20);
+        let bytes = (sx * sy * sz) as usize / 8 + 1;
+        let mut inf = vec![0u8; bytes];
+        let zeros = vec![0u8; bytes];
+        let set_bit = |buf: &mut [u8], ix: i32, iy: i32, iz: i32| {
+            let lin = (iz * sy * sx + iy * sx + ix) as usize;
+            buf[lin >> 3] |= 1u8 << (lin & 7);
+        };
+        // Doorway wall at x = 0.50 (ix = 25) blocking y <= +0.10 (iy <= 21), open for y >= +0.20 (iy >= 22).
+        for iz in 5..15 {
+            for iy in 0..=21 {
+                set_bit(&mut inf, 25, iy, iz);
+            }
+        }
+        let pos = [0.0, 0.0, 0.4];
+        let g = make_grid(&inf, &zeros, sx, sy, sz, 0.10, pos, Vec::new());
+        let v = g.view(ScanBitmaps { inflated: &inf, measured: &zeros });
+        let mut rec = RotateRecovery::new(LtNavRecoveryConfig::default());
+        rec.set_goal_hint(Some([3.0, 0.0, 0.4]));
+        let st = rec.step(Some(&v), pos, 0.0, 1.0, 1.0, 0.25);
+        assert_eq!(st.status, LT_RECOVERY_STATUS_RUNNING);
+        assert_eq!(st.phase, LT_RECOVERY_PHASE_ESCAPE_TRANSLATE);
+        assert!(st.cmd.vy > 0.05, "expected +y sidestep into open doorway, got {:?}", st.cmd);
     }
 }

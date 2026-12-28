@@ -985,15 +985,22 @@ pub(crate) fn compute_stair_exempt(
     } else {
         1.0
     };
-    // Physical 2-step floor independent of voxel resolution (0.30 m metric / 2 voxels grid).
-    let min_flight_span = if sz_slice.is_some() { 0.30_f32 } else { 2.0_f32 };
+    // Physical multi-step flight floor independent of voxel resolution (0.45 m metric / 2 voxels grid)
+    // and minimum wall standoff on fine <= 0.12 m grids so wall-hugging debris (`wall = 0`) is never
+    // exempted as a staircase while narrow real staircases (`wall >= 1.0`) remain passable.
+    let min_flight_span = if sz_slice.is_some() { 0.45_f32 } else { 2.0_f32 };
+    let stair_min_wall = if clearance >= 1.5 {
+        0.35_f32
+    } else {
+        0.0_f32
+    };
     let drop_thresh = if sz_slice.is_some() { 0.35_f32 } else { 2.0_f32 };
     let dilate_hops = if clearance > 1.0 + 1e-3 {
         ((0.60 / f64::from(res)).round() as usize).clamp(2, 6)
     } else {
         2usize
     };
-    let landing_min_wall = (clearance - 0.85).max(1.0);
+    let landing_min_wall = (clearance - 0.85).max(1.0).max(stair_min_wall);
 
     const DIRS_8: [(i32, i32, f32); 8] = [
         (-1, 0, 1.0),
@@ -1125,7 +1132,10 @@ pub(crate) fn compute_stair_exempt(
     let mut frontier = Vec::new();
     let mut marked_list = Vec::new();
     for (u, &cu) in cells.iter().enumerate() {
-        if wall[u] + 1e-6 >= clearance || is_narrow_elevated_crest(u) {
+        if wall[u] + 1e-6 >= clearance
+            || wall[u] + 1e-4 < stair_min_wall
+            || is_narrow_elevated_crest(u)
+        {
             continue;
         }
         let zu = z_of(u);
@@ -1306,6 +1316,7 @@ pub(crate) fn compute_stair_exempt(
                         let t = t_u32 as usize;
                         if mark[t] != 0
                             || wall[t] + 1e-6 >= clearance
+                            || wall[t] + 1e-4 < stair_min_wall
                             || is_narrow_elevated_crest(t)
                             || !walkable_step(u, cu, dx, dy, run, tz, t)
                         {

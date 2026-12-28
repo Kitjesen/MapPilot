@@ -31,7 +31,7 @@ const HORIZON_DT_S: f64 = 0.10;
 const K_FINE_NOISE: usize = 144;
 const K_BROAD_NOISE: usize = 64;
 const K_NOISE_TOTAL: usize = K_FINE_NOISE + K_BROAD_NOISE;
-const K_MAX_SEEDS: usize = 60;
+const K_MAX_SEEDS: usize = 64;
 const K_MAX_TOTAL: usize = K_NOISE_TOTAL + K_MAX_SEEDS;
 const RNG_INIT_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 const MAX_FAST_PREDS: usize = 16;
@@ -192,6 +192,8 @@ impl Default for PrecompPred {
 struct RolloutEval {
     feasible: bool,
     cost: f64,
+    end_s: f64,
+    end_cross: f64,
     min_clearance_m: f64,
     lateral_bias: f64,
     escaped_margin: bool,
@@ -224,7 +226,6 @@ struct RolloutCtx<'a> {
     in_start_margin: bool,
     on_slope: bool,
     turn_blocked: bool,
-    narrow_rev_ok: bool,
     reverse_yield: bool,
     soft_dyn: bool,
     departure_floor: f64,
@@ -283,6 +284,7 @@ pub struct Mppi3dController {
     last_yaw_error_rad: f64,
     detour_side: i8,
     detour_hold_until_s: f64,
+    reverse_yield_until_s: f64,
     prev_preds: [(f64, f64, f64, f64); MAX_FAST_PREDS],
     prev_pred_len: usize,
     prev_pred_stamp_s: f64,
@@ -329,6 +331,7 @@ impl Mppi3dController {
             last_yaw_error_rad: 0.0,
             detour_side: 0,
             detour_hold_until_s: -1.0,
+            reverse_yield_until_s: -1.0,
             prev_preds: [(0.0, 0.0, 0.0, 0.0); MAX_FAST_PREDS],
             prev_pred_len: 0,
             prev_pred_stamp_s: f64::NEG_INFINITY,
@@ -360,6 +363,7 @@ impl Mppi3dController {
         self.last_yaw_error_rad = 0.0;
         self.detour_side = 0;
         self.detour_hold_until_s = -1.0;
+        self.reverse_yield_until_s = -1.0;
         self.prev_pred_len = 0;
         self.prev_pred_stamp_s = f64::NEG_INFINITY;
         self.dyn_cp_pad_m = 0.0;
@@ -400,9 +404,10 @@ impl Mppi3dController {
         self.cmd_hist_len = 0;
     }
 
-    /// Online conformal prediction nonconformity tracker for erratic/juking dynamic actors.
-    /// Constant-velocity actors yield 0 residual (zero over-inflation); abrupt jukes/noise
-    /// expand soft safety buffers bounded by available corridor clearance.
+    /// Online conformal prediction nonconformity tracker + rate-invariant kinematic velocity
+    /// low-pass (`tau = 60 ms`) for noisy/juking dynamic actors.
+    /// Constant-velocity actors yield 0 residual and 0 lag; high-frequency tracker jitter is
+    /// attenuated without slowing brand-new pop-ups or hiding residuals from `dyn_cp_pad_m`.
     fn update_conformal_dyn_pad(&mut self, grid: &ScanGridView<'_>, now_s: f64) {
         let preds = grid.grid.predictions();
         let (pred_age, pred_h) = grid.grid.prediction_timing();
@@ -418,18 +423,26 @@ impl Mppi3dController {
         }
         let scan_stamp = now_s - pred_age.max(0.0);
         let dt = scan_stamp - self.prev_pred_stamp_s;
-        if dt < 0.04 {
+        let n = preds.len().min(MAX_FAST_PREDS);
+        if self.prev_pred_len == n && dt <= 1e-4 {
             return;
         }
         let inv_h = 1.0 / pred_h;
-        let n = preds.len().min(MAX_FAST_PREDS);
+        // Attenuate high-rate (>12.5 Hz) differentiation jitter without double-filtering
+        // lower-rate (5-10 Hz) upstream trackers that already smooth velocity over multiple scans.
+        let vel_alpha = if dt > 0.0 && dt < 0.08 {
+            1.0 - (-dt / 0.06).exp()
+        } else {
+            1.0
+        };
         let mut max_res = 0.0_f64;
-        if self.prev_pred_len > 0 && dt <= 0.60 {
-            for p in &preds[..n] {
-                let vx = (p.end_x - p.start_x) * inv_h;
-                let vy = (p.end_y - p.start_y) * inv_h;
-                let mut best_d = 0.85_f64;
-                let mut best_prev: Option<(f64, f64, f64, f64)> = None;
+        let mut next_preds = [(0.0, 0.0, 0.0, 0.0); MAX_FAST_PREDS];
+        for (dst, p) in next_preds[..n].iter_mut().zip(preds.iter()) {
+            let vx = (p.end_x - p.start_x) * inv_h;
+            let vy = (p.end_y - p.start_y) * inv_h;
+            let mut best_d = 0.85_f64;
+            let mut best_prev: Option<(f64, f64, f64, f64)> = None;
+            if self.prev_pred_len > 0 && dt > 0.0 && dt <= 0.60 {
                 for &(psx, psy, pvx, pvy) in &self.prev_preds[..self.prev_pred_len] {
                     let ex = psx + pvx * dt;
                     let ey = psy + pvy * dt;
@@ -439,32 +452,35 @@ impl Mppi3dController {
                         best_prev = Some((ex, ey, pvx, pvy));
                     }
                 }
-                if let Some((ex, ey, pvx, pvy)) = best_prev {
-                    let pos_err_rate = (p.start_x - ex).hypot(p.start_y - ey) / dt.max(0.08);
-                    let dv_mag = (vx - pvx).hypot(vy - pvy);
-                    let score = (0.35 * pos_err_rate + 0.45 * dv_mag - 0.14).clamp(0.0, 0.42);
-                    if score > max_res {
-                        max_res = score;
-                    }
+            }
+            if let Some((ex, ey, pvx, pvy)) = best_prev {
+                let pos_err_rate = (p.start_x - ex).hypot(p.start_y - ey) / dt.max(0.08);
+                let dv_mag = (vx - pvx).hypot(vy - pvy);
+                let score = (0.35 * pos_err_rate + 0.45 * dv_mag - 0.14).clamp(0.0, 0.42);
+                if score > max_res {
+                    max_res = score;
                 }
+                *dst = (
+                    p.start_x,
+                    p.start_y,
+                    pvx + vel_alpha * (vx - pvx),
+                    pvy + vel_alpha * (vy - pvy),
+                );
+            } else {
+                *dst = (p.start_x, p.start_y, vx, vy);
             }
         }
         if max_res > self.dyn_cp_pad_m {
-            self.dyn_cp_pad_m += 0.55 * (max_res - self.dyn_cp_pad_m);
+            let rise = if dt > 0.0 && dt < 0.08 { 1.0 - (-dt / 0.125).exp() } else { 0.55 };
+            self.dyn_cp_pad_m += rise * (max_res - self.dyn_cp_pad_m);
         } else {
-            self.dyn_cp_pad_m = (self.dyn_cp_pad_m * 0.985).max(max_res);
+            let decay = if dt > 0.0 && dt < 0.08 { (-dt / 6.6).exp() } else { 0.985 };
+            self.dyn_cp_pad_m = (self.dyn_cp_pad_m * decay).max(max_res);
             if self.dyn_cp_pad_m < 0.01 {
                 self.dyn_cp_pad_m = 0.0;
             }
         }
-        for (dst, p) in self.prev_preds[..n].iter_mut().zip(preds.iter()) {
-            *dst = (
-                p.start_x,
-                p.start_y,
-                (p.end_x - p.start_x) * inv_h,
-                (p.end_y - p.start_y) * inv_h,
-            );
-        }
+        self.prev_preds[..n].copy_from_slice(&next_preds[..n]);
         self.prev_pred_len = n;
         self.prev_pred_stamp_s = scan_stamp;
     }
@@ -619,7 +635,7 @@ impl Mppi3dController {
                 }
                 let raw = LtNavTwist { vx: 0.0, vy: 0.0, wz: raw_wz };
                 let cmd = self.shape_command(
-                    raw, dt_ctrl, -v_max, v_max, vy_max, w_max, v_min, acc_max, w_acc_max,
+                    raw, dt_ctrl, -v_max, v_max, vy_max, w_max, v_min, acc_max, w_acc_max, false,
                 );
                 self.consecutive_blocked = 0;
                 Some(Mppi3dStepOutcome::Command {
@@ -671,7 +687,7 @@ impl Mppi3dController {
         (Some((hl, hw, min_d, corner_shell)), start_blocked)
     }
 
-    /// Standard Nav2 MPPI fixed-temperature softmax + 5-pt Savitzky-Golay + exact fallback.
+    /// Standard Nav2 MPPI fixed-temperature softmax + 5-pt Savitzky-Golay + exact verification.
     #[allow(clippy::too_many_arguments)]
     fn fuse_and_verify_control(
         &mut self,
@@ -687,7 +703,9 @@ impl Mppi3dController {
         has_preds: bool,
     ) -> ([[f64; 3]; HORIZON_STEPS], [[f64; 3]; HORIZON_STEPS], RolloutEval) {
         let best_vx0 = self.candidates[best_idx][0][0];
+        let best_wz0 = self.candidates[best_idx][0][2];
         let best_side = self.lateral_bias[best_idx];
+        let wz_guard = has_preds && best_wz0.abs() > 0.25;
         let inv_t = 1.0 / temp.max(0.05);
         let mut sum = [[0.0; 3]; HORIZON_STEPS];
         let (mut w_sum, mut w2_sum) = (0.0_f64, 0.0_f64);
@@ -695,15 +713,20 @@ impl Mppi3dController {
             if !self.feasible[k] {
                 continue;
             }
-            // Keep forward/reverse and left/right bimodal branches separated during averaging.
+            // Keep forward/reverse, left/right, and opposite-turn bimodal branches separated.
             let vx0 = self.candidates[k][0][0];
-            if (best_vx0 >= -0.02 && vx0 < -0.02) || (best_vx0 < -0.02 && vx0 > -0.02) {
+            let vx_early = vx0.min(self.candidates[k][1][0]).min(self.candidates[k][2][0]);
+            if (best_vx0 >= -0.02 && vx_early < -0.02) || (best_vx0 < -0.02 && vx0 > -0.02) {
                 continue;
             }
-            let side_thr = if has_preds { 0.08 } else { 0.20 };
-            if best_side.abs() > side_thr
-                && (self.lateral_bias[k] * best_side < if has_preds { 0.0 } else { -0.04 })
-            {
+            if has_preds {
+                if best_side.abs() > 0.04 && self.lateral_bias[k] * best_side <= 0.0 {
+                    continue;
+                }
+                if wz_guard && self.candidates[k][0][2] * best_wz0 < -0.05 {
+                    continue;
+                }
+            } else if best_side.abs() > 0.20 && self.lateral_bias[k] * best_side < -0.04 {
                 continue;
             }
             let delta = (self.costs[k] - best.min_cost).max(0.0);
@@ -732,10 +755,14 @@ impl Mppi3dController {
 
         let anchor = LtNavTwist { vx: u_blend[0][0], vy: u_blend[0][1], wz: u_blend[0][2] };
         let u_star = savitzky_golay_smooth(&u_blend, anchor, v_lo, v_max, vy_max, w_max);
+        let u_warm = u_star;
         let star_eval = self.eval_exact(&u_star, ctx, has_preds);
         let cost_tol = if has_preds { 0.25 } else { 1.5 };
-        if star_eval.feasible && star_eval.cost <= best.best_eval.cost + cost_tol {
-            (u_star, u_star, star_eval)
+        let clr_drop = has_preds
+            && best.best_eval.min_clearance_m >= 0.04
+            && star_eval.min_clearance_m < best.best_eval.min_clearance_m - 0.03;
+        if star_eval.feasible && star_eval.cost <= best.best_eval.cost + cost_tol && !clr_drop {
+            (u_star, u_warm, star_eval)
         } else {
             // `candidates[best_idx]` was already verified under the identical exact 3D predicate.
             (self.candidates[best_idx], self.candidates[best_idx], best.best_eval)
@@ -791,6 +818,7 @@ impl Mppi3dController {
                 self.u_seq = [[0.0; 3]; HORIZON_STEPS];
                 self.detour_side = 0;
                 self.detour_hold_until_s = -1.0;
+                self.reverse_yield_until_s = -1.0;
             }
         }
         self.last_pos = Some(pos);
@@ -1015,9 +1043,9 @@ impl Mppi3dController {
         } else {
             (init_exec_u, 0.0)
         };
-        if self.detour_side != 0 && (has_preds || (now_s >= self.detour_hold_until_s && start_cross.abs() < 0.10)) {
-            self.detour_side = 0;
-        }
+        self.update_detour_side_hold(
+            pos, ref_here_pt, start_tan_cos, start_tan_sin, start_cross, now_s, has_preds,
+        );
         let eff_esdf_margin = (esdf_margin + loc_u + 2.0 * self.lat_slip_vy.abs()).min(0.55);
         let crit_margin = (if has_preds { 0.05 } else { 0.07 } + 0.5 * loc_u + 1.5 * self.lat_slip_vy.abs()).min(eff_esdf_margin);
         let mut ctx = RolloutCtx {
@@ -1046,7 +1074,6 @@ impl Mppi3dController {
             in_start_margin,
             on_slope,
             turn_blocked,
-            narrow_rev_ok: has_preds && !on_slope && start_esdf < cyl_rad + 0.56 && init_exec_u[0] < -0.15,
             reverse_yield: false,
             soft_dyn: false,
             departure_floor,
@@ -1056,7 +1083,7 @@ impl Mppi3dController {
             inv_margin: 1.0 / eff_esdf_margin.max(0.08),
             crit_margin,
             inv_crit: 1.0 / crit_margin.max(0.04),
-            cross_w: if on_slope { 4.5 } else if has_corridor_preds { 1.2 } else { 2.2 },
+            cross_w: if on_slope { 4.5 } else if has_preds { (1.4 - 1.3 * eff_cp_pad).max(0.85) } else { 2.2 },
             bypass_active: false,
             detour_side: self.detour_side,
             end_goal_s_thr: self.ref_total_s - 0.35,
@@ -1071,60 +1098,30 @@ impl Mppi3dController {
         };
 
         // 5. Uniform motion-primitive seeds + AR(1) Gaussian MPPI sampling.
-        // Detect a closing head-on dynamic actor at body elevation so narrow stairs yield
-        // proactively while wide corridors and crossing pedestrians never drift into reverse.
-        let mut stair_closing_pred = false;
-        let mut close_headon_pred = false;
-        if has_preds {
-            let narrow_lane = start_cross.abs() < 0.25 && start_esdf < cyl_rad + 0.56;
-            for p in grid.grid.predictions() {
-                if p.min_z > pos[2] + 0.85 || p.max_z < pos[2] - 0.55 {
-                    continue;
-                }
-                let dx = p.start_x - pos[0];
-                let dy = p.start_y - pos[1];
-                let fwd = dx * start_tan_cos + dy * start_tan_sin;
-                let lat = (-dx * start_tan_sin + dy * start_tan_cos).abs();
-                let vel_fwd = (p.end_x - p.start_x) * start_tan_cos + (p.end_y - p.start_y) * start_tan_sin;
-                if fwd > 0.20 && lat < 0.70 && vel_fwd < -0.25 {
-                    if on_slope && start_esdf < cyl_rad + 0.55 && fwd < 2.6 {
-                        stair_closing_pred = true;
-                    }
-                    if (narrow_lane && fwd < 2.6) || (start_cross.abs() < 0.45 && fwd < 1.45) {
-                        close_headon_pred = true;
-                    }
-                }
-            }
-        }
-        let w_max = if stair_closing_pred {
-            w_max.min(0.22)
-        } else if on_slope && has_preds {
+        let w_max = if (on_slope || (!self.ref_is_flat && ref_here_esdf < cyl_rad + 0.65)) && has_preds {
             w_max.min(0.32)
         } else {
             w_max
         };
-        let v_rev_lo = if has_preds {
-            -(0.75 * v_max).clamp(0.30_f64.min(v_max), 0.60)
+        let v_rev_max = if on_slope {
+            v_max.clamp(0.45_f64.min(v_max), 0.56_f64.min(v_max))
         } else {
-            -bounded_reverse_limit(v_max)
+            (0.85 * cfg_v_max).clamp(0.35_f64.min(cfg_v_max), 0.72_f64.min(cfg_v_max))
         };
-        let mut v_lo = if stair_closing_pred || close_headon_pred || in_start_margin || turn_blocked {
-            v_rev_lo
+        let mut v_lo = if in_start_margin || turn_blocked {
+            -bounded_reverse_limit(v_max)
         } else {
             0.0
         };
-        if stair_closing_pred {
-            ctx.reverse_yield = true;
-        }
-        let dyn_shoulder = ((ref_here_esdf - cyl_rad) - 0.07).clamp(0.52, 1.15);
+        let shoulder_lat = ((ref_here_esdf - cyl_rad) - 0.08).clamp(0.48, 1.15);
         let mut core_k = self.build_core_seeds(
-            pos, start_cy, start_sy, v_lo, v_max, vy_max, w_max, on_slope, dyn_shoulder,
+            pos, start_cy, start_sy, v_lo, v_max, vy_max, w_max, on_slope, shoulder_lat,
         );
         let mut best = EvalBest::new(start_s, d_goal_3d);
         self.eval_range(0..core_k, &ctx, has_preds, &mut best);
-        // When pure pursuit along the centerline collides with a 3D obstacle ahead, probe exact 3D
-        // open bypass lanes laterally and shift `ctx.target_pt` onto the verified-clear shoulder
-        // gate so MPPI steers smoothly around overhangs/curbs/stair boxes without a 2D A* grid.
+        // When pure pursuit collides with a 3D obstacle ahead, probe exact 3D open bypass lanes
+        // laterally and shift `ctx.target_pt` onto the verified-clear shoulder gate so MPPI steers
+        // smoothly around overhangs/curbs/doorway jambs without a 2D A* grid.
         if !has_preds && core_k > 1 && !self.feasible[1] && self.lat_slip_vy.abs() <= 0.02 {
             if let Some(lat_lane) = self.probe_open_bypass_lane(
                 start_s, z_ref_offset, has_full_body, on_slope, grid,
@@ -1179,46 +1176,34 @@ impl Mppi3dController {
             self.pred_cache[..self.pred_cache_len].iter().any(|p| {
                 pos[2] >= p.min_z
                     && pos[2] <= p.max_z
-                    && p.end_xy[..12].iter().any(|&[px, py]| {
+                    && p.end_xy[..12.min(HORIZON_STEPS)].iter().any(|&[px, py]| {
                         let df = (fx0 - px) * (fx0 - px) + (fy0 - py) * (fy0 - py);
                         let dr = (rx0 - px) * (rx0 - px) + (ry0 - py) * (ry0 - py);
                         df.min(dr) <= p.hard_r_sq
                     })
             })
         };
-        let wide_open_dyn = start_esdf >= cyl_rad + 1.05 && ref_here_esdf >= cyl_rad + 1.05;
-        let stalled_under_threat = threat_hits_pos
-            && wide_open_dyn
-            && !on_slope
-            && best.best_k.is_some_and(|bk| {
-                let c = &self.candidates[bk];
-                0.25 * (c[0][0].hypot(c[0][1])
-                    + c[1][0].hypot(c[1][1])
-                    + c[2][0].hypot(c[2][1])
-                    + c[3][0].hypot(c[3][1]))
-                    < 0.15
-            });
-        if has_preds && (best.best_k.is_none() || stalled_under_threat) {
-            v_lo = v_rev_lo;
-            let rev_start = total_k.min(K_MAX_TOTAL.saturating_sub(12));
-            let rev_end = self.append_reverse_seeds(rev_start, v_lo, vy_max, w_max, on_slope);
-            ctx.reverse_yield = true;
-            best = EvalBest::new(start_s, d_goal_3d);
-            self.eval_range(0..rev_end, &ctx, true, &mut best);
-            if best.best_k.is_none() {
-                ctx.soft_dyn = true;
-                self.eval_range(0..rev_end, &ctx, true, &mut best);
-            }
-            if let Some(bk) = best.best_k {
-                let fb_center = self.candidates[bk];
-                self.candidates[0] = fb_center;
-                let refined_k = self.append_noise_candidates(1, K_FINE_NOISE, &fb_center, v_lo, v_max, vy_max, w_max);
-                best = EvalBest::new(start_s, d_goal_3d);
-                self.eval_range(0..refined_k, &ctx, true, &mut best);
-                total_k = refined_k;
-            } else {
-                total_k = rev_end;
-            }
+        let (relaxed_dyn, reverse_yielding) = if has_preds {
+            self.resolve_dynamic_yield(
+                &mut ctx, pos, start_cy, start_sy, start_s, d_goal_3d, start_cross,
+                start_tan_cos, start_tan_sin, ref_here_pt, ref_here_esdf,
+                cyl_rad, v_rev_max, vy_max, w_max, now_s, on_slope, threat_hits_pos,
+                grid, esdf, &mut best, &mut total_k,
+            )
+        } else {
+            self.reverse_yield_until_s = -1.0;
+            (false, false)
+        };
+        if reverse_yielding {
+            v_lo = -v_rev_max;
+        }
+        if relaxed_dyn
+            && !reverse_yielding
+            && start_esdf < cyl_rad + 0.35
+            && start_cross.abs() < 0.15
+            && best.best_eval.lateral_bias.abs() < 0.22
+        {
+            return self.fail_blocked("mppi_no_feasible_rollout");
         }
 
         let Some(best_idx) = best.best_k else {
@@ -1255,18 +1240,43 @@ impl Mppi3dController {
             0.0
         };
         let timeout_scale = (0.50 / v_max.clamp(0.15, 0.50)).min(2.5) * if on_slope { 1.5 } else { 1.0 };
+        let dynamic_yielding = has_corridor_preds || threat_hits_pos || reverse_yielding;
         let progress_status = self.progress_checker.update_scaled(
-            pos, yaw, start_yaw_err, measured_speed, now_s, has_corridor_preds, false, timeout_scale,
+            pos, yaw, start_yaw_err, measured_speed, now_s, dynamic_yielding, false, timeout_scale,
         );
         if progress_status.is_stalled() {
             return self.fail_blocked("mppi_local_minima_stall");
         }
+        if reverse_yielding && u_star[0][0] < -0.10 && now_s.is_finite() {
+            self.reverse_yield_until_s = self.reverse_yield_until_s.max(now_s + 0.35);
+        }
 
-        // Commit static obstacle bypass side briefly so wide detours do not oscillate left/right.
-        if !has_preds && star_eval.lateral_bias.abs() > 0.35 {
-            self.detour_side = if star_eval.lateral_bias > 0.0 { 1 } else { -1 };
-            if now_s.is_finite() {
-                self.detour_hold_until_s = now_s + 0.60;
+        // Commit bypass side briefly for static obstacles or a single oncoming actor so passes
+        // stay consistent without locking one corridor side across multi-actor crowds.
+        let (lat_sig, lock_thr) = if has_preds {
+            (star_eval.end_cross, 0.14)
+        } else {
+            (star_eval.lateral_bias, 0.35)
+        };
+        if !reverse_yielding
+            && (!has_preds || self.pred_cache_len == 1)
+            && lat_sig.abs() > lock_thr
+        {
+            let cand_side = if lat_sig > 0.0 { 1 } else { -1 };
+            let reversing_hold = has_preds
+                && self.detour_side != 0
+                && now_s.is_finite()
+                && now_s < self.detour_hold_until_s
+                && cand_side != self.detour_side;
+            let held_viable = reversing_hold && {
+                let hf = self.detour_side as f64;
+                (0..total_k).any(|k| self.feasible[k] && self.lateral_bias[k] * hf > 0.05)
+            };
+            if !reversing_hold || !held_viable || threat_hits_pos {
+                self.detour_side = cand_side;
+                if now_s.is_finite() {
+                    self.detour_hold_until_s = now_s + if has_preds { 0.90 } else { 0.60 };
+                }
             }
         }
 
@@ -1291,7 +1301,20 @@ impl Mppi3dController {
         {
             self.last_cmd.vx = measured_vel.vx.clamp(v_lo, v_max);
         }
-        let cmd = self.shape_command(raw_cmd, dt_ctrl, v_lo, v_max, vy_max, w_max, v_min, acc_max, w_acc_max);
+        let eff_w_acc = if has_preds {
+            (1.8 * w_acc_max).clamp(3.6, w_acc_max.max(4.5))
+        } else {
+            w_acc_max
+        };
+        let eff_acc = if has_preds {
+            (1.45 * acc_max).clamp(acc_max, acc_max.max(2.2))
+        } else {
+            acc_max
+        };
+        let urgent_brake = has_preds && raw_cmd.vx < self.last_cmd.vx - 0.15;
+        let cmd = self.shape_command(
+            raw_cmd, dt_ctrl, v_lo, v_max, vy_max, w_max, v_min, eff_acc, eff_w_acc, urgent_brake,
+        );
         self.record_cmd_hist(cmd, dt_ctrl);
         let alpha_vy = cfg.actuator.lag_alpha(dt_ctrl);
         let target_vy = cfg.actuator.effective_twist([cmd.vx, cmd.vy, cmd.wz])[1];
@@ -1307,6 +1330,221 @@ impl Mppi3dController {
             min_clearance_m: star_eval.min_clearance_m,
             local_path,
             margin_escaping: star_eval.escaped_margin,
+        }
+    }
+
+    /// Release committed detour side once expired near centerline, in multi-actor crowds, or
+    /// when a single approaching actor cuts directly into the committed side.
+    #[allow(clippy::too_many_arguments)]
+    fn update_detour_side_hold(
+        &mut self,
+        pos: [f64; 3],
+        ref_here_pt: [f64; 3],
+        start_tan_cos: f64,
+        start_tan_sin: f64,
+        start_cross: f64,
+        now_s: f64,
+        has_preds: bool,
+    ) {
+        if self.detour_side != 0 && now_s >= self.detour_hold_until_s && start_cross.abs() < 0.10 {
+            self.detour_side = 0;
+        }
+        if self.detour_side == 0 || !has_preds {
+            return;
+        }
+        if self.pred_cache_len > 1 {
+            self.detour_side = 0;
+            self.detour_hold_until_s = 0.0;
+            return;
+        }
+        let side_f = self.detour_side as f64;
+        let p = &self.pred_cache[0];
+        if pos[2] < p.min_z || pos[2] > p.max_z {
+            return;
+        }
+        let (dx, dy) = (p.end_xy[0][0] - pos[0], p.end_xy[0][1] - pos[1]);
+        let fwd = dx * start_tan_cos + dy * start_tan_sin;
+        let vx_p = (p.end_xy[1][0] - p.end_xy[0][0]) / HORIZON_DT_S;
+        let vy_p = (p.end_xy[1][1] - p.end_xy[0][1]) / HORIZON_DT_S;
+        if !(0.25..=3.2).contains(&fwd) || dx * vx_p + dy * vy_p >= -0.10 {
+            return;
+        }
+        let lat_now = -(p.end_xy[0][0] - ref_here_pt[0]) * start_tan_sin
+            + (p.end_xy[0][1] - ref_here_pt[1]) * start_tan_cos;
+        let lat_fut = -(p.end_xy[6][0] - ref_here_pt[0]) * start_tan_sin
+            + (p.end_xy[6][1] - ref_here_pt[1]) * start_tan_cos;
+        if lat_fut.abs() <= 1.35 && lat_fut * side_f > 0.06 && (lat_fut - lat_now) * side_f > 0.18 {
+            self.detour_side = 0;
+            self.detour_hold_until_s = 0.0;
+        }
+    }
+
+    /// Geometry-driven dynamic reverse-yield and minimax soft-dyn fallback.
+    /// Uses one physical corridor-passability check (`pass_room + |lat_ref| < hard_r + 0.02`)
+    /// across all widths instead of tiered width heuristics.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_dynamic_yield(
+        &mut self,
+        ctx: &mut RolloutCtx<'_>,
+        pos: [f64; 3],
+        start_cy: f64,
+        start_sy: f64,
+        start_s: f64,
+        d_goal_3d: f64,
+        start_cross: f64,
+        start_tan_cos: f64,
+        start_tan_sin: f64,
+        ref_here_pt: [f64; 3],
+        ref_here_esdf: f64,
+        cyl_rad: f64,
+        v_rev_max: f64,
+        vy_max: f64,
+        w_max: f64,
+        now_s: f64,
+        on_slope: bool,
+        threat_hits_pos: bool,
+        grid: &ScanGridView<'_>,
+        esdf: &LocalEsdf3d,
+        best: &mut EvalBest,
+        total_k: &mut usize,
+    ) -> (bool, bool) {
+        let ref_ahead_esdf = if self.ref_total_s > start_s + 0.25 {
+            let d1 = esdf.distance_m(self.sample_ref_at_s((start_s + 0.65).min(self.ref_total_s))) as f64;
+            let d2 = esdf.distance_m(self.sample_ref_at_s((start_s + 1.15).min(self.ref_total_s))) as f64;
+            d1.min(d2)
+        } else {
+            ref_here_esdf
+        };
+        let pass_room = (ref_here_esdf.min(ref_ahead_esdf) - cyl_rad).max(0.0);
+        let rear_ref_pt = [
+            ref_here_pt[0] - 0.90 * start_tan_cos,
+            ref_here_pt[1] - 0.90 * start_tan_sin,
+            ref_here_pt[2],
+        ];
+        let rear_room = (ref_here_esdf.max(esdf.distance_m(rear_ref_pt) as f64) - cyl_rad).max(0.0);
+        let wall_pad = (0.5 * grid.grid.resolution() + 0.04).max(0.07);
+        let axial_stair = on_slope && (ref_here_esdf - cyl_rad) < 0.65;
+
+        // Scan approaching actors for closing presence and physical lane-sealing head-ons.
+        let mut closing_ahead = false;
+        let mut lane_sealed = false;
+        let max_fwd = if axial_stair { 3.6 } else { 2.8 };
+        let force_fwd = if axial_stair { 3.6 } else { 1.85 };
+        for p in &self.pred_cache[..self.pred_cache_len] {
+            if pos[2] < p.min_z || pos[2] > p.max_z {
+                continue;
+            }
+            let (dx, dy) = (p.end_xy[0][0] - pos[0], p.end_xy[0][1] - pos[1]);
+            let fwd = dx * start_tan_cos + dy * start_tan_sin;
+            let lat = -dx * start_tan_sin + dy * start_tan_cos;
+            let vx_p = (p.end_xy[1][0] - p.end_xy[0][0]) / HORIZON_DT_S;
+            let vy_p = (p.end_xy[1][1] - p.end_xy[0][1]) / HORIZON_DT_S;
+            if fwd <= -0.15 || fwd >= max_fwd || lat.abs() >= 0.65 || dx * vx_p + dy * vy_p >= -0.10 {
+                continue;
+            }
+            closing_ahead = true;
+            let headon = (vx_p * start_tan_cos + vy_p * start_tan_sin) < -0.15;
+            if fwd > 0.05 && fwd < force_fwd && headon {
+                let lat_ref = -(p.end_xy[0][0] - ref_here_pt[0]) * start_tan_sin
+                    + (p.end_xy[0][1] - ref_here_pt[1]) * start_tan_cos;
+                let robot_in_actor_lane = (start_cross - lat_ref).abs() < p.hard_r - 0.05;
+                if axial_stair
+                    || (pass_room + lat_ref.abs() < p.hard_r + 0.02
+                        && (robot_in_actor_lane || pass_room < 0.35))
+                {
+                    lane_sealed = true;
+                }
+            }
+        }
+
+        let best_prog = if best.best_k.is_some() { best.best_eval.end_s - start_s } else { -1.0 };
+        let fwd_stalled = best.best_k.is_none_or(|bk| {
+            let c = &self.candidates[bk];
+            let early_v = 0.25
+                * (c[0][0].hypot(c[0][1])
+                    + c[1][0].hypot(c[1][1])
+                    + c[2][0].hypot(c[2][1])
+                    + c[3][0].hypot(c[3][1]));
+            let early_w = 0.25 * (c[0][2].abs() + c[1][2].abs() + c[2][2].abs() + c[3][2].abs());
+            let stationary = early_v < 0.05 && early_w < 0.10 && best.best_eval.lateral_bias.abs() < 0.20;
+            stationary || (lane_sealed && best_prog < 0.55 && best.best_eval.lateral_bias.abs() < 0.45)
+        });
+        let hold_rev = !on_slope
+            && now_s.is_finite()
+            && now_s < self.reverse_yield_until_s
+            && (closing_ahead || threat_hits_pos)
+            && (best.best_k.is_none() || lane_sealed || (threat_hits_pos && fwd_stalled));
+        let need_rev = best.best_k.is_none()
+            || (threat_hits_pos && !on_slope && fwd_stalled)
+            || (lane_sealed && (axial_stair || fwd_stalled));
+        if !(need_rev || hold_rev) {
+            return (false, false);
+        }
+
+        let rev_start = (*total_k).min(K_MAX_TOTAL.saturating_sub(20));
+        let rev_end = self.build_reverse_yield_seeds(
+            rev_start, pos, start_cy, start_sy, v_rev_max, vy_max, w_max,
+            rear_room, wall_pad, axial_stair,
+        );
+
+        // Pass 1: strict collision-free reverse-yield (preferred over relaxing hard_r).
+        let mut rev_best = EvalBest::new(start_s, d_goal_3d);
+        ctx.reverse_yield = true;
+        self.eval_range(rev_start..rev_end, ctx, true, &mut rev_best);
+        if rev_best.best_k.is_some() {
+            self.feasible[..rev_start].fill(false);
+            *best = rev_best;
+            *total_k = rev_end;
+            return (false, true);
+        }
+        ctx.reverse_yield = false;
+
+        // Pass 2: minimax soft-dyn fallback (still hard-enforces t<2 braking core guard).
+        if best.best_k.is_some() && !lane_sealed {
+            return (false, false);
+        }
+        ctx.soft_dyn = true;
+        if lane_sealed {
+            let mut rel_rev = EvalBest::new(start_s, d_goal_3d);
+            ctx.reverse_yield = true;
+            self.eval_range(rev_start..rev_end, ctx, true, &mut rel_rev);
+            if rel_rev.best_k.is_some() {
+                self.feasible[..rev_start].fill(false);
+                *best = rel_rev;
+                *total_k = rev_end;
+                return (true, true);
+            }
+            ctx.reverse_yield = false;
+            if best.best_k.is_some() {
+                return (false, false);
+            }
+        }
+
+        // Passable lane with no strict rollout: compare soft-dyn forward vs soft-dyn reverse.
+        self.eval_range(0..rev_start, ctx, true, best);
+        let fwd_frozen = threat_hits_pos
+            && best.best_k.is_some_and(|fk| {
+                self.candidates[fk][0][0].hypot(self.candidates[fk][0][1]) < 0.12
+            });
+        let mut rel_rev = EvalBest::new(start_s, d_goal_3d);
+        ctx.reverse_yield = true;
+        self.eval_range(rev_start..rev_end, ctx, true, &mut rel_rev);
+        let take_rev = match (best.best_k, rel_rev.best_k) {
+            (None, Some(_)) => true,
+            (Some(_), Some(_)) if fwd_frozen => rel_rev.min_cost < best.min_cost + 50.0,
+            (Some(_), Some(_)) if threat_hits_pos || closing_ahead => {
+                rel_rev.min_cost + 35.0 < best.min_cost
+            }
+            _ => false,
+        };
+        if take_rev {
+            self.feasible[..rev_start].fill(false);
+            *best = rel_rev;
+            *total_k = rev_end;
+            (true, true)
+        } else {
+            ctx.reverse_yield = false;
+            (true, false)
         }
     }
 
@@ -1378,7 +1616,7 @@ impl Mppi3dController {
         let first_sign = if self.detour_side < 0 { -1.0 } else { 1.0 };
         let passes: &[bool] = if on_slope || has_full_body { &[false, true] } else { &[true] };
         for &allow_unobs in passes {
-            for &mag in &[0.12_f64, 0.22, 0.34, 0.50, 0.72, 1.00, 1.35] {
+            for &mag in &[0.34_f64, 0.50, 0.72, 1.00, 1.35] {
                 for &sgn in &[first_sign, -first_sign] {
                     let lat = sgn * mag;
                     let (ok0h, _, _) = pose_occ_3d(start_s, 0.5 * lat, None, allow_unobs);
@@ -1761,6 +1999,7 @@ impl Mppi3dController {
         v_min: f64,
         acc_max: f64,
         w_acc_max: f64,
+        urgent_brake: bool,
     ) -> LtNavTwist {
         let mut vx = raw.vx.clamp(v_lo, v_max);
         let mut vy = raw.vy.clamp(-vy_max, vy_max);
@@ -1771,7 +2010,11 @@ impl Mppi3dController {
         if wz.abs() < 0.015 && self.last_yaw_error_rad.abs() < 0.08 {
             wz = 0.0;
         }
-        let brake_max = (2.2 * acc_max).max(2.0);
+        let brake_max = if urgent_brake {
+            (3.5 * acc_max).max(4.0)
+        } else {
+            (2.2 * acc_max).max(2.0)
+        };
         let prev = self.last_cmd;
         vx = slew_asym(prev.vx, vx, acc_max * dt, brake_max * dt);
         vy = slew_asym(prev.vy, vy, acc_max * dt, brake_max * dt);
