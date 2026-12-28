@@ -31,7 +31,7 @@ const HORIZON_DT_S: f64 = 0.10;
 const K_FINE_NOISE: usize = 144;
 const K_BROAD_NOISE: usize = 64;
 const K_NOISE_TOTAL: usize = K_FINE_NOISE + K_BROAD_NOISE;
-const K_MAX_SEEDS: usize = 52;
+const K_MAX_SEEDS: usize = 60;
 const K_MAX_TOTAL: usize = K_NOISE_TOTAL + K_MAX_SEEDS;
 const RNG_INIT_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 const MAX_FAST_PREDS: usize = 16;
@@ -700,7 +700,10 @@ impl Mppi3dController {
             if (best_vx0 >= -0.02 && vx0 < -0.02) || (best_vx0 < -0.02 && vx0 > -0.02) {
                 continue;
             }
-            if best_side.abs() > 0.20 && self.lateral_bias[k] * best_side < -0.04 {
+            let side_thr = if has_preds { 0.08 } else { 0.20 };
+            if best_side.abs() > side_thr
+                && (self.lateral_bias[k] * best_side < if has_preds { 0.0 } else { -0.04 })
+            {
                 continue;
             }
             let delta = (self.costs[k] - best.min_cost).max(0.0);
@@ -730,7 +733,8 @@ impl Mppi3dController {
         let anchor = LtNavTwist { vx: u_blend[0][0], vy: u_blend[0][1], wz: u_blend[0][2] };
         let u_star = savitzky_golay_smooth(&u_blend, anchor, v_lo, v_max, vy_max, w_max);
         let star_eval = self.eval_exact(&u_star, ctx, has_preds);
-        if star_eval.feasible && star_eval.cost <= best.best_eval.cost + 1.5 {
+        let cost_tol = if has_preds { 0.25 } else { 1.5 };
+        if star_eval.feasible && star_eval.cost <= best.best_eval.cost + cost_tol {
             (u_star, u_star, star_eval)
         } else {
             // `candidates[best_idx]` was already verified under the identical exact 3D predicate.
@@ -1374,7 +1378,7 @@ impl Mppi3dController {
         let first_sign = if self.detour_side < 0 { -1.0 } else { 1.0 };
         let passes: &[bool] = if on_slope || has_full_body { &[false, true] } else { &[true] };
         for &allow_unobs in passes {
-            for &mag in &[0.55_f64, 0.75, 0.98, 1.20, 1.45, 1.70] {
+            for &mag in &[0.12_f64, 0.22, 0.34, 0.50, 0.72, 1.00, 1.35] {
                 for &sgn in &[first_sign, -first_sign] {
                     let lat = sgn * mag;
                     let (ok0h, _, _) = pose_occ_3d(start_s, 0.5 * lat, None, allow_unobs);
@@ -1384,9 +1388,8 @@ impl Mppi3dController {
                     }
                     let (ok1, _, z_cur) = pose_occ_3d(s_1, lat, zh(z_cur), allow_unobs);
                     let (oka, _, z_cur) = pose_occ_3d(s_a, lat, zh(z_cur), allow_unobs);
-                    let (okm2, _, z_cur) = pose_occ_3d(s_mid2, lat, zh(z_cur), allow_unobs);
-                    let (okb, _, _) = pose_occ_3d(s_b, lat, zh(z_cur), allow_unobs);
-                    if ok1 && oka && okm2 && okb {
+                    let (okm2, _, _) = pose_occ_3d(s_mid2, lat, zh(z_cur), allow_unobs);
+                    if ok1 && oka && okm2 {
                         return Some(lat);
                     }
                 }

@@ -129,22 +129,27 @@ impl Mppi3dController {
         }
         self.push_cand(&mut idx, K_MAX_SEEDS, warm);
 
-        // Seeds 1..=2: pure pursuit (1.0x) + curvature-pre-shaped (0.55x).
-        for &(v_scale, curv_shape) in &[(1.0_f64, false), (0.55, true)] {
+        // Seeds 1..=3: pure pursuit (1.0x), curvature-pre-shaped (0.55x), and blind-zone safe creep (<= 0.24 m/s).
+        for &(v_cap, curv_shape) in &[
+            (v_max, false),
+            (v_max * 0.55, true),
+            ((v_max * 0.28).min(0.24), true),
+        ] {
             let seq = self.build_pursuit_seed(
-                pos, start_cy, start_sy, v_max * v_scale, vy_max, w_max, curv_shape,
+                pos, start_cy, start_sy, v_cap, vy_max, w_max, curv_shape,
             );
             self.push_cand(&mut idx, K_MAX_SEEDS, seq);
         }
 
-        // CMU local_planner style lateral-offset parallel-lane pursuit seeds (shoulders & obstacle bypasses).
+        // CMU local_planner style lateral-offset parallel-lane pursuit seeds (doorway nudges & bypasses).
         let is_dyn = self.pred_cache_len > 0;
         let la_cut = if is_dyn { 0.45 } else { 0.40 };
         let sh_mid = (0.72 * dyn_shoulder).clamp(0.45, 0.80);
         let lat_offsets: &[(f64, f64, usize)] = if on_slope {
             &[
-                (0.45, 0.85, HORIZON_STEPS), (-0.45, 0.85, HORIZON_STEPS),
-                (0.68, 0.75, HORIZON_STEPS), (-0.68, 0.75, HORIZON_STEPS),
+                (0.14, 0.55, HORIZON_STEPS), (-0.14, 0.55, HORIZON_STEPS),
+                (0.32, 0.75, HORIZON_STEPS), (-0.32, 0.75, HORIZON_STEPS),
+                (0.55, 0.80, HORIZON_STEPS), (-0.55, 0.80, HORIZON_STEPS),
             ]
         } else if is_dyn {
             &[
@@ -154,9 +159,10 @@ impl Mppi3dController {
             ]
         } else {
             &[
-                (0.50, 0.90, HORIZON_STEPS), (-0.50, 0.90, HORIZON_STEPS),
-                (0.72, 0.85, HORIZON_STEPS), (-0.72, 0.85, HORIZON_STEPS),
-                (0.98, 0.75, HORIZON_STEPS), (-0.98, 0.75, HORIZON_STEPS),
+                (0.14, 0.50, HORIZON_STEPS), (-0.14, 0.50, HORIZON_STEPS),
+                (0.30, 0.65, HORIZON_STEPS), (-0.30, 0.65, HORIZON_STEPS),
+                (0.55, 0.85, HORIZON_STEPS), (-0.55, 0.85, HORIZON_STEPS),
+                (0.88, 0.75, HORIZON_STEPS), (-0.88, 0.75, HORIZON_STEPS),
             ]
         };
         for &(lat_off, v_frac, hold_t) in lat_offsets {
@@ -207,6 +213,14 @@ impl Mppi3dController {
                 &mut idx,
                 K_MAX_SEEDS,
                 [[vx_slow, 0.0, (wf * w_max).clamp(-w_max, w_max)]; HORIZON_STEPS],
+            );
+        }
+        let vx_creep = (0.24_f64).min(v_max).max(0.0);
+        for &wf in &[0.0, 0.45, -0.45] {
+            self.push_cand(
+                &mut idx,
+                K_MAX_SEEDS,
+                [[vx_creep, 0.0, (wf * w_max).clamp(-w_max, w_max)]; HORIZON_STEPS],
             );
         }
 

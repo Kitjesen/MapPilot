@@ -713,7 +713,7 @@ pub(crate) fn hop_clears_wall(
         // without severing 45-degree corridors at exact robot_radius.
         if dx != 0 && dy != 0 {
             let corner_min = if clearance >= 1.0 {
-                (clearance - 0.75).max(0.5)
+                (clearance - 0.85).max(0.25)
             } else {
                 clearance
             };

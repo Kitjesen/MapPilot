@@ -93,58 +93,6 @@ pub struct ScanBitmaps<'a> {
     pub measured: &'a [u8],
 }
 
-#[derive(Clone, Copy)]
-pub struct FlatOccPlane<'a> {
-    inflated: &'a [u8],
-    z_plane_off: usize,
-    sx: usize,
-    sy: usize,
-    origin_x: f32,
-    origin_y: f32,
-    inv_res: f32,
-    min_gx: f32,
-    max_gx: f32,
-    min_gy: f32,
-    max_gy: f32,
-}
-
-impl<'a> FlatOccPlane<'a> {
-    #[inline(always)]
-    pub fn twin_cylinder_local(&self, rx: f32, ry: f32, ox: f32, oy: f32) -> i32 {
-        let fx = self.origin_x + (rx + ox) * self.inv_res;
-        let fy = self.origin_y + (ry + oy) * self.inv_res;
-        if !(fx >= self.min_gx && fx <= self.max_gx && fy >= self.min_gy && fy <= self.max_gy) {
-            return -1;
-        }
-        let ix = fx as usize;
-        let iy = fy as usize;
-        if ix >= self.sx || iy >= self.sy {
-            return -1;
-        }
-        let lin = self.z_plane_off + iy * self.sx + ix;
-        if (self.inflated[lin >> 3] & (1u8 << (lin & 7))) != 0 {
-            return 1;
-        }
-
-        let bx = self.origin_x + (rx - ox) * self.inv_res;
-        let by = self.origin_y + (ry - oy) * self.inv_res;
-        if !(bx >= self.min_gx && bx <= self.max_gx && by >= self.min_gy && by <= self.max_gy) {
-            return -1;
-        }
-        let rix = bx as usize;
-        let riy = by as usize;
-        if rix >= self.sx || riy >= self.sy {
-            return -1;
-        }
-        let rlin = self.z_plane_off + riy * self.sx + rix;
-        if (self.inflated[rlin >> 3] & (1u8 << (rlin & 7))) != 0 {
-            1
-        } else {
-            0
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BodyProfile3d {
     pub support_height_m: f64,
@@ -1259,9 +1207,22 @@ impl<'a> ScanGridView<'a> {
         sp: SupportPose3d,
         ref_base_z: f64,
     ) -> bool {
-        if (sp.base_z - ref_base_z).abs() >= 0.08
-            || sp.pitch.abs() >= 0.14
-            || sp.roll.abs() >= 0.14
+        let res = self.grid.effective_resolution();
+        let tr = self
+            .grid
+            .body_profile
+            .map_or(0.20, |p| p.track_half_m.max(0.10));
+        let (z_thr, ang_thr) = if res > 0.055 {
+            (
+                (res + 0.02).max(0.08),
+                ((res / (2.0 * tr)).atan() + 0.02).clamp(0.14, 0.24),
+            )
+        } else {
+            (0.08, 0.14)
+        };
+        if (sp.base_z - ref_base_z).abs() >= z_thr
+            || sp.pitch.abs() >= ang_thr
+            || sp.roll.abs() >= ang_thr
         {
             return true;
         }
@@ -1325,9 +1286,22 @@ impl<'a> ScanGridView<'a> {
         sp: SupportPose3d,
         ref_base_z: f64,
     ) -> bool {
-        if (sp.base_z - ref_base_z).abs() >= 0.08
-            || sp.pitch.abs() >= 0.14
-            || sp.roll.abs() >= 0.14
+        let res = self.grid.effective_resolution();
+        let tr = self
+            .grid
+            .body_profile
+            .map_or(0.20, |p| p.track_half_m.max(0.10));
+        let (z_thr, ang_thr) = if res > 0.055 {
+            (
+                (res + 0.02).max(0.08),
+                ((res / (2.0 * tr)).atan() + 0.02).clamp(0.14, 0.24),
+            )
+        } else {
+            (0.08, 0.14)
+        };
+        if (sp.base_z - ref_base_z).abs() >= z_thr
+            || sp.pitch.abs() >= ang_thr
+            || sp.roll.abs() >= ang_thr
         {
             return true;
         }
@@ -1374,25 +1348,6 @@ impl<'a> ScanGridView<'a> {
             pose_pitch,
             support_height_m,
         )
-    }
-
-    #[inline]
-    pub fn flat_occ_plane(&self, start_pos: [f64; 3]) -> Option<FlatOccPlane<'a>> {
-        let z_plane_off = self.grid.flat_occ_z_plane(self.bits, start_pos[2])?;
-        let inv = self.grid.inv_resolution;
-        Some(FlatOccPlane {
-            inflated: self.bits.inflated,
-            z_plane_off,
-            sx: self.grid.size_x as usize,
-            sy: self.grid.size_y as usize,
-            origin_x: ((start_pos[0] - self.grid.axis_origin[0]) * inv) as f32,
-            origin_y: ((start_pos[1] - self.grid.axis_origin[1]) * inv) as f32,
-            inv_res: inv as f32,
-            min_gx: ((self.grid.aabb_min_eps[0] - self.grid.axis_origin[0]) * inv) as f32,
-            max_gx: ((self.grid.aabb_max_eps[0] - self.grid.axis_origin[0]) * inv) as f32,
-            min_gy: ((self.grid.aabb_min_eps[1] - self.grid.axis_origin[1]) * inv) as f32,
-            max_gy: ((self.grid.aabb_max_eps[1] - self.grid.axis_origin[1]) * inv) as f32,
-        })
     }
 
     #[inline]
@@ -2051,6 +2006,11 @@ impl<'a> ScanGridView<'a> {
             || expected_floor_z < self.grid.aabb_min[2]
             || expected_floor_z > self.grid.aabb_max[2]
         {
+            return false;
+        }
+        // Solid floor at the current level means the robot stands on an upper floor or
+        // landing rather than mid-air over a lower drop-off.
+        if self.has_ground_support(pos, support_height_m) {
             return false;
         }
         let ix0 = self.grid.axes[0].index(gp[0] - 0.15).max(0);
@@ -5159,9 +5119,7 @@ pub struct ScanGrid {
     size_z: i32,
     cell_count: usize,
     resolution: f64,
-    inv_resolution: f64,
     axes: [GridAxis; 3],
-    axis_origin: [f64; 3],
     aabb_min: [f64; 3],
     aabb_max: [f64; 3],
     aabb_min_eps: [f64; 3],
@@ -5219,7 +5177,6 @@ impl ScanGrid {
             GridAxis::new(cfg.aabb_min[1], safe_res),
             GridAxis::new(cfg.aabb_min[2], safe_res),
         ];
-        let inv_resolution = 1.0 / safe_res;
         let axis_origin = [
             (axes[0].base as f64 + axes[0].phase) * safe_res,
             (axes[1].base as f64 + axes[1].phase) * safe_res,
@@ -5258,9 +5215,7 @@ impl ScanGrid {
             size_z: cfg.size_z,
             cell_count,
             resolution: cfg.resolution,
-            inv_resolution,
             axes,
-            axis_origin,
             aabb_min: cfg.aabb_min,
             aabb_max: cfg.aabb_max,
             aabb_min_eps,

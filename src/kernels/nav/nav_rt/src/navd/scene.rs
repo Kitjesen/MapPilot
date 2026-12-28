@@ -2118,8 +2118,17 @@ fn pack_local_map_with_overlays(
             sup.resize(meta.bitmap_bytes, 0);
             obs.resize(meta.bitmap_bytes, 0);
             let zero_depth = depth_points.is_empty();
-            let ok = if zero_depth {
+            let ok = {
                 local_map.pack_z_cols_u128(scratch_meas_cols, scratch_kf_cols);
+                if !zero_depth {
+                    lingtu_nav_core::scan_grid::build_z_cols_u128(
+                        meas,
+                        meta.size_x,
+                        meta.size_y,
+                        meta.size_z,
+                        scratch_meas_cols,
+                    );
+                }
                 local_map.pack_ray_free_z_cols_u128(scratch_rf_cols);
                 classifier.classify_with_prior_cols_z_rf(
                     meta.size_x,
@@ -2137,30 +2146,10 @@ fn pack_local_map_with_overlays(
                     sup,
                     obs,
                 )
-            } else {
-                kf.resize(meta.bitmap_bytes, 0);
-                local_map.pack_known_free(kf);
-                classifier.classify_with_prior_z(
-                    meta.size_x,
-                    meta.size_y,
-                    meta.size_z,
-                    meta.resolution_m,
-                    meta.min_xyz,
-                    meas,
-                    kf,
-                    robot_pos,
-                    surface_cfg,
-                    None,
-                    |lx, ly, lz| local_map.hit_z_bounds_m(lx, ly, lz),
-                    sup,
-                    obs,
-                )
             };
             if ok {
-                if zero_depth {
-                    kf.resize(meta.bitmap_bytes, 0);
-                    local_map.pack_known_free(kf);
-                }
+                kf.resize(meta.bitmap_bytes, 0);
+                local_map.pack_known_free(kf);
                 sup_cols.resize(plane, 0);
                 sup_cols.copy_from_slice(&classifier.sup_cols()[..plane]);
                 obs_cols.resize(plane, 0);
@@ -2172,10 +2161,8 @@ fn pack_local_map_with_overlays(
                 classifier.kf_cols(),
                 robot_pos[2] - surface_cfg.support_height_m - 0.15,
             ) {
-                if zero_depth {
-                    kf.resize(meta.bitmap_bytes, 0);
-                    local_map.pack_known_free(kf);
-                }
+                kf.resize(meta.bitmap_bytes, 0);
+                local_map.pack_known_free(kf);
                 sup.fill(0);
                 obs.copy_from_slice(&meas[..meta.bitmap_bytes]);
                 sup_cols.resize(plane, 0);

@@ -281,8 +281,8 @@ pub(crate) fn slope_ok_for_segment(
     }
     // Align 1-cell metric-Z stair transitions with `adjacency::allows_metric_slope`
     // so 16x28 cm treads admitted by the prepared graph are preserved.
-    if has_surface_z && run <= 1.5 * res + EPS {
-        rise <= max_slope * run.max(0.28) + 0.02
+    if has_surface_z && run <= 3.0 * res + EPS {
+        rise <= max_slope * run.max(0.32) + 0.02
     } else {
         rise <= max_slope * run + EPS
     }
@@ -357,7 +357,9 @@ fn endpoint_surface_line_clear(
     let mut cy = ay;
     let mut t_cur = 0.0_f64;
     let mut prev: Option<(SurfaceCell, f64)> = None;
-    let max_missing = usize::from(!require_first && (bx - ax).abs().max((by - ay).abs()) <= 2);
+    // Allow up to 2 unobstructed sparse-scan floor pinholes on endpoint snaps while still
+    // strictly rejecting any `body_blocked` obstacle/wall cell along the connector line.
+    let max_missing = if (bx - ax).abs().max((by - ay).abs()) <= 6 { 2 } else { 1 };
     let mut missing = 0usize;
 
     loop {

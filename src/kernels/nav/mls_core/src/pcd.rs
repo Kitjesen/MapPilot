@@ -277,11 +277,11 @@ fn filter_voxel_runs<K: VoxelKey>(
         if has_dense_below && !has_above {
             continue;
         }
-        let max_speckle = if fine_grid { 1 } else { 2 };
-        // Drop isolated floating speckles or 1+1pt vertical streaks above a dense floor,
-        // keeping open-riser stair treads and real overhangs intact.
+        let max_speckle = 2;
+        // Drop isolated 1-2pt floating speckles or 1+1pt vertical streaks above a dense floor,
+        // keeping >=3pt open-riser stair treads and real overhangs intact.
         let sparse_noise = if count <= max_speckle && !has_below && !has_above {
-            has_dense_floor(key, i, 10, u64::from(count) * 8)
+            has_dense_floor(key, i, if fine_grid { 12 } else { 10 }, u64::from(count) * 8)
         } else if count == 1 {
             if !has_below && has_above && runs[i + 1].1.count == 1 {
                 let has_above2 =

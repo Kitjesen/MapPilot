@@ -9,7 +9,7 @@
 use super::*;
 
 const DT: f64 = HORIZON_DT_S;
-const UNOBS_SAFE_V: f64 = 0.22;
+const UNOBS_SAFE_V: f64 = 0.24;
 const UNSEEN_EXTRA_COST_PER_M: f64 = 8.5;
 const UNSEEN_STAIR_COST_PER_M: f64 = 2.0;
 const STEP_EXTRA_COST_PER_M: f64 = 4.0;
@@ -582,16 +582,17 @@ fn stage_cost<const HAS_PREDS: bool>(
 ) {
     let mut c = *cost;
 
-    // 1. ObstaclesCritic (Nav2-aligned): gentle wall-centering repulsion (max 11.3 < 15.5)
-    //    keeps both doorways and tight crowd passing lanes open; razor-thin 2 cm cushion
-    //    prevents actuator-slew wall brushes in wide halls, and scales up only on icy slip.
+    // 1. ObstaclesCritic (Nav2-aligned): gentle wall-centering repulsion (max 6.48 < 8.37 at 0.3 m/s)
+    //    keeps tight legal doorways open instead of letting [0,0,0] win by cost inversion;
+    //    dynamic cushion prevents actuator-slew wall brushes, and scales up on icy slip.
     if clr < ctx.eff_esdf_margin {
         let slip_boost = 1.0 + 30.0 * ctx.lat_slip_vy.abs();
+        let (w_soft, w_crit) = if HAS_PREDS { (1.8, 4.5) } else { (1.2, 2.4) };
         let pen = (ctx.eff_esdf_margin - clr) * ctx.inv_margin;
-        c += 1.8 * slip_boost * pen * pen * DT;
+        c += w_soft * slip_boost * pen * pen * DT;
         if clr < ctx.crit_margin {
             let cpen = (ctx.crit_margin - clr) * ctx.inv_crit;
-            c += 4.5 * slip_boost * cpen * cpen * DT;
+            c += w_crit * slip_boost * cpen * cpen * DT;
         }
         if HAS_PREDS && clr < 0.02 {
             let spen = (0.02 - clr) * (1.0 / 0.02);

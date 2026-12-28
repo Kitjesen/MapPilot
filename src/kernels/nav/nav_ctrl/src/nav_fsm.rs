@@ -42,7 +42,7 @@ const DEFERRED_BLOCKAGE_TTL_S: f64 = 8.0;
 const DEFAULT_BLOCK_RADIUS_M: f64 = 0.3;
 const MIN_BLOCK_RADIUS_M: f64 = 0.05;
 const START_MARGIN_M: f64 = 0.05;
-const BLOCK_HALF_HEIGHT_M: f64 = 1.0;
+const BLOCK_HALF_HEIGHT_M: f64 = 0.45;
 const MERGE_DISTANCE_M: f64 = 0.15;
 
 #[repr(C)]
