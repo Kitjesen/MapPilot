@@ -459,16 +459,28 @@ fn levels_step_ok(
 }
 
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn levels_step_ok_span(
     levels: &[(i32, u32)],
     za: i32,
     idx_a: usize,
     step_cells: i32,
     distance: i32,
+    ray_step: f32,
+    resolution: f64,
     metric_step: Option<(&[f32], f32)>,
 ) -> bool {
     let max_dz = step_cells.saturating_mul(distance);
-    let scaled_metric = metric_step.map(|(zs, limit)| (zs, limit * (distance as f32)));
+    let res = if resolution.is_finite() && resolution > 1e-4 {
+        resolution as f32
+    } else {
+        0.20
+    };
+    let scaled_metric = metric_step.map(|(zs, limit)| {
+        let run_m = (distance as f32) * ray_step * res;
+        let max_m = (limit * (distance as f32)).min(limit.max(run_m * 0.90));
+        (zs, max_m)
+    });
     levels
         .iter()
         .any(|&(tz, nb_idx)| cell_step_ok(za, idx_a, tz, nb_idx, max_dz, scaled_metric))
@@ -757,7 +769,16 @@ fn wall_seed_distance<'a, C: LevelLookup<'a>, O: OccLookup>(
             let sx = cell.x + dx * distance;
             let sy = cell.y + dy * distance;
             if let Some(lvls) = columns.levels_at(sx, sy) {
-                if levels_step_ok_span(lvls, cell.z, cell_idx, step_cells, distance, metric_step) {
+                if levels_step_ok_span(
+                    lvls,
+                    cell.z,
+                    cell_idx,
+                    step_cells,
+                    distance,
+                    ray_step,
+                    resolution,
+                    metric_step,
+                ) {
                     resumes_same_layer = true;
                     break;
                 }
@@ -1147,36 +1168,38 @@ pub(crate) fn compute_stair_exempt(
 
     // Pass 2: resolution-scaled landing connectors (`wall >= landing_min_wall`) bridging
     // wide treads and compact switchback mid-landings.
-    let mut next_frontier = Vec::new();
-    for _ in 0..dilate_hops {
-        next_frontier.clear();
-        for &u_u32 in &frontier {
-            let u = u_u32 as usize;
-            let cu = cells[u];
-            for &(dx, dy, run) in &DIRS_8 {
-                let Some(lvls) = get_levels(cu.x + dx, cu.y + dy) else {
-                    continue;
-                };
-                for &(tz, v_u32) in lvls {
-                    let v = v_u32 as usize;
-                    if mark[v] != 0
-                        || wall[v] + 1e-6 >= clearance
-                        || wall[v] + 1e-4 < landing_min_wall
-                        || is_narrow_elevated_crest(v)
-                        || !walkable_step(u, cu, dx, dy, run, tz, v)
-                    {
+    if landing_min_wall + 1e-4 < clearance {
+        let mut next_frontier = Vec::new();
+        for _ in 0..dilate_hops {
+            next_frontier.clear();
+            for &u_u32 in &frontier {
+                let u = u_u32 as usize;
+                let cu = cells[u];
+                for &(dx, dy, run) in &DIRS_8 {
+                    let Some(lvls) = get_levels(cu.x + dx, cu.y + dy) else {
                         continue;
+                    };
+                    for &(tz, v_u32) in lvls {
+                        let v = v_u32 as usize;
+                        if mark[v] != 0
+                            || wall[v] + 1e-6 >= clearance
+                            || wall[v] + 1e-4 < landing_min_wall
+                            || is_narrow_elevated_crest(v)
+                            || !walkable_step(u, cu, dx, dy, run, tz, v)
+                        {
+                            continue;
+                        }
+                        mark[v] = 1;
+                        marked_list.push(v_u32);
+                        next_frontier.push(v_u32);
                     }
-                    mark[v] = 1;
-                    marked_list.push(v_u32);
-                    next_frontier.push(v_u32);
                 }
             }
+            if next_frontier.is_empty() {
+                break;
+            }
+            std::mem::swap(&mut frontier, &mut next_frontier);
         }
-        if next_frontier.is_empty() {
-            break;
-        }
-        std::mem::swap(&mut frontier, &mut next_frontier);
     }
 
     // Follow monotonic slope into adjacent `wall >= clearance` ramp cells (4 hops) so a
@@ -2675,5 +2698,64 @@ mod tests {
         );
         let exempt = compute_stair_exempt(&cells, &cols, &wall, cfg, 1.0, Some(&sz), 0.265, res);
         assert!(exempt.is_empty(), "7 deg sidewalk border must not be exempted");
+    }
+
+    // 0.10 m mezzanine at z=1.50 m overlooking 1F at z=0.00 m (zero shadows) must mark
+    // the upper cliff edge wall=0 instead of treating distant 1F as a same-layer resume.
+    #[test]
+    fn mezzanine_cliff_marks_wall_zero() {
+        let res = 0.10_f64;
+        let cz_1f = (0.00_f64 / res - 0.5).floor() as i32;
+        let cz_2f = (1.50_f64 / res - 0.5).floor() as i32;
+        let mut paired: Vec<(SurfaceCell, f32)> = Vec::new();
+        for x in 0..=25 {
+            for y in 0..=10 {
+                paired.push((SurfaceCell::new(x, y, cz_1f), 0.00_f32));
+                if x <= 10 {
+                    paired.push((SurfaceCell::new(x, y, cz_2f), 1.50_f32));
+                }
+            }
+        }
+        paired.sort_unstable_by_key(|&(c, _)| c);
+        let cells: Vec<SurfaceCell> = paired.iter().map(|&(c, _)| c).collect();
+        let sz: Vec<f32> = paired.iter().map(|&(_, z)| z).collect();
+        let cols = ColumnGrid::from_sorted_indexed(&cells);
+        let occ_cols = ColumnGrid::from_sorted_z(&cells);
+        let metric_occ = MetricOccClearance {
+            grid: &cols,
+            min_z: &sz,
+            max_z: &sz,
+            clearance_m: 0.74,
+        };
+        let cfg = GraphConfig {
+            node_spacing_cells: 4,
+            max_link_cells: 4,
+            wall_clearance_cells: 3,
+            max_step_cells: 3,
+            ..GraphConfig::default()
+        };
+        let metric = crate::adjacency::MetricStep::new(&sz, 0.265, res);
+        let adj = crate::adjacency::build_adjacency_with_columns_metric(&cells, &cols, cfg, metric);
+        let wall = wall_distances_grid_with_occupied_metric(
+            &cells,
+            &adj,
+            &cols,
+            3,
+            Some((&occ_cols, 8)),
+            Some(metric_occ),
+            Some((&sz, 0.265)),
+            res,
+        );
+        let edge_idx = cols.find_index(SurfaceCell::new(10, 5, cz_2f)).unwrap();
+        let inner_idx = cols.find_index(SurfaceCell::new(5, 5, cz_2f)).unwrap();
+        assert_eq!(
+            wall[edge_idx], 0.0,
+            "0.10 m mezzanine cliff edge over 1F must have wall=0"
+        );
+        assert!(
+            wall[inner_idx] >= 4.0,
+            "mezzanine interior must retain clearance, got {}",
+            wall[inner_idx]
+        );
     }
 }

@@ -9,10 +9,9 @@ use crate::ground_query::{self, LtMlsGroundConfig};
 use crate::query::{QueryError, QueryStage};
 use crate::route_check::{self, LtMlsMetricRegion, LtMlsPoint, LtMlsPose};
 use crate::{
-    LtMlsCell, LtMlsConfig, LtMlsGraphConfig, PlannerState, SurfaceCell,
-    LT_MLS_QUERY_BUDGET, LT_MLS_QUERY_CANCELLED, LT_MLS_QUERY_EDGE_SEARCH,
-    LT_MLS_QUERY_ENDPOINT_ATTACH, LT_MLS_QUERY_GOAL_ATTACH, LT_MLS_QUERY_NONE,
-    LT_MLS_QUERY_START_ATTACH,
+    LtMlsCell, LtMlsConfig, LtMlsGraphConfig, PlannerState, LT_MLS_QUERY_BUDGET,
+    LT_MLS_QUERY_CANCELLED, LT_MLS_QUERY_EDGE_SEARCH, LT_MLS_QUERY_ENDPOINT_ATTACH,
+    LT_MLS_QUERY_GOAL_ATTACH, LT_MLS_QUERY_NONE, LT_MLS_QUERY_START_ATTACH,
 };
 
 fn surface_height_at(
@@ -113,11 +112,8 @@ pub struct LtMlsPlanMeta {
     pub failure_cell: LtMlsCell,
     pub start_raw_outside_bounds: u8,
     pub goal_raw_outside_bounds: u8,
-    pub start_snapped: u8,
-    pub goal_snapped: u8,
     pub used_surface_graph: u8,
     pub used_rust_graph: u8,
-    pub _pad: [u8; 2],
 }
 
 pub(crate) fn body_height(cfg: &LtMlsPlannerConfig, resolution: f64) -> f64 {
@@ -128,30 +124,6 @@ pub(crate) fn body_height(cfg: &LtMlsPlannerConfig, resolution: f64) -> f64 {
     } else {
         0.6
     }
-}
-
-pub(crate) fn body_vertical_extent(cfg: &LtMlsPlannerConfig, resolution: f64) -> (f64, f64) {
-    if cfg.support_height_m <= 0.0 {
-        let above = if cfg.body_clearance_below_m > 0.0 || cfg.body_clearance_above_m > 0.0 {
-            resolution.max(cfg.body_clearance_below_m + cfg.body_clearance_above_m)
-        } else {
-            0.6
-        };
-        return (0.0, above);
-    }
-    let explicit_body = cfg.body_clearance_below_m > 0.0 || cfg.body_clearance_above_m > 0.0;
-    (
-        if explicit_body {
-            cfg.body_clearance_below_m.max(0.0)
-        } else {
-            resolution
-        },
-        if explicit_body {
-            cfg.body_clearance_above_m.max(0.0)
-        } else {
-            resolution
-        },
-    )
 }
 
 fn surface_query_window(cfg: &LtMlsPlannerConfig, resolution: f64) -> (f64, f64) {
@@ -167,30 +139,7 @@ fn surface_query_window(cfg: &LtMlsPlannerConfig, resolution: f64) -> (f64, f64)
     (stand_height, window)
 }
 
-#[inline]
-pub(crate) fn world_to_grid(p: LtMlsPoint, resolution: f64) -> SurfaceCell {
-    SurfaceCell::new(
-        (p.x / resolution).floor() as i32,
-        (p.y / resolution).floor() as i32,
-        (p.z / resolution).floor() as i32,
-    )
-}
-
-#[inline]
-pub(crate) fn grid_to_world(cell: SurfaceCell, resolution: f64) -> LtMlsPoint {
-    LtMlsPoint {
-        x: (cell.x as f64 + 0.5) * resolution,
-        y: (cell.y as f64 + 0.5) * resolution,
-        z: (cell.z as f64 + 0.5) * resolution,
-    }
-}
-
-pub(crate) fn is_inside_metric_bounds(
-    bounds: LtMlsMetricRegion,
-    cell: SurfaceCell,
-    resolution: f64,
-) -> bool {
-    let p = grid_to_world(cell, resolution);
+pub(crate) fn is_inside_metric_bounds(bounds: LtMlsMetricRegion, p: LtMlsPoint) -> bool {
     p.x >= bounds.min.x - METRIC_EPS
         && p.x <= bounds.max.x + METRIC_EPS
         && p.y >= bounds.min.y - METRIC_EPS
@@ -336,7 +285,7 @@ pub(crate) fn compute_metric_bounds(
         let snap_min = |v: f64| (v / resolution).floor() * resolution;
         let snap_max = |v: f64| ((v / resolution).floor() + 1.0) * resolution;
         let min_z = (bounds.min.z / resolution - 0.5).floor() * resolution;
-        let max_z = ((bounds.max.z / resolution - 0.5).floor() + 1.0) * resolution + bh;
+        let max_z = ((bounds.max.z / resolution - 0.5).floor() + 1.5) * resolution + bh;
         return Some(LtMlsMetricRegion {
             min: LtMlsPoint {
                 x: snap_min(bounds.min.x),
@@ -422,7 +371,7 @@ pub(crate) fn has_surface_support(
     let Some(bounds) = bounds else {
         return false;
     };
-    if !is_inside_metric_bounds(bounds, world_to_grid(point, resolution), resolution) {
+    if !is_inside_metric_bounds(bounds, point) {
         return false;
     }
     if cfg.ground_support == 0 {
@@ -489,33 +438,6 @@ pub fn plan_route(
     ext_regions: &[LtMlsExternalBlockedRegion],
     cancel: impl FnMut() -> bool,
 ) -> Result<(Vec<LtMlsPose>, LtMlsPlanMeta), i32> {
-    plan_route_with_cost(
-        state,
-        cfg,
-        resolution,
-        bounds,
-        start,
-        goal,
-        no_go_regions,
-        ext_regions,
-        None,
-        cancel,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn plan_route_with_cost(
-    state: &PlannerState,
-    cfg: &LtMlsPlannerConfig,
-    resolution: f64,
-    bounds: Option<LtMlsMetricRegion>,
-    start: LtMlsPose,
-    goal: LtMlsPose,
-    no_go_regions: &[LtMlsMetricRegion],
-    ext_regions: &[LtMlsExternalBlockedRegion],
-    cost_scale: Option<&dyn Fn([f64; 3]) -> f32>,
-    cancel: impl FnMut() -> bool,
-) -> Result<(Vec<LtMlsPose>, LtMlsPlanMeta), i32> {
     plan_route_with_live_and_cost(
         state,
         cfg,
@@ -526,7 +448,7 @@ pub fn plan_route_with_cost(
         no_go_regions,
         &[],
         ext_regions,
-        cost_scale,
+        None,
         cancel,
     )
 }
@@ -558,16 +480,10 @@ pub fn plan_route_with_live_and_cost(
         failure_segment: -1,
         ..LtMlsPlanMeta::default()
     };
-    meta.start_raw_outside_bounds = u8::from(
-        !bounds.is_some_and(|b| {
-            is_inside_metric_bounds(b, world_to_grid(start.point, resolution), resolution)
-        }),
-    );
-    meta.goal_raw_outside_bounds = u8::from(
-        !bounds.is_some_and(|b| {
-            is_inside_metric_bounds(b, world_to_grid(goal.point, resolution), resolution)
-        }),
-    );
+    meta.start_raw_outside_bounds =
+        u8::from(!bounds.is_some_and(|b| is_inside_metric_bounds(b, start.point)));
+    meta.goal_raw_outside_bounds =
+        u8::from(!bounds.is_some_and(|b| is_inside_metric_bounds(b, goal.point)));
     if cancel() {
         meta.outcome = LT_MLS_OUTCOME_CANCELLED;
         meta.failure_stage = LT_MLS_QUERY_CANCELLED;
@@ -713,24 +629,24 @@ pub fn plan_route_with_live_and_cost(
                     meta.outcome = LT_MLS_OUTCOME_EXHAUSTED;
                     if no_start {
                         meta.failure_stage = LT_MLS_QUERY_START_ATTACH;
-                        meta.endpoint_failure = LT_MLS_ENDPOINT_FAIL_START_SNAP;
                     }
                     if no_goal {
                         meta.failure_stage = LT_MLS_QUERY_GOAL_ATTACH;
-                        meta.endpoint_failure = LT_MLS_ENDPOINT_FAIL_GOAL_SNAP;
                     }
-                    if (no_start || meta.failure_stage == LT_MLS_QUERY_START_ATTACH)
-                        && meta.start_raw_outside_bounds == 0
-                    {
+                    if no_start || meta.failure_stage == LT_MLS_QUERY_START_ATTACH {
                         meta.endpoint_failure = LT_MLS_ENDPOINT_FAIL_START_SNAP;
-                        if ground_query::point_blocked_by_regions(
-                            state,
-                            query_start.point,
-                            &ground_cfg,
-                            &blocked_regions,
-                        ) {
+                        if meta.start_raw_outside_bounds == 0
+                            && ground_query::point_blocked_by_regions(
+                                state,
+                                query_start.point,
+                                &ground_cfg,
+                                &blocked_regions,
+                            )
+                        {
                             meta.start_failure = LT_MLS_TRAV_FAIL_EXTERNAL_PREBLOCKED_BODY;
                         }
+                    } else if no_goal || meta.failure_stage == LT_MLS_QUERY_GOAL_ATTACH {
+                        meta.endpoint_failure = LT_MLS_ENDPOINT_FAIL_GOAL_SNAP;
                     }
                 }
             }
@@ -794,7 +710,7 @@ pub fn plan_route_with_live_and_cost(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{GraphConfig, SurfaceConfig};
+    use crate::{GraphConfig, SurfaceCell, SurfaceConfig};
 
     fn default_planner_cfg() -> LtMlsPlannerConfig {
         LtMlsPlannerConfig {
@@ -926,5 +842,69 @@ mod tests {
             plan_route(&state, &cfg, 0.20, Some(bounds), start, goal, &[], &low_band, || false)
                 .unwrap();
         assert_eq!(low_meta.start_failure, LT_MLS_TRAV_FAIL_EXTERNAL_PREBLOCKED_BODY);
+    }
+
+    // Raw metric points strictly inside bounds.max.z + bh must not be rejected by Z quantization
+    // at either 0.10 m or 0.20 m.
+    #[test]
+    fn metric_bounds_no_z_round_reject() {
+        let mut cfg = default_planner_cfg();
+        cfg.support_height_m = 0.35;
+        cfg.body_clearance_above_m = 0.23; // bh = 0.58 m
+
+        for (res, top_z) in [(0.10_f64, 0.04_f64), (0.20_f64, 0.09_f64)] {
+            let pcd = format!(
+                "VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nWIDTH 4\nHEIGHT 1\nPOINTS 4\nDATA ascii\n\
+                0.0 0.0 0.0\n1.0 0.0 0.0\n0.0 1.0 0.0\n1.0 1.0 {top_z:.3}\n"
+            );
+            let (sc, gc) = derive_surface_and_graph_config(&cfg, res).unwrap();
+            let state = PlannerState::from_pcd_bytes(
+                pcd.as_bytes(),
+                res,
+                SurfaceConfig {
+                    clearance_cells: sc.clearance_cells,
+                    closing_passes: sc.closing_passes,
+                    closing_radius_cells: sc.closing_radius_cells,
+                },
+                GraphConfig {
+                    node_spacing_cells: gc.node_spacing_cells,
+                    max_link_cells: gc.max_link_cells,
+                    wall_clearance_cells: gc.wall_clearance_cells,
+                    wall_buffer_cells: gc.wall_buffer_cells,
+                    wall_buffer_weight: gc.wall_buffer_weight,
+                    step_penalty_weight: gc.step_penalty_weight,
+                    max_slope: gc.max_slope,
+                    max_step_cells: gc.max_step_cells,
+                    horizontal_hop_cells: gc.horizontal_hop_cells,
+                },
+            )
+            .unwrap();
+            let raw_max_z = state.bounds().unwrap().max.z;
+            let bh = body_height(&cfg, res);
+            let bounds = compute_metric_bounds(&state, &cfg, res).unwrap();
+            assert!(
+                bounds.max.z >= raw_max_z + bh - METRIC_EPS,
+                "res={res}: max_z {} < raw_max_z + bh {}",
+                bounds.max.z,
+                raw_max_z + bh
+            );
+            let inside = LtMlsPoint {
+                x: 0.5,
+                y: 0.5,
+                z: raw_max_z + bh - 0.01,
+            };
+            assert!(
+                is_inside_metric_bounds(bounds, inside),
+                "res={res}: point {:?} inside bounds.max.z+bh must be accepted (bounds={:?})",
+                inside,
+                bounds
+            );
+            let outside = LtMlsPoint {
+                x: 0.5,
+                y: 0.5,
+                z: bounds.max.z + 0.05,
+            };
+            assert!(!is_inside_metric_bounds(bounds, outside));
+        }
     }
 }

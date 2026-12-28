@@ -633,6 +633,20 @@ fn pack_xy(cx: i32, cy: i32) -> u64 {
     (ux << 21) | uy
 }
 
+#[inline]
+fn trajectory_probe_radius(resolution: f64) -> i32 {
+    ((0.25 / resolution).floor() as i32).clamp(1, 2)
+}
+
+#[inline]
+fn has_close_lower_voxel(occupied_z: &[f32], col_start: usize, k: usize) -> bool {
+    let zk = occupied_z[k];
+    (col_start..k).rev().any(|p| {
+        let dz = zk - occupied_z[p];
+        (0.05..=0.45).contains(&dz)
+    })
+}
+
 /// Estimate median sensor height above measured ground returns beneath `trajectory`.
 pub(crate) fn estimate_trajectory_sensor_height(
     trajectory: &[[f64; 3]],
@@ -640,7 +654,7 @@ pub(crate) fn estimate_trajectory_sensor_height(
     support_height_hint_m: f64,
     mut visit_column_z: impl FnMut(i32, i32, &mut dyn FnMut(f32)),
 ) -> Option<f32> {
-    let r_probe = ((0.25 / resolution).round() as i32).clamp(1, 3);
+    let r_probe = trajectory_probe_radius(resolution);
     let mut height_samples: Vec<f32> = Vec::with_capacity(trajectory.len());
     for &[px, py, pz] in trajectory {
         let cx0 = (px / resolution).floor() as i32;
@@ -693,7 +707,6 @@ pub(crate) fn carve_trajectory_corridor_ghosts(
     {
         return;
     }
-    let res = resolution as f32;
 
     let mut vox_map: FastHashMap<u64, u32> = fast_map_with_capacity(n);
     let mut cols: Vec<(i32, i32, u32, u32)> = Vec::with_capacity(n / 3 + 1);
@@ -726,8 +739,12 @@ pub(crate) fn carve_trajectory_corridor_ghosts(
         |cx, cy, visit| {
             if let Some(&cidx) = col_map.get(&pack_xy(cx, cy)) {
                 let (_, _, cs, ce) = cols[cidx as usize];
-                for k in cs as usize..ce as usize {
-                    visit(map.occupied_z[k]);
+                let col_start = cs as usize;
+                for k in col_start..ce as usize {
+                    // Skip stacked wall/leg/body voxels sitting 0.05..0.45 m above a floor.
+                    if !has_close_lower_voxel(&map.occupied_z, col_start, k) {
+                        visit(map.occupied_z[k]);
+                    }
                 }
             }
         },
@@ -760,13 +777,48 @@ pub(crate) fn carve_trajectory_corridor_ghosts(
     // Project walked trajectory proximity onto existing occupied columns only.
     const CORRIDOR_OUTER_R: f32 = 1.15;
     let r_cells = (f64::from(CORRIDOR_OUTER_R) / resolution).ceil() as i32;
-    let mut col_traj: FastHashMap<u32, Vec<(f32, f32, f32)>> =
+    let r_probe = trajectory_probe_radius(resolution);
+    let mut probe_gz: Vec<f32> = Vec::with_capacity(32);
+    let mut col_traj: FastHashMap<u32, Vec<(f32, f32, f32, f32)>> =
         fast_map_with_capacity((samples.len() * 8).min(cols.len()));
     for &[sx, sy, sz] in &samples {
-        let fz = sz as f32 - sensor_h;
+        let mut fz = sz as f32 - sensor_h;
         let pz = sz as f32;
         let cx0 = (sx / resolution).floor() as i32;
         let cy0 = (sy / resolution).floor() as i32;
+        // Probe observed ground under the sample so crouched/lying poses never carve floor.
+        probe_gz.clear();
+        for dx in -r_probe..=r_probe {
+            for dy in -r_probe..=r_probe {
+                let Some(&cidx) = col_map.get(&pack_xy(cx0 + dx, cy0 + dy)) else {
+                    continue;
+                };
+                let (_, _, cs, ce) = cols[cidx as usize];
+                let col_start = cs as usize;
+                for k in col_start..ce as usize {
+                    let gz = map.occupied_z[k];
+                    if gz < fz - 0.50 || gz > pz + 0.10 {
+                        continue;
+                    }
+                    if !has_close_lower_voxel(&map.occupied_z, col_start, k) {
+                        probe_gz.push(gz);
+                    }
+                }
+            }
+        }
+        let gz_ref = if !probe_gz.is_empty() {
+            probe_gz.sort_unstable_by(|a, b| a.total_cmp(b));
+            let gz = probe_gz[probe_gz.len() / 2];
+            if gz > fz + 0.12 {
+                if pz - gz < 0.20 {
+                    continue;
+                }
+                fz = fz.max(gz);
+            }
+            gz.max(fz)
+        } else {
+            fz
+        };
         for dx in -r_cells..=r_cells {
             for dy in -r_cells..=r_cells {
                 let cx = cx0 + dx;
@@ -783,10 +835,10 @@ pub(crate) fn carve_trajectory_corridor_ghosts(
                 let list = col_traj.entry(cidx).or_default();
                 if let Some(entry) = list.iter_mut().find(|e| (e.1 - fz).abs() < 1.50) {
                     if dxy < entry.0 {
-                        *entry = (dxy, fz, pz);
+                        *entry = (dxy, fz, pz, gz_ref);
                     }
                 } else {
-                    list.push((dxy, fz, pz));
+                    list.push((dxy, fz, pz, gz_ref));
                 }
             }
         }
@@ -844,12 +896,16 @@ pub(crate) fn carve_trajectory_corridor_ghosts(
     // Zone 1 (TGS filterExecutedBody) + Zone 2 floating operator-trail candidate marking.
     for (&cidx, entries) in &col_traj {
         let (_, _, cs, ce) = cols[cidx as usize];
-        for &(dxy, fz, pz) in entries {
+        let col_start = cs as usize;
+        for &(dxy, fz, pz, gz_ref) in entries {
             let zone1_hi = (pz + 0.12).min(fz + 0.55);
-            for k in cs as usize..ce as usize {
+            for k in col_start..ce as usize {
                 let zmin = map.occupied_min_z[k];
                 let zmax = map.occupied_max_z[k];
                 if dxy <= 0.25 && zmin >= fz + 0.12 && zmax <= zone1_hi {
+                    if k == col_start && zmax <= gz_ref + 0.08 {
+                        continue;
+                    }
                     removed[k] = true;
                     continue;
                 }
@@ -871,7 +927,6 @@ pub(crate) fn carve_trajectory_corridor_ghosts(
     let mut queue: Vec<usize> = Vec::with_capacity(256);
     let mut members: Vec<usize> = Vec::with_capacity(256);
     let mut xy_seen: FastHashSet<u64> = fast_set_with_capacity(128);
-    let _ = res;
 
     for seed in 0..n {
         if !cand_dxy[seed].is_finite() || seen[seed] || removed[seed] {
@@ -1238,58 +1293,47 @@ pub(crate) fn traj_prior_enabled() -> bool {
         .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
 }
 
-fn parse_trajectory_poses(text: &str) -> Vec<[f64; 3]> {
-    let mut poses = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let mut it = trimmed.split_whitespace();
-        let _id = it.next();
-        let (Some(xs), Some(ys), Some(zs)) = (it.next(), it.next(), it.next()) else {
-            continue;
-        };
-        if let (Ok(x), Ok(y), Ok(z)) = (xs.parse::<f64>(), ys.parse::<f64>(), zs.parse::<f64>()) {
-            if x.is_finite()
-                && y.is_finite()
-                && z.is_finite()
-                && x.abs() < MAX_COORD_ABS
-                && y.abs() < MAX_COORD_ABS
-                && z.abs() < MAX_COORD_ABS
-            {
-                poses.push([x, y, z]);
-            }
-        }
+fn parse_pose_line(line: &str) -> Option<[f64; 3]> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
     }
-    poses
+    let mut it = trimmed.split_whitespace();
+    let _id = it.next();
+    let (Some(xs), Some(ys), Some(zs)) = (it.next(), it.next(), it.next()) else {
+        return None;
+    };
+    let (Ok(x), Ok(y), Ok(z)) = (xs.parse::<f64>(), ys.parse::<f64>(), zs.parse::<f64>()) else {
+        return None;
+    };
+    if x.is_finite()
+        && y.is_finite()
+        && z.is_finite()
+        && x.abs() < MAX_COORD_ABS
+        && y.abs() < MAX_COORD_ABS
+        && z.abs() < MAX_COORD_ABS
+    {
+        Some([x, y, z])
+    } else {
+        None
+    }
+}
+
+fn parse_trajectory_poses(text: &str) -> Vec<[f64; 3]> {
+    text.lines().filter_map(parse_pose_line).collect()
 }
 
 fn has_parseable_pose_line(path: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(path) else {
+    use std::io::BufRead;
+    let Ok(file) = std::fs::File::open(path) else {
         return false;
     };
-    for line in text.lines().take(64) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let mut it = trimmed.split_whitespace();
-        let _id = it.next();
-        if let (Some(xs), Some(ys), Some(zs)) = (it.next(), it.next(), it.next()) {
-            if let (Ok(x), Ok(y), Ok(z)) =
-                (xs.parse::<f64>(), ys.parse::<f64>(), zs.parse::<f64>())
-            {
-                if x.is_finite()
-                    && y.is_finite()
-                    && z.is_finite()
-                    && x.abs() < MAX_COORD_ABS
-                    && y.abs() < MAX_COORD_ABS
-                    && z.abs() < MAX_COORD_ABS
-                {
-                    return true;
-                }
-            }
+    for line in std::io::BufReader::new(file).lines().take(64) {
+        let Ok(line) = line else {
+            return false;
+        };
+        if parse_pose_line(&line).is_some() {
+            return true;
         }
     }
     false
@@ -1905,5 +1949,48 @@ DATA binary_compressed\n"
         assert!((map.occupied_z[0] - 0.01).abs() < 1e-5);
         assert!((map.occupied_min_z[0] - 0.00).abs() < 1e-5);
         assert!((map.occupied_max_z[0] - 0.04).abs() < 1e-5);
+    }
+
+    // Crouched/lying poses (sz = 0.05 m) must not carve holes into the z = 0.00 m floor.
+    #[test]
+    fn crouched_pose_preserves_floor() {
+        for res in [0.10_f64, 0.20_f64] {
+            let mut pts: Vec<LtMapPointXyz> = Vec::new();
+            let half = (2.0 / res).round() as i32;
+            for ix in 0..half * 2 {
+                for iy in 0..half * 2 {
+                    pts.push(LtMapPointXyz {
+                        x: (ix as f32 + 0.5) * res as f32,
+                        y: (iy as f32 + 0.5) * res as f32,
+                        z: 0.0,
+                    });
+                }
+            }
+            // Mixed standing (0.38 m) + crouched (0.05 m) trajectory.
+            let mut mixed_traj: Vec<[f64; 3]> = (4..=24)
+                .step_by(2)
+                .map(|i| [i as f64 * 0.10 + 0.05, 2.05, 0.38])
+                .collect();
+            mixed_traj.extend([[2.65, 2.05, 0.05], [2.75, 2.05, 0.05], [2.85, 2.05, 0.05]]);
+
+            let mut mixed_map = voxelize_points(&pts, res);
+            let before = mixed_map.occupied.len();
+            carve_trajectory_corridor_ghosts(&mut mixed_map, res, &mixed_traj, 0.38);
+            assert_eq!(
+                mixed_map.occupied.len(),
+                before,
+                "res={res}: mixed crouched pose must not carve floor voxels"
+            );
+
+            // All-crouched trajectory falling back to support_height_hint_m = 0.38 m.
+            let crouched_only = [[1.85, 2.05, 0.05], [2.05, 2.05, 0.05], [2.25, 2.05, 0.05]];
+            let mut crouched_map = voxelize_points(&pts, res);
+            carve_trajectory_corridor_ghosts(&mut crouched_map, res, &crouched_only, 0.38);
+            assert_eq!(
+                crouched_map.occupied.len(),
+                before,
+                "res={res}: crouched-only trajectory must not carve floor voxels"
+            );
+        }
     }
 }

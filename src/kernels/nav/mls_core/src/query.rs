@@ -785,7 +785,7 @@ pub(crate) struct Surface {
     columns: Arc<ColumnGrid<(i32, u32)>>,
     adj_spec: AdjacencySpec,
     adjacency: OnceLock<CsrAdjacency>,
-    landmarks: OnceLock<Option<LandmarkTable>>,
+    landmarks: Option<LandmarkTable>,
     wall: Vec<f32>,
     stair_exempt: OnceLock<Vec<u8>>,
     surface_z: Option<Vec<f32>>,
@@ -980,7 +980,7 @@ impl Surface {
         let need_stair_recompute =
             stair_exempt.get().is_none() && eff_clearance > 0.0 && !cells.is_empty();
         let need_alt = metric_costs && num_nodes >= ALT_MIN_COMP_NODES;
-        let landmarks = OnceLock::new();
+        let mut landmarks = None;
         if need_stair_recompute && config.node_spacing_cells <= 1 && trusted_source {
             let clr = eff_clearance;
             let mut se = vec![0u8; cells.len()];
@@ -993,7 +993,7 @@ impl Surface {
             }
             let _ = stair_exempt.set(if any { se } else { Vec::new() });
             if need_alt {
-                let _ = landmarks.set(LandmarkTable::build(graph, &node_links, &component_id));
+                landmarks = LandmarkTable::build(graph, &node_links, &component_id);
             }
         } else if need_stair_recompute && need_alt && cells.len() >= 131_072 {
             let (se, alt) = std::thread::scope(|scope| {
@@ -1012,7 +1012,7 @@ impl Surface {
                 (se, alt_h.join().expect("landmark prewarm worker panicked"))
             });
             let _ = stair_exempt.set(se);
-            let _ = landmarks.set(alt);
+            landmarks = alt;
         } else {
             if need_stair_recompute {
                 let se = nodes::compute_stair_exempt(
@@ -1028,7 +1028,7 @@ impl Surface {
                 let _ = stair_exempt.set(se);
             }
             if need_alt {
-                let _ = landmarks.set(LandmarkTable::build(graph, &node_links, &component_id));
+                landmarks = LandmarkTable::build(graph, &node_links, &component_id);
             }
         }
 
@@ -1058,15 +1058,13 @@ impl Surface {
     }
 
     #[inline]
-    fn landmarks(&self, graph: &SurfaceGraph) -> Option<&LandmarkTable> {
-        self.landmarks
-            .get_or_init(|| LandmarkTable::build(graph, &self.node_links, &self.component_id))
-            .as_ref()
+    fn landmarks(&self) -> Option<&LandmarkTable> {
+        self.landmarks.as_ref()
     }
 
     #[cfg(test)]
     pub(crate) fn has_warm_landmarks(&self) -> bool {
-        self.landmarks.get().is_some()
+        self.landmarks.is_some()
     }
 
     #[cfg(test)]
@@ -1208,6 +1206,24 @@ impl Surface {
     }
 
     #[inline]
+    fn stair_exempt_slice(&self) -> &[u8] {
+        self.stair_exempt
+            .get_or_init(|| {
+                nodes::compute_stair_exempt(
+                    &self.cells,
+                    &self.columns,
+                    &self.wall,
+                    self.config,
+                    self.metric_wall_clearance_cells,
+                    self.surface_z.as_deref(),
+                    self.metric_step_limit_m,
+                    self.resolution,
+                )
+            })
+            .as_slice()
+    }
+
+    #[inline]
     pub(crate) fn allowed(&self, index: usize) -> bool {
         let clearance = self.wall_clearance();
         if self.wall[index] + 1e-6 >= clearance {
@@ -1216,18 +1232,7 @@ impl Surface {
         if clearance <= 0.0 {
             return false;
         }
-        let exempt = self.stair_exempt.get_or_init(|| {
-            nodes::compute_stair_exempt(
-                &self.cells,
-                &self.columns,
-                &self.wall,
-                self.config,
-                self.metric_wall_clearance_cells,
-                self.surface_z.as_deref(),
-                self.metric_step_limit_m,
-                self.resolution,
-            )
-        });
+        let exempt = self.stair_exempt_slice();
         !exempt.is_empty() && exempt[index] != 0
     }
 
@@ -1886,6 +1891,12 @@ fn surface_search_with_scratch(
     let has_centers = !centers.is_empty();
     let cache_admitted = has_centers;
     let read_admitted = !admitted.is_empty();
+    let clearance = surface.wall_clearance();
+    let stair_exempt: &[u8] = if clearance > 0.0 {
+        surface.stair_exempt_slice()
+    } else {
+        &[]
+    };
     while let Some(Reverse((OrderedF32(bound), OrderedF32(neg_cost), current_u32))) = queue.pop() {
         let cost = -neg_cost;
         let current = current_u32 as usize;
@@ -1934,6 +1945,15 @@ fn surface_search_with_scratch(
                         squared_distance(point, surface.cells[next])
                             <= i64::from(radius) * i64::from(radius)
                     }))
+                || (clearance > 0.0
+                    && !edges::hop_clears_wall(
+                        surface.cells[current],
+                        surface.cells[next],
+                        &surface.columns,
+                        &surface.wall,
+                        stair_exempt,
+                        clearance,
+                    ))
             {
                 continue;
             }
@@ -2307,7 +2327,7 @@ fn sparse_search_with_scratch(
             .next()
             .filter(|_| shared_iter.next().is_none());
         let alt_table = if graph.nodes.len() >= ALT_MIN_COMP_NODES {
-            single_shared_comp.and_then(|c| surface.landmarks(graph).filter(|t| t.comp_id == c))
+            single_shared_comp.and_then(|c| surface.landmarks().filter(|t| t.comp_id == c))
         } else {
             None
         };
@@ -2682,6 +2702,7 @@ pub(crate) fn plan_budgeted_with_cost(
     let mut last_stage = QueryStage::EndpointAttach;
     let mut prev_start_tree: Option<Tree> = None;
     let mut prev_goal_tree: Option<Tree> = None;
+    let mut retry_wide_attach = false;
     for all in [false, true] {
         if all && max_snap_cells <= 0 {
             *stage = last_stage;
@@ -2698,7 +2719,7 @@ pub(crate) fn plan_budgeted_with_cost(
             *stage = QueryStage::GoalAttach;
             return Err(QueryError::GoalUnreachable);
         }
-        if all && !start_added && !goal_added {
+        if all && !start_added && !goal_added && !retry_wide_attach {
             *stage = last_stage;
             return Err(QueryError::Exhausted);
         }
@@ -2836,6 +2857,8 @@ pub(crate) fn plan_budgeted_with_cost(
             if !g_narrow {
                 prev_goal_tree = Some(goal_tree);
             }
+            retry_wide_attach =
+                (s_narrow || g_narrow) && (!both_all_attached || !blocked_aabbs.is_empty());
         }
         // On a trusted prepared graph with all seeds attached, disjoint sparse components
         // (or an exhausted unblocked search) cannot be bridged by full-map surface_search;
@@ -4054,7 +4077,7 @@ mod tests {
             );
         }
         assert!(
-            surface.landmarks.get().is_some(),
+            surface.landmarks.is_some(),
             "large metric component must materialize in-memory ALT landmarks"
         );
     }
@@ -4147,6 +4170,96 @@ mod tests {
                 SurfaceCell::new(2, 0, 0),
                 SurfaceCell::new(3, 0, 0),
             ]
+        );
+    }
+
+    // Diagonal pinch between (4,4) and (5,5) across wall==0 corners (5,4)/(4,5):
+    // surface_search_with_scratch must reject the grazing hop just like the sparse graph.
+    #[test]
+    fn surface_search_respects_hop_wall() {
+        let mut cells = Vec::new();
+        for x in 0..=9 {
+            for y in 0..=9 {
+                if (x <= 4 && y >= 6) || (x >= 5 && y <= 3) {
+                    continue;
+                }
+                cells.push(SurfaceCell::new(x, y, 0));
+            }
+        }
+        let cfg = GraphConfig {
+            node_spacing_cells: 1,
+            max_link_cells: 1,
+            wall_clearance_cells: 0,
+            horizontal_hop_cells: 1,
+            ..GraphConfig::default()
+        };
+        let (graph, cache) = edges::build_graph_with_cache_occupied_metric_cols(
+            cells,
+            None,
+            0.0,
+            0.20,
+            0.20,
+            cfg,
+            &[],
+            None,
+            None,
+            None,
+            None,
+        );
+        let surface = Surface::from_built(cache, &graph, cfg, true);
+        let a = SurfaceCell::new(4, 4, 0);
+        let b = SurfaceCell::new(5, 5, 0);
+        let ai = surface.columns.find_index(a).unwrap();
+        let bi = surface.columns.find_index(b).unwrap();
+        let c1i = surface.columns.find_index(SurfaceCell::new(5, 4, 0)).unwrap();
+        let c2i = surface.columns.find_index(SurfaceCell::new(4, 5, 0)).unwrap();
+        assert!(surface.allowed(ai) && surface.allowed(bi));
+        assert_eq!(surface.wall_at(c1i), 0.0);
+        assert_eq!(surface.wall_at(c2i), 0.0);
+        assert!(surface.adjacency().has_edge(ai, bi as u32));
+        let na = surface.cell_to_node[ai] as usize;
+        let nb = surface.cell_to_node[bi] as usize;
+        assert_ne!(surface.component_id[na], surface.component_id[nb]);
+
+        let mut budget = Budget { remaining: 10_000 };
+        let mut admitted = fast_map_with_capacity(64);
+        let mut scratch = SurfaceQueueScratch::new();
+        let blocked_tree = surface_search_with_scratch(
+            &surface,
+            &[(ai, 0.0)],
+            &[],
+            Some(&[(bi, 0.0)]),
+            false,
+            &mut budget,
+            None,
+            &mut |_, _, _| 1,
+            &mut admitted,
+            &mut scratch,
+        )
+        .unwrap();
+        assert!(
+            blocked_tree.route(&surface, &[(bi, 0.0)]).is_none(),
+            "surface_search_with_scratch must reject diagonal corner grazing across wall==0"
+        );
+
+        let oi = surface.columns.find_index(SurfaceCell::new(1, 1, 0)).unwrap();
+        let di = surface.columns.find_index(SurfaceCell::new(2, 2, 0)).unwrap();
+        let open_tree = surface_search_with_scratch(
+            &surface,
+            &[(oi, 0.0)],
+            &[],
+            Some(&[(di, 0.0)]),
+            false,
+            &mut budget,
+            None,
+            &mut |_, _, _| 1,
+            &mut admitted,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(
+            open_tree.route(&surface, &[(di, 0.0)]),
+            Some(vec![SurfaceCell::new(1, 1, 0), SurfaceCell::new(2, 2, 0)])
         );
     }
 }

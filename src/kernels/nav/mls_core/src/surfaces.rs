@@ -129,17 +129,17 @@ pub fn extract_surfaces_with_free(
     let mut sorted = occupied.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
-    extract_surfaces_from_sorted(&sorted, known_free, config).0
-}
-
-/// Extract surfaces from already sorted & deduplicated `occupied` cells and
-/// return the reusable occupied `ColumnGrid<i32>` for downstream queries.
-pub(crate) fn extract_surfaces_from_sorted(
-    occupied_sorted: &[SurfaceCell],
-    known_free: &[SurfaceCell],
-    config: SurfaceConfig,
-) -> (SurfaceMap, ColumnGrid<i32>) {
-    extract_surfaces_from_sorted_ex(occupied_sorted, known_free, config, None, 1)
+    extract_surfaces_from_sorted_metric_with_traj(
+        &sorted,
+        known_free,
+        config,
+        None,
+        1,
+        None,
+        &[],
+        0.0,
+    )
+    .0
 }
 
 /// Per-voxel continuous elevation bounds for metric headroom and closing.
@@ -173,27 +173,6 @@ impl MetricOccupied<'_> {
         }
         true
     }
-
-}
-
-/// Extract surfaces with optional metric resolution and step bound for bounded
-/// cross-Z stair-tread gap bridging after 2D per-slice morphological closing.
-pub(crate) fn extract_surfaces_from_sorted_ex(
-    occupied_sorted: &[SurfaceCell],
-    known_free: &[SurfaceCell],
-    config: SurfaceConfig,
-    resolution: Option<f64>,
-    max_step_cells: i32,
-) -> (SurfaceMap, ColumnGrid<i32>) {
-    let (surface, columns, _) = extract_surfaces_from_sorted_metric(
-        occupied_sorted,
-        known_free,
-        config,
-        resolution,
-        max_step_cells,
-        None,
-    );
-    (surface, columns)
 }
 
 const METRIC_CLOSE_PHASES: usize = 4;
@@ -212,29 +191,10 @@ fn metric_close_bin(z_m: f32, bin_w: f32, phase: u8) -> i32 {
     ((z_m - offset) / bin_w).floor() as i32
 }
 
-/// Extract surfaces using continuous metric headroom, Z-phase-invariant closing,
-/// metric cross-Z stair bridging, and optional safety-gated walked-trajectory ground prior,
-/// returning optional 1:1 `inferred_z` elevations aligned with `SurfaceMap::inferred`.
-pub(crate) fn extract_surfaces_from_sorted_metric(
-    occupied_sorted: &[SurfaceCell],
-    known_free: &[SurfaceCell],
-    config: SurfaceConfig,
-    resolution: Option<f64>,
-    max_step_cells: i32,
-    metric_occ: Option<MetricOccupied<'_>>,
-) -> (SurfaceMap, ColumnGrid<i32>, Option<Vec<f32>>) {
-    extract_surfaces_from_sorted_metric_with_traj(
-        occupied_sorted,
-        known_free,
-        config,
-        resolution,
-        max_step_cells,
-        metric_occ,
-        &[],
-        0.0,
-    )
-}
-
+/// Extract surfaces from sorted `occupied_sorted` cells using continuous metric
+/// headroom, Z-phase-invariant closing, metric cross-Z stair bridging, and
+/// optional safety-gated walked-trajectory ground prior, returning optional 1:1
+/// `inferred_z` elevations aligned with `SurfaceMap::inferred`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn extract_surfaces_from_sorted_metric_with_traj(
     occupied_sorted: &[SurfaceCell],
@@ -306,7 +266,7 @@ pub(crate) fn extract_surfaces_from_sorted_metric_with_traj(
             resolution,
             max_step_cells,
         );
-        if !trajectory.is_empty() && config.closing_passes > 0 {
+        if !trajectory.is_empty() && closing_passes(config) > 0 {
             inject_trajectory_ground_prior(
                 &observed_z,
                 &obs_cols,
@@ -1085,8 +1045,14 @@ fn close_layer_metric_candidate(
     };
     let cz = (cand_z / res - 0.5).floor() as i32;
     let cell = SurfaceCell::new(x, y, cz);
-    // Check O(1) single-column standability before the bounded trench neighborhood scan.
-    if !metric.is_standable_at(x, y, cand_z)
+    // Reject stacking near an existing observed floor in the same column before checking
+    // standability and the bounded trench neighborhood scan.
+    let has_nearby_obs = obs_cols.get(x, y).is_some_and(|lvls| {
+        lvls.iter()
+            .any(|&(oz_cell, idx)| oz_cell == cz || (cand_z - obs_z[idx as usize]).abs() < 0.30)
+    });
+    if has_nearby_obs
+        || !metric.is_standable_at(x, y, cand_z)
         || has_trench_below_metric(x, y, cand_z, metric, obs_cols, obs_z, false)
     {
         return None;
@@ -1314,7 +1280,11 @@ fn bridge_cross_z_gaps_metric(
             let Some(targets) = obs_cols.get(tx, ty) else {
                 return;
             };
-            let max_dz_m = (per_hop_m * span as f32).min(0.65) + 1e-4;
+            let span_m = span as f32 * metric.resolution;
+            let max_dz_m = (per_hop_m * span as f32)
+                .min(per_hop_m.max(span_m * 1.15))
+                .min(0.65)
+                + 1e-4;
             for &(cz2, idx2) in targets {
                 let z2 = observed_z[idx2 as usize];
                 let dz_m = z2 - z1;
@@ -1596,13 +1566,14 @@ fn inject_trajectory_ground_prior(
     let mut try_emit = |x: f64, y: f64, gz: f32| -> bool {
         let cx = (x / res).floor() as i32;
         let cy = (y / res).floor() as i32;
+        if has_obs_near(cx, cy, gz) {
+            return true;
+        }
         if has_trench_below(cx, cy, gz) || !metric.is_standable_at(cx, cy, gz) {
             return false;
         }
-        if !has_obs_near(cx, cy, gz) {
-            let cz = (f64::from(gz) / res - 0.5).floor() as i32;
-            added.push((SurfaceCell::new(cx, cy, cz), gz));
-        }
+        let cz = (f64::from(gz) / res - 0.5).floor() as i32;
+        added.push((SurfaceCell::new(cx, cy, cz), gz));
         true
     };
     let mut emit_with_rays = |x: f64, y: f64, gz: f32, dirs: &[(f64, f64)]| {
@@ -1968,7 +1939,16 @@ mod tests {
             closing_passes: 2,
             closing_radius_cells: 2.0,
         };
-        let (sm, _) = extract_surfaces_from_sorted_ex(&occupied, &[], cfg, Some(0.20), 2);
+        let (sm, _, _) = extract_surfaces_from_sorted_metric_with_traj(
+            &occupied,
+            &[],
+            cfg,
+            Some(0.20),
+            2,
+            None,
+            &[],
+            0.0,
+        );
         assert!(
             !sm.inferred.iter().any(|c| c.x == 1 && c.y == 0),
             "isolated 1-cell floating specks must not bridge"
@@ -2116,8 +2096,16 @@ mod tests {
             closing_passes: 6,
             closing_radius_cells: 6.0,
         };
-        let (sm, _, _) =
-            extract_surfaces_from_sorted_metric(&occ, &[], cfg, Some(res), 3, Some(metric));
+        let (sm, _, _) = extract_surfaces_from_sorted_metric_with_traj(
+            &occ,
+            &[],
+            cfg,
+            Some(res),
+            3,
+            Some(metric),
+            &[],
+            0.0,
+        );
         let bridged_over_pit = sm
             .inferred
             .iter()
@@ -2325,8 +2313,16 @@ mod tests {
             closing_radius_cells: 2.0,
         };
         // Without trajectory: close_holes_metric must reject 0.63 m drop (desk over floor).
-        let (sm_close, _, _) =
-            extract_surfaces_from_sorted_metric(&occ, &[], cfg, Some(res), 3, Some(metric));
+        let (sm_close, _, _) = extract_surfaces_from_sorted_metric_with_traj(
+            &occ,
+            &[],
+            cfg,
+            Some(res),
+            3,
+            Some(metric),
+            &[],
+            0.0,
+        );
         assert!(
             !sm_close.inferred.iter().any(|c| c.x == 15 && c.y == 10 && c.z >= cz_hi - 1),
             "close_holes_metric must not bridge (0.60, 0.90) drop over lower floor"
@@ -2348,6 +2344,190 @@ mod tests {
         assert!(
             sm_traj.inferred.iter().any(|c| c.x == 15 && c.y == 10 && c.z >= cz_hi - 1),
             "trajectory prior must heal continuing upper slab over 0.63 m drifted lower floor"
+        );
+    }
+
+    // Poses sitting on observed floor must cast lateral rays to heal adjacent blind strips,
+    // and closing_radius_cells > 0 with closing_passes == 0 must still enable trajectory prior.
+    #[test]
+    fn traj_lateral_heals_from_floor() {
+        let res = 0.10_f64;
+        let cz = (0.0_f64 / res - 0.5).floor() as i32;
+        let mut raw: Vec<(SurfaceCell, f32)> = Vec::new();
+        for cx in 0..=30 {
+            for cy in 0..=16 {
+                // 4-cell wide lateral blind strip (unclosable by 1 pass) beside observed y=0.55 m.
+                let in_strip = (8..=22).contains(&cx) && (7..=10).contains(&cy);
+                if !in_strip {
+                    raw.push((SurfaceCell::new(cx, cy, cz), 0.0_f32));
+                }
+            }
+        }
+        raw.sort_unstable_by_key(|&(c, _)| c);
+        let occ: Vec<SurfaceCell> = raw.iter().map(|&(c, _)| c).collect();
+        let occ_z: Vec<f32> = raw.iter().map(|&(_, z)| z).collect();
+        let occ_grid = ColumnGrid::from_sorted_indexed(&occ);
+        let metric = MetricOccupied {
+            grid: &occ_grid,
+            min_z: &occ_z,
+            max_z: &occ_z,
+            floor_z: &occ_z,
+            clearance_m: 0.74,
+            step_limit_m: 0.265,
+            resolution: res as f32,
+        };
+        let cfg = SurfaceConfig {
+            clearance_cells: 8,
+            closing_passes: 0,
+            closing_radius_cells: 1.0,
+        };
+        let (sm_base, _, _) = extract_surfaces_from_sorted_metric_with_traj(
+            &occ,
+            &[],
+            cfg,
+            Some(res),
+            3,
+            Some(metric),
+            &[],
+            0.35,
+        );
+        assert!(!sm_base.inferred.iter().any(|c| c.x == 15 && c.y == 8));
+
+        // Walk strictly over observed floor (cy=5, y=0.55 m) parallel to the blind strip.
+        let traj: Vec<[f64; 3]> = (0..=8)
+            .map(|k| [0.55 + k as f64 * 0.25, 0.55, 0.35])
+            .collect();
+        let (sm_traj, _, _) = extract_surfaces_from_sorted_metric_with_traj(
+            &occ,
+            &[],
+            cfg,
+            Some(res),
+            3,
+            Some(metric),
+            &traj,
+            0.35,
+        );
+        assert!(
+            sm_traj.inferred.contains(&SurfaceCell::new(15, 7, cz))
+                && sm_traj.inferred.contains(&SurfaceCell::new(15, 8, cz)),
+            "lateral rays from observed floor poses must heal adjacent blind strip"
+        );
+    }
+
+    // bridge_cross_z_gaps_metric must reject a 0.50 m sheer box behind a 1-cell shadow on 0.10 m
+    // while still bridging a valid 0.24 m stair step across the same shadow.
+    #[test]
+    fn cross_z_rejects_sheer_box() {
+        let res = 0.10_f64;
+        let run_gap = |high_z: f32| -> Vec<SurfaceCell> {
+            let cz_lo = (0.0_f64 / res - 0.5).floor() as i32;
+            let cz_hi = (f64::from(high_z) / res - 0.5).floor() as i32;
+            let mut raw: Vec<(SurfaceCell, f32)> = Vec::new();
+            for cx in 0..=18 {
+                if cx == 11 {
+                    continue;
+                }
+                let (cz, z) = if cx < 11 { (cz_lo, 0.0_f32) } else { (cz_hi, high_z) };
+                for cy in 0..=6 {
+                    raw.push((SurfaceCell::new(cx, cy, cz), z));
+                }
+            }
+            raw.sort_unstable_by_key(|&(c, _)| c);
+            let occ: Vec<SurfaceCell> = raw.iter().map(|&(c, _)| c).collect();
+            let occ_z: Vec<f32> = raw.iter().map(|&(_, z)| z).collect();
+            let occ_grid = ColumnGrid::from_sorted_indexed(&occ);
+            let metric = MetricOccupied {
+                grid: &occ_grid,
+                min_z: &occ_z,
+                max_z: &occ_z,
+                floor_z: &occ_z,
+                clearance_m: 0.74,
+                step_limit_m: 0.265,
+                resolution: res as f32,
+            };
+            let cfg = SurfaceConfig {
+                clearance_cells: 8,
+                closing_passes: 2,
+                closing_radius_cells: 2.0,
+            };
+            extract_surfaces_from_sorted_metric_with_traj(
+                &occ,
+                &[],
+                cfg,
+                Some(res),
+                3,
+                Some(metric),
+                &[],
+                0.0,
+            )
+            .0
+            .inferred
+        };
+        assert!(
+            !run_gap(0.50).iter().any(|c| c.x == 11),
+            "0.50 m sheer box behind 1-cell shadow must not bridge"
+        );
+        assert!(
+            run_gap(0.24).iter().any(|c| c.x == 11 && c.y == 3),
+            "0.24 m stair step behind 1-cell shadow should still bridge"
+        );
+    }
+
+    // close_layer_metric_candidate must not stack an inferred 0.25 m floor on top of an
+    // observed 0.00 m walkway while still closing genuine empty floor holes.
+    #[test]
+    fn close_holes_no_low_stack() {
+        let res = 0.10_f64;
+        let cz_lo = (0.00_f64 / res - 0.5).floor() as i32;
+        let cz_hi = (0.25_f64 / res - 0.5).floor() as i32;
+        let mut raw: Vec<(SurfaceCell, f32)> = Vec::new();
+        for cx in 0..=20 {
+            for cy in 0..=12 {
+                if cx == 4 && cy == 6 {
+                    continue; // genuine empty hole on raised platform
+                }
+                if (10..=11).contains(&cx) {
+                    raw.push((SurfaceCell::new(cx, cy, cz_lo), 0.00_f32));
+                } else {
+                    raw.push((SurfaceCell::new(cx, cy, cz_hi), 0.25_f32));
+                }
+            }
+        }
+        raw.sort_unstable_by_key(|&(c, _)| c);
+        let occ: Vec<SurfaceCell> = raw.iter().map(|&(c, _)| c).collect();
+        let occ_z: Vec<f32> = raw.iter().map(|&(_, z)| z).collect();
+        let occ_grid = ColumnGrid::from_sorted_indexed(&occ);
+        let metric = MetricOccupied {
+            grid: &occ_grid,
+            min_z: &occ_z,
+            max_z: &occ_z,
+            floor_z: &occ_z,
+            clearance_m: 0.74,
+            step_limit_m: 0.265,
+            resolution: res as f32,
+        };
+        let cfg = SurfaceConfig {
+            clearance_cells: 8,
+            closing_passes: 2,
+            closing_radius_cells: 2.0,
+        };
+        let (sm, _, _) = extract_surfaces_from_sorted_metric_with_traj(
+            &occ,
+            &[],
+            cfg,
+            Some(res),
+            3,
+            Some(metric),
+            &[],
+            0.0,
+        );
+        assert!(
+            !sm.inferred.iter().any(|c| (10..=11).contains(&c.x) && c.y == 6),
+            "must not stack inferred 0.25 m floor over observed 0.00 m walkway"
+        );
+        assert!(
+            sm.inferred.contains(&SurfaceCell::new(4, 6, cz_hi)),
+            "empty hole on 0.25 m platform should still close"
         );
     }
 

@@ -303,6 +303,26 @@ fn has_metric_corner(
 }
 
 #[inline]
+fn has_level_metric(
+    columns: &ColumnGrid<(i32, u32)>,
+    x: i32,
+    y: i32,
+    band: (i32, i32),
+    pair: (usize, u32),
+    metric: Option<MetricStep<'_>>,
+) -> bool {
+    let Some(m) = metric else {
+        return has_level(columns, x, y, band.0, band.1);
+    };
+    let Some(levels) = columns.get(x, y) else {
+        return false;
+    };
+    levels
+        .iter()
+        .any(|&(z, c)| z >= band.0 && z <= band.1 && m.ok(pair.0, c) && m.ok(pair.1 as usize, c))
+}
+
+#[inline]
 fn eval_stencil(
     cell_idx: usize,
     other: u32,
@@ -311,26 +331,39 @@ fn eval_stencil(
     columns: &ColumnGrid<(i32, u32)>,
     metric: Option<MetricStep<'_>>,
 ) -> bool {
+    let pair = (cell_idx, other);
     for &s in steps {
         let band_lo = cell.z + s.dlo;
         let band_hi = cell.z + s.dhi;
-        if s.ox != i32::MIN && !has_level(columns, cell.x + s.ox, cell.y + s.oy, band_lo, band_hi) {
+        let band = (band_lo, band_hi);
+        if s.ox != i32::MIN
+            && !has_level_metric(
+                columns,
+                cell.x + s.ox,
+                cell.y + s.oy,
+                band,
+                pair,
+                metric,
+            )
+        {
             return false;
         }
         match s.diag_mode {
             1 => {
-                if !(has_level(
+                if !(has_level_metric(
                     columns,
                     cell.x + s.diag_ax,
                     cell.y + s.diag_ay,
-                    band_lo,
-                    band_hi,
-                ) || has_level(
+                    band,
+                    pair,
+                    metric,
+                ) || has_level_metric(
                     columns,
                     cell.x + s.diag_bx,
                     cell.y + s.diag_by,
-                    band_lo,
-                    band_hi,
+                    band,
+                    pair,
+                    metric,
                 )) {
                     return false;
                 }
@@ -414,14 +447,12 @@ impl AdjacencySpec {
                     let run = (dx as f32).hypot(dy as f32);
                     let integer_slope_ok =
                         config.max_slope <= 0.0 || rise as f32 <= config.max_slope * run + 1e-6;
-                    // On 0.20 m PCD grids, a 16-22 cm stair tread can span dz=1 or dz=2
-                    // across dx=1 when straddling a voxel boundary; keep 1-cell metric steps
-                    // up to max_rise gated by metric `surface_z` slope so 0 < max_slope < 2.0
-                    // never disconnects stairs.
+                    // On coarse PCD grids, a stair tread can span dz=1..=max_rise across
+                    // dx=1 when straddling a voxel boundary; keep 1-cell metric steps gated
+                    // by metric `surface_z` slope so `max_slope > 0.0` never disconnects stairs.
                     let metric_only_step = !integer_slope_ok
                         && rise <= max_rise
                         && config.max_slope > 0.0
-                        && config.max_slope < 2.0
                         && dx.abs() <= 1
                         && dy.abs() <= 1;
                     if !integer_slope_ok && !metric_only_step {
@@ -782,12 +813,9 @@ pub(crate) fn build_adjacency_with_spec_metric(
         return CsrAdjacency::empty(0);
     }
     let metric = metric.filter(|m| m.surface_z.len() == n && m.limit > 0.0);
-    let first_z = cells.iter().find(|c| c.x != i32::MIN).map(|c| c.z);
-    let all_flat = spec.rise_columns.is_empty()
-        || first_z.is_none_or(|z0| cells.iter().all(|c| c.x == i32::MIN || c.z == z0));
-    let sorted_cells = cells
-        .windows(2)
-        .all(|w| w[0].x != i32::MIN && w[1].x != i32::MIN && w[0] < w[1]);
+    let z0 = cells[0].z;
+    let all_flat = spec.rise_columns.is_empty() || cells.iter().all(|c| c.z == z0);
+    let sorted_cells = cells.windows(2).all(|w| w[0] < w[1]);
 
     let threads = if n >= PARALLEL_THRESHOLD_CELLS {
         std::thread::available_parallelism()
@@ -805,10 +833,6 @@ pub(crate) fn build_adjacency_with_spec_metric(
         let mut scratch = Vec::with_capacity(32);
         offsets.push(0u32);
         for (cell_idx, &cell) in cells.iter().enumerate() {
-            if cell.x == i32::MIN {
-                offsets.push(edges.len() as u32);
-                continue;
-            }
             spec.fill_neighbors(
                 cell_idx,
                 cell,
@@ -834,10 +858,6 @@ pub(crate) fn build_adjacency_with_spec_metric(
                 let mut local_edges = Vec::with_capacity(chunk.len().saturating_mul(10));
                 let mut scratch = Vec::with_capacity(32);
                 for (offset, &cell) in chunk.iter().enumerate() {
-                    if cell.x == i32::MIN {
-                        counts.push(0u32);
-                        continue;
-                    }
                     spec.fill_neighbors(
                         base_idx + offset,
                         cell,
@@ -1200,6 +1220,43 @@ mod tests {
         assert!(
             csr25.has_edge(0, 3),
             "0.27 m rise over 0.35 m diag (0.25 m map) must pass max_slope=0.80"
+        );
+    }
+
+    // A 2-cell hop cannot jump over an intermediate 0.38 m sheer curb when metric_step_limit=0.28 m.
+    #[test]
+    fn stencil_metric_blocks_tall_curb() {
+        let cells = vec![
+            SurfaceCell::new(0, 0, 0),
+            SurfaceCell::new(1, 0, 1),
+            SurfaceCell::new(2, 0, 1),
+        ];
+        let columns = ColumnGrid::from_sorted_indexed(&cells);
+        let config = GraphConfig {
+            max_link_cells: 2,
+            max_step_cells: 2,
+            max_slope: 0.60,
+            horizontal_hop_cells: 2,
+            ..GraphConfig::default()
+        };
+        let spec = AdjacencySpec::new(config);
+
+        let curb_z = [0.00_f32, 0.38, 0.25];
+        let curb_metric = MetricStep::new(&curb_z, 0.28, 0.20);
+        let csr_curb = build_adjacency_with_columns_metric(&cells, &columns, config, curb_metric);
+        assert!(
+            !csr_curb.has_edge(0, 2) && !csr_curb.has_edge(2, 0),
+            "2-cell hop must not jump over intermediate 0.38 m sheer curb"
+        );
+        assert!(!spec.are_adjacent_metric(0, 2, cells[0], cells[2], &columns, curb_metric));
+        assert!(!spec.are_adjacent_metric(2, 0, cells[2], cells[0], &columns, curb_metric));
+
+        let ramp_z = [0.00_f32, 0.21, 0.25];
+        let ramp_metric = MetricStep::new(&ramp_z, 0.28, 0.20);
+        let csr_ramp = build_adjacency_with_columns_metric(&cells, &columns, config, ramp_metric);
+        assert!(
+            csr_ramp.has_edge(0, 2) && csr_ramp.has_edge(2, 0),
+            "2-cell hop over 0.21 m intermediate tread within 0.28 m limit must stay connected"
         );
     }
 }
