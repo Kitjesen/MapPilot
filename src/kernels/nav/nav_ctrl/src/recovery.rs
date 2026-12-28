@@ -273,7 +273,11 @@ impl RotateRecovery {
         });
         let shift = (self.attempt_count.unsigned_abs() as usize) % ESCAPE_ANGLES_DEG.len();
         let mut best: Option<(f64, f64, f64, f64)> = None;
-        for dist in [self.config.escape_distance_m, self.config.escape_distance_m.min(0.22)] {
+        for dist in [
+            self.config.escape_distance_m,
+            self.config.escape_distance_m.min(0.22),
+            self.config.escape_distance_m.min(0.14),
+        ] {
             for offset in 0..ESCAPE_ANGLES_DEG.len() {
                 let deg = ESCAPE_ANGLES_DEG[(offset + shift) % ESCAPE_ANGLES_DEG.len()];
                 let ang = yaw + deg * DEG_TO_RAD;
@@ -836,5 +840,68 @@ mod tests {
         let v = g.view(ScanBitmaps { inflated: &zeros, measured: &meas });
         assert!(v.has_lower_surface_below([-0.35, 0.0, 0.4], 0.4, 0.25));
         assert!(!v.escape_clear_supported([0.0, 0.0, 0.4], 0.0, [-0.35, 0.0, 0.4], 0.4));
+    }
+
+    // When 0.35 m and 0.22 m escapes and in-place turns are blocked by narrow jambs,
+    // a clear 0.14 m escape step succeeds instead of reporting SURROUNDED_BLOCKED.
+    #[test]
+    fn short_escape_step_succeeds() {
+        use lingtu_nav_geom::scan_grid::BodyProfile3d;
+        let (sx, sy, sz) = (80, 80, 32);
+        let res = 0.05;
+        let bytes = (sx * sy * sz) as usize / 8 + 1;
+        let zeros = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+        let set_bit = |buf: &mut [u8], ix: i32, iy: i32, iz: i32| {
+            let lin = (iz * sy * sx + iy * sx + ix) as usize;
+            buf[lin >> 3] |= 1u8 << (lin & 7);
+        };
+        // Flat support floor at z = 0.025 (iz = 10 for aabb_min.z = -0.5, res = 0.05).
+        for iy in 4..76 {
+            for ix in 4..76 {
+                set_bit(&mut sup, ix, iy, 10);
+            }
+        }
+        // Default BodyProfile3d: half_length <= 0.52 m, half_width <= 0.31 m.
+        // Side walls at y = +-0.375 (iy=32, 47) clear yaw=0 but block +-0.25 rad turns
+        // (corner swings to y=0.42) and lateral escapes; rear wall at x = -0.575 (ix=28)
+        // blocks reverse; front wall at x = +0.725 (ix=54) blocks +0.22 m/+0.35 m while
+        // leaving +0.14 m clear (front at +0.66 < +0.70).
+        for iz in 14..26 {
+            for iy in 28..52 {
+                set_bit(&mut obs, 28, iy, iz);
+                set_bit(&mut obs, 54, iy, iz);
+            }
+            for ix in 28..=54 {
+                set_bit(&mut obs, ix, 32, iz);
+                set_bit(&mut obs, ix, 47, iz);
+            }
+        }
+        let profile = BodyProfile3d::default();
+        let pos = [0.0, 0.0, 0.025 + profile.support_height_m];
+        let g = make_grid(&zeros, &zeros, sx, sy, sz, res, pos, Vec::new())
+            .with_body_profile(profile);
+        let v = g
+            .view(ScanBitmaps { inflated: &zeros, measured: &zeros })
+            .with_surface_layers(&sup, &obs, &zeros);
+        assert!(
+            !v.escape_clear_supported(pos, 0.0, [0.22, 0.0, pos[2]], profile.support_height_m),
+            "0.22 m escape must be blocked by front jamb"
+        );
+        let mut rec = RotateRecovery::new(LtNavRecoveryConfig::default());
+        let st = rec.step_with_context(
+            Some(&v),
+            pos,
+            0.0,
+            1.0,
+            1.0,
+            0.25,
+            profile.support_height_m,
+            false,
+        );
+        assert_eq!(st.status, LT_RECOVERY_STATUS_RUNNING);
+        assert_eq!(st.phase, LT_RECOVERY_PHASE_ESCAPE_TRANSLATE);
+        assert!(st.cmd.vx > 0.0, "expected +x 0.14 m escape, got {:?}", st.cmd);
     }
 }

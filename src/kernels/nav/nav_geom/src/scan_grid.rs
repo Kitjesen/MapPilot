@@ -4307,7 +4307,13 @@ impl<'a> ScanGridView<'a> {
             let ux = dx / dist;
             let uy = dy / dist;
             let lat_pad = self.grid.resolution.max(0.05);
-            for d in [dist + 0.12, (dist + 0.30).max(0.45), (dist + 0.50).max(0.65)] {
+            for d in [
+                dist + 0.12,
+                dist + 0.24,
+                (dist + 0.36).max(0.45),
+                (dist + 0.48).max(0.56),
+                (dist + 0.60).max(0.65),
+            ] {
                 let fx = pos[0] + d * ux;
                 let fy = pos[1] + d * uy;
                 let left = [fx - tr * sy, fy + tr * cy, cur_z];
@@ -14223,6 +14229,54 @@ mod tests {
                 SupportQuery::Supported(_)
             ),
             "35 deg elevated stair over sub-stair air must stay Supported (cache)"
+        );
+    }
+
+    // Dense bridge probes detect a narrow observed floor strip beyond a near-torso shadow
+    // while still vetoing an actual unobserved drop with no floor beyond the target.
+    #[test]
+    fn escape_bridge_dense_floor_strip() {
+        let (sx, sy, sz, res) = (80usize, 48usize, 32usize, 0.05_f64);
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut cfg = make_cfg(sx as i32, sy as i32, sz as i32, res);
+        cfg.aabb_min = [-2.0, -1.2, 0.0];
+        cfg.aabb_max = [2.0, 1.2, 1.6];
+        let profile = BodyProfile3d {
+            support_height_m: 0.35,
+            wheelbase_half_m: 0.25,
+            track_half_m: 0.14,
+            max_step_height_m: 0.25,
+            ..BodyProfile3d::default()
+        };
+        let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new()).with_body_profile(profile);
+        let inf = vec![0u8; bytes];
+        let obs = vec![0u8; bytes];
+        let kf = vec![0u8; bytes];
+        let mut meas = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let iz_f = 2usize; // z = 0.125
+        // Floor under front wheels at x in [0.15, 0.35] so start_has_floor is true,
+        // and a narrow observed floor strip at x = -0.725 (caught by d = dist + 0.36 = 0.71,
+        // missed by the previous sparse probes at 0.47, 0.65, 0.85).
+        for iy in 6..42 {
+            for ix in 4..76 {
+                let x = cfg.aabb_min[0] + (ix as f64 + 0.5) * res;
+                if (0.15..=0.35).contains(&x) || (-0.75..=-0.70).contains(&x) {
+                    set_bit(&mut meas, sx, sy, ix, iy, iz_f);
+                    set_bit(&mut sup, sx, sy, ix, iy, iz_f);
+                }
+            }
+        }
+        let bits = ScanBitmaps { inflated: &inf, measured: &meas };
+        let view = grid.view(bits).with_surface_layers(&sup, &obs, &kf);
+        let pos = [0.0, 0.0, 0.125 + profile.support_height_m];
+        assert!(
+            view.escape_clear_supported(pos, 0.0, [-0.35, 0.0, pos[2]], profile.support_height_m),
+            "dense bridge probe must detect observed floor strip at x=-0.725"
+        );
+        assert!(
+            !view.escape_clear_supported(pos, 0.0, [0.35, 0.0, pos[2]], profile.support_height_m),
+            "true unobserved drop with no floor beyond +0.35 must stay vetoed"
         );
     }
 }
