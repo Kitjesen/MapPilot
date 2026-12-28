@@ -120,14 +120,15 @@ slam:
   max_odom_prior_buffer: 4000
 
   max_patch_snapshots: 12000
-  patch_min_interval_s: 2.0
-  patch_min_translation_m: 0.50
+  patch_min_interval_s: 0.35
+  patch_min_translation_m: 0.25
   patch_min_rotation_rad: 0.0872664626
+  patch_voxel_m: 0.06
   online_mapping:
     radius_m: 15.0
-    min_time_s: 30.0
-    submap_half_window: 12
-    voxel_m: 0.4
+    min_time_s: 12.0
+    submap_half_window: 16
+    voxel_m: 0.25
     max_fitness: 0.3
     correspondence_m: 1.0
     inlier_distance_m: 0.4
@@ -135,7 +136,7 @@ slam:
     translation_sigma_m: 0.1
     rotation_sigma_rad: 0.05
     huber_k: 1.345
-    confirm_distance_m: 1.0
+    confirm_distance_m: 0.6
     consistency_m: 0.4
     consistency_rad: 0.1
     odom_variance: [0.000001, 0.000001, 0.000001, 0.0001, 0.0001, 0.0001]
