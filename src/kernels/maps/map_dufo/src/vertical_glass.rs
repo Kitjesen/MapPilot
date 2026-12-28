@@ -27,20 +27,26 @@ const MAX_CELL: i32 = 1_000_000;
 const CELL_BIAS: i64 = 1 << 20;
 
 const AZ_BINS: usize = 180;
-const MAX_PEAK_BINS: usize = 6; // 12 deg at 2 deg/bin
+const MAX_PEAK_BINS: usize = 4; // 8 deg at 2 deg/bin (narrow Fresnel spike, not diffuse wall)
 const Z_BELOW_M: f64 = 0.15;
-const Z_ABOVE_M: f64 = 2.20;
+// Stay strictly below typical 2.4-2.8 m ceilings so ceiling tiles/lights never seed vertical planes.
+const Z_ABOVE_M: f64 = 1.65;
 const SPEC_MIN_R_M: f64 = 0.40;
 const SPEC_MAX_R_M: f64 = 8.00;
 const HALO_MAX_R_M: f64 = 20.0;
 const BEHIND_GAP_M: f64 = 0.40;
 const ABS_INTENSITY: f32 = 155.0;
-const MIN_PROM_INT: f32 = 115.0;
-const PROM_ADD: f32 = 60.0;
-const PROM_MUL_INT: f32 = 1.8;
+const MIN_PROM_INT: f32 = 140.0;
+const PROM_ADD: f32 = 85.0;
+const PROM_MUL_INT: f32 = 2.8;
 const MIN_FRAME_PTS: usize = 10;
 
 const PLANE_INLIER_M: f64 = 0.08;
+const SEED_INLIER_M: f64 = 0.04;
+const SEED_SEG_GAP_M: f64 = 0.65;
+const REFINE_INLIER_M: f64 = 0.05;
+const REFINE_EXTEND_M: f64 = 0.50;
+const REFINE_MAX_DRIFT_COS: f64 = 0.994_521_895_368_273_3; // cos(6 deg)
 const MAX_NORMAL_Z: f64 = 0.15;
 const RANSAC_ITERS: usize = 256;
 const RANSAC_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -52,8 +58,8 @@ const PLANE_MIN_FRAMES: usize = 2;
 const PLANE_MIN_LEN_M: f64 = 0.50;
 const PLANE_MIN_ZSPAN_M: f64 = 0.10;
 const SEG_GAP_M: f64 = 1.00;
-const MERGE_COS: f64 = 0.984_807_753_012_208; // cos(10 deg)
-const MERGE_OFF_M: f64 = 0.20;
+const MERGE_COS: f64 = 0.996_194_698_091_745_5; // cos(5 deg)
+const MERGE_OFF_M: f64 = 0.10;
 const MERGE_SPAN_M: f64 = 0.20;
 
 const RAY_T_MIN: f64 = 0.15;
@@ -703,10 +709,51 @@ fn mark_narrow_runs(active: &[bool; AZ_BINS], max_len: usize) -> [bool; AZ_BINS]
     keep
 }
 
+/// Returns the indices belonging to the largest contiguous run along lateral coordinate `s`
+/// (gap <= `max_gap`) for points within `inlier_m` of `(nx, ny, d)`.
+fn best_contiguous_inliers(
+    remaining: &[usize],
+    specs: &[SpecPt],
+    nx: f64,
+    ny: f64,
+    d: f64,
+    inlier_m: f64,
+    max_gap: f64,
+    scratch: &mut Vec<(f64, usize)>,
+) -> (usize, usize) {
+    scratch.clear();
+    for &idx in remaining {
+        let p = &specs[idx];
+        if (nx * p.x + ny * p.y - d).abs() <= inlier_m {
+            scratch.push((-ny * p.x + nx * p.y, idx));
+        }
+    }
+    if scratch.is_empty() {
+        return (0, 0);
+    }
+    scratch.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut best_start = 0usize;
+    let mut best_end = 1usize;
+    let mut start = 0usize;
+    while start < scratch.len() {
+        let mut end = start + 1;
+        while end < scratch.len() && scratch[end].0 - scratch[end - 1].0 <= max_gap {
+            end += 1;
+        }
+        if end - start > best_end - best_start {
+            best_start = start;
+            best_end = end;
+        }
+        start = end;
+    }
+    (best_start, best_end)
+}
+
 fn discover_planes(specs: &[SpecPt]) -> Vec<GlassPlane> {
     let mut rng = Rng(RANSAC_SEED);
     let mut remaining: Vec<usize> = (0..specs.len()).collect();
     let mut planes = Vec::new();
+    let mut scratch: Vec<(f64, usize)> = Vec::with_capacity(256);
 
     while remaining.len() >= SEED_MIN_PTS && planes.len() < MAX_PLANES {
         let mut best_model: Option<(f64, f64, f64)> = None;
@@ -729,13 +776,19 @@ fn discover_planes(specs: &[SpecPt]) -> Vec<GlassPlane> {
             let nx = -dy / len;
             let ny = dx / len;
             let d = nx * a.x + ny * a.y;
-            let mut count = 0usize;
-            for &idx in &remaining {
-                let p = &specs[idx];
-                if (nx * p.x + ny * p.y - d).abs() <= PLANE_INLIER_M {
-                    count += 1;
-                }
-            }
+            // Score by largest contiguous specular run so diagonal chords jumping across
+            // separate rooms/walls cannot beat a true continuous glass pane.
+            let (s0, s1) = best_contiguous_inliers(
+                &remaining,
+                specs,
+                nx,
+                ny,
+                d,
+                SEED_INLIER_M,
+                SEED_SEG_GAP_M,
+                &mut scratch,
+            );
+            let count = s1 - s0;
             if count > best_count {
                 best_count = count;
                 best_model = Some((nx, ny, d));
@@ -751,13 +804,18 @@ fn discover_planes(specs: &[SpecPt]) -> Vec<GlassPlane> {
 
         let mut inliers = Vec::with_capacity(best_count);
         for _ in 0..3 {
+            let (s0, s1) = best_contiguous_inliers(
+                &remaining,
+                specs,
+                nx,
+                ny,
+                d,
+                SEED_INLIER_M,
+                SEED_SEG_GAP_M,
+                &mut scratch,
+            );
             inliers.clear();
-            for &idx in &remaining {
-                let p = &specs[idx];
-                if (nx * p.x + ny * p.y - d).abs() <= PLANE_INLIER_M {
-                    inliers.push(idx);
-                }
-            }
+            inliers.extend(scratch[s0..s1].iter().map(|&(_, idx)| idx));
             if inliers.len() < SEED_MIN_PTS {
                 break;
             }
@@ -773,7 +831,8 @@ fn discover_planes(specs: &[SpecPt]) -> Vec<GlassPlane> {
             break;
         }
 
-        // Peel all line inliers so rejected clusters do not loop infinitely.
+        // Peel only this contiguous cluster's inliers so another glass pane elsewhere on
+        // a similar/crossing line retains its specular seeds.
         let inlier_set: FastHashSet<usize> = inliers.iter().copied().collect();
         remaining.retain(|idx| !inlier_set.contains(idx));
 
@@ -1030,9 +1089,9 @@ fn refine_and_merge(
                     continue;
                 }
                 for (k, pl) in seeds.iter().enumerate() {
-                    if pl.sd(px, py).abs() <= PLANE_INLIER_M {
+                    if pl.sd(px, py).abs() <= REFINE_INLIER_M {
                         let s = pl.lat(px, py);
-                        if s >= pl.s_min - SEG_GAP_M && s <= pl.s_max + SEG_GAP_M {
+                        if s >= pl.s_min - REFINE_EXTEND_M && s <= pl.s_max + REFINE_EXTEND_M {
                             per_plane[k].push(SpecPt {
                                 x: px,
                                 y: py,
@@ -1076,7 +1135,7 @@ fn refine_and_merge(
         for _ in 0..3 {
             inliers.clear();
             for (i, p) in pts.iter().enumerate() {
-                if (nx * p.x + ny * p.y - d).abs() <= PLANE_INLIER_M {
+                if (nx * p.x + ny * p.y - d).abs() <= REFINE_INLIER_M {
                     inliers.push(i);
                 }
             }
@@ -1084,6 +1143,11 @@ fn refine_and_merge(
                 break;
             }
             if let Some((rn_x, rn_y, rd)) = fit_line_tls(&inliers, pts) {
+                // Keep refined normal anchored within 6 deg of the Fresnel specular seed
+                // so adjacent furniture/whiteboards cannot skew the glass plane angle.
+                if (rn_x * seed.nx + rn_y * seed.ny).abs() < REFINE_MAX_DRIFT_COS {
+                    break;
+                }
                 nx = rn_x;
                 ny = rn_y;
                 d = rd;
@@ -1603,12 +1667,28 @@ fn synthesize_glass_barriers(
     mask: &[u8],
     kept_voxels: &FastHashSet<u64>,
 ) -> Vec<LtMapPointXyz> {
-    const SUPPORT_RADIUS_COLS: usize = 3; // +/-0.24 m along s
+    const SUPPORT_RADIUS_COLS: usize = 2; // +/-0.16 m along s
     const RAY_RADIUS_COLS: i32 = 5; // +/-0.40 m along s
+    const FLANK_MIN_SD_M: f64 = 0.10;
+    const FLANK_MAX_SD_M: f64 = 0.22;
+    const WIN_LEN_M: f64 = 0.60;
+    const WIN_SD_M: f64 = 0.16;
+    const WIN_ALIGN_COS: f64 = 0.990_268_068_741_570_4; // cos(8 deg)
+    const MIN_PLANAR_COL_RATIO: f64 = 0.50;
     const POSE_OVERLAP_SD_M: f64 = 0.25;
     const POSE_CLEAR_S_M: f64 = 0.45;
     const CROSS_CLEAR_S_M: f64 = 0.65;
     const MAX_TRAJ_STEP_XY_M: f64 = 2.50;
+
+    #[derive(Clone, Copy, Default)]
+    struct WinCov {
+        sx: f64,
+        sy: f64,
+        sxx: f64,
+        sxy: f64,
+        syy: f64,
+        cnt: u32,
+    }
 
     // Precompute per-plane local floor Z bounds and column arrays.
     struct PlaneSpec {
@@ -1616,7 +1696,10 @@ fn synthesize_glass_barriers(
         n_s: usize,
         z_lo: f64,
         z_hi: f64,
-        support_cols: Vec<bool>,
+        col_in: Vec<u32>,
+        col_neg: Vec<u32>,
+        col_pos: Vec<u32>,
+        wins: Vec<WinCov>,
         traj_blocked: Vec<bool>,
     }
 
@@ -1628,7 +1711,10 @@ fn synthesize_glass_barriers(
                 n_s: 0,
                 z_lo: 0.0,
                 z_hi: 0.0,
-                support_cols: Vec::new(),
+                col_in: Vec::new(),
+                col_neg: Vec::new(),
+                col_pos: Vec::new(),
+                wins: Vec::new(),
                 traj_blocked: Vec::new(),
             });
             continue;
@@ -1636,21 +1722,24 @@ fn synthesize_glass_barriers(
         let mut zs = meta.sensor_zs.clone();
         zs.sort_by(|a, b| a.total_cmp(b));
         let local_sz = zs[zs.len() / 2];
-        // Extend down to body clearance on THIS plane's own floor only; never stretch across floors.
         let z_lo = pl.z_min.min(local_sz - 0.35).max(local_sz - 0.55);
-        let z_hi = pl.z_max;
+        let z_hi = pl.z_max.max(local_sz + 0.65).min(local_sz + Z_ABOVE_M);
         if z_hi <= z_lo {
             specs.push(PlaneSpec {
                 active: false,
                 n_s: 0,
                 z_lo,
                 z_hi,
-                support_cols: Vec::new(),
+                col_in: Vec::new(),
+                col_neg: Vec::new(),
+                col_pos: Vec::new(),
+                wins: Vec::new(),
                 traj_blocked: Vec::new(),
             });
             continue;
         }
         let n_s = (((pl.s_max - pl.s_min) / BARRIER_STEP_M).ceil() as usize).min(500);
+        let n_win = (((pl.s_max - pl.s_min) / WIN_LEN_M).ceil() as usize).clamp(1, 100);
         let mut traj_blocked = vec![false; n_s + 1];
         let mark_s_range = |blocked: &mut [bool], s_center: f64, half_w: f64| {
             let lo = ((s_center - half_w - pl.s_min) / BARRIER_STEP_M).floor() as isize;
@@ -1695,7 +1784,10 @@ fn synthesize_glass_barriers(
             n_s,
             z_lo,
             z_hi,
-            support_cols: vec![false; n_s + 1],
+            col_in: vec![0u32; n_s + 1],
+            col_neg: vec![0u32; n_s + 1],
+            col_pos: vec![0u32; n_s + 1],
+            wins: vec![WinCov::default(); n_win],
             traj_blocked,
         });
     }
@@ -1704,18 +1796,20 @@ fn synthesize_glass_barriers(
         return Vec::new();
     }
 
-    // Single pass over kept points to mark lateral columns with real on-plane support
-    // (frosted header, kickplate, frame, or Fresnel hit) so open doorway gaps stay open.
+    // Single pass over kept points inside each plane's wall band (excluding floor/ceiling)
+    // to measure thin-sheet contrast AND per-window 2D local surface normal alignment.
     for (idx, p) in source.iter().enumerate() {
         if mask[idx] != 0 || !finite_pt(p) {
             continue;
         }
         let (px, py, pz) = (p.x as f64, p.y as f64, p.z as f64);
         for (pl, sp) in planes.iter().zip(specs.iter_mut()) {
-            if !sp.active || pz < sp.z_lo - 0.15 || pz > sp.z_hi + 0.15 {
+            if !sp.active || pz < sp.z_lo || pz > sp.z_hi {
                 continue;
             }
-            if pl.sd(px, py).abs() > PLANE_INLIER_M {
+            let sd = pl.sd(px, py);
+            let abs_sd = sd.abs();
+            if abs_sd > FLANK_MAX_SD_M {
                 continue;
             }
             let s = pl.lat(px, py);
@@ -1723,10 +1817,26 @@ fn synthesize_glass_barriers(
                 continue;
             }
             let col = ((s - pl.s_min) / BARRIER_STEP_M).round().clamp(0.0, sp.n_s as f64) as usize;
-            let c0 = col.saturating_sub(SUPPORT_RADIUS_COLS);
-            let c1 = (col + SUPPORT_RADIUS_COLS).min(sp.n_s);
-            for b in &mut sp.support_cols[c0..=c1] {
-                *b = true;
+            if abs_sd <= PLANE_INLIER_M {
+                sp.col_in[col] = sp.col_in[col].saturating_add(1);
+            } else if abs_sd >= FLANK_MIN_SD_M {
+                if sd < 0.0 {
+                    sp.col_neg[col] = sp.col_neg[col].saturating_add(1);
+                } else {
+                    sp.col_pos[col] = sp.col_pos[col].saturating_add(1);
+                }
+            }
+            if abs_sd <= WIN_SD_M {
+                let w = ((s - pl.s_min) / WIN_LEN_M)
+                    .floor()
+                    .clamp(0.0, (sp.wins.len() - 1) as f64) as usize;
+                let wc = &mut sp.wins[w];
+                wc.sx += px;
+                wc.sy += py;
+                wc.sxx += px * px;
+                wc.sxy += px * py;
+                wc.syy += py * py;
+                wc.cnt = wc.cnt.saturating_add(1);
             }
         }
     }
@@ -1736,11 +1846,73 @@ fn synthesize_glass_barriers(
         if !sp.active {
             continue;
         }
+        let mut tot_in = 0u64;
+        let mut tot_neg = 0u64;
+        let mut tot_pos = 0u64;
+        let mut planar_cols = vec![false; sp.n_s + 1];
+        for c in 0..=sp.n_s {
+            tot_in += sp.col_in[c] as u64;
+            tot_neg += sp.col_neg[c] as u64;
+            tot_pos += sp.col_pos[c] as u64;
+            let open_flank = sp.col_neg[c].min(sp.col_pos[c]);
+            if sp.col_in[c] > 0 && sp.col_in[c] >= open_flank.saturating_mul(2) {
+                planar_cols[c] = true;
+            }
+        }
+        // Plane-level thin-sheet gate: core (0.16 m) must dominate the open flank (0.12 m).
+        let n_planar = planar_cols.iter().filter(|&&b| b).count();
+        let planar_ratio = n_planar as f64 / (sp.n_s + 1) as f64;
+        let open_tot = tot_neg.min(tot_pos);
+        if tot_in == 0 || tot_in < open_tot.saturating_mul(2) || planar_ratio < MIN_PLANAR_COL_RATIO {
+            continue;
+        }
+        // Local surface-normal alignment gate: verify each 0.60 m window's actual 2D surface
+        // points align within 8 deg of (pl.nx, pl.ny) so skewed bridge chords are rejected.
+        let mut pop_wins = 0usize;
+        let mut aligned_wins = 0usize;
+        for wc in &sp.wins {
+            if wc.cnt < 8 {
+                continue;
+            }
+            pop_wins += 1;
+            let inv = 1.0 / wc.cnt as f64;
+            let mx = wc.sx * inv;
+            let my = wc.sy * inv;
+            let cxx = (wc.sxx - wc.cnt as f64 * mx * mx).max(0.0);
+            let cxy = wc.sxy - wc.cnt as f64 * mx * my;
+            let cyy = (wc.syy - wc.cnt as f64 * my * my).max(0.0);
+            let diff = cxx - cyy;
+            let disc = (diff * diff + 4.0 * cxy * cxy).sqrt();
+            let lam_min = 0.5 * (cxx + cyy - disc).max(0.0);
+            let lam_max = 0.5 * (cxx + cyy + disc);
+            if lam_max >= 9.0 * lam_min.max(1e-6) {
+                if let Some((lnx, lny)) = min_eigvec_2d(cxx, cxy, cyy) {
+                    if (lnx * pl.nx + lny * pl.ny).abs() >= WIN_ALIGN_COS {
+                        aligned_wins += 1;
+                    }
+                }
+            }
+        }
+        if pop_wins == 0 || aligned_wins == 0 || aligned_wins * 5 < pop_wins * 3 {
+            continue;
+        }
+        // Dilate confirmed planar columns by +/-0.16m to bridge sparse mullion/scan spacing
+        // without bridging 0.9m open doorways.
+        let mut support_cols = vec![false; sp.n_s + 1];
+        for c in 0..=sp.n_s {
+            if planar_cols[c] {
+                let c0 = c.saturating_sub(SUPPORT_RADIUS_COLS);
+                let c1 = (c + SUPPORT_RADIUS_COLS).min(sp.n_s);
+                for b in &mut support_cols[c0..=c1] {
+                    *b = true;
+                }
+            }
+        }
         let tx = -pl.ny;
         let ty = pl.nx;
         let n_z = (((sp.z_hi - sp.z_lo) / BARRIER_STEP_M).ceil() as usize).min(60);
         for is in 0..=sp.n_s {
-            if sp.traj_blocked[is] || !sp.support_cols[is] {
+            if sp.traj_blocked[is] || !support_cols[is] {
                 continue;
             }
             let s = (pl.s_min + is as f64 * BARRIER_STEP_M).min(pl.s_max);

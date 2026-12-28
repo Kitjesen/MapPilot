@@ -107,10 +107,10 @@ impl Default for LtSlamDeskewConfig {
 ///   high (`0`) and medium (`1`) returns and leaving `bits [7:6]` unchecked.
 /// - Reason: drops hardware-flagged atmospheric and edge-dragging noise at intake while
 ///   staying compatible with sim (`0x00`), FAST-LIO2 `0x00`/`0x10`, and normal Mid-360 returns.
-// Specular Fresnel returns on glass/mirrors carry high intensity (>= 140) while often
-// triggering Mid-360 hardware edge/multi-echo flags (`tag` bits [3:0]). Exempting valid-group
-// specular peaks preserves glass plane evidence without admitting diffuse noise into SLAM.
-const SPECULAR_GLASS_INTENSITY: f32 = 140.0;
+// Livox Mid-360 encodes diffuse Lambertian targets in 0..=150 and specular/retroreflective
+// returns in 151..=255. Thresholding strictly above 150 preserves normal-incidence Fresnel
+// glass peaks while keeping diffuse white walls/ceilings under normal tag/stride filtering.
+const SPECULAR_GLASS_INTENSITY: f32 = 155.0;
 
 #[inline]
 fn is_specular_glass_peak(pt: &LtSlamRawTimedPoint) -> bool {

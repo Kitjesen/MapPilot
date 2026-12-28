@@ -513,7 +513,9 @@ pub fn voxel_key(x: f64, y: f64, z: f64, resolution: f64) -> VoxelKey {
     }
 }
 
-const SPECULAR_GLASS_INTENSITY: f32 = 140.0;
+// Livox Mid-360 encodes diffuse Lambertian targets in 0..=150 and specular/retroreflective
+// returns in 151..=255; threshold strictly above 150 to avoid biasing diffuse white walls.
+const SPECULAR_GLASS_INTENSITY: f32 = 155.0;
 
 #[derive(Clone, Copy)]
 struct VoxelAccum {
