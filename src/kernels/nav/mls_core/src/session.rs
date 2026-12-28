@@ -21,7 +21,6 @@ use crate::{
 };
 
 pub const MAX_TEMPORARY_BLOCKED_REGIONS: usize = 64;
-pub const MAX_TEMPORARY_OVERLAY_RASTER_CELLS: f64 = 500_000.0;
 pub const PREPARATION_PROFILE_LEN: usize = 13;
 
 const METRIC_TOLERANCE_EPSILON_M: f64 = 1e-6;
@@ -402,43 +401,6 @@ pub fn validate_temporary_overlay(overlay: &TemporaryOverlay) -> Option<&'static
         {
             return Some("temporary_overlay_region_invalid");
         }
-    }
-    None
-}
-
-pub fn validate_temporary_overlay_for_bounds(
-    resolution: f64,
-    bounds: LtMlsMetricRegion,
-    overlay: &TemporaryOverlay,
-) -> Option<&'static str> {
-    if overlay.is_empty() {
-        return None;
-    }
-    if !resolution.is_finite() || resolution <= 0.0 {
-        return Some("temporary_overlay_map_resolution_invalid");
-    }
-    let mut total_cells = 0.0_f64;
-    for region in &overlay.blocked_regions {
-        let min_x = bounds.min.x.max(region.center.x - region.radius_xy_m);
-        let max_x = bounds.max.x.min(region.center.x + region.radius_xy_m);
-        let min_y = bounds.min.y.max(region.center.y - region.radius_xy_m);
-        let max_y = bounds.max.y.min(region.center.y + region.radius_xy_m);
-        let min_z = bounds.min.z.max(region.min_z);
-        let max_z = bounds.max.z.min(region.max_z);
-        if min_x > max_x || min_y > max_y || min_z > max_z {
-            continue;
-        }
-        let x_cells = ((max_x - min_x) / resolution).ceil() + 1.0;
-        let y_cells = ((max_y - min_y) / resolution).ceil() + 1.0;
-        let z_cells = ((max_z - min_z) / resolution).ceil() + 1.0;
-        let region_cells = x_cells * y_cells * z_cells;
-        if !region_cells.is_finite()
-            || region_cells <= 0.0
-            || region_cells > MAX_TEMPORARY_OVERLAY_RASTER_CELLS - total_cells
-        {
-            return Some("temporary_overlay_raster_budget_exceeded");
-        }
-        total_cells += region_cells;
     }
     None
 }
@@ -1258,15 +1220,6 @@ impl PlannerSession {
             .prepared
             .as_ref()
             .expect("prepare_state succeeded without populating prepared state");
-        if let Some(bounds) = prep.bounds {
-            if let Some(reason) = validate_temporary_overlay_for_bounds(
-                prep.resolution,
-                bounds,
-                &req.temporary_overlay,
-            ) {
-                return Ok(invalid_overlay_result(req, reason, started));
-            }
-        }
         execute_prepared_plan(
             &prep.state,
             prep.resolution,
@@ -1453,13 +1406,6 @@ pub fn run_plan_once(
         return Ok(cancelled_result(req, started));
     }
     let bounds = planner::compute_metric_bounds(&state, &sanitized, resolution);
-    if let Some(b) = bounds {
-        if let Some(reason) =
-            validate_temporary_overlay_for_bounds(resolution, b, &req.temporary_overlay)
-        {
-            return Ok(invalid_overlay_result(req, reason, started));
-        }
-    }
     execute_prepared_plan(
         &state,
         resolution,
@@ -1730,26 +1676,27 @@ mod tests {
             assert_eq!(res.failure_reason, *expected);
         }
 
-        // Raster budget exceeded against huge bounds.
-        let huge_bounds = LtMlsMetricRegion {
-            min: LtMlsPoint { x: -100.0, y: -100.0, z: -100.0 },
-            max: LtMlsPoint { x: 100.0, y: 100.0, z: 100.0 },
-        };
+        // Large temporary overlays are evaluated analytically in O(1) without raster-budget rejection.
         let big_overlay = TemporaryOverlay {
             revision: 1,
             frame_epoch: 1,
             obstacle_generation: 1,
             blocked_regions: vec![LtMlsExternalBlockedRegion {
-                center: LtMlsPoint { x: 0.0, y: 0.0, z: 0.0 },
+                center: LtMlsPoint { x: 0.0, y: 50.8, z: 0.0 },
                 radius_xy_m: 50.0,
                 min_z: -50.0,
                 max_z: 50.0,
             }],
         };
-        assert_eq!(
-            validate_temporary_overlay_for_bounds(0.20, huge_bounds, &big_overlay),
-            Some("temporary_overlay_raster_budget_exceeded")
-        );
+        assert_eq!(validate_temporary_overlay(&big_overlay), None);
+        let big_req = PlanRequest {
+            start: pose(-1.5, 0.1, 0.35),
+            goal: pose(1.5, 0.1, 0.35),
+            options: cfg,
+            temporary_overlay: big_overlay,
+        };
+        let big_res = session.run(&pcd, &id, &big_req, &[], || false).unwrap();
+        assert!(big_res.ok && big_res.reached_goal);
 
         // Start outside static map.
         let out_start = PlanRequest {

@@ -7,7 +7,6 @@ use crate::adjacency::CsrAdjacency;
 use crate::fast_grid::{
     fast_map_with_capacity, ColumnGrid, DenseCols, DenseZCols, FastHashMap, OrderedF32,
 };
-use crate::surfaces::neighbors;
 #[cfg(test)]
 use crate::surfaces::squared_distance;
 use crate::{GraphConfig, SurfaceCell};
@@ -17,9 +16,7 @@ pub(crate) const MIN_COMPONENT_CELLS: usize = 4;
 const PARALLEL_WALL_CELLS: usize = 131_072;
 const DELTA_STEP_MIN_CELLS: usize = 65_536;
 const PARALLEL_COVER_CELLS: usize = 131_072;
-const PARALLEL_STAIR_EXEMPT_CELLS: usize = 131_072;
 const MAX_WALL_THREADS: usize = 4;
-const MAX_DENSE_COARSE_BUCKETS: i64 = 4_000_000;
 const RADIX_SORT_MIN_CELLS: usize = 4096;
 
 type MinQueue = BinaryHeap<Reverse<(OrderedF32, u32)>>;
@@ -331,6 +328,64 @@ pub(crate) fn wall_distances_grid_with_occupied_metric(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn scan_wall_chunk<'a, C: LevelLookup<'a>, O: OccLookup>(
+    start: usize,
+    slice: &[SurfaceCell],
+    columns: C,
+    step_cells: i32,
+    occ: Option<(O, i32)>,
+    metric_step: Option<(&[f32], f32)>,
+    resolution: f64,
+) -> Vec<(u32, f32)> {
+    let mut local = Vec::new();
+    for (offset, &cell) in slice.iter().enumerate() {
+        if let Some(sd) = wall_seed_distance(
+            start + offset,
+            cell,
+            columns,
+            step_cells,
+            occ,
+            metric_step,
+            resolution,
+        ) {
+            local.push(((start + offset) as u32, sd));
+        }
+    }
+    local
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_wall_seeds<'a, C: LevelLookup<'a> + Send + Sync, O: OccLookup + Send + Sync>(
+    cells: &[SurfaceCell],
+    columns: C,
+    step_cells: i32,
+    occ: Option<(O, i32)>,
+    metric_step: Option<(&[f32], f32)>,
+    resolution: f64,
+    threads: usize,
+) -> (usize, Vec<Vec<(u32, f32)>>) {
+    let chunk_size = cells.len().div_ceil(threads.max(1)).max(1);
+    if threads <= 1 {
+        let local = scan_wall_chunk(0, cells, columns, step_cells, occ, metric_step, resolution);
+        return (chunk_size, vec![local]);
+    }
+    let seeds = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads);
+        for (t, slice) in cells.chunks(chunk_size).enumerate() {
+            let start = t * chunk_size;
+            handles.push(scope.spawn(move || {
+                scan_wall_chunk(start, slice, columns, step_cells, occ, metric_step, resolution)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("wall seed worker panicked"))
+            .collect()
+    });
+    (chunk_size, seeds)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn wall_distances_dispatch<O: OccLookup + Send + Sync, OD: OccLookup + Send + Sync>(
     cells: &[SurfaceCell],
     adjacency: &CsrAdjacency,
@@ -343,115 +398,19 @@ fn wall_distances_dispatch<O: OccLookup + Send + Sync, OD: OccLookup + Send + Sy
     resolution: f64,
     threads: usize,
 ) -> Vec<f32> {
-    if threads <= 1 {
-        let mut distance = vec![f32::INFINITY; cells.len()];
-        let mut queue = MinQueue::new();
-        if let Some(dc) = dense_cols {
-            let has_occ = occ.is_some();
-            if !has_occ || dense_occ.is_some() {
-                for (index, &cell) in cells.iter().enumerate() {
-                    if let Some(sd) = wall_seed_distance(
-                        index,
-                        cell,
-                        dc,
-                        step_cells,
-                        dense_occ,
-                        metric_step,
-                        resolution,
-                    ) {
-                        distance[index] = sd;
-                        queue.push(Reverse((OrderedF32(sd), index as u32)));
-                    }
-                }
-            } else {
-                for (index, &cell) in cells.iter().enumerate() {
-                    if let Some(sd) = wall_seed_distance(
-                        index,
-                        cell,
-                        columns,
-                        step_cells,
-                        occ,
-                        metric_step,
-                        resolution,
-                    ) {
-                        distance[index] = sd;
-                        queue.push(Reverse((OrderedF32(sd), index as u32)));
-                    }
-                }
-            }
-        } else {
-            for (index, &cell) in cells.iter().enumerate() {
-                if let Some(sd) = wall_seed_distance(
-                    index,
-                    cell,
-                    columns,
-                    step_cells,
-                    occ,
-                    metric_step,
-                    resolution,
-                ) {
-                    distance[index] = sd;
-                    queue.push(Reverse((OrderedF32(sd), index as u32)));
-                }
-            }
-        }
-        return finish_wall_dijkstra(distance, queue, adjacency);
+    if cells.is_empty() {
+        return Vec::new();
     }
-
-    let chunk_size = cells.len().div_ceil(threads);
-    let use_dense = dense_cols.is_some() && (occ.is_none() || dense_occ.is_some());
-    let seeds_per_chunk: Vec<Vec<(u32, f32)>> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(threads);
-        for t in 0..threads {
-            let start = t * chunk_size;
-            if start >= cells.len() {
-                break;
-            }
-            let end = (start + chunk_size).min(cells.len());
-            handles.push(scope.spawn(move || {
-                let mut local = Vec::new();
-                if use_dense {
-                    let dc = dense_cols.unwrap();
-                    for (offset, &cell) in cells[start..end].iter().enumerate() {
-                        if let Some(sd) = wall_seed_distance(
-                            start + offset,
-                            cell,
-                            dc,
-                            step_cells,
-                            dense_occ,
-                            metric_step,
-                            resolution,
-                        ) {
-                            local.push(((start + offset) as u32, sd));
-                        }
-                    }
-                } else {
-                    for (offset, &cell) in cells[start..end].iter().enumerate() {
-                        if let Some(sd) = wall_seed_distance(
-                            start + offset,
-                            cell,
-                            columns,
-                            step_cells,
-                            occ,
-                            metric_step,
-                            resolution,
-                        ) {
-                            local.push(((start + offset) as u32, sd));
-                        }
-                    }
-                }
-                local
-            }));
-        }
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("wall seed worker panicked"))
-            .collect()
-    });
+    let (chunk_size, seeds_per_chunk) =
+        if let Some(dc) = dense_cols.filter(|_| occ.is_none() || dense_occ.is_some()) {
+            collect_wall_seeds(cells, dc, step_cells, dense_occ, metric_step, resolution, threads)
+        } else {
+            collect_wall_seeds(cells, columns, step_cells, occ, metric_step, resolution, threads)
+        };
     if seeds_per_chunk.iter().all(Vec::is_empty) {
         return vec![0.0; cells.len()];
     }
-    if cells.len() >= DELTA_STEP_MIN_CELLS && seeds_per_chunk.len() >= 2 {
+    if threads > 1 && cells.len() >= DELTA_STEP_MIN_CELLS && seeds_per_chunk.len() >= 2 {
         return delta_step_wall_distances(cells.len(), adjacency, chunk_size, seeds_per_chunk);
     }
     let mut distance = vec![f32::INFINITY; cells.len()];
@@ -602,49 +561,55 @@ impl OccLookup for &ColumnGrid<i32> {
     }
 }
 
+#[inline(always)]
+fn metric_occ_in_band(
+    lvls: &[(i32, u32)],
+    min_z: &[f32],
+    max_z: &[f32],
+    base_z_m: f32,
+    clearance_m: f32,
+) -> bool {
+    let lo = base_z_m + 0.05;
+    let hi = base_z_m + clearance_m - 1e-4;
+    lvls.iter().any(|&(_, idx)| {
+        let i = idx as usize;
+        max_z[i] > lo && min_z[i] < hi
+    })
+}
+
+#[inline(always)]
+fn metric_surface_within_clearance(nb_z_m: f32, base_z_m: f32, clearance_m: f32) -> bool {
+    // Ignore lower-story floors (> 1.20 m below) so a 1-cell LiDAR shadow on an upper
+    // floor/mid-landing does not stamp a fake cliff; true open drop-offs still fail
+    // `resumes_same_layer` in the shadow scan and return `Some(0.0)`.
+    nb_z_m > base_z_m - 1.20 && nb_z_m < base_z_m + clearance_m - 1e-4
+}
+
 impl OccLookup for DenseMetricOcc<'_> {
     #[inline(always)]
     fn occupied_above(self, x: i32, y: i32, _z_excl_lo: i32, _z_incl_hi: i32, base_z_m: f32) -> bool {
-        let Some(lvls) = self.dense.get_levels(x, y) else {
-            return false;
-        };
-        let lo = base_z_m + 0.05;
-        let hi = base_z_m + self.clearance_m - 1e-4;
-        lvls.iter().any(|&(_, idx)| {
-            let i = idx as usize;
-            self.max_z[i] > lo && self.min_z[i] < hi
+        self.dense.get_levels(x, y).is_some_and(|lvls| {
+            metric_occ_in_band(lvls, self.min_z, self.max_z, base_z_m, self.clearance_m)
         })
     }
 
     #[inline(always)]
     fn surface_within_clearance(self, _tz: i32, _band_hi: i32, nb_z_m: f32, base_z_m: f32) -> bool {
-        // Ignore lower-story floors (> 1.20 m below) so a 1-cell LiDAR shadow on an upper
-        // floor/mid-landing does not stamp a fake cliff; true open drop-offs still fail
-        // `resumes_same_layer` in the shadow scan and return `Some(0.0)`.
-        nb_z_m > base_z_m - 1.20 && nb_z_m < base_z_m + self.clearance_m - 1e-4
+        metric_surface_within_clearance(nb_z_m, base_z_m, self.clearance_m)
     }
 }
 
 impl OccLookup for MetricOccClearance<'_> {
     #[inline(always)]
     fn occupied_above(self, x: i32, y: i32, _z_excl_lo: i32, _z_incl_hi: i32, base_z_m: f32) -> bool {
-        let Some(lvls) = self.grid.get(x, y) else {
-            return false;
-        };
-        let lo = base_z_m + 0.05;
-        let hi = base_z_m + self.clearance_m - 1e-4;
-        lvls.iter().any(|&(_, idx)| {
-            let i = idx as usize;
-            self.max_z[i] > lo && self.min_z[i] < hi
+        self.grid.get(x, y).is_some_and(|lvls| {
+            metric_occ_in_band(lvls, self.min_z, self.max_z, base_z_m, self.clearance_m)
         })
     }
 
     #[inline(always)]
     fn surface_within_clearance(self, _tz: i32, _band_hi: i32, nb_z_m: f32, base_z_m: f32) -> bool {
-        // Ignore lower-story floors (> 1.20 m below) so a 1-cell LiDAR shadow on an upper
-        // floor/mid-landing does not stamp a fake cliff; true open drop-offs still fail
-        // `resumes_same_layer` in the shadow scan and return `Some(0.0)`.
-        nb_z_m > base_z_m - 1.20 && nb_z_m < base_z_m + self.clearance_m - 1e-4
+        metric_surface_within_clearance(nb_z_m, base_z_m, self.clearance_m)
     }
 }
 
@@ -652,10 +617,12 @@ impl OccLookup for MetricOccClearance<'_> {
 /// cliff, open void, or wall-foot LiDAR shadow.
 ///
 /// - Adjacent body-height obstacle (`occupied_above`) or incompatible lower
-///   surface/cliff at `d = 1`: `Some(0.0)`.
-/// - Open void where neither floor nor wall appears within `0.80 m`: `Some(0.0)`.
+///   surface/cliff at `d = 1`: `Some(0.0)` (cardinal) or `DIAG_CORNER_SEED` (diagonal wall).
+/// - Open void where neither floor nor wall appears within `0.80 m`: `Some(0.0)` for
+///   cardinals, or `DIAG_CORNER_SEED` for a diagonal void whose two orthogonal cardinal
+///   neighbors are both walkable floor at the same layer (never stricter than a solid wall).
 /// - Wall-foot LiDAR shadow (`d = 1` empty, real `occupied_above` wall at
-///   `2 <= d <= wall_foot_scan` with no drop-off in between): `Some((d - 1) as f32)`
+///   `2 <= d <= wall_foot_scan` with no drop-off in between): `Some((d - 1) * step)`
 ///   so doorway shadows are not double-deducted as concrete walls.
 #[inline]
 fn wall_seed_distance<'a, C: LevelLookup<'a>, O: OccLookup>(
@@ -667,6 +634,19 @@ fn wall_seed_distance<'a, C: LevelLookup<'a>, O: OccLookup>(
     metric_step: Option<(&[f32], f32)>,
     resolution: f64,
 ) -> Option<f32> {
+    // Exact Euclidean corner offset (`sqrt(2)/2 - 0.5 ≈ 0.2071`) beyond a cardinal wall=0 cell.
+    const DIAG_CORNER_SEED: f32 = std::f32::consts::FRAC_1_SQRT_2 - 0.5;
+    const RAYS: [(i32, i32); 8] = [
+        (1, 0),
+        (-1, 0),
+        (0, 1),
+        (0, -1),
+        (1, 1),
+        (1, -1),
+        (-1, 1),
+        (-1, -1),
+    ];
+
     let cell_z_m = metric_step.map_or(0.0_f32, |(zs, _)| zs[cell_idx]);
     let shadow_scan = if resolution.is_finite() && resolution > 0.0 {
         ((0.80 / resolution).round() as i32).clamp(4, 8)
@@ -678,25 +658,49 @@ fn wall_seed_distance<'a, C: LevelLookup<'a>, O: OccLookup>(
     } else {
         2
     };
+    let blocks_surface = |lvls: &[(i32, u32)]| -> bool {
+        match occupied_clearance {
+            Some((occupied, clearance_cells)) => {
+                let band_hi = cell.z + clearance_cells.max(1);
+                lvls.iter().any(|&(tz, nb_idx)| {
+                    let nb_z_m = metric_step.map_or(0.0_f32, |(zs, _)| zs[nb_idx as usize]);
+                    occupied.surface_within_clearance(tz, band_hi, nb_z_m, cell_z_m)
+                })
+            }
+            None => true,
+        }
+    };
     let mut best_seed: Option<f32> = None;
 
-    for (neighbor_x, neighbor_y) in neighbors(cell.x, cell.y) {
-        let nb_levels = columns.levels_at(neighbor_x, neighbor_y);
+    for (dx, dy) in RAYS {
+        let is_diag = dx != 0 && dy != 0;
+        let nx = cell.x + dx;
+        let ny = cell.y + dy;
+        let nb_levels = columns.levels_at(nx, ny);
         if nb_levels
             .is_some_and(|lvls| levels_step_ok(lvls, cell.z, cell_idx, step_cells, metric_step))
         {
             continue;
         }
-        // Check if a cardinal neighbor failing the 1-hop step limit is actually a
-        // 2-step stair tread monotonically bridged via a perpendicular side cell.
+        // Check if a neighbor failing the 1-hop step limit is actually a 2-step stair
+        // tread monotonically bridged via an adjacent orthogonal/side cell.
         if let Some(lvls) = nb_levels {
-            let dx = neighbor_x - cell.x;
-            let dy = neighbor_y - cell.y;
             let max_bridge_dz = step_cells.saturating_mul(2);
-            let side_a = columns.levels_at(cell.x - dy, cell.y + dx);
-            let side_b = columns.levels_at(cell.x + dy, cell.y - dx);
-            let side_c = columns.levels_at(neighbor_x - dy, neighbor_y + dx);
-            let side_d = columns.levels_at(neighbor_x + dy, neighbor_y - dx);
+            let sides: [Option<&[(i32, u32)]>; 4] = if is_diag {
+                [
+                    columns.levels_at(cell.x + dx, cell.y),
+                    columns.levels_at(cell.x, cell.y + dy),
+                    None,
+                    None,
+                ]
+            } else {
+                [
+                    columns.levels_at(cell.x - dy, cell.y + dx),
+                    columns.levels_at(cell.x + dy, cell.y - dx),
+                    columns.levels_at(nx - dy, ny + dx),
+                    columns.levels_at(nx + dy, ny - dx),
+                ]
+            };
             let stair_bridged = lvls.iter().any(|&(tz, nb_idx)| {
                 if (tz - cell.z).abs() > max_bridge_dz {
                     return false;
@@ -705,17 +709,11 @@ fn wall_seed_distance<'a, C: LevelLookup<'a>, O: OccLookup>(
                     let band_hi = cell.z + clearance_cells.max(1);
                     let top_z_m = metric_step
                         .map_or(cell_z_m, |(zs, _)| cell_z_m.max(zs[nb_idx as usize]));
-                    if occupied.occupied_above(
-                        neighbor_x,
-                        neighbor_y,
-                        tz.max(cell.z),
-                        band_hi,
-                        top_z_m,
-                    ) {
+                    if occupied.occupied_above(nx, ny, tz.max(cell.z), band_hi, top_z_m) {
                         return false;
                     }
                 }
-                [side_a, side_b, side_c, side_d].iter().any(|side| {
+                sides.iter().any(|side| {
                     side.is_some_and(|sl| {
                         corner_bridges_stair(
                             cell.z,
@@ -735,129 +733,24 @@ fn wall_seed_distance<'a, C: LevelLookup<'a>, O: OccLookup>(
         }
         if let Some((occupied, clearance_cells)) = occupied_clearance {
             let band_hi = cell.z + clearance_cells.max(1);
-            if occupied.occupied_above(neighbor_x, neighbor_y, cell.z, band_hi, cell_z_m) {
-                return Some(0.0);
-            }
-            // Immediate neighbor already has an observed surface at/below clearance height
-            // that failed step check -> real cliff/ledge, not a LiDAR floor shadow.
-            if nb_levels.is_some_and(|lvls| {
-                lvls.iter().any(|&(tz, nb_idx)| {
-                    let nb_z_m = metric_step.map_or(0.0_f32, |(zs, _)| zs[nb_idx as usize]);
-                    occupied.surface_within_clearance(tz, band_hi, nb_z_m, cell_z_m)
-                })
-            }) {
-                return Some(0.0);
-            }
-        } else if nb_levels.is_some() {
-            return Some(0.0);
-        }
-        let direction = (neighbor_x - cell.x, neighbor_y - cell.y);
-        let mut resumes_same_layer = false;
-        let mut wall_foot_seed: Option<f32> = None;
-        for distance in 2..=shadow_scan {
-            let sx = cell.x + direction.0 * distance;
-            let sy = cell.y + direction.1 * distance;
-            if let Some(levels) = columns.levels_at(sx, sy) {
-                if levels_step_ok_span(levels, cell.z, cell_idx, step_cells, distance, metric_step)
-                {
-                    resumes_same_layer = true;
-                    break;
-                }
-                // Incompatible surface at/below clearance height (cliff/ledge) stops the shadow scan.
-                let blocks_shadow = match occupied_clearance {
-                    Some((occupied, clearance_cells)) => {
-                        let band_hi = cell.z + clearance_cells.max(1);
-                        levels.iter().any(|&(tz, nb_idx)| {
-                            let nb_z_m =
-                                metric_step.map_or(0.0_f32, |(zs, _)| zs[nb_idx as usize]);
-                            occupied.surface_within_clearance(tz, band_hi, nb_z_m, cell_z_m)
-                        })
-                    }
-                    None => true,
-                };
-                if blocks_shadow {
-                    return Some(0.0);
-                }
-            }
-            if distance <= wall_foot_scan {
-                if let Some((occupied, clearance_cells)) = occupied_clearance {
-                    let band_hi = cell.z + clearance_cells.max(1);
-                    if occupied.occupied_above(sx, sy, cell.z, band_hi, cell_z_m) {
-                        wall_foot_seed = Some((distance - 1) as f32);
-                        break;
-                    }
-                }
-            }
-        }
-        if !resumes_same_layer {
-            if let Some(sd) = wall_foot_seed {
-                best_seed = Some(best_seed.map_or(sd, |b| b.min(sd)));
-            } else {
-                return Some(0.0);
-            }
-        }
-    }
-    // Exact Euclidean corner offset for a cell diagonally adjacent to an occupied wall
-    // voxel (`sqrt(2)/2 - 0.5 ≈ 0.2071` cells beyond a cardinal wall=0 cell).
-    const DIAG_CORNER_SEED: f32 = std::f32::consts::FRAC_1_SQRT_2 - 0.5;
-    // Also mark diagonal wall corners (`DIAG_CORNER_SEED`) and concave pit/cliff corners
-    // whose diagonal neighbor is a real drop-off or incompatible ledge.
-    for (dx, dy) in [(1, 1), (1, -1), (-1, 1), (-1, -1)] {
-        let nx = cell.x + dx;
-        let ny = cell.y + dy;
-        let diag_levels = columns.levels_at(nx, ny);
-        if let Some(lvls) = diag_levels {
-            if levels_step_ok(lvls, cell.z, cell_idx, step_cells, metric_step) {
-                continue;
-            }
-            let max_bridge_dz = step_cells.saturating_mul(2);
-            let corner_x = columns.levels_at(cell.x + dx, cell.y);
-            let corner_y = columns.levels_at(cell.x, cell.y + dy);
-            let bridged = lvls.iter().any(|&(dz, d_idx)| {
-                (dz - cell.z).abs() <= max_bridge_dz
-                    && (corner_x.is_some_and(|cl| {
-                        corner_bridges_stair(
-                            cell.z,
-                            cell_idx,
-                            dz,
-                            d_idx,
-                            cl,
-                            step_cells,
-                            metric_step,
-                        )
-                    }) || corner_y.is_some_and(|cl| {
-                        corner_bridges_stair(
-                            cell.z,
-                            cell_idx,
-                            dz,
-                            d_idx,
-                            cl,
-                            step_cells,
-                            metric_step,
-                        )
-                    }))
-            });
-            if bridged {
-                continue;
-            }
-        }
-        if let Some((occupied, clearance_cells)) = occupied_clearance {
-            let band_hi = cell.z + clearance_cells.max(1);
             if occupied.occupied_above(nx, ny, cell.z, band_hi, cell_z_m) {
-                best_seed = Some(best_seed.map_or(DIAG_CORNER_SEED, |b| b.min(DIAG_CORNER_SEED)));
-                continue;
-            }
-            if diag_levels.is_some_and(|lvls| {
-                lvls.iter().any(|&(tz, nb_idx)| {
-                    let nb_z_m = metric_step.map_or(0.0_f32, |(zs, _)| zs[nb_idx as usize]);
-                    occupied.surface_within_clearance(tz, band_hi, nb_z_m, cell_z_m)
-                })
-            }) {
+                if is_diag {
+                    best_seed =
+                        Some(best_seed.map_or(DIAG_CORNER_SEED, |b| b.min(DIAG_CORNER_SEED)));
+                    continue;
+                }
                 return Some(0.0);
             }
-        } else if diag_levels.is_some() {
+        }
+        // Observed surface at/below clearance height that failed step check -> real cliff/ledge.
+        if nb_levels.is_some_and(blocks_surface) {
             return Some(0.0);
         }
+        let ray_step = if is_diag {
+            std::f32::consts::SQRT_2
+        } else {
+            1.0
+        };
         let mut resumes_same_layer = false;
         let mut wall_foot_seed: Option<f32> = None;
         for distance in 2..=shadow_scan {
@@ -868,18 +761,7 @@ fn wall_seed_distance<'a, C: LevelLookup<'a>, O: OccLookup>(
                     resumes_same_layer = true;
                     break;
                 }
-                let blocks_shadow = match occupied_clearance {
-                    Some((occupied, clearance_cells)) => {
-                        let band_hi = cell.z + clearance_cells.max(1);
-                        lvls.iter().any(|&(tz, nb_idx)| {
-                            let nb_z_m =
-                                metric_step.map_or(0.0_f32, |(zs, _)| zs[nb_idx as usize]);
-                            occupied.surface_within_clearance(tz, band_hi, nb_z_m, cell_z_m)
-                        })
-                    }
-                    None => true,
-                };
-                if blocks_shadow {
+                if blocks_surface(lvls) {
                     return Some(0.0);
                 }
             }
@@ -887,7 +769,7 @@ fn wall_seed_distance<'a, C: LevelLookup<'a>, O: OccLookup>(
                 if let Some((occupied, clearance_cells)) = occupied_clearance {
                     let band_hi = cell.z + clearance_cells.max(1);
                     if occupied.occupied_above(sx, sy, cell.z, band_hi, cell_z_m) {
-                        wall_foot_seed = Some(((distance - 1) as f32) * std::f32::consts::SQRT_2);
+                        wall_foot_seed = Some(((distance - 1) as f32) * ray_step);
                         break;
                     }
                 }
@@ -896,6 +778,15 @@ fn wall_seed_distance<'a, C: LevelLookup<'a>, O: OccLookup>(
         if !resumes_same_layer {
             if let Some(sd) = wall_foot_seed {
                 best_seed = Some(best_seed.map_or(sd, |b| b.min(sd)));
+            } else if is_diag
+                && columns
+                    .levels_at(cell.x + dx, cell.y)
+                    .is_some_and(|lvls| levels_step_ok(lvls, cell.z, cell_idx, step_cells, metric_step))
+                && columns
+                    .levels_at(cell.x, cell.y + dy)
+                    .is_some_and(|lvls| levels_step_ok(lvls, cell.z, cell_idx, step_cells, metric_step))
+            {
+                best_seed = Some(best_seed.map_or(DIAG_CORNER_SEED, |b| b.min(DIAG_CORNER_SEED)));
             } else {
                 return Some(0.0);
             }
@@ -913,20 +804,9 @@ fn coarse_coord(v: i32, step: i32, shift: u8) -> i32 {
     }
 }
 
-enum CoarseBuckets {
-    Dense {
-        min_bx: i32,
-        min_by: i32,
-        width: usize,
-        height: usize,
-        shift: u8,
-        heads: Vec<u32>,
-        entries: Vec<(SurfaceCell, u32)>,
-    },
-    Sparse {
-        shift: u8,
-        map: FastHashMap<(i32, i32), Vec<SurfaceCell>>,
-    },
+struct CoarseBuckets {
+    shift: u8,
+    map: FastHashMap<(i32, i32), Vec<SurfaceCell>>,
 }
 
 impl CoarseBuckets {
@@ -936,143 +816,51 @@ impl CoarseBuckets {
         } else {
             0
         };
-        if cells.is_empty() {
-            return Self::Sparse {
-                shift,
-                map: fast_map_with_capacity(0),
-            };
-        }
-        let min_bx = coarse_coord(cells[0].x, step, shift);
-        let max_bx = coarse_coord(cells[cells.len() - 1].x, step, shift);
-        let mut min_y = i32::MAX;
-        let mut max_y = i32::MIN;
-        for c in cells {
-            min_y = min_y.min(c.y);
-            max_y = max_y.max(c.y);
-        }
-        let min_by = coarse_coord(min_y, step, shift);
-        let max_by = coarse_coord(max_y, step, shift);
-        let span_x = i64::from(max_bx) - i64::from(min_bx) + 1;
-        let span_y = i64::from(max_by) - i64::from(min_by) + 1;
-        let area = span_x.saturating_mul(span_y);
-        if area > 0 && area <= MAX_DENSE_COARSE_BUCKETS {
-            let width = span_x as usize;
-            let height = span_y as usize;
-            Self::Dense {
-                min_bx,
-                min_by,
-                width,
-                height,
-                shift,
-                heads: vec![u32::MAX; width * height],
-                entries: Vec::with_capacity((cells.len() / 8).clamp(16, 65_536)),
-            }
+        let cap = if cells.is_empty() {
+            0
         } else {
-            Self::Sparse {
-                shift,
-                map: fast_map_with_capacity(cells.len() / 8 + 16),
-            }
+            cells.len() / 8 + 16
+        };
+        Self {
+            shift,
+            map: fast_map_with_capacity(cap),
         }
     }
 
     #[inline]
     fn insert(&mut self, c: SurfaceCell, step: i32) {
-        match self {
-            Self::Dense {
-                min_bx,
-                min_by,
-                width,
-                shift,
-                heads,
-                entries,
-                ..
-            } => {
-                let bx = coarse_coord(c.x, step, *shift);
-                let by = coarse_coord(c.y, step, *shift);
-                let slot = (by - *min_by) as usize * *width + (bx - *min_bx) as usize;
-                let idx = entries.len() as u32;
-                entries.push((c, heads[slot]));
-                heads[slot] = idx;
-            }
-            Self::Sparse { shift, map } => {
-                let bx = coarse_coord(c.x, step, *shift);
-                let by = coarse_coord(c.y, step, *shift);
-                map.entry((bx, by)).or_default().push(c);
-            }
-        }
+        let bx = coarse_coord(c.x, step, self.shift);
+        let by = coarse_coord(c.y, step, self.shift);
+        self.map.entry((bx, by)).or_default().push(c);
     }
 
     #[inline]
     fn is_far(&self, c: SurfaceCell, step: i32, min_dist_sq: i64) -> bool {
-        match self {
-            Self::Dense {
-                min_bx,
-                min_by,
-                width,
-                height,
-                shift,
-                heads,
-                entries,
-            } => {
-                let bx = coarse_coord(c.x, step, *shift);
-                let by = coarse_coord(c.y, step, *shift);
-                let rx = bx - *min_bx;
-                let ry = by - *min_by;
-                let y0 = (ry - 1).max(0) as usize;
-                let y1 = ((ry + 1) as usize).min(height.saturating_sub(1));
-                let x0 = (rx - 1).max(0) as usize;
-                let x1 = ((rx + 1) as usize).min(width.saturating_sub(1));
-                for gy in y0..=y1 {
-                    let row = gy * *width;
-                    for gx in x0..=x1 {
-                        let mut cur = heads[row + gx];
-                        while cur != u32::MAX {
-                            let (o, next) = entries[cur as usize];
-                            if !(o.x == c.x && o.y == c.y && o.z != c.z) {
-                                let dx = i64::from(c.x - o.x);
-                                let dy = i64::from(c.y - o.y);
-                                let xy2 = dx * dx + dy * dy;
-                                if xy2 < min_dist_sq {
-                                    let dz = i64::from(c.z - o.z);
-                                    if xy2 + dz * dz < min_dist_sq {
-                                        return false;
-                                    }
-                                }
-                            }
-                            cur = next;
-                        }
+        let bx = coarse_coord(c.x, step, self.shift);
+        let by = coarse_coord(c.y, step, self.shift);
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let Some(list) = self.map.get(&(bx + dx, by + dy)) else {
+                    continue;
+                };
+                for &o in list {
+                    if o.x == c.x && o.y == c.y && o.z != c.z {
+                        continue;
+                    }
+                    let ddx = i64::from(c.x - o.x);
+                    let ddy = i64::from(c.y - o.y);
+                    let xy2 = ddx * ddx + ddy * ddy;
+                    if xy2 >= min_dist_sq {
+                        continue;
+                    }
+                    let dz = i64::from(c.z - o.z);
+                    if xy2 + dz * dz < min_dist_sq {
+                        return false;
                     }
                 }
-                true
-            }
-            Self::Sparse { shift, map } => {
-                let bx = coarse_coord(c.x, step, *shift);
-                let by = coarse_coord(c.y, step, *shift);
-                for dy in -1..=1 {
-                    for dx in -1..=1 {
-                        let Some(list) = map.get(&(bx + dx, by + dy)) else {
-                            continue;
-                        };
-                        for &o in list {
-                            if o.x == c.x && o.y == c.y && o.z != c.z {
-                                continue;
-                            }
-                            let ddx = i64::from(c.x - o.x);
-                            let ddy = i64::from(c.y - o.y);
-                            let xy2 = ddx * ddx + ddy * ddy;
-                            if xy2 >= min_dist_sq {
-                                continue;
-                            }
-                            let dz = i64::from(c.z - o.z);
-                            if xy2 + dz * dz < min_dist_sq {
-                                return false;
-                            }
-                        }
-                    }
-                }
-                true
             }
         }
+        true
     }
 }
 
@@ -1134,10 +922,10 @@ pub(crate) fn cell_allowed(
     wall[index] + 1e-6 >= clearance || (!stair_exempt.is_empty() && stair_exempt[index] != 0)
 }
 
-/// Mark genuine multi-step stair/steep-ramp surface cells (plus a bounded walkable
-/// switchback-landing neighborhood) so narrow staircases are never sealed shut by hard
-/// wall clearance, while flat rooms, single curbs, tree canopies, and narrow elevated
-/// balustrades/handrails retain full clearance.
+/// Mark genuine multi-step stair/steep-ramp surface cells (plus bounded landing
+/// connectors and stair-mouth throats) via a physical connected-component flood so narrow
+/// staircases are never sealed shut by hard wall clearance, while flat rooms, single curbs,
+/// floating canopies, and narrow elevated balustrades retain full clearance.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_stair_exempt(
     cells: &[SurfaceCell],
@@ -1151,7 +939,7 @@ pub(crate) fn compute_stair_exempt(
 ) -> Vec<u8> {
     let n = cells.len();
     let clearance = effective_wall_clearance(config, metric_wall_clearance_cells);
-    if clearance <= 0.0 || n == 0 {
+    if clearance <= 0.0 || n == 0 || wall.len() != n {
         return Vec::new();
     }
     let step_cells = if config.max_step_cells > 0 {
@@ -1171,39 +959,21 @@ pub(crate) fn compute_stair_exempt(
         0.0
     };
     let max_slope = config.max_slope.max(0.0);
-    // Smooth meter-based dilation: keep wall < 1.0 tight to immediate stair riser thresholds
-    // (2 hops covers bottom/top tread + diagonal door-jamb corner without leaking onto flat
-    // landings), and only dilate real centered cells (`wall >= 2` for wide robots) across
-    // switchback mid-landings.
-    let wall0_dilate_hops = 2usize;
-    let dilate_hops = if clearance > 1.0 + 1e-3 {
-        ((0.60 / f64::from(res)).round() as usize).clamp(2, 7)
-    } else {
-        wall0_dilate_hops
-    };
-    let landing_min_wall = if sz_slice.is_some() && res <= 0.12 {
-        (clearance - 0.35).max(1.0)
-    } else {
-        (clearance - 0.85).max(1.0)
-    };
-    let reach_hops = ((0.42 / f64::from(res)).round() as u8).clamp(2, 5);
-    let has_wall_slice = wall.len() == n;
-    let xy_scale = if sz_slice.is_some() { res } else { 1.0 };
-
-    // Smoothly interpolate stair/ramp span & slope thresholds in resolution (meters).
-    let t_res = ((res - 0.10) / 0.10).clamp(0.0, 1.0);
     let min_step = if sz_slice.is_some() {
         (0.14 * res).clamp(0.020, 0.030)
     } else {
         1.0
     };
-    let min_half = if sz_slice.is_some() { 0.065_f32 } else { 1.0_f32 };
-    let min_stair_slope = 0.28_f32 - 0.11_f32 * t_res;
-    let min_flight_span = if sz_slice.is_some() {
-        0.34_f32 + 0.28_f32 * t_res
+    // Physical 2-step floor independent of voxel resolution (0.30 m metric / 2 voxels grid).
+    let min_flight_span = if sz_slice.is_some() { 0.30_f32 } else { 2.0_f32 };
+    let drop_thresh = if sz_slice.is_some() { 0.35_f32 } else { 2.0_f32 };
+    let min_stair_slope = if sz_slice.is_some() { 0.17_f32 } else { 0.0_f32 };
+    let dilate_hops = if clearance > 1.0 + 1e-3 {
+        ((0.60 / f64::from(res)).round() as usize).clamp(2, 6)
     } else {
-        2.0_f32
+        2usize
     };
+    let landing_min_wall = (clearance - 0.85).max(1.0);
     let min_floor_wall = if sz_slice.is_some() && clearance < 1.5 {
         (clearance + 1.0).min(2.0)
     } else {
@@ -1229,62 +999,65 @@ pub(crate) fn compute_stair_exempt(
             columns.get(x, y)
         }
     };
-
-    let has_corner = |x: i32, y: i32, z_lo: i32, z_hi: i32| -> bool {
-        get_levels(x, y).is_some_and(|lvls| {
-            lvls.iter()
-                .any(|&(tz, _)| tz >= z_lo - step_cells && tz <= z_hi + step_cells)
-        })
-    };
-
-    let walkable_local = |u: usize, cu: SurfaceCell, v: usize, cv: SurfaceCell, run: f32| -> bool {
-        let dz = (cv.z - cu.z).abs();
-        if dz > step_cells {
-            return false;
-        }
-        if let Some(sz) = sz_slice {
-            let dz_m = (sz[v] - sz[u]).abs();
-            if metric_limit > 0.0 && dz_m > metric_limit + 1e-4 {
-                return false;
-            }
-            if max_slope > 0.0 && dz_m > 0.01 {
-                let eff_run_m = (run * res).max(0.28);
-                if dz_m > max_slope * eff_run_m + 0.02 {
-                    return false;
-                }
-            }
-            true
-        } else {
-            true
-        }
-    };
-
     let z_of = |idx: usize| -> f32 {
         match sz_slice {
             Some(sz) => sz[idx],
             None => cells[idx].z as f32,
         }
     };
+    let has_corner = |x: i32, y: i32, z_lo: i32, z_hi: i32| -> bool {
+        get_levels(x, y).is_some_and(|lvls| {
+            lvls.iter()
+                .any(|&(tz, _)| tz >= z_lo - step_cells && tz <= z_hi + step_cells)
+        })
+    };
+    let walkable_step =
+        |u: usize, cu: SurfaceCell, dx: i32, dy: i32, run: f32, tz: i32, v: usize| -> bool {
+            if (tz - cu.z).abs() > step_cells {
+                return false;
+            }
+            if let Some(sz) = sz_slice {
+                let dz_m = (sz[v] - sz[u]).abs();
+                if metric_limit > 0.0 && dz_m > metric_limit + 1e-4 {
+                    return false;
+                }
+                if max_slope > 0.0 && dz_m > 0.01 {
+                    let eff_run_m = (run * res).max(0.28);
+                    if dz_m > max_slope * eff_run_m + 0.02 {
+                        return false;
+                    }
+                }
+            }
+            if dx != 0 && dy != 0 {
+                let zlo = cu.z.min(tz);
+                let zhi = cu.z.max(tz);
+                if !has_corner(cu.x + dx, cu.y, zlo, zhi)
+                    && !has_corner(cu.x, cu.y + dy, zlo, zhi)
+                {
+                    return false;
+                }
+            }
+            true
+        };
 
-    // Reject isolated 1-2 cell narrow elevated crests / balustrade tops (`wall < 0.8` with
-    // steep drops on opposing sides and no adjacent `wall >= 1.0` wide walkable tread).
+    // Reject narrow elevated crests / balustrade tops (`wall < 0.8` with no adjacent
+    // `wall >= 1.0` walkable tread and opposing steep drops with at least one observed lower floor).
     let is_narrow_elevated_crest = |u: usize| -> bool {
-        if !has_wall_slice || wall[u] + 1e-4 >= 0.80 {
+        if wall[u] + 1e-4 >= 0.80 {
             return false;
         }
         let cu = cells[u];
         let zu = z_of(u);
         for &(dx, dy, run) in &DIRS_8 {
             if let Some(lvls) = get_levels(cu.x + dx, cu.y + dy) {
-                if lvls.iter().any(|&(_, v_u32)| {
+                if lvls.iter().any(|&(tz, v_u32)| {
                     let v = v_u32 as usize;
-                    wall[v] + 1e-4 >= 1.0 && walkable_local(u, cu, v, cells[v], run)
+                    wall[v] + 1e-4 >= 1.0 && walkable_step(u, cu, dx, dy, run, tz, v)
                 }) {
                     return false;
                 }
             }
         }
-        let drop_thresh = if sz_slice.is_some() { 0.35_f32 } else { 2.0_f32 };
         let side_drop = |dx: i32, dy: i32| -> (bool, bool) {
             let run = if dx != 0 && dy != 0 {
                 std::f32::consts::SQRT_2
@@ -1292,12 +1065,9 @@ pub(crate) fn compute_stair_exempt(
                 1.0
             };
             let mut has_lower = false;
-            let mut prev_idx = u;
-            let mut prev_cell = cu;
+            let mut prev = u;
             for step in 1..=2i32 {
-                let nx = cu.x + dx * step;
-                let ny = cu.y + dy * step;
-                let Some(lvls) = get_levels(nx, ny) else {
+                let Some(lvls) = get_levels(cu.x + dx * step, cu.y + dy * step) else {
                     return (true, has_lower);
                 };
                 if lvls
@@ -1306,268 +1076,137 @@ pub(crate) fn compute_stair_exempt(
                 {
                     has_lower = true;
                 }
-                // Walkably chained continuation (including a real monotonic staircase) is NOT a drop.
-                let walk_next = lvls.iter().find(|&&(_, v_u32)| {
-                    let v = v_u32 as usize;
-                    walkable_local(prev_idx, prev_cell, v, cells[v], run)
-                });
-                match walk_next {
-                    None => return (true, has_lower),
-                    Some(&(_, v_u32)) => {
-                        let v = v_u32 as usize;
-                        if wall[v] + 1e-4 >= 0.80 {
-                            return (false, has_lower);
-                        }
-                        prev_idx = v;
-                        prev_cell = cells[v];
-                    }
+                let Some(&(_, v_u32)) = lvls.iter().find(|&&(tz, v_u32)| {
+                    walkable_step(prev, cells[prev], dx, dy, run, tz, v_u32 as usize)
+                }) else {
+                    return (true, has_lower);
+                };
+                let v = v_u32 as usize;
+                if wall[v] + 1e-4 >= 0.80 {
+                    return (false, has_lower);
                 }
+                prev = v;
             }
             (false, has_lower)
         };
         for &(ax, ay) in &[(1, 0), (0, 1), (1, 1), (1, -1)] {
             let (d_pos, lo_pos) = side_drop(ax, ay);
-            if !d_pos {
-                continue;
-            }
-            let (d_neg, lo_neg) = side_drop(-ax, -ay);
-            if d_neg && (lo_pos || lo_neg) {
-                return true;
+            if d_pos {
+                let (d_neg, lo_neg) = side_drop(-ax, -ay);
+                if d_neg && (lo_pos || lo_neg) {
+                    return true;
+                }
             }
         }
         false
     };
 
-    let is_riser_seed = |u: usize| -> bool {
-        if has_wall_slice && wall[u] + 1e-6 >= clearance {
-            return false;
+    let step_thresh = |run: f32| -> f32 {
+        if min_stair_slope > 0.0 {
+            min_step.max(min_stair_slope * run * res)
+        } else {
+            min_step
         }
-        if is_narrow_elevated_crest(u) {
-            return false;
+    };
+
+    // Pass 1: seed `wall < clearance` non-crest cells with a walkable stepped neighbor
+    // exceeding `min_stair_slope` (rejecting gentle 6-8 deg sidewalks along walls/cliffs).
+    // Skip flat floor-edge cells (coplanar with adjacent open floor and stepping only one
+    // way): genuine stair-mouth transitions are bridged by Pass 3 `throats` without letting
+    // flat room edges chain an unrelated single curb into a nearby staircase.
+    let mut mark = vec![0u8; n];
+    let mut frontier = Vec::new();
+    let mut marked_list = Vec::new();
+    for (u, &cu) in cells.iter().enumerate() {
+        if wall[u] + 1e-6 >= clearance || is_narrow_elevated_crest(u) {
+            continue;
         }
-        let cu = cells[u];
         let zu = z_of(u);
-        // Quick 1-hop pre-filter: skip flat cells before running the local reach scan.
-        let mut has_1hop_step = false;
+        let mut has_up = false;
+        let mut has_down = false;
+        let mut flat_on_open_floor = false;
+        for &(dx, dy, run) in &DIRS_8 {
+            let Some(lvls) = get_levels(cu.x + dx, cu.y + dy) else {
+                continue;
+            };
+            let thresh = step_thresh(run);
+            for &(tz, v_u32) in lvls {
+                let v = v_u32 as usize;
+                if !walkable_step(u, cu, dx, dy, run, tz, v) {
+                    continue;
+                }
+                let dz = z_of(v) - zu;
+                if dz >= thresh {
+                    has_up = true;
+                } else if dz <= -thresh {
+                    has_down = true;
+                } else if dz.abs() < min_step && wall[v] + 1e-6 >= clearance {
+                    flat_on_open_floor = true;
+                }
+            }
+        }
+        if (has_up || has_down) && !(flat_on_open_floor && !(has_up && has_down)) {
+            mark[u] = 2;
+            frontier.push(u as u32);
+            marked_list.push(u as u32);
+        }
+    }
+    if frontier.is_empty() {
+        return Vec::new();
+    }
+
+    // Pass 2a: 1-hop bridge for flat middle cells of 3-cell narrow treads (`wall < landing_min_wall`)
+    // that sit strictly between opposing `mark == 2` riser edges.
+    let mut tread_centers = Vec::new();
+    for &u_u32 in &frontier {
+        let u = u_u32 as usize;
+        let cu = cells[u];
         for &(dx, dy, run) in &DIRS_8 {
             let Some(lvls) = get_levels(cu.x + dx, cu.y + dy) else {
                 continue;
             };
             for &(tz, v_u32) in lvls {
                 let v = v_u32 as usize;
-                if (z_of(v) - zu).abs() < min_step || !walkable_local(u, cu, v, cells[v], run) {
+                if mark[v] != 0
+                    || wall[v] + 1e-6 >= clearance
+                    || wall[v] + 1e-4 >= landing_min_wall
+                    || is_narrow_elevated_crest(v)
+                    || !walkable_step(u, cu, dx, dy, run, tz, v)
+                {
                     continue;
                 }
-                if dx != 0 && dy != 0 {
-                    let zlo = cu.z.min(tz);
-                    let zhi = cu.z.max(tz);
-                    if !has_corner(cu.x + dx, cu.y, zlo, zhi)
-                        && !has_corner(cu.x, cu.y + dy, zlo, zhi)
-                    {
-                        continue;
+                let cv = cells[v];
+                let mut dirs_hit: [(i32, i32); 8] = [(0, 0); 8];
+                let mut n_hit = 0usize;
+                for &(bdx, bdy, brun) in &DIRS_8 {
+                    if let Some(blvls) = get_levels(cv.x + bdx, cv.y + bdy) {
+                        if blvls.iter().any(|&(btz, w_u32)| {
+                            let w = w_u32 as usize;
+                            mark[w] == 2 && walkable_step(v, cv, bdx, bdy, brun, btz, w)
+                        }) {
+                            dirs_hit[n_hit] = (bdx, bdy);
+                            n_hit += 1;
+                        }
                     }
                 }
-                has_1hop_step = true;
-                break;
-            }
-            if has_1hop_step {
-                break;
-            }
-        }
-        if !has_1hop_step {
-            return false;
-        }
-
-        // Stack-allocated bounded walkable BFS within `reach_hops` (~0.42 m) looking for
-        // monotonic uphill (`>= +min_half`) and downhill (`<= -min_half`) cells on opposite
-        // sides of `u` whose combined rise-to-run exceeds `min_stair_slope`.
-        const MAX_LOCAL: usize = 64;
-        const MAX_EXT: usize = 16;
-        let mut queue = [(0u32, 0u8); MAX_LOCAL];
-        let mut visited = [0u32; MAX_LOCAL];
-        let mut ups = [(0i32, 0i32, 0.0_f32); MAX_EXT];
-        let mut dns = [(0i32, 0i32, 0.0_f32); MAX_EXT];
-        let mut q_head = 0usize;
-        let mut q_tail = 1usize;
-        let mut v_len = 1usize;
-        let mut up_len = 0usize;
-        let mut dn_len = 0usize;
-        queue[0] = (u as u32, 0);
-        visited[0] = u as u32;
-        // For `reach_hops == 2`, single-level columns in the 5x5 window use an O(1) bitmask
-        // instead of scanning `visited[..v_len]`.
-        let use_5x5_mask = reach_hops == 2;
-        let mut single_mask: u32 = 1u32 << 12;
-
-        while q_head < q_tail {
-            let (cur_u32, depth) = queue[q_head];
-            q_head += 1;
-            let cur = cur_u32 as usize;
-            let ccur = cells[cur];
-            let next_depth = depth + 1;
-            for &(dx, dy, run) in &DIRS_8 {
-                let nx = ccur.x + dx;
-                let ny = ccur.y + dy;
-                let Some(lvls) = get_levels(nx, ny) else {
-                    continue;
-                };
-                let single_bit = if use_5x5_mask && lvls.len() == 1 {
-                    let rx = nx - cu.x;
-                    let ry = ny - cu.y;
-                    if rx.abs() <= 2 && ry.abs() <= 2 {
-                        let bit = 1u32 << ((rx + 2) * 5 + (ry + 2));
-                        if (single_mask & bit) != 0 {
-                            continue;
-                        }
-                        bit
-                    } else {
-                        0
-                    }
-                } else {
-                    0
-                };
-                for &(tz, nb_u32) in lvls {
-                    let nb = nb_u32 as usize;
-                    if single_bit == 0 && visited[..v_len].contains(&nb_u32) {
-                        continue;
-                    }
-                    let cnb = cells[nb];
-                    if !walkable_local(cur, ccur, nb, cnb, run) {
-                        continue;
-                    }
-                    if dx != 0 && dy != 0 {
-                        let zlo = ccur.z.min(tz);
-                        let zhi = ccur.z.max(tz);
-                        if !has_corner(ccur.x + dx, ccur.y, zlo, zhi)
-                            && !has_corner(ccur.x, ccur.y + dy, zlo, zhi)
-                        {
-                            continue;
-                        }
-                    }
-                    if single_bit != 0 {
-                        single_mask |= single_bit;
-                    } else {
-                        if v_len >= MAX_LOCAL {
-                            break;
-                        }
-                        visited[v_len] = nb_u32;
-                        v_len += 1;
-                    }
-                    let dz_u = z_of(nb) - zu;
-                    let rx = cnb.x - cu.x;
-                    let ry = cnb.y - cu.y;
-                    if dz_u + 1e-4 >= min_half {
-                        if up_len < MAX_EXT {
-                            ups[up_len] = (rx, ry, dz_u);
-                            up_len += 1;
-                        }
-                        let r2 = i64::from(rx * rx + ry * ry);
-                        for &(dn_x, dn_y, dn_dz) in &dns[..dn_len] {
-                            let dot = i64::from(rx) * i64::from(dn_x)
-                                + i64::from(ry) * i64::from(dn_y);
-                            if dot < 0
-                                && 4 * dot * dot >= r2 * i64::from(dn_x * dn_x + dn_y * dn_y)
-                            {
-                                let dxy = (((rx - dn_x) as f32).hypot((ry - dn_y) as f32)) * xy_scale;
-                                if dz_u - dn_dz + 1e-4 >= min_stair_slope * dxy {
-                                    return true;
-                                }
-                            }
-                        }
-                    } else if -dz_u + 1e-4 >= min_half {
-                        if dn_len < MAX_EXT {
-                            dns[dn_len] = (rx, ry, dz_u);
-                            dn_len += 1;
-                        }
-                        let r2 = i64::from(rx * rx + ry * ry);
-                        for &(up_x, up_y, up_dz) in &ups[..up_len] {
-                            let dot = i64::from(up_x) * i64::from(rx)
-                                + i64::from(up_y) * i64::from(ry);
-                            if dot < 0
-                                && 4 * dot * dot >= i64::from(up_x * up_x + up_y * up_y) * r2
-                            {
-                                let dxy = (((up_x - rx) as f32).hypot((up_y - ry) as f32)) * xy_scale;
-                                if up_dz - dz_u + 1e-4 >= min_stair_slope * dxy {
-                                    return true;
-                                }
-                            }
-                        }
-                    }
-                    if next_depth < reach_hops && q_tail < MAX_LOCAL {
-                        queue[q_tail] = (nb_u32, next_depth);
-                        q_tail += 1;
-                    }
+                let opposing = (0..n_hit).any(|a| {
+                    ((a + 1)..n_hit)
+                        .any(|b| dirs_hit[a].0 * dirs_hit[b].0 + dirs_hit[a].1 * dirs_hit[b].1 < 0)
+                });
+                if opposing {
+                    mark[v] = 1;
+                    tread_centers.push(v_u32);
                 }
             }
         }
-        false
-    };
-
-    let threads = if n >= PARALLEL_STAIR_EXEMPT_CELLS {
-        std::thread::available_parallelism()
-            .map(|p| p.get())
-            .unwrap_or(1)
-            .clamp(1, MAX_WALL_THREADS)
-    } else {
-        1
-    };
-
-    let mut frontier: Vec<u32> = if threads <= 1 {
-        let mut out = Vec::new();
-        for u in 0..n {
-            if is_riser_seed(u) {
-                out.push(u as u32);
-            }
-        }
-        out
-    } else {
-        let chunk_size = n.div_ceil(threads);
-        let is_seed_ref = &is_riser_seed;
-        let parts: Vec<Vec<u32>> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(threads);
-            for t in 0..threads {
-                let start = t * chunk_size;
-                if start >= n {
-                    break;
-                }
-                let end = (start + chunk_size).min(n);
-                handles.push(scope.spawn(move || {
-                    let mut local = Vec::new();
-                    for u in start..end {
-                        if is_seed_ref(u) {
-                            local.push(u as u32);
-                        }
-                    }
-                    local
-                }));
-            }
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("stair_exempt worker panicked"))
-                .collect()
-        });
-        let total: usize = parts.iter().map(Vec::len).sum();
-        let mut out = Vec::with_capacity(total);
-        for part in parts {
-            out.extend_from_slice(&part);
-        }
-        out
-    };
-
-    if frontier.is_empty() {
-        return Vec::new();
     }
+    marked_list.extend_from_slice(&tread_centers);
+    frontier.extend_from_slice(&tread_centers);
 
-    // `mark[u]`: 0 = unmarked, 1 = dilated tread/throat, 2 = monotonic stair seed.
-    let mut mark = vec![0u8; n];
-    let mut marked_list = Vec::with_capacity(frontier.len().saturating_mul(2));
-    for &u_u32 in &frontier {
-        mark[u_u32 as usize] = 2;
-        marked_list.push(u_u32);
-    }
-
+    // Pass 2b: resolution-scaled landing connectors (`wall >= landing_min_wall`) bridging
+    // wide treads and compact switchback mid-landings.
     let mut next_frontier = Vec::new();
-    for hop in 0..dilate_hops {
+    for _ in 0..dilate_hops {
         next_frontier.clear();
         for &u_u32 in &frontier {
             let u = u_u32 as usize;
@@ -1578,29 +1217,13 @@ pub(crate) fn compute_stair_exempt(
                 };
                 for &(tz, v_u32) in lvls {
                     let v = v_u32 as usize;
-                    let flat_landing_step = sz_slice.is_some()
-                        && (z_of(v) - z_of(u)).abs() < min_step;
                     if mark[v] != 0
+                        || wall[v] + 1e-6 >= clearance
+                        || wall[v] + 1e-4 < landing_min_wall
                         || is_narrow_elevated_crest(v)
-                        || (has_wall_slice
-                            && (wall[v] + 1e-6 >= clearance
-                                || ((hop >= wall0_dilate_hops || flat_landing_step)
-                                    && wall[v] + 1e-4 < landing_min_wall)))
+                        || !walkable_step(u, cu, dx, dy, run, tz, v)
                     {
                         continue;
-                    }
-                    let cv = cells[v];
-                    if !walkable_local(u, cu, v, cv, run) {
-                        continue;
-                    }
-                    if dx != 0 && dy != 0 {
-                        let zlo = cu.z.min(tz);
-                        let zhi = cu.z.max(tz);
-                        if !has_corner(cu.x + dx, cu.y, zlo, zhi)
-                            && !has_corner(cu.x, cu.y + dy, zlo, zhi)
-                        {
-                            continue;
-                        }
                     }
                     mark[v] = 1;
                     marked_list.push(v_u32);
@@ -1614,65 +1237,69 @@ pub(crate) fn compute_stair_exempt(
         std::mem::swap(&mut frontier, &mut next_frontier);
     }
 
-    // Greedy monotonic trace (<= 16 steps) along a connected ramp/stair continuation so
-    // short `wall == 0` pinch throats inside a wider `wall >= 1` ramp inherit the full
-    // flight's vertical span while flat curbs/bumps gain 0 m and stay rejected.
-    let trace_slope = |start: u32, uphill: bool| -> f32 {
-        let mut cur = start as usize;
-        let mut cur_z = z_of(cur);
-        for _ in 0..16 {
+    // Require real interior floor (`>= min_floor_wall` on self or adjacent walkable cell)
+    // so an isolated 3x3 floating canopy blob at `clearance <= 1` cannot self-anchor.
+    let is_real_floor = |w: usize| -> bool {
+        if wall[w] + 1e-6 < clearance {
+            return false;
+        }
+        if wall[w] + 1e-6 >= min_floor_wall {
+            return true;
+        }
+        let cw = cells[w];
+        DIRS_8.iter().any(|&(dx, dy, run)| {
+            get_levels(cw.x + dx, cw.y + dy).is_some_and(|lvls| {
+                lvls.iter().any(|&(tz, q_u32)| {
+                    let q = q_u32 as usize;
+                    wall[q] + 1e-6 >= min_floor_wall && walkable_step(w, cw, dx, dy, run, tz, q)
+                })
+            })
+        })
+    };
+
+    // Bounded monotonic slope continuation into adjacent `wall >= clearance` ramp/floor
+    // cells so short enclosed ramp pinch throats still prove full ramp vertical span.
+    let trace_ramp_z = |start: usize, sign: f32| -> f32 {
+        let mut cur = start;
+        let mut best_z = z_of(start);
+        for _ in 0..4 {
             let cc = cells[cur];
-            let mut best: Option<(usize, f32)> = None;
+            let zc = z_of(cur);
+            let mut next_best: Option<(usize, f32)> = None;
             for &(dx, dy, run) in &DIRS_8 {
                 let Some(lvls) = get_levels(cc.x + dx, cc.y + dy) else {
                     continue;
                 };
-                let req_dz = (min_stair_slope * run * xy_scale).max(min_step);
-                for &(tz, w_u32) in lvls {
-                    let w = w_u32 as usize;
-                    // Only trace through walkable interior ramp/stair cells (`wall >= clearance`)
-                    // or already-marked stair cells — never climb unwalkable `wall == 0` bushes.
-                    if has_wall_slice && wall[w] + 1e-6 < clearance && mark[w] == 0 {
+                let thresh = step_thresh(run);
+                for &(tz, q_u32) in lvls {
+                    let q = q_u32 as usize;
+                    if wall[q] + 1e-6 < clearance || !walkable_step(cur, cc, dx, dy, run, tz, q) {
                         continue;
                     }
-                    let dz = if uphill {
-                        z_of(w) - cur_z
-                    } else {
-                        cur_z - z_of(w)
-                    };
-                    if dz < req_dz || !walkable_local(cur, cc, w, cells[w], run) {
-                        continue;
-                    }
-                    if dx != 0 && dy != 0 {
-                        let zlo = cc.z.min(tz);
-                        let zhi = cc.z.max(tz);
-                        if !has_corner(cc.x + dx, cc.y, zlo, zhi)
-                            && !has_corner(cc.x, cc.y + dy, zlo, zhi)
-                        {
-                            continue;
-                        }
-                    }
-                    if best.is_none_or(|(_, bd)| dz > bd) {
-                        best = Some((w, dz));
+                    let zq = z_of(q);
+                    let dz = (zq - zc) * sign;
+                    if dz >= thresh && next_best.is_none_or(|(_, bz)| dz > (bz - zc) * sign) {
+                        next_best = Some((q, zq));
                     }
                 }
             }
-            let Some((next, _)) = best else {
+            let Some((nq, nz)) = next_best else {
                 break;
             };
-            cur = next;
-            cur_z = z_of(cur);
+            cur = nq;
+            best_z = nz;
         }
-        cur_z
+        best_z
     };
 
-    // Fast connected-component filter over `marked_list`: require contact with at least one
-    // walkable floor cell (`wall >= clearance`, O(1) array check — rejecting floating tree
-    // canopies) and flight vertical span `>= min_flight_span`.
+    // Pass 3: connected-component validation requiring walkable floor contact (direct or
+    // via a 1-cell non-crest throat bridge) and vertical span `>= min_flight_span`.
     let mut exempt = vec![0u8; n];
     let mut visited = vec![0u8; n];
     let mut stack = Vec::with_capacity(64);
     let mut comp = Vec::with_capacity(64);
+    let mut throats = Vec::with_capacity(16);
+    let mut floor_contacts = Vec::with_capacity(16);
     let mut any_kept = false;
     for &seed_u32 in &marked_list {
         let seed = seed_u32 as usize;
@@ -1682,110 +1309,112 @@ pub(crate) fn compute_stair_exempt(
         visited[seed] = 1;
         stack.clear();
         comp.clear();
+        throats.clear();
+        floor_contacts.clear();
         stack.push(seed_u32);
         comp.push(seed_u32);
         let mut z_min = f32::INFINITY;
         let mut z_max = f32::NEG_INFINITY;
-        let mut touches_floor = !has_wall_slice;
-        let mut best_hi_floor: Option<(u32, f32)> = None;
-        let mut best_lo_floor: Option<(u32, f32)> = None;
+        let mut touches_floor = false;
+
         while let Some(u_u32) = stack.pop() {
             let u = u_u32 as usize;
             let cu = cells[u];
-            if mark[u] == 2 {
+            let is_step = mark[u] == 2;
+            if is_step {
                 let zu = z_of(u);
-                if zu < z_min {
-                    z_min = zu;
-                }
-                if zu > z_max {
-                    z_max = zu;
-                }
+                z_min = z_min.min(zu);
+                z_max = z_max.max(zu);
             }
-            let need_floor_ext = z_max - z_min + 1e-4 < min_flight_span;
+            let mut u_direct_floor = false;
             for &(dx, dy, run) in &DIRS_8 {
                 let Some(lvls) = get_levels(cu.x + dx, cu.y + dy) else {
                     continue;
                 };
                 for &(tz, v_u32) in lvls {
                     let v = v_u32 as usize;
-                    let in_mark = mark[v] != 0;
-                    let is_floor = !in_mark && has_wall_slice && wall[v] + 1e-6 >= clearance;
-                    if !in_mark && (!is_floor || (touches_floor && !need_floor_ext)) {
+                    if !walkable_step(u, cu, dx, dy, run, tz, v) {
                         continue;
                     }
-                    if in_mark && visited[v] != 0 {
-                        continue;
+                    if mark[v] != 0 {
+                        if visited[v] == 0 {
+                            visited[v] = 1;
+                            stack.push(v_u32);
+                            comp.push(v_u32);
+                        }
+                    } else if is_real_floor(v) {
+                        touches_floor = true;
+                        u_direct_floor = true;
+                        floor_contacts.push(v_u32);
+                        if is_step {
+                            let zv = z_of(v);
+                            z_min = z_min.min(zv);
+                            z_max = z_max.max(zv);
+                        }
                     }
-                    if !walkable_local(u, cu, v, cells[v], run) {
+                }
+            }
+            if is_step && !u_direct_floor {
+                for &(dx, dy, run) in &DIRS_8 {
+                    let Some(lvls) = get_levels(cu.x + dx, cu.y + dy) else {
                         continue;
-                    }
-                    if dx != 0 && dy != 0 {
-                        let zlo = cu.z.min(tz);
-                        let zhi = cu.z.max(tz);
-                        if !has_corner(cu.x + dx, cu.y, zlo, zhi)
-                            && !has_corner(cu.x, cu.y + dy, zlo, zhi)
+                    };
+                    for &(tz, t_u32) in lvls {
+                        let t = t_u32 as usize;
+                        if mark[t] != 0
+                            || wall[t] + 1e-6 >= clearance
+                            || is_narrow_elevated_crest(t)
+                            || !walkable_step(u, cu, dx, dy, run, tz, t)
                         {
                             continue;
                         }
-                    }
-                    if in_mark {
-                        visited[v] = 1;
-                        stack.push(v_u32);
-                        comp.push(v_u32);
-                    } else {
-                        if need_floor_ext {
-                            let zv = z_of(v);
-                            if best_hi_floor.is_none_or(|(_, z)| zv > z) {
-                                best_hi_floor = Some((v_u32, zv));
-                            }
-                            if best_lo_floor.is_none_or(|(_, z)| zv < z) {
-                                best_lo_floor = Some((v_u32, zv));
-                            }
-                        }
-                        if !touches_floor {
-                            if min_floor_wall <= clearance + 1e-3
-                                || wall[v] + 1e-6 >= min_floor_wall
-                            {
-                                touches_floor = true;
-                            } else {
-                                // In strict `clearance == 1` metric mode, verify `v` borders an
-                                // open interior floor (`wall >= 2`), rejecting isolated 3x3 tree
-                                // canopy pockets (`wall == 1` surrounded by `wall == 0`).
-                                let cv = cells[v];
-                                for &(fx, fy, frun) in &DIRS_8 {
-                                    if let Some(flvls) = get_levels(cv.x + fx, cv.y + fy) {
-                                        if flvls.iter().any(|&(_, w_u32)| {
-                                            let w = w_u32 as usize;
-                                            wall[w] + 1e-6 >= min_floor_wall
-                                                && walkable_local(v, cv, w, cells[w], frun)
-                                        }) {
-                                            touches_floor = true;
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
+                        let ct = cells[t];
+                        let floor_hit = DIRS_8.iter().find_map(|&(fx, fy, frun)| {
+                            get_levels(ct.x + fx, ct.y + fy).and_then(|flvls| {
+                                flvls.iter().find_map(|&(ftz, w_u32)| {
+                                    let w = w_u32 as usize;
+                                    (is_real_floor(w)
+                                        && walkable_step(t, ct, fx, fy, frun, ftz, w))
+                                    .then_some(w_u32)
+                                })
+                            })
+                        });
+                        if let Some(w_u32) = floor_hit {
+                            touches_floor = true;
+                            floor_contacts.push(w_u32);
+                            let zt = z_of(t);
+                            z_min = z_min.min(zt);
+                            z_max = z_max.max(zt);
+                            throats.push(t_u32);
                         }
                     }
                 }
             }
         }
-        let mut span = z_max - z_min;
-        if touches_floor && span + 1e-4 < min_flight_span {
-            let mut ext_max = z_max;
-            let mut ext_min = z_min;
-            if let Some((hi, _)) = best_hi_floor {
-                ext_max = ext_max.max(trace_slope(hi, true));
+
+        if touches_floor && z_max - z_min + 1e-4 < min_flight_span {
+            for &fc_u32 in &floor_contacts {
+                let fc = fc_u32 as usize;
+                z_max = z_max.max(trace_ramp_z(fc, 1.0));
+                z_min = z_min.min(trace_ramp_z(fc, -1.0));
+                if z_max - z_min + 1e-4 >= min_flight_span {
+                    break;
+                }
             }
-            if let Some((lo, _)) = best_lo_floor {
-                ext_min = ext_min.min(trace_slope(lo, false));
-            }
-            span = ext_max - ext_min;
         }
-        if touches_floor && span + 1e-4 >= min_flight_span {
+
+        let valid_size = comp.len() >= 2
+            || (comp.len() == 1 && {
+                let z0 = z_of(comp[0] as usize);
+                z_min < z0 - 1e-4 && z_max > z0 + 1e-4
+            });
+        if touches_floor && valid_size && z_max - z_min + 1e-4 >= min_flight_span {
             any_kept = true;
             for &idx_u32 in &comp {
                 exempt[idx_u32 as usize] = 1;
+            }
+            for &t_u32 in &throats {
+                exempt[t_u32 as usize] = 1;
             }
         }
     }
@@ -1869,6 +1498,53 @@ fn compute_eligible_mask(
     eligible
 }
 
+fn sort_candidates_by_wall(
+    cells: &[SurfaceCell],
+    wall: &[f32],
+    eligible: &[u8],
+    blocked: Option<&[u64]>,
+) -> Vec<u32> {
+    let is_cand = |index: usize| -> bool {
+        eligible[index] != 0
+            && blocked.map_or(true, |b| (b[index >> 6] & (1u64 << (index & 63))) == 0)
+    };
+    let sorted_order = cells.windows(2).all(|w| w[0] < w[1]);
+    if sorted_order && cells.len() >= RADIX_SORT_MIN_CELLS {
+        let mut radix_cands: Vec<(u32, u32)> = Vec::with_capacity(cells.len());
+        let mut all_non_neg = true;
+        for index in 0..cells.len() {
+            if !is_cand(index) {
+                continue;
+            }
+            let bits = wall[index].to_bits();
+            if bits > 0x7f80_0000 {
+                all_non_neg = false;
+                break;
+            }
+            radix_cands.push((u32::MAX - bits, index as u32));
+        }
+        if all_non_neg {
+            return radix_sort_desc_wall(radix_cands)
+                .into_iter()
+                .map(|(_, idx)| idx)
+                .collect();
+        }
+    }
+    let mut candidates: Vec<(f32, u32)> = (0..cells.len())
+        .filter(|&index| is_cand(index))
+        .map(|index| (wall[index], index as u32))
+        .collect();
+    if sorted_order {
+        candidates.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    } else {
+        candidates.sort_unstable_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then(cells[a.1 as usize].cmp(&cells[b.1 as usize]))
+        });
+    }
+    candidates.into_iter().map(|(_, idx)| idx).collect()
+}
+
 #[cfg(test)]
 pub(crate) fn place_nodes_with_forced(
     cells: &[SurfaceCell],
@@ -1943,114 +1619,17 @@ pub(crate) fn place_nodes_with_forced_exempt(
         }
         nodes.sort_unstable();
         return nodes;
-    } else if spacing == 2 {
-        // At stride = 2 (min_dist_sq = 4), every suppressed cell lies at 1-cell Chebyshev
-        // distance. Suppressing only graph-adjacent neighbors preserves exact 2-cell spacing
-        // on open floors while preventing nodes from suppressing cells across thin walls,
-        // curbs, or separate stair flights.
-        let mut blocked = vec![0u64; (cells.len() + 63) >> 6];
-        let mark_adj_blocked = |index: usize, blocked: &mut [u64]| {
-            let c = cells[index];
-            for &(nb_u32, _) in adjacency.neighbors(index) {
-                let nb = nb_u32 as usize;
-                let o = cells[nb];
-                let dx = i64::from(c.x - o.x);
-                let dy = i64::from(c.y - o.y);
-                if dx == 0 && dy == 0 {
-                    continue;
-                }
-                let dz = i64::from(c.z - o.z);
-                if dx * dx + dy * dy + dz * dz < 4 {
-                    if check_hops
-                        && !crate::edges::hop_clears_wall(
-                            c,
-                            o,
-                            columns,
-                            wall,
-                            stair_exempt,
-                            clearance,
-                        )
-                    {
-                        continue;
-                    }
-                    blocked[nb >> 6] |= 1u64 << (nb & 63);
-                }
-            }
-        };
-        for &idx in &nodes {
-            blocked[idx >> 6] |= 1u64 << (idx & 63);
-            mark_adj_blocked(idx, &mut blocked);
-        }
-
-        let sorted_order = cells.windows(2).all(|w| w[0] < w[1]);
-        let mut all_non_neg = sorted_order && cells.len() >= RADIX_SORT_MIN_CELLS;
-        if all_non_neg {
-            let mut radix_cands: Vec<(u32, u32)> = Vec::with_capacity(cells.len());
-            for index in 0..cells.len() {
-                if eligible[index] == 0
-                    || (blocked[index >> 6] & (1u64 << (index & 63))) != 0
-                {
-                    continue;
-                }
-                let bits = wall[index].to_bits();
-                if bits > 0x7f80_0000 {
-                    all_non_neg = false;
-                    break;
-                }
-                radix_cands.push((u32::MAX - bits, index as u32));
-            }
-            if all_non_neg {
-                let ordered = radix_sort_desc_wall(radix_cands);
-                for (_, index_u32) in ordered {
-                    let index = index_u32 as usize;
-                    if (blocked[index >> 6] & (1u64 << (index & 63))) != 0 {
-                        continue;
-                    }
-                    nodes.push(index);
-                    is_selected[index] = true;
-                    blocked[index >> 6] |= 1u64 << (index & 63);
-                    mark_adj_blocked(index, &mut blocked);
-                }
-            }
-        }
-        if !all_non_neg {
-            let mut candidates: Vec<(f32, u32)> = (0..cells.len())
-                .filter(|&index| {
-                    eligible[index] != 0
-                        && (blocked[index >> 6] & (1u64 << (index & 63))) == 0
-                })
-                .map(|index| (wall[index], index as u32))
-                .collect();
-            if sorted_order {
-                candidates.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-            } else {
-                candidates.sort_unstable_by(|a, b| {
-                    b.0.total_cmp(&a.0)
-                        .then(cells[a.1 as usize].cmp(&cells[b.1 as usize]))
-                });
-            }
-            for (_, index_u32) in candidates {
-                let index = index_u32 as usize;
-                if (blocked[index >> 6] & (1u64 << (index & 63))) != 0 {
-                    continue;
-                }
-                nodes.push(index);
-                is_selected[index] = true;
-                blocked[index >> 6] |= 1u64 << (index & 63);
-                mark_adj_blocked(index, &mut blocked);
-            }
-        }
     } else if spacing <= 4 {
-        // Hybrid suppression for spacing 3..=4:
-        // - Open interior (`wall >= spacing` with dense columns): fast L2-resident Euclidean
-        //   ball (guaranteed wall-safe because nearest wall is >= spacing cells away).
-        // - Near walls/partitions (`wall < spacing` or sparse columns): bounded walkable
-        //   `adjacency` BFS of hop depth `< spacing`, preventing cross-wall node suppression.
+        // Hybrid suppression for spacing 2..=4:
+        // - Open interior (`spacing > 2 && wall >= spacing` with dense columns): fast
+        //   Euclidean ball (guaranteed wall-safe since nearest wall is >= spacing away).
+        // - `spacing == 2` (1-hop depth) or near walls/partitions: bounded walkable
+        //   `adjacency` BFS of hop depth `< spacing`, preventing cross-wall suppression.
         let min_dist_sq = spacing * spacing;
         let step = spacing as i32;
         let max_depth = (spacing - 1) as u8;
         let spacing_f = spacing as f32;
-        let dense_opt = columns.as_dense();
+        let dense_opt = (spacing > 2).then(|| columns.as_dense()).flatten();
         let mut offsets: Vec<(i32, i32, i32)> = Vec::new();
         if dense_opt.is_some() {
             for dx in -(step - 1)..=(step - 1) {
@@ -2096,18 +1675,10 @@ pub(crate) fn place_nodes_with_forced_exempt(
                             continue;
                         }
                         let start = dense.starts[slot] as usize;
-                        if len == 1 {
-                            let (oz, oidx) = dense.values[start];
+                        for &(oz, oidx) in &dense.values[start..start + len] {
                             if (oz - c.z).abs() <= max_dz {
                                 let oi = oidx as usize;
                                 blocked[oi >> 6] |= 1u64 << (oi & 63);
-                            }
-                        } else {
-                            for &(oz, oidx) in &dense.values[start..start + len] {
-                                if (oz - c.z).abs() <= max_dz {
-                                    let oi = oidx as usize;
-                                    blocked[oi >> 6] |= 1u64 << (oi & 63);
-                                }
                             }
                         }
                     }
@@ -2170,63 +1741,15 @@ pub(crate) fn place_nodes_with_forced_exempt(
             mark_blocked(idx, &mut blocked);
         }
 
-        let sorted_order = cells.windows(2).all(|w| w[0] < w[1]);
-        let mut all_non_neg = sorted_order && cells.len() >= RADIX_SORT_MIN_CELLS;
-        if all_non_neg {
-            let mut radix_cands: Vec<(u32, u32)> = Vec::with_capacity(cells.len());
-            for index in 0..cells.len() {
-                if eligible[index] == 0
-                    || (blocked[index >> 6] & (1u64 << (index & 63))) != 0
-                {
-                    continue;
-                }
-                let bits = wall[index].to_bits();
-                if bits > 0x7f80_0000 {
-                    all_non_neg = false;
-                    break;
-                }
-                radix_cands.push((u32::MAX - bits, index as u32));
+        for index_u32 in sort_candidates_by_wall(cells, wall, &eligible, Some(&blocked)) {
+            let index = index_u32 as usize;
+            if (blocked[index >> 6] & (1u64 << (index & 63))) != 0 {
+                continue;
             }
-            if all_non_neg {
-                let ordered = radix_sort_desc_wall(radix_cands);
-                for (_, index_u32) in ordered {
-                    let index = index_u32 as usize;
-                    if (blocked[index >> 6] & (1u64 << (index & 63))) != 0 {
-                        continue;
-                    }
-                    nodes.push(index);
-                    is_selected[index] = true;
-                    blocked[index >> 6] |= 1u64 << (index & 63);
-                    mark_blocked(index, &mut blocked);
-                }
-            }
-        }
-        if !all_non_neg {
-            let mut candidates: Vec<(f32, u32)> = (0..cells.len())
-                .filter(|&index| {
-                    eligible[index] != 0
-                        && (blocked[index >> 6] & (1u64 << (index & 63))) == 0
-                })
-                .map(|index| (wall[index], index as u32))
-                .collect();
-            if sorted_order {
-                candidates.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-            } else {
-                candidates.sort_unstable_by(|a, b| {
-                    b.0.total_cmp(&a.0)
-                        .then(cells[a.1 as usize].cmp(&cells[b.1 as usize]))
-                });
-            }
-            for (_, index_u32) in candidates {
-                let index = index_u32 as usize;
-                if (blocked[index >> 6] & (1u64 << (index & 63))) != 0 {
-                    continue;
-                }
-                nodes.push(index);
-                is_selected[index] = true;
-                blocked[index >> 6] |= 1u64 << (index & 63);
-                mark_blocked(index, &mut blocked);
-            }
+            nodes.push(index);
+            is_selected[index] = true;
+            blocked[index >> 6] |= 1u64 << (index & 63);
+            mark_blocked(index, &mut blocked);
         }
     } else {
         let min_dist_sq = spacing * spacing;
@@ -2237,26 +1760,11 @@ pub(crate) fn place_nodes_with_forced_exempt(
         for &idx in &nodes {
             buckets.insert(cells[idx], step);
         }
-        let has_forced = !nodes.is_empty();
-        let sorted_order = cells.windows(2).all(|w| w[0] < w[1]);
-        let mut candidates: Vec<(f32, u32)> = (0..cells.len())
-            .filter(|&index| {
-                !is_selected[index]
-                    && eligible[index] != 0
-                    && (!has_forced || buckets.is_far(cells[index], step, min_dist_sq))
-            })
-            .map(|index| (wall[index], index as u32))
-            .collect();
-        if sorted_order {
-            candidates.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-        } else {
-            candidates.sort_unstable_by(|a, b| {
-                b.0.total_cmp(&a.0)
-                    .then(cells[a.1 as usize].cmp(&cells[b.1 as usize]))
-            });
-        }
-        for (_, index_u32) in candidates {
+        for index_u32 in sort_candidates_by_wall(cells, wall, &eligible, None) {
             let index = index_u32 as usize;
+            if is_selected[index] {
+                continue;
+            }
             let c = cells[index];
             if buckets.is_far(c, step, min_dist_sq) {
                 nodes.push(index);
@@ -3088,6 +2596,43 @@ mod tests {
         );
     }
 
+    // Unscanned empty diagonal void whose two orthogonal cardinal neighbors are walkable floor
+    // must seed DIAG_CORNER_SEED (~0.2071), never stricter (0.0) than a solid wall.
+    #[test]
+    fn diag_void_corner_matches_wall_corner() {
+        let mut cells = Vec::new();
+        for x in 0..=10 {
+            for y in 0..=10 {
+                // Cut out an entire quadrant x >= 6, y >= 6 (unscanned empty void > 0.80 m deep).
+                if x >= 6 && y >= 6 {
+                    continue;
+                }
+                cells.push(SurfaceCell::new(x, y, 0));
+            }
+        }
+        cells.sort_unstable();
+        let cols = ColumnGrid::from_sorted_indexed(&cells);
+        let cfg = GraphConfig {
+            node_spacing_cells: 1,
+            max_link_cells: 1,
+            wall_clearance_cells: 1,
+            max_step_cells: 1,
+            ..GraphConfig::default()
+        };
+        let adj = crate::adjacency::build_adjacency_with_columns(&cells, &cols, cfg);
+        let wall = wall_distances_grid_with_occupied_metric(
+            &cells, &adj, &cols, 1, None, None, None, 0.20,
+        );
+        let idx = |x: i32, y: i32| cells.iter().position(|c| c.x == x && c.y == y).unwrap();
+        assert_eq!(wall[idx(5, 6)], 0.0, "cardinal void edge must stay 0.0");
+        assert_eq!(wall[idx(6, 5)], 0.0, "cardinal void edge must stay 0.0");
+        assert!(
+            (wall[idx(5, 5)] - (std::f32::consts::FRAC_1_SQRT_2 - 0.5)).abs() < 1e-4,
+            "inner diagonal void corner with both cardinals floor must seed ~0.2071, got {}",
+            wall[idx(5, 5)]
+        );
+    }
+
     // Narrow 2-cell balustrade crest (+0.8 m above 2F) must never enter stair_exempt,
     // while an adjacent 1.0 m-wide staircase remains exempted.
     #[test]
@@ -3172,5 +2717,73 @@ mod tests {
         let north = placed.iter().filter(|&&i| cells[i].y > 5).count();
         assert!(south >= 4, "south corridor should have >= 4 nodes, got {south}");
         assert!(north >= 4, "north corridor should have >= 4 nodes, got {north}");
+    }
+
+    // Gentle 6 deg sidewalk borders and isolated 3x3 floating canopy blobs must NOT be
+    // stair-exempted, while 3-cell-deep narrow 0.10 m stair treads remain exempted.
+    #[test]
+    fn stair_exempt_slope_and_tread_guards() {
+        let res = 0.10_f64;
+        let mut paired: Vec<(SurfaceCell, f32)> = Vec::new();
+        // 1. 7 deg gentle outdoor ramp bordering a drop-off (x=0..40, y=0..6, dz=0.012/cell).
+        for x in 0..40 {
+            let z = x as f32 * 0.012;
+            let cz = (f64::from(z) / res - 0.5).floor() as i32;
+            for y in 0..6 {
+                paired.push((SurfaceCell::new(x, y, cz), z));
+            }
+        }
+        // 2. Isolated 3x3 floating canopy blob far away (x=60..63, y=0..3, z=0..0.40 m).
+        for x in 60..63 {
+            let z = (x - 60) as f32 * 0.20;
+            let cz = (f64::from(z) / res - 0.5).floor() as i32;
+            for y in 0..3 {
+                paired.push((SurfaceCell::new(x, y, cz), z));
+            }
+        }
+        // 3. Open 10x10 room at x=100..110, y=0..10 z=0 connected to a 2-cell-wide,
+        // 3-cell-deep 0.10 m staircase (4 steps * 0.18 m = 0.72 m).
+        for x in 100..110 {
+            for y in 0..10 {
+                paired.push((SurfaceCell::new(x, y, 0), 0.0));
+            }
+        }
+        for step in 1..=4i32 {
+            let z = step as f32 * 0.18;
+            let cz = (f64::from(z) / res - 0.5).floor() as i32;
+            for dx in 0..3 {
+                for y in 4..=5 {
+                    paired.push((SurfaceCell::new(110 + (step - 1) * 3 + dx, y, cz), z));
+                }
+            }
+        }
+        paired.sort_unstable_by_key(|&(c, _)| c);
+        let cells: Vec<SurfaceCell> = paired.iter().map(|&(c, _)| c).collect();
+        let sz: Vec<f32> = paired.iter().map(|&(_, z)| z).collect();
+        let cols = ColumnGrid::from_sorted_indexed(&cells);
+        let cfg = GraphConfig {
+            node_spacing_cells: 2,
+            max_link_cells: 3,
+            wall_clearance_cells: 1,
+            max_step_cells: 3,
+            ..GraphConfig::default()
+        };
+        let metric = crate::adjacency::MetricStep::new(&sz, 0.265, res);
+        let adj = crate::adjacency::build_adjacency_with_columns_metric(&cells, &cols, cfg, metric);
+        let wall = wall_distances_grid_with_occupied_metric(
+            &cells,
+            &adj,
+            &cols,
+            2,
+            None,
+            None,
+            Some((&sz, 0.265)),
+            res,
+        );
+        let exempt = compute_stair_exempt(&cells, &cols, &wall, cfg, 1.0, Some(&sz), 0.265, res);
+        let idx = |x: i32, y: i32| cells.iter().position(|c| c.x == x && c.y == y).unwrap();
+        assert_eq!(exempt[idx(20, 0)], 0, "7 deg sidewalk cliff border must not be exempted");
+        assert_eq!(exempt[idx(61, 1)], 0, "isolated 3x3 floating canopy must not be exempted");
+        assert_eq!(exempt[idx(114, 4)], 1, "3-cell-deep 0.10 m narrow tread center must be exempted");
     }
 }

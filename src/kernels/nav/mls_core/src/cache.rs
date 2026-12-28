@@ -5,7 +5,6 @@
 //! both `query_surface` and `geometry_index` so the first query has zero cold
 //! spike.
 
-use std::cmp::Ordering;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -64,45 +63,6 @@ impl From<std::io::Error> for CacheError {
             std::io::ErrorKind::UnexpectedEof => Self::Corrupt,
             _ => Self::Io,
         }
-    }
-}
-
-fn matches_merged_sorted(cells: &[SurfaceCell], a: &[SurfaceCell], b: &[SurfaceCell]) -> bool {
-    if b.is_empty() {
-        return cells == a;
-    }
-    if a.is_empty() {
-        return cells == b;
-    }
-    let (mut i, mut j, mut k) = (0usize, 0usize, 0usize);
-    while i < a.len() && j < b.len() {
-        let next = match a[i].cmp(&b[j]) {
-            Ordering::Less => {
-                let c = a[i];
-                i += 1;
-                c
-            }
-            Ordering::Greater => {
-                let c = b[j];
-                j += 1;
-                c
-            }
-            Ordering::Equal => {
-                let c = a[i];
-                i += 1;
-                j += 1;
-                c
-            }
-        };
-        if k >= cells.len() || cells[k] != next {
-            return false;
-        }
-        k += 1;
-    }
-    if i < a.len() {
-        cells[k..] == a[i..]
-    } else {
-        cells[k..] == b[j..]
     }
 }
 
@@ -371,48 +331,15 @@ fn write_state_payload(
         chunk_buf.clear();
     }
 
-    if matches_merged_sorted(qs.cells_slice(), &surface.observed, &surface.inferred) {
-        write_f32_slice(w, qs.wall_slice(), &mut chunk_buf)?;
-        if let Some(sz) = qs.surface_z() {
-            write_f32_slice(w, sz, &mut chunk_buf)?;
-        } else {
-            write_u64(w, 0)?;
-        }
+    debug_assert_eq!(
+        qs.cells_slice(),
+        crate::state::merge_sorted_dedup(&surface.observed, &surface.inferred).as_slice()
+    );
+    write_f32_slice(w, qs.wall_slice(), &mut chunk_buf)?;
+    if let Some(sz) = qs.surface_z() {
+        write_f32_slice(w, sz, &mut chunk_buf)?;
     } else {
-        let all_cells = crate::state::merge_sorted_dedup(&surface.observed, &surface.inferred);
-        write_u64(w, all_cells.len() as u64)?;
-        for cell in &all_cells {
-            let val = qs.wall_dist(*cell).unwrap_or(0.0);
-            chunk_buf.extend_from_slice(&val.to_le_bytes());
-            if chunk_buf.len() >= WRITE_CHUNK_BYTES {
-                w.write_all(&chunk_buf)?;
-                chunk_buf.clear();
-            }
-        }
-        if !chunk_buf.is_empty() {
-            w.write_all(&chunk_buf)?;
-            chunk_buf.clear();
-        }
-        if qs.surface_z().is_some() {
-            let res = state.resolution.unwrap_or(0.20);
-            write_u64(w, all_cells.len() as u64)?;
-            for cell in &all_cells {
-                let z = qs
-                    .surface_z_for_cell(*cell)
-                    .unwrap_or(((cell.z as f64 + 1.0) * res) as f32);
-                chunk_buf.extend_from_slice(&z.to_le_bytes());
-                if chunk_buf.len() >= WRITE_CHUNK_BYTES {
-                    w.write_all(&chunk_buf)?;
-                    chunk_buf.clear();
-                }
-            }
-            if !chunk_buf.is_empty() {
-                w.write_all(&chunk_buf)?;
-                chunk_buf.clear();
-            }
-        } else {
-            write_u64(w, 0)?;
-        }
+        write_u64(w, 0)?;
     }
 
     // Persist walked trajectory poses so live `ClearObserved` rebuilds after a warm
@@ -952,59 +879,44 @@ pub(crate) fn load_from_file(
 
     // Decode & validate all independent byte spans and build column grids; avoid OS
     // thread-spawn overhead on smaller caches (< 16 MB).
-    let (occ_res, surf_res, graph_res, f32_res) = if payload.len() >= 16 * 1024 * 1024 {
-        std::thread::scope(|scope| {
-            let occ_h = scope.spawn(move || -> Result<_, CacheError> {
-                let occupied = decode_sorted_cells(occupied_raw)?;
-                let occupied_grid = ColumnGrid::from_sorted_z(&occupied);
-                Ok((occupied, occupied_grid))
-            });
-            let surf_h = scope.spawn(move || -> Result<_, CacheError> {
-                let observed = decode_sorted_cells(observed_raw)?;
-                let inferred = decode_sorted_cells(inferred_raw)?;
-                let all_cells = crate::state::merge_sorted_dedup(&observed, &inferred);
-                let columns = Arc::new(ColumnGrid::from_sorted_indexed(&all_cells));
-                Ok((observed, inferred, all_cells, columns))
-            });
-            let graph_h = scope.spawn(move || decode_graph_v7(nodes_raw, edges_raw, corridor_raw));
-            let f32_h = scope.spawn(move || -> Result<_, CacheError> {
-                let occupied_z = decode_finite_f32s(occupied_z_raw)?;
-                let occupied_min_z = decode_finite_f32s(occupied_min_z_raw)?;
-                let occupied_max_z = decode_finite_f32s(occupied_max_z_raw)?;
-                let wall = decode_nonneg_f32s(wall_raw)?;
-                let surface_z = decode_finite_f32s(surface_z_raw)?;
-                Ok((occupied_z, occupied_min_z, occupied_max_z, wall, surface_z))
-            });
-            (
-                occ_h.join().expect("cache occupied decode worker panicked"),
-                surf_h.join().expect("cache surface decode worker panicked"),
-                graph_h.join().expect("cache graph decode worker panicked"),
-                f32_h.join().expect("cache float decode worker panicked"),
-            )
-        })
-    } else {
-        let occ = (|| -> Result<_, CacheError> {
+    let (occ_res, surf_res, graph_res, f32_res) = {
+        let decode_occ = move || -> Result<_, CacheError> {
             let occupied = decode_sorted_cells(occupied_raw)?;
             let occupied_grid = ColumnGrid::from_sorted_z(&occupied);
             Ok((occupied, occupied_grid))
-        })();
-        let surf = (|| -> Result<_, CacheError> {
+        };
+        let decode_surf = move || -> Result<_, CacheError> {
             let observed = decode_sorted_cells(observed_raw)?;
             let inferred = decode_sorted_cells(inferred_raw)?;
             let all_cells = crate::state::merge_sorted_dedup(&observed, &inferred);
             let columns = Arc::new(ColumnGrid::from_sorted_indexed(&all_cells));
             Ok((observed, inferred, all_cells, columns))
-        })();
-        let graph = decode_graph_v7(nodes_raw, edges_raw, corridor_raw);
-        let f32s = (|| -> Result<_, CacheError> {
+        };
+        let decode_graph = move || decode_graph_v7(nodes_raw, edges_raw, corridor_raw);
+        let decode_f32s = move || -> Result<_, CacheError> {
             let occupied_z = decode_finite_f32s(occupied_z_raw)?;
             let occupied_min_z = decode_finite_f32s(occupied_min_z_raw)?;
             let occupied_max_z = decode_finite_f32s(occupied_max_z_raw)?;
             let wall = decode_nonneg_f32s(wall_raw)?;
             let surface_z = decode_finite_f32s(surface_z_raw)?;
             Ok((occupied_z, occupied_min_z, occupied_max_z, wall, surface_z))
-        })();
-        (occ, surf, graph, f32s)
+        };
+        if payload.len() >= 16 * 1024 * 1024 {
+            std::thread::scope(|scope| {
+                let occ_h = scope.spawn(decode_occ);
+                let surf_h = scope.spawn(decode_surf);
+                let graph_h = scope.spawn(decode_graph);
+                let f32_h = scope.spawn(decode_f32s);
+                (
+                    occ_h.join().expect("cache occupied decode worker panicked"),
+                    surf_h.join().expect("cache surface decode worker panicked"),
+                    graph_h.join().expect("cache graph decode worker panicked"),
+                    f32_h.join().expect("cache float decode worker panicked"),
+                )
+            })
+        } else {
+            (decode_occ(), decode_surf(), decode_graph(), decode_f32s())
+        }
     };
     // Free raw cache payload buffer before constructing Surface/Index structures.
     drop(payload);
@@ -1309,7 +1221,7 @@ mod tests {
     }
 
     // Verify v7 implicit-endpoint corridor compression, non-matching/non-dense fallbacks,
-    // zero-alloc merged check, and v7 format/corruption guards.
+    // and v7 format/corruption guards.
     #[test]
     fn v7_corridor_compression_round_trip() {
         let profile = [0.20, 0.25];
@@ -1433,19 +1345,7 @@ mod tests {
         assert_eq!(s_rev, 3);
         assert_eq!(s_restored.artifact.graph, sparse_state.artifact.graph);
 
-        // 3. `matches_merged_sorted` equivalence with `merge_sorted_dedup`.
-        let a = [SurfaceCell::new(0, 0, 0), SurfaceCell::new(2, 0, 0), SurfaceCell::new(4, 0, 0)];
-        let b = [SurfaceCell::new(1, 0, 0), SurfaceCell::new(2, 0, 0), SurfaceCell::new(5, 0, 0)];
-        let merged = crate::state::merge_sorted_dedup(&a, &b);
-        assert!(matches_merged_sorted(&merged, &a, &b));
-        assert!(matches_merged_sorted(&a, &a, &[]));
-        assert!(matches_merged_sorted(&b, &[], &b));
-        assert!(!matches_merged_sorted(&merged[..merged.len() - 1], &a, &b));
-        let mut wrong = merged.clone();
-        wrong[2] = SurfaceCell::new(9, 9, 9);
-        assert!(!matches_merged_sorted(&wrong, &a, &b));
-
-        // 4. Direct v7 graph decoder corruption checks.
+        // 3. Direct v7 graph decoder corruption checks.
         let mut nbytes = Vec::new();
         for &(id, x) in &[(10u32, 0i32), (20u32, 1i32)] {
             nbytes.extend_from_slice(&id.to_le_bytes());

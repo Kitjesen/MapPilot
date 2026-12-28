@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::adjacency::{self, CsrAdjacency, MetricStep};
-use crate::fast_grid::{fast_set_with_capacity, ColumnGrid, FastHashSet};
+use crate::fast_grid::ColumnGrid;
 use crate::ground_query::{self, GroundQueryFailure};
 use crate::nodes::{MetricOccClearance, MIN_COMPONENT_CELLS};
 use crate::pcd::{self, MetricBounds, PcdError};
@@ -14,187 +14,6 @@ use crate::{
     LtMlsPose, PlannerArtifact, RegionBounds, RegionUpdateReport, SurfaceCell, SurfaceConfig,
     SurfaceMap,
 };
-
-const DEDUP_HASH_THRESHOLD: usize = 4096;
-const DEDUP_PARALLEL_THRESHOLD: usize = 100_000;
-const DEDUP_MAX_THREADS: usize = 8;
-const PACK_BIAS: i64 = 1 << 20;
-const PACK_LIMIT: i64 = 1 << 21;
-const PACK_MASK: u64 = (1 << 21) - 1;
-
-#[inline]
-fn try_pack_cell(c: SurfaceCell) -> Option<u64> {
-    let bx = i64::from(c.x).wrapping_add(PACK_BIAS);
-    let by = i64::from(c.y).wrapping_add(PACK_BIAS);
-    let bz = i64::from(c.z).wrapping_add(PACK_BIAS);
-    if (bx | by | bz) >= 0 && bx < PACK_LIMIT && by < PACK_LIMIT && bz < PACK_LIMIT {
-        Some(((bx as u64) << 42) | ((by as u64) << 21) | (bz as u64))
-    } else {
-        None
-    }
-}
-
-#[inline]
-fn unpack_cell(key: u64) -> SurfaceCell {
-    let cx = (((key >> 42) & PACK_MASK) as i64 - PACK_BIAS) as i32;
-    let cy = (((key >> 21) & PACK_MASK) as i64 - PACK_BIAS) as i32;
-    let cz = ((key & PACK_MASK) as i64 - PACK_BIAS) as i32;
-    SurfaceCell::new(cx, cy, cz)
-}
-
-fn dedup_chunk(chunk: &[SurfaceCell]) -> (FastHashSet<u64>, Vec<SurfaceCell>) {
-    let mut set = fast_set_with_capacity::<u64>((chunk.len() / 8).clamp(64, 524_288));
-    let mut overflow = Vec::new();
-    let mut last_key = u64::MAX;
-    for &cell in chunk {
-        if let Some(key) = try_pack_cell(cell) {
-            if key != last_key {
-                last_key = key;
-                set.insert(key);
-            }
-        } else {
-            overflow.push(cell);
-        }
-    }
-    (set, overflow)
-}
-
-/// Deduplicate and lexicographically sort `(x, y, z)` cells via quantile-sharded
-/// parallel packed-`u64` partitioning (eliminating single-threaded HashSet merges
-/// and single-threaded full-map sorting on multi-million-point clouds).
-fn sort_dedup_cells(mut cells: Vec<SurfaceCell>) -> Vec<SurfaceCell> {
-    if cells.len() < DEDUP_HASH_THRESHOLD {
-        cells.sort_unstable();
-        cells.dedup();
-        return cells;
-    }
-    if cells.windows(2).all(|w| w[0] < w[1]) {
-        return cells;
-    }
-    let threads = if cells.len() >= DEDUP_PARALLEL_THRESHOLD {
-        std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .clamp(1, DEDUP_MAX_THREADS)
-    } else {
-        1
-    };
-    if threads <= 1 {
-        let (merged_set, mut overflow) = dedup_chunk(&cells);
-        drop(cells);
-        let mut keys: Vec<u64> = merged_set.into_iter().collect();
-        keys.sort_unstable();
-        let out: Vec<SurfaceCell> = keys.into_iter().map(unpack_cell).collect();
-        if overflow.is_empty() {
-            return out;
-        }
-        overflow.sort_unstable();
-        overflow.dedup();
-        return merge_sorted_dedup(&out, &overflow);
-    }
-
-    // Sample up to 2048 packed keys to pick `threads - 1` strictly-ordered quantile pivots
-    // so every shard owns a disjoint, balanced range of packed `(x, y, z)` keys.
-    let sample_n = 2048usize.min(cells.len());
-    let sample_step = (cells.len() / sample_n).max(1);
-    let mut samples: Vec<u64> = Vec::with_capacity(sample_n);
-    let mut idx = 0usize;
-    while idx < cells.len() && samples.len() < sample_n {
-        if let Some(k) = try_pack_cell(cells[idx]) {
-            samples.push(k);
-        }
-        idx += sample_step;
-    }
-    samples.sort_unstable();
-    let mut pivots: Vec<u64> = Vec::with_capacity(threads - 1);
-    if !samples.is_empty() {
-        for p in 1..threads {
-            let k = samples[p * samples.len() / threads];
-            if pivots.last() != Some(&k) {
-                pivots.push(k);
-            }
-        }
-    }
-    let shards = pivots.len() + 1;
-    let pivots_ref = pivots.as_slice();
-    let chunk_size = cells.len().div_ceil(threads);
-
-    // Phase 1: parallel per-chunk hash dedup (collapses 10x-40x point duplication in L2 cache),
-    // then scatter only the unique keys into disjoint quantile shards.
-    let scattered: Vec<(Vec<Vec<u64>>, Vec<SurfaceCell>)> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(threads);
-        for chunk in cells.chunks(chunk_size) {
-            handles.push(scope.spawn(move || {
-                let (set, overflow) = dedup_chunk(chunk);
-                let mut buckets: Vec<Vec<u64>> = (0..shards)
-                    .map(|_| Vec::with_capacity((set.len() / shards).max(16)))
-                    .collect();
-                for key in set {
-                    let sid = match pivots_ref.binary_search(&key) {
-                        Ok(pos) => pos + 1,
-                        Err(pos) => pos,
-                    };
-                    buckets[sid].push(key);
-                }
-                (buckets, overflow)
-            }));
-        }
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("cell scatter worker panicked"))
-            .collect()
-    });
-    drop(cells);
-
-    let mut per_shard: Vec<Vec<Vec<u64>>> = (0..shards)
-        .map(|_| Vec::with_capacity(scattered.len()))
-        .collect();
-    let mut overflow = Vec::new();
-    for (mut buckets, mut ov) in scattered {
-        overflow.append(&mut ov);
-        for sid in (0..shards).rev() {
-            let v = buckets.pop().unwrap();
-            if !v.is_empty() {
-                per_shard[sid].push(v);
-            }
-        }
-    }
-
-    // Phase 2: parallel L2-hot sort + dedup + unpack per disjoint shard.
-    let sorted_shards: Vec<Vec<SurfaceCell>> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(shards);
-        for inputs in per_shard {
-            handles.push(scope.spawn(move || {
-                let raw_n: usize = inputs.iter().map(Vec::len).sum();
-                if raw_n == 0 {
-                    return Vec::new();
-                }
-                let mut keys = Vec::with_capacity(raw_n);
-                for v in inputs {
-                    keys.extend_from_slice(&v);
-                }
-                keys.sort_unstable();
-                keys.dedup();
-                keys.into_iter().map(unpack_cell).collect()
-            }));
-        }
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("cell sort worker panicked"))
-            .collect()
-    });
-
-    let total_out: usize = sorted_shards.iter().map(Vec::len).sum();
-    let mut out = Vec::with_capacity(total_out);
-    for shard in sorted_shards {
-        out.extend_from_slice(&shard);
-    }
-    if overflow.is_empty() {
-        return out;
-    }
-    overflow.sort_unstable();
-    overflow.dedup();
-    merge_sorted_dedup(&out, &overflow)
-}
 
 /// Persistent Rust-side planner state for map updates.
 ///
@@ -518,12 +337,13 @@ impl PlannerState {
     }
 
     pub fn new(
-        occupied: Vec<SurfaceCell>,
+        mut occupied: Vec<SurfaceCell>,
         _known_free: Vec<SurfaceCell>,
         surface_config: SurfaceConfig,
         graph_config: GraphConfig,
     ) -> Self {
-        let occupied = sort_dedup_cells(occupied);
+        occupied.sort_unstable();
+        occupied.dedup();
         Self::from_sorted_evidence(
             occupied,
             Vec::new(),
@@ -713,7 +533,7 @@ impl PlannerState {
         surface.observed.dedup();
         surface.inferred.sort_unstable();
         surface.inferred.dedup();
-        let cells = graph_cells(&surface);
+        let cells = sorted_graph_cells(&surface);
         let (graph, cache) = edges::build_graph_with_cache(&cells, graph_config, &[]);
         let built_query = query::Surface::from_built(cache, &graph, graph_config, true);
         let query_surface = std::sync::OnceLock::new();
@@ -788,27 +608,6 @@ impl PlannerState {
 
     pub fn occupied(&self) -> &[SurfaceCell] {
         &self.occupied
-    }
-
-    pub fn set_geometry(
-        &mut self,
-        occupied: Vec<SurfaceCell>,
-        _known_free: Vec<SurfaceCell>,
-        surface_config: SurfaceConfig,
-    ) {
-        let occupied = sort_dedup_cells(occupied);
-        self.occupied = occupied;
-        self.occupied_z.clear();
-        self.occupied_min_z.clear();
-        self.occupied_max_z.clear();
-        self.metric_step_limit_m = 0.0;
-        self.metric_clearance_m = 0.0;
-        self.metric_wall_clearance_cells = 0.0;
-        self.trajectory.clear();
-        self.support_height_hint_m = 0.0;
-        self.surface_config = surface_config;
-        self.surface_source = false;
-        self.geometry_index.take();
     }
 
     /// Replace occupied/free source evidence. Extracted-surface artifacts reject source updates.
@@ -1124,17 +923,64 @@ impl PlannerState {
                 if stack_top_z.saturating_sub(stack_base_z) <= step_lim {
                     continue;
                 }
-                let mut part_of_stair = false;
-                'stair_nb: for dx in -2..=2 {
-                    for dy in -2..=2 {
-                        if dx == 0 && dy == 0 {
-                            continue;
+                // Require an 8-connected observed lower step (directly or across a same-height
+                // multi-cell tread) so solid stair treads stay intact while flat-topped movable
+                // boxes beside clutter or taller walls still clear cleanly.
+                let has_step = |qx: i32, qy: i32, sign: i32| -> bool {
+                    for ddx in -1..=1 {
+                        for ddy in -1..=1 {
+                            if ddx == 0 && ddy == 0 {
+                                continue;
+                            }
+                            for step in 1..=step_lim {
+                                let tz = if sign < 0 {
+                                    stack_top_z.saturating_sub(step)
+                                } else {
+                                    stack_top_z.saturating_add(step)
+                                };
+                                let nb = SurfaceCell::new(qx + ddx, qy + ddy, tz);
+                                if self.artifact.surface.observed.binary_search(&nb).is_ok() {
+                                    return true;
+                                }
+                            }
                         }
-                        for dz in [-1, 1] {
-                            let nb = SurfaceCell::new(x + dx, y + dy, stack_top_z + dz);
-                            if self.artifact.surface.observed.binary_search(&nb).is_ok() {
+                    }
+                    false
+                };
+                let same_obs = |qx: i32, qy: i32| {
+                    self.artifact
+                        .surface
+                        .observed
+                        .binary_search(&SurfaceCell::new(qx, qy, stack_top_z))
+                        .is_ok()
+                };
+                let mut part_of_stair = has_step(x, y, -1);
+                if !part_of_stair {
+                    let near_upper = has_step(x, y, 1);
+                    'tread_nb: for dx in -1..=1 {
+                        for dy in -1..=1 {
+                            if (dx == 0 && dy == 0) || !same_obs(x + dx, y + dy) {
+                                continue;
+                            }
+                            if has_step(x + dx, y + dy, -1) {
                                 part_of_stair = true;
-                                break 'stair_nb;
+                                break 'tread_nb;
+                            }
+                            if near_upper {
+                                for dx2 in -1..=1 {
+                                    for dy2 in -1..=1 {
+                                        if (dx2 == 0 && dy2 == 0)
+                                            || (dx + dx2 == 0 && dy + dy2 == 0)
+                                        {
+                                            continue;
+                                        }
+                                        let (nx2, ny2) = (x + dx + dx2, y + dy + dy2);
+                                        if same_obs(nx2, ny2) && has_step(nx2, ny2, -1) {
+                                            part_of_stair = true;
+                                            break 'tread_nb;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1231,12 +1077,6 @@ impl PlannerState {
     }
 }
 
-pub(crate) fn graph_cells(surface: &SurfaceMap) -> Vec<SurfaceCell> {
-    let mut cells = surface.observed.clone();
-    cells.extend_from_slice(&surface.inferred);
-    cells
-}
-
 /// Linear-time sorted, deduplicated merge of `observed` and `inferred`.
 pub(crate) fn sorted_graph_cells(surface: &SurfaceMap) -> Vec<SurfaceCell> {
     merge_sorted_dedup(&surface.observed, &surface.inferred)
@@ -1286,112 +1126,41 @@ fn compute_surface_z_with_inferred(
         has_unresolved = true;
     }
     if has_unresolved {
-        let mut unresolved = Vec::new();
+        let res_f = res as f32;
         for (i, &c) in all_cells.iter().enumerate() {
             if !sz[i].is_nan() {
                 continue;
             }
-            let mut sum = 0.0_f32;
-            let mut cnt = 0u32;
-            for (nx, ny) in [
-                (c.x - 1, c.y),
-                (c.x + 1, c.y),
-                (c.x, c.y - 1),
-                (c.x, c.y + 1),
-            ] {
-                if let Some(levels) = columns.get(nx, ny) {
-                    for &(tz, nb_idx) in levels {
+            let (z_lo, z_hi) = ((c.z as f32 + 0.5) * res_f, (c.z as f32 + 1.5) * res_f);
+            let (mut same_sum, mut same_cnt, mut cross_sum, mut cross_cnt) =
+                (0.0_f32, 0u32, 0.0_f32, 0u32);
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    for &(tz, nb_idx) in columns.get(c.x + dx, c.y + dy).unwrap_or(&[]) {
+                        let v = sz[nb_idx as usize];
+                        if v.is_nan() {
+                            continue;
+                        }
                         if tz == c.z {
-                            let v = sz[nb_idx as usize];
-                            if !v.is_nan() {
-                                sum += v;
-                                cnt += 1;
-                            }
+                            same_sum += v;
+                            same_cnt += 1;
+                        } else if (tz - c.z).abs() == 1 {
+                            cross_sum += (v + (c.z - tz) as f32 * res_f).clamp(z_lo, z_hi);
+                            cross_cnt += 1;
                         }
                     }
                 }
             }
-            if cnt == 0 {
-                for (nx, ny) in [
-                    (c.x - 1, c.y - 1),
-                    (c.x + 1, c.y - 1),
-                    (c.x - 1, c.y + 1),
-                    (c.x + 1, c.y + 1),
-                ] {
-                    if let Some(levels) = columns.get(nx, ny) {
-                        for &(tz, nb_idx) in levels {
-                            if tz == c.z {
-                                let v = sz[nb_idx as usize];
-                                if !v.is_nan() {
-                                    sum += v;
-                                    cnt += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if cnt > 0 {
-                sz[i] = sum / cnt as f32;
+            sz[i] = if same_cnt > 0 {
+                same_sum / same_cnt as f32
+            } else if cross_cnt > 0 {
+                cross_sum / cross_cnt as f32
             } else {
-                unresolved.push(i);
-            }
-        }
-        // Cross-Z bridged stair treads have no same-Z neighbor; linearly interpolate from
-        // cardinal neighbors within |dz| <= 1 across up to 2 passes before falling back.
-        let res_f = res as f32;
-        for _ in 0..2 {
-            if unresolved.is_empty() {
-                break;
-            }
-            let mut updates: Vec<(usize, f32)> = Vec::new();
-            let mut next_unresolved = Vec::new();
-            for &i in &unresolved {
-                let c = all_cells[i];
-                // PCD voxels use half-cell shifted Z: cz = floor(z / res - 0.5),
-                // so cell `c.z` spans [(c.z + 0.5) * res, (c.z + 1.5) * res].
-                let z_lo = (c.z as f32 + 0.5) * res_f;
-                let z_hi = (c.z as f32 + 1.5) * res_f;
-                let mut sum = 0.0_f32;
-                let mut cnt = 0u32;
-                for (nx, ny) in [
-                    (c.x - 1, c.y),
-                    (c.x + 1, c.y),
-                    (c.x, c.y - 1),
-                    (c.x, c.y + 1),
-                ] {
-                    if let Some(levels) = columns.get(nx, ny) {
-                        for &(tz, nb_idx) in levels {
-                            if (tz - c.z).abs() <= 1 {
-                                let v = sz[nb_idx as usize];
-                                if !v.is_nan() {
-                                    // Shift cross-Z neighbor height by voxel delta so 2-cell
-                                    // stair bridges form a smooth ramp instead of a cliff split.
-                                    let est = if tz != c.z {
-                                        (v + (c.z - tz) as f32 * res_f).clamp(z_lo, z_hi)
-                                    } else {
-                                        v
-                                    };
-                                    sum += est;
-                                    cnt += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-                if cnt > 0 {
-                    updates.push((i, sum / cnt as f32));
-                } else {
-                    next_unresolved.push(i);
-                }
-            }
-            for (i, v) in updates {
-                sz[i] = v;
-            }
-            unresolved = next_unresolved;
-        }
-        for i in unresolved {
-            sz[i] = ((all_cells[i].z as f64 + 1.0) * res) as f32;
+                ((c.z as f64 + 1.0) * res) as f32
+            };
         }
     }
     // Two passes of bounded step-preserving Laplacian smoothing (|nb_z - z| <= 0.06 m,
@@ -1503,38 +1272,29 @@ struct RegionDiff {
 #[allow(clippy::too_many_arguments)]
 fn replace_region_cells(
     cells: &mut Vec<SurfaceCell>,
-    mut cell_z: Option<&mut Vec<f32>>,
-    mut cell_min_z: Option<&mut Vec<f32>>,
-    mut cell_max_z: Option<&mut Vec<f32>>,
+    cell_z: Option<&mut Vec<f32>>,
+    cell_min_z: Option<&mut Vec<f32>>,
+    cell_max_z: Option<&mut Vec<f32>>,
     region: RegionBounds,
     replacement: &[SurfaceCell],
     replacement_z: Option<&[f32]>,
     res: f64,
 ) -> Option<RegionDiff> {
-    let use_z = cell_z
-        .as_deref()
-        .is_some_and(|cz| !cz.is_empty() && cz.len() == cells.len());
-    if !use_z {
-        cell_z = None;
-    }
-    let use_min_z = cell_min_z
-        .as_deref()
-        .is_some_and(|cz| !cz.is_empty() && cz.len() == cells.len());
-    if !use_min_z {
-        cell_min_z = None;
-    }
-    let use_max_z = cell_max_z
-        .as_deref()
-        .is_some_and(|cz| !cz.is_empty() && cz.len() == cells.len());
-    if !use_max_z {
-        cell_max_z = None;
+    let mut z_vecs = [cell_z, cell_min_z, cell_max_z];
+    for slot in &mut z_vecs {
+        if !slot
+            .as_deref()
+            .is_some_and(|cz| !cz.is_empty() && cz.len() == cells.len())
+        {
+            *slot = None;
+        }
     }
     let lo = cells.partition_point(|c| (c.x, c.y) < (region.min_x, region.min_y));
     let hi = cells.partition_point(|c| (c.x, c.y) <= (region.max_x, region.max_y));
     if lo == hi && replacement.is_empty() {
         return None;
     }
-    let replacement_z = if use_z || use_min_z || use_max_z {
+    let replacement_z = if z_vecs.iter().any(Option::is_some) {
         replacement_z.filter(|rz| rz.len() == replacement.len())
     } else {
         None
@@ -1576,223 +1336,89 @@ fn replace_region_cells(
     if rep.is_empty() && !cells[lo..hi].iter().any(|c| region.contains(*c)) {
         return None;
     }
-    let old_slice = &cells[lo..hi];
-    let old_z = cell_z.as_deref().map(|cz| &cz[lo..hi]);
-    let old_min_z = cell_min_z.as_deref().map(|cz| &cz[lo..hi]);
-    let old_max_z = cell_max_z.as_deref().map(|cz| &cz[lo..hi]);
-    let mut band = Vec::with_capacity(old_slice.len() + rep.len());
-    let mut band_z = if use_z {
-        Vec::with_capacity(old_slice.len() + rep.len())
-    } else {
-        Vec::new()
-    };
-    let mut band_min_z = if use_min_z {
-        Vec::with_capacity(old_slice.len() + rep.len())
-    } else {
-        Vec::new()
-    };
-    let mut band_max_z = if use_max_z {
-        Vec::with_capacity(old_slice.len() + rep.len())
-    } else {
-        Vec::new()
-    };
-    let mut dirty: Option<RegionBounds> = None;
-    let mut has_add_or_z_change = false;
-    let mut removed = Vec::new();
-    let rep_z_at = |j: usize, c: SurfaceCell| -> f32 {
-        rep_z
-            .and_then(|rz| rz[j].is_finite().then_some(rz[j]))
-            .unwrap_or(((c.z as f64 + 1.0) * res) as f32)
-    };
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < old_slice.len() || j < rep.len() {
-        match (i < old_slice.len(), j < rep.len()) {
-            (true, true) => {
-                let a = old_slice[i];
-                let b = rep[j];
-                if a < b {
-                    if region.contains(a) {
-                        extend_bounds(&mut dirty, a);
-                        removed.push(a);
-                    } else if band.last() != Some(&a) {
-                        band.push(a);
-                        if let Some(oz) = old_z {
-                            band_z.push(oz[i]);
-                        }
-                        if let Some(omz) = old_min_z {
-                            band_min_z.push(omz[i]);
-                        }
-                        if let Some(oxz) = old_max_z {
-                            band_max_z.push(oxz[i]);
-                        }
-                    }
-                    i += 1;
-                } else if b < a {
-                    extend_bounds(&mut dirty, b);
-                    has_add_or_z_change = true;
-                    if band.last() != Some(&b) {
-                        band.push(b);
-                        let zv = rep_z_at(j, b);
-                        if use_z {
-                            band_z.push(zv);
-                        }
-                        if use_min_z {
-                            band_min_z.push(zv);
-                        }
-                        if use_max_z {
-                            band_max_z.push(zv);
-                        }
-                    }
-                    j += 1;
-                } else {
-                    if let Some(oz) = old_z {
-                        let new_z = rep_z
-                            .and_then(|rz| rz[j].is_finite().then_some(rz[j]))
-                            .unwrap_or(oz[i]);
-                        if (new_z - oz[i]).abs() > 1e-6 {
-                            extend_bounds(&mut dirty, a);
-                            has_add_or_z_change = true;
-                        }
-                        if band.last() != Some(&a) {
-                            band.push(a);
-                            band_z.push(new_z);
-                            if let Some(omz) = old_min_z {
-                                let new_min = rep_z
-                                    .and_then(|rz| rz[j].is_finite().then_some(rz[j]))
-                                    .unwrap_or(omz[i]);
-                                band_min_z.push(new_min);
-                            }
-                            if let Some(oxz) = old_max_z {
-                                let new_max = rep_z
-                                    .and_then(|rz| rz[j].is_finite().then_some(rz[j]))
-                                    .unwrap_or(oxz[i]);
-                                band_max_z.push(new_max);
-                            }
-                        }
-                    } else if band.last() != Some(&a) {
-                        band.push(a);
-                        if let Some(omz) = old_min_z {
-                            let new_min = rep_z
-                                .and_then(|rz| rz[j].is_finite().then_some(rz[j]))
-                                .unwrap_or(omz[i]);
-                            band_min_z.push(new_min);
-                        }
-                        if let Some(oxz) = old_max_z {
-                            let new_max = rep_z
-                                .and_then(|rz| rz[j].is_finite().then_some(rz[j]))
-                                .unwrap_or(oxz[i]);
-                            band_max_z.push(new_max);
-                        }
-                    }
-                    i += 1;
-                    j += 1;
+
+    let (band, band_zs, dirty, has_add_or_z_change, removed) = {
+        let old_slice = &cells[lo..hi];
+        let old_zs: [Option<&[f32]>; 3] = [
+            z_vecs[0].as_deref().map(|cz| &cz[lo..hi]),
+            z_vecs[1].as_deref().map(|cz| &cz[lo..hi]),
+            z_vecs[2].as_deref().map(|cz| &cz[lo..hi]),
+        ];
+        let cap = old_slice.len() + rep.len();
+        let mut band = Vec::with_capacity(cap);
+        let mut band_zs: [Vec<f32>; 3] = std::array::from_fn(|k| {
+            if old_zs[k].is_some() {
+                Vec::with_capacity(cap)
+            } else {
+                Vec::new()
+            }
+        });
+        let mut dirty: Option<RegionBounds> = None;
+        let mut has_add_or_z_change = false;
+        let mut removed = Vec::new();
+        let mut push_cell = |c: SurfaceCell, old_idx: Option<usize>, z_override: Option<f32>| {
+            if band.last() == Some(&c) {
+                return;
+            }
+            band.push(c);
+            for (old_k, band_k) in old_zs.iter().zip(&mut band_zs) {
+                if let Some(old_k) = *old_k {
+                    let v = z_override
+                        .or_else(|| old_idx.map(|idx| old_k[idx]))
+                        .unwrap_or(((c.z as f64 + 1.0) * res) as f32);
+                    band_k.push(v);
                 }
             }
-            (true, false) => {
+        };
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < old_slice.len() || j < rep.len() {
+            let take_old = j >= rep.len() || (i < old_slice.len() && old_slice[i] < rep[j]);
+            let take_new = i >= old_slice.len() || (j < rep.len() && rep[j] < old_slice[i]);
+            if take_old {
                 let a = old_slice[i];
                 if region.contains(a) {
                     extend_bounds(&mut dirty, a);
                     removed.push(a);
-                } else if band.last() != Some(&a) {
-                    band.push(a);
-                    if let Some(oz) = old_z {
-                        band_z.push(oz[i]);
-                    }
-                    if let Some(omz) = old_min_z {
-                        band_min_z.push(omz[i]);
-                    }
-                    if let Some(oxz) = old_max_z {
-                        band_max_z.push(oxz[i]);
-                    }
+                } else {
+                    push_cell(a, Some(i), None);
                 }
                 i += 1;
-            }
-            (false, true) => {
+            } else if take_new {
                 let b = rep[j];
                 extend_bounds(&mut dirty, b);
                 has_add_or_z_change = true;
-                if band.last() != Some(&b) {
-                    band.push(b);
-                    let zv = rep_z_at(j, b);
-                    if use_z {
-                        band_z.push(zv);
-                    }
-                    if use_min_z {
-                        band_min_z.push(zv);
-                    }
-                    if use_max_z {
-                        band_max_z.push(zv);
+                let z_ov = rep_z.and_then(|rz| rz[j].is_finite().then_some(rz[j]));
+                push_cell(b, None, z_ov);
+                j += 1;
+            } else {
+                let a = old_slice[i];
+                let z_ov = rep_z.and_then(|rz| rz[j].is_finite().then_some(rz[j]));
+                if let (Some(oz), Some(nz)) = (old_zs[0], z_ov) {
+                    if (nz - oz[i]).abs() > 1e-6 {
+                        extend_bounds(&mut dirty, a);
+                        has_add_or_z_change = true;
                     }
                 }
+                push_cell(a, Some(i), z_ov);
+                i += 1;
                 j += 1;
             }
-            (false, false) => break,
+        }
+        (band, band_zs, dirty, has_add_or_z_change, removed)
+    };
+
+    let bounds = dirty?;
+    cells.splice(lo..hi, band);
+    for (slot, band_k) in z_vecs.into_iter().zip(band_zs) {
+        if let Some(cz) = slot {
+            cz.splice(lo..hi, band_k);
         }
     }
-    let bounds = dirty?;
-    let common_min = old_slice.len().min(band.len());
-    let mut prefix = 0usize;
-    while prefix < common_min
-        && old_slice[prefix] == band[prefix]
-        && old_z.map_or(true, |oz| oz[prefix].to_bits() == band_z[prefix].to_bits())
-        && old_min_z.map_or(true, |omz| omz[prefix].to_bits() == band_min_z[prefix].to_bits())
-        && old_max_z.map_or(true, |oxz| oxz[prefix].to_bits() == band_max_z[prefix].to_bits())
-    {
-        prefix += 1;
-    }
-    let mut suffix = 0usize;
-    while prefix + suffix < common_min
-        && old_slice[old_slice.len() - 1 - suffix] == band[band.len() - 1 - suffix]
-        && old_z.map_or(true, |oz| {
-            oz[oz.len() - 1 - suffix].to_bits() == band_z[band_z.len() - 1 - suffix].to_bits()
-        })
-        && old_min_z.map_or(true, |omz| {
-            omz[omz.len() - 1 - suffix].to_bits()
-                == band_min_z[band_min_z.len() - 1 - suffix].to_bits()
-        })
-        && old_max_z.map_or(true, |oxz| {
-            oxz[oxz.len() - 1 - suffix].to_bits()
-                == band_max_z[band_max_z.len() - 1 - suffix].to_bits()
-        })
-    {
-        suffix += 1;
-    }
-    let dst_lo = lo + prefix;
-    let dst_hi = hi - suffix;
-    let src_lo = prefix;
-    let src_hi = band.len() - suffix;
-    let diff = RegionDiff {
+    Some(RegionDiff {
         bounds,
         has_add_or_z_change,
         removed,
-    };
-    if dst_lo == dst_hi && src_lo == src_hi {
-        return Some(diff);
-    }
-    if dst_hi - dst_lo == src_hi - src_lo {
-        cells[dst_lo..dst_hi].copy_from_slice(&band[src_lo..src_hi]);
-        if let Some(cz) = cell_z {
-            cz[dst_lo..dst_hi].copy_from_slice(&band_z[src_lo..src_hi]);
-        }
-        if let Some(cmz) = cell_min_z {
-            cmz[dst_lo..dst_hi].copy_from_slice(&band_min_z[src_lo..src_hi]);
-        }
-        if let Some(cxz) = cell_max_z {
-            cxz[dst_lo..dst_hi].copy_from_slice(&band_max_z[src_lo..src_hi]);
-        }
-    } else {
-        cells.splice(dst_lo..dst_hi, band[src_lo..src_hi].iter().copied());
-        if let Some(cz) = cell_z {
-            cz.splice(dst_lo..dst_hi, band_z[src_lo..src_hi].iter().copied());
-        }
-        if let Some(cmz) = cell_min_z {
-            cmz.splice(dst_lo..dst_hi, band_min_z[src_lo..src_hi].iter().copied());
-        }
-        if let Some(cxz) = cell_max_z {
-            cxz.splice(dst_lo..dst_hi, band_max_z[src_lo..src_hi].iter().copied());
-        }
-    }
-    Some(diff)
+    })
 }
 
 #[cfg(test)]
@@ -1942,5 +1568,94 @@ mod tests {
             state.artifact.surface.inferred.iter().any(|c| c.x == 27 && c.y == 6),
             "live ClearObserved rebuild must retain trajectory-prior blind landing"
         );
+    }
+
+    // Flat-topped movable box beside 40 cm clutter and a taller adjacent wall must clear.
+    #[test]
+    fn clear_box_near_clutter() {
+        let mut occupied = Vec::new();
+        for x in 0..=8 {
+            for y in 0..=8 {
+                occupied.push(SurfaceCell::new(x, y, 0));
+            }
+        }
+        // Movable box at (4, 4), z = 1..=2.
+        for z in 1..=2 {
+            occupied.push(SurfaceCell::new(4, 4, z));
+        }
+        // Noisy clutter 2 cells (40 cm) away at dz = -1 and dz = +1.
+        occupied.push(SurfaceCell::new(2, 4, 1));
+        for z in 1..=3 {
+            occupied.push(SurfaceCell::new(6, 4, z));
+        }
+        // Taller adjacent wall/cabinet at dy = +1, dz = +1 (no lower step down).
+        for z in 1..=3 {
+            occupied.push(SurfaceCell::new(4, 5, z));
+        }
+        let mut state = PlannerState::new(
+            occupied,
+            Vec::new(),
+            SurfaceConfig {
+                clearance_cells: 4,
+                closing_passes: 0,
+                closing_radius_cells: 0.0,
+            },
+            GraphConfig {
+                node_spacing_cells: 1,
+                max_link_cells: 2,
+                wall_clearance_cells: 1,
+                max_step_cells: 1,
+                horizontal_hop_cells: 1,
+                ..GraphConfig::default()
+            },
+        );
+        let (cleared, rep) = state
+            .clear_observed_columns(&[(4, 4, 0, 1, 5)])
+            .expect("clear movable box");
+        assert_eq!(cleared, 2, "movable box must clear despite 40 cm clutter and adjacent wall");
+        assert!(rep.is_some());
+    }
+
+    // Back cells of a 3-cell-deep solid stair tread must not be erased by live clear.
+    #[test]
+    fn clear_preserves_multicell_tread() {
+        let mut occupied = Vec::new();
+        for x in 0..=12 {
+            for y in 0..=4 {
+                occupied.push(SurfaceCell::new(x, y, 0));
+            }
+        }
+        // Solid 3-step staircase, each tread 3 cells deep (x=3..5 z=1, x=6..8 z=2, x=9..11 z=3).
+        for step in 1..=3i32 {
+            for x in (step * 3)..(step * 3 + 3) {
+                for y in 1..=3 {
+                    for z in 1..=step {
+                        occupied.push(SurfaceCell::new(x, y, z));
+                    }
+                }
+            }
+        }
+        let mut state = PlannerState::new(
+            occupied,
+            Vec::new(),
+            SurfaceConfig {
+                clearance_cells: 4,
+                closing_passes: 0,
+                closing_radius_cells: 0.0,
+            },
+            GraphConfig {
+                node_spacing_cells: 1,
+                max_link_cells: 2,
+                wall_clearance_cells: 1,
+                max_step_cells: 1,
+                horizontal_hop_cells: 1,
+                ..GraphConfig::default()
+            },
+        );
+        // Attempt to clear the middle (x=7) and back (x=8) cells of step 2 (z=2).
+        let (cleared, _) = state
+            .clear_observed_columns(&[(7, 2, 0, 1, 5), (8, 2, 0, 1, 5)])
+            .expect("clear across solid stair tread");
+        assert_eq!(cleared, 0, "middle/back cells of 3-cell solid stair tread must stay intact");
     }
 }
