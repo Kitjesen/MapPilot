@@ -3776,6 +3776,9 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
         topics::SEMANTIC_VIEW_RESULT.wire_key,
         topics::SEMANTIC_VIEW_RESULT.qos,
     )?;
+    let glass_planes_pub =
+        session.declare_publisher("rt/nav/glass_planes", QosProfile::Default)?;
+    let mut last_glass_planes_pub_rev: u64 = 0;
 
     let mut rt = NavdRuntime::new(cfg);
 
@@ -4086,6 +4089,30 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
         }
         rt.scene.poll_snapshot();
         rt.check_glass_corridor_replan(mono_s);
+        let glass_pub_rev = rt.scene.glass_rev();
+        if glass_pub_rev != last_glass_planes_pub_rev {
+            last_glass_planes_pub_rev = glass_pub_rev;
+            let planes = rt.scene.glass_confirmed_planes();
+            if !planes.is_empty() && glass_planes_pub.has_matching_subscribers() {
+                let items: Vec<serde_json::Value> = planes
+                    .iter()
+                    .map(|&(p0, p1, z_min, z_max)| {
+                        serde_json::json!({
+                            "p0": p0,
+                            "p1": p1,
+                            "z_min": z_min,
+                            "z_max": z_max,
+                        })
+                    })
+                    .collect();
+                let payload = serde_json::json!({
+                    "schema": "glass_planes_v1",
+                    "planes": items,
+                })
+                .to_string();
+                let _ = glass_planes_pub.publish_bytes(payload.as_bytes());
+            }
+        }
 
         while let Ok(Some((ds, _))) = driver_sub.take() {
             if rt.handle_driver_control_state(

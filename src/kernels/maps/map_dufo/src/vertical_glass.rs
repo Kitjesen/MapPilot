@@ -92,6 +92,16 @@ pub struct VerticalGlassStats {
     pub barrier_added: u64,
 }
 
+/// Confirmed vertical glass segment supplied by an online detector (e.g. RGB-D
+/// `GlassBarrierTracker`) for cross-modal fusion into offline `SaveMap`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExternalGlassPlane {
+    pub p0: [f64; 2],
+    pub p1: [f64; 2],
+    pub z_min: f64,
+    pub z_max: f64,
+}
+
 #[derive(Clone, Copy)]
 struct SpecPt {
     x: f64,
@@ -112,6 +122,7 @@ struct GlassPlane {
     z_min: f64,
     z_max: f64,
     support: usize,
+    external_confirmed: bool,
 }
 
 impl GlassPlane {
@@ -303,6 +314,76 @@ pub fn mark_vertical_glass_with_barrier(
     num_threads: usize,
     fill_barrier: bool,
 ) -> (VerticalGlassStats, Vec<LtMapPointXyz>) {
+    mark_vertical_glass_with_external(
+        poses,
+        sensor_origin,
+        frame_spans,
+        source,
+        mask,
+        num_threads,
+        true,
+        fill_barrier,
+        &[],
+    )
+}
+
+fn external_to_glass_plane(ext: &ExternalGlassPlane) -> Option<GlassPlane> {
+    if !ext.p0[0].is_finite()
+        || !ext.p0[1].is_finite()
+        || !ext.p1[0].is_finite()
+        || !ext.p1[1].is_finite()
+        || !ext.z_min.is_finite()
+        || !ext.z_max.is_finite()
+    {
+        return None;
+    }
+    let dx = ext.p1[0] - ext.p0[0];
+    let dy = ext.p1[1] - ext.p0[1];
+    let len = dx.hypot(dy);
+    let z_span = ext.z_max - ext.z_min;
+    if !(PLANE_MIN_LEN_M..=20.0).contains(&len)
+        || !(PLANE_MIN_ZSPAN_M..=MAX_PLANE_ZSPAN_M).contains(&z_span)
+    {
+        return None;
+    }
+    let tx = dx / len;
+    let ty = dy / len;
+    let nx = ty;
+    let ny = -tx;
+    let d = nx * ext.p0[0] + ny * ext.p0[1];
+    let s0 = -ny * ext.p0[0] + nx * ext.p0[1];
+    let s1 = -ny * ext.p1[0] + nx * ext.p1[1];
+    Some(
+        GlassPlane {
+            nx,
+            ny,
+            d,
+            s_min: s0.min(s1),
+            s_max: s0.max(s1),
+            z_min: ext.z_min,
+            z_max: ext.z_max,
+            support: PLANE_MIN_PTS,
+            external_confirmed: true,
+        }
+        .canon(),
+    )
+}
+
+/// Discovers multi-frame vertical glass/mirror planes and/or fuses externally confirmed
+/// online RGB-D glass planes, restores glass-surface points, removes behind-plane mirror
+/// ghosts, and optionally synthesizes a dense obstacle curtain across confirmed planes.
+#[allow(clippy::too_many_arguments)]
+pub fn mark_vertical_glass_with_external(
+    poses: &[LtMapDufoPose],
+    sensor_origin: [f32; 3],
+    frame_spans: &[(usize, usize)],
+    source: &[LtMapDufoPointXyzi],
+    mask: &mut [u8],
+    num_threads: usize,
+    discover_lidar_planes: bool,
+    fill_barrier: bool,
+    external_planes: &[ExternalGlassPlane],
+) -> (VerticalGlassStats, Vec<LtMapPointXyz>) {
     let mut stats = VerticalGlassStats {
         frames: poses.len(),
         ..VerticalGlassStats::default()
@@ -328,7 +409,7 @@ pub fn mark_vertical_glass_with_barrier(
         stats.skip_reason = "invalid_sensor_origin".into();
         return (stats, barrier_pts);
     }
-    if poses.len() < PLANE_MIN_FRAMES {
+    if poses.is_empty() || (poses.len() < PLANE_MIN_FRAMES && external_planes.is_empty()) {
         stats.skip_reason = "insufficient_frames".into();
         return (stats, barrier_pts);
     }
@@ -361,35 +442,44 @@ pub fn mark_vertical_glass_with_barrier(
     let workers = resolve_threads(num_threads, poses.len());
     let chunks = partition_frames(frame_spans, workers);
 
-    // Stage 1A: collect per-frame halo ranges, local floor-relative z_lo, and Fresnel
-    // candidates (including specular peaks temporarily masked by DUFO oblique ray-through).
-    let (frame_halos, frame_z_los, spec_pts) =
-        scan_spec_frames(&sensors, frame_spans, source, mask, &chunks);
-    if spec_pts.len() < SEED_MIN_PTS {
-        stats.evaluated = true;
-        return (stats, barrier_pts);
+    let mut planes: Vec<GlassPlane> = Vec::new();
+    if discover_lidar_planes && poses.len() >= PLANE_MIN_FRAMES {
+        // Stage 1A: collect per-frame halo ranges, local floor-relative z_lo, and Fresnel
+        // candidates (including specular peaks temporarily masked by DUFO oblique ray-through).
+        let (frame_halos, frame_z_los, spec_pts) =
+            scan_spec_frames(&sensors, frame_spans, source, mask, &chunks);
+        if spec_pts.len() >= SEED_MIN_PTS {
+            // Stage 1B: voxel-downsample dense candidate sets before Fresnel-gated 2D Radon proposal.
+            let ds_specs = downsample_specs(&spec_pts);
+            let seed_planes = discover_planes(&ds_specs);
+            if !seed_planes.is_empty() {
+                // Stage 1C: refine planes with halo-backed coplanar torso points, check 3D
+                // verticality, split distant facade segments, and merge duplicates.
+                planes = refine_and_merge(
+                    &seed_planes,
+                    &sensors,
+                    &frame_halos,
+                    &frame_z_los,
+                    frame_spans,
+                    source,
+                    mask,
+                    &chunks,
+                );
+            }
+        }
     }
 
-    // Stage 1B: voxel-downsample dense candidate sets before Fresnel-gated 2D Radon proposal.
-    let ds_specs = downsample_specs(&spec_pts);
-    let seed_planes = discover_planes(&ds_specs);
-    if seed_planes.is_empty() {
-        stats.evaluated = true;
-        return (stats, barrier_pts);
+    let mut added_external = false;
+    for ext in external_planes {
+        if let Some(gp) = external_to_glass_plane(ext) {
+            planes.push(gp);
+            added_external = true;
+        }
+    }
+    if added_external && planes.len() > 1 {
+        planes = merge_planes(planes);
     }
 
-    // Stage 1C: refine planes with halo-backed coplanar torso points, check 3D
-    // verticality, split distant facade segments, and merge duplicates.
-    let planes = refine_and_merge(
-        &seed_planes,
-        &sensors,
-        &frame_halos,
-        &frame_z_los,
-        frame_spans,
-        source,
-        mask,
-        &chunks,
-    );
     stats.planes_found = planes.len();
     if planes.is_empty() {
         stats.evaluated = true;
@@ -436,48 +526,45 @@ pub fn mark_vertical_glass_with_barrier(
         }
     }
     stats.candidates = unique_cands.len() as u64;
-    if !any_cand {
-        stats.evaluated = true;
-        return (stats, barrier_pts);
-    }
-    for k in 0..3 {
-        bbox_min[k] -= VOXEL_M;
-        bbox_max[k] += VOXEL_M;
-    }
-
-    // Stage 2B: mark candidate voxels directly observed without crossing P.
-    mark_direct_views(
-        &planes,
-        &sensors,
-        frame_spans,
-        source,
-        mask_ref,
-        &chunks,
-        bbox_min,
-        bbox_max,
-        &mut cand_maps,
-    );
-
-    // Stage 2C: mirror-symmetry matching and 0.15 m 6-connected components.
-    let mut removed = 0u64;
-    for (plane, cmap) in planes.iter().zip(cand_maps.iter()) {
-        if cmap.is_empty() {
-            continue;
+    if any_cand {
+        for k in 0..3 {
+            bbox_min[k] -= VOXEL_M;
+            bbox_max[k] += VOXEL_M;
         }
-        let to_remove = classify_plane_ghosts(plane, &planes, cmap, &kept_voxels);
-        for idx in to_remove {
-            if mask[idx] == 0 {
-                mask[idx] = 1;
-                removed += 1;
+
+        // Stage 2B: mark candidate voxels directly observed without crossing P.
+        mark_direct_views(
+            &planes,
+            &sensors,
+            frame_spans,
+            source,
+            mask_ref,
+            &chunks,
+            bbox_min,
+            bbox_max,
+            &mut cand_maps,
+        );
+
+        // Stage 2C: mirror-symmetry matching and 0.15 m 6-connected components.
+        let mut removed = 0u64;
+        for (plane, cmap) in planes.iter().zip(cand_maps.iter()) {
+            if cmap.is_empty() {
+                continue;
+            }
+            let to_remove = classify_plane_ghosts(plane, &planes, cmap, &kept_voxels);
+            for idx in to_remove {
+                if mask[idx] == 0 {
+                    mask[idx] = 1;
+                    removed += 1;
+                }
             }
         }
+        stats.removed = removed;
     }
-    stats.removed = removed;
 
     // Optional Stage 2D: synthesize a 0.08 m obstacle curtain on confirmed glass
-    // columns that have local plane support + ray-through evidence and were never
-    // traversed by the robot trajectory (per-plane local floor Z, multi-floor safe).
-    if fill_barrier {
+    // columns (also handles sky-facing external RGB-D glass planes with zero behind-hits).
+    if fill_barrier && (any_cand || planes.iter().any(|p| p.external_confirmed)) {
         barrier_pts = synthesize_glass_barriers(
             &planes,
             &cross_meta,
@@ -984,6 +1071,7 @@ fn discover_planes(specs: &[SpecPt]) -> Vec<GlassPlane> {
             z_min: 0.0,
             z_max: 0.0,
             support: inliers.len(),
+            external_confirmed: false,
         }
         .canon();
         for seg in split_segments(&inliers, specs, &raw, SEED_MIN_PTS) {
@@ -1097,6 +1185,7 @@ fn split_segments(
                         z_min,
                         z_max,
                         support: seg.len(),
+                        external_confirmed: plane.external_confirmed,
                     }
                     .canon(),
                 );
@@ -1310,6 +1399,7 @@ fn refine_and_merge(
             z_min: 0.0,
             z_max: 0.0,
             support: inliers.len(),
+            external_confirmed: false,
         }
         .canon();
         for seg in split_segments(&inliers, pts, &refined, PLANE_MIN_PTS) {
@@ -1500,6 +1590,7 @@ fn merge_planes(mut planes: Vec<GlassPlane>) -> Vec<GlassPlane> {
                                 z_min: a.z_min.min(b.z_min),
                                 z_max: a.z_max.max(b.z_max),
                                 support: a.support + b.support,
+                                external_confirmed: a.external_confirmed || b.external_confirmed,
                             };
                             let mut s_lo = f64::INFINITY;
                             let mut s_hi = f64::NEG_INFINITY;
@@ -1936,7 +2027,8 @@ fn synthesize_glass_barriers(
 
     let mut specs: Vec<PlaneSpec> = Vec::with_capacity(planes.len());
     for (pl, meta) in planes.iter().zip(cross_meta.iter()) {
-        if meta.hit_cols.is_empty() || meta.sensor_zs.is_empty() || pl.s_max <= pl.s_min {
+        let missing_ray = meta.hit_cols.is_empty() || meta.sensor_zs.is_empty();
+        if (missing_ray && !pl.external_confirmed) || pl.s_max <= pl.s_min {
             specs.push(PlaneSpec {
                 active: false,
                 n_s: 0,
@@ -1947,11 +2039,17 @@ fn synthesize_glass_barriers(
             });
             continue;
         }
-        let mut zs = meta.sensor_zs.clone();
-        zs.sort_by(|a, b| a.total_cmp(b));
-        let local_sz = zs[zs.len() / 2];
-        let z_lo = pl.z_min.min(local_sz - 0.35).max(local_sz - 0.55);
-        let z_hi = pl.z_max.max(local_sz + 0.65).min(local_sz + Z_ABOVE_M);
+        let (z_lo, z_hi) = if !meta.sensor_zs.is_empty() {
+            let mut zs = meta.sensor_zs.clone();
+            zs.sort_by(|a, b| a.total_cmp(b));
+            let local_sz = zs[zs.len() / 2];
+            (
+                pl.z_min.min(local_sz - 0.35).max(local_sz - 0.55),
+                pl.z_max.max(local_sz + 0.65).min(local_sz + Z_ABOVE_M),
+            )
+        } else {
+            (pl.z_min, pl.z_max)
+        };
         if z_hi <= z_lo {
             specs.push(PlaneSpec {
                 active: false,
@@ -2008,7 +2106,7 @@ fn synthesize_glass_barriers(
             n_s,
             z_lo,
             z_hi,
-            support_cols: vec![false; n_s + 1],
+            support_cols: vec![pl.external_confirmed; n_s + 1],
             traj_blocked,
         });
     }
@@ -2058,8 +2156,9 @@ fn synthesize_glass_barriers(
             }
             let s = (pl.s_min + is as f64 * BARRIER_STEP_M).min(pl.s_max);
             let q_col = (s / BARRIER_STEP_M).round() as i32;
-            let has_ray = (-RAY_RADIUS_COLS..=RAY_RADIUS_COLS)
-                .any(|off| meta.hit_cols.contains(&(q_col + off)));
+            let has_ray = pl.external_confirmed
+                || (-RAY_RADIUS_COLS..=RAY_RADIUS_COLS)
+                    .any(|off| meta.hit_cols.contains(&(q_col + off)));
             if !has_ray {
                 continue;
             }
@@ -2654,5 +2753,87 @@ mod tests {
             "adjacent opaque bright wall must not suppress glass prominence peak"
         );
         assert!(!barrier.is_empty());
+    }
+
+    // Test J: external RGB-D confirmed glass plane fuses into SaveMap even with zero
+    // LiDAR Fresnel peaks (e.g. oblique frameless glass), cleans mirror ghosts behind it,
+    // synthesizes its 0.08 m barrier curtain, and still carves out robot-traversed doorways.
+    #[test]
+    fn external_rgbd_plane_fuses_and_respects_trajectory() {
+        // Robot walks along x = 0.0..1.0 near y = -0.8..0.8, and crosses x = 3.0 at y = 1.6.
+        let origins = [
+            [0.5, -0.5, 0.5],
+            [0.5, 0.0, 0.5],
+            [0.5, 0.5, 0.5],
+            [2.2, 1.6, 0.5],
+            [3.8, 1.6, 0.5],
+        ];
+        let glass_x = 3.0;
+        let (poses, spans, source, _tags) = build_bundle(&origins, |_i, o, pts, tg| {
+            // Pure diffuse low-intensity scene (ZERO Fresnel peaks >= 140).
+            push_wall_x(pts, 1.0, -1.0, 1.0, 0.2, 1.2, 0.16, 40.0);
+            // Mirror ghost of the x = 1.0 wall only appears when viewed from sensor side (x < 3.0).
+            if o[0] < glass_x {
+                push_wall_x(pts, 5.0, -1.0, 1.0, 0.2, 1.2, 0.16, 40.0);
+            }
+            tg.resize(pts.len(), 1);
+        });
+        let ext = [ExternalGlassPlane {
+            p0: [glass_x, -1.2],
+            p1: [glass_x, 2.2],
+            z_min: 0.15,
+            z_max: 1.40,
+        }];
+        let mut mask = vec![0u8; source.len()];
+        let (stats, barrier) = mark_vertical_glass_with_external(
+            &poses,
+            [0.0; 3],
+            &spans,
+            &source,
+            &mut mask,
+            2,
+            false,
+            true,
+            &ext,
+        );
+        assert!(stats.evaluated);
+        assert_eq!(stats.planes_found, 1);
+        assert!(stats.removed > 0, "mirror ghosts behind external RGB-D plane must be pruned");
+        assert!(!barrier.is_empty(), "external RGB-D plane must synthesize barrier curtain");
+        assert!(
+            barrier.iter().all(|p| (p.x as f64 - glass_x).abs() < 0.03),
+            "barrier points must lie on the external plane"
+        );
+        assert!(
+            barrier.iter().all(|p| (p.y as f64 - 1.6).abs() > 0.55),
+            "trajectory crossing doorway at y=1.6 must remain open"
+        );
+
+        // Also verify sky-facing external glass (0 behind-plane LiDAR hits) still persists barrier.
+        let sky_origins = [[0.0, 0.0, 0.5], [0.0, 0.3, 0.5]];
+        let (sky_poses, sky_spans, sky_src, _) = build_bundle(&sky_origins, |_i, _o, pts, tg| {
+            push_wall_x(pts, -2.0, -1.5, 1.5, 0.2, 1.2, 0.20, 40.0);
+            tg.resize(pts.len(), 1);
+        });
+        let mut sky_mask = vec![0u8; sky_src.len()];
+        let (sky_stats, sky_bar) = mark_vertical_glass_with_external(
+            &sky_poses,
+            [0.0; 3],
+            &sky_spans,
+            &sky_src,
+            &mut sky_mask,
+            1,
+            false,
+            true,
+            &[ExternalGlassPlane {
+                p0: [3.0, -1.0],
+                p1: [3.0, 1.0],
+                z_min: 0.20,
+                z_max: 1.50,
+            }],
+        );
+        assert!(sky_stats.evaluated);
+        assert_eq!(sky_stats.planes_found, 1);
+        assert!(!sky_bar.is_empty(), "sky-facing RGB-D glass must still synthesize barrier");
     }
 }

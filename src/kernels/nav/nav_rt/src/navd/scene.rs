@@ -3033,6 +3033,7 @@ struct LiveSceneSnapshot {
     glass_sources: (usize, usize, usize),
     glass_rev: u64,
     glass_confirmed_segments: Vec<([f64; 2], [f64; 2], f64)>,
+    glass_confirmed_planes: Vec<([f64; 2], [f64; 2], f64, f64)>,
     predictions: Vec<LtScanPrediction>,
     last_prediction_mono_s: f64,
     inflated_bits: Arc<Vec<u8>>,
@@ -3075,6 +3076,7 @@ pub struct AsyncObstacleScene {
     glass_sources: (usize, usize, usize),
     glass_rev: u64,
     glass_confirmed_segments: Vec<([f64; 2], [f64; 2], f64)>,
+    glass_confirmed_planes: Vec<([f64; 2], [f64; 2], f64, f64)>,
     live_obstacle_cols: Vec<[f64; 4]>,
     pending_clear_cols: Vec<ObservedClearColumn>,
     debug_points: Vec<[f32; 4]>,
@@ -3316,6 +3318,7 @@ fn run_scene_worker(
                 glass_confirmed_segments: worker_scene.glass.confirmed_blocking_spans(
                     (worker_scene.support_height_m + worker_scene.grid.clearance_above_m).max(0.55),
                 ),
+                glass_confirmed_planes: worker_scene.glass.confirmed_plane_specs(),
                 predictions: worker_scene.grid.predictions.clone(),
                 last_prediction_mono_s: worker_scene.grid.last_prediction_mono_s,
                 inflated_bits: Arc::new(inf),
@@ -3466,6 +3469,7 @@ impl AsyncObstacleScene {
             glass_sources: (0, 0, 0),
             glass_rev: 0,
             glass_confirmed_segments: Vec::new(),
+            glass_confirmed_planes: Vec::new(),
             live_obstacle_cols: Vec::new(),
             pending_clear_cols: Vec::new(),
             debug_points: Vec::new(),
@@ -3516,6 +3520,7 @@ impl AsyncObstacleScene {
         self.glass_sources = (0, 0, 0);
         self.glass_rev = 0;
         self.glass_confirmed_segments.clear();
+        self.glass_confirmed_planes.clear();
         self.meta.occupied_cells = 0;
         self.snapshot_gen = self.snapshot_gen.wrapping_add(1).max(1);
         self.last_snap_geom_gen = u64::MAX;
@@ -3780,6 +3785,7 @@ impl AsyncObstacleScene {
         self.glass_sources = snap.glass_sources;
         self.glass_rev = snap.glass_rev;
         self.glass_confirmed_segments = snap.glass_confirmed_segments;
+        self.glass_confirmed_planes = snap.glass_confirmed_planes;
         self.grid.predictions = snap.predictions;
         self.grid.last_prediction_mono_s = snap.last_prediction_mono_s;
         self.live_obstacle_cols.clear();
@@ -3860,6 +3866,10 @@ impl AsyncObstacleScene {
 
     pub fn glass_confirmed_segments(&self) -> &[([f64; 2], [f64; 2], f64)] {
         &self.glass_confirmed_segments
+    }
+
+    pub fn glass_confirmed_planes(&self) -> &[([f64; 2], [f64; 2], f64, f64)] {
+        &self.glass_confirmed_planes
     }
 
     pub fn predicted_volume_count(&self) -> usize {

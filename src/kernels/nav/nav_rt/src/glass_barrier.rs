@@ -331,6 +331,16 @@ impl GlassBarrierTracker {
             .collect()
     }
 
+    /// Return confirmed vertical glass plane bounds `(p0, p1, z_min, z_max)` in world
+    /// `map` frame for persistence into offline `SaveMap`.
+    pub fn confirmed_plane_specs(&self) -> Vec<([f64; 2], [f64; 2], f64, f64)> {
+        self.segments
+            .iter()
+            .filter(|s| s.confirmed())
+            .map(|s| (s.p0, s.p1, s.z_min, s.z_max))
+            .collect()
+    }
+
     /// Return true when `(x, y, z)` lies within `margin_m` of a confirmed glass
     /// segment on the same floor band.
     pub fn overlaps_confirmed_xy(&self, x: f64, y: f64, z: f64, margin_m: f64) -> bool {
