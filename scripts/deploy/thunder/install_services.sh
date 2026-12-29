@@ -87,6 +87,47 @@ prepare_shared_runtime_environment() {
     sudo cp "${SCRIPT_DIR}/lingtu-runtime.conf" "${tmpfiles_dir}/lingtu.conf"
     sudo chmod 0644 "${tmpfiles_dir}/lingtu.conf"
     sudo systemd-tmpfiles --create "${tmpfiles_dir}/lingtu.conf"
+
+    provision_host_defaults
+}
+
+run_priv() {
+    if [ "${LINGTU_SKIP_SUDO:-0}" != "1" ] && [ "$(id -u)" -ne 0 ]; then
+        sudo "$@"
+    else
+        "$@"
+    fi
+}
+
+provision_host_defaults() {
+    local etc_dir="${LINGTU_ETC_DIR:-/etc/lingtu}"
+    local nm_dnsmasq_dir="${LINGTU_NM_DNSMASQ_DIR:-/etc/NetworkManager/dnsmasq-shared.d}"
+    local video_env="${etc_dir}/video.env"
+
+    run_priv mkdir -p "${etc_dir}"
+    if getent group lingtu >/dev/null 2>&1; then
+        run_priv chgrp lingtu "${etc_dir}" || true
+    fi
+    run_priv chmod 0755 "${etc_dir}"
+
+    # Create default video.env only when absent so legacy boot scripts do not stop lt-video.service
+    # while preserving any per-robot encoder tuning.
+    if [ ! -f "${video_env}" ]; then
+        printf '# Enable pure-Rust WebRTC camera preview (x264 / HW encoder + str0m WHEP) on boot.\nLINGTU_VIDEO_ENCODER=auto\n' \
+            | run_priv tee "${video_env}" >/dev/null
+        if getent group lingtu >/dev/null 2>&1; then
+            run_priv chgrp lingtu "${video_env}" || true
+        fi
+        run_priv chmod 0644 "${video_env}"
+    fi
+
+    # Keep robot Wi-Fi hotspot from hijacking client phones' default route/DNS.
+    if [ -f "${SCRIPT_DIR}/doso-no-gateway.conf" ] \
+        && { [ -n "${LINGTU_NM_DNSMASQ_DIR:-}" ] || [ -d /etc/NetworkManager ]; }; then
+        run_priv mkdir -p "${nm_dnsmasq_dir}"
+        run_priv cp "${SCRIPT_DIR}/doso-no-gateway.conf" "${nm_dnsmasq_dir}/doso-no-gateway.conf"
+        run_priv chmod 0644 "${nm_dnsmasq_dir}/doso-no-gateway.conf"
+    fi
 }
 
 install_stack_target() {

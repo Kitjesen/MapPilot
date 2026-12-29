@@ -31,6 +31,11 @@ fi
 
 mkdir -p "${OUT_DIR}"
 if ! lingtu_cargo_can_skip "${TARGET_DIR}" "${PROFILE_DIR}"; then
+  if [[ "$(uname -s)" == "Linux" ]] && [[ "${LINGTU_SKIP_X264_CHECK:-0}" != "1" ]]; then
+    if ! command -v pkg-config >/dev/null 2>&1 || ! pkg-config --exists x264 2>/dev/null; then
+      echo "WARNING: libx264-dev not detected via pkg-config; install with 'sudo apt-get install -y libx264-dev' if building CPU x264 WebRTC encoding." >&2
+    fi
+  fi
   (
     cd "${ROOT}"
     CARGO_TARGET_DIR="${TARGET_DIR}" \

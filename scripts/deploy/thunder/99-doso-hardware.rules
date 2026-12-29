@@ -1,0 +1,19 @@
+# Canonical Thunder udev rules: onboard IMU, Yunzhuo RC receiver, WTRTK-982 (UM982) RTK,
+# and USB runtime autosuspend disable.
+#
+# Both Yunzhuo and WTRTK-982 use serial-less CH340 (1a86:7523) adapters, so they are
+# pinned by USB hub port path (KERNELS=="*-1.3.x"). If a robot uses different physical
+# hub ports, inspect with: ls -la /dev/serial/by-path/
+
+# Onboard HI05R3-MI1-000 IMU on UART5_M1
+KERNEL=="ttyS5", SYMLINK+="imu", GROUP="dialout", MODE="0666"
+
+# Hub port 3-1.3.2 -> Yunzhuo RC receiver
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", KERNELS=="*-1.3.2", SYMLINK+="yunzhuo", MODE="0660", GROUP="dialout"
+
+# Hub port 3-1.3.4 / 3-1.3.1 -> WTRTK-982 (UM982) dual-antenna RTK module
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", KERNELS=="*-1.3.4", SYMLINK+="rtk", MODE="0666", GROUP="dialout"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", KERNELS=="*-1.3.1", SYMLINK+="rtk", MODE="0666", GROUP="dialout"
+
+# Prevent USB runtime autosuspend for cameras, RTK receivers, and USB-Ethernet hubs
+ACTION=="add|change", SUBSYSTEM=="usb", ATTR{power/control}="on"

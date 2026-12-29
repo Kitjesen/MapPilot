@@ -1,0 +1,7 @@
+# LingTu fleet host inventory (one host or user@host per line; copy to a local gitignored file).
+# Usage:
+#   bash scripts/deploy/fleet_provision.sh --hosts-file fleet.txt              # read-only audit
+#   bash scripts/deploy/fleet_provision.sh --hosts-file fleet.txt --apply      # batch provision
+#
+# 192.168.0.46   # thunder4
+# 192.168.0.47   # thunder5
