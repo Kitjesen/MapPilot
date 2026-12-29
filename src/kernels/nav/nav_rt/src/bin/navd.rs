@@ -763,6 +763,7 @@ struct NavdRuntime {
     static_terrain: Option<Arc<TerrainSemanticsGrid>>,
     static_terrain_map_path: String,
     map_no_go_key: (String, i64, String),
+    map_glass_walls: usize,
     live_terrain: Option<Arc<TerrainSemanticsGrid>>,
     live_terrain_gen: u64,
     combined_terrain: Arc<CombinedTerrainSemantics>,
@@ -976,6 +977,7 @@ impl NavdRuntime {
             static_terrain: None,
             static_terrain_map_path: String::new(),
             map_no_go_key: (String::new(), 0, String::new()),
+            map_glass_walls: 0,
             live_terrain: None,
             live_terrain_gen: 0,
             combined_terrain: Arc::new(CombinedTerrainSemantics::default()),
@@ -1029,6 +1031,7 @@ impl NavdRuntime {
         if self.map_path.is_empty() {
             self.geofence.set_map_no_go_zones(Vec::new());
             self.scene.set_map_glass_doors(Vec::new());
+            self.map_glass_walls = 0;
             self.map_no_go_key = key;
             return;
         }
@@ -1050,6 +1053,7 @@ impl NavdRuntime {
             }
         };
         let mut map_doors = Vec::new();
+        let mut map_glass_walls = 0usize;
         if let Some(glass_path) = Path::new(&self.map_path)
             .parent()
             .map(|p| p.join(lingtu_map_core_rs::glass_barriers::GLASS_BARRIERS_FILENAME))
@@ -1066,6 +1070,7 @@ impl NavdRuntime {
                                         max,
                                         polygon,
                                     });
+                                    map_glass_walls += 1;
                                 }
                             }
                             lingtu_map_core_rs::glass_barriers::GlassBarrierKind::Door => {
@@ -1085,6 +1090,7 @@ impl NavdRuntime {
         }
         self.geofence.set_map_no_go_zones(zones);
         self.scene.set_map_glass_doors(map_doors);
+        self.map_glass_walls = map_glass_walls;
         self.map_no_go_key = key;
     }
 
@@ -3345,6 +3351,10 @@ impl NavdRuntime {
                 "obs_rx": self.counters.glass_obs_rx,
                 "depth_enabled": self.cfg.glass_depth_enabled,
                 "spec_intensity_min": self.cfg.glass_spec_intensity_min,
+                "map_walls": self.map_glass_walls,
+                "map_doors": self.scene.glass_map_door_stats().0,
+                "open_doors": self.scene.glass_map_door_stats().1,
+                "nearest_door_m": self.scene.nearest_glass_door_m(),
                 "sources": {
                     "specular": glass_spec,
                     "camera": glass_cam,
@@ -4132,12 +4142,13 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
             if !planes.is_empty() && glass_planes_pub.has_matching_subscribers() {
                 let items: Vec<serde_json::Value> = planes
                     .iter()
-                    .map(|&(p0, p1, z_min, z_max)| {
+                    .map(|&(p0, p1, z_min, z_max, is_door)| {
                         serde_json::json!({
                             "p0": p0,
                             "p1": p1,
                             "z_min": z_min,
                             "z_max": z_max,
+                            "kind": if is_door { "door" } else { "wall" },
                         })
                     })
                     .collect();

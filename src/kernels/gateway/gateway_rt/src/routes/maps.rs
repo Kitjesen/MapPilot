@@ -3125,6 +3125,7 @@ fn mapd_error_status(reply: &Value) -> StatusCode {
         | "stair_not_found"
         | "region_not_found"
         | "no_go_not_found"
+        | "barrier_not_found"
         | "artifact_not_found"
         | "missing_artifact" => StatusCode::NOT_FOUND,
         "content_epoch_conflict"
@@ -4904,6 +4905,206 @@ async fn delete_map_no_go_inner(
             "expected_content_epoch": expected_epoch.unwrap_or(0),
         }),
         "delete_no_go_region",
+    )
+    .await
+}
+
+fn translate_glass_set_command(map_name: &str, body: &Value) -> Result<Value, HttpErr> {
+    let Some(root) = body.as_object() else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "glass barrier payload must be a JSON object".into(),
+        ));
+    };
+    let expected = root
+        .get("expected_content_epoch")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let item = root
+        .get("barrier")
+        .and_then(Value::as_object)
+        .unwrap_or(root);
+    let Some(barrier_id) = item
+        .get("id")
+        .or_else(|| item.get("barrier_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_request",
+            "barrier.id is required".into(),
+        ));
+    };
+    let kind = item
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("wall");
+    let source = item
+        .get("source")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("manual");
+    let parse_pt2 = |key: &str| -> Result<[f64; 2], HttpErr> {
+        let arr = item
+            .get(key)
+            .and_then(Value::as_array)
+            .filter(|a| a.len() >= 2)
+            .ok_or_else(|| {
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_request",
+                    format!("barrier.{key} must be [x, y]"),
+                )
+            })?;
+        let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64()) else {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_request",
+                format!("barrier.{key} coordinates must be numbers"),
+            ));
+        };
+        Ok([x, y])
+    };
+    let p0 = parse_pt2("p0")?;
+    let p1 = parse_pt2("p1")?;
+    let (Some(z_min), Some(z_max)) = (
+        item.get("z_min").and_then(Value::as_f64),
+        item.get("z_max").and_then(Value::as_f64),
+    ) else {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_request",
+            "barrier.z_min and barrier.z_max are required".into(),
+        ));
+    };
+    Ok(json!({
+        "action": "set_glass_barrier",
+        "map_id": map_name,
+        "expected_content_epoch": expected,
+        "barrier_id": barrier_id,
+        "kind": kind,
+        "p0": p0,
+        "p1": p1,
+        "z_min": z_min,
+        "z_max": z_max,
+        "source": source,
+    }))
+}
+
+pub async fn get_map_glass(
+    State(state): State<Arc<GatewayState>>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    let map_name = name.trim().to_owned();
+    if let Err(resp) = map_dir_checked(&state, &map_name) {
+        return resp;
+    }
+    forward_mapd_query(
+        &state,
+        json!({"action": "get_glass_barriers", "map_id": map_name}),
+        "get_glass_barriers",
+    )
+    .await
+}
+
+pub async fn put_map_glass(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(name): AxumPath<String>,
+    JsonBody(body): JsonBody<Value>,
+) -> Response {
+    let caller = caller_client_id(body.get("client_id").and_then(Value::as_str), &headers);
+    if let Err(resp) = state.check_control_lease(caller) {
+        return resp;
+    }
+    let map_name = name.trim().to_owned();
+    if let Err(resp) = map_dir_checked(&state, &map_name) {
+        return resp;
+    }
+    let cmd = match translate_glass_set_command(&map_name, &body) {
+        Ok(c) => c,
+        Err((st, code, msg)) => return error_response(st, code, msg),
+    };
+    forward_no_go_mutation(&state, &map_name, cmd, "set_glass_barrier").await
+}
+
+pub async fn delete_map_glass(
+    State(state): State<Arc<GatewayState>>,
+    AxumPath(name): AxumPath<String>,
+    req: Request,
+) -> Response {
+    if let Err(resp) = state.check_control_lease(header_client_id(req.headers())) {
+        return resp;
+    }
+    let q = parse_query_map(req.uri());
+    let barrier_id = q.get("barrier_id").or_else(|| q.get("id")).cloned();
+    delete_map_glass_inner(
+        state,
+        name,
+        barrier_id,
+        q.get("expected_content_epoch")
+            .and_then(|s| s.parse::<u64>().ok()),
+    )
+    .await
+}
+
+pub async fn delete_map_glass_by_id(
+    State(state): State<Arc<GatewayState>>,
+    AxumPath((name, barrier_id)): AxumPath<(String, String)>,
+    req: Request,
+) -> Response {
+    if let Err(resp) = state.check_control_lease(header_client_id(req.headers())) {
+        return resp;
+    }
+    let q = parse_query_map(req.uri());
+    delete_map_glass_inner(
+        state,
+        name,
+        Some(barrier_id),
+        q.get("expected_content_epoch")
+            .and_then(|s| s.parse::<u64>().ok()),
+    )
+    .await
+}
+
+async fn delete_map_glass_inner(
+    state: Arc<GatewayState>,
+    name: String,
+    barrier_id: Option<String>,
+    expected_epoch: Option<u64>,
+) -> Response {
+    let map_name = name.trim().to_owned();
+    if let Err(resp) = map_dir_checked(&state, &map_name) {
+        return resp;
+    }
+    let Some(bid) = barrier_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+    else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_barrier_id",
+            "barrier_id is required to delete a glass barrier",
+        );
+    };
+    forward_no_go_mutation(
+        &state,
+        &map_name,
+        json!({
+            "action": "delete_glass_barrier",
+            "map_id": map_name,
+            "barrier_id": bid,
+            "expected_content_epoch": expected_epoch.unwrap_or(0),
+        }),
+        "delete_glass_barrier",
     )
     .await
 }

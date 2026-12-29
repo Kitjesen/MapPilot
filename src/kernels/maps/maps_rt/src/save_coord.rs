@@ -240,6 +240,7 @@ impl SessionGlassPlanes {
             existing.p1 = [base[0] + hi * etx, base[1] + hi * ety];
             existing.z_min = existing.z_min.min(cand.z_min);
             existing.z_max = existing.z_max.max(cand.z_max);
+            existing.is_door |= cand.is_door;
             return false;
         }
         if self.planes.len() >= MAX_SESSION_GLASS_PLANES {
@@ -279,11 +280,17 @@ pub fn parse_glass_planes_json(bytes: &[u8]) -> Vec<ExternalGlassPlane> {
             continue;
         };
         if [x0, y0, x1, y1, z_min, z_max].iter().all(|v| v.is_finite()) && z_max > z_min {
+            let is_door = item
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(|k| k.trim().to_ascii_lowercase())
+                .is_some_and(|k| matches!(k.as_str(), "door" | "glass_door" | "sliding_glass_door"));
             out.push(ExternalGlassPlane {
                 p0: [x0, y0],
                 p1: [x1, y1],
                 z_min,
                 z_max,
+                is_door,
             });
         }
     }
@@ -2669,7 +2676,11 @@ where
         for (idx, ext) in external_glass_planes.iter().enumerate() {
             discovered_glass_barriers.push(GlassBarrierRecord {
                 id: format!("glass_{idx}"),
-                kind: GlassBarrierKind::Wall,
+                kind: if ext.is_door {
+                    GlassBarrierKind::Door
+                } else {
+                    GlassBarrierKind::Wall
+                },
                 p0: ext.p0,
                 p1: ext.p1,
                 z_min: ext.z_min,
@@ -6111,12 +6122,22 @@ mod tests {
             clone_from_dir: None,
             cancel: Arc::new(AtomicBool::new(false)),
             terrain_semantics: None,
-            external_glass_planes: vec![ExternalGlassPlane {
-                p0: [2.0, -1.0],
-                p1: [2.0, 1.5],
-                z_min: 0.15,
-                z_max: 1.45,
-            }],
+            external_glass_planes: vec![
+                ExternalGlassPlane {
+                    p0: [2.0, -1.0],
+                    p1: [2.0, 1.5],
+                    z_min: 0.15,
+                    z_max: 1.45,
+                    is_door: false,
+                },
+                ExternalGlassPlane {
+                    p0: [3.5, -0.5],
+                    p1: [3.5, 0.5],
+                    z_min: 0.15,
+                    z_max: 1.60,
+                    is_door: true,
+                },
+            ],
         };
         let summary = run_commit_work(&work).expect("commit with glass planes");
         assert!(summary.point_count >= 3);
@@ -6127,8 +6148,9 @@ mod tests {
         let loaded = lingtu_map_core_rs::glass_barriers::read_glass_barriers_file(&glass_path, "map")
             .expect("read glass.json")
             .expect("glass.json exists");
-        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded.len(), 2);
         assert_eq!(loaded[0].kind, GlassBarrierKind::Wall);
+        assert_eq!(loaded[1].kind, GlassBarrierKind::Door);
         assert_eq!(loaded[0].source, "rgbd");
         let _ = fs::remove_dir_all(&tmp);
     }

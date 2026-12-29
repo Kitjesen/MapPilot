@@ -36,6 +36,53 @@ def test_no_go_transport_keeps_policy_separate_from_occupancy():
     ]
 
 
+def test_glass_barrier_transport_forwards_wall_door_crud():
+    from gateway.maps.transport import mapd_request
+
+    client = RecordingMapClient()
+    gw = SimpleNamespace(_map_client=client)
+    mapd_request(gw, {"action": "get_glass_barriers", "map_id": "office"})
+    mapd_request(gw, {
+        "action": "set_glass_barrier",
+        "map_id": "office",
+        "expected_content_epoch": 7,
+        "barrier": {
+            "id": "front_door",
+            "kind": "door",
+            "p0": [1.5, -0.5],
+            "p1": [1.5, 0.5],
+            "z_min": 0.15,
+            "z_max": 1.6,
+            "source": "manual",
+        },
+    })
+    mapd_request(gw, {
+        "action": "delete_glass_barrier",
+        "map_id": "office",
+        "expected_content_epoch": 8,
+        "barrier_id": "front_door",
+    })
+    assert client.calls == [
+        ("get_glass_barriers", {"map_id": "office"}),
+        ("set_glass_barrier", {
+            "map_id": "office",
+            "expected_content_epoch": 7,
+            "barrier_id": "front_door",
+            "kind": "door",
+            "p0": [1.5, -0.5],
+            "p1": [1.5, 0.5],
+            "z_min": 0.15,
+            "z_max": 1.6,
+            "source": "manual",
+        }),
+        ("delete_glass_barrier", {
+            "map_id": "office",
+            "expected_content_epoch": 8,
+            "barrier_id": "front_door",
+        }),
+    ]
+
+
 @pytest.mark.parametrize("auto_process", [True, False])
 def test_save_forwards_processing_choice(auto_process):
     from gateway.maps.transport import mapd_request

@@ -298,6 +298,16 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             "/api/v1/maps/{name}/no_go/{region_id}",
             delete(maps::delete_map_no_go_by_id),
         )
+        .route(
+            "/api/v1/maps/{name}/glass",
+            get(maps::get_map_glass)
+                .put(maps::put_map_glass)
+                .delete(maps::delete_map_glass),
+        )
+        .route(
+            "/api/v1/maps/{name}/glass/{barrier_id}",
+            delete(maps::delete_map_glass_by_id),
+        )
         .route("/api/v1/maps/{name}/stairs", get(maps::get_map_stairs))
         .route(
             "/api/v1/maps/{name}/stairs/{stair_id}",

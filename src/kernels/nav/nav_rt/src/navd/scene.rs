@@ -3038,7 +3038,9 @@ struct LiveSceneSnapshot {
     glass_sources: (usize, usize, usize),
     glass_rev: u64,
     glass_confirmed_segments: Vec<([f64; 2], [f64; 2], f64)>,
-    glass_confirmed_planes: Vec<([f64; 2], [f64; 2], f64, f64)>,
+    glass_confirmed_planes: Vec<([f64; 2], [f64; 2], f64, f64, bool)>,
+    glass_map_doors: (usize, usize),
+    nearest_glass_door_m: Option<f64>,
     predictions: Vec<LtScanPrediction>,
     last_prediction_mono_s: f64,
     inflated_bits: Arc<Vec<u8>>,
@@ -3081,7 +3083,9 @@ pub struct AsyncObstacleScene {
     glass_sources: (usize, usize, usize),
     glass_rev: u64,
     glass_confirmed_segments: Vec<([f64; 2], [f64; 2], f64)>,
-    glass_confirmed_planes: Vec<([f64; 2], [f64; 2], f64, f64)>,
+    glass_confirmed_planes: Vec<([f64; 2], [f64; 2], f64, f64, bool)>,
+    glass_map_doors: (usize, usize),
+    nearest_glass_door_m: Option<f64>,
     live_obstacle_cols: Vec<[f64; 4]>,
     pending_clear_cols: Vec<ObservedClearColumn>,
     debug_points: Vec<[f32; 4]>,
@@ -3331,6 +3335,10 @@ fn run_scene_worker(
                     (worker_scene.support_height_m + worker_scene.grid.clearance_above_m).max(0.55),
                 ),
                 glass_confirmed_planes: worker_scene.glass.confirmed_plane_specs(),
+                glass_map_doors: worker_scene.glass.map_door_stats(),
+                nearest_glass_door_m: worker_scene
+                    .glass
+                    .nearest_map_door_dist(worker_scene.last_robot_xy),
                 predictions: worker_scene.grid.predictions.clone(),
                 last_prediction_mono_s: worker_scene.grid.last_prediction_mono_s,
                 inflated_bits: Arc::new(inf),
@@ -3483,6 +3491,8 @@ impl AsyncObstacleScene {
             glass_rev: 0,
             glass_confirmed_segments: Vec::new(),
             glass_confirmed_planes: Vec::new(),
+            glass_map_doors: (0, 0),
+            nearest_glass_door_m: None,
             live_obstacle_cols: Vec::new(),
             pending_clear_cols: Vec::new(),
             debug_points: Vec::new(),
@@ -3534,6 +3544,7 @@ impl AsyncObstacleScene {
         self.glass_rev = 0;
         self.glass_confirmed_segments.clear();
         self.glass_confirmed_planes.clear();
+        self.glass_map_doors = (self.glass_map_doors.0, 0);
         self.meta.occupied_cells = 0;
         self.snapshot_gen = self.snapshot_gen.wrapping_add(1).max(1);
         self.last_snap_geom_gen = u64::MAX;
@@ -3805,6 +3816,8 @@ impl AsyncObstacleScene {
         self.glass_rev = snap.glass_rev;
         self.glass_confirmed_segments = snap.glass_confirmed_segments;
         self.glass_confirmed_planes = snap.glass_confirmed_planes;
+        self.glass_map_doors = snap.glass_map_doors;
+        self.nearest_glass_door_m = snap.nearest_glass_door_m;
         self.grid.predictions = snap.predictions;
         self.grid.last_prediction_mono_s = snap.last_prediction_mono_s;
         self.live_obstacle_cols.clear();
@@ -3887,8 +3900,16 @@ impl AsyncObstacleScene {
         &self.glass_confirmed_segments
     }
 
-    pub fn glass_confirmed_planes(&self) -> &[([f64; 2], [f64; 2], f64, f64)] {
+    pub fn glass_confirmed_planes(&self) -> &[([f64; 2], [f64; 2], f64, f64, bool)] {
         &self.glass_confirmed_planes
+    }
+
+    pub fn glass_map_door_stats(&self) -> (usize, usize) {
+        self.glass_map_doors
+    }
+
+    pub fn nearest_glass_door_m(&self) -> Option<f64> {
+        self.nearest_glass_door_m
     }
 
     pub fn predicted_volume_count(&self) -> usize {

@@ -110,6 +110,7 @@ struct GlassSegment {
     mv_last_eff: f32,
     mv_tug: u8,
     map_door: bool,
+    door_hint: bool,
     open_until_s: f64,
     last_door_check_s: f64,
 }
@@ -213,6 +214,7 @@ struct CameraObs {
     bbox: [f64; 4],
     mask: Option<RleMask>,
     plane_3d: Option<Value>,
+    is_door: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -343,6 +345,7 @@ impl GlassBarrierTracker {
                 mv_last_eff: 0.0,
                 mv_tug: 0,
                 map_door: true,
+                door_hint: true,
                 open_until_s: f64::NEG_INFINITY,
                 last_door_check_s: f64::NEG_INFINITY,
             });
@@ -403,14 +406,44 @@ impl GlassBarrierTracker {
             .collect()
     }
 
-    /// Return newly perceived vertical glass plane bounds `(p0, p1, z_min, z_max)` in world
-    /// `map` frame for persistence into offline `SaveMap` (excludes already-loaded map doors).
-    pub fn confirmed_plane_specs(&self) -> Vec<([f64; 2], [f64; 2], f64, f64)> {
+    /// Return newly perceived vertical glass plane bounds `(p0, p1, z_min, z_max, is_door)` in
+    /// world `map` frame for persistence into offline `SaveMap` (excludes loaded map doors).
+    pub fn confirmed_plane_specs(&self) -> Vec<([f64; 2], [f64; 2], f64, f64, bool)> {
         self.segments
             .iter()
             .filter(|s| s.confirmed() && !s.map_door)
-            .map(|s| (s.p0, s.p1, s.z_min, s.z_max))
+            .map(|s| (s.p0, s.p1, s.z_min, s.z_max, s.door_hint))
             .collect()
+    }
+
+    /// Return `(total_map_doors, open_map_doors)` for `glass.json` openable doors.
+    pub fn map_door_stats(&self) -> (usize, usize) {
+        let mut total = 0usize;
+        let mut open = 0usize;
+        for s in &self.segments {
+            if s.map_door {
+                total += 1;
+                if s.is_open_at(self.last_mono_s) {
+                    open += 1;
+                }
+            }
+        }
+        (total, open)
+    }
+
+    /// Distance in meters from `robot_xy` to the nearest `glass.json` openable door, if any.
+    pub fn nearest_map_door_dist(&self, robot_xy: [f64; 2]) -> Option<f64> {
+        let mut best_d2 = f64::INFINITY;
+        for s in &self.segments {
+            if !s.map_door {
+                continue;
+            }
+            let d2 = dist2_pt_seg(robot_xy, s.p0, s.p1);
+            if d2 < best_d2 {
+                best_d2 = d2;
+            }
+        }
+        best_d2.is_finite().then(|| best_d2.sqrt())
     }
 
     /// Return true when `(x, y, z)` lies within `margin_m` of a confirmed glass
@@ -675,10 +708,16 @@ impl GlassBarrierTracker {
                 .unwrap_or([0.0, 0.0, 0.0, 0.0]);
             let mask = decode_mask_rle(inst);
             let plane_3d = inst.get("plane_3d").cloned();
+            let is_door = inst
+                .get("label")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase().replace([' ', '-'], "_"))
+                .is_some_and(|s| matches!(s.as_str(), "glass_door" | "sliding_glass_door" | "door"));
             parsed_obs.push(CameraObs {
                 bbox,
                 mask,
                 plane_3d,
+                is_door,
             });
         }
 
@@ -718,6 +757,7 @@ impl GlassBarrierTracker {
                             mono_s,
                             SRC_CAM,
                             Some((cam_xy, cam_yaw)),
+                            obs.is_door,
                         );
                         matched += 1;
                         continue;
@@ -757,6 +797,7 @@ impl GlassBarrierTracker {
                         mono_s,
                         SRC_CAM,
                         Some((cam_xy, cam_yaw)),
+                        obs.is_door,
                     );
                     matched += 1;
                 }
@@ -1163,6 +1204,7 @@ impl GlassBarrierTracker {
                 mono_s,
                 SRC_DEPTH,
                 None,
+                false,
             );
             matched += 1;
         }
@@ -2339,6 +2381,7 @@ impl GlassBarrierTracker {
                 mono_s,
                 SRC_SPEC,
                 None,
+                false,
             );
             self.record_spec_anchor(cx, cy, sensor_origin[0], sensor_origin[1], ground_z, mono_s);
         }
@@ -2589,6 +2632,7 @@ impl GlassBarrierTracker {
                     mv_last_eff: 0.0,
                     mv_tug: 0,
                     map_door: false,
+                    door_hint: false,
                     open_until_s: f64::NEG_INFINITY,
                     last_door_check_s: f64::NEG_INFINITY,
                 };
@@ -2669,6 +2713,7 @@ impl GlassBarrierTracker {
             mv_last_eff: 0.0,
             mv_tug: 0,
             map_door: false,
+            door_hint: false,
             open_until_s: f64::NEG_INFINITY,
             last_door_check_s: f64::NEG_INFINITY,
         });
@@ -2676,6 +2721,7 @@ impl GlassBarrierTracker {
         self.rev = self.rev.wrapping_add(1);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_segment_ex(
         &mut self,
         p0: [f64; 2],
@@ -2686,6 +2732,7 @@ impl GlassBarrierTracker {
         mono_s: f64,
         src: u8,
         mv_pose: Option<([f64; 2], f64)>,
+        door_hint: bool,
     ) {
         let ttl = if (src & SRC_CAM) != 0 {
             CAMERA_TTL_S
@@ -2728,6 +2775,7 @@ impl GlassBarrierTracker {
                 let old_p1 = seg.p1;
                 let old_gz = seg.ground_z;
                 seg.source_mask |= src;
+                seg.door_hint |= door_hint;
                 seg.z_min = seg.z_min.min(z_min);
                 seg.z_max = seg.z_max.max(z_max);
                 if mono_s - seg.last_confirm_s >= MIN_CONFIRM_DT_S {
@@ -2794,6 +2842,7 @@ impl GlassBarrierTracker {
             mv_last_eff: 0.0,
             mv_tug: 0,
             map_door: false,
+            door_hint,
             open_until_s: f64::NEG_INFINITY,
             last_door_check_s: f64::NEG_INFINITY,
         });
@@ -3983,8 +4032,8 @@ mod tests {
     #[test]
     fn elevated_transom_preserves_doorway_clearance_in_columns() {
         let mut tracker = GlassBarrierTracker::new([0.2, 0.0, 0.1, -FRAC_PI_2, 0.0, -FRAC_PI_2], 155.0);
-        tracker.record_segment_ex([2.2, -0.6], [2.2, 0.6], 0.0, 1.35, 1.85, 1.0, SRC_CAM, None);
-        tracker.record_segment_ex([2.2, 0.6], [2.2, -0.6], 0.0, 1.35, 1.85, 1.2, SRC_CAM, None);
+        tracker.record_segment_ex([2.2, -0.6], [2.2, 0.6], 0.0, 1.35, 1.85, 1.0, SRC_CAM, None, false);
+        tracker.record_segment_ex([2.2, 0.6], [2.2, -0.6], 0.0, 1.35, 1.85, 1.2, SRC_CAM, None, false);
         let spans = tracker.confirmed_segment_spans();
         assert_eq!(spans.len(), 1);
         let span_len = (spans[0].1[0] - spans[0].0[0]).hypot(spans[0].1[1] - spans[0].0[1]);
@@ -4000,14 +4049,17 @@ mod tests {
     fn active_overlap_and_body_height_columns() {
         let mut tracker = GlassBarrierTracker::new([0.2, 0.0, 0.1, -FRAC_PI_2, 0.0, -FRAC_PI_2], 155.0);
         // Frame 1 pending segment: not confirmed yet, but must already guard ClearObserved.
-        tracker.record_segment_ex([2.2, -0.6], [2.2, 0.6], 0.0, 0.18, 1.50, 1.0, SRC_CAM, None);
+        tracker.record_segment_ex([2.2, -0.6], [2.2, 0.6], 0.0, 0.18, 1.50, 1.0, SRC_CAM, None, false);
         assert_eq!(tracker.confirmed_count(), 0);
         assert!(!tracker.overlaps_confirmed_xy(2.2, 0.0, 0.0, 0.30));
         assert!(tracker.overlaps_active_xy(2.2, 0.0, 0.0, 0.30));
 
         // Frame 2 confirms; body-capped columns stay under 1.2 m door headers.
-        tracker.record_segment_ex([2.2, -0.6], [2.2, 0.6], 0.0, 0.18, 1.50, 1.2, SRC_CAM, None);
+        tracker.record_segment_ex([2.2, -0.6], [2.2, 0.6], 0.0, 0.18, 1.50, 1.2, SRC_CAM, None, true);
         assert_eq!(tracker.confirmed_blocking_spans(0.80).len(), 1);
+        let specs = tracker.confirmed_plane_specs();
+        assert_eq!(specs.len(), 1);
+        assert!(specs[0].4, "glass_door hint must propagate to confirmed_plane_specs");
         let cols = tracker.confirmed_columns_for_height(0.20, 0.80);
         assert!(!cols.is_empty());
         assert!(cols.iter().all(|c| c[2] >= 0.21 && c[3] <= 0.81));
@@ -4027,8 +4079,11 @@ mod tests {
         // Two stationary clear frames (>= 0.20s apart) flip the door to OPEN without deleting it.
         tracker.ingest_camera_observation_json(empty_obs, None, pose, 1.0);
         assert_eq!(tracker.confirmed_count(), 1, "1 clear frame must not open yet");
+        assert_eq!(tracker.map_door_stats(), (1, 0));
         tracker.ingest_camera_observation_json(empty_obs, None, pose, 1.3);
         assert_eq!(tracker.confirmed_count(), 0, "2 clear frames must open glass door");
+        assert_eq!(tracker.map_door_stats(), (1, 1));
+        assert!((tracker.nearest_map_door_dist([0.2, 0.0]).unwrap() - 2.0).abs() < 1e-6);
         assert!(tracker.overlay_points(0.10).is_empty());
 
         // Seeing a glass mask across the door immediately re-closes it.

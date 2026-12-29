@@ -95,12 +95,13 @@ pub struct VerticalGlassStats {
 
 /// Confirmed vertical glass segment supplied by an online detector (e.g. RGB-D
 /// `GlassBarrierTracker`) for cross-modal fusion into offline `SaveMap`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ExternalGlassPlane {
     pub p0: [f64; 2],
     pub p1: [f64; 2],
     pub z_min: f64,
     pub z_max: f64,
+    pub is_door: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -125,6 +126,7 @@ struct GlassPlane {
     support: usize,
     from_lidar: bool,
     external_confirmed: bool,
+    from_door_hint: bool,
 }
 
 impl GlassPlane {
@@ -367,6 +369,7 @@ fn external_to_glass_plane(ext: &ExternalGlassPlane) -> Option<GlassPlane> {
             support: PLANE_MIN_PTS,
             from_lidar: false,
             external_confirmed: true,
+            from_door_hint: ext.is_door,
         }
         .canon(),
     )
@@ -1108,6 +1111,7 @@ fn discover_planes(specs: &[SpecPt]) -> Vec<GlassPlane> {
             support: inliers.len(),
             from_lidar: true,
             external_confirmed: false,
+            from_door_hint: false,
         }
         .canon();
         for seg in split_segments(&inliers, specs, &raw, SEED_MIN_PTS) {
@@ -1223,6 +1227,7 @@ fn split_segments(
                         support: seg.len(),
                         from_lidar: plane.from_lidar,
                         external_confirmed: plane.external_confirmed,
+                        from_door_hint: plane.from_door_hint,
                     }
                     .canon(),
                 );
@@ -1438,6 +1443,7 @@ fn refine_and_merge(
             support: inliers.len(),
             from_lidar: true,
             external_confirmed: false,
+            from_door_hint: false,
         }
         .canon();
         for seg in split_segments(&inliers, pts, &refined, PLANE_MIN_PTS) {
@@ -1630,6 +1636,7 @@ fn merge_planes(mut planes: Vec<GlassPlane>) -> Vec<GlassPlane> {
                                 support: a.support + b.support,
                                 from_lidar: a.from_lidar || b.from_lidar,
                                 external_confirmed: a.external_confirmed || b.external_confirmed,
+                                from_door_hint: a.from_door_hint || b.from_door_hint,
                             };
                             let mut s_lo = f64::INFINITY;
                             let mut s_hi = f64::NEG_INFINITY;
@@ -2122,7 +2129,14 @@ fn build_glass_barrier_records(
             next_id += 1;
         };
         if door_spans.is_empty() {
-            push_seg(pl.s_min, pl.s_max, GlassBarrierKind::Wall);
+            // Vision-tagged closed glass doors (e.g. Trans10K glass_door) persist as openable
+            // doors even when the robot could not traverse them during mapping.
+            let kind = if pl.from_door_hint && (pl.s_max - pl.s_min) <= 2.40 {
+                GlassBarrierKind::Door
+            } else {
+                GlassBarrierKind::Wall
+            };
+            push_seg(pl.s_min, pl.s_max, kind);
             continue;
         }
         if pl.s_max - pl.s_min <= SINGLE_DOOR_MAX_SPAN_M {
@@ -2945,6 +2959,7 @@ mod tests {
             p1: [glass_x, 2.2],
             z_min: 0.15,
             z_max: 1.40,
+            is_door: false,
         }];
         let mut mask = vec![0u8; source.len()];
         let (stats, barrier, records) = mark_vertical_glass_full(
@@ -3002,6 +3017,7 @@ mod tests {
                 p1: [3.0, 1.0],
                 z_min: 0.20,
                 z_max: 1.50,
+                is_door: false,
             }],
         );
         assert!(sky_stats.evaluated);
@@ -3009,5 +3025,27 @@ mod tests {
         assert_eq!(sky_recs.len(), 1);
         assert_eq!(sky_recs[0].kind, GlassBarrierKind::Wall, "uncrossed glass must classify as wall");
         assert!(!sky_bar.is_empty(), "sky-facing RGB-D glass must still synthesize barrier");
+
+        // Vision-tagged closed glass door (uncrossed during mapping) must persist as Door.
+        let mut door_mask = vec![0u8; sky_src.len()];
+        let (_, _, door_recs) = mark_vertical_glass_full(
+            &sky_poses,
+            [0.0; 3],
+            &sky_spans,
+            &sky_src,
+            &mut door_mask,
+            1,
+            false,
+            false,
+            &[ExternalGlassPlane {
+                p0: [3.0, -0.6],
+                p1: [3.0, 0.6],
+                z_min: 0.15,
+                z_max: 1.60,
+                is_door: true,
+            }],
+        );
+        assert_eq!(door_recs.len(), 1);
+        assert_eq!(door_recs[0].kind, GlassBarrierKind::Door, "closed vision-tagged glass door must persist as door");
     }
 }
