@@ -617,5 +617,37 @@ def test_segmenter_labels_trans10k_door_and_gates_depth_prior(monkeypatch) -> No
     assert dp_calls == 0
 
 
+def test_trt_engine_session_dispatch(tmp_path, monkeypatch) -> None:
+    import perception.glass_recon as gr
+
+    eng = tmp_path / "segformer_b0_trans10kv2_fp16.engine"
+    lib = tmp_path / "liblingtu_glass_trt.so"
+    eng.write_bytes(b"fake-engine")
+    lib.write_bytes(b"fake-so")
+
+    called: dict[str, object] = {}
+
+    class _FakeSession:
+        def __init__(self, path: str, lib_path) -> None:
+            called["path"] = path
+            called["lib_path"] = lib_path
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(gr, "_TrtEngineSession", _FakeSession)
+    sess = gr._create_ort_session(str(eng))
+    assert isinstance(sess, _FakeSession)
+    assert called["path"] == str(eng)
+    assert called["lib_path"] == lib
+
+    seg = gr.OnnxGlassMaskSegmenter(str(eng))
+    seg._session = sess
+    seg.close()
+    assert sess.closed is True
+
+
+
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import logging
 import math
 import os
@@ -105,9 +106,99 @@ def _trt_cache_dir() -> str:
     return str(fallback)
 
 
+class _TrtTensorMeta:
+    def __init__(self, name: str, shape: tuple[int, ...]) -> None:
+        self.name = name
+        self.shape = list(shape)
+        self.type = "tensor(float)"
+
+
+class _TrtEngineSession:
+    """Thin ctypes wrapper around liblingtu_glass_trt.so matching ORT session API."""
+
+    def __init__(self, engine_path: str, lib_path: Path) -> None:
+        lib = ctypes.CDLL(str(lib_path))
+        lib.glass_trt_create.argtypes = [ctypes.c_char_p]
+        lib.glass_trt_create.restype = ctypes.c_void_p
+        lib.glass_trt_dims.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_int32),
+        ]
+        lib.glass_trt_dims.restype = ctypes.c_int
+        lib.glass_trt_infer.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_float),
+        ]
+        lib.glass_trt_infer.restype = ctypes.c_int
+        lib.glass_trt_destroy.argtypes = [ctypes.c_void_p]
+        lib.glass_trt_destroy.restype = None
+
+        handle = lib.glass_trt_create(engine_path.encode())
+        if not handle:
+            raise RuntimeError(f"failed to load TensorRT glass engine: {engine_path}")
+        in_d = (ctypes.c_int32 * 4)()
+        out_d = (ctypes.c_int32 * 4)()
+        if lib.glass_trt_dims(handle, in_d, out_d) != 0:
+            lib.glass_trt_destroy(handle)
+            raise RuntimeError(f"failed to query TensorRT dims: {engine_path}")
+        self._lib = lib
+        self._handle: int | None = int(handle)
+        self._in_shape = tuple(int(v) for v in in_d)
+        self._out_shape = tuple(int(v) for v in out_d)
+
+    def get_inputs(self) -> list[_TrtTensorMeta]:
+        return [_TrtTensorMeta("input", self._in_shape)]
+
+    def get_outputs(self) -> list[_TrtTensorMeta]:
+        return [_TrtTensorMeta("output", self._out_shape)]
+
+    def run(self, _output_names: Any, inputs: dict[str, np.ndarray]) -> list[np.ndarray]:
+        if not self._handle:
+            raise RuntimeError("TensorRT glass session is closed")
+        blob = np.ascontiguousarray(next(iter(inputs.values())), dtype=np.float32)
+        out = np.empty(self._out_shape, dtype=np.float32)
+        rc = self._lib.glass_trt_infer(
+            self._handle,
+            blob.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        )
+        if rc != 0:
+            raise RuntimeError(f"TensorRT glass infer failed with rc={rc}")
+        return [out]
+
+    def close(self) -> None:
+        handle, self._handle = self._handle, None
+        if handle:
+            self._lib.glass_trt_destroy(handle)
+
+
+def _find_glass_trt_lib(engine_path: Path) -> Path | None:
+    env_lib = os.getenv("LINGTU_GLASS_TRT_LIB", "").strip()
+    candidates = [Path(env_lib)] if env_lib else []
+    candidates.extend(
+        [
+            engine_path.with_name("liblingtu_glass_trt.so"),
+            Path("/var/lib/lingtu/models/liblingtu_glass_trt.so"),
+            Path("/opt/lingtu/current/lib/liblingtu_glass_trt.so"),
+        ]
+    )
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
 def _create_ort_session(model_path: str) -> Any | None:
     if not model_path or not Path(model_path).is_file():
         return None
+    path = Path(model_path)
+    if path.suffix.lower() in {".engine", ".trt"}:
+        lib_path = _find_glass_trt_lib(path)
+        if lib_path is None:
+            raise RuntimeError(f"liblingtu_glass_trt.so not found for {path}")
+        return _TrtEngineSession(str(path), lib_path)
     import onnxruntime as ort  # type: ignore[import-not-found]
 
     avail = set(ort.get_available_providers())
@@ -490,7 +581,10 @@ class OnnxDepthPrior:
         return _resize_nearest(prior, orig_h, orig_w)
 
     def close(self) -> None:
-        self._session = None
+        sess, self._session = self._session, None
+        close_fn = getattr(sess, "close", None)
+        if callable(close_fn):
+            close_fn()
 
 
 class OnnxGlassMaskSegmenter:
@@ -704,7 +798,10 @@ class OnnxGlassMaskSegmenter:
         return tuple(instances), full_mask
 
     def close(self) -> None:
-        self._session = None
+        sess, self._session = self._session, None
+        close_fn = getattr(sess, "close", None)
+        if callable(close_fn):
+            close_fn()
 
 
 def _read_intrinsics(
