@@ -39,7 +39,7 @@ const BEHIND_GAP_M: f64 = 0.40;
 const ABS_INTENSITY: f32 = 155.0;
 const MIN_PROM_INT: f32 = 140.0;
 const PROM_ADD: f32 = 85.0;
-const PROM_MUL_INT: f32 = 2.8;
+const PROM_MUL_INT: f32 = 2.2;
 const MIN_FRAME_PTS: usize = 10;
 
 const PLANE_INLIER_M: f64 = 0.08;
@@ -49,7 +49,7 @@ const SEED_SEG_GAP_M: f64 = 0.65;
 // requiring |dot(ray_xy, plane_normal)| >= cos(25 deg) rejects oblique clutter/skewed chords at birth.
 const FRESNEL_INCIDENCE_COS: f64 = 0.906_307_787_036_649_9; // cos(25 deg)
 const REFINE_INLIER_M: f64 = 0.05;
-const REFINE_EXTEND_M: f64 = 0.50;
+const REFINE_EXTEND_M: f64 = 0.90;
 const REFINE_MAX_DRIFT_COS: f64 = 0.994_521_895_368_273_3; // cos(6 deg)
 const MAX_NORMAL_Z: f64 = 0.15;
 const MAX_PLANES: usize = 24;
@@ -169,6 +169,7 @@ impl GlassPlane {
 
 struct FrameScan {
     halo_max: [f32; AZ_BINS],
+    z_lo: f64,
     specs: Vec<SpecPt>,
 }
 
@@ -360,9 +361,10 @@ pub fn mark_vertical_glass_with_barrier(
     let workers = resolve_threads(num_threads, poses.len());
     let chunks = partition_frames(frame_spans, workers);
 
-    // Stage 1A: collect per-frame halo ranges and Fresnel/mirror candidates
-    // (including specular peaks temporarily masked by DUFO oblique ray-through).
-    let (frame_halos, spec_pts) = scan_spec_frames(&sensors, frame_spans, source, mask, &chunks);
+    // Stage 1A: collect per-frame halo ranges, local floor-relative z_lo, and Fresnel
+    // candidates (including specular peaks temporarily masked by DUFO oblique ray-through).
+    let (frame_halos, frame_z_los, spec_pts) =
+        scan_spec_frames(&sensors, frame_spans, source, mask, &chunks);
     if spec_pts.len() < SEED_MIN_PTS {
         stats.evaluated = true;
         return (stats, barrier_pts);
@@ -382,6 +384,7 @@ pub fn mark_vertical_glass_with_barrier(
         &seed_planes,
         &sensors,
         &frame_halos,
+        &frame_z_los,
         frame_spans,
         source,
         mask,
@@ -496,12 +499,14 @@ fn scan_spec_frames(
     source: &[LtMapDufoPointXyzi],
     mask: &[u8],
     chunks: &[(usize, usize)],
-) -> (Vec<[f32; AZ_BINS]>, Vec<SpecPt>) {
+) -> (Vec<[f32; AZ_BINS]>, Vec<f64>, Vec<SpecPt>) {
     let run_chunk = |f0: usize, f1: usize| {
         let mut halos = Vec::with_capacity(f1 - f0);
+        let mut z_los = Vec::with_capacity(f1 - f0);
         let mut specs = Vec::new();
         let mut intensities = Vec::with_capacity(512);
         let mut bin_pts: Vec<(usize, f32, f32, SpecPt)> = Vec::with_capacity(512);
+        let mut floor_zs: Vec<f64> = Vec::with_capacity(256);
         for f in f0..f1 {
             let scan = scan_one_frame(
                 f,
@@ -511,11 +516,13 @@ fn scan_spec_frames(
                 mask,
                 &mut intensities,
                 &mut bin_pts,
+                &mut floor_zs,
             );
             halos.push(scan.halo_max);
+            z_los.push(scan.z_lo);
             specs.extend(scan.specs);
         }
-        (halos, specs)
+        (halos, z_los, specs)
     };
 
     let parts: Vec<_> = if chunks.len() <= 1 {
@@ -531,14 +538,57 @@ fn scan_spec_frames(
     };
 
     let mut all_halos = Vec::with_capacity(frame_spans.len());
+    let mut all_z_los = Vec::with_capacity(frame_spans.len());
     let mut all_specs = Vec::new();
-    for (h, s) in parts {
+    for (h, z, s) in parts {
         all_halos.extend(h);
+        all_z_los.extend(z);
         all_specs.extend(s);
     }
-    (all_halos, all_specs)
+    (all_halos, all_z_los, all_specs)
 }
 
+/// Estimates per-frame floor-relative lower Z bound so taller mounts (e.g. 1.5 m carts)
+/// retain lower-half glass/mirror Fresnel peaks while staying 0.18 m above the local floor.
+fn estimate_frame_z_lo(
+    o: [f64; 3],
+    span: (usize, usize),
+    source: &[LtMapDufoPointXyzi],
+    floor_zs: &mut Vec<f64>,
+) -> f64 {
+    const FLOOR_R_MAX2: f64 = 16.0; // 4.0 m
+    const MIN_FLOOR_PTS: usize = 24;
+    const FLOOR_CLEAR_M: f64 = 0.18;
+    const MAX_BELOW_SENSOR_M: f64 = 1.60;
+
+    let default_lo = o[2] - Z_BELOW_M;
+    floor_zs.clear();
+    let spec_min2 = SPEC_MIN_R_M * SPEC_MIN_R_M;
+    for idx in span.0..span.1 {
+        let p = &source[idx];
+        if !finite_pt(p) {
+            continue;
+        }
+        let pz = p.z as f64;
+        if pz >= o[2] - 0.25 || pz <= o[2] - 2.20 {
+            continue;
+        }
+        let dx = p.x as f64 - o[0];
+        let dy = p.y as f64 - o[1];
+        let r2 = dx * dx + dy * dy;
+        if r2 >= spec_min2 && r2 <= FLOOR_R_MAX2 {
+            floor_zs.push(pz);
+        }
+    }
+    if floor_zs.len() < MIN_FLOOR_PTS {
+        return default_lo;
+    }
+    let k = (floor_zs.len() / 20).min(floor_zs.len() - 1);
+    floor_zs.select_nth_unstable_by(k, f64::total_cmp);
+    (floor_zs[k] + FLOOR_CLEAR_M).clamp(o[2] - MAX_BELOW_SENSOR_M, default_lo)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn scan_one_frame(
     frame: usize,
     sensor_opt: Option<[f64; 3]>,
@@ -547,17 +597,19 @@ fn scan_one_frame(
     mask: &[u8],
     intensities: &mut Vec<f32>,
     bin_pts: &mut Vec<(usize, f32, f32, SpecPt)>,
+    floor_zs: &mut Vec<f64>,
 ) -> FrameScan {
     let mut max_r = [0.0_f32; AZ_BINS];
     let mut halo_max = [0.0_f32; AZ_BINS];
     let Some(o) = sensor_opt else {
         return FrameScan {
             halo_max,
+            z_lo: 0.0,
             specs: Vec::new(),
         };
     };
 
-    let z_lo = o[2] - Z_BELOW_M;
+    let z_lo = estimate_frame_z_lo(o, span, source, floor_zs);
     let z_hi = o[2] + Z_ABOVE_M;
     let spec_min2 = SPEC_MIN_R_M * SPEC_MIN_R_M;
     let spec_max2 = SPEC_MAX_R_M * SPEC_MAX_R_M;
@@ -627,6 +679,7 @@ fn scan_one_frame(
     if intensities.len() < MIN_FRAME_PTS {
         return FrameScan {
             halo_max,
+            z_lo,
             specs: Vec::new(),
         };
     }
@@ -666,7 +719,7 @@ fn scan_one_frame(
             specs.push(sp);
         }
     }
-    FrameScan { halo_max, specs }
+    FrameScan { halo_max, z_lo, specs }
 }
 
 /// Marks active bins belonging to circularly contiguous runs of length `<= max_len`.
@@ -739,9 +792,10 @@ fn best_contiguous_inliers(
 }
 
 fn discover_planes(specs: &[SpecPt]) -> Vec<GlassPlane> {
-    // Deterministic Fresnel-gated 2D Radon proposal: each specular point votes only into
-    // 2-deg normal bins within +/-25 deg of its own sensor ray (rx, ry), eliminating both
-    // blind global RANSAC recall misses on large maps and oblique cross-room chords.
+    // Deterministic Fresnel-gated 2D Radon proposal with an indexed `(theta_bin, d_bin)`
+    // inverted table: each point votes once into 2-deg normal bins within +/-25 deg of
+    // its sensor ray, and candidate evaluation inspects only the 3 adjacent d-buckets
+    // rather than scanning all remaining points (eliminating O(N^2) blowups on dense scans).
     const THETA_BINS: usize = 90;
     const HALF_FAN: isize = 13; // +/-26 deg at 2 deg/bin; exact cosine checked per bin
 
@@ -752,33 +806,50 @@ fn discover_planes(specs: &[SpecPt]) -> Vec<GlassPlane> {
         *slot = (c, s);
     }
 
-    let mut remaining: Vec<usize> = (0..specs.len()).collect();
+    let n = specs.len();
+    let mut buckets: FastHashMap<(usize, i32), Vec<usize>> =
+        fast_map_with_capacity((n * 4).clamp(256, 1 << 18));
+    let mut votes: FastHashMap<(usize, i32), u32> =
+        fast_map_with_capacity((n * 6).clamp(256, 1 << 18));
+
+    fn visit_bins(
+        p: &SpecPt,
+        trig: &[(f64, f64); THETA_BINS],
+        mut f: impl FnMut(usize, i32),
+    ) {
+        let mut phi = p.ry.atan2(p.rx);
+        if phi < 0.0 {
+            phi += std::f64::consts::PI;
+        }
+        let b0 = ((phi / std::f64::consts::PI) * THETA_BINS as f64).round() as isize;
+        for off in -HALF_FAN..=HALF_FAN {
+            let b = (b0 + off).rem_euclid(THETA_BINS as isize) as usize;
+            let (nx, ny) = trig[b];
+            if (p.rx * nx + p.ry * ny).abs() < FRESNEL_INCIDENCE_COS {
+                continue;
+            }
+            let db = ((nx * p.x + ny * p.y) / SEED_INLIER_M).round() as i32;
+            f(b, db);
+        }
+    }
+
+    for (idx, p) in specs.iter().enumerate() {
+        visit_bins(p, &trig, |b, db| {
+            buckets.entry((b, db)).or_default().push(idx);
+            for dd in -1..=1 {
+                *votes.entry((b, db + dd)).or_insert(0) += 1;
+            }
+        });
+    }
+
+    let mut alive = vec![true; n];
+    let mut alive_left = n;
     let mut planes = Vec::new();
     let mut scratch: Vec<(f64, usize)> = Vec::with_capacity(256);
-    let mut votes: FastHashMap<(usize, i32), u32> = fast_map_with_capacity(1024);
+    let mut cand_pts: Vec<usize> = Vec::with_capacity(256);
+    let mut alive_idx: Vec<usize> = Vec::with_capacity(n);
 
-    while remaining.len() >= SEED_MIN_PTS && planes.len() < MAX_PLANES {
-        votes.clear();
-        for &idx in &remaining {
-            let p = &specs[idx];
-            let mut phi = p.ry.atan2(p.rx);
-            if phi < 0.0 {
-                phi += std::f64::consts::PI;
-            }
-            let b0 = ((phi / std::f64::consts::PI) * THETA_BINS as f64).round() as isize;
-            for off in -HALF_FAN..=HALF_FAN {
-                let b = (b0 + off).rem_euclid(THETA_BINS as isize) as usize;
-                let (nx, ny) = trig[b];
-                if (p.rx * nx + p.ry * ny).abs() < FRESNEL_INCIDENCE_COS {
-                    continue;
-                }
-                let db = ((nx * p.x + ny * p.y) / SEED_INLIER_M).round() as i32;
-                for dd in -1..=1 {
-                    *votes.entry((b, db + dd)).or_insert(0) += 1;
-                }
-            }
-        }
-
+    while alive_left >= SEED_MIN_PTS && planes.len() < MAX_PLANES {
         let mut cands: Vec<((usize, i32), u32)> = votes
             .iter()
             .filter_map(|(&k, &v)| ((v as usize) >= SEED_MIN_PTS).then_some((k, v)))
@@ -788,17 +859,30 @@ fn discover_planes(specs: &[SpecPt]) -> Vec<GlassPlane> {
         }
         cands.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-        let mut best_model: Option<(f64, f64, f64)> = None;
+        let mut best_model: Option<(f64, f64, f64, usize, i32)> = None;
         let mut best_count = 0usize;
         for ((b, db), v) in cands {
-            // Every contiguous inlier lies within +/-1 d-bin, so `v` upper-bounds `count`.
+            // Every contiguous inlier lies in `(b, db-1..=db+1)`, so `v` upper-bounds `count`.
             if (v as usize) <= best_count {
                 break;
+            }
+            cand_pts.clear();
+            for dd in -1..=1 {
+                if let Some(list) = buckets.get(&(b, db + dd)) {
+                    for &idx in list {
+                        if alive[idx] {
+                            cand_pts.push(idx);
+                        }
+                    }
+                }
+            }
+            if cand_pts.len() <= best_count {
+                continue;
             }
             let (nx, ny) = trig[b];
             let d = db as f64 * SEED_INLIER_M;
             let (s0, s1) = best_contiguous_inliers(
-                &remaining,
+                &cand_pts,
                 specs,
                 nx,
                 ny,
@@ -810,19 +894,29 @@ fn discover_planes(specs: &[SpecPt]) -> Vec<GlassPlane> {
             let count = s1 - s0;
             if count > best_count {
                 best_count = count;
-                best_model = Some((nx, ny, d));
+                best_model = Some((nx, ny, d, b, db));
             }
         }
 
-        let Some((mut nx, mut ny, mut d)) = best_model else {
+        let Some((mut nx, mut ny, mut d, best_b, best_db)) = best_model else {
             break;
         };
         if best_count < SEED_MIN_PTS {
             break;
         }
 
+        cand_pts.clear();
+        for dd in -1..=1 {
+            if let Some(list) = buckets.get(&(best_b, best_db + dd)) {
+                for &idx in list {
+                    if alive[idx] {
+                        cand_pts.push(idx);
+                    }
+                }
+            }
+        }
         let (s0, s1) = best_contiguous_inliers(
-            &remaining,
+            &cand_pts,
             specs,
             nx,
             ny,
@@ -832,12 +926,18 @@ fn discover_planes(specs: &[SpecPt]) -> Vec<GlassPlane> {
             &mut scratch,
         );
         let mut inliers: Vec<usize> = scratch[s0..s1].iter().map(|&(_, idx)| idx).collect();
+        alive_idx.clear();
+        for (i, &ok) in alive.iter().enumerate() {
+            if ok {
+                alive_idx.push(i);
+            }
+        }
         for _ in 0..3 {
             let Some((rn_x, rn_y, rd)) = fit_line_tls(&inliers, specs) else {
                 break;
             };
             let (rs0, rs1) = best_contiguous_inliers(
-                &remaining,
+                &alive_idx,
                 specs,
                 rn_x,
                 rn_y,
@@ -856,10 +956,20 @@ fn discover_planes(specs: &[SpecPt]) -> Vec<GlassPlane> {
             inliers.extend(scratch[rs0..rs1].iter().map(|&(_, idx)| idx));
         }
 
-        // Peel only this contiguous cluster's inliers so another glass pane elsewhere on
-        // a similar/crossing line retains its specular seeds.
-        let inlier_set: FastHashSet<usize> = inliers.iter().copied().collect();
-        remaining.retain(|idx| !inlier_set.contains(idx));
+        // Peel only this contiguous cluster's inliers and incrementally update `votes`.
+        for &idx in &inliers {
+            if alive[idx] {
+                alive[idx] = false;
+                alive_left -= 1;
+                visit_bins(&specs[idx], &trig, |b, db| {
+                    for dd in -1..=1 {
+                        if let Some(cnt) = votes.get_mut(&(b, db + dd)) {
+                            *cnt = cnt.saturating_sub(1);
+                        }
+                    }
+                });
+            }
+        }
 
         let raw = GlassPlane {
             nx,
@@ -1069,10 +1179,12 @@ fn is_vertical_3d(pts: &[SpecPt]) -> bool {
     v[2][min_k].abs() < MAX_NORMAL_Z
 }
 
+#[allow(clippy::too_many_arguments)]
 fn refine_and_merge(
     seeds: &[GlassPlane],
     sensors: &[Option<[f64; 3]>],
     halos: &[[f32; AZ_BINS]],
+    frame_z_los: &[f64],
     frame_spans: &[(usize, usize)],
     source: &[LtMapDufoPointXyzi],
     mask: &[u8],
@@ -1086,7 +1198,7 @@ fn refine_and_merge(
             let Some(o) = sensors[f] else {
                 continue;
             };
-            let z_lo = o[2] - Z_BELOW_M;
+            let z_lo = frame_z_los[f];
             let z_hi = o[2] + Z_ABOVE_M;
             let span = frame_spans[f];
             let halo = &halos[f];
@@ -2451,5 +2563,47 @@ mod tests {
             planes.iter().any(|pl| pl.nx > 0.99 && (pl.d - 3.0).abs() < 0.06),
             "deterministic Radon must find 14-pt glass inside 500 clutter points, got {planes:?}"
         );
+    }
+
+    // Test H: tall-mounted LiDAR (o.z=1.5m above z=0 floor) uses floor-relative z_lo to
+    // detect a lower-half vertical glass wall (z=0.35..1.10m) while ignoring floor points.
+    #[test]
+    fn floor_relative_z_for_tall_mount() {
+        let origins = [[0.8, -0.3, 1.5], [1.0, 0.0, 1.5], [1.1, 0.3, 1.5], [0.9, 0.1, 1.5]];
+        let glass_x = 3.0;
+        let (poses, spans, source, _tags) = build_bundle(&origins, |_i, o, pts, tg| {
+            // Flat floor at z=0.0 around sensor (r <= 4m) so floor-relative z_lo activates.
+            for ix in -8..=12 {
+                for iy in -8..=8 {
+                    pts.push(pt(0.5 + ix as f64 * 0.25, iy as f64 * 0.25, 0.0, 45.0));
+                }
+            }
+            // Lower-half glass wall strictly below o.z - 0.15 (= 1.35m): z in [0.35, 1.10].
+            push_wall_x(pts, glass_x, -1.4, 1.4, 0.35, 1.10, 0.14, 30.0);
+            for iy in -8..=8 {
+                let y = iy as f64 * 0.14;
+                if ((y - o[1]).atan2(glass_x - o[0])).abs() < 8.0_f64.to_radians() {
+                    pts.push(pt(glass_x, y, 0.50, 220.0));
+                    pts.push(pt(glass_x, y, 0.90, 200.0));
+                }
+            }
+            // Room behind glass for halo_max > r + BEHIND_GAP_M.
+            push_wall_x(pts, 6.0, -2.5, 2.5, 0.30, 1.50, 0.18, 40.0);
+            tg.resize(pts.len(), 1);
+        });
+        let mut mask = vec![0u8; source.len()];
+        let (stats, barrier) = mark_vertical_glass_with_barrier(
+            &poses,
+            [0.0; 3],
+            &spans,
+            &source,
+            &mut mask,
+            2,
+            true,
+        );
+        assert!(stats.evaluated);
+        assert_eq!(stats.planes_found, 1, "lower-half glass below 1.5m mount must be detected");
+        assert!(!barrier.is_empty());
+        assert!(barrier.iter().all(|p| (p.x as f64 - glass_x).abs() < 0.03));
     }
 }
