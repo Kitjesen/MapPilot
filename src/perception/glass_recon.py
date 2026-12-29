@@ -311,9 +311,13 @@ def apply_depth_align(
     return out
 
 
+_ADE20K_GLASS_CLASS_IDS = (8, 27, 58, 147)  # windowpane, mirror, screen door, glass.
+_TRANS10K_GLASS_CLASS_IDS = (3, 5, 7, 9)  # window, freezer, door, wall.
+
+
 def _parse_class_ids(raw: str | None) -> tuple[int, ...]:
     if not raw:
-        return (8, 27, 58, 147)  # ADE20K: windowpane, mirror, screen door, glass.
+        return _ADE20K_GLASS_CLASS_IDS
     ids = []
     for tok in raw.split(","):
         tok = tok.strip()
@@ -323,7 +327,7 @@ def _parse_class_ids(raw: str | None) -> tuple[int, ...]:
             ids.append(int(tok))
         except ValueError:
             continue
-    return tuple(ids) if ids else (8, 27, 58, 147)
+    return tuple(ids) if ids else _ADE20K_GLASS_CLASS_IDS
 
 
 def _dynamic_resize_hw(orig_h: int, orig_w: int, max_side: int, multiple: int = 14) -> tuple[int, int]:
@@ -502,10 +506,12 @@ class OnnxGlassMaskSegmenter:
         raw = model_path if model_path is not None else os.getenv("LINGTU_GLASS_MASK_MODEL", "")
         self._model_path = raw.strip()
         self._threshold = float(threshold)
+        env_ids = os.getenv("LINGTU_GLASS_MASK_CLASS_IDS", "").strip()
+        self._explicit_class_ids = (class_ids is not None) or bool(env_ids)
         self._class_ids = (
             tuple(int(c) for c in class_ids)
             if class_ids is not None
-            else _parse_class_ids(os.getenv("LINGTU_GLASS_MASK_CLASS_IDS"))
+            else _parse_class_ids(env_ids or None)
         )
         self._session: Any | None = None
         self._input_name = ""
@@ -622,7 +628,12 @@ class OnnxGlassMaskSegmenter:
             shifted = logits - np.max(logits, axis=0, keepdims=True)
             exp_l = np.exp(np.clip(shifted, -30.0, 0.0))
             probs_c = exp_l / np.maximum(np.sum(exp_l, axis=0, keepdims=True), 1e-8)
-            valid_ids = [cid for cid in self._class_ids if 0 <= cid < probs_c.shape[0]]
+            target_ids = (
+                _TRANS10K_GLASS_CLASS_IDS
+                if (not self._explicit_class_ids and probs_c.shape[0] == 12)
+                else self._class_ids
+            )
+            valid_ids = [cid for cid in target_ids if 0 <= cid < probs_c.shape[0]]
             if not valid_ids:
                 return (), None
             probs = np.sum(probs_c[valid_ids], axis=0)
@@ -1448,6 +1459,10 @@ def fit_masked_glass_planes_3d(
     return tuple(out)
 
 
+def _bbox_area(b: tuple[float, float, float, float]) -> float:
+    return max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+
+
 def _merge_mask_and_recon(
     mask_obs: tuple[GlassInstance2D, ...],
     recon_obs: tuple[GlassInstance2D, ...],
@@ -1465,7 +1480,10 @@ def _merge_mask_and_recon(
         )
         if dup_idx is None:
             merged.append(m_ins)
-        elif merged[dup_idx].plane_3d is None and m_ins.plane_3d is not None:
+        elif m_ins.plane_3d is not None and (
+            merged[dup_idx].plane_3d is None
+            or _bbox_area(m_ins.bbox) >= _bbox_area(merged[dup_idx].bbox)
+        ):
             merged[dup_idx] = m_ins
     renumbered = [
         GlassInstance2D(

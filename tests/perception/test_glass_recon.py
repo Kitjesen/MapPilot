@@ -526,3 +526,54 @@ def test_segmenter_multiclass_softmax_sum() -> None:
     assert full_mask is not None and 0.20 < float(np.mean(full_mask)) < 0.45
 
 
+def test_segmenter_trans10k_12class_default_ids(monkeypatch) -> None:
+    from perception.glass_recon import OnnxGlassMaskSegmenter
+
+    monkeypatch.delenv("LINGTU_GLASS_MASK_CLASS_IDS", raising=False)
+
+    class _FakeSess12:
+        def run(self, _out, _feed):
+            logits = np.full((1, 12, 32, 32), -8.0, dtype=np.float32)
+            logits[0, 0, :, :] = 4.0  # background
+            logits[0, 8, 2:10, 2:10] = 6.0  # cup (must NOT trigger)
+            logits[0, 9, 8:28, 6:26] = 6.0  # wall (architectural glass)
+            return [logits]
+
+    seg = OnnxGlassMaskSegmenter("segformer_b0_trans10kv2.onnx")
+    seg._session = _FakeSess12()
+    seg._input_name = "pixel_values"
+    seg._input_hw = (32, 32)
+    seg._multiclass = True
+    img = np.zeros((120, 160, 3), dtype=np.uint8)
+    insts, full_mask = seg.segment(img)
+    assert len(insts) == 1
+    assert full_mask is not None
+    assert not bool(full_mask[15, 15])  # cup region excluded
+    assert bool(full_mask[60, 80])  # glass wall region kept
+
+
+def test_merge_prefers_wider_mask_frame_ring_plane() -> None:
+    from perception.glass_observation import GlassInstance2D
+    from perception.glass_recon import _merge_mask_and_recon
+
+    recon = GlassInstance2D(
+        instance_id=1,
+        label="glass_wall",
+        confidence=0.8,
+        bbox=(100.0, 50.0, 300.0, 350.0),
+        plane_3d={"source": "glass_recon", "p0": [2.0, -0.5], "p1": [2.0, 0.5]},
+    )
+    mask = GlassInstance2D(
+        instance_id=1,
+        label="glass_wall",
+        confidence=0.9,
+        bbox=(80.0, 40.0, 360.0, 380.0),
+        plane_3d={"source": "mask_frame_ring", "p0": [2.0, -0.8], "p1": [2.0, 0.8]},
+    )
+    merged = _merge_mask_and_recon((mask,), (recon,), 8)
+    assert len(merged) == 1
+    assert merged[0].plane_3d is not None
+    assert merged[0].plane_3d["source"] == "mask_frame_ring"
+
+
+
