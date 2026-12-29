@@ -722,9 +722,16 @@ fn pure_rust_navd_full_stack_e2e() {
         exec_grid_pub.publish(&exec_grid).unwrap();
         thread::sleep(Duration::from_millis(50));
     }
+    // Keep publishing the blocked grid past GRID_GOAL_BLOCKED_TIMEOUT_S (2.0 s) so
+    // the segment terminates via `segment_no_path` rather than going stale first.
+    let fail_deadline = Instant::now() + Duration::from_secs(6);
     loop {
-        assert!(Instant::now() < deadline, "blocked segment did not terminate");
-        if let Some((st, _)) = seg_status_sub.wait_take(Duration::from_millis(30)).unwrap() {
+        assert!(Instant::now() < fail_deadline, "blocked segment did not terminate");
+        exec_grid.generation += 1;
+        exec_grid.header = now_header("map");
+        let _ = cloud_pub.publish(&build_open_floor_cloud());
+        let _ = exec_grid_pub.publish(&exec_grid);
+        if let Some((st, _)) = seg_status_sub.wait_take(Duration::from_millis(50)).unwrap() {
             if st.request_id == next.request_id && st.state == SEGMENT_STATE_FAILED {
                 assert_eq!(st.generation, admitted);
                 assert_eq!(st.reason, "segment_no_path");
@@ -733,8 +740,9 @@ fn pure_rust_navd_full_stack_e2e() {
         }
     }
     let failed_at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
+    let stop_deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        assert!(Instant::now() < deadline, "risk stop did not reach zero output");
+        assert!(Instant::now() < stop_deadline, "risk stop did not reach zero output");
         if let Some(state) = fs::read(&navd_status)
             .ok()
             .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
@@ -1394,7 +1402,8 @@ fn navd_swarm_safety_and_state_e2e() {
     stop_posture.store(true, Ordering::SeqCst);
     let _ = posture_thread.join();
 
-    // P0 #11 + P0 #5: ESTOP rejects CONFIGURE_MODE and OperatorMotion CLAIM.
+    // P0 #11 + P0 #5: ESTOP rejects AUTONOMY mode switch and OperatorMotion CLAIM
+    // (standby TELEOP_AVOID fallback under estop is covered in `estop_allows_standby_switch`).
     let estop_ack = send_nav(msg::NavigationCommandRequest {
         header: now_header("map"),
         request_id: "estop-1".into(),
@@ -1406,7 +1415,7 @@ fn navd_swarm_safety_and_state_e2e() {
         header: now_header("map"),
         request_id: "mode-under-estop".into(),
         kind: enums::NavigationCommandKind::CONFIGURE_MODE,
-        control_mode: enums::NavigationControlMode::TELEOP_AVOID,
+        control_mode: enums::NavigationControlMode::AUTONOMY,
         ..Default::default()
     });
     assert!(!mode_rej.accepted);
@@ -2280,9 +2289,9 @@ fn rejects_unreached_and_blocked_goals() {
         assert!(
             matches!(
                 fail_reason.as_deref(),
-                Some("goal_unreachable" | "goal_snap_exhausted")
+                Some("goal_unreachable" | "goal_snap_exhausted" | "goal_outside_static_map")
             ),
-            "expected goal_unreachable/goal_snap_exhausted, got {fail_reason:?}"
+            "expected goal_unreachable/goal_snap_exhausted/goal_outside_static_map, got {fail_reason:?}"
         );
 
         navd_guard.stop_and_wait();

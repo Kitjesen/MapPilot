@@ -241,10 +241,20 @@ impl NavdRuntime {
                         }
                     }
                 } else if goal_running && self.route.has_path() {
-                    // Hold zero only during post-failure FSM backoff; keep MPPI rolling smoothly
-                    // while background replans (e.g. proactive obstacle detours) compute in flight,
-                    // since MPPI and the 3D safety gate verify every command against live voxels.
-                    if self.nav_fsm.snapshot().backoff_pending {
+                    let grid_blocked = self
+                        .active_goal
+                        .as_ref()
+                        .is_some_and(|g| g.grid_blocked_since_s.is_some());
+                    // Hold zero during post-failure FSM backoff or while waiting out a
+                    // blocked execution-grid patience window so the robot never drives into
+                    // a newly detected high-risk terrain barrier.
+                    if self.nav_fsm.snapshot().backoff_pending || grid_blocked {
+                        if grid_blocked {
+                            self.hold_reason = "execution_grid_blocked".to_owned();
+                            self.execution_state = enums::NavigationExecutionState::BLOCKED;
+                            self.smoother.reset();
+                            self.mppi_local.reset_shaper();
+                        }
                         (LtNavTwist::default(), false)
                     } else {
                         self.advance_via_milestones(pos);

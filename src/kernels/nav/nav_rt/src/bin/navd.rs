@@ -4565,6 +4565,18 @@ impl NavdRuntime {
             }
         }
         let Some((start_pos, start_yaw)) = self.pose else {
+            let _ = plan_result_pub.publish(&msg::PlanResult {
+                header: now_header(&self.map_frame),
+                request_id: req.request_id,
+                feasible: false,
+                start_valid: false,
+                reason: "odometry_unavailable".to_owned(),
+                elapsed_ms: 0.0,
+                planner: "octoplanner3d_rs".to_owned(),
+                start: msg::Point::default(),
+                goal: req.goal,
+                path: Vec::new(),
+            });
             return;
         };
         if self.geofence.map_no_go_corrupt() {
