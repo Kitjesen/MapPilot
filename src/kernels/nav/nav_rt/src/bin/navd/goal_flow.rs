@@ -92,6 +92,7 @@ pub(super) fn make_active_goal(
         spline_dirty: true,
         from_inspection: false,
         from_waypoints: false,
+        follow_ground_z: false,
         chunk_steps: Vec::new(),
         via_milestones: Vec::new(),
         via_cursor_idx: 0,
@@ -859,7 +860,17 @@ impl NavdRuntime {
         }
 
         if let Some((remaining_chunk, failure_policy)) = remaining_chain {
-            match self.plan_mapless_chain(pos, yaw, &remaining_chunk, failure_policy) {
+            let follow_ground_z = self
+                .active_goal
+                .as_ref()
+                .is_some_and(|g| g.follow_ground_z);
+            match self.plan_mapless_chain(
+                pos,
+                yaw,
+                &remaining_chunk,
+                failure_policy,
+                follow_ground_z,
+            ) {
                 Ok((stitched, milestones, skipped)) => {
                     self.record_waypoint_inline_skips(
                         &skipped,

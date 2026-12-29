@@ -683,7 +683,11 @@ impl NavdRuntime {
                 return false;
             }
             let d_xy = (g.goal_xyz[0] - pos[0]).hypot(g.goal_xyz[1] - pos[1]);
-            let d_z = (g.goal_xyz[2] - pos[2]).abs();
+            let d_z = if g.follow_ground_z {
+                0.0
+            } else {
+                (g.goal_xyz[2] - pos[2]).abs()
+            };
             let eff_rad = if on_stair {
                 g.acceptance_radius_m.min(0.18)
             } else {

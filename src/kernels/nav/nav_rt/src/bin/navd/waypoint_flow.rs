@@ -9,6 +9,10 @@ use lingtu_nav_rt::waypoints::{
     waypoint_checkpoint_path, ChunkStep, MissionAction, WaypointMission,
 };
 
+fn is_geo_route_mission(task_id: &str, reason: &str) -> bool {
+    task_id.starts_with("geo-route-") || reason.starts_with("geo_route:")
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct ViaMilestone {
     pub(super) step: ChunkStep,
@@ -465,6 +469,7 @@ impl NavdRuntime {
         let Some(g) = self.active_goal.as_mut() else {
             return;
         };
+        g.sync_ground_z(pos[2]);
         if !g.from_waypoints || g.via_milestones.len() <= 1 || g.reference_path.len() < 2 {
             return;
         }
@@ -613,13 +618,16 @@ impl NavdRuntime {
         let Some((start_pos, start_yaw)) = self.pose else {
             return Err("odometry_unavailable".to_owned());
         };
-        let Some((task_id, chunk, failure_policy)) = self.waypoint_mission.as_ref().map(|m| {
-            (
-                m.task_id.clone(),
-                m.build_next_chunk(),
-                m.failure_policy,
-            )
-        }) else {
+        let Some((task_id, mission_reason, chunk, failure_policy)) =
+            self.waypoint_mission.as_ref().map(|m| {
+                (
+                    m.task_id.clone(),
+                    m.reason.clone(),
+                    m.build_next_chunk(),
+                    m.failure_policy,
+                )
+            })
+        else {
             return Err("waypoint_mission_not_active".to_owned());
         };
         let Some(terminal) = chunk.last().cloned() else {
@@ -701,8 +709,14 @@ impl NavdRuntime {
         }
 
         // Mapless / live-odom stitched multi-point path (geofence + 3D local detour per leg).
-        let (stitched, milestones, skipped) =
-            self.plan_mapless_chain(start_pos, start_yaw, &chunk, failure_policy)?;
+        let follow_ground_z = is_geo_route_mission(&task_id, &mission_reason);
+        let (stitched, milestones, skipped) = self.plan_mapless_chain(
+            start_pos,
+            start_yaw,
+            &chunk,
+            failure_policy,
+            follow_ground_z,
+        )?;
         self.record_waypoint_inline_skips(&skipped, milestones.first().map(|m| &m.step));
         let actual_terminal = milestones.last().cloned().ok_or("empty_chain_path")?;
 
@@ -739,6 +753,7 @@ impl NavdRuntime {
             Arc::new(AtomicBool::new(false)),
         );
         new_goal.from_waypoints = true;
+        new_goal.follow_ground_z = follow_ground_z;
         new_goal.chunk_steps = milestones.iter().map(|m| m.step.clone()).collect();
         new_goal.via_milestones = milestones;
         new_goal.set_reference_path(stitched.clone());
@@ -770,6 +785,7 @@ impl NavdRuntime {
         start_yaw: f64,
         chunk: &[ChunkStep],
         failure_policy: i32,
+        follow_ground_z: bool,
     ) -> Result<(Vec<[f64; 3]>, Vec<ViaMilestone>, Vec<ChunkStep>), String> {
         let mut cur_pos = start_pos;
         let mut cur_yaw = start_yaw;
@@ -778,10 +794,14 @@ impl NavdRuntime {
         let mut skipped: Vec<ChunkStep> = Vec::new();
         let can_skip = failure_policy == enums::WaypointFailurePolicy::SKIP;
 
-        for (idx, step) in chunk.iter().enumerate() {
+        for (idx, raw_step) in chunk.iter().enumerate() {
+            let mut step = raw_step.clone();
+            if follow_ground_z {
+                step.xyz[2] = cur_pos[2];
+            }
             if let Err(err) = self.validate_mapless_leg(cur_pos, step.xyz) {
                 if can_skip && !step.is_home && idx + 1 < chunk.len() {
-                    skipped.push(step.clone());
+                    skipped.push(step);
                     continue;
                 }
                 if milestones.is_empty() {
@@ -793,7 +813,7 @@ impl NavdRuntime {
             append_stitched_leg(&mut stitched, &leg_pts);
             let snapped = *stitched.last().unwrap_or(&step.xyz);
             milestones.push(ViaMilestone {
-                step: step.clone(),
+                step,
                 path_index: stitched.len().saturating_sub(1),
                 snapped_xyz: snapped,
                 reached: false,

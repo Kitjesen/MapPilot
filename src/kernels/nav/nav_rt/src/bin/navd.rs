@@ -156,6 +156,7 @@ struct ActiveGoal {
     spline_dirty: bool,
     from_inspection: bool,
     from_waypoints: bool,
+    follow_ground_z: bool,
     chunk_steps: Vec<lingtu_nav_rt::waypoints::ChunkStep>,
     via_milestones: Vec<ViaMilestone>,
     via_cursor_idx: usize,
@@ -182,6 +183,29 @@ impl ActiveGoal {
         self.reference_path_flat = flatten_path_xyz(&pts);
         self.reference_path = pts;
         self.via_cursor_idx = 0;
+    }
+
+    // Mapless 2D outdoor geo-routes have no elevation map; track live ground Z on
+    // unreached points so climbing/descending > goal_height_tolerance_m (0.75 m) still
+    // advances via-points and reaches the destination while keeping 3D LiDAR safety intact.
+    fn sync_ground_z(&mut self, pos_z: f64) {
+        if !self.follow_ground_z || !pos_z.is_finite() || (self.goal_xyz[2] - pos_z).abs() <= 1e-3 {
+            return;
+        }
+        self.goal_xyz[2] = pos_z;
+        self.requested_goal_xyz[2] = pos_z;
+        for m in &mut self.via_milestones {
+            if !m.reached {
+                m.snapped_xyz[2] = pos_z;
+                m.step.xyz[2] = pos_z;
+            }
+        }
+        for (i, pt) in self.reference_path.iter_mut().enumerate() {
+            pt[2] = pos_z;
+            if 3 * i + 2 < self.reference_path_flat.len() {
+                self.reference_path_flat[3 * i + 2] = pos_z;
+            }
+        }
     }
 
     fn has_unreached_via(&self) -> bool {
@@ -5209,6 +5233,7 @@ mod tests {
             spline_dirty: false,
             from_inspection: false,
             from_waypoints: false,
+            follow_ground_z: false,
             chunk_steps: Vec::new(),
             via_milestones: Vec::new(),
             via_cursor_idx: 0,
@@ -5870,6 +5895,7 @@ mod tests {
             spline_dirty: false,
             from_inspection: false,
             from_waypoints: false,
+            follow_ground_z: false,
             chunk_steps: Vec::new(),
             via_milestones: Vec::new(),
             via_cursor_idx: 0,
@@ -6187,6 +6213,7 @@ mod tests {
             spline_dirty: false,
             from_inspection: false,
             from_waypoints: false,
+            follow_ground_z: false,
             chunk_steps: Vec::new(),
             via_milestones: Vec::new(),
             via_cursor_idx: 0,
@@ -9478,6 +9505,77 @@ mod tests {
         assert!(
             slice_flat.len() < same_floor.len(),
             "same-floor loop returning within 1.8 m of pos must still truncate lookahead"
+        );
+    }
+
+    // Mapless 2D geo-route tracks live slope Z so climbing > 0.75 m still advances via-points
+    // and reaches the destination, while regular 3D waypoints keep strict Z checks.
+    #[test]
+    fn geo_route_mapless_follows_slope_z() {
+        let mut cfg = NavdConfig::default();
+        cfg.control_mode = enums::NavigationControlMode::AUTONOMY;
+        cfg.require_localization_health = Some(false);
+        let mut rt = NavdRuntime::new(cfg);
+        let base_mono = rt.start_instant.elapsed().as_secs_f64();
+        seed_autonomy_floor(&mut rt, base_mono);
+        let pubs = TestNavPubs::new(274);
+
+        let make_req = |task_id: &str, reason: &str| msg::WaypointMissionRequest {
+            header: now_header("map"),
+            client_id: "geo_route".into(),
+            task_id: task_id.into(),
+            request_id: format!("req-{task_id}"),
+            kind: enums::WaypointCommandKind::START,
+            loop_mode: enums::WaypointLoopMode::ONCE,
+            loop_count: 1,
+            failure_policy: enums::WaypointFailurePolicy::SKIP,
+            default_radius_m: 1.5,
+            reason: reason.into(),
+            waypoints: vec![
+                make_wp_item("wp-1", 10.0, 0.0, 0.35, true, 0.0),
+                make_wp_item("wp-2", 20.0, 0.0, 0.35, false, 0.0),
+            ],
+            ..Default::default()
+        };
+
+        // 1) Mapless geo-route: climb +1.5 m (> 0.75 m tolerance) still advances wp-1 & reaches wp-2.
+        rt.handle_waypoint_request(
+            &make_req("geo-route-hill", "geo_route:hill"),
+            10.0,
+            base_mono,
+            &pubs.wp_ack,
+            &pubs.wp_status,
+            &pubs.goal,
+            &pubs.global_path,
+            &pubs.seg_status,
+        );
+        assert!(rt.active_goal.as_ref().unwrap().follow_ground_z);
+        rt.advance_via_milestones([10.0, 0.0, 1.85]);
+        assert!(
+            rt.active_goal.as_ref().unwrap().via_milestones[0].reached,
+            "mapless geo-route via-point must advance after climbing 1.5 m slope"
+        );
+        assert!(
+            rt.goal_reached_in_recovery([20.0, 0.0, 2.35], 0.0, false),
+            "mapless geo-route terminal goal must reach after climbing 2.0 m slope"
+        );
+
+        // 2) Regular non-geo 3D mission keeps strict Z check (multi-floor safety intact).
+        rt.handle_waypoint_request(
+            &make_req("patrol-3d", "patrol"),
+            11.0,
+            base_mono + 1.0,
+            &pubs.wp_ack,
+            &pubs.wp_status,
+            &pubs.goal,
+            &pubs.global_path,
+            &pubs.seg_status,
+        );
+        assert!(!rt.active_goal.as_ref().unwrap().follow_ground_z);
+        rt.advance_via_milestones([10.0, 0.0, 1.85]);
+        assert!(
+            !rt.active_goal.as_ref().unwrap().via_milestones[0].reached,
+            "3D waypoint at z=0.35 must NOT advance when robot is at z=1.85"
         );
     }
 
