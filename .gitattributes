@@ -11,6 +11,8 @@ sim/packages/payloads/fictional_rws_01/1.0.0/payload.package.yaml text eol=lf
 sim/packages/payloads/fictional_rws_01/1.0.0/visual/payload.visual-projection.json text eol=lf
 sim/packages/scenarios/open_field_pedestrian_crossing/1.1.0/physics/pedestrian_capsule.xml text eol=lf
 scripts/deploy/**/*.service text eol=lf
+scripts/deploy/**/*.conf text eol=lf
+scripts/deploy/**/*.rules text eol=lf
 docs/04-deployment/services/*.service text eol=lf
 docs/04-deployment/services/*.sh text eol=lf
 
