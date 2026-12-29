@@ -70,10 +70,12 @@ pub(crate) fn read_gnss_location_blocking() -> Value {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/dev/shm/lingtu/gnss_status.json"));
 
-    let base = |state: &str, age_s: Value, loc: Value| {
+    let make_payload = |state: &str, age_s: Value, loc: Value, heading: Value, ntrip_bytes: Value| {
         json!({
             "state": state,
             "location": loc,
+            "heading": heading,
+            "ntrip_bytes": ntrip_bytes,
             "datum": "WGS84",
             "age_s": age_s,
         })
@@ -82,22 +84,71 @@ pub(crate) fn read_gnss_location_blocking() -> Value {
     let raw = match fs::read_to_string(&path) {
         Ok(s) => s,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return base("unavailable", Value::Null, Value::Null);
+            return make_payload("unavailable", Value::Null, Value::Null, Value::Null, Value::Null);
         }
-        Err(_) => return base("invalid", Value::Null, Value::Null),
+        Err(_) => {
+            return make_payload("invalid", Value::Null, Value::Null, Value::Null, Value::Null);
+        }
     };
     let Ok(snapshot) = serde_json::from_str::<Value>(&raw) else {
-        return base("invalid", Value::Null, Value::Null);
+        return make_payload("invalid", Value::Null, Value::Null, Value::Null, Value::Null);
     };
     let Some(obj) = snapshot.as_object() else {
-        return base("invalid", Value::Null, Value::Null);
+        return make_payload("invalid", Value::Null, Value::Null, Value::Null, Value::Null);
     };
+
+    let now_s = unix_now_s();
+    let ntrip_bytes = obj
+        .get("ntrip_bytes")
+        .filter(|v| !v.is_boolean())
+        .and_then(Value::as_u64)
+        .map(|n| json!(n))
+        .unwrap_or(Value::Null);
+    let heading_val = obj
+        .get("heading")
+        .and_then(Value::as_object)
+        .and_then(|h| {
+            if h.get("valid").and_then(Value::as_bool) != Some(true) {
+                return None;
+            }
+            let finite = |k: &str| {
+                h.get(k)
+                    .filter(|v| !v.is_boolean())
+                    .and_then(Value::as_f64)
+                    .filter(|n| n.is_finite())
+            };
+            let yaw = finite("yaw_enu_rad")?;
+            let deg = finite("heading_deg")?;
+            let baseline = finite("baseline_m")?;
+            let h_ts = finite("ts")?;
+            let h_fix = h
+                .get("fix_type")
+                .filter(|v| !v.is_boolean())
+                .and_then(Value::as_i64)?;
+            let h_age = now_s - h_ts;
+            if !(-1.0..=3.0).contains(&h_age) {
+                return None;
+            }
+            Some(json!({
+                "yaw_enu_rad": yaw,
+                "heading_deg": deg,
+                "baseline_m": baseline,
+                "fix_type": h_fix,
+                "timestamp": h_ts,
+                "age_s": h_age.max(0.0),
+                "valid": true,
+            }))
+        })
+        .unwrap_or(Value::Null);
+
     let loc_val = match obj.get("location") {
-        None | Some(Value::Null) => return base("no_fix", Value::Null, Value::Null),
+        None | Some(Value::Null) => {
+            return make_payload("no_fix", Value::Null, Value::Null, heading_val, ntrip_bytes);
+        }
         Some(v) => v,
     };
     let Some(loc) = loc_val.as_object() else {
-        return base("invalid", Value::Null, Value::Null);
+        return make_payload("invalid", Value::Null, Value::Null, heading_val, ntrip_bytes);
     };
 
     let finite_num = |key: &str, limit: Option<f64>| -> Option<f64> {
@@ -122,24 +173,30 @@ pub(crate) fn read_gnss_location_blocking() -> Value {
         finite_num("lon", Some(180.0)),
         finite_num("ts", None),
     ) else {
-        return base("invalid", Value::Null, Value::Null);
+        return make_payload("invalid", Value::Null, Value::Null, heading_val, ntrip_bytes);
     };
 
     let fix_type = match loc.get("fix_type") {
         Some(v) if !v.is_boolean() => match v.as_i64() {
             Some(f) if (1..=8).contains(&f) => f,
-            _ => return base("no_fix", Value::Null, Value::Null),
+            _ => return make_payload("no_fix", Value::Null, Value::Null, heading_val, ntrip_bytes),
         },
-        _ => return base("no_fix", Value::Null, Value::Null),
+        _ => return make_payload("no_fix", Value::Null, Value::Null, heading_val, ntrip_bytes),
     };
 
-    let age = unix_now_s() - ts;
+    let age = now_s - ts;
     if age < -1.0 {
-        return base("invalid", Value::Null, Value::Null);
+        return make_payload("invalid", Value::Null, Value::Null, heading_val, ntrip_bytes);
     }
     let clamped_age = age.max(0.0);
     if age > 3.0 {
-        return base("stale", json!(clamped_age), Value::Null);
+        return make_payload(
+            "stale",
+            json!(clamped_age),
+            Value::Null,
+            heading_val,
+            ntrip_bytes,
+        );
     }
 
     let accuracy = loc
@@ -148,7 +205,7 @@ pub(crate) fn read_gnss_location_blocking() -> Value {
         .and_then(Value::as_f64)
         .filter(|a| a.is_finite() && *a >= 0.0);
 
-    base(
+    make_payload(
         "ready",
         json!(clamped_age),
         json!({
@@ -158,6 +215,8 @@ pub(crate) fn read_gnss_location_blocking() -> Value {
             "timestamp": ts,
             "accuracy_m": accuracy,
         }),
+        heading_val,
+        ntrip_bytes,
     )
 }
 

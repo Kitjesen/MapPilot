@@ -185,7 +185,7 @@ def test_amap_client_http_roundtrip():
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
             qs = parse_qs(parsed.query)
-            if parsed.path == "/v5/place/text":
+            if parsed.path == "/v3/place/text":
                 body = {
                     "status": "1",
                     "info": "OK",
@@ -195,8 +195,7 @@ def test_amap_client_http_roundtrip():
                         {"id": "B0TEST01", "name": "乐乐茶(大学路店)", "address": "大学路76号", "location": p1, "type": "餐饮服务"}
                     ],
                 }
-            elif parsed.path == "/v5/direction/walking":
-                assert "polyline" in qs.get("show_fields", [""])[0]
+            elif parsed.path == "/v3/direction/walking":
                 body = {
                     "status": "1",
                     "info": "ok",
@@ -208,15 +207,17 @@ def test_amap_client_http_roundtrip():
                         "paths": [
                             {
                                 "distance": "40",
-                                "cost": {"duration": "32"},
+                                "duration": "32",
                                 "steps": [
                                     {
                                         "instruction": "向东步行40米",
                                         "orientation": "东",
-                                        "road_name": "大学路",
-                                        "step_distance": "40",
-                                        "cost": {"duration": "32"},
-                                        "navi": {"action": "直行", "assistant_action": "", "walk_type": "0"},
+                                        "road": "大学路",
+                                        "distance": "40",
+                                        "duration": "32",
+                                        "action": "直行",
+                                        "assistant_action": [],
+                                        "walk_type": "0",
                                         "polyline": f"{p0};{p1}",
                                     }
                                 ],

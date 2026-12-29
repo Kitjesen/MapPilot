@@ -28,6 +28,16 @@ pub struct Location {
     pub accuracy_m: Option<f64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeadingSnapshot {
+    pub yaw_enu_rad: f64,
+    pub heading_deg: f64,
+    pub baseline_m: f64,
+    pub fix_type: i32,
+    pub ts: f64,
+    pub valid: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Status {
     pub nmea_lines: u64,
@@ -41,6 +51,7 @@ pub struct Status {
     pub device: String,
     pub last_error: String,
     pub location: Option<Location>,
+    pub heading: Option<HeadingSnapshot>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -56,6 +67,9 @@ impl Status {
         self.last_ts = stamp_s;
         self.last_error = error.to_owned();
         self.location = None;
+        if error == "nmea_timeout" || error.starts_with("serial") {
+            self.heading = None;
+        }
         if error.is_empty() && fix.has_fix && (1..=8).contains(&fix.fix_type) {
             if let (Some(lat), Some(lon)) = (fix.latitude_deg, fix.longitude_deg) {
                 if lat.is_finite() && lat.abs() <= 90.0 && lon.is_finite() && lon.abs() <= 180.0 {
@@ -74,6 +88,34 @@ impl Status {
                     });
                 }
             }
+        }
+    }
+
+    pub fn update_heading(
+        &mut self,
+        yaw_enu_rad: f64,
+        heading_deg: f64,
+        baseline_m: f64,
+        fix_type: i32,
+        valid: bool,
+        stamp_s: f64,
+    ) {
+        if valid
+            && yaw_enu_rad.is_finite()
+            && heading_deg.is_finite()
+            && baseline_m.is_finite()
+            && stamp_s.is_finite()
+        {
+            self.heading = Some(HeadingSnapshot {
+                yaw_enu_rad,
+                heading_deg,
+                baseline_m,
+                fix_type,
+                ts: stamp_s,
+                valid: true,
+            });
+        } else {
+            self.heading = None;
         }
     }
 }
@@ -238,11 +280,13 @@ pub fn format_status_json(status: &Status) -> String {
     push_json_str_utf8(&mut out, &status.device);
     let _ = write!(
         out,
-        ",\"nmea_lines\":{},\"fixes\":{},\"statuses\":{},\"odometry\":{},\"last_fix_type\":{},\"last_ts\":",
+        ",\"nmea_lines\":{},\"fixes\":{},\"headings\":{},\"statuses\":{},\"odometry\":{},\"ntrip_bytes\":{},\"last_fix_type\":{},\"last_ts\":",
         status.nmea_lines,
         status.fixes,
+        status.headings,
         status.statuses,
         status.odometry,
+        status.ntrip_bytes,
         status.last_fix_type,
     );
     push_json_f64(&mut out, status.last_ts);
@@ -262,6 +306,24 @@ pub fn format_status_json(status: &Status) -> String {
             None => out.push_str("null"),
         }
         out.push('}');
+    } else {
+        out.push_str("null");
+    }
+    out.push_str(",\"heading\":");
+    if let Some(h) = status.heading {
+        out.push_str("{\"yaw_enu_rad\":");
+        push_json_f64(&mut out, h.yaw_enu_rad);
+        out.push_str(",\"heading_deg\":");
+        push_json_f64(&mut out, h.heading_deg);
+        out.push_str(",\"baseline_m\":");
+        push_json_f64(&mut out, h.baseline_m);
+        let _ = write!(out, ",\"fix_type\":{},\"ts\":", h.fix_type);
+        push_json_f64(&mut out, h.ts);
+        out.push_str(if h.valid {
+            ",\"valid\":true}"
+        } else {
+            ",\"valid\":false}"
+        });
     } else {
         out.push_str("null");
     }
@@ -312,6 +374,28 @@ mod tests {
         let rest = &json[start..];
         let end = rest.find([',', '}']).unwrap_or(rest.len());
         rest[..end].parse::<f64>().unwrap()
+    }
+
+    // Verifies heading snapshot and ntrip_bytes serialization and stale/invalid clearing.
+    #[test]
+    fn heading_and_ntrip_snapshot() {
+        let mut status = Status {
+            device: "/dev/rtk".to_owned(),
+            ntrip_bytes: 4096,
+            headings: 7,
+            ..Default::default()
+        };
+        status.update_heading(1.5707963267948966, 0.0, 0.327, 4, true, 1_794_110_400.5);
+        let json = format_status_json(&status);
+        assert!(json.contains("\"headings\":7"));
+        assert!(json.contains("\"ntrip_bytes\":4096"));
+        assert!((extract_json_f64(&json, "yaw_enu_rad") - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
+        assert!((extract_json_f64(&json, "baseline_m") - 0.327).abs() < 1e-9);
+        assert!(json.contains("\"valid\":true}"));
+
+        status.update_heading(0.0, 90.0, 0.327, 0, false, 1_794_110_401.0);
+        assert!(status.heading.is_none());
+        assert!(format_status_json(&status).contains("\"heading\":null"));
     }
 
     // Mirrors the retired C++ test_snapshot.cpp status JSON and atomic rename contract.

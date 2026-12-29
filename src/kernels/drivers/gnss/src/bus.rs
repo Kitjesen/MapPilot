@@ -176,6 +176,14 @@ impl GnssBus {
             eprintln!("zenoh_publish(gnss_heading): {err}");
         }
         status.headings += 1;
+        status.update_heading(
+            msg.yaw_enu_rad,
+            msg.heading_deg,
+            msg.baseline_m,
+            msg.heading_fix_type,
+            msg.valid,
+            stamp_s,
+        );
     }
 
     pub fn publish_status(

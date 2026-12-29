@@ -176,20 +176,25 @@ def _friendly_amap_error(info: str) -> str:
     return _AMAP_INFO_LABELS.get(code, info or "高德接口返回异常")
 
 
+def _amap_str(value: Any) -> str:
+    """Amap v3 uses `[]` for empty optional string fields like `address` or `road`."""
+    return value if isinstance(value, str) else ""
+
+
 def verify_amap_web_key(web_key: str | None = None, *, timeout_s: float = 5.0) -> dict[str, Any]:
-    """Verify the Web Service Key with a lightweight Amap v5 place search."""
+    """Verify the Web Service Key with a lightweight Amap v3 place search."""
     base_url, api_key, is_local = _amap_base_and_key(web_key)
     if not api_key and not is_local:
         return {"ok": False, "error": "未配置算路 Key"}
     params: dict[str, str] = {
         "keywords": "咖啡",
         "city": "上海",
-        "page_size": "1",
+        "offset": "1",
         "output": "json",
     }
     if api_key:
         params["key"] = api_key
-    url = f"{base_url}/v5/place/text?{urllib.parse.urlencode(params)}"
+    url = f"{base_url}/v3/place/text?{urllib.parse.urlencode(params)}"
     try:
         status, body, _ = _open_url(url, is_local=is_local, timeout_s=timeout_s)
         data = json.loads(body.decode("utf-8"))
@@ -284,7 +289,7 @@ def search_geographic_pois(
     limit: int = 8,
     timeout_s: float = 5.0,
 ) -> dict[str, Any]:
-    """Search Amap v5 POIs with automatic zero-key OSM Nominatim fallback when quota is exhausted."""
+    """Search Amap v3 POIs with automatic zero-key OSM Nominatim fallback when quota is exhausted."""
     q = keywords.strip()
     if not q:
         return {"ok": False, "error": "请输入搜索关键词", "pois": []}
@@ -294,17 +299,16 @@ def search_geographic_pois(
 
     params: dict[str, str] = {
         "keywords": q,
-        "page_size": str(max(1, min(20, int(limit)))),
+        "offset": str(max(1, min(20, int(limit)))),
+        "extensions": "base",
         "output": "json",
     }
     if city.strip():
-        params["region"] = city.strip()
-    if location_gcj02 is not None:
-        params["location"] = f"{location_gcj02[0]:.6f},{location_gcj02[1]:.6f}"
+        params["city"] = city.strip()
     if api_key:
         params["key"] = api_key
 
-    url = f"{base_url}/v5/place/text?{urllib.parse.urlencode(params)}"
+    url = f"{base_url}/v3/place/text?{urllib.parse.urlencode(params)}"
     try:
         status, body, _ = _open_url(url, is_local=is_local, timeout_s=timeout_s)
         data = json.loads(body.decode("utf-8"))
@@ -330,11 +334,11 @@ def search_geographic_pois(
             continue
         pois_out.append(
             {
-                "poi_id": str(item.get("id") or ""),
-                "name": str(item.get("name") or ""),
-                "address": str(item.get("address") or ""),
-                "cityname": str(item.get("cityname") or ""),
-                "adname": str(item.get("adname") or ""),
+                "poi_id": _amap_str(item.get("id")),
+                "name": _amap_str(item.get("name")),
+                "address": _amap_str(item.get("address")),
+                "cityname": _amap_str(item.get("cityname")),
+                "adname": _amap_str(item.get("adname")),
                 "longitude": lng,
                 "latitude": lat,
                 "datum": "GCJ02",
@@ -565,12 +569,11 @@ def plan_geographic_route(
     params = {
         "origin": f"{o_lng:.6f},{o_lat:.6f}",
         "destination": f"{d_lng:.6f},{d_lat:.6f}",
-        "show_fields": "cost,navi,polyline",
         "output": "json",
     }
     if api_key:
         params["key"] = api_key
-    url = f"{base_url}/v5/direction/walking?{urllib.parse.urlencode(params)}"
+    url = f"{base_url}/v3/direction/walking?{urllib.parse.urlencode(params)}"
     try:
         status, body, _ = _open_url(url, is_local=is_local, timeout_s=timeout_s)
         data = json.loads(body.decode("utf-8"))
@@ -620,10 +623,10 @@ def plan_geographic_route(
         cost = step.get("cost") if isinstance(step.get("cost"), dict) else {}
         steps_out.append(
             {
-                "instruction": str(step.get("instruction") or ""),
-                "road_name": str(step.get("road_name") or ""),
-                "distance_m": float(step.get("step_distance") or 0.0),
-                "duration_s": float(cost.get("duration") or 0.0),
+                "instruction": _amap_str(step.get("instruction")),
+                "road_name": _amap_str(step.get("road_name")) or _amap_str(step.get("road")),
+                "distance_m": float(step.get("distance") or step.get("step_distance") or 0.0),
+                "duration_s": float(step.get("duration") or cost.get("duration") or 0.0),
                 "walk_type": str(step.get("walk_type") or "0"),
             }
         )
@@ -631,6 +634,7 @@ def plan_geographic_route(
     cost0 = path0.get("cost") if isinstance(path0.get("cost"), dict) else {}
     return {
         "ok": True,
+        "source": "amap",
         "distance_m": float(path0.get("distance") or 0.0),
         "duration_s": float(cost0.get("duration") or path0.get("duration") or 0.0),
         "origin_gcj02": [o_lng, o_lat],

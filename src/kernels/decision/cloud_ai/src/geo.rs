@@ -118,6 +118,16 @@ pub fn lla_to_enu(
     ]
 }
 
+/// Wrap an angle in radians to `(-pi, pi]`.
+pub fn wrap_pi(mut angle: f64) -> f64 {
+    angle = (angle + PI).rem_euclid(2.0 * PI) - PI;
+    if angle <= -PI {
+        angle + 2.0 * PI
+    } else {
+        angle
+    }
+}
+
 /// 4-DoF rigid transform linking WGS-84 ENU at `(origin_lat_deg, origin_lon_deg)` to `map` frame:
 /// `p_map = R_z(yaw_enu_to_map_rad) * p_enu + t_enu_to_map_m`.
 /// Matches `lingtu_map_opt_core::georef::MapGeoRef` (`georef.json`).
@@ -152,14 +162,26 @@ impl GeoAnchor {
     /// Construct a live mapless anchor (`map = ENU`, matching `slamd`'s `mapless_auto_anchor`)
     /// centered at the robot's current WGS-84 GNSS reading and local `map` pose.
     pub fn from_live_gnss(lat_deg: f64, lon_deg: f64, robot_map_xyz: [f64; 3]) -> Option<Self> {
+        Self::from_live_gnss_with_yaw(lat_deg, lon_deg, robot_map_xyz, 0.0, "live_gnss_enu")
+    }
+
+    /// Construct a live mapless anchor aligned with a known `yaw_enu_to_map_rad` rotation
+    /// (`wrap_pi(robot_map_yaw - gnss_yaw_enu_rad)` when dual-antenna heading is locked).
+    pub fn from_live_gnss_with_yaw(
+        lat_deg: f64,
+        lon_deg: f64,
+        robot_map_xyz: [f64; 3],
+        yaw_enu_to_map_rad: f64,
+        source: &str,
+    ) -> Option<Self> {
         let anchor = Self {
             origin_lat_deg: lat_deg,
             origin_lon_deg: lon_deg,
             origin_alt_m: 0.0,
             t_enu_to_map_m: robot_map_xyz,
-            yaw_enu_to_map_rad: 0.0,
+            yaw_enu_to_map_rad: wrap_pi(yaw_enu_to_map_rad),
             locked: true,
-            source: "live_gnss_enu".to_owned(),
+            source: source.to_owned(),
         };
         anchor.is_valid().then_some(anchor)
     }
@@ -593,13 +615,13 @@ pub async fn verify_amap_web_key(explicit_web_key: Option<&str>) -> Value {
     let mut params = vec![
         ("keywords", "咖啡".to_owned()),
         ("city", "上海".to_owned()),
-        ("page_size", "1".to_owned()),
+        ("offset", "1".to_owned()),
         ("output", "json".to_owned()),
     ];
     if !api_key.is_empty() {
         params.push(("key", api_key));
     }
-    let url = format!("{base}/v5/place/text?{}", encode_query(&params));
+    let url = format!("{base}/v3/place/text?{}", encode_query(&params));
     match http_get_json(&url, Duration::from_secs(6)).await {
         Ok((status, data)) => {
             let ok_flag = data.get("status").and_then(Value::as_str).unwrap_or("") == "1";
@@ -774,20 +796,18 @@ pub async fn search_pois(req: &PoiSearchRequest) -> PoiSearchResponse {
 
     let mut params = vec![
         ("keywords", q.to_owned()),
-        ("page_size", req.limit.clamp(1, 20).to_string()),
+        ("offset", req.limit.clamp(1, 20).to_string()),
+        ("extensions", "base".to_owned()),
         ("output", "json".to_owned()),
     ];
     if !req.city.trim().is_empty() {
-        params.push(("region", req.city.trim().to_owned()));
-    }
-    if let Some((lng, lat)) = req.location_gcj02 {
-        params.push(("location", format!("{lng:.6},{lat:.6}")));
+        params.push(("city", req.city.trim().to_owned()));
     }
     if !api_key.is_empty() {
         params.push(("key", api_key));
     }
 
-    let url = format!("{base}/v5/place/text?{}", encode_query(&params));
+    let url = format!("{base}/v3/place/text?{}", encode_query(&params));
     let (status, data) = match http_get_json(&url, Duration::from_secs(6)).await {
         Ok(res) => res,
         Err(err) => {
@@ -1078,14 +1098,13 @@ pub async fn plan_walking_route(
     let mut params = vec![
         ("origin", format!("{o_lng:.6},{o_lat:.6}")),
         ("destination", format!("{d_lng:.6},{d_lat:.6}")),
-        ("show_fields", "cost,navi,polyline".to_owned()),
         ("output", "json".to_owned()),
     ];
     if !api_key.is_empty() {
         params.push(("key", api_key));
     }
 
-    let url = format!("{base}/v5/direction/walking?{}", encode_query(&params));
+    let url = format!("{base}/v3/direction/walking?{}", encode_query(&params));
     let (status, data) = match http_get_json(&url, Duration::from_secs(6)).await {
         Ok(r) => r,
         Err(err) => {
@@ -1131,6 +1150,16 @@ pub async fn plan_walking_route(
         };
     }
 
+    parse_amap_walking_response(&data, o_lng, o_lat, d_lng, d_lat)
+}
+
+fn parse_amap_walking_response(
+    data: &Value,
+    o_lng: f64,
+    o_lat: f64,
+    d_lng: f64,
+    d_lat: f64,
+) -> WalkingRouteResponse {
     let Some(path0) = data
         .get("route")
         .and_then(|r| r.get("paths"))
@@ -1189,19 +1218,27 @@ pub async fn plan_walking_route(
                     other => other.to_string(),
                 })
                 .unwrap_or_else(|| "0".to_owned());
-            let dur_s = parse_f64_field(st.get("cost").and_then(|c| c.get("duration")));
+            let dur_s = parse_f64_field(
+                st.get("duration")
+                    .or_else(|| st.get("cost").and_then(|c| c.get("duration"))),
+            );
+            let step_dist = parse_f64_field(
+                st.get("distance").or_else(|| st.get("step_distance")),
+            );
+            let road_name = st
+                .get("road_name")
+                .and_then(Value::as_str)
+                .or_else(|| st.get("road").and_then(Value::as_str))
+                .unwrap_or("")
+                .to_owned();
             steps.push(RouteStepItem {
                 instruction: st
                     .get("instruction")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned(),
-                road_name: st
-                    .get("road_name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                distance_m: parse_f64_field(st.get("step_distance")),
+                road_name,
+                distance_m: step_dist,
                 duration_s: dur_s,
                 walk_type,
             });
@@ -1345,6 +1382,69 @@ mod tests {
         let last = wps.last().unwrap();
         let expected_dest = anchor.gcj02_to_map_xyz(poly.last().unwrap()[0], poly.last().unwrap()[1], 0.35);
         assert!((last[0] - expected_dest[0]).hypot(last[1] - expected_dest[1]) < 0.05);
+    }
+
+    #[test]
+    fn live_gnss_yaw_aligns_enu_to_map() {
+        // Robot booted facing due North (gnss_yaw_enu = +pi/2, map_yaw = 0) -> yaw_enu_to_map = -pi/2.
+        let yaw_enu_to_map = wrap_pi(0.0 - std::f64::consts::FRAC_PI_2);
+        let anchor = GeoAnchor::from_live_gnss_with_yaw(
+            31.3025,
+            121.5092,
+            [1.0, 2.0, 0.35],
+            yaw_enu_to_map,
+            "live_gnss_dual_antenna",
+        )
+        .unwrap();
+        // Point ~111 m due North must project ahead (+X in map frame).
+        let north_pt = anchor.wgs84_to_map_xyz(121.5092, 31.3035, 0.35);
+        assert!((north_pt[0] - 1.0) > 100.0 && (north_pt[1] - 2.0).abs() < 1.0);
+        // Point ~95 m due East must project right (-Y in right-handed FLU map frame).
+        let east_pt = anchor.wgs84_to_map_xyz(121.5102, 31.3025, 0.35);
+        assert!((east_pt[0] - 1.0).abs() < 1.0 && (east_pt[1] - 2.0) < -80.0);
+    }
+
+    #[test]
+    fn parse_amap_v3_walking_and_array_road() {
+        let raw = json!({
+            "status": "1",
+            "info": "ok",
+            "route": {
+                "paths": [{
+                    "distance": "120",
+                    "duration": "96",
+                    "steps": [
+                        {
+                            "instruction": "沿大学路向东步行80米",
+                            "road": "大学路",
+                            "distance": "80",
+                            "duration": "64",
+                            "walk_type": "0",
+                            "polyline": "121.5100,31.3020;121.5108,31.3020"
+                        },
+                        {
+                            "instruction": "右转步行40米",
+                            "road": [],
+                            "distance": "40",
+                            "duration": "32",
+                            "walk_type": "1",
+                            "polyline": "121.5108,31.3020;121.5108,31.3016"
+                        }
+                    ]
+                }]
+            }
+        });
+        let res = parse_amap_walking_response(&raw, 121.5100, 31.3020, 121.5108, 31.3016);
+        assert!(res.ok);
+        assert_eq!(res.distance_m, Some(120.0));
+        assert_eq!(res.duration_s, Some(96.0));
+        assert_eq!(res.polyline_gcj02.len(), 3);
+        assert_eq!(res.steps.len(), 2);
+        assert_eq!(res.steps[0].road_name, "大学路");
+        assert_eq!(res.steps[0].distance_m, 80.0);
+        assert_eq!(res.steps[0].duration_s, 64.0);
+        assert_eq!(res.steps[1].road_name, "");
+        assert_eq!(res.steps[1].walk_type, "1");
     }
 
     #[tokio::test]

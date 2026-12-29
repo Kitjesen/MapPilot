@@ -1,7 +1,7 @@
-"""Amap (AutoNavi) Web Service v5/v3 compatible route client and drift-tolerant follower.
+"""Amap (AutoNavi) Web Service v3 compatible route client and drift-tolerant follower.
 
-Targets real ``https://restapi.amap.com`` endpoints (``/v5/place/text``,
-``/v5/direction/walking``, ``/v3/geocode/regeo``) and seamlessly switches to a
+Targets real ``https://restapi.amap.com`` endpoints (``/v3/place/text``,
+``/v3/direction/walking``, ``/v3/geocode/regeo``) and seamlessly switches to a
 local simulation mirror via ``AMAP_BASE_URL`` with zero caller changes.
 
 Coordinate boundary:
@@ -360,16 +360,17 @@ class AmapRouteClient:
         types: str | None = None,
         page_size: int = 5,
     ) -> list[AmapPOI]:
-        """Query ``GET /v5/place/text`` and project each POI into local ENU meters."""
+        """Query ``GET /v3/place/text`` and project each POI into local ENU meters."""
         data = self._get_json(
-            "/v5/place/text",
+            "/v3/place/text",
             {
                 "keywords": keywords,
                 "types": types,
-                "region": region,
-                "city_limit": "true" if city_limit else "false",
-                "page_size": max(1, min(25, int(page_size))),
-                "page_num": 1,
+                "city": region,
+                "citylimit": "true" if city_limit else "false",
+                "offset": max(1, min(25, int(page_size))),
+                "page": 1,
+                "extensions": "base",
             },
         )
         pois: list[AmapPOI] = []
@@ -404,7 +405,7 @@ class AmapRouteClient:
         isindoor: int = 0,
         reject_escalator: bool = True,
     ) -> list[MacroRoute]:
-        """Query ``GET /v5/direction/walking`` and decode steps + ENU polylines."""
+        """Query ``GET /v3/direction/walking`` and decode steps + ENU polylines."""
         o_lng, o_lat = (
             (float(origin_xy[0]), float(origin_xy[1]))
             if origin_is_lnglat
@@ -416,7 +417,7 @@ class AmapRouteClient:
             else self.georef.local_to_amap(dest_xy[0], dest_xy[1])
         )
         data = self._get_json(
-            "/v5/direction/walking",
+            "/v3/direction/walking",
             {
                 "origin": format_lnglat(o_lng, o_lat),
                 "destination": format_lnglat(d_lng, d_lat),
@@ -424,7 +425,6 @@ class AmapRouteClient:
                 "destination_id": destination_id,
                 "alternative_route": max(1, min(3, int(alternative_route))),
                 "isindoor": int(isindoor),
-                "show_fields": "cost,navi,polyline",
             },
         )
         return parse_walking_response(data, self.georef, reject_escalator=reject_escalator)
@@ -500,7 +500,7 @@ def parse_walking_response(
                     index=s_idx,
                     instruction=_as_str(step_obj.get("instruction")),
                     orientation=_as_str(step_obj.get("orientation")),
-                    road_name=_as_str(step_obj.get("road_name")),
+                    road_name=_as_str(step_obj.get("road_name")) or _as_str(step_obj.get("road")),
                     step_distance_m=step_dist,
                     duration_s=step_dur,
                     action=_as_str(navi.get("action", step_obj.get("action"))),

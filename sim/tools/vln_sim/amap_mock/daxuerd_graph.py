@@ -389,12 +389,18 @@ class DaxueRdRoadGraph:
             step_entry: dict[str, Any] = {
                 "instruction": instr,
                 "orientation": orient,
+                "road": grp["road_name"],
                 "road_name": grp["road_name"],
+                "distance": str(dist_m),
                 "step_distance": str(dist_m),
             }
             if "cost" in show_fields:
+                step_entry["duration"] = str(dur_s)
                 step_entry["cost"] = {"duration": str(dur_s)}
             if "navi" in show_fields:
+                step_entry["action"] = action
+                step_entry["assistant_action"] = grp["assistant_action"]
+                step_entry["walk_type"] = grp["walk_type"]
                 step_entry["navi"] = {
                     "action": action,
                     "assistant_action": grp["assistant_action"],
@@ -412,6 +418,7 @@ class DaxueRdRoadGraph:
             "steps": steps_json,
         }
         if "cost" in show_fields:
+            path_obj["duration"] = str(int(round(total_dur)))
             path_obj["cost"] = {"duration": str(int(round(total_dur)))}
         return path_obj
 

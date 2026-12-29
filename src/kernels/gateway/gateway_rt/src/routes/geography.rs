@@ -13,7 +13,7 @@ use axum::response::Response;
 use http::{header, HeaderValue, StatusCode};
 use lingtu_cloud_ai::geo::{
     load_amap_config, plan_walking_route, proxy_amap_service, resample_route_to_map_waypoints,
-    save_amap_config, search_pois, verify_amap_web_key, GeoAnchor, PoiSearchRequest,
+    save_amap_config, search_pois, verify_amap_web_key, wrap_pi, GeoAnchor, PoiSearchRequest,
 };
 use lingtu_zenoh_bus::generated::enums;
 use serde::Deserialize;
@@ -35,7 +35,7 @@ fn json_no_store(status: StatusCode, payload: Value) -> Response {
     resp
 }
 
-pub(crate) async fn read_live_gnss_wgs84() -> Option<(f64, f64)> {
+async fn read_live_gnss_fix() -> Option<(f64, f64, Option<f64>)> {
     let snap = tokio::task::spawn_blocking(read_gnss_location_blocking)
         .await
         .ok()?;
@@ -45,14 +45,28 @@ pub(crate) async fn read_live_gnss_wgs84() -> Option<(f64, f64)> {
     let loc = snap.get("location")?.as_object()?;
     let lon = loc.get("longitude")?.as_f64()?;
     let lat = loc.get("latitude")?.as_f64()?;
-    (lon.is_finite() && lat.is_finite()).then_some((lon, lat))
+    if !(lon.is_finite() && lat.is_finite()) {
+        return None;
+    }
+    let yaw_enu_rad = snap
+        .get("heading")
+        .and_then(Value::as_object)
+        .filter(|h| h.get("valid").and_then(Value::as_bool) == Some(true))
+        .and_then(|h| h.get("yaw_enu_rad"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite());
+    Some((lon, lat, yaw_enu_rad))
+}
+
+pub(crate) async fn read_live_gnss_wgs84() -> Option<(f64, f64)> {
+    read_live_gnss_fix().await.map(|(lon, lat, _)| (lon, lat))
 }
 
 async fn resolve_geo_anchor(state: &Arc<GatewayState>) -> Result<(GeoAnchor, f64), String> {
-    let (rx, ry, rz, runtime_map) = {
+    let (rx, ry, rz, ryaw, runtime_map) = {
         let tel = state.telemetry.read();
-        let (x, y, z, _, _, _) = GatewayState::resolved_odom_pose(&tel);
-        (x, y, z, tel.map_runtime.active_map_id.clone())
+        let (x, y, z, yaw, _, _) = GatewayState::resolved_odom_pose(&tel);
+        (x, y, z, yaw, tel.map_runtime.active_map_id.clone())
     };
     let maps_dir = state.config.maps_dir.clone();
     let map_anchor = tokio::task::spawn_blocking(move || {
@@ -68,10 +82,20 @@ async fn resolve_geo_anchor(state: &Arc<GatewayState>) -> Result<(GeoAnchor, f64
         return Ok((anchor, rz));
     }
 
-    let Some((lon, lat)) = read_live_gnss_wgs84().await else {
+    let Some((lon, lat, heading_yaw_enu)) = read_live_gnss_fix().await else {
         return Err("gnss_location_unavailable".to_owned());
     };
-    GeoAnchor::from_live_gnss(lat, lon, [rx, ry, rz])
+    let anchor = match heading_yaw_enu {
+        Some(gnss_yaw) => GeoAnchor::from_live_gnss_with_yaw(
+            lat,
+            lon,
+            [rx, ry, rz],
+            wrap_pi(ryaw - gnss_yaw),
+            "live_gnss_dual_antenna",
+        ),
+        None => GeoAnchor::from_live_gnss(lat, lon, [rx, ry, rz]),
+    };
+    anchor
         .map(|a| (a, rz))
         .ok_or_else(|| "invalid_gnss_anchor".to_owned())
 }

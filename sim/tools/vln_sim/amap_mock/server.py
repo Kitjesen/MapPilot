@@ -57,19 +57,26 @@ def create_amap_mock_server(
                 return
 
             try:
-                if parsed.path == "/v5/place/text":
+                if parsed.path in {"/v3/place/text", "/v5/place/text"}:
                     keywords = _first(qs, "keywords", "")
-                    page_size = int(_first(qs, "page_size", "10") or "10")
+                    page_size = int(
+                        _first(qs, "offset") or _first(qs, "page_size", "10") or "10"
+                    )
                     self._send_json(200, road_graph.search_pois_response(keywords, page_size=page_size))
                     return
 
-                if parsed.path == "/v5/direction/walking":
+                if parsed.path in {"/v3/direction/walking", "/v5/direction/walking"}:
                     origin_ll = parse_lnglat(_first(qs, "origin"))
                     dest_ll = parse_lnglat(_first(qs, "destination"))
                     dest_id = _first(qs, "destination_id") or None
                     alt = int(_first(qs, "alternative_route", "1") or "1")
                     raw_fields = _first(qs, "show_fields", "")
-                    show_fields = {tok.strip() for tok in raw_fields.split(",") if tok.strip()}
+                    if raw_fields:
+                        show_fields = {tok.strip() for tok in raw_fields.split(",") if tok.strip()}
+                    elif parsed.path.startswith("/v3/"):
+                        show_fields = {"cost", "navi", "polyline"}
+                    else:
+                        show_fields = set()
                     body = road_graph.walking_response(
                         origin_ll,
                         dest_ll,
