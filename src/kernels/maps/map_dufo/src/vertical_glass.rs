@@ -21,6 +21,7 @@ use std::collections::VecDeque;
 use lingtu_map_io::common::{
     fast_map_with_capacity, fast_set_with_capacity, FastHashMap, FastHashSet, LtMapPointXyz,
 };
+use lingtu_map_io::glass_barriers::{GlassBarrierKind, GlassBarrierRecord};
 use crate::dufo::{LtMapDufoPointXyzi, LtMapDufoPose, PoseTransform};
 
 const VOXEL_M: f64 = 0.15;
@@ -122,6 +123,7 @@ struct GlassPlane {
     z_min: f64,
     z_max: f64,
     support: usize,
+    from_lidar: bool,
     external_confirmed: bool,
 }
 
@@ -363,6 +365,7 @@ fn external_to_glass_plane(ext: &ExternalGlassPlane) -> Option<GlassPlane> {
             z_min: ext.z_min,
             z_max: ext.z_max,
             support: PLANE_MIN_PTS,
+            from_lidar: false,
             external_confirmed: true,
         }
         .canon(),
@@ -384,34 +387,64 @@ pub fn mark_vertical_glass_with_external(
     fill_barrier: bool,
     external_planes: &[ExternalGlassPlane],
 ) -> (VerticalGlassStats, Vec<LtMapPointXyz>) {
+    let (stats, barrier_pts, _) = mark_vertical_glass_full(
+        poses,
+        sensor_origin,
+        frame_spans,
+        source,
+        mask,
+        num_threads,
+        discover_lidar_planes,
+        fill_barrier,
+        external_planes,
+    );
+    (stats, barrier_pts)
+}
+
+/// Full offline vertical glass pipeline returning `(stats, optional_barrier_pts, semantic_records)`.
+/// Semantic records classify planes crossed by the mapping trajectory as `GlassBarrierKind::Door`
+/// and uncrossed planes as `GlassBarrierKind::Wall` for persistence into `glass.json`.
+#[allow(clippy::too_many_arguments)]
+pub fn mark_vertical_glass_full(
+    poses: &[LtMapDufoPose],
+    sensor_origin: [f32; 3],
+    frame_spans: &[(usize, usize)],
+    source: &[LtMapDufoPointXyzi],
+    mask: &mut [u8],
+    num_threads: usize,
+    discover_lidar_planes: bool,
+    fill_barrier: bool,
+    external_planes: &[ExternalGlassPlane],
+) -> (VerticalGlassStats, Vec<LtMapPointXyz>, Vec<GlassBarrierRecord>) {
     let mut stats = VerticalGlassStats {
         frames: poses.len(),
         ..VerticalGlassStats::default()
     };
     let mut barrier_pts = Vec::new();
+    let mut records = Vec::new();
     if poses.len() != frame_spans.len() || source.len() != mask.len() {
         stats.skip_reason = "map_patch_mismatch".into();
-        return (stats, barrier_pts);
+        return (stats, barrier_pts, records);
     }
     let mut expected = 0usize;
     for &(start, end) in frame_spans {
         if start != expected || end < start || end > source.len() {
             stats.skip_reason = "map_patch_mismatch".into();
-            return (stats, barrier_pts);
+            return (stats, barrier_pts, records);
         }
         expected = end;
     }
     if expected != source.len() {
         stats.skip_reason = "map_patch_mismatch".into();
-        return (stats, barrier_pts);
+        return (stats, barrier_pts, records);
     }
     if !sensor_origin.iter().all(|v| v.is_finite()) {
         stats.skip_reason = "invalid_sensor_origin".into();
-        return (stats, barrier_pts);
+        return (stats, barrier_pts, records);
     }
     if poses.is_empty() || (poses.len() < PLANE_MIN_FRAMES && external_planes.is_empty()) {
         stats.skip_reason = "insufficient_frames".into();
-        return (stats, barrier_pts);
+        return (stats, barrier_pts, records);
     }
 
     let sensors: Vec<Option<[f64; 3]>> = poses
@@ -483,7 +516,7 @@ pub fn mark_vertical_glass_with_external(
     stats.planes_found = planes.len();
     if planes.is_empty() {
         stats.evaluated = true;
-        return (stats, barrier_pts);
+        return (stats, barrier_pts, records);
     }
 
     // Restore scanned points lying directly on a confirmed glass/mirror plane
@@ -562,6 +595,8 @@ pub fn mark_vertical_glass_with_external(
         stats.removed = removed;
     }
 
+    records = build_glass_barrier_records(&planes, &cross_meta, &sensors);
+
     // Optional Stage 2D: synthesize a 0.08 m obstacle curtain on confirmed glass
     // columns (also handles sky-facing external RGB-D glass planes with zero behind-hits).
     if fill_barrier && (any_cand || planes.iter().any(|p| p.external_confirmed)) {
@@ -577,7 +612,7 @@ pub fn mark_vertical_glass_with_external(
     }
 
     stats.evaluated = true;
-    (stats, barrier_pts)
+    (stats, barrier_pts, records)
 }
 
 fn scan_spec_frames(
@@ -1071,6 +1106,7 @@ fn discover_planes(specs: &[SpecPt]) -> Vec<GlassPlane> {
             z_min: 0.0,
             z_max: 0.0,
             support: inliers.len(),
+            from_lidar: true,
             external_confirmed: false,
         }
         .canon();
@@ -1185,6 +1221,7 @@ fn split_segments(
                         z_min,
                         z_max,
                         support: seg.len(),
+                        from_lidar: plane.from_lidar,
                         external_confirmed: plane.external_confirmed,
                     }
                     .canon(),
@@ -1399,6 +1436,7 @@ fn refine_and_merge(
             z_min: 0.0,
             z_max: 0.0,
             support: inliers.len(),
+            from_lidar: true,
             external_confirmed: false,
         }
         .canon();
@@ -1590,6 +1628,7 @@ fn merge_planes(mut planes: Vec<GlassPlane>) -> Vec<GlassPlane> {
                                 z_min: a.z_min.min(b.z_min),
                                 z_max: a.z_max.max(b.z_max),
                                 support: a.support + b.support,
+                                from_lidar: a.from_lidar || b.from_lidar,
                                 external_confirmed: a.external_confirmed || b.external_confirmed,
                             };
                             let mut s_lo = f64::INFINITY;
@@ -1996,6 +2035,129 @@ fn on_glass_surface(p: [f64; 3], planes: &[GlassPlane]) -> bool {
         }
     }
     false
+}
+
+fn build_glass_barrier_records(
+    planes: &[GlassPlane],
+    cross_meta: &[PlaneCrossMeta],
+    sensors: &[Option<[f64; 3]>],
+) -> Vec<GlassBarrierRecord> {
+    const MAX_TRAJ_STEP_XY_M: f64 = 2.50;
+    const DOOR_HALF_WIDTH_M: f64 = 0.65;
+    const MIN_WALL_SLIVER_M: f64 = 0.35;
+    const SINGLE_DOOR_MAX_SPAN_M: f64 = 1.80;
+    let mut out = Vec::with_capacity(planes.len());
+    let mut next_id = 0usize;
+    for (pl, meta) in planes.iter().zip(cross_meta.iter()) {
+        let missing_ray = meta.hit_cols.is_empty() || meta.sensor_zs.is_empty();
+        if (missing_ray && !pl.external_confirmed) || pl.s_max <= pl.s_min {
+            continue;
+        }
+        let (z_lo, z_hi) = if !meta.sensor_zs.is_empty() {
+            let mut zs = meta.sensor_zs.clone();
+            zs.sort_by(|a, b| a.total_cmp(b));
+            let local_sz = zs[zs.len() / 2];
+            (
+                pl.z_min.min(local_sz - 0.35).max(local_sz - 0.55),
+                pl.z_max.max(local_sz + 0.65).min(local_sz + Z_ABOVE_M),
+            )
+        } else {
+            (pl.z_min, pl.z_max)
+        };
+        if z_hi <= z_lo {
+            continue;
+        }
+        // Collect lateral doorway intervals where the mapping trajectory crossed this plane.
+        let mut door_spans: Vec<(f64, f64)> = Vec::new();
+        let mut prev_o: Option<[f64; 3]> = None;
+        for &o_opt in sensors {
+            let Some(o) = o_opt else {
+                prev_o = None;
+                continue;
+            };
+            if let Some(o0) = prev_o {
+                let dxy = (o[0] - o0[0]).hypot(o[1] - o0[1]);
+                let z_overlap = o0[2].min(o[2]) <= z_hi + 0.45 && o0[2].max(o[2]) >= z_lo - 0.45;
+                if dxy <= MAX_TRAJ_STEP_XY_M && z_overlap {
+                    let sd0 = pl.sd(o0[0], o0[1]);
+                    let sd1 = pl.sd(o[0], o[1]);
+                    if sd0 * sd1 <= 0.0 && (sd0 - sd1).abs() > 1e-9 {
+                        let t = sd0 / (sd0 - sd1);
+                        let cx = o0[0] + t * (o[0] - o0[0]);
+                        let cy = o0[1] + t * (o[1] - o0[1]);
+                        let s_hit = pl.lat(cx, cy);
+                        if s_hit >= pl.s_min - 0.35 && s_hit <= pl.s_max + 0.35 {
+                            let lo = (s_hit - DOOR_HALF_WIDTH_M).max(pl.s_min);
+                            let hi = (s_hit + DOOR_HALF_WIDTH_M).min(pl.s_max);
+                            if hi > lo + 0.20 {
+                                door_spans.push((lo, hi));
+                            }
+                        }
+                    }
+                }
+            }
+            prev_o = Some(o);
+        }
+        let tx = -pl.ny;
+        let ty = pl.nx;
+        let source = match (pl.from_lidar, pl.external_confirmed) {
+            (true, true) => "fused",
+            (true, false) => "lidar",
+            (false, true) => "rgbd",
+            (false, false) => "manual",
+        };
+        let mut push_seg = |s0: f64, s1: f64, kind: GlassBarrierKind| {
+            if s1 - s0 < 0.25 {
+                return;
+            }
+            out.push(GlassBarrierRecord {
+                id: format!("glass_{next_id}"),
+                kind,
+                p0: [pl.d * pl.nx + s0 * tx, pl.d * pl.ny + s0 * ty],
+                p1: [pl.d * pl.nx + s1 * tx, pl.d * pl.ny + s1 * ty],
+                z_min: z_lo,
+                z_max: z_hi,
+                source: source.to_owned(),
+            });
+            next_id += 1;
+        };
+        if door_spans.is_empty() {
+            push_seg(pl.s_min, pl.s_max, GlassBarrierKind::Wall);
+            continue;
+        }
+        if pl.s_max - pl.s_min <= SINGLE_DOOR_MAX_SPAN_M {
+            push_seg(pl.s_min, pl.s_max, GlassBarrierKind::Door);
+            continue;
+        }
+        door_spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut merged: Vec<(f64, f64)> = Vec::new();
+        for (lo, hi) in door_spans {
+            if let Some(last) = merged.last_mut() {
+                if lo <= last.1 + MIN_WALL_SLIVER_M {
+                    last.1 = last.1.max(hi);
+                    continue;
+                }
+            }
+            merged.push((lo, hi));
+        }
+        let mut cur = pl.s_min;
+        for (idx_d, &(mut d0, mut d1)) in merged.iter().enumerate() {
+            if d0 - cur < MIN_WALL_SLIVER_M {
+                d0 = cur;
+            } else {
+                push_seg(cur, d0, GlassBarrierKind::Wall);
+            }
+            if idx_d + 1 == merged.len() && pl.s_max - d1 < MIN_WALL_SLIVER_M {
+                d1 = pl.s_max;
+            }
+            push_seg(d0, d1, GlassBarrierKind::Door);
+            cur = d1;
+        }
+        if pl.s_max - cur >= MIN_WALL_SLIVER_M {
+            push_seg(cur, pl.s_max, GlassBarrierKind::Wall);
+        }
+    }
+    out
 }
 
 fn synthesize_glass_barriers(
@@ -2785,7 +2947,7 @@ mod tests {
             z_max: 1.40,
         }];
         let mut mask = vec![0u8; source.len()];
-        let (stats, barrier) = mark_vertical_glass_with_external(
+        let (stats, barrier, records) = mark_vertical_glass_full(
             &poses,
             [0.0; 3],
             &spans,
@@ -2798,6 +2960,16 @@ mod tests {
         );
         assert!(stats.evaluated);
         assert_eq!(stats.planes_found, 1);
+        // Wide glass partition (3.4 m) crossed at y=1.6 splits into fixed Wall + openable Door.
+        assert_eq!(records.len(), 2);
+        assert!(
+            records.iter().any(|r| r.kind == GlassBarrierKind::Wall && r.source == "rgbd"),
+            "uncrossed side of wide partition must remain a fixed wall"
+        );
+        assert!(
+            records.iter().any(|r| r.kind == GlassBarrierKind::Door && r.source == "rgbd"),
+            "trajectory-crossed doorway must classify as an openable door"
+        );
         assert!(stats.removed > 0, "mirror ghosts behind external RGB-D plane must be pruned");
         assert!(!barrier.is_empty(), "external RGB-D plane must synthesize barrier curtain");
         assert!(
@@ -2816,7 +2988,7 @@ mod tests {
             tg.resize(pts.len(), 1);
         });
         let mut sky_mask = vec![0u8; sky_src.len()];
-        let (sky_stats, sky_bar) = mark_vertical_glass_with_external(
+        let (sky_stats, sky_bar, sky_recs) = mark_vertical_glass_full(
             &sky_poses,
             [0.0; 3],
             &sky_spans,
@@ -2834,6 +3006,8 @@ mod tests {
         );
         assert!(sky_stats.evaluated);
         assert_eq!(sky_stats.planes_found, 1);
+        assert_eq!(sky_recs.len(), 1);
+        assert_eq!(sky_recs[0].kind, GlassBarrierKind::Wall, "uncrossed glass must classify as wall");
         assert!(!sky_bar.is_empty(), "sky-facing RGB-D glass must still synthesize barrier");
     }
 }

@@ -22,11 +22,12 @@ use std::sync::Mutex;
 use lingtu_map_io::common::{
     fast_map_with_capacity, json_escape_into, FastHashMap, LtMapPointXyz, MapError, MapResult,
 };
+use lingtu_map_io::glass_barriers::GlassBarrierRecord;
 use lingtu_map_io::pcd::{is_finite_point, load_pcd_file, lzf_decompress, write_binary_xyz_pcd_file};
 use crate::pose_corridor::{mark_pose_corridor, PoseCorridorStats};
 use crate::under_floor::{mark_under_floor_threads, UnderFloorStats};
 pub use crate::vertical_glass::ExternalGlassPlane;
-use crate::vertical_glass::{mark_vertical_glass_with_external, VerticalGlassStats};
+use crate::vertical_glass::{mark_vertical_glass_full, VerticalGlassStats};
 
 pub const DUFO_DEPTH_LEVELS: u8 = 20;
 pub const DUFO_HALF_MAX_VALUE: u32 = 1u32 << (DUFO_DEPTH_LEVELS - 2);
@@ -221,6 +222,7 @@ pub struct CleanStaticResult {
     pub under_floor: UnderFloorStats,
     pub pose_corridor: PoseCorridorStats,
     pub vertical_glass: VerticalGlassStats,
+    pub glass_barriers: Vec<GlassBarrierRecord>,
     pub kept_points_xyz: Option<Vec<LtMapPointXyz>>,
 }
 
@@ -236,6 +238,7 @@ impl CleanStaticResult {
             under_floor: UnderFloorStats::default(),
             pose_corridor: PoseCorridorStats::default(),
             vertical_glass: VerticalGlassStats::default(),
+            glass_barriers: Vec::new(),
             kept_points_xyz: None,
         }
     }
@@ -3480,6 +3483,7 @@ pub fn write_cleaned_map(options: &SaveMapOptions, remove_mask: &[u8]) -> CleanS
         under_floor: UnderFloorStats::default(),
         pose_corridor: PoseCorridorStats::default(),
         vertical_glass: VerticalGlassStats::default(),
+        glass_barriers: Vec::new(),
         kept_points_xyz: None,
     };
     res.stats.dry_run = 0;
@@ -4027,6 +4031,7 @@ pub fn clean_static_map_with_cancel(
     }
 
     let mut glass_barrier_pts: Vec<LtMapPointXyz> = Vec::new();
+    let mut glass_barriers: Vec<GlassBarrierRecord> = Vec::new();
     if !need_spans {
         under_floor.skip_reason = "disabled".into();
         pose_corridor.skip_reason = "disabled".into();
@@ -4099,7 +4104,7 @@ pub fn clean_static_map_with_cancel(
                 return CleanStaticResult::fail("cancelled", "cancelled");
             }
             if options.remove_vertical_glass || !options.external_glass_planes.is_empty() {
-                let (vg_stats, barrier) = mark_vertical_glass_with_external(
+                let (vg_stats, barrier, records) = mark_vertical_glass_full(
                     &frame_poses,
                     sensor_origin,
                     &frame_spans,
@@ -4107,11 +4112,12 @@ pub fn clean_static_map_with_cancel(
                     &mut remove_mask,
                     dufo_cfg.num_threads,
                     options.remove_vertical_glass,
-                    options.fill_vertical_glass_barrier || !options.external_glass_planes.is_empty(),
+                    options.fill_vertical_glass_barrier,
                     &options.external_glass_planes,
                 );
                 vertical_glass = vg_stats;
                 glass_barrier_pts = barrier;
+                glass_barriers = records;
             } else {
                 vertical_glass.skip_reason = "disabled".into();
             }
@@ -4220,6 +4226,7 @@ pub fn clean_static_map_with_cancel(
         under_floor,
         pose_corridor,
         vertical_glass,
+        glass_barriers,
         kept_points_xyz,
     };
 

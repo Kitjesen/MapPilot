@@ -662,6 +662,10 @@ impl ObstacleScene3D {
         self.glass.revision() != before
     }
 
+    pub fn set_map_glass_doors(&mut self, doors: &[([f64; 2], [f64; 2], f64, f64)]) {
+        self.glass.set_map_doors(doors);
+    }
+
     pub fn glass_segment_count(&self) -> usize {
         self.glass.confirmed_count()
     }
@@ -3013,6 +3017,7 @@ struct SceneWorkerInput {
     latest_cloud: Option<CloudIngestJob>,
     latest_depth: Option<DepthIngestJob>,
     latest_glass: Option<GlassObsJob>,
+    pending_map_doors: Option<Vec<([f64; 2], [f64; 2], f64, f64)>>,
     prune_depth_mono_s: Option<f64>,
     want_clear_columns: bool,
     clear_sensor_origin: [f64; 3],
@@ -3101,6 +3106,7 @@ fn run_scene_worker(
             cloud_job,
             depth_job,
             glass_job,
+            map_doors_update,
             prune_depth_mono_s,
             want_clear,
             clear_origin,
@@ -3115,6 +3121,7 @@ fn run_scene_worker(
                 && slot.latest_cloud.is_none()
                 && slot.latest_depth.is_none()
                 && slot.latest_glass.is_none()
+                && slot.pending_map_doors.is_none()
                 && slot.prune_depth_mono_s.is_none()
                 && !slot.want_clear_columns
                 && slot.sync_plan_req.is_none()
@@ -3131,6 +3138,7 @@ fn run_scene_worker(
                 slot.latest_cloud.take(),
                 slot.latest_depth.take(),
                 slot.latest_glass.take(),
+                slot.pending_map_doors.take(),
                 slot.prune_depth_mono_s.take(),
                 wc,
                 slot.clear_sensor_origin,
@@ -3162,6 +3170,10 @@ fn run_scene_worker(
             );
         }
         let mut glass_changed = false;
+        if let Some(doors) = map_doors_update {
+            worker_scene.set_map_glass_doors(&doors);
+            glass_changed = true;
+        }
         if let Some(job) = glass_job {
             glass_changed = worker_scene.ingest_glass_observation_json(
                 &job.payload,
@@ -3427,6 +3439,7 @@ impl AsyncObstacleScene {
                 latest_cloud: None,
                 latest_depth: None,
                 latest_glass: None,
+                pending_map_doors: None,
                 prune_depth_mono_s: None,
                 want_clear_columns: false,
                 clear_sensor_origin: [0.0, 0.0, cfg.sensor_offset_z_m],
@@ -3593,6 +3606,12 @@ impl AsyncObstacleScene {
                 mono_s,
                 refine_hits,
             });
+        });
+    }
+
+    pub fn set_map_glass_doors(&self, doors: Vec<([f64; 2], [f64; 2], f64, f64)>) {
+        self.notify_input(|slot| {
+            slot.pending_map_doors = Some(doors);
         });
     }
 

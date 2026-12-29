@@ -623,6 +623,7 @@ class OnnxGlassMaskSegmenter:
             return (), None
         raw = np.asarray(out, dtype=np.float32)
         logits = np.squeeze(raw)
+        probs_c: np.ndarray | None = None
         if logits.ndim == 3 and logits.shape[0] >= 10:
             self._multiclass = True
             shifted = logits - np.max(logits, axis=0, keepdims=True)
@@ -653,6 +654,11 @@ class OnnxGlassMaskSegmenter:
         sub_h = max(1, math.ceil(orig_h / stride))
         sub_w = max(1, math.ceil(orig_w / stride))
         prob_sub = _resize_nearest(probs, sub_h, sub_w)
+        door_sub = (
+            _resize_nearest(probs_c[7], sub_h, sub_w)
+            if (probs_c is not None and probs_c.shape[0] == 12)
+            else None
+        )
         binary = prob_sub >= self._threshold
         if not np.any(binary):
             return (), None
@@ -668,6 +674,11 @@ class OnnxGlassMaskSegmenter:
             comp = labeled == (int(idx) + 1)
             ys, xs = np.nonzero(comp)
             conf = float(np.mean(prob_sub[comp]))
+            label = (
+                "glass_door"
+                if (door_sub is not None and float(np.mean(door_sub[comp])) >= 0.5 * conf)
+                else "glass_wall"
+            )
             mask_w, mask_h, mask_rle = encode_mask_rle(comp)
             bbox = (
                 float(xs.min() * stride),
@@ -678,7 +689,7 @@ class OnnxGlassMaskSegmenter:
             instances.append(
                 GlassInstance2D(
                     instance_id=len(instances) + 1,
-                    label="glass_wall",
+                    label=label,
                     confidence=min(0.95, max(0.45, conf)),
                     bbox=bbox,
                     mask_w=mask_w,
@@ -1512,11 +1523,23 @@ class GlassReconExtractor:
         max_instances: int = 8,
         prior_is_inverse: bool = True,
         min_prior_interval_s: float | None = None,
+        use_depth_prior: bool | None = None,
     ) -> None:
+        self._explicit_depth_prior = depth_prior is not None
         self._depth_prior = depth_prior if depth_prior is not None else OnnxDepthPrior()
         self._mask_segmenter = (
             mask_segmenter if mask_segmenter is not None else OnnxGlassMaskSegmenter()
         )
+        if use_depth_prior is None:
+            env_dp = os.getenv("LINGTU_GLASS_USE_DEPTH_PRIOR", "").strip().lower()
+            self._use_depth_prior_with_mask = self._explicit_depth_prior or env_dp in (
+                "1",
+                "true",
+                "yes",
+                "on",
+            )
+        else:
+            self._use_depth_prior_with_mask = bool(use_depth_prior)
         self._max_instances = int(max_instances)
         self._prior_is_inverse = bool(prior_is_inverse)
         if min_prior_interval_s is None:
@@ -1592,17 +1615,21 @@ class GlassReconExtractor:
                         map_from_camera,
                         depth_scale=depth_scale,
                     )
-            recon_obs = extract_glass_recon_instances(
-                color_bgr,
-                depth_m,
-                intrinsics,
-                map_from_camera,
-                depth_prior_fn=self._depth_prior,
-                depth_scale=depth_scale,
-                max_instances=self._max_instances,
-                prior_is_inverse=self._prior_is_inverse,
-                exclude_mask=exclude_mask,
-            )
+            run_depth_prior = (not self.has_mask_model) or self._use_depth_prior_with_mask
+            if run_depth_prior:
+                recon_obs = extract_glass_recon_instances(
+                    color_bgr,
+                    depth_m,
+                    intrinsics,
+                    map_from_camera,
+                    depth_prior_fn=self._depth_prior,
+                    depth_scale=depth_scale,
+                    max_instances=self._max_instances,
+                    prior_is_inverse=self._prior_is_inverse,
+                    exclude_mask=exclude_mask,
+                )
+            else:
+                recon_obs = ()
             return _merge_mask_and_recon(mask_obs, recon_obs, self._max_instances)
         finally:
             if ran_model:

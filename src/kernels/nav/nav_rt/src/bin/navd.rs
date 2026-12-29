@@ -1028,18 +1028,16 @@ impl NavdRuntime {
         }
         if self.map_path.is_empty() {
             self.geofence.set_map_no_go_zones(Vec::new());
+            self.scene.set_map_glass_doors(Vec::new());
             self.map_no_go_key = key;
             return;
         }
-        match lingtu_nav_rt::geofence::load_map_no_go_zones(Path::new(&self.map_path), &frame) {
-            Ok(Some(zones)) => {
-                self.geofence.set_map_no_go_zones(zones);
-                self.map_no_go_key = key;
-            }
-            Ok(None) => {
-                self.geofence.set_map_no_go_zones(Vec::new());
-                self.map_no_go_key = key;
-            }
+        let mut zones = match lingtu_nav_rt::geofence::load_map_no_go_zones(
+            Path::new(&self.map_path),
+            &frame,
+        ) {
+            Ok(Some(z)) => z,
+            Ok(None) => Vec::new(),
             Err(err) => {
                 eprintln!(
                     "[navd] error: failed to load map no_go.json for {} (frame={frame}): {err}",
@@ -1048,8 +1046,46 @@ impl NavdRuntime {
                 // Clear key so switching back to a valid map reloads and clears corrupt latch.
                 self.map_no_go_key = (String::new(), 0, String::new());
                 self.geofence.set_map_no_go_corrupt(err);
+                return;
+            }
+        };
+        let mut map_doors = Vec::new();
+        if let Some(glass_path) = Path::new(&self.map_path)
+            .parent()
+            .map(|p| p.join(lingtu_map_core_rs::glass_barriers::GLASS_BARRIERS_FILENAME))
+        {
+            match lingtu_map_core_rs::glass_barriers::read_glass_barriers_file(&glass_path, &frame) {
+                Ok(Some(barriers)) => {
+                    for b in barriers {
+                        match b.kind {
+                            lingtu_map_core_rs::glass_barriers::GlassBarrierKind::Wall => {
+                                if let Some((min, max, polygon)) = b.footprint_polygon(0.08) {
+                                    zones.push(lingtu_nav_rt::geofence::MapNoGoZone {
+                                        id: format!("glass_wall:{}", b.id),
+                                        min,
+                                        max,
+                                        polygon,
+                                    });
+                                }
+                            }
+                            lingtu_map_core_rs::glass_barriers::GlassBarrierKind::Door => {
+                                map_doors.push((b.p0, b.p1, b.z_min, b.z_max));
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    eprintln!(
+                        "[navd] warning: failed to load map glass.json for {}: {err}",
+                        self.map_path
+                    );
+                }
             }
         }
+        self.geofence.set_map_no_go_zones(zones);
+        self.scene.set_map_glass_doors(map_doors);
+        self.map_no_go_key = key;
     }
 
     fn refresh_static_terrain(&mut self) {

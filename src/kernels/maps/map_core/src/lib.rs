@@ -3,7 +3,7 @@
 
 pub use lingtu_map_dufo::{dufo, map_polish, pose_corridor, stairs, surface, under_floor};
 pub use lingtu_map_io::{
-    block_grid, common, edit, grids, no_go, pcd, spatial_chunks, terrain_semantics,
+    block_grid, common, edit, glass_barriers, grids, no_go, pcd, spatial_chunks, terrain_semantics,
 };
 pub use lingtu_map_occ::{exploration_projection, rolling_occupancy, voxel};
 

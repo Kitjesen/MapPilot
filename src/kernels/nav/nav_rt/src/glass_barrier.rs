@@ -39,6 +39,7 @@ const MAX_TRAIL_PTS: usize = 256;
 const CONFIRM_HITS: u8 = 2;
 const MIN_CONFIRM_DT_S: f64 = 0.08;
 const CAMERA_TTL_S: f64 = 25.0;
+const DOOR_OPEN_TTL_S: f64 = 30.0;
 const DEPTH_TTL_S: f64 = 15.0;
 const SPECULAR_TTL_S: f64 = 15.0;
 const PENDING_TTL_S: f64 = 2.0;
@@ -108,11 +109,22 @@ struct GlassSegment {
     mv_base_spill: f32,
     mv_last_eff: f32,
     mv_tug: u8,
+    map_door: bool,
+    open_until_s: f64,
+    last_door_check_s: f64,
 }
 
 impl GlassSegment {
     fn confirmed(&self) -> bool {
         self.hits >= CONFIRM_HITS
+    }
+
+    fn is_open_at(&self, mono_s: f64) -> bool {
+        self.map_door && mono_s <= self.open_until_s
+    }
+
+    fn confirmed_blocking(&self, mono_s: f64) -> bool {
+        self.hits >= CONFIRM_HITS && !self.is_open_at(mono_s)
     }
 
     fn is_camera_sourced(&self) -> bool {
@@ -228,6 +240,7 @@ pub struct GlassBarrierTracker {
     floor_grid: Box<[FloorCell; FLOOR_GRID_DIM * FLOOR_GRID_DIM]>,
     cached_ground_z: f64,
     cached_scan_s: f64,
+    last_mono_s: f64,
     overlay_pts: Vec<[f64; 3]>,
     overlay_dirty: bool,
     evict_suppress: Vec<EvictSuppress>,
@@ -255,6 +268,7 @@ impl GlassBarrierTracker {
                 .expect("floor grid len"),
             cached_ground_z: 0.0,
             cached_scan_s: f64::NEG_INFINITY,
+            last_mono_s: 0.0,
             overlay_pts: Vec::new(),
             overlay_dirty: false,
             evict_suppress: Vec::new(),
@@ -263,10 +277,26 @@ impl GlassBarrierTracker {
     }
 
     pub fn clear(&mut self) {
-        if !self.segments.is_empty() || !self.overlay_pts.is_empty() {
+        let had_dynamic = self.segments.iter().any(|s| !s.map_door);
+        let mut had_open_door = false;
+        self.segments.retain_mut(|s| {
+            if s.map_door {
+                if s.open_until_s.is_finite() {
+                    had_open_door = true;
+                }
+                s.open_until_s = f64::NEG_INFINITY;
+                s.mv_consec_bad = 0;
+                s.mv_bad_views = 0;
+                s.mv_good_views = 0;
+                s.mv_has_pose = false;
+                true
+            } else {
+                false
+            }
+        });
+        if had_dynamic || had_open_door || !self.overlay_pts.is_empty() {
             self.rev = self.rev.wrapping_add(1);
         }
-        self.segments.clear();
         self.spec_anchors.clear();
         self.cached_scan.clear();
         self.cached_floor.clear();
@@ -278,8 +308,47 @@ impl GlassBarrierTracker {
         self.floor_grid.fill(FloorCell::default());
         self.cached_scan_s = f64::NEG_INFINITY;
         self.overlay_pts.clear();
-        self.overlay_dirty = false;
+        self.overlay_dirty = !self.segments.is_empty();
         self.evict_suppress.clear();
+    }
+
+    /// Replace map-seeded openable glass doors loaded from `glass.json` (`kind == "door"`).
+    /// Doors default to CLOSED (safe) and dynamically open/close via live camera checks.
+    pub fn set_map_doors(&mut self, doors: &[([f64; 2], [f64; 2], f64, f64)]) {
+        self.segments.retain(|s| !s.map_door);
+        for &(p0, p1, z_min, z_max) in doors {
+            let len = (p1[0] - p0[0]).hypot(p1[1] - p0[1]);
+            if !len.is_finite() || len < 0.25 || !z_min.is_finite() || !z_max.is_finite() || z_max <= z_min {
+                continue;
+            }
+            self.segments.push(GlassSegment {
+                p0,
+                p1,
+                ground_z: (z_min - 0.18).max(z_min - 0.25),
+                z_min,
+                z_max,
+                hits: CONFIRM_HITS,
+                last_confirm_s: 0.0,
+                expires_s: f64::INFINITY,
+                source_mask: SRC_CAM,
+                last_mv_cam_xy: [0.0; 2],
+                last_mv_yaw: 0.0,
+                mv_has_pose: false,
+                mv_good_views: 0,
+                mv_bad_views: 0,
+                mv_consec_bad: 0,
+                mv_base_samples: [0.0; 2],
+                mv_base_len: 0,
+                mv_base_spill: 0.0,
+                mv_last_eff: 0.0,
+                mv_tug: 0,
+                map_door: true,
+                open_until_s: f64::NEG_INFINITY,
+                last_door_check_s: f64::NEG_INFINITY,
+            });
+        }
+        self.overlay_dirty = true;
+        self.rev = self.rev.wrapping_add(1);
     }
 
     pub fn revision(&self) -> u64 {
@@ -287,7 +356,10 @@ impl GlassBarrierTracker {
     }
 
     pub fn confirmed_count(&self) -> usize {
-        self.segments.iter().filter(|s| s.confirmed()).count()
+        self.segments
+            .iter()
+            .filter(|s| s.confirmed_blocking(self.last_mono_s))
+            .count()
     }
 
     /// Return confirmed barrier counts grouped by modality `(specular, camera, depth)`.
@@ -296,7 +368,7 @@ impl GlassBarrierTracker {
         let mut cam = 0usize;
         let mut depth = 0usize;
         for s in &self.segments {
-            if !s.confirmed() {
+            if !s.confirmed_blocking(self.last_mono_s) {
                 continue;
             }
             if (s.source_mask & SRC_SPEC) != 0 {
@@ -315,7 +387,7 @@ impl GlassBarrierTracker {
     pub fn confirmed_segment_spans(&self) -> Vec<([f64; 2], [f64; 2], f64)> {
         self.segments
             .iter()
-            .filter(|s| s.confirmed())
+            .filter(|s| s.confirmed_blocking(self.last_mono_s))
             .map(|s| (s.p0, s.p1, s.ground_z))
             .collect()
     }
@@ -326,17 +398,17 @@ impl GlassBarrierTracker {
         let h = body_height_m.max(0.55);
         self.segments
             .iter()
-            .filter(|s| s.confirmed() && s.z_min < s.ground_z + h)
+            .filter(|s| s.confirmed_blocking(self.last_mono_s) && s.z_min < s.ground_z + h)
             .map(|s| (s.p0, s.p1, s.ground_z))
             .collect()
     }
 
-    /// Return confirmed vertical glass plane bounds `(p0, p1, z_min, z_max)` in world
-    /// `map` frame for persistence into offline `SaveMap`.
+    /// Return newly perceived vertical glass plane bounds `(p0, p1, z_min, z_max)` in world
+    /// `map` frame for persistence into offline `SaveMap` (excludes already-loaded map doors).
     pub fn confirmed_plane_specs(&self) -> Vec<([f64; 2], [f64; 2], f64, f64)> {
         self.segments
             .iter()
-            .filter(|s| s.confirmed())
+            .filter(|s| s.confirmed() && !s.map_door)
             .map(|s| (s.p0, s.p1, s.z_min, s.z_max))
             .collect()
     }
@@ -346,7 +418,7 @@ impl GlassBarrierTracker {
     pub fn overlaps_confirmed_xy(&self, x: f64, y: f64, z: f64, margin_m: f64) -> bool {
         let m2 = margin_m * margin_m;
         for seg in &self.segments {
-            if !seg.confirmed() || (z - seg.ground_z).abs() > 0.35 {
+            if !seg.confirmed_blocking(self.last_mono_s) || (z - seg.ground_z).abs() > 0.35 {
                 continue;
             }
             if dist2_pt_seg([x, y], seg.p0, seg.p1) <= m2 {
@@ -362,7 +434,7 @@ impl GlassBarrierTracker {
     pub fn overlaps_active_xy(&self, x: f64, y: f64, z: f64, margin_m: f64) -> bool {
         let m2 = margin_m * margin_m;
         for seg in &self.segments {
-            if (z - seg.ground_z).abs() > 0.35 {
+            if seg.is_open_at(self.last_mono_s) || (z - seg.ground_z).abs() > 0.35 {
                 continue;
             }
             if dist2_pt_seg([x, y], seg.p0, seg.p1) <= m2 {
@@ -1100,6 +1172,8 @@ impl GlassBarrierTracker {
     /// Record traversed robot footprint, expire old segments, and immediately clear
     /// any segment contradicted by the robot's path or floor-evidence map.
     pub fn prune_and_walk_clear(&mut self, robot_xy: [f64; 2], mono_s: f64) {
+        let before_confirmed = self.confirmed_count();
+        self.last_mono_s = mono_s;
         while let Some(&(_, ts)) = self.trail.front() {
             if (mono_s - ts) > TRAIL_TTL_S {
                 self.trail.pop_front();
@@ -1120,10 +1194,18 @@ impl GlassBarrierTracker {
         }
         self.mark_floor_traversed(robot_xy, mono_s);
 
-        let before_confirmed = self.confirmed_count();
         let mut evicted_cam: Vec<([f64; 2], [f64; 2])> = Vec::new();
-        self.segments.retain(|s| {
+        self.segments.retain_mut(|s| {
             let walked = s.walked_through(robot_xy);
+            if s.map_door {
+                if walked {
+                    s.open_until_s = mono_s + DOOR_OPEN_TTL_S;
+                    s.mv_consec_bad = 0;
+                } else if s.open_until_s.is_finite() && mono_s > s.open_until_s {
+                    s.open_until_s = f64::NEG_INFINITY;
+                }
+                return true;
+            }
             if walked && s.is_camera_sourced() {
                 evicted_cam.push((s.p0, s.p1));
             }
@@ -1150,7 +1232,11 @@ impl GlassBarrierTracker {
         }
         self.overlay_pts.clear();
         self.overlay_dirty = false;
-        let confirmed: Vec<&GlassSegment> = self.segments.iter().filter(|s| s.confirmed()).collect();
+        let confirmed: Vec<&GlassSegment> = self
+            .segments
+            .iter()
+            .filter(|s| s.confirmed_blocking(self.last_mono_s))
+            .collect();
         if confirmed.is_empty() {
             return &self.overlay_pts;
         }
@@ -1208,7 +1294,7 @@ impl GlassBarrierTracker {
         let mut seen = Vec::<(i32, i32)>::new();
         let mut cols = Vec::new();
         for seg in &self.segments {
-            if !seg.confirmed() {
+            if !seg.confirmed_blocking(self.last_mono_s) {
                 continue;
             }
             let (dx, dy) = (seg.p1[0] - seg.p0[0], seg.p1[1] - seg.p0[1]);
@@ -1643,6 +1729,7 @@ impl GlassBarrierTracker {
         intr: &DepthIntrinsics,
         mono_s: f64,
     ) {
+        self.last_mono_s = mono_s;
         let cam_xy = [cam_pos[0], cam_pos[1]];
         let iw = intr.width as f64;
         let ih = intr.height as f64;
@@ -1653,7 +1740,7 @@ impl GlassBarrierTracker {
             .segments
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.confirmed())
+            .filter(|(_, s)| s.confirmed_blocking(mono_s))
             .map(|(i, s)| (i, s.p0, s.p1, s.z_min, s.z_max))
             .collect();
 
@@ -1662,7 +1749,11 @@ impl GlassBarrierTracker {
             if !seg.is_camera_sourced() {
                 continue;
             }
-            if seg.mv_has_pose {
+            if seg.map_door {
+                if mono_s - seg.last_door_check_s < 0.20 {
+                    continue;
+                }
+            } else if seg.mv_has_pose {
                 let dp = (cam_xy[0] - seg.last_mv_cam_xy[0]).hypot(cam_xy[1] - seg.last_mv_cam_xy[1]);
                 let dyaw = wrap_pi(cam_yaw - seg.last_mv_yaw).abs();
                 if dp < MV_MIN_MOVE_M && dyaw < MV_MIN_YAW_RAD {
@@ -1675,6 +1766,9 @@ impl GlassBarrierTracker {
             let mid = [0.5 * (seg.p0[0] + seg.p1[0]), 0.5 * (seg.p0[1] + seg.p1[1])];
             let (vx, vy) = (mid[0] - cam_xy[0], mid[1] - cam_xy[1]);
             let vn = vx.hypot(vy).max(1e-6);
+            if seg.map_door && vn > 5.0 {
+                continue;
+            }
             if ((vx * nx + vy * ny) / vn).abs() < 0.26 {
                 continue;
             }
@@ -1728,6 +1822,26 @@ impl GlassBarrierTracker {
             seg.last_mv_yaw = cam_yaw;
             seg.mv_has_pose = true;
             let off_ratio = n_off as f64 / n_vis as f64;
+            if seg.map_door {
+                seg.last_door_check_s = mono_s;
+                if off_ratio >= MV_BAD_RATIO {
+                    seg.mv_consec_bad = seg.mv_consec_bad.saturating_add(1);
+                    if seg.mv_consec_bad >= 2 {
+                        let was_open = seg.is_open_at(mono_s);
+                        seg.open_until_s = mono_s + DOOR_OPEN_TTL_S;
+                        if !was_open {
+                            changed = true;
+                        }
+                    }
+                } else if off_ratio <= MV_GOOD_RATIO {
+                    seg.mv_consec_bad = 0;
+                    if seg.is_open_at(mono_s) {
+                        seg.open_until_s = f64::NEG_INFINITY;
+                        changed = true;
+                    }
+                }
+                continue;
+            }
             if off_ratio >= MV_BAD_RATIO {
                 seg.mv_bad_views = seg.mv_bad_views.saturating_add(1);
                 seg.mv_consec_bad = seg.mv_consec_bad.saturating_add(1);
@@ -2012,6 +2126,9 @@ impl GlassBarrierTracker {
         let before = self.confirmed_count();
         let mut keep = vec![true; self.segments.len()];
         for (idx, seg) in self.segments.iter().enumerate() {
+            if seg.map_door {
+                continue;
+            }
             if self.contradicts_trail(seg.p0, seg.p1, seg.ground_z, mono_s)
                 || self.floor_grid_conflicts(seg.p0, seg.p1, seg.ground_z, mono_s)
             {
@@ -2471,6 +2588,9 @@ impl GlassBarrierTracker {
                     mv_base_spill: 0.0,
                     mv_last_eff: 0.0,
                     mv_tug: 0,
+                    map_door: false,
+                    open_until_s: f64::NEG_INFINITY,
+                    last_door_check_s: f64::NEG_INFINITY,
                 };
                 if !tmp.walked_through([sensor_origin[0], sensor_origin[1]])
                     && !self.contradicts_trail(p0, p1, ground_z, mono_s)
@@ -2489,6 +2609,15 @@ impl GlassBarrierTracker {
         let mut geom_changed = false;
         for seg in &mut self.segments {
             if let Some((np0, np1)) = collinear_merge(seg, p0, p1, ground_z) {
+                if seg.map_door {
+                    if seg.is_open_at(mono_s) {
+                        seg.open_until_s = f64::NEG_INFINITY;
+                        seg.mv_consec_bad = 0;
+                        self.overlay_dirty = true;
+                        self.rev = self.rev.wrapping_add(1);
+                    }
+                    return;
+                }
                 let was_confirmed = seg.confirmed();
                 let shift = seg_shift(seg.p0, seg.p1, seg.ground_z, np0, np1, ground_z);
                 seg.p0 = np0;
@@ -2539,6 +2668,9 @@ impl GlassBarrierTracker {
             mv_base_spill: 0.0,
             mv_last_eff: 0.0,
             mv_tug: 0,
+            map_door: false,
+            open_until_s: f64::NEG_INFINITY,
+            last_door_check_s: f64::NEG_INFINITY,
         });
         self.overlay_dirty = true;
         self.rev = self.rev.wrapping_add(1);
@@ -2582,6 +2714,15 @@ impl GlassBarrierTracker {
                 collinear_merge(seg, p0, p1, ground_z)
             };
             if let Some((np0, np1)) = merged {
+                if seg.map_door {
+                    if seg.is_open_at(mono_s) {
+                        seg.open_until_s = f64::NEG_INFINITY;
+                        seg.mv_consec_bad = 0;
+                        self.overlay_dirty = true;
+                        self.rev = self.rev.wrapping_add(1);
+                    }
+                    return;
+                }
                 let was_confirmed = seg.confirmed();
                 let old_p0 = seg.p0;
                 let old_p1 = seg.p1;
@@ -2652,6 +2793,9 @@ impl GlassBarrierTracker {
             mv_base_spill: 0.0,
             mv_last_eff: 0.0,
             mv_tug: 0,
+            map_door: false,
+            open_until_s: f64::NEG_INFINITY,
+            last_door_check_s: f64::NEG_INFINITY,
         });
     }
 }
@@ -3867,6 +4011,37 @@ mod tests {
         let cols = tracker.confirmed_columns_for_height(0.20, 0.80);
         assert!(!cols.is_empty());
         assert!(cols.iter().all(|c| c[2] >= 0.21 && c[3] <= 0.81));
+    }
+
+    #[test]
+    fn map_glass_door_opens_when_clear_and_recloses() {
+        let mut tracker = GlassBarrierTracker::new([0.2, 0.0, 0.35, -FRAC_PI_2, 0.0, -FRAC_PI_2], 155.0);
+        tracker.set_map_doors(&[([2.2, -0.6], [2.2, 0.6], 0.18, 1.50)]);
+        // Default state: CLOSED (safe blocking).
+        assert_eq!(tracker.confirmed_count(), 1);
+        assert!(!tracker.overlay_points(0.10).is_empty());
+        assert!(tracker.confirmed_plane_specs().is_empty(), "map doors must not re-export as new planes");
+
+        let empty_obs = br#"{"schema":"glass_observation_v1","stamp_s":1.0,"image_w":640,"image_h":480,"intrinsics":{"width":640,"height":480,"fx":500.0,"fy":500.0,"cx":320.0,"cy":240.0},"instances":[]}"#;
+        let pose = identity_pose();
+        // Two stationary clear frames (>= 0.20s apart) flip the door to OPEN without deleting it.
+        tracker.ingest_camera_observation_json(empty_obs, None, pose, 1.0);
+        assert_eq!(tracker.confirmed_count(), 1, "1 clear frame must not open yet");
+        tracker.ingest_camera_observation_json(empty_obs, None, pose, 1.3);
+        assert_eq!(tracker.confirmed_count(), 0, "2 clear frames must open glass door");
+        assert!(tracker.overlay_points(0.10).is_empty());
+
+        // Seeing a glass mask across the door immediately re-closes it.
+        let closed_obs = br#"{"schema":"glass_observation_v1","stamp_s":2.0,"image_w":640,"image_h":480,"intrinsics":{"width":640,"height":480,"fx":500.0,"fy":500.0,"cx":320.0,"cy":240.0},"instances":[{"id":1,"label":"glass_door","confidence":0.9,"bbox":[80,10,560,470]}]}"#;
+        tracker.ingest_camera_observation_json(closed_obs, None, pose, 2.0);
+        assert_eq!(tracker.confirmed_count(), 1, "glass mask must re-close door");
+        assert!(!tracker.overlay_points(0.10).is_empty());
+
+        // Walking through opens it temporarily; leaving past DOOR_OPEN_TTL_S resets to CLOSED.
+        tracker.prune_and_walk_clear([2.2, 0.0], 3.0);
+        assert_eq!(tracker.confirmed_count(), 0);
+        tracker.prune_and_walk_clear([0.0, 0.0], 35.0);
+        assert_eq!(tracker.confirmed_count(), 1, "expired open door must revert to CLOSED");
     }
 }
 

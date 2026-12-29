@@ -12,6 +12,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use lingtu_map_core_rs::common::{fast_map_with_capacity, FastHashMap, LtMapPointXyz};
 use lingtu_map_core_rs::dufo::clean_static_map_with_cancel;
 use lingtu_map_core_rs::dufo::{clean_static_map, CleanStaticOptions, ExternalGlassPlane};
+use lingtu_map_core_rs::glass_barriers::{
+    write_glass_barriers_atomic, GlassBarrierKind, GlassBarrierRecord, GLASS_BARRIERS_FILENAME,
+};
 use lingtu_map_core_rs::map_polish::{fill_floor_pinholes_xyz, prune_isolated_speckles_xyz};
 use lingtu_map_core_rs::pose_corridor::prune_floating_corridor_ghosts_xyz;
 use lingtu_map_core_rs::grids::{
@@ -2367,6 +2370,7 @@ where
     let mut vertical_glass_planes_found = 0usize;
     let mut vertical_glass_candidates = 0u64;
     let mut vertical_glass_skip_reason: Option<String> = None;
+    let mut discovered_glass_barriers: Vec<GlassBarrierRecord> = Vec::new();
     let mut pose_corridor_removed = 0u64;
     let mut pose_corridor_floating_removed = 0u64;
     let remove_pose_corridor = save_env_bool("LINGTU_SAVE_REMOVE_POSE_CORRIDOR", true);
@@ -2390,8 +2394,10 @@ where
         opts.remove_under_floor = save_env_bool("LINGTU_SAVE_REMOVE_UNDER_FLOOR", true);
         opts.remove_pose_corridor = remove_pose_corridor;
         opts.remove_vertical_glass = save_env_bool("LINGTU_SAVE_REMOVE_VERTICAL_GLASS", false);
+        // Keep map.pcd pure static geometry by default; confirmed glass walls/doors persist
+        // into semantic `glass.json` so openable doors never weld shut into map.pcd.
         opts.fill_vertical_glass_barrier =
-            opts.remove_vertical_glass && save_env_bool("LINGTU_SAVE_FILL_GLASS_BARRIER", true);
+            opts.remove_vertical_glass && save_env_bool("LINGTU_SAVE_FILL_GLASS_BARRIER", false);
         opts.external_glass_planes = external_glass_planes.to_vec();
         let clean_res = match cancel {
             Some(flag) => clean_static_map_with_cancel(&opts, Some(flag)),
@@ -2423,6 +2429,7 @@ where
                 under_floor_skip_reason = Some(clean_res.under_floor.skip_reason);
             }
             vertical_glass_removed = clean_res.vertical_glass.removed;
+            discovered_glass_barriers = clean_res.glass_barriers;
             vertical_glass_restored = clean_res.vertical_glass.restored;
             vertical_glass_barrier_added = clean_res.vertical_glass.barrier_added;
             vertical_glass_evaluated = clean_res.vertical_glass.evaluated;
@@ -2657,6 +2664,26 @@ where
         if !grid.is_empty() {
             write_terrain_semantics_atomic(&staging_dir.join(TERRAIN_SEMANTICS_FILENAME), grid)?;
         }
+    }
+    if discovered_glass_barriers.is_empty() && !external_glass_planes.is_empty() {
+        for (idx, ext) in external_glass_planes.iter().enumerate() {
+            discovered_glass_barriers.push(GlassBarrierRecord {
+                id: format!("glass_{idx}"),
+                kind: GlassBarrierKind::Wall,
+                p0: ext.p0,
+                p1: ext.p1,
+                z_min: ext.z_min,
+                z_max: ext.z_max,
+                source: "rgbd".to_owned(),
+            });
+        }
+    }
+    if !discovered_glass_barriers.is_empty() {
+        write_glass_barriers_atomic(
+            &staging_dir.join(GLASS_BARRIERS_FILENAME),
+            &discovered_glass_barriers,
+            frame,
+        )?;
     }
     let epoch = store.allocate_content_epoch()?;
     write_text_atomic(&staging_dir.join(".content_epoch"), &format!("{epoch}\n"))?;
@@ -6054,6 +6081,55 @@ mod tests {
         assert_eq!(retry_j["status"]["state"], "WAITING_SNAPSHOT");
         assert_eq!(retry_j["status"]["source_saved"], false);
         assert_eq!(coord.drain_outbound_requests().len(), 1);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn save_commit_persists_glass_barriers() {
+        let tmp = temp_root("glass_commit");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let cap_dir = tmp.join("cap");
+        fs::create_dir_all(&cap_dir).unwrap();
+        let src_pcd = cap_dir.join("map.pcd");
+        write_binary_xyz_pcd_file(
+            &src_pcd,
+            &[
+                LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 },
+                LtMapPointXyz { x: 1.0, y: 0.0, z: 0.0 },
+                LtMapPointXyz { x: 1.0, y: 1.0, z: 0.0 },
+            ],
+        )
+        .unwrap();
+        let work = SaveCommitWork {
+            job_id: "job-glass".into(),
+            store: store.clone(),
+            map_id: "office_glass".into(),
+            capture_dir: cap_dir,
+            src_pcd,
+            frame_id: "map".into(),
+            force_reoptimize: false,
+            clone_from_dir: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            terrain_semantics: None,
+            external_glass_planes: vec![ExternalGlassPlane {
+                p0: [2.0, -1.0],
+                p1: [2.0, 1.5],
+                z_min: 0.15,
+                z_max: 1.45,
+            }],
+        };
+        let summary = run_commit_work(&work).expect("commit with glass planes");
+        assert!(summary.point_count >= 3);
+        let glass_path = store
+            .root_dir()
+            .join("office_glass")
+            .join(GLASS_BARRIERS_FILENAME);
+        let loaded = lingtu_map_core_rs::glass_barriers::read_glass_barriers_file(&glass_path, "map")
+            .expect("read glass.json")
+            .expect("glass.json exists");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].kind, GlassBarrierKind::Wall);
+        assert_eq!(loaded[0].source, "rgbd");
         let _ = fs::remove_dir_all(&tmp);
     }
 }
