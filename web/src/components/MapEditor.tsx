@@ -10,6 +10,7 @@ import * as api from '../services/api.ts'
 import { useMapSettings } from '../hooks/useMapSettings.ts'
 import { MapProgress } from './MapProgress.tsx'
 import { NoGoSettings } from './NoGoSettings.tsx'
+import { GlassBarrierSettings } from './GlassBarrierSettings.tsx'
 import { putNoGo } from '../services/noGo.ts'
 import styles from './MapEditor.module.css'
 
@@ -497,6 +498,10 @@ export const MapEditor = forwardRef<MapEditorHandle, Props>(function MapEditor(
         map={{ name: sourceName, contentEpoch, active: mapSettings?.map?.active === true, readOnly: false, onChanged: onMapsChanged }}
         editing={false}
         defaultOpen
+      />
+      <GlassBarrierSettings
+        map={{ name: sourceName, contentEpoch, active: mapSettings?.map?.active === true, readOnly: false, onChanged: onMapsChanged }}
+        editing={false}
       />
     </aside>}
     {(busy || previewPending) && <div className={styles.processing}><MapProgress key={phase === 'editing' ? 'preview' : phase}

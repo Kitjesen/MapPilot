@@ -3,6 +3,7 @@ import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import type { PcdCloud } from '../services/pcdPreview.ts'
 import type { NoGoRegion } from '../services/noGo.ts'
+import type { GlassBarrier } from '../services/glassBarriers.ts'
 import type { Bounds, XYZ } from '../types/stairs.ts'
 import type { LocationEntry } from '../types/index.ts'
 import { pickVisiblePcdPoint } from '../services/pcdPicking.ts'
@@ -12,6 +13,7 @@ import { lingtuToThree } from '../services/coordinateFrame.ts'
 import { createSavedMapLayer, SAVED_MAP_Z_CEIL, SAVED_MAP_Z_FLOOR } from './scene3d/layers/savedMapLayer.ts'
 import { createPcdLayer } from './scene3d/layers/pcdLayer.ts'
 import { createNoGoLayer } from './scene3d/layers/noGoLayer.ts'
+import { createGlassBarrierLayer } from './scene3d/layers/glassBarrierLayer.ts'
 import { projectBoundsOnPlane, selectSavedMapBounds, type ScreenRectangle } from './scene3d/stairAnnotations.ts'
 import { createMapEditBox, frameMapEditView, mapEditSelectionAnchor } from './scene3d/mapEditing.ts'
 import styles from './MapGallery.module.css'
@@ -27,6 +29,7 @@ interface Props {
   grid: boolean
   gridStep: number
   noGoRegions?: readonly NoGoRegion[]
+  glassBarriers?: readonly GlassBarrier[]
   mapEdit?: MapEditScene | null
   onMapEditBounds?: (bounds: Bounds) => void
   onMapEditAnchor?: (anchor: { x: number; y: number } | null) => void
@@ -102,7 +105,7 @@ function editedCloud(cloud: PcdCloud | undefined, editView?: string, operations?
 }
 
 export function MapGalleryScene({ name, points, cloud, pointSize, opacity, ceiling, grid, gridStep,
-  noGoRegions, mapEdit = null, onMapEditBounds, onMapEditAnchor, onReady, pointPicking, onPointPick, inspectionPoints }: Props) {
+  noGoRegions, glassBarriers, mapEdit = null, onMapEditBounds, onMapEditAnchor, onReady, pointPicking, onPointPick, inspectionPoints }: Props) {
   const mount = useRef<HTMLDivElement>(null)
   const axes = useRef<HTMLCanvasElement>(null)
   const view = useRef<{
@@ -414,6 +417,24 @@ export function MapGalleryScene({ name, points, cloud, pointSize, opacity, ceili
       if (view.current === v) v.render()
     }
   }, [noGoRegions])
+
+  useEffect(() => {
+    const v = view.current
+    if (!v || !glassBarriers?.length) return
+    const layerGroup = createGlassBarrierLayer(glassBarriers)
+    v.scene.add(layerGroup); v.render()
+    return () => {
+      v.scene.remove(layerGroup)
+      layerGroup.traverse(object => {
+        if (object instanceof THREE.Mesh || object instanceof THREE.LineSegments) {
+          object.geometry.dispose()
+          const materials = Array.isArray(object.material) ? object.material : [object.material]
+          materials.forEach(material => material.dispose())
+        }
+      })
+      if (view.current === v) v.render()
+    }
+  }, [glassBarriers])
 
   useEffect(() => {
     const v = view.current

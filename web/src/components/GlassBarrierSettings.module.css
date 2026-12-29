@@ -1,0 +1,224 @@
+.section {
+  margin-top: 10px;
+  color: var(--hud-fg);
+}
+
+.toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 8px;
+  color: var(--hud-fg);
+  background: var(--hud-field);
+  font-size: 13.5px;
+  font-weight: 550;
+  list-style: none;
+  cursor: pointer;
+}
+
+.toggle::-webkit-details-marker {
+  display: none;
+}
+
+.toggle:focus-visible {
+  outline: 2px solid var(--hud-fg);
+  outline-offset: 2px;
+}
+
+.toggleTitle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.count {
+  color: var(--hud-muted);
+  font-size: 12px;
+  font-weight: 450;
+  font-variant-numeric: tabular-nums;
+}
+
+.toggle svg {
+  flex-shrink: 0;
+  transition: transform 200ms cubic-bezier(.2, .8, .2, 1);
+}
+
+.section[open] > .toggle svg {
+  transform: rotate(180deg);
+}
+
+.note {
+  margin: 10px 0 0;
+  color: var(--hud-muted);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.error {
+  margin: 10px 0 0;
+  color: var(--hud-danger);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.list {
+  list-style: none;
+  margin: 10px 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+
+.item {
+  display: grid;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--hud-field);
+}
+
+.itemHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.badge[data-kind='wall'] {
+  color: #38bdf8;
+  background: rgb(56 189 248 / 15%);
+}
+
+.badge[data-kind='door'] {
+  color: #10b981;
+  background: rgb(16 185 129 / 15%);
+}
+
+.meta {
+  color: var(--hud-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.itemActions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.switchButton,
+.deleteButton {
+  min-height: 30px;
+  padding: 4px 9px;
+  border: 0;
+  border-radius: 6px;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.switchButton {
+  background: var(--hud-accent-fill);
+  color: var(--hud-accent);
+  font-weight: 550;
+}
+
+.switchButton:hover:not(:disabled) {
+  background: var(--hud-accent-hover);
+  color: var(--hud-fg);
+}
+
+.deleteButton {
+  margin-left: auto;
+  background: transparent;
+  color: var(--hud-muted);
+}
+
+.deleteButton:hover:not(:disabled) {
+  background: var(--hud-hover);
+  color: var(--hud-danger);
+}
+
+.switchButton:disabled,
+.deleteButton:disabled,
+.actionButton:disabled {
+  opacity: .42;
+  cursor: not-allowed;
+}
+
+.actionButton {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 34px;
+  margin-top: 8px;
+  padding: 6px 12px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--hud-accent-fill);
+  color: var(--hud-accent);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.actionButton:hover:not(:disabled) {
+  background: var(--hud-accent-hover);
+  color: var(--hud-fg);
+}
+
+.form {
+  display: grid;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.field {
+  display: grid;
+  gap: 4px;
+  color: var(--hud-muted);
+  font-size: 12px;
+}
+
+.coords {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.field input,
+.field select {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  min-height: 34px;
+  border: 0;
+  border-radius: 8px;
+  color: var(--hud-fg);
+  background: var(--hud-field);
+  font: inherit;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .toggle svg {
+    transition: none;
+  }
+}

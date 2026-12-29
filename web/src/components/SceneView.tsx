@@ -58,6 +58,7 @@ import { fetchMapSceneAssets, type MapSceneAssets } from '../services/sceneAsset
 import { cloudFramesShareCoordinateEpoch, savedMapNeedsSceneRebind } from '../workers/cloudDecoderCore.ts'
 import { useMapSaves } from '../hooks/useMapSaves.ts'
 import { useNoGo } from '../hooks/useNoGo.ts'
+import { useGlassBarriers } from '../hooks/useGlassBarriers.ts'
 import { useGoalPreview } from '../hooks/useGoalPreview.ts'
 import { supportsWebTeleop } from '../services/teleopControl.ts'
 import type { ModeSnapshot } from '../services/modeControl.ts'
@@ -973,6 +974,7 @@ function SceneViewComponent(props: SceneViewProps) {
       : raw
   }, [activeMapName, locationsOverride, sseState.locations?.locations])
   const noGoState = useNoGo(showSavedMapInScene ? (activeMapName ?? undefined) : undefined, activeMapContentEpoch)
+  const glassState = useGlassBarriers(showSavedMapInScene ? (activeMapName ?? undefined) : undefined, activeMapContentEpoch)
 
   const loadMaps = useCallback(async () => {
     if (mapListRequestInFlight.current) {
@@ -2282,6 +2284,7 @@ function SceneViewComponent(props: SceneViewProps) {
               savedMapVisible={layers.cloud}
               sceneAssets={showSavedMapInScene ? sceneAssets : null}
               noGoRegions={showSavedMapInScene ? noGoState.map?.regions : undefined}
+              glassBarriers={showSavedMapInScene ? glassState.map?.barriers : undefined}
               cloudColorRange={colorHeightRange}
               mapEdit={null}
               cloudMaxZ={cloudMaxZ}
