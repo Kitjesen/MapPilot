@@ -71,7 +71,7 @@ const MIN_BEHIND_M: f64 = 0.25;
 const MIRROR_CLEAR_M: f64 = 0.14;
 const CC_MIN_MATCH: usize = 8;
 const CC_MIN_MATCH_RATIO: f64 = 0.45;
-const CC_MAX_DIRECT_RATIO: f64 = 0.08;
+const CC_MAX_DIRECT_RATIO: f64 = 0.12;
 const PLANE_PROTECT_M: f64 = 0.18;
 const PLANE_PROTECT_PAD_M: f64 = 0.15;
 const SAT_LOW_INTENSITY: f32 = 80.0;
@@ -617,7 +617,6 @@ fn scan_one_frame(
 
     intensities.clear();
     bin_pts.clear();
-    let mut bin_max_i = [0.0_f32; AZ_BINS];
     let mut bin_min_i = [f32::INFINITY; AZ_BINS];
 
     for idx in span.0..span.1 {
@@ -650,9 +649,6 @@ fn scan_one_frame(
         }
         if r2 <= spec_max2 {
             intensities.push(p.intensity);
-            if p.intensity > bin_max_i[b] {
-                bin_max_i[b] = p.intensity;
-            }
             let inv_r = 1.0 / (r as f64).max(1e-6);
             bin_pts.push((
                 b,
@@ -689,9 +685,17 @@ fn scan_one_frame(
     let prom_thr = (median + PROM_ADD).max(MIN_PROM_INT);
     let mul_thr = median * PROM_MUL_INT;
 
+    // Gate prominence narrow-run check on behind-plane penetration so opaque diffuse walls
+    // adjacent to glass never widen `prom_active` past MAX_PEAK_BINS and suppress real glass.
+    let mut bin_halo_max_i = [0.0_f32; AZ_BINS];
+    for &(b, r, inten, _) in bin_pts.iter() {
+        if halo_max[b] >= r + BEHIND_GAP_M as f32 && inten > bin_halo_max_i[b] {
+            bin_halo_max_i[b] = inten;
+        }
+    }
     let mut prom_active = [false; AZ_BINS];
     for b in 0..AZ_BINS {
-        let peak = bin_max_i[b];
+        let peak = bin_halo_max_i[b];
         prom_active[b] = peak >= prom_thr && peak >= mul_thr;
     }
     let prom_narrow = mark_narrow_runs(&prom_active, MAX_PEAK_BINS);
@@ -2605,5 +2609,50 @@ mod tests {
         assert_eq!(stats.planes_found, 1, "lower-half glass below 1.5m mount must be detected");
         assert!(!barrier.is_empty());
         assert!(barrier.iter().all(|p| (p.x as f64 - glass_x).abs() < 0.03));
+    }
+
+    // Test I: an opaque bright diffuse wall (int=145, no behind-plane penetration) spanning
+    // wide azimuth right next to a glass pane must not widen `prom_active` past MAX_PEAK_BINS
+    // and suppress the glass Fresnel prominence peak (int=148, below ABS_INTENSITY=155).
+    #[test]
+    fn opaque_bright_wall_keeps_adjacent_glass_peak() {
+        let origins = [[0.0, -0.3, 0.5], [0.0, 0.0, 0.5], [0.0, 0.3, 0.5], [0.0, 0.1, 0.5]];
+        let glass_x = 3.0;
+        let (poses, spans, source, _tags) = build_bundle(&origins, |_i, o, pts, tg| {
+            // Dim background walls so frame median intensity stays ~30 (prom_thr = 140).
+            push_wall_x(pts, -4.0, -5.0, 5.0, 0.2, 1.5, 0.14, 30.0);
+            // Opaque bright white wall (int=145) spanning y in [0.5, 4.5] with NOTHING behind it.
+            push_wall_x(pts, glass_x, 0.5, 4.5, 0.2, 1.5, 0.15, 145.0);
+            // Adjacent glass pane at y in [-1.4, 0.5]: faint diffuse + prominence peak in
+            // [MIN_PROM_INT=140, ABS_INTENSITY=155) so detection relies on `prom_narrow`.
+            push_wall_x(pts, glass_x, -1.4, 0.5, 0.2, 1.5, 0.14, 30.0);
+            for iy in -10..=3 {
+                let y = iy as f64 * 0.10;
+                if ((y - o[1]).atan2(glass_x - o[0])).abs() < 3.5_f64.to_radians() {
+                    pts.push(pt(glass_x, y, 0.45, 148.0));
+                    pts.push(pt(glass_x, y, 0.70, 148.0));
+                    pts.push(pt(glass_x, y, 0.95, 148.0));
+                }
+            }
+            // Real room visible only behind the glass pane (y in [-2.0, 0.5]), not behind wall.
+            push_wall_x(pts, 6.0, -2.0, 0.5, 0.2, 1.5, 0.18, 35.0);
+            tg.resize(pts.len(), 1);
+        });
+        let mut mask = vec![0u8; source.len()];
+        let (stats, barrier) = mark_vertical_glass_with_barrier(
+            &poses,
+            [0.0; 3],
+            &spans,
+            &source,
+            &mut mask,
+            2,
+            true,
+        );
+        assert!(stats.evaluated);
+        assert_eq!(
+            stats.planes_found, 1,
+            "adjacent opaque bright wall must not suppress glass prominence peak"
+        );
+        assert!(!barrier.is_empty());
     }
 }
