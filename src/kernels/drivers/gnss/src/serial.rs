@@ -121,6 +121,9 @@ mod linux {
         if !preferred.is_empty() && preferred != "auto" && Path::new(preferred).exists() {
             candidates.push(preferred.to_owned());
         }
+        if Path::new("/dev/rtk").exists() {
+            candidates.push("/dev/rtk".to_owned());
+        }
         if Path::new("/dev/wtrtk980").exists() {
             candidates.push("/dev/wtrtk980".to_owned());
         }
@@ -144,6 +147,7 @@ mod linux {
                     || line.starts_with("$GPGGA")
                     || line.starts_with("$GNRMC")
                     || line.starts_with("$GPRMC")
+                    || line.starts_with("#UNIHEADINGA")
                     || line.starts_with("#BASEINFOA")
                 {
                     return candidate;

@@ -10,7 +10,8 @@ usage: lingtu_gnss_dds [--device DEV] [--baud N]
                        [--domain-id N] [--frame-id FRAME]
                        [--fix-topic TOPIC] [--heading-topic TOPIC] [--status-topic TOPIC]
                        [--baseline-yaw-offset-deg DEG] [--time-offset-s SEC] [--init-um982 0|1]
-                       [--ntrip-host HOST --ntrip-port PORT --ntrip-mount MOUNT]
+                       [--ntrip-host HOST --ntrip-port PORT --ntrip-mount MOUNT
+                        --ntrip-user USER --ntrip-password PASS --ntrip-gga-interval-s SEC]
                        [--publish-odom 0|1 --origin-lat LAT --origin-lon LON]";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -156,7 +157,9 @@ where
         return Err(format!("invalid LINGTU_NTRIP_PORT: {ntrip_port}"));
     }
     cfg.ntrip.port = ntrip_port as u16;
-    if let Some(v) = env_non_empty(&get_env, "LINGTU_NTRIP_MOUNTPOINT") {
+    if let Some(v) = env_non_empty(&get_env, "LINGTU_NTRIP_MOUNT")
+        .or_else(|| env_non_empty(&get_env, "LINGTU_NTRIP_MOUNTPOINT"))
+    {
         cfg.ntrip.mountpoint = v;
     }
     if let Some(v) = env_non_empty(&get_env, "LINGTU_NTRIP_USER") {
@@ -166,6 +169,9 @@ where
         cfg.ntrip.password = v;
     }
     if let Some(v) = env_f64(&get_env, "LINGTU_NTRIP_GGA_INTERVAL_S")? {
+        if !v.is_finite() || v <= 0.0 {
+            return Err(format!("invalid LINGTU_NTRIP_GGA_INTERVAL_S: {v}"));
+        }
         cfg.ntrip.gga_interval_s = v;
     }
     let mut origin_lat = env_f64(&get_env, "LINGTU_GNSS_ORIGIN_LAT")?;
@@ -223,8 +229,12 @@ where
                     .map_err(|_| format!("invalid value for {arg}: {raw}"))?;
             }
             "--init-um982" => {
-                let raw = next(&mut i, arg)?;
-                cfg.init_um982 = parse_bool(&raw);
+                if items.get(i + 1).is_some_and(|v| !v.starts_with('-')) {
+                    let raw = next(&mut i, arg)?;
+                    cfg.init_um982 = parse_bool(&raw);
+                } else {
+                    cfg.init_um982 = true;
+                }
             }
             "--ntrip-host" => cfg.ntrip.host = next(&mut i, arg)?,
             "--ntrip-port" => {
@@ -236,6 +246,16 @@ where
             "--ntrip-mount" => cfg.ntrip.mountpoint = next(&mut i, arg)?,
             "--ntrip-user" => cfg.ntrip.username = next(&mut i, arg)?,
             "--ntrip-password" => cfg.ntrip.password = next(&mut i, arg)?,
+            "--ntrip-gga-interval-s" => {
+                let raw = next(&mut i, arg)?;
+                let val = raw
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid value for {arg}: {raw}"))?;
+                if !val.is_finite() || val <= 0.0 {
+                    return Err(format!("invalid value for {arg}: {raw}"));
+                }
+                cfg.ntrip.gga_interval_s = val;
+            }
             "--origin-lat" => {
                 let raw = next(&mut i, arg)?;
                 let val = raw
@@ -392,5 +412,85 @@ mod tests {
 
         let missing_val = parse_args_with_env(["--baud"], |_| None);
         assert!(missing_val.unwrap_err().contains("missing value"));
+    }
+
+    // Verifies UM982 and NTRIP flags emitted by run_gnss_dds.sh and LINGTU_NTRIP_MOUNT env.
+    #[test]
+    fn parse_um982_and_ntrip_flags() {
+        let env: HashMap<&str, &str> = HashMap::from([
+            ("LINGTU_NTRIP_HOST", "rtk.ntrip.qxwz.com"),
+            ("LINGTU_NTRIP_PORT", "8002"),
+            ("LINGTU_NTRIP_MOUNT", "AUTO"),
+            ("LINGTU_NTRIP_USER", "env_user"),
+            ("LINGTU_NTRIP_PASSWORD", "env_pass"),
+            ("LINGTU_NTRIP_GGA_INTERVAL_S", "4.5"),
+        ]);
+        let CliOutcome::Run(from_env) =
+            parse_args_with_env(Vec::<&str>::new(), |k| env.get(k).map(|v| (*v).to_owned()))
+                .unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert!(from_env.ntrip.is_enabled());
+        assert_eq!(from_env.ntrip.host, "rtk.ntrip.qxwz.com");
+        assert_eq!(from_env.ntrip.port, 8002);
+        assert_eq!(from_env.ntrip.mountpoint, "AUTO");
+        assert_eq!(from_env.ntrip.username, "env_user");
+        assert_eq!(from_env.ntrip.password, "env_pass");
+        assert_eq!(from_env.ntrip.gga_interval_s, 4.5);
+
+        let CliOutcome::Run(from_cli) = parse_args_with_env(
+            [
+                "--device",
+                "/dev/rtk",
+                "--heading-topic",
+                "rt/gnss/heading",
+                "--baseline-yaw-offset-deg",
+                "-90.0",
+                "--time-offset-s",
+                "0.01",
+                "--init-um982",
+                "1",
+                "--ntrip-host",
+                "caster.example.com",
+                "--ntrip-port",
+                "2101",
+                "--ntrip-mount",
+                "RTCM33_GRCE",
+                "--ntrip-user",
+                "cli_user",
+                "--ntrip-password",
+                "cli_pass",
+                "--ntrip-gga-interval-s",
+                "5",
+            ],
+            |_| None,
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(from_cli.device, "/dev/rtk");
+        assert_eq!(from_cli.heading_topic, "rt/gnss/heading");
+        assert_eq!(from_cli.baseline_yaw_offset_deg, -90.0);
+        assert_eq!(from_cli.time_offset_s, 0.01);
+        assert!(from_cli.init_um982);
+        assert_eq!(from_cli.ntrip.host, "caster.example.com");
+        assert_eq!(from_cli.ntrip.port, 2101);
+        assert_eq!(from_cli.ntrip.mountpoint, "RTCM33_GRCE");
+        assert_eq!(from_cli.ntrip.username, "cli_user");
+        assert_eq!(from_cli.ntrip.password, "cli_pass");
+        assert_eq!(from_cli.ntrip.gga_interval_s, 5.0);
+
+        // Bare --init-um982 flag before another option also enables init cleanly.
+        let CliOutcome::Run(bare) =
+            parse_args_with_env(["--init-um982", "--baud", "115200"], |_| None).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert!(bare.init_um982);
+        assert_eq!(bare.baud, 115_200);
+
+        let bad_gga = parse_args_with_env(["--ntrip-gga-interval-s", "0"], |_| None);
+        assert!(bad_gga.unwrap_err().contains("--ntrip-gga-interval-s"));
     }
 }

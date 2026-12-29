@@ -4,6 +4,7 @@ use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use lingtu_recording_cli::export::{export_mcap, ExportOptions};
 use lingtu_recording_cli::history::{read_history_series, SeriesQuery};
 use lingtu_recording_cli::preview::QueryError;
 use lingtu_recording_cli::scene::{read_recorded_scene, SceneQuery};
@@ -20,12 +21,15 @@ usage: ltplay SESSION_DIR_OR_MCAP [options]
        lingtu_dds_player FILE [options]
        lingtu_dds_player --list-topics
        lingtu_dds_player --info FILE [--json]
+       lingtu_dds_player --export FILE --output-dir DIR [--start S --end S] [--json]
 
   --domain N           Isolated replay domain (default: 84)
   -r, --rate N         Playback speed multiplier (default: 1.0)
   --topic TOPIC        Replay only this sensor topic; repeatable
   --dry-run            Validate MCAP/CDR without publishing
   --info FILE          Print offline MCAP topic summary
+  --export FILE        Export MCAP offline to binary PCD + CSV + TUM files
+  --output-dir DIR     Destination directory for --export
   --series FILE        Read an offline numeric field curve (never publishes)
   --field PATH         Numeric field path, e.g. position_rad[0]
   --scene-info FILE    List recorded cloud/pose/path streams offline
@@ -37,7 +41,7 @@ usage: ltplay SESSION_DIR_OR_MCAP [options]
   --cloud-topic TOPIC  Select a recorded point cloud stream
   --pose-topic TOPIC   Select a recorded odometry stream
   --path-topic TOPIC   Select a recorded plan stream; repeat up to twice
-  --json               Emit JSON for --info or --dry-run
+  --json               Emit JSON for --info, --export, or --dry-run
   --list-topics        List replayable sensor topics
   --allow-live-domain  Explicitly permit replaying onto live domain 0"
     );
@@ -70,6 +74,8 @@ pub fn run_player_cli(prefer_raw_inputs: bool) -> ExitCode {
     };
     let mut list_topics = false;
     let mut info_mode = false;
+    let mut export_mode = false;
+    let mut output_dir = PathBuf::new();
     let mut json_mode = false;
     let mut read = ReadQuery::default();
     let scene_arg = args.iter().any(|a| a == "--scene" || a == "--scene-info");
@@ -133,6 +139,8 @@ pub fn run_player_cli(prefer_raw_inputs: bool) -> ExitCode {
                 opts.input = PathBuf::from(v);
                 info_mode = true;
             }),
+            "--export" => set_input(&mut i, &mut opts.input).map(|()| export_mode = true),
+            "--output-dir" => next(&mut i).map(|v| output_dir = PathBuf::from(v)),
             "--series" => set_input(&mut i, &mut opts.input).map(|()| read.series = true),
             "--scene" | "--scene-info" => set_input(&mut i, &mut opts.input)
                 .map(|()| read.scene = Some(a == "--scene-info")),
@@ -176,6 +184,12 @@ pub fn run_player_cli(prefer_raw_inputs: bool) -> ExitCode {
         i += 1;
     }
 
+    if export_mode && (read.scene.is_some() || read.series || info_mode || list_topics || opts.dry_run) {
+        return usage_error("--export cannot be combined with other modes".into());
+    }
+    if !export_mode && !output_dir.as_os_str().is_empty() {
+        return usage_error("--output-dir requires --export".into());
+    }
     if read.scene.is_some() && (read.series || info_mode || list_topics || opts.dry_run) {
         return usage_error("select one read mode".into());
     }
@@ -194,6 +208,44 @@ pub fn run_player_cli(prefer_raw_inputs: bool) -> ExitCode {
 
     if opts.input.as_os_str().is_empty() {
         return usage_error("MCAP input file or session directory is required".into());
+    }
+
+    if export_mode {
+        let resolved = resolve_playback_input(&opts.input, prefer_raw_inputs);
+        let export_opts = ExportOptions {
+            input: resolved,
+            output_dir,
+            start_s: read.start,
+            end_s: read.end,
+            cloud_topic: read.cloud_topic,
+            pose_topic: read.pose_topic,
+        };
+        return match export_mcap(&export_opts) {
+            Ok(s) => {
+                if json_mode {
+                    println!("{}", s.to_json());
+                } else {
+                    println!(
+                        "exported={} lidar_frames={} lidar_points={} imu={} gnss_fix={} gnss_heading={} gnss_status={} slam_poses={} gnss_poses={} driver_poses={}",
+                        s.output_dir.display(),
+                        s.lidar_frames,
+                        s.lidar_points,
+                        s.imu_samples,
+                        s.gnss_fix_samples,
+                        s.gnss_heading_samples,
+                        s.gnss_status_samples,
+                        s.slam_poses,
+                        s.gnss_poses,
+                        s.driver_poses,
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("lingtu_dds_player: {e}");
+                ExitCode::from(2)
+            }
+        };
     }
 
     // Offline history reads always answer in JSON and never open a bus session.

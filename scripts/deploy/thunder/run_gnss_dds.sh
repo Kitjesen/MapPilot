@@ -49,7 +49,7 @@ args=(
 )
 
 if [ "${LINGTU_GNSS_INIT_UM982}" = "1" ] || [ "${LINGTU_GNSS_INIT_UM982}" = "true" ]; then
-    args+=(--init-um982)
+    args+=(--init-um982 1)
 fi
 
 if [ -n "${LINGTU_GNSS_ORIGIN_LAT:-}" ] && [ -n "${LINGTU_GNSS_ORIGIN_LON:-}" ]; then
