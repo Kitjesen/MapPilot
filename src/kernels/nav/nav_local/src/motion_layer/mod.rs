@@ -101,7 +101,7 @@ impl Default for LtMotionLayerConfig {
             dynamic_max_height_m: 2.20,
             dynamic_confirm_frames: 4,
             dynamic_track_ttl_s: 0.60,
-            dynamic_match_distance_m: 0.50,
+            dynamic_match_distance_m: 0.65,
             ray_clearing_enabled: 1,
         }
     }

@@ -5224,6 +5224,7 @@ impl LocalObstacleMap {
                 let p_z_dn = if pz == 0 { p + z_wrap } else { p - plane };
                 let p_z_up = if pz + 1 == sz { p - z_wrap } else { p + plane };
                 let up_is_occ = lz + 1 < sz && test_bit(&self.occupied_bits, p_z_up);
+                let dn_is_occ = lz > 0 && test_bit(&self.occupied_bits, p_z_dn);
                 let dn_is_free = lz > 0 && test_bit(&self.ray_free_bits, p_z_dn);
                 if cz < min_z_world && !dn_is_free {
                     let mut has_lower_surface = false;
@@ -5245,15 +5246,14 @@ impl LocalObstacleMap {
                         continue;
                     }
                 }
-                // Preserve continuous horizontal floors, landings, and ascending/descending stair treads.
-                let mut horiz_surf_nb = 0u8;
+                // Preserve flat floors, landings, and wide stair treads (coplanar horizontal
+                // slabs with nothing stacked above), while allowing multi-voxel vertical
+                // pedestrian/vehicle torsos in open sky to dissolve back to Unknown.
                 let mut coplanar_nb = 0u8;
                 let nx0 = lx.saturating_sub(1);
                 let nx1 = (lx + 1).min(sx - 1);
                 let ny0 = ly.saturating_sub(1);
                 let ny1 = (ly + 1).min(sy - 1);
-                let nz0 = lz.saturating_sub(1);
-                let nz1 = (lz + 1).min(sz - 1);
                 for ny in ny0..=ny1 {
                     let npy = wrap_add(ry, ny, sy) * sx;
                     for nx in nx0..=nx1 {
@@ -5263,22 +5263,13 @@ impl LocalObstacleMap {
                         let col_nb = npy + wrap_add(rx, nx, sx);
                         if test_bit(&self.occupied_bits, pz * plane + col_nb) {
                             coplanar_nb += 1;
-                            horiz_surf_nb += 1;
-                            continue;
-                        }
-                        for nz in nz0..=nz1 {
-                            if nz == lz {
-                                continue;
-                            }
-                            let npz = wrap_add(rz, nz, sz);
-                            if test_bit(&self.occupied_bits, npz * plane + col_nb) {
-                                horiz_surf_nb += 1;
-                                break;
-                            }
                         }
                     }
                 }
-                if (horiz_surf_nb >= 2 && !dn_is_free) || (coplanar_nb >= 3 && !up_is_occ) {
+                // Preserve thin horizontal slabs (floors, landings, open stair treads:
+                // coplanar >= 3 with nothing stacked above or directly below), while allowing
+                // full multi-voxel vertical pedestrian/vehicle bodies in open sky to dissolve.
+                if coplanar_nb >= 3 && !up_is_occ && !dn_is_occ {
                     continue;
                 }
                 to_decay.push((lz, p));
@@ -8457,8 +8448,19 @@ mod tests {
         // occluded chair at (0.0, +2.5, 0.72), foreground occluder at (0.0, +1.5, 0.72),
         // plus ground hits in +X and +Y active sectors (never in -X blind sector).
         let mut init_pts = Vec::new();
-        // Open-sky ghost (no wall behind +X)
-        init_pts.extend_from_slice(&[2.025_f32, 0.025, 0.725, 0.0]);
+        // Open-sky multi-voxel pedestrian torso (3x3x5, no wall behind +X)
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for iz in 0..=4 {
+                    init_pts.extend_from_slice(&[
+                        2.025_f32 + dx as f32 * 0.05,
+                        0.025 + dy as f32 * 0.05,
+                        0.525 + iz as f32 * 0.05,
+                        0.0,
+                    ]);
+                }
+            }
+        }
         // Blind-sector wall in -X (only visible during setup, later absent from front-only sensor)
         init_pts.extend_from_slice(&[-2.025_f32, 0.025, 0.725, 0.0]);
         // Occluded chair in +Y at z=0.725 (ray passes z=0.605 at y=1.525) behind a vertical pole.
