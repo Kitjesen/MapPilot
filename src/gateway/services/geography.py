@@ -62,7 +62,7 @@ def _read_amap_file() -> tuple[str, dict[str, str]]:
     if not isinstance(data, dict):
         return ("invalid", {})
     out: dict[str, str] = {}
-    for field in ("key", "security_code", "web_key"):
+    for field in ("key", "security_code", "web_key", "proxy_url", "proxy_token", "service_host"):
         val = data.get(field)
         if isinstance(val, str):
             out[field] = val.strip()
@@ -79,12 +79,33 @@ def read_amap_secrets() -> dict[str, str]:
         or os.environ.get("AMAP_API_KEY", "").strip()
         or file_data.get("web_key", "")
     )
+    proxy_url = (
+        os.environ.get("AMAP_BASE_URL", "").strip()
+        or os.environ.get("LINGTU_GEO_PROXY_URL", "").strip()
+        or file_data.get("proxy_url", "")
+    ).rstrip("/")
+    proxy_token = os.environ.get("LINGTU_GEO_PROXY_TOKEN", "").strip() or file_data.get("proxy_token", "")
+    service_host = (
+        os.environ.get("LINGTU_AMAP_SERVICE_HOST", "").strip() or file_data.get("service_host", "")
+    ).rstrip("/")
     return {
         "file_status": file_status,
         "key": key,
         "security_code": code,
         "web_key": web_key,
+        "proxy_url": proxy_url,
+        "proxy_token": proxy_token,
+        "service_host": service_host,
     }
+
+
+def _effective_service_host(secrets: dict[str, str]) -> str:
+    if secrets.get("service_host"):
+        return secrets["service_host"]
+    proxy_url = secrets.get("proxy_url", "")
+    if not secrets.get("security_code") and proxy_url and proxy_url != "https://restapi.amap.com":
+        return f"{proxy_url.rstrip('/')}/_AMapService"
+    return "/_AMapService"
 
 
 def load_amap_config() -> dict[str, Any]:
@@ -93,9 +114,14 @@ def load_amap_config() -> dict[str, Any]:
     key = secrets["key"]
     code = secrets["security_code"]
     web_key = secrets["web_key"]
-    if key and code:
+    proxy_url = secrets["proxy_url"]
+    proxy_token = secrets["proxy_token"]
+    service_host = _effective_service_host(secrets)
+    external_js_proxy = service_host.startswith(("http://", "https://"))
+    has_rest_auth = bool(web_key or (proxy_token and proxy_url and proxy_url != "https://restapi.amap.com"))
+    if key and (code or external_js_proxy):
         state = "configured"
-    elif key or code or web_key:
+    elif key or code or has_rest_auth:
         state = "incomplete"
     elif secrets["file_status"] == "invalid":
         state = "invalid"
@@ -105,9 +131,9 @@ def load_amap_config() -> dict[str, Any]:
         "state": state,
         "key": key if state == "configured" else None,
         "has_key": bool(key),
-        "has_security_code": bool(code),
-        "has_web_key": bool(web_key),
-        "service_host": "/_AMapService",
+        "has_security_code": bool(code or external_js_proxy),
+        "has_web_key": has_rest_auth,
+        "service_host": service_host,
     }
 
 
@@ -124,6 +150,9 @@ def save_amap_config(
         "security_code": existing.get("security_code", ""),
         "web_key": existing.get("web_key", ""),
     }
+    for extra in ("proxy_url", "proxy_token", "service_host"):
+        if existing.get(extra):
+            merged[extra] = existing[extra]
     for name, val in (("key", key), ("security_code", security_code), ("web_key", web_key)):
         if val is None:
             continue
@@ -141,27 +170,39 @@ def save_amap_config(
     return load_amap_config()
 
 
-def _amap_base_and_key(explicit_web_key: str | None = None) -> tuple[str, str, bool]:
-    base_url = (os.environ.get("AMAP_BASE_URL") or "https://restapi.amap.com").strip().rstrip("/")
-    api_key = (explicit_web_key or "").strip() or read_amap_secrets()["web_key"]
+def _amap_base_and_key(explicit_web_key: str | None = None) -> tuple[str, str, str, bool]:
+    secrets = read_amap_secrets()
+    base_url = secrets["proxy_url"] or "https://restapi.amap.com"
+    explicit = (explicit_web_key or "").strip()
+    using_cloud_proxy = bool(
+        not explicit and secrets["proxy_token"] and base_url != "https://restapi.amap.com"
+    )
+    api_key = "" if using_cloud_proxy else (explicit or secrets["web_key"])
+    proxy_token = secrets["proxy_token"] if using_cloud_proxy else ""
     parsed = urllib.parse.urlparse(base_url)
     is_local = (parsed.hostname or "").lower() in {"127.0.0.1", "localhost", "::1"}
-    return base_url, api_key, is_local
+    return base_url, api_key, proxy_token, is_local
 
 
-def _open_url(url: str, *, is_local: bool, timeout_s: float) -> tuple[int, bytes, str]:
+def _open_url(
+    url: str,
+    *,
+    is_local: bool,
+    timeout_s: float,
+    bearer_token: str = "",
+) -> tuple[int, bytes, str]:
     opener = (
         urllib.request.build_opener(urllib.request.ProxyHandler({}))
         if is_local
         else urllib.request.build_opener()
     )
-    req = urllib.request.Request(
-        url,
-        headers={
-            "Accept": "application/json, */*",
-            "User-Agent": "LingTuNav/1.0 (+https://github.com/lingtu)",
-        },
-    )
+    headers = {
+        "Accept": "application/json, */*",
+        "User-Agent": "LingTuNav/1.0 (+https://github.com/lingtu)",
+    }
+    if bearer_token:
+        headers["Authorization"] = f"Bearer {bearer_token}"
+    req = urllib.request.Request(url, headers=headers)
     try:
         with opener.open(req, timeout=max(0.5, float(timeout_s))) as resp:
             content_type = resp.headers.get("Content-Type") or "application/octet-stream"
@@ -182,9 +223,9 @@ def _amap_str(value: Any) -> str:
 
 
 def verify_amap_web_key(web_key: str | None = None, *, timeout_s: float = 5.0) -> dict[str, Any]:
-    """Verify the Web Service Key with a lightweight Amap v3 place search."""
-    base_url, api_key, is_local = _amap_base_and_key(web_key)
-    if not api_key and not is_local:
+    """Verify the Web Service Key (or cloud Geo Gateway token) with a lightweight Amap v3 place search."""
+    base_url, api_key, proxy_token, is_local = _amap_base_and_key(web_key)
+    if not api_key and not proxy_token and not is_local:
         return {"ok": False, "error": "未配置算路 Key"}
     params: dict[str, str] = {
         "keywords": "咖啡",
@@ -196,7 +237,7 @@ def verify_amap_web_key(web_key: str | None = None, *, timeout_s: float = 5.0) -
         params["key"] = api_key
     url = f"{base_url}/v3/place/text?{urllib.parse.urlencode(params)}"
     try:
-        status, body, _ = _open_url(url, is_local=is_local, timeout_s=timeout_s)
+        status, body, _ = _open_url(url, is_local=is_local, timeout_s=timeout_s, bearer_token=proxy_token)
         data = json.loads(body.decode("utf-8"))
     except Exception as exc:
         return {"ok": False, "error": f"网络请求失败：{exc}"}
@@ -293,8 +334,8 @@ def search_geographic_pois(
     q = keywords.strip()
     if not q:
         return {"ok": False, "error": "请输入搜索关键词", "pois": []}
-    base_url, api_key, is_local = _amap_base_and_key()
-    if not api_key and not is_local:
+    base_url, api_key, proxy_token, is_local = _amap_base_and_key()
+    if not api_key and not proxy_token and not is_local:
         return _search_osm_pois(keywords=q, city=city, bounds_gcj02=bounds_gcj02, limit=limit, timeout_s=timeout_s)
 
     params: dict[str, str] = {
@@ -310,7 +351,7 @@ def search_geographic_pois(
 
     url = f"{base_url}/v3/place/text?{urllib.parse.urlencode(params)}"
     try:
-        status, body, _ = _open_url(url, is_local=is_local, timeout_s=timeout_s)
+        status, body, _ = _open_url(url, is_local=is_local, timeout_s=timeout_s, bearer_token=proxy_token)
         data = json.loads(body.decode("utf-8"))
     except Exception as exc:
         if not is_local:
@@ -353,21 +394,24 @@ def proxy_amap_service(path_tail: str, query_string: str, *, timeout_s: float = 
     if not clean or ".." in clean.split("/") or "\\" in clean or "\0" in clean:
         return (400, b'{"status":"0","info":"INVALID_PATH"}', "application/json")
 
-    security_code = read_amap_secrets()["security_code"]
-    if not security_code:
-        return (503, b'{"status":"0","info":"AMAP_SECURITY_CODE_UNCONFIGURED"}', "application/json")
-
-    if clean.startswith("v4/map/styles"):
-        host = "https://webapi.amap.com"
-    elif clean.startswith("v3/vectormap"):
-        host = "https://fmap01.amap.com"
+    secrets = read_amap_secrets()
+    security_code = secrets["security_code"]
+    proxy_url = secrets["proxy_url"]
+    if security_code:
+        if clean.startswith("v4/map/styles"):
+            host = "https://webapi.amap.com"
+        elif clean.startswith("v3/vectormap"):
+            host = "https://fmap01.amap.com"
+        else:
+            host = "https://restapi.amap.com"
+        q_items = urllib.parse.parse_qsl(query_string, keep_blank_values=True)
+        q_items = [(k, v) for k, v in q_items if k != "jscode"]
+        q_items.append(("jscode", security_code))
+        upstream = f"{host}/{clean}?{urllib.parse.urlencode(q_items)}"
+    elif proxy_url and proxy_url != "https://restapi.amap.com":
+        upstream = f"{proxy_url.rstrip('/')}/_AMapService/{clean}" + (f"?{query_string}" if query_string else "")
     else:
-        host = "https://restapi.amap.com"
-
-    q_items = urllib.parse.parse_qsl(query_string, keep_blank_values=True)
-    q_items = [(k, v) for k, v in q_items if k != "jscode"]
-    q_items.append(("jscode", security_code))
-    upstream = f"{host}/{clean}?{urllib.parse.urlencode(q_items)}"
+        return (503, b'{"status":"0","info":"AMAP_SECURITY_CODE_UNCONFIGURED"}', "application/json")
     try:
         return _open_url(upstream, is_local=False, timeout_s=timeout_s)
     except Exception as exc:
@@ -556,8 +600,8 @@ def plan_geographic_route(
         else (float(dest_lng), float(dest_lat))
     )
 
-    base_url, api_key, is_local = _amap_base_and_key()
-    if not api_key and not is_local:
+    base_url, api_key, proxy_token, is_local = _amap_base_and_key()
+    if not api_key and not proxy_token and not is_local:
         return _plan_osm_walking_route(
             o_lng_gcj=o_lng,
             o_lat_gcj=o_lat,
@@ -575,7 +619,7 @@ def plan_geographic_route(
         params["key"] = api_key
     url = f"{base_url}/v3/direction/walking?{urllib.parse.urlencode(params)}"
     try:
-        status, body, _ = _open_url(url, is_local=is_local, timeout_s=timeout_s)
+        status, body, _ = _open_url(url, is_local=is_local, timeout_s=timeout_s, bearer_token=proxy_token)
         data = json.loads(body.decode("utf-8"))
     except Exception as exc:
         if not is_local:

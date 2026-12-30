@@ -313,6 +313,9 @@ pub struct AmapSecrets {
     pub key: String,
     pub security_code: String,
     pub web_key: String,
+    pub proxy_url: String,
+    pub proxy_token: String,
+    pub service_host: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -353,18 +356,54 @@ pub fn amap_config_path() -> PathBuf {
     }
 }
 
-fn read_amap_file() -> (bool, String, String, String) {
+struct AmapFileData {
+    invalid: bool,
+    key: String,
+    security_code: String,
+    web_key: String,
+    proxy_url: String,
+    proxy_token: String,
+    service_host: String,
+}
+
+fn read_amap_file() -> AmapFileData {
     let path = amap_config_path();
     let raw = match fs::read_to_string(&path) {
         Ok(s) => s,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return (false, String::new(), String::new(), String::new());
+            return AmapFileData {
+                invalid: false,
+                key: String::new(),
+                security_code: String::new(),
+                web_key: String::new(),
+                proxy_url: String::new(),
+                proxy_token: String::new(),
+                service_host: String::new(),
+            };
         }
-        Err(_) => return (true, String::new(), String::new(), String::new()),
+        Err(_) => {
+            return AmapFileData {
+                invalid: true,
+                key: String::new(),
+                security_code: String::new(),
+                web_key: String::new(),
+                proxy_url: String::new(),
+                proxy_token: String::new(),
+                service_host: String::new(),
+            };
+        }
     };
     let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}'))
     else {
-        return (true, String::new(), String::new(), String::new());
+        return AmapFileData {
+            invalid: true,
+            key: String::new(),
+            security_code: String::new(),
+            web_key: String::new(),
+            proxy_url: String::new(),
+            proxy_token: String::new(),
+            service_host: String::new(),
+        };
     };
     let field = |k: &str| {
         obj.get(k)
@@ -372,27 +411,64 @@ fn read_amap_file() -> (bool, String, String, String) {
             .map(|s| s.trim().to_owned())
             .unwrap_or_default()
     };
-    (false, field("key"), field("security_code"), field("web_key"))
+    AmapFileData {
+        invalid: false,
+        key: field("key"),
+        security_code: field("security_code"),
+        web_key: field("web_key"),
+        proxy_url: field("proxy_url").trim_end_matches('/').to_owned(),
+        proxy_token: field("proxy_token"),
+        service_host: field("service_host").trim_end_matches('/').to_owned(),
+    }
 }
 
 pub fn read_amap_secrets() -> AmapSecrets {
-    let (file_invalid, fk, fc, fw) = read_amap_file();
-    let key = env_nonempty(&["LINGTU_AMAP_KEY"]).unwrap_or(fk);
-    let security_code = env_nonempty(&["LINGTU_AMAP_SECURITY_CODE"]).unwrap_or(fc);
-    let web_key = env_nonempty(&["AMAP_WEB_KEY", "AMAP_API_KEY"]).unwrap_or(fw);
+    let f = read_amap_file();
+    let key = env_nonempty(&["LINGTU_AMAP_KEY"]).unwrap_or(f.key);
+    let security_code = env_nonempty(&["LINGTU_AMAP_SECURITY_CODE"]).unwrap_or(f.security_code);
+    let web_key = env_nonempty(&["AMAP_WEB_KEY", "AMAP_API_KEY"]).unwrap_or(f.web_key);
+    let proxy_url = env_nonempty(&["AMAP_BASE_URL", "LINGTU_GEO_PROXY_URL"])
+        .unwrap_or(f.proxy_url)
+        .trim_end_matches('/')
+        .to_owned();
+    let proxy_token = env_nonempty(&["LINGTU_GEO_PROXY_TOKEN"]).unwrap_or(f.proxy_token);
+    let service_host = env_nonempty(&["LINGTU_AMAP_SERVICE_HOST"])
+        .unwrap_or(f.service_host)
+        .trim_end_matches('/')
+        .to_owned();
     AmapSecrets {
-        file_invalid,
+        file_invalid: f.invalid,
         key,
         security_code,
         web_key,
+        proxy_url,
+        proxy_token,
+        service_host,
     }
+}
+
+fn effective_service_host(s: &AmapSecrets) -> String {
+    if !s.service_host.is_empty() {
+        return s.service_host.clone();
+    }
+    if s.security_code.is_empty()
+        && !s.proxy_url.is_empty()
+        && s.proxy_url != "https://restapi.amap.com"
+    {
+        return format!("{}/_AMapService", s.proxy_url.trim_end_matches('/'));
+    }
+    "/_AMapService".to_owned()
 }
 
 pub fn load_amap_config() -> AmapPublicConfig {
     let s = read_amap_secrets();
-    let state = if !s.key.is_empty() && !s.security_code.is_empty() {
+    let service_host = effective_service_host(&s);
+    let external_js_proxy = service_host.starts_with("http://") || service_host.starts_with("https://");
+    let has_rest_auth = !s.web_key.is_empty()
+        || (!s.proxy_token.is_empty() && !s.proxy_url.is_empty() && s.proxy_url != "https://restapi.amap.com");
+    let state = if !s.key.is_empty() && (!s.security_code.is_empty() || external_js_proxy) {
         "configured"
-    } else if !s.key.is_empty() || !s.security_code.is_empty() || !s.web_key.is_empty() {
+    } else if !s.key.is_empty() || !s.security_code.is_empty() || has_rest_auth {
         "incomplete"
     } else if s.file_invalid {
         "invalid"
@@ -403,9 +479,9 @@ pub fn load_amap_config() -> AmapPublicConfig {
         state: state.to_owned(),
         key: (state == "configured").then_some(s.key.clone()),
         has_key: !s.key.is_empty(),
-        has_security_code: !s.security_code.is_empty(),
-        has_web_key: !s.web_key.is_empty(),
-        service_host: "/_AMapService".to_owned(),
+        has_security_code: !s.security_code.is_empty() || external_js_proxy,
+        has_web_key: has_rest_auth,
+        service_host,
     }
 }
 
@@ -414,7 +490,7 @@ pub fn save_amap_config(
     security_code: Option<&str>,
     web_key: Option<&str>,
 ) -> Result<AmapPublicConfig, String> {
-    let (_, mut merged_k, mut merged_c, mut merged_w) = read_amap_file();
+    let mut existing = read_amap_file();
     let apply = |dst: &mut String, name: &str, val: Option<&str>| -> Result<(), String> {
         if let Some(raw) = val {
             if raw.contains('\r') || raw.contains('\n') || raw.contains('\0') {
@@ -427,9 +503,9 @@ pub fn save_amap_config(
         }
         Ok(())
     };
-    apply(&mut merged_k, "key", key)?;
-    apply(&mut merged_c, "security_code", security_code)?;
-    apply(&mut merged_w, "web_key", web_key)?;
+    apply(&mut existing.key, "key", key)?;
+    apply(&mut existing.security_code, "security_code", security_code)?;
+    apply(&mut existing.web_key, "web_key", web_key)?;
 
     let path = amap_config_path();
     if let Some(parent) = path.parent() {
@@ -438,12 +514,21 @@ pub fn save_amap_config(
                 .map_err(|e| format!("failed to create amap config dir: {e}"))?;
         }
     }
-    let payload = serde_json::to_string_pretty(&json!({
-        "key": merged_k,
-        "security_code": merged_c,
-        "web_key": merged_w,
-    }))
-    .map_err(|e| format!("failed to serialize amap config: {e}"))?;
+    let mut doc = serde_json::Map::new();
+    doc.insert("key".to_owned(), json!(existing.key));
+    doc.insert("security_code".to_owned(), json!(existing.security_code));
+    doc.insert("web_key".to_owned(), json!(existing.web_key));
+    if !existing.proxy_url.is_empty() {
+        doc.insert("proxy_url".to_owned(), json!(existing.proxy_url));
+    }
+    if !existing.proxy_token.is_empty() {
+        doc.insert("proxy_token".to_owned(), json!(existing.proxy_token));
+    }
+    if !existing.service_host.is_empty() {
+        doc.insert("service_host".to_owned(), json!(existing.service_host));
+    }
+    let payload = serde_json::to_string_pretty(&Value::Object(doc))
+        .map_err(|e| format!("failed to serialize amap config: {e}"))?;
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, format!("{payload}\n"))
         .map_err(|e| format!("failed to write amap config temp file: {e}"))?;
@@ -486,20 +571,34 @@ fn is_local_host(host: &str) -> bool {
     matches!(h.as_str(), "127.0.0.1" | "localhost" | "::1")
 }
 
-fn amap_base_and_key(explicit_web_key: Option<&str>) -> (String, String, bool) {
-    let base = env_nonempty(&["AMAP_BASE_URL"])
-        .unwrap_or_else(|| "https://restapi.amap.com".to_owned())
-        .trim_end_matches('/')
-        .to_owned();
-    let api_key = explicit_web_key
+fn amap_base_and_auth(explicit_web_key: Option<&str>) -> (String, String, String, bool) {
+    let secrets = read_amap_secrets();
+    let base = if !secrets.proxy_url.is_empty() {
+        secrets.proxy_url.clone()
+    } else {
+        "https://restapi.amap.com".to_owned()
+    };
+    let explicit = explicit_web_key
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| read_amap_secrets().web_key);
+        .map(str::to_owned);
+    let using_cloud_proxy = explicit.is_none()
+        && !secrets.proxy_token.is_empty()
+        && base != "https://restapi.amap.com";
+    let api_key = if using_cloud_proxy {
+        String::new()
+    } else {
+        explicit.unwrap_or(secrets.web_key)
+    };
+    let proxy_token = if using_cloud_proxy {
+        secrets.proxy_token
+    } else {
+        String::new()
+    };
     let local = HttpEndpoint::parse(&base)
         .map(|ep| is_local_host(&ep.host))
         .unwrap_or(false);
-    (base, api_key, local)
+    (base, api_key, proxy_token, local)
 }
 
 fn friendly_amap_error(info: &str) -> String {
@@ -529,11 +628,24 @@ fn is_fallback_code(info: &str) -> bool {
 }
 
 async fn http_get_json(url: &str, timeout: Duration) -> Result<(StatusCode, Value), String> {
+    http_get_json_with_token(url, "", timeout).await
+}
+
+async fn http_get_json_with_token(
+    url: &str,
+    bearer_token: &str,
+    timeout: Duration,
+) -> Result<(StatusCode, Value), String> {
     let ep = HttpEndpoint::parse(url)?;
-    let headers: Vec<(HeaderName, HeaderValue)> = vec![
+    let mut headers: Vec<(HeaderName, HeaderValue)> = vec![
         (header::ACCEPT, HeaderValue::from_static("application/json")),
         (header::USER_AGENT, HeaderValue::from_static(USER_AGENT)),
     ];
+    if !bearer_token.is_empty() {
+        let auth_val = HeaderValue::from_str(&format!("Bearer {bearer_token}"))
+            .map_err(|e| format!("invalid_proxy_token:{e}"))?;
+        headers.push((header::AUTHORIZATION, auth_val));
+    }
     let resp = send_buffered(&ep, Method::GET, "", &headers, Bytes::new(), timeout).await?;
     let parsed: Value = serde_json::from_slice(&resp.body)
         .map_err(|e| format!("invalid_json_response:{e}"))?;
@@ -608,8 +720,8 @@ pub struct WalkingRouteResponse {
 }
 
 pub async fn verify_amap_web_key(explicit_web_key: Option<&str>) -> Value {
-    let (base, api_key, is_local) = amap_base_and_key(explicit_web_key);
-    if api_key.is_empty() && !is_local {
+    let (base, api_key, proxy_token, is_local) = amap_base_and_auth(explicit_web_key);
+    if api_key.is_empty() && proxy_token.is_empty() && !is_local {
         return json!({"ok": false, "error": "未配置算路 Key"});
     }
     let mut params = vec![
@@ -622,7 +734,7 @@ pub async fn verify_amap_web_key(explicit_web_key: Option<&str>) -> Value {
         params.push(("key", api_key));
     }
     let url = format!("{base}/v3/place/text?{}", encode_query(&params));
-    match http_get_json(&url, Duration::from_secs(6)).await {
+    match http_get_json_with_token(&url, &proxy_token, Duration::from_secs(6)).await {
         Ok((status, data)) => {
             let ok_flag = data.get("status").and_then(Value::as_str).unwrap_or("") == "1";
             if status.is_success() && ok_flag {
@@ -789,8 +901,8 @@ pub async fn search_pois(req: &PoiSearchRequest) -> PoiSearchResponse {
             error: Some("请输入搜索关键词".to_owned()),
         };
     }
-    let (base, api_key, is_local) = amap_base_and_key(None);
-    if api_key.is_empty() && !is_local {
+    let (base, api_key, proxy_token, is_local) = amap_base_and_auth(None);
+    if api_key.is_empty() && proxy_token.is_empty() && !is_local {
         return search_osm_pois(req).await;
     }
 
@@ -808,7 +920,7 @@ pub async fn search_pois(req: &PoiSearchRequest) -> PoiSearchResponse {
     }
 
     let url = format!("{base}/v3/place/text?{}", encode_query(&params));
-    let (status, data) = match http_get_json(&url, Duration::from_secs(6)).await {
+    let (status, data) = match http_get_json_with_token(&url, &proxy_token, Duration::from_secs(6)).await {
         Ok(res) => res,
         Err(err) => {
             if !is_local {
@@ -1090,8 +1202,8 @@ pub async fn plan_walking_route(
         (dest_lng, dest_lat)
     };
 
-    let (base, api_key, is_local) = amap_base_and_key(None);
-    if api_key.is_empty() && !is_local {
+    let (base, api_key, proxy_token, is_local) = amap_base_and_auth(None);
+    if api_key.is_empty() && proxy_token.is_empty() && !is_local {
         return plan_osm_walking_route(o_lng, o_lat, d_lng, d_lat).await;
     }
 
@@ -1105,7 +1217,7 @@ pub async fn plan_walking_route(
     }
 
     let url = format!("{base}/v3/direction/walking?{}", encode_query(&params));
-    let (status, data) = match http_get_json(&url, Duration::from_secs(6)).await {
+    let (status, data) = match http_get_json_with_token(&url, &proxy_token, Duration::from_secs(6)).await {
         Ok(r) => r,
         Err(err) => {
             if !is_local {
@@ -1285,35 +1397,40 @@ pub async fn proxy_amap_service(
         );
     }
 
-    let security_code = read_amap_secrets().security_code;
-    if security_code.is_empty() {
+    let secrets = read_amap_secrets();
+    let url = if !secrets.security_code.is_empty() {
+        let host = if clean.starts_with("v4/map/styles") {
+            "https://webapi.amap.com"
+        } else if clean.starts_with("v3/vectormap") {
+            "https://fmap01.amap.com"
+        } else {
+            "https://restapi.amap.com"
+        };
+        let filtered_query: Vec<&str> = query_string
+            .split('&')
+            .filter(|part| !part.is_empty() && !part.starts_with("jscode="))
+            .collect();
+        let mut qs = filtered_query.join("&");
+        if !qs.is_empty() {
+            qs.push('&');
+        }
+        qs.push_str("jscode=");
+        qs.push_str(&url_encode_component(&secrets.security_code));
+        format!("{host}/{clean}?{qs}")
+    } else if !secrets.proxy_url.is_empty() && secrets.proxy_url != "https://restapi.amap.com" {
+        let base = secrets.proxy_url.trim_end_matches('/');
+        if query_string.is_empty() {
+            format!("{base}/_AMapService/{clean}")
+        } else {
+            format!("{base}/_AMapService/{clean}?{query_string}")
+        }
+    } else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Bytes::from_static(br#"{"status":"0","info":"AMAP_SECURITY_CODE_UNCONFIGURED"}"#),
             "application/json".to_owned(),
         );
-    }
-
-    let host = if clean.starts_with("v4/map/styles") {
-        "https://webapi.amap.com"
-    } else if clean.starts_with("v3/vectormap") {
-        "https://fmap01.amap.com"
-    } else {
-        "https://restapi.amap.com"
     };
-
-    let filtered_query: Vec<&str> = query_string
-        .split('&')
-        .filter(|part| !part.is_empty() && !part.starts_with("jscode="))
-        .collect();
-    let mut qs = filtered_query.join("&");
-    if !qs.is_empty() {
-        qs.push('&');
-    }
-    qs.push_str("jscode=");
-    qs.push_str(&url_encode_component(&security_code));
-
-    let url = format!("{host}/{clean}?{qs}");
     let Ok(ep) = HttpEndpoint::parse(&url) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -1451,5 +1568,22 @@ mod tests {
     async fn proxy_rejects_path_traversal() {
         let (st, _, _) = proxy_amap_service("../etc/passwd", "x=1").await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn cloud_proxy_config_requires_no_local_amap_secrets() {
+        let s = AmapSecrets {
+            file_invalid: false,
+            key: "public-js-key".to_owned(),
+            security_code: String::new(),
+            web_key: String::new(),
+            proxy_url: "https://geo.dosorobotics.com".to_owned(),
+            proxy_token: "ltgeo_device_token".to_owned(),
+            service_host: String::new(),
+        };
+        assert_eq!(
+            effective_service_host(&s),
+            "https://geo.dosorobotics.com/_AMapService"
+        );
     }
 }

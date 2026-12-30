@@ -277,8 +277,8 @@ class AmapAPIError(RuntimeError):
     """Raised when an Amap-compatible REST call fails or returns non-OK status."""
 
 
-def _read_amap_web_key_from_disk() -> str:
-    """Fallback lookup for ``web_key`` saved in local ``amap.json``."""
+def _read_amap_disk_config() -> dict[str, str]:
+    """Fallback lookup for ``amap.json`` (supports direct ``web_key`` or cloud ``proxy_url``/``proxy_token``)."""
     override = os.environ.get("LINGTU_AMAP_CONFIG", "").strip()
     if override:
         path = Path(override).expanduser()
@@ -290,32 +290,50 @@ def _read_amap_web_key_from_disk() -> str:
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
-        return ""
-    if isinstance(data, dict) and isinstance(data.get("web_key"), str):
-        return data["web_key"].strip()
-    return ""
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {k: v.strip() for k, v in data.items() if isinstance(v, str) and v.strip()}
 
 
 class AmapRouteClient:
-    """Drop-in Amap Web Service v5/v3 HTTP client (real Amap or local sim mirror)."""
+    """Drop-in Amap Web Service v3 HTTP client (real Amap, cloud Geo Gateway, or local sim mirror)."""
 
     def __init__(
         self,
         *,
         base_url: str | None = None,
         api_key: str | None = None,
+        proxy_token: str | None = None,
         georef: GeoReference,
         timeout_s: float = 5.0,
     ) -> None:
-        raw_url = base_url or os.environ.get("AMAP_BASE_URL") or "https://restapi.amap.com"
+        disk = _read_amap_disk_config()
+        raw_url = (
+            base_url
+            or os.environ.get("AMAP_BASE_URL")
+            or os.environ.get("LINGTU_GEO_PROXY_URL")
+            or disk.get("proxy_url")
+            or "https://restapi.amap.com"
+        )
         self.base_url = raw_url.strip().rstrip("/")
+        self.proxy_token = (
+            proxy_token
+            if proxy_token is not None
+            else (os.environ.get("LINGTU_GEO_PROXY_TOKEN", "").strip() or disk.get("proxy_token", ""))
+        )
+        using_cloud_proxy = bool(api_key is None and self.proxy_token and self.base_url != "https://restapi.amap.com")
         self.api_key = (
-            api_key
-            if api_key is not None
+            ""
+            if using_cloud_proxy
             else (
-                os.environ.get("AMAP_WEB_KEY", "").strip()
-                or os.environ.get("AMAP_API_KEY", "").strip()
-                or _read_amap_web_key_from_disk()
+                api_key
+                if api_key is not None
+                else (
+                    os.environ.get("AMAP_WEB_KEY", "").strip()
+                    or os.environ.get("AMAP_API_KEY", "").strip()
+                    or disk.get("web_key", "")
+                )
             )
         )
         self.georef = georef
@@ -336,7 +354,10 @@ class AmapRouteClient:
             query_items.setdefault("key", self.api_key)
         query_items.setdefault("output", "json")
         url = f"{self.base_url}{path}?{urllib.parse.urlencode(query_items)}"
-        req = urllib.request.Request(url, headers={"Accept": "application/json"})
+        headers = {"Accept": "application/json"}
+        if self.proxy_token and self.base_url != "https://restapi.amap.com":
+            headers["Authorization"] = f"Bearer {self.proxy_token}"
+        req = urllib.request.Request(url, headers=headers)
         try:
             with self._opener.open(req, timeout=self.timeout_s) as resp:
                 data = json.loads(resp.read().decode("utf-8"))

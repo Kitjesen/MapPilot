@@ -1,0 +1,29 @@
+[Unit]
+Description=DOSO Cloud Geo Gateway (Amap REST + JS API 2.0 Security Proxy)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=doso-cloud
+Group=doso-cloud
+WorkingDirectory=/opt/doso
+EnvironmentFile=/etc/doso/robot-cloud/geo-gateway/geo-gateway.env
+ExecStart=/usr/bin/python3 -u /opt/doso/bin/doso-geo-gateway.py
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=15
+UMask=0077
+LimitNOFILE=16384
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target
