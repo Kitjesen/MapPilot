@@ -94,7 +94,7 @@ impl Default for LtMotionLayerConfig {
             dynamic_min_cells: 8,
             dynamic_free_min_frames: 3,
             dynamic_min_speed_mps: 0.25,
-            dynamic_max_speed_mps: 2.50,
+            dynamic_max_speed_mps: 5.00,
             dynamic_max_z_speed_mps: 0.75,
             dynamic_min_dir_cos: 0.30,
             dynamic_min_height_m: 0.10,

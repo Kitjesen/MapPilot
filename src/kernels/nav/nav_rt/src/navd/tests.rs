@@ -2780,3 +2780,67 @@ fn body_profile_explicit_bounds() {
     assert!((bp_f.lower_half_width_m - 0.25).abs() < 1e-9);
     assert!((bp_f.upper_half_width_m - 0.25).abs() < 1e-9);
 }
+
+// Robot at top landing (ground z = 3.0 m) overlooking descending stairs: an oncoming pedestrian
+// walking up from lower treads (z = 1.6..2.9 m, below robot ground_z) must still be tracked.
+#[test]
+fn descending_stair_oncoming_pedestrian_tracked() {
+    let cfg = NavdConfig::default();
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let body_tf = RigidTransform {
+        tx: 0.0,
+        ty: 0.0,
+        tz: 3.0 + cfg.support_height_m(),
+        qx: 0.0,
+        qy: 0.0,
+        qz: 0.0,
+        qw: 1.0,
+        stamp_s: 0.0,
+    };
+    let origin = [0.0, 0.0, body_tf.tz + 0.10];
+
+    // Establish descending stair treads from x = 0.6..3.2 m dropping from z = 2.8 down to z = 1.4 m
+    // so the air above the treads is confirmed free before the pedestrian walks up.
+    let make_stairs = || {
+        let mut pts = Vec::new();
+        for ix in 0..=26 {
+            let x = 0.6 + ix as f32 * 0.10;
+            let z = 2.85 - (x - 0.6) * 0.55;
+            for iy in -6..=6 {
+                pts.push([x, iy as f32 * 0.10, z]);
+            }
+        }
+        pts
+    };
+    for k in 0..5 {
+        let t = 0.2 * (k as f64 + 1.0);
+        let cloud = make_test_cloud(&make_stairs(), t);
+        scene.ingest_cloud_transformed(origin, &cloud, Some(&body_tf), None, t, t);
+    }
+
+    // Pedestrian ascends along x = 2.9 -> 2.15 m (below robot ground_z = 3.0 m!).
+    for (k, &px) in [2.90_f32, 2.75, 2.60, 2.45, 2.30, 2.15].iter().enumerate() {
+        let t = 1.2 + k as f64 * 0.2;
+        let mut pts = make_stairs();
+        let tread_z = 2.85 - (px - 0.6) * 0.55;
+        for dx in -2..=2 {
+            for dy in -2..=2 {
+                for iz in 2..=12 {
+                    pts.push([
+                        px + dx as f32 * 0.05,
+                        dy as f32 * 0.05,
+                        tread_z + iz as f32 * 0.08,
+                    ]);
+                }
+            }
+        }
+        let cloud = make_test_cloud(&pts, t);
+        scene.ingest_cloud_transformed(origin, &cloud, Some(&body_tf), None, t, t);
+    }
+    assert!(
+        scene.dynamic_cluster_count() >= 1 && scene.predicted_volume_count() >= 1,
+        "oncoming pedestrian ascending below robot on descending stairs must be tracked & predicted (clusters={}, preds={})",
+        scene.dynamic_cluster_count(),
+        scene.predicted_volume_count()
+    );
+}

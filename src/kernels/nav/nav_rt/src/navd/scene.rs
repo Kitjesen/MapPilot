@@ -221,6 +221,115 @@ fn filter_static_points(xyzh: &[f32], boxes: &[Box3], ground_z: f64, out: &mut V
     }
 }
 
+// Compute per-point height above local floor/stair surface instead of a single flat robot
+// `ground_z`, so oncoming pedestrians ascending below the robot on descending stairs are not
+// clamped to h=0 while continuous ascending treads stay near h=0.
+fn compute_local_point_heights(points_xyzh: &mut [f32], robot_ground_z: f32) {
+    const CELL_INV: f32 = 2.0; // 0.50 m coarse XY cells
+    const TABLE_LEN: usize = 4096;
+    const TABLE_MASK: usize = TABLE_LEN - 1;
+    const EMPTY_KEY: i64 = i64::MIN;
+
+    let mut keys = [EMPTY_KEY; TABLE_LEN];
+    let mut mins = [f32::INFINITY; TABLE_LEN];
+    let mut maxs = [f32::NEG_INFINITY; TABLE_LEN];
+    let z_lo = robot_ground_z - 2.4;
+    let z_hi = robot_ground_z + 2.4;
+
+    #[inline(always)]
+    fn pack_cell(gx: i32, gy: i32) -> i64 {
+        ((gx as i64) << 32) | (gy as u32 as i64)
+    }
+    #[inline(always)]
+    fn slot_for(key: i64) -> usize {
+        let h = (key as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        ((h ^ (h >> 32)) as usize) & TABLE_MASK
+    }
+
+    for chunk in points_xyzh.chunks_exact(4) {
+        let wz = chunk[2];
+        if wz < z_lo || wz > z_hi {
+            continue;
+        }
+        let gx = (chunk[0] * CELL_INV).floor() as i32;
+        let gy = (chunk[1] * CELL_INV).floor() as i32;
+        let key = pack_cell(gx, gy);
+        let mut s = slot_for(key);
+        for _ in 0..16 {
+            let k = keys[s];
+            if k == key {
+                if wz < mins[s] {
+                    mins[s] = wz;
+                }
+                if wz > maxs[s] {
+                    maxs[s] = wz;
+                }
+                break;
+            }
+            if k == EMPTY_KEY {
+                keys[s] = key;
+                mins[s] = wz;
+                maxs[s] = wz;
+                break;
+            }
+            s = (s + 1) & TABLE_MASK;
+        }
+    }
+
+    for chunk in points_xyzh.chunks_exact_mut(4) {
+        let gx = (chunk[0] * CELL_INV).floor() as i32;
+        let gy = (chunk[1] * CELL_INV).floor() as i32;
+        let wz = chunk[2];
+        let mut nb_min = f32::INFINITY;
+        let mut nb_max = f32::NEG_INFINITY;
+        let mut nb_cnt = 0u32;
+        let mut flat_cnt = 0u32;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                let key = pack_cell(gx + dx, gy + dy);
+                let mut s = slot_for(key);
+                for _ in 0..16 {
+                    let k = keys[s];
+                    if k == key {
+                        let mz = mins[s];
+                        if mz < nb_min {
+                            nb_min = mz;
+                        }
+                        if mz > nb_max {
+                            nb_max = mz;
+                        }
+                        if maxs[s] - mz <= 0.35 {
+                            flat_cnt += 1;
+                        }
+                        nb_cnt += 1;
+                        break;
+                    }
+                    if k == EMPTY_KEY {
+                        break;
+                    }
+                    s = (s + 1) & TABLE_MASK;
+                }
+            }
+        }
+        // Lower stairs/landings rescue points below `robot_ground_z` that scalar clamping
+        // would zero out. Only lift `local_floor` above `robot_ground_z` on a genuine wide
+        // elevated floor/landing slab (>= 5 cells, >= 3 low-thickness floor cells, z > +0.50 m)
+        // so occluded-feet pedestrians or vertical walls never get misclassified as floor.
+        let local_floor = if nb_cnt > 0 && nb_min < robot_ground_z - 0.10 {
+            nb_min
+        } else if nb_cnt >= 5
+            && flat_cnt >= 3
+            && nb_min > robot_ground_z + 0.50
+            && (nb_max - nb_min) <= 0.65
+        {
+            nb_min
+        } else {
+            robot_ground_z
+        };
+        chunk[3] = (wz - local_floor).max(0.0);
+    }
+}
+
 // Align column extraction with 0.10 m indoor MLS maps while still covering
 // 0.20 m outdoor MLS via floor-quantized deduplication in `mls_core`.
 const MLS_EXTRACT_RES_M: f64 = 0.10;
@@ -260,7 +369,7 @@ impl ObstacleScene3D {
         // Use >= 0.08 m voxels so 5x5x5 BFS (+/-16 cm reach) avoids fragmenting distant sparse
         // pedestrian torsos/legs, and triple ray-clearing budget for dense 20k-pt Mid-360 scans.
         motion_cfg.voxel_size_m = res.clamp(0.08, 0.15);
-        motion_cfg.ray_clear_max_range_m = cfg.live_obstacle_ray_clear_max_range_m.clamp(1.0, 6.0);
+        motion_cfg.ray_clear_max_range_m = cfg.live_obstacle_ray_clear_max_range_m.clamp(1.0, 10.0);
         motion_cfg.max_clearing_rays = 1536;
         let motion_layer = MotionLayer::new(motion_cfg);
         let mut depth_cfg = cfg.depth_supplement.clone();
@@ -476,15 +585,18 @@ impl ObstacleScene3D {
                     }
                 }
             }
-            let h = (wz - ground_z).max(0.0);
-            self.scratch_xyzh.extend_from_slice(&[wx, wy, wz, h]);
+            self.scratch_xyzh.extend_from_slice(&[wx, wy, wz, 0.0]);
             if let Some(off_i) = oi {
                 let inten = read_f32_le(&cloud.data, base + off_i);
                 self.scratch_intensity
                     .push(if inten.is_finite() { inten } else { 0.0 });
             }
         }
-        !self.scratch_xyzh.is_empty()
+        if self.scratch_xyzh.is_empty() {
+            return false;
+        }
+        compute_local_point_heights(&mut self.scratch_xyzh, ground_z);
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -618,11 +730,21 @@ impl ObstacleScene3D {
                 &mut self.scratch_static_xyzh,
             );
             self.local_map.update(sensor_origin, &self.scratch_static_xyzh);
+            // Restore raw unfiltered angular occluders in the spherical FoV depth buffer so
+            // confirmed moving actors still shield real static walls behind them.
+            self.local_map
+                .record_fov_scan(sensor_origin, &self.scratch_xyzh);
         }
         if self.cloud_count.is_multiple_of(2) {
             let _ = self.local_map.prune_ray_adjacent_ghosts(
                 10,
                 ground_z as f64 + 0.14,
+                self.max_ray_range_m,
+                sensor_origin,
+            );
+            let _ = self.local_map.prune_fov_open_sky_ghosts(
+                14,
+                ground_z as f64 + 0.16,
                 self.max_ray_range_m,
                 sensor_origin,
             );
