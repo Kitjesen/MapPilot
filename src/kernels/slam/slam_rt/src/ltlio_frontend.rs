@@ -16,6 +16,7 @@ use lingtu_slam_core::deskew::{
     select_timed_points, undistort_scan_points, LtSlamDeskewConfig, LtSlamEndState,
     LtSlamExtrinsic, LtSlamPoint, LtSlamRawTimedPoint,
 };
+use lingtu_slam_core::dynamic_filter::SphericalDynamicFilter;
 use lingtu_slam_core::elevator::{
     apply_zupt_z, mode_exit, DoorDetector, LtSlamDoorConfig, LtSlamSelfExitConfig,
     LtSlamSelfExitFrame, SelfExitMachine, LT_SLAM_ELEV_PHASE_ACCELERATING,
@@ -206,6 +207,7 @@ pub struct LtlioFrontendConfig {
     pub elevator_mode: String,
     pub door_config: LtSlamDoorConfig,
     pub self_exit_config: LtSlamSelfExitConfig,
+    pub dynamic_filter_enabled: bool,
 }
 
 impl Default for LtlioFrontendConfig {
@@ -287,6 +289,7 @@ impl Default for LtlioFrontendConfig {
                 self_exit_detector: 1,
                 _pad: [0; 4],
             },
+            dynamic_filter_enabled: true,
         }
     }
 }
@@ -373,6 +376,8 @@ pub struct LtlioFrontend {
     imu: ImuProcess,
     ikd_map: IkdMap,
     match_cache: ScanMatchCache,
+    dynamic_filter: SphericalDynamicFilter,
+    scratch_dyn_mask: Vec<bool>,
     scale_voxelizer: ScaleAwareVoxelizer,
     adaptive_voxel_size: f64,
     door_detector: DoorDetector,
@@ -449,6 +454,8 @@ impl LtlioFrontend {
             imu,
             ikd_map,
             match_cache: ScanMatchCache::new(),
+            dynamic_filter: SphericalDynamicFilter::new(),
+            scratch_dyn_mask: Vec::new(),
             scale_voxelizer,
             adaptive_voxel_size,
             door_detector: DoorDetector::new(),
@@ -510,6 +517,7 @@ impl LtlioFrontend {
         let _ = self.ikd_map.init(self.cfg.map_resolution);
         let _ = self.ikd_map.enable_voxel_map(build_voxel_map_config(&self.cfg));
         self.match_cache = ScanMatchCache::new();
+        self.dynamic_filter.clear();
         let _ = self.scale_voxelizer.configure(self.cfg.scale_voxel);
         self.scale_voxelizer.reset();
         self.adaptive_voxel_size = if self.cfg.scan_resolution > 0.0 {
@@ -806,6 +814,7 @@ impl LtlioFrontend {
         let offset = (self.consecutive_rejections - MAPPING_LOCKOUT_RECOVERY_REJECTIONS)
             % MAPPING_LOCKOUT_RECOVERY_REJECTIONS;
         if offset < reanchor_window && mapping_pts.len() >= self.cfg.min_effective_points {
+            self.dynamic_filter.clear();
             self.last_insert_pos = None;
             self.last_insert_q = None;
             self.insert_into_map(mapping_pts, final_state);
@@ -1052,7 +1061,7 @@ impl LtlioFrontend {
             Vec::new()
         };
         let mut est_pts = vec![LtSlamPoint::default(); selected.len()];
-        let (mapping_pts, sampling_leaf_size_m, sampling_scale_m) = if scale_aware {
+        let (sampling_leaf_size_m, sampling_scale_m) = if scale_aware {
             let stats = self
                 .scale_voxelizer
                 .process_points(
@@ -1065,11 +1074,7 @@ impl LtlioFrontend {
                 .map_err(|e| format!("scale_voxel_failed: {e}"))?;
             mapping_buffer.truncate(stats.mapping_count);
             est_pts.truncate(stats.estimation_count);
-            (
-                mapping_buffer.as_slice(),
-                stats.leaf_size,
-                stats.scale_indicator,
-            )
+            (stats.leaf_size, stats.scale_indicator)
         } else {
             let leaf = if self.cfg.scan_resolution > 0.0 {
                 self.cfg.scan_resolution
@@ -1084,11 +1089,62 @@ impl LtlioFrontend {
                 self.adaptive_voxel_size =
                     adaptive_voxel_step(self.adaptive_voxel_size, n_filtered, &self.cfg.adaptive_voxel);
             }
-            (est_pts.as_slice(), leaf, 0.0)
+            (leaf, 0.0)
+        };
+
+        // Strip high-confidence moving obstacles (seen in front of prior background rays across
+        // >=2 scans) from IESKF registration and ikd_map insertion while keeping raw deskewed
+        // points intact for downstream navd and SaveMap.
+        let mut dynamic_filtered_points = 0u64;
+        if self.cfg.dynamic_filter_enabled && self.map_ready && prior.in_elevator == 0 {
+            let min_keep = self.cfg.min_effective_points.max(24);
+            let n_dyn = self.dynamic_filter.classify_lidar_points(
+                &est_pts,
+                &ext,
+                prior.q_wxyz,
+                prior.p,
+                min_keep,
+                &mut self.scratch_dyn_mask,
+            );
+            if n_dyn > 0 {
+                let mut idx = 0usize;
+                let mask = &self.scratch_dyn_mask;
+                est_pts.retain(|_| {
+                    let keep = !mask[idx];
+                    idx += 1;
+                    keep
+                });
+                dynamic_filtered_points = n_dyn as u64;
+            }
+            if scale_aware {
+                let n_map_dyn = self.dynamic_filter.classify_lidar_points(
+                    &mapping_buffer,
+                    &ext,
+                    prior.q_wxyz,
+                    prior.p,
+                    min_keep,
+                    &mut self.scratch_dyn_mask,
+                );
+                if n_map_dyn > 0 {
+                    let mut idx = 0usize;
+                    let mask = &self.scratch_dyn_mask;
+                    mapping_buffer.retain(|_| {
+                        let keep = !mask[idx];
+                        idx += 1;
+                        keep
+                    });
+                }
+            }
+        }
+        let mapping_pts: &[LtSlamPoint] = if scale_aware {
+            mapping_buffer.as_slice()
+        } else {
+            est_pts.as_slice()
         };
 
         let mut diag = LtlioLidarUpdateDiagnostics {
             downsampled_points: est_pts.len() as u64,
+            dynamic_filtered_points,
             mapping_points: mapping_pts.len() as u64,
             sampling_leaf_size_m,
             sampling_scale_m,
@@ -1109,6 +1165,10 @@ impl LtlioFrontend {
 
         if !self.map_ready {
             self.insert_into_map(mapping_pts, &prior);
+            if self.cfg.dynamic_filter_enabled && prior.in_elevator == 0 {
+                self.dynamic_filter
+                    .record_lidar_scan(&selected, &ext, prior.q_wxyz, prior.p);
+            }
             self.init_frames_accumulated += 1;
             let min_map_pts = (self.cfg.knn.max(4) as usize).max(10);
             if self.init_frames_accumulated >= self.cfg.init_lidar_accum_frames.max(1)
@@ -1367,6 +1427,7 @@ impl LtlioFrontend {
                 let _ = self.observe_ground_zupt(scan_start_s, scan_end_s, state_t, &mut final_state);
 
                 if exit_from_elevator {
+                    self.dynamic_filter.clear();
                     self.last_insert_pos = None;
                     self.last_insert_q = None;
                     self.insert_into_map(mapping_pts, &final_state);
@@ -1375,6 +1436,14 @@ impl LtlioFrontend {
                     && self.should_insert_map(&final_state)
                 {
                     self.insert_into_map(mapping_pts, &final_state);
+                }
+                if self.cfg.dynamic_filter_enabled && final_state.in_elevator == 0 {
+                    self.dynamic_filter.record_lidar_scan(
+                        &selected,
+                        &ext,
+                        final_state.q_wxyz,
+                        final_state.p,
+                    );
                 }
             }
         }
@@ -1685,6 +1754,143 @@ mod tests {
         assert!(
             !fe.is_imu_quiet_window(w3_start, t),
             "single shock exceeding 3x peak guard must not be quiet"
+        );
+    }
+
+    // Pedestrian walking in front of an established room wall must be filtered out of
+    // IESKF registration and ikd_map insertion while deskewed_points_lidar stays raw.
+    #[test]
+    fn dynamic_filter_shields_registration_and_ikd_map() {
+        let mut cfg = LtlioFrontendConfig::default();
+        cfg.imu.imu_init_samples = 5;
+        cfg.init_lidar_accum_frames = 3;
+        cfg.check_livox_tag = false;
+        cfg.skip_first = false;
+        cfg.use_deskew = false;
+        cfg.scan_resolution = 0.20;
+        let mut fe = LtlioFrontend::new(cfg);
+
+        let mut t = 1.0_f64;
+        for _ in 0..10 {
+            let _ = fe.feed_imu(&ImuSample {
+                stamp_s: t,
+                az: 9.80665,
+                ..Default::default()
+            });
+            t += 0.01;
+        }
+        assert!(fe.is_imu_initialized());
+
+        let build_hall = |stamp_s: f64, person_y: Option<f32>| -> LidarFrame {
+            let mut points = Vec::new();
+            // Dense 3.0 m back wall at x = 5.0 m, side wall at y = 3.0 m, floor at z = -0.45 m.
+            for iy in -18..=18 {
+                for iz in -3..=18 {
+                    points.push(PointXyzit {
+                        x: 5.0,
+                        y: iy as f32 * 0.14,
+                        z: iz as f32 * 0.14,
+                        intensity: 20.0,
+                        ..Default::default()
+                    });
+                }
+            }
+            for ix in -10..=24 {
+                for iz in -3..=10 {
+                    points.push(PointXyzit {
+                        x: ix as f32 * 0.20,
+                        y: 3.0,
+                        z: iz as f32 * 0.18,
+                        intensity: 20.0,
+                        ..Default::default()
+                    });
+                }
+            }
+            for ix in -6..=20 {
+                for iy in -12..=12 {
+                    points.push(PointXyzit {
+                        x: ix as f32 * 0.22,
+                        y: iy as f32 * 0.22,
+                        z: -0.45,
+                        intensity: 15.0,
+                        ..Default::default()
+                    });
+                }
+            }
+            if let Some(py) = person_y {
+                for dy in [-0.15_f32, 0.0, 0.15] {
+                    for dz in [0.0_f32, 0.22, 0.44, 0.66, 0.88] {
+                        points.push(PointXyzit {
+                            x: 2.0,
+                            y: py + dy,
+                            z: dz,
+                            intensity: 30.0,
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+            LidarFrame {
+                stamp_s,
+                frame_id: "lidar".to_owned(),
+                points,
+            }
+        };
+
+        // 4 static frames warm up ikd_map + spherical depth history.
+        for _ in 0..4 {
+            let out = fe.process_scan(&build_hall(t - 0.005, None)).unwrap();
+            assert!(out.update_accepted);
+            for _ in 0..10 {
+                let _ = fe.feed_imu(&ImuSample {
+                    stamp_s: t,
+                    az: 9.80665,
+                    ..Default::default()
+                });
+                t += 0.01;
+            }
+        }
+        assert!(fe.is_map_ready());
+
+        // Pedestrian steps across the hall at x = 2.0 in front of the x = 5.0 wall.
+        let mut total_filtered = 0u64;
+        for py in [-0.3_f32, 0.0, 0.3] {
+            let out = fe.process_scan(&build_hall(t - 0.005, Some(py))).unwrap();
+            assert!(out.update_accepted);
+            assert!(
+                norm3(out.state.p) < 0.08,
+                "moving pedestrian must not pull pose: {:?}",
+                out.state.p
+            );
+            total_filtered += out.lidar_update_diag.dynamic_filtered_points;
+            // Raw deskewed cloud must still carry the pedestrian for navd MotionLayer.
+            let raw_has_person = out
+                .deskewed_points_lidar
+                .iter()
+                .any(|p| (p.x - 2.0).abs() < 0.15 && (p.y - py).abs() < 0.20 && p.z > 0.1);
+            assert!(raw_has_person, "deskewed_points_lidar must keep raw returns for navd");
+            for _ in 0..10 {
+                let _ = fe.feed_imu(&ImuSample {
+                    stamp_s: t,
+                    az: 9.80665,
+                    ..Default::default()
+                });
+                t += 0.01;
+            }
+        }
+        assert!(
+            total_filtered >= 15,
+            "expected pedestrian points filtered from IESKF/ikd_map, got {total_filtered}"
+        );
+
+        let ghost_pts = fe
+            .snapshot_ikd_map()
+            .into_iter()
+            .filter(|p| (p.x - 2.0).abs() < 0.35 && p.y.abs() < 0.8 && p.z > -0.15)
+            .count();
+        assert_eq!(
+            ghost_pts, 0,
+            "ikd_map must stay ghost-free when pedestrians cross an observed corridor"
         );
     }
 }

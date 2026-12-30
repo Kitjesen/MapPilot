@@ -4,6 +4,7 @@ pub mod bbs3d;
 pub mod chunk_store;
 pub mod correspondence;
 pub mod deskew;
+pub mod dynamic_filter;
 pub mod elevator;
 pub mod esekf;
 pub mod icp_core;
@@ -25,6 +26,7 @@ pub use deskew::{
     LtSlamDeskewConfig, LtSlamEndState, LtSlamExtrinsic, LtSlamImuPose, LtSlamPoint,
     LtSlamRawTimedPoint,
 };
+pub use dynamic_filter::SphericalDynamicFilter;
 pub use elevator::{
     DoorDetector, LtSlamDoorConfig, LtSlamDoorOutput, LtSlamSelfExitConfig, LtSlamSelfExitFrame,
     LtSlamSelfExitOutput, SelfExitMachine, LT_SLAM_ELEV_PHASE_ACCELERATING,

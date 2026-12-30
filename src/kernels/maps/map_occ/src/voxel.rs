@@ -499,6 +499,7 @@ impl VoxelLayer {
                 true
             }
         });
+        self.last_stats.total_voxels = self.voxels.len();
         Ok(before - self.voxels.len())
     }
 
