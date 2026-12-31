@@ -167,6 +167,17 @@ impl ScanGrid {
         self
     }
 
+    /// Supplement twin-cylinder turns with an explicit (possibly asymmetric/offset) 3D OBB.
+    pub fn with_obb_box(mut self, obb: Option<ObbBox>) -> Self {
+        self.turn_box = obb.filter(ObbBox::is_valid);
+        self
+    }
+
+    #[inline(always)]
+    pub fn has_offset_obb(&self) -> bool {
+        self.turn_box.is_some_and(|b| b.is_offset_xy())
+    }
+
     /// Update per-tick dynamic fields in-place without reallocating the grid.
     pub fn update_dynamic_state(
         &mut self,
@@ -732,6 +743,7 @@ impl ScanGrid {
         if !self.valid
             || !self.collision_valid
             || !self.check_obstacle
+            || self.has_offset_obb()
             || !finite_vec3(pos)
             || !heading.is_finite()
             || !support_height_m.is_finite()

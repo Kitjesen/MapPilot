@@ -907,7 +907,16 @@ impl SceneGridCache {
             true,
             mono_s,
         );
-        let view = self.cached_grid.as_ref().map(|g| self.view_grid(g));
+        let use_hb = input.params.is_autonomy != 0 && input.params.operator_takeover == 0;
+        let hb_opt = if use_hb { self.hit_bounds.as_deref() } else { None };
+        let view = self.cached_grid.as_ref().map(|g| {
+            let v = self.view_grid(g);
+            if let Some(hb) = hb_opt {
+                v.with_hit_bounds(hb)
+            } else {
+                v
+            }
+        });
         let eff_pitch = if input.has_pose != 0 {
             view.as_ref().map_or(pose_pitch, |g| {
                 estimate_cmd_stair_pitch(

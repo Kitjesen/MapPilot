@@ -764,7 +764,13 @@ impl Mppi3dController {
             (sum, w_sum, ess)
         };
         let (mut sum, mut w_sum, mut ess) = blend(eff_t);
-        if !has_preds && best_moving && branch_n >= 8 && ess < 4.0 {
+        let mut ess_widened = false;
+        if !has_preds
+            && best_moving
+            && branch_n >= 8
+            && ess < 4.0
+            && best.best_eval.min_clearance_m >= ctx.eff_esdf_margin
+        {
             let mut sorted_d = [0.0_f64; K_MAX_TOTAL];
             sorted_d[..branch_n].copy_from_slice(&branch_delta[..branch_n]);
             let idx_q = (branch_n / 8).clamp(3, 10).min(branch_n - 1);
@@ -777,6 +783,7 @@ impl Mppi3dController {
                     sum = s2;
                     w_sum = w2;
                     ess = e2;
+                    ess_widened = true;
                 }
             }
         }
@@ -799,9 +806,10 @@ impl Mppi3dController {
         let u_warm = u_star;
         let star_eval = self.eval_exact(&u_star, ctx, has_preds);
         let cost_tol = if has_preds { 0.25 } else { 1.5 };
-        let clr_drop = has_preds
+        let clr_drop = (has_preds
             && best.best_eval.min_clearance_m >= 0.04
-            && star_eval.min_clearance_m < best.best_eval.min_clearance_m - 0.03;
+            && star_eval.min_clearance_m < best.best_eval.min_clearance_m - 0.03)
+            || (ess_widened && star_eval.min_clearance_m < best.best_eval.min_clearance_m - 0.02);
         if star_eval.feasible && star_eval.cost <= best.best_eval.cost + cost_tol && !clr_drop {
             (u_star, u_warm, star_eval)
         } else {
@@ -896,7 +904,9 @@ impl Mppi3dController {
         } else {
             0.0
         };
-        let on_slope = (!self.ref_is_flat
+        let vert_other_floor_goal = d_goal_xy <= acc_rad && d_goal_z > h_tol;
+        let on_slope = (!vert_other_floor_goal
+            && !self.ref_is_flat
             && self.ref_len > 0
             && macro_slope_sin.abs() >= 0.20
             && macro_slope_sin.abs() <= 0.85)
@@ -1204,6 +1214,12 @@ impl Mppi3dController {
                     };
                     core_k += 1;
                 }
+                if !steep_stair_pose && !is_rejoin && core_k < K_MAX_SEEDS {
+                    self.candidates[core_k] = self.build_shoulder_seed(
+                        pos, start_cy, start_sy, lat_lane, 0.05, (v_max * 0.35).min(0.24), vy_max, w_max, HORIZON_STEPS, true,
+                    );
+                    core_k += 1;
+                }
                 best = EvalBest::new();
                 self.eval_range(0..core_k, &ctx, false, &mut best);
             }
@@ -1326,8 +1342,22 @@ impl Mppi3dController {
         };
         let timeout_scale = (0.50 / v_max.clamp(0.15, 0.50)).min(2.5) * if on_slope { 1.5 } else { 1.0 };
         let dynamic_yielding = has_corridor_preds || threat_hits_pos || reverse_yielding;
+        if !dynamic_yielding
+            && vert_other_floor_goal
+            && (star_eval.end_s - start_s) < 0.10
+        {
+            return self.fail_blocked("mppi_unreachable_other_floor");
+        }
+        let wall_to_wall_blocked = core_k > 1
+            && !self.feasible[1]
+            && !ctx.bypass_active
+            && (star_eval.end_s - start_s) < 0.45
+            && star_lin < 0.22
+            && u_star[0][2].abs() < 0.25
+            && star_eval.lateral_bias.abs() < 0.25
+            && !dynamic_yielding;
         let progress_status = self.progress_checker.update_scaled(
-            pos, yaw, start_yaw_err, measured_speed, now_s, dynamic_yielding, false, timeout_scale,
+            pos, yaw, start_yaw_err, measured_speed, now_s, dynamic_yielding, wall_to_wall_blocked, timeout_scale,
         );
         if progress_status.is_stalled() {
             return self.fail_blocked("mppi_local_minima_stall");
@@ -1403,10 +1433,14 @@ impl Mppi3dController {
         );
         // Never allow slew-rate shaping to turn a verified collision-free brake/evasion command
         // into an unsafe trajectory under actuator lag; simulate the shaped slew ramp through
-        // `eval_exact` whenever shaping materially overrides `raw_cmd`.
-        if (cmd.vx - raw_cmd.vx).abs() > 0.04
-            || (cmd.vy - raw_cmd.vy).abs() > 0.04
-            || (cmd.wz - raw_cmd.wz).abs() > 0.15
+        // `eval_exact` whenever shaping materially overrides `raw_cmd` during braking or evasion.
+        let allow_slew_override = urgent_brake
+            || has_preds
+            || raw_cmd.vx.hypot(raw_cmd.vy) <= cmd.vx.hypot(cmd.vy);
+        if allow_slew_override
+            && ((cmd.vx - raw_cmd.vx).abs() > 0.04
+                || (cmd.vy - raw_cmd.vy).abs() > 0.04
+                || (cmd.wz - raw_cmd.wz).abs() > 0.15)
         {
             let brake_max = if urgent_brake {
                 (3.5 * eff_acc).max(4.0)
@@ -1437,13 +1471,30 @@ impl Mppi3dController {
         let target_vy = cfg.actuator.effective_twist([cmd.vx, cmd.vy, cmd.wz])[1];
         self.exp_vy += alpha_vy * (target_vy - self.exp_vy);
         let local_path = self.trace_local_path(&u_star, &ctx);
+        let active_dyn_evade =
+            has_preds && (raw_cmd.vx.hypot(raw_cmd.vy) >= 0.08 || raw_cmd.wz.abs() >= 0.15);
+        let exec_yaw_err = if reverse_yielding || active_dyn_evade {
+            0.0
+        } else if raw_cmd.vx < 0.08 {
+            start_yaw_err
+        } else if local_path.len() >= 3 {
+            let (dx, dy) = (local_path[2][0] - pos[0], local_path[2][1] - pos[1]);
+            if dx.hypot(dy) > 0.08 {
+                normalize_angle(dy.atan2(dx) - yaw)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        self.last_yaw_error_rad = exec_yaw_err;
         self.consecutive_blocked = 0;
 
         Mppi3dStepOutcome::Command {
             twist: cmd,
             progress,
             execution_frozen: false,
-            yaw_error_rad: start_yaw_err,
+            yaw_error_rad: exec_yaw_err,
             min_clearance_m: star_eval.min_clearance_m,
             local_path,
             margin_escaping: star_eval.escaped_margin,

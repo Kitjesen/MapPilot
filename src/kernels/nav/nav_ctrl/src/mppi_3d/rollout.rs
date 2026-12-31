@@ -11,15 +11,18 @@ use super::*;
 const DT: f64 = HORIZON_DT_S;
 const UNOBS_SAFE_V: f64 = 0.24;
 const UNSEEN_EXTRA_COST_PER_M: f64 = 8.5;
+const UNSEEN_BYPASS_COST_PER_M: f64 = 4.0;
 const UNSEEN_STAIR_COST_PER_M: f64 = 2.0;
 const STEP_EXTRA_COST_PER_M: f64 = 4.0;
 const STEP_STAIR_COST_PER_M: f64 = 2.0;
 const STEP_SAFE_V: f64 = 0.38;
 
 #[inline(always)]
-fn unobs_step_parts(step_xy: f64, speed: f64, on_slope: bool) -> (f64, f64) {
+fn unobs_step_parts(step_xy: f64, speed: f64, on_slope: bool, bypass_active: bool) -> (f64, f64) {
     let per_m = if on_slope {
         UNSEEN_STAIR_COST_PER_M
+    } else if bypass_active {
+        UNSEEN_BYPASS_COST_PER_M
     } else {
         UNSEEN_EXTRA_COST_PER_M
     };
@@ -1164,7 +1167,8 @@ impl Mppi3dController {
             let tilted_terrain =
                 step_on_slope || ctx.start_roll_abs >= 0.18 || ctx.start_pitch_sin.abs() >= 0.14;
             if step_unobs {
-                let (dist_c, spd_c) = unobs_step_parts(step_xy, speed, tilted_terrain);
+                let (dist_c, spd_c) =
+                    unobs_step_parts(step_xy, speed, tilted_terrain, ctx.bypass_active);
                 cost += dist_c;
                 if tilted_terrain {
                     cost += spd_c;
@@ -1205,8 +1209,8 @@ impl Mppi3dController {
         let regrounded_floor = has_full_body
             && !ctx.on_slope
             && gap_dist_m == 0.0
-            && supported_ahead >= 4
-            && (last_supported || supported_ahead >= 6);
+            && ((supported_ahead >= 4 && (last_supported || supported_ahead >= 6))
+                || (ctx.bypass_active && supported_ahead >= 1));
         if unobs_spd_pen > 0.0 && !regrounded_floor {
             cost += unobs_spd_pen;
         }
