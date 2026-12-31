@@ -1549,3 +1549,129 @@ fn select_margin_escape(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod wide_detour_tests {
+    use super::*;
+
+    // Wide outdoor detours (> 2.2 m laterally) blend back toward centerline while staying
+    // within 1.8 m laterally of the robot so escape_grid keeps a valid local goal.
+    #[test]
+    fn wide_detour_stays_in_escape_grid() {
+        let cfg = NavdConfig::default();
+        let mut scene = ObstacleScene3D::new(&cfg);
+        let fence = GeofenceStore::new(None);
+        let anchor_pos = [0.0, 0.0, 0.0];
+        let anchor = 0.0;
+        let check = |scene: &mut ObstacleScene3D, pos: [f64; 3], s_cur: f64| -> [[f64; 3]; 5] {
+            scene
+                .with_predicted_grid_view(pos, anchor, &fence, false, 1.0, |v| {
+                    let g = v?;
+                    Some(build_corridor_reference(&g, pos, anchor_pos, anchor, s_cur, 0.0, 0.35))
+                })
+                .unwrap()
+        };
+        // Seed an open scene so ScanGridView is valid.
+        let pts = [10.0_f32, 10.0, 0.5];
+        let mut data = Vec::with_capacity(12);
+        for v in pts {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        let cloud = lingtu_zenoh_bus::generated::messages::PointCloud2 {
+            header: lingtu_zenoh_bus::generated::messages::Header {
+                stamp: lingtu_zenoh_bus::generated::messages::Time { sec: 1, nanosec: 0 },
+                frame_id: "map".into(),
+            },
+            height: 1,
+            width: 1,
+            fields: vec![
+                lingtu_zenoh_bus::generated::messages::PointField { name: "x".into(), offset: 0, datatype: 7, count: 1 },
+                lingtu_zenoh_bus::generated::messages::PointField { name: "y".into(), offset: 4, datatype: 7, count: 1 },
+                lingtu_zenoh_bus::generated::messages::PointField { name: "z".into(), offset: 8, datatype: 7, count: 1 },
+            ],
+            is_bigendian: false,
+            point_step: 12,
+            row_step: 12,
+            data,
+            is_dense: true,
+        };
+        scene.ingest_cloud([0.0, 0.0, 0.35], &cloud, 1.0, 1.0);
+
+        // Normal <= 1.2 m detour stays anchored on centerline y = 0.0.
+        let near = check(&mut scene, [1.0, 0.9, 0.0], 1.0);
+        assert!(near.iter().all(|p| p[1].abs() < 1e-6));
+
+        // Wide +2.6 m detour (e.g. parked car) blends smoothly toward 0.0 within 1.8 m of pos.
+        let wide = check(&mut scene, [2.0, 2.6, 0.0], 2.0);
+        assert!((wide[0][1] - 2.6).abs() < 1e-6);
+        assert!((wide[4][1] - 0.8).abs() < 1e-6);
+        for p in &wide {
+            assert!((p[1] - 2.6).abs() <= 1.8 + 1e-6, "ref drifted outside 1.8 m band: {p:?}");
+        }
+
+        // Negative side -3.0 m is symmetric.
+        let neg = check(&mut scene, [2.0, -3.0, 0.0], 2.0);
+        assert!((neg[0][1] + 3.0).abs() < 1e-6);
+        assert!((neg[4][1] + 1.2).abs() < 1e-6);
+        for p in &neg {
+            assert!((p[1] + 3.0).abs() <= 1.8 + 1e-6, "neg ref drifted outside 1.8 m band: {p:?}");
+        }
+    }
+
+    // TeleopAvoidPlanner borrows navd's shared Mppi3dController + LocalEsdf3d without owning
+    // a duplicate copy, and `reset()` leaves the shared autonomy controller untouched.
+    #[test]
+    fn shared_mppi_esdf_roundtrip() {
+        let cfg = NavdConfig::default();
+        let mut scene = ObstacleScene3D::new(&cfg);
+        let fence = GeofenceStore::new(None);
+        let mut mppi = Mppi3dController::new();
+        let mut esdf = LocalEsdf3d::default();
+        let mut teleop = TeleopAvoidPlanner::default();
+        assert!(std::mem::size_of::<TeleopAvoidPlanner>() < 512);
+
+        let mut data = Vec::new();
+        for ix in 0..=4 {
+            for iy in -2..=2 {
+                for iz in 2..=7 {
+                    data.extend_from_slice(&(1.2 + ix as f32 * 0.08).to_le_bytes());
+                    data.extend_from_slice(&(iy as f32 * 0.08).to_le_bytes());
+                    data.extend_from_slice(&(iz as f32 * 0.10).to_le_bytes());
+                }
+            }
+        }
+        let n = (data.len() / 12) as u32;
+        let cloud = lingtu_zenoh_bus::generated::messages::PointCloud2 {
+            header: lingtu_zenoh_bus::generated::messages::Header {
+                stamp: lingtu_zenoh_bus::generated::messages::Time { sec: 1, nanosec: 0 },
+                frame_id: "map".into(),
+            },
+            height: 1,
+            width: n,
+            fields: vec![
+                lingtu_zenoh_bus::generated::messages::PointField { name: "x".into(), offset: 0, datatype: 7, count: 1 },
+                lingtu_zenoh_bus::generated::messages::PointField { name: "y".into(), offset: 4, datatype: 7, count: 1 },
+                lingtu_zenoh_bus::generated::messages::PointField { name: "z".into(), offset: 8, datatype: 7, count: 1 },
+            ],
+            is_bigendian: false,
+            point_step: 12,
+            row_step: n * 12,
+            data,
+            is_dense: true,
+        };
+        scene.ingest_cloud([0.0, 0.0, 0.35], &cloud, 1.0, 1.0);
+
+        let op = LtNavTwist { vx: 0.6, vy: 0.0, wz: 0.0 };
+        let out = teleop.assist(
+            op, [0.0, 0.0, 0.0], 0.0, LtNavTwist::default(), true, 1.0,
+            &cfg, &mut scene, &fence, None, &mut mppi, &mut esdf,
+        );
+        assert!(out.active && esdf.valid());
+        let esdf_rev = esdf.revision();
+
+        // Autonomy ticks call `teleop.reset()`, which must not wipe the shared ESDF cache.
+        teleop.reset();
+        assert!(!teleop.is_active());
+        assert!(esdf.valid() && esdf.revision() == esdf_rev);
+    }
+}

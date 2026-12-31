@@ -243,7 +243,7 @@ const PLAN_MULTI_QUERY_BUDGET: Duration = Duration::from_secs(20);
 const MAX_COALESCED_CLEAR_COLUMNS: usize = 16_384;
 
 #[derive(Default)]
-struct PlanJobQueue {
+pub(super) struct PlanJobQueue {
     shutdown: bool,
     high: VecDeque<PlanWorkerJob>,
     normal: VecDeque<PlanWorkerJob>,
@@ -255,7 +255,7 @@ impl PlanJobQueue {
         !self.shutdown && self.high.is_empty() && self.normal.is_empty() && self.clear.is_none()
     }
 
-    fn push(&mut self, job: PlanWorkerJob) {
+    pub(super) fn push(&mut self, job: PlanWorkerJob) {
         match job {
             PlanWorkerJob::Shutdown => self.shutdown = true,
             PlanWorkerJob::PlanGoal { .. } | PlanWorkerJob::PlanWaypointChain { .. } => {
@@ -293,7 +293,7 @@ impl PlanJobQueue {
         }
     }
 
-    fn pop_next(&mut self) -> Option<PlanWorkerJob> {
+    pub(super) fn pop_next(&mut self) -> Option<PlanWorkerJob> {
         if self.shutdown {
             self.shutdown = false;
             return Some(PlanWorkerJob::Shutdown);

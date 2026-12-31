@@ -317,6 +317,17 @@ pub(super) fn validate_mapless_goal_3d(
     Ok(())
 }
 
+#[cfg(test)]
+pub(super) fn mapless_goal_clear_3d(
+    grid: &ScanGridView<'_>,
+    start_pos: [f64; 3],
+    start_yaw: f64,
+    goal_xyz: [f64; 3],
+    support_height_m: f64,
+) -> bool {
+    mapless_goal_clear_3d_impl(grid, start_pos, start_yaw, goal_xyz, support_height_m, true)
+}
+
 pub(super) fn mapless_goal_clear_3d_impl(
     grid: &ScanGridView<'_>,
     start_pos: [f64; 3],

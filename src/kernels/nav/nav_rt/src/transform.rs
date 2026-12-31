@@ -390,3 +390,92 @@ impl TransformBuffer {
         best.filter(|(_, gap)| max_gap_s <= 0.0 || *gap <= max_gap_s)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // TransformBuffer must LERP translation and shortest-arc SLERP rotation across antipodal quats.
+    #[test]
+    fn transform_buffer_slerp_interpolates_midpoint() {
+        let mut buf = TransformBuffer::new(2.0);
+        let tf0 = RigidTransform {
+            tx: 0.0,
+            ty: 0.0,
+            tz: 0.4,
+            qx: 0.0,
+            qy: 0.0,
+            qz: 0.0,
+            qw: 1.0,
+            stamp_s: 1.0,
+        };
+        // Yaw = pi/2 with negated (antipodal) quaternion sign.
+        let half = std::f64::consts::FRAC_PI_4;
+        let tf1 = RigidTransform {
+            tx: 2.0,
+            ty: 0.0,
+            tz: 0.6,
+            qx: 0.0,
+            qy: 0.0,
+            qz: -half.sin(),
+            qw: -half.cos(),
+            stamp_s: 1.1,
+        };
+        buf.push(1.0, tf0);
+        buf.push(1.1, tf1);
+        let (mid, gap) = buf.sample(1.05, 0.35).expect("midpoint sample");
+        assert!(gap <= 0.051);
+        assert!((mid.tx - 1.0).abs() < 1e-6);
+        assert!((mid.tz - 0.5).abs() < 1e-6);
+        assert!((mid.to_pose6d().yaw - std::f64::consts::FRAC_PI_4).abs() < 1e-5);
+    }
+
+    // REP-103 uphill nose-up tilt yields negative Euler pitch but positive nose_up_pitch.
+    #[test]
+    fn nose_up_pitch_sign_matches_body_forward_z() {
+        let slope_rad = 0.5_f64.atan();
+        // Right-handed rotation about +Y by -slope_rad tilts body +X upward (+Z).
+        let half = -0.5 * slope_rad;
+        let tf = RigidTransform {
+            tx: 0.0,
+            ty: 0.0,
+            tz: 0.5,
+            qx: 0.0,
+            qy: half.sin(),
+            qz: 0.0,
+            qw: half.cos(),
+            stamp_s: 1.0,
+        };
+        assert!(tf.rotate([1.0, 0.0, 0.0])[2] > 0.44);
+        assert!((tf.to_pose6d().pitch + slope_rad).abs() < 1e-9);
+        assert!((tf.nose_up_pitch() - slope_rad).abs() < 1e-9);
+    }
+
+    // Short-horizon extrapolation predicts turn yaw lead and caps duplicate pushes.
+    #[test]
+    fn transform_buffer_extrapolates_turn_and_caps() {
+        let mut buf = TransformBuffer::new(2.0);
+        let mk = |t: f64, yaw: f64| RigidTransform {
+            tx: t,
+            ty: 0.0,
+            tz: 0.4,
+            qx: 0.0,
+            qy: 0.0,
+            qz: (0.5 * yaw).sin(),
+            qw: (0.5 * yaw).cos(),
+            stamp_s: t,
+        };
+        buf.push(1.00, mk(1.00, 0.0));
+        buf.push(1.05, mk(1.05, 0.06)); // 1.2 rad/s yaw rate
+        let (ext, gap) = buf.sample(1.15, 0.35).expect("extrapolated");
+        assert!((gap - 0.10).abs() < 1e-9);
+        assert!((ext.tx - 1.15).abs() < 1e-6);
+        assert!((ext.to_pose6d().yaw - 0.18).abs() < 1e-4);
+
+        // Frozen duplicate timestamps must not grow the buffer unboundedly.
+        for _ in 0..600 {
+            buf.push(1.05, mk(1.05, 0.06));
+        }
+        assert!(buf.entries.len() <= 512);
+    }
+}

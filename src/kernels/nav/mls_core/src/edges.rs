@@ -871,3 +871,254 @@ impl<'a> PenaltyParams<'a> {
         step + wall_cost
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boundary_cost_keeps_step_and_wall_penalties() {
+        let cells = [SurfaceCell::new(0, 0, 0), SurfaceCell::new(1, 0, 1)];
+        for (step_weight, wall_weight) in [(0.0, 0.0), (5.0, 0.0), (0.0, 3.0), (5.0, 3.0)] {
+            let config = GraphConfig {
+                node_spacing_cells: 1,
+                max_link_cells: 1,
+                wall_buffer_cells: 1,
+                wall_buffer_weight: wall_weight,
+                step_penalty_weight: step_weight,
+                ..GraphConfig::default()
+            };
+            let graph = build_graph(&cells, config);
+            let expected = SurfaceGraph {
+                nodes: vec![
+                    Node {
+                        id: 0,
+                        cell: cells[0],
+                    },
+                    Node {
+                        id: 1,
+                        cell: cells[1],
+                    },
+                ],
+                edges: vec![Edge {
+                    a: 0,
+                    b: 1,
+                    cost: 2.0_f32.sqrt() + (step_weight + wall_weight * 2.0_f32.sqrt()),
+                    corridor_offset: 0,
+                    corridor_len: 2,
+                }],
+                corridor_pool: cells.to_vec(),
+            };
+            assert_eq!(graph, expected, "step={step_weight}, wall={wall_weight}");
+        }
+    }
+
+    #[test]
+    fn voronoi_corridors_respect_hard_wall_clearance_with_zero_buffer_weight() {
+        // Two 7x9 rooms separated by a wall at x=7 with only a 2-cell crack (y=4..=5),
+        // vs a 3-cell doorway (y=4..=6). With wall_clearance_cells=1 and
+        // wall_buffer_weight=0.0, corridors must never cross the 2-cell crack and
+        // must route through the center cell (7, 5) of the 3-cell doorway.
+        let build_rooms = |opening_ys: std::ops::RangeInclusive<i32>| {
+            let mut cells = Vec::new();
+            for x in 0..=14 {
+                for y in 0..=8 {
+                    if x != 7 || opening_ys.contains(&y) {
+                        cells.push(SurfaceCell::new(x, y, 0));
+                    }
+                }
+            }
+            cells
+        };
+        for spacing in [1, 2] {
+            let config = GraphConfig {
+                node_spacing_cells: spacing,
+                max_link_cells: 1,
+                wall_clearance_cells: 1,
+                wall_buffer_cells: 0,
+                wall_buffer_weight: 0.0,
+                ..GraphConfig::default()
+            };
+
+            let crack_cells = build_rooms(4..=5);
+            let (crack_graph, crack_cache) = build_graph_with_cache(&crack_cells, config, &[]);
+            for edge in &crack_graph.edges {
+                let a = crack_graph.nodes[edge.a as usize].cell;
+                let b = crack_graph.nodes[edge.b as usize].cell;
+                assert!(
+                    (a.x < 7 && b.x < 7) || (a.x > 7 && b.x > 7),
+                    "spacing={spacing}: edge bridged 2-cell crack: {a:?} -> {b:?}"
+                );
+                for &c in crack_graph.edge_corridor(edge) {
+                    let idx = crack_cache.columns.find_index(c).unwrap();
+                    assert!(
+                        crack_cache.wall[idx] + 1e-6 >= 1.0,
+                        "spacing={spacing}: corridor cell {c:?} violated clearance (wall={})",
+                        crack_cache.wall[idx]
+                    );
+                }
+            }
+
+            let door_cells = build_rooms(4..=6);
+            let (door_graph, door_cache) = build_graph_with_cache(&door_cells, config, &[]);
+            let mut adj = vec![Vec::<usize>::new(); door_graph.nodes.len()];
+            for edge in &door_graph.edges {
+                adj[edge.a as usize].push(edge.b as usize);
+                adj[edge.b as usize].push(edge.a as usize);
+            }
+            let left_seed = door_graph
+                .nodes
+                .iter()
+                .position(|n| n.cell.x < 7)
+                .expect("left room node");
+            let mut seen = vec![false; door_graph.nodes.len()];
+            let mut stack = vec![left_seed];
+            seen[left_seed] = true;
+            let mut reached_right = false;
+            while let Some(u) = stack.pop() {
+                if door_graph.nodes[u].cell.x > 7 {
+                    reached_right = true;
+                    break;
+                }
+                for &v in &adj[u] {
+                    if !seen[v] {
+                        seen[v] = true;
+                        stack.push(v);
+                    }
+                }
+            }
+            assert!(
+                reached_right,
+                "spacing={spacing}: 3-cell doorway should connect rooms"
+            );
+            for edge in &door_graph.edges {
+                for &c in door_graph.edge_corridor(edge) {
+                    let idx = door_cache.columns.find_index(c).unwrap();
+                    assert!(
+                        door_cache.wall[idx] + 1e-6 >= 1.0,
+                        "spacing={spacing}: doorway corridor cell {c:?} violated clearance"
+                    );
+                }
+            }
+        }
+    }
+
+    // Dijkstra Voronoi must preserve `owner[predecessor[c]] == owner[c]` for every non-source
+    // cell and exact node-to-node corridor endpoints across all extracted edges.
+    #[test]
+    fn voronoi_tree_invariant() {
+        let mut cells = Vec::with_capacity(260 * 260 + 40);
+        for x in 0..260 {
+            for y in 0..260 {
+                let z = if (x / 12 + y / 12) % 2 == 0 { 0 } else { 1 };
+                cells.push(SurfaceCell::new(x, y, z));
+            }
+        }
+        for x in 260..295 {
+            cells.push(SurfaceCell::new(x, 130, 0));
+        }
+        let config = GraphConfig {
+            node_spacing_cells: 4,
+            max_link_cells: 1,
+            wall_clearance_cells: 0,
+            wall_buffer_cells: 2,
+            wall_buffer_weight: 0.5,
+            step_penalty_weight: 0.75,
+            ..GraphConfig::default()
+        };
+        let (graph, cache) = build_graph_with_cache(&cells, config, &[]);
+        assert!(graph.nodes.len() >= 1024);
+        assert!(!graph.edges.is_empty());
+
+        for edge in &graph.edges {
+            let corr = graph.edge_corridor(edge);
+            let a_cell = graph.nodes[edge.a as usize].cell;
+            let b_cell = graph.nodes[edge.b as usize].cell;
+            assert_eq!(
+                corr.first(),
+                Some(&a_cell),
+                "edge {}->{} corridor start mismatch",
+                edge.a,
+                edge.b
+            );
+            assert_eq!(
+                corr.last(),
+                Some(&b_cell),
+                "edge {}->{} corridor end mismatch",
+                edge.a,
+                edge.b
+            );
+        }
+
+        let adj = cache.adjacency.as_ref().unwrap();
+        let node_cells: Vec<usize> = graph
+            .nodes
+            .iter()
+            .filter(|n| n.cell.x < 258)
+            .map(|n| cache.columns.find_index(n.cell).unwrap())
+            .collect();
+        let pen = PenaltyParams::new(config, 0.0, None, 0.20);
+        let (owner, distance, predecessor, is_source) = compute_voronoi(
+            &cache.cells,
+            &cache.columns,
+            adj,
+            &cache.wall,
+            cache.stair_exempt.as_deref().unwrap_or(&[]),
+            &node_cells,
+            0.0,
+            pen,
+        );
+        let mut checked = 0usize;
+        for c in 0..cache.cells.len() {
+            if owner[c] == u32::MAX || is_source[c] {
+                continue;
+            }
+            let p = predecessor[c] as usize;
+            assert!(p < cache.cells.len(), "invalid predecessor for cell {c}");
+            assert_eq!(
+                owner[p], owner[c],
+                "Voronoi tree invariant broken at cell {c} (pred={p}, owner[p]={}, owner[c]={})",
+                owner[p], owner[c]
+            );
+            assert!(
+                distance[p] < distance[c],
+                "Voronoi distance must decrease along predecessor chain ({} >= {})",
+                distance[p],
+                distance[c]
+            );
+            checked += 1;
+        }
+        assert!(checked > 60_000);
+    }
+
+    // 45-degree corridors on 0.20 m maps (`DIAG_CORNER_SEED ≈ 0.2071`, `clearance = 0.30`)
+    // and 2 mm Z-boundary corners (`z_lo - 1`) must pass while `wall == 0.0` remains blocked.
+    #[test]
+    fn hop_clears_diag_corridor_020m() {
+        const DIAG_CORNER_SEED: f32 = std::f32::consts::FRAC_1_SQRT_2 - 0.5;
+        let clearance = 0.30_f32;
+        let a = SurfaceCell::new(0, 0, 0);
+        let b = SurfaceCell::new(1, 1, 0);
+
+        let flat_cells = [a, SurfaceCell::new(0, 1, 0), SurfaceCell::new(1, 0, 0), b];
+        let flat_cols = ColumnGrid::from_sorted_indexed(&flat_cells);
+        let diag_wall = [0.35_f32, DIAG_CORNER_SEED, DIAG_CORNER_SEED, 0.35];
+        assert!(
+            hop_clears_wall(a, b, &flat_cols, &diag_wall, &[], clearance),
+            "45-deg corridor corner (DIAG_CORNER_SEED) must pass at clearance=0.30"
+        );
+
+        let z_cells = [a, SurfaceCell::new(0, 1, -1), SurfaceCell::new(1, 0, 0), b];
+        let z_cols = ColumnGrid::from_sorted_indexed(&z_cells);
+        assert!(
+            hop_clears_wall(a, b, &z_cols, &diag_wall, &[], clearance),
+            "2 mm Z-boundary corner (z_lo - 1) must pass diagonal corner guard"
+        );
+
+        let blocked_wall = [0.35_f32, DIAG_CORNER_SEED, 0.0, 0.35];
+        assert!(
+            !hop_clears_wall(a, b, &flat_cols, &blocked_wall, &[], clearance),
+            "wall == 0.0 corner must remain blocked"
+        );
+    }
+}

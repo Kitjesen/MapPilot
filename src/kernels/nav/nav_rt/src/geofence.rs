@@ -790,3 +790,178 @@ fn segment_intersects_polygon(a: [f64; 2], b: [f64; 2], poly: &[[f64; 2]]) -> bo
     }
     false
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn polygon_containment_and_crud() {
+        let mut store = GeofenceStore::new(None);
+        let square = vec![
+            msg::Point { x: 1.0, y: 1.0, z: 0.0 },
+            msg::Point { x: 3.0, y: 1.0, z: 0.0 },
+            msg::Point { x: 3.0, y: 3.0, z: 0.0 },
+            msg::Point { x: 1.0, y: 3.0, z: 0.0 },
+        ];
+        let add = store.handle_command(&msg::GeofenceCommandRequest {
+            request_id: "r1".into(),
+            action: enums::GeofenceAction::ADD,
+            name: "keepout".into(),
+            polygon: square,
+            ..Default::default()
+        });
+        assert!(add.accepted);
+        assert_eq!(add.revision, 1);
+        assert_eq!(store.violated_zone(2.0, 2.0), Some("keepout"));
+        assert_eq!(store.violated_zone(0.0, 0.0), None);
+        assert_eq!(store.segment_violates([0.0, 2.0], [4.0, 2.0]), Some("keepout"));
+
+        let dis = store.handle_command(&msg::GeofenceCommandRequest {
+            request_id: "r2".into(),
+            action: enums::GeofenceAction::DISABLE,
+            name: "keepout".into(),
+            ..Default::default()
+        });
+        assert!(dis.accepted);
+        assert_eq!(store.violated_zone(2.0, 2.0), None);
+
+        let rm = store.handle_command(&msg::GeofenceCommandRequest {
+            request_id: "r3".into(),
+            action: enums::GeofenceAction::REMOVE,
+            name: "keepout".into(),
+            ..Default::default()
+        });
+        assert!(rm.accepted);
+        assert!(rm.zones.is_empty());
+    }
+
+    #[test]
+    fn duplicate_request_id_is_idempotent() {
+        let mut store = GeofenceStore::new(None);
+        let square = vec![
+            msg::Point { x: 8.0, y: 8.0, z: 0.0 },
+            msg::Point { x: 9.0, y: 8.0, z: 0.0 },
+            msg::Point { x: 9.0, y: 9.0, z: 0.0 },
+            msg::Point { x: 8.0, y: 9.0, z: 0.0 },
+        ];
+        let add = store.handle_command(&msg::GeofenceCommandRequest {
+            request_id: "add-1".into(),
+            action: enums::GeofenceAction::ADD,
+            name: "zone_a".into(),
+            polygon: square,
+            ..Default::default()
+        });
+        assert!(add.accepted);
+        assert_eq!(add.revision, 1);
+
+        let rm_req = msg::GeofenceCommandRequest {
+            request_id: "rm-1".into(),
+            action: enums::GeofenceAction::REMOVE,
+            name: "zone_a".into(),
+            ..Default::default()
+        };
+        let first = store.handle_command(&rm_req);
+        let retry = store.handle_command(&rm_req);
+        for ack in [first, retry] {
+            assert!(ack.accepted);
+            assert_eq!(ack.reason, "removed");
+            assert_eq!(ack.revision, 2);
+            assert!(ack.zones.is_empty());
+        }
+    }
+
+    #[test]
+    fn map_no_go_polygon_respects_concave_shape_and_floor_z_bounds() {
+        let dir = std::env::temp_dir().join(format!(
+            "lingtu_geofence_poly_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let no_go_json = r#"{
+            "schema": "lingtu.no_go.v1",
+            "frame_id": "map",
+            "regions": [{
+                "id": "floor2_l_shape",
+                "min": [0.0, 0.0, 2.5],
+                "max": [4.0, 4.0, 5.0],
+                "polygon": [[0.0, 0.0], [4.0, 0.0], [4.0, 1.0], [1.0, 1.0], [1.0, 4.0], [0.0, 4.0]]
+            }]
+        }"#;
+        fs::write(dir.join("no_go.json"), no_go_json).unwrap();
+        let zones = load_map_no_go_zones(&dir.join("map.pcd"), "map")
+            .unwrap()
+            .unwrap();
+        assert_eq!(zones.len(), 1);
+        assert_eq!(zones[0].polygon.len(), 6);
+
+        let mut store = GeofenceStore::new(None);
+        store.set_map_no_go_zones(zones);
+
+        // Inside L-shape on floor 2 -> blocked.
+        assert_eq!(store.violated_zone_3d(0.5, 3.0, 3.5), Some("floor2_l_shape"));
+        // Inside AABB [0..4, 0..4] but in concave cutout outside polygon -> allowed.
+        assert_eq!(store.violated_zone_3d(3.0, 3.0, 3.5), None);
+        // Same (x, y) as polygon interior, but on floor 1 (z=0.5) -> allowed.
+        assert_eq!(store.violated_zone_3d(0.5, 3.0, 0.5), None);
+        // Segment across concave cutout staying outside polygon -> allowed.
+        assert_eq!(store.segment_violates_3d([2.0, 2.0, 3.5], [3.5, 3.5, 3.5]), None);
+        // Segment crossing arm of L-shape on floor 2 -> blocked.
+        assert_eq!(
+            store.segment_violates_3d([0.5, 2.5, 3.5], [2.5, 2.5, 3.5]),
+            Some("floor2_l_shape")
+        );
+        // Same segment on floor 1 -> allowed.
+        assert_eq!(store.segment_violates_3d([0.5, 2.5, 0.5], [2.5, 2.5, 0.5]), None);
+
+        // GeofenceZone with non-zero Z binds finite Z bounds instead of [-1000, 1000].
+        let add = store.handle_command(&msg::GeofenceCommandRequest {
+            request_id: "z-poly-1".into(),
+            action: enums::GeofenceAction::ADD,
+            name: "floor2_zone".into(),
+            polygon: vec![
+                msg::Point { x: 10.0, y: 0.0, z: 3.5 },
+                msg::Point { x: 12.0, y: 0.0, z: 3.5 },
+                msg::Point { x: 12.0, y: 2.0, z: 3.5 },
+            ],
+            ..Default::default()
+        });
+        assert!(add.accepted);
+        let boxes = store.scan_no_go_boxes();
+        let f2 = boxes.iter().find(|b| (b.min[0] - 10.0).abs() < 1e-9).unwrap();
+        assert!((f2.min[2] - 3.0).abs() < 1e-9);
+        assert!((f2.max[2] - 5.5).abs() < 1e-9);
+        assert_eq!(store.violated_zone_3d(11.0, 0.5, 0.5), None);
+        assert_eq!(store.violated_zone_3d(11.0, 0.5, 3.8), Some("floor2_zone"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_nogo_fails_closed() {
+        let dir = std::env::temp_dir().join(format!("lingtu_nogo_corrupt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let map_pcd = dir.join("map.pcd");
+        assert!(load_map_no_go_zones(&map_pcd, "map").unwrap().is_none());
+
+        fs::write(dir.join("no_go.json"), "{not-json").unwrap();
+        assert!(load_map_no_go_zones(&map_pcd, "map").is_err());
+
+        fs::write(
+            dir.join("no_go.json"),
+            r#"{"schema":"lingtu.no_go.v1","frame_id":"odom","regions":[]}"#,
+        )
+        .unwrap();
+        assert!(load_map_no_go_zones(&map_pcd, "map").is_err());
+        assert!(load_map_no_go_zones(&map_pcd, "odom").unwrap().is_some());
+
+        let mut store = GeofenceStore::new(None);
+        store.set_map_no_go_corrupt("bad".to_owned());
+        assert!(store.map_no_go_corrupt());
+        store.set_map_no_go_zones(Vec::new());
+        assert!(!store.map_no_go_corrupt());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

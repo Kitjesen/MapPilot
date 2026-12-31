@@ -973,6 +973,11 @@ impl ObstacleScene3D {
         self.grid.predictions.len()
     }
 
+    #[cfg(test)]
+    pub(super) fn is_saturated_static_near(&self, x: f64, y: f64, z: f64) -> bool {
+        self.local_map.is_saturated_static_near(x, y, z)
+    }
+
     pub fn occupied_cells(&self) -> usize {
         self.local_map.meta().occupied_cells
     }
@@ -1311,3 +1316,8 @@ pub use global_worker::{
 };
 use grid_cache::{invalidate_support_cache, pack_local_map_with_overlays};
 pub(crate) use grid_cache::{LocalMapPackSource, SceneGridCache};
+
+#[cfg(test)]
+use global_worker::PlanJobQueue;
+#[cfg(test)]
+mod tests;

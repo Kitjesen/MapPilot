@@ -1453,6 +1453,585 @@ pub fn load_pcd_voxels_from_path(
 mod tests {
     use super::*;
 
+    #[test]
+    fn ascii_pcd_parses_filters_and_voxelizes() {
+        let pcd = b"# comment\n\
+VERSION 0.7\n\
+FIELDS intensity x y z\n\
+SIZE 4 4 4 4\n\
+TYPE F F F F\n\
+COUNT 1 1 1 1\n\
+WIDTH 6\n\
+HEIGHT 1\n\
+POINTS 6\n\
+DATA ascii\n\
+10.0 0.05 0.15 0.01\n\
+11.0 0.12 0.08 -0.02\n\
+12.0 0.19 0.02 0.19\n\
+14.0 0.45 -0.10 1.25\n\
+16.0 nan 0.0 0.0\n\
+18.0 150000.0 0.0 0.0\n";
+        let map = load_pcd_voxels_from_bytes(pcd, 0.20).unwrap();
+        assert_eq!(map.point_count, 4);
+        assert_eq!(
+            map.occupied,
+            vec![
+                SurfaceCell::new(0, 0, -1),
+                SurfaceCell::new(0, 0, 0),
+                SurfaceCell::new(2, -1, 5),
+            ]
+        );
+        assert!((map.bounds.min.x - 0.05).abs() < 1e-6);
+        assert!((map.bounds.max.x - 0.45).abs() < 1e-6);
+        assert!((map.bounds.min.y - (-0.10)).abs() < 1e-6);
+        assert!((map.bounds.max.z - 1.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn binary_pcd_handles_extra_fields_and_pcl_page_padding() {
+        let mut bytes = Vec::from(
+            b"VERSION 0.7\n\
+FIELDS z y x intensity\n\
+SIZE 4 4 4 4\n\
+TYPE F F F F\n\
+COUNT 1 1 1 1\n\
+WIDTH 2\n\
+HEIGHT 1\n\
+POINTS 2\n\
+DATA binary\n"
+                .as_slice(),
+        );
+        for &(z, y, x, intensity) in &[(0.1f32, 0.25f32, -0.05f32, 1.0f32), (2.4, -0.5, 1.05, 2.0)]
+        {
+            bytes.extend_from_slice(&z.to_le_bytes());
+            bytes.extend_from_slice(&y.to_le_bytes());
+            bytes.extend_from_slice(&x.to_le_bytes());
+            bytes.extend_from_slice(&intensity.to_le_bytes());
+        }
+        bytes.extend_from_slice(&[0u8; 37]);
+
+        let map = load_pcd_voxels_from_bytes(&bytes, 0.20).unwrap();
+        assert_eq!(map.point_count, 2);
+        assert_eq!(
+            map.occupied,
+            vec![SurfaceCell::new(-1, 1, 0), SurfaceCell::new(5, -3, 11)]
+        );
+    }
+
+    #[test]
+    fn z_quantization_aligns_flat_floor_stairs_and_multifloor() {
+        let pcd = b"VERSION 0.7\n\
+FIELDS x y z\n\
+SIZE 4 4 4\n\
+TYPE F F F\n\
+COUNT 1 1 1\n\
+DATA ascii\n\
+0.10 0.10 -0.04\n\
+0.10 0.10 0.00\n\
+0.10 0.10 0.04\n\
+0.30 0.10 0.10\n\
+0.50 0.10 0.20\n\
+0.70 0.10 0.40\n\
+0.10 0.10 1.80\n\
+0.10 0.10 3.60\n";
+        let map = load_pcd_voxels_from_bytes(pcd, 0.20).unwrap();
+        assert_eq!(
+            map.occupied,
+            vec![
+                SurfaceCell::new(0, 0, -1),
+                SurfaceCell::new(0, 0, 8),
+                SurfaceCell::new(0, 0, 17),
+                SurfaceCell::new(1, 0, 0),
+                SurfaceCell::new(2, 0, 0),
+                SurfaceCell::new(3, 0, 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn suppresses_sparse_lidar_noise_cap_above_dense_surface_while_keeping_walls() {
+        let mut pcd = String::from(
+            "VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nDATA ascii\n",
+        );
+        for _ in 0..400 {
+            pcd.push_str("0.10 0.10 0.03\n");
+        }
+        pcd.push_str("0.10 0.10 0.11\n0.10 0.10 0.114\n");
+        for _ in 0..500 {
+            pcd.push_str("0.10 0.10 3.60\n");
+        }
+        pcd.push_str("0.10 0.10 3.703\n");
+        for _ in 0..400 {
+            pcd.push_str("0.30 0.10 0.00\n");
+        }
+        pcd.push_str("0.30 0.10 0.12\n0.30 0.10 0.32\n");
+        for _ in 0..400 {
+            pcd.push_str("0.50 0.10 0.00\n");
+        }
+        for _ in 0..25 {
+            pcd.push_str("0.50 0.10 0.14\n");
+        }
+        for _ in 0..4 {
+            pcd.push_str("0.70 0.10 0.00\n");
+        }
+        pcd.push_str("0.70 0.10 0.12\n");
+
+        let map = load_pcd_voxels_from_bytes(pcd.as_bytes(), 0.20).unwrap();
+        assert_eq!(
+            map.occupied,
+            vec![
+                SurfaceCell::new(0, 0, -1),
+                SurfaceCell::new(0, 0, 17),
+                SurfaceCell::new(1, 0, -1),
+                SurfaceCell::new(1, 0, 0),
+                SurfaceCell::new(1, 0, 1),
+                SurfaceCell::new(2, 0, -1),
+                SurfaceCell::new(2, 0, 0),
+                SurfaceCell::new(3, 0, -1),
+                SurfaceCell::new(3, 0, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn binary_compressed_lzf_decodes_literals_and_overlapping_backrefs() {
+        let mut raw = Vec::new();
+        for &v in &[1.0f32, 1.0, 1.0, 2.0, 2.0, 2.0, 0.5, 0.5, 0.5] {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut compressed = Vec::new();
+        for chunk in 0..3 {
+            let base = chunk * 12;
+            compressed.push(3u8);
+            compressed.extend_from_slice(&raw[base..base + 4]);
+            compressed.push(6u8 << 5);
+            compressed.push(3u8);
+        }
+        let mut bytes = Vec::from(
+            b"VERSION 0.7\n\
+FIELDS x y z\n\
+SIZE 4 4 4\n\
+TYPE F F F\n\
+COUNT 1 1 1\n\
+WIDTH 3\n\
+HEIGHT 1\n\
+POINTS 3\n\
+DATA binary_compressed\n"
+                .as_slice(),
+        );
+        bytes.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&compressed);
+
+        let map = load_pcd_voxels_from_bytes(&bytes, 0.20).unwrap();
+        assert_eq!(map.point_count, 3);
+        assert_eq!(map.occupied, vec![SurfaceCell::new(5, 10, 2)]);
+    }
+
+    #[test]
+    fn malformed_pcd_is_rejected() {
+        assert!(load_pcd_voxels_from_bytes(b"DATA binary\n", 0.20).is_err());
+        assert!(load_pcd_voxels_from_bytes(
+            b"FIELDS x y\nSIZE 4 4\nTYPE F F\nPOINTS 0\nDATA ascii\n",
+            0.20
+        )
+        .is_err());
+        assert!(load_pcd_voxels_from_bytes(
+            b"FIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nPOINTS 2\nDATA binary\nshort",
+            0.20
+        )
+        .is_err());
+        assert!(load_pcd_voxels_from_bytes(
+            b"FIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nPOINTS 1\nDATA binary\n123456789012",
+            0.0
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn sharded_parallel_and_utm_fallback_match_scalar() {
+        let n = 120_000usize;
+        let mut pcd = format!(
+            "VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nWIDTH {n}\nHEIGHT 1\nPOINTS {n}\nDATA binary\n"
+        )
+        .into_bytes();
+        let mut scalar = VoxelAccumulator::new(0.20, n);
+        for i in 0..n {
+            let group = i / 6;
+            let x = ((group % 80) as f32) * 0.20 + 0.05;
+            let y = (((group / 80) % 50) as f32) * 0.20 - 5.0;
+            let z = if group % 7 == 0 { 3.60_f32 } else { 0.00_f32 };
+            pcd.extend_from_slice(&x.to_le_bytes());
+            pcd.extend_from_slice(&y.to_le_bytes());
+            pcd.extend_from_slice(&z.to_le_bytes());
+            scalar.push(f64::from(x), f64::from(y), f64::from(z));
+        }
+        let expected = scalar.finish();
+        let got = load_pcd_voxels_from_bytes(&pcd, 0.20).expect("parallel packed binary");
+        assert_eq!(got.point_count, expected.point_count);
+        assert_eq!(got.bounds, expected.bounds);
+        assert_eq!(got.occupied, expected.occupied);
+        assert!(got
+            .occupied_z
+            .iter()
+            .map(|z| z.to_bits())
+            .eq(expected.occupied_z.iter().map(|z| z.to_bits())));
+        assert!(got
+            .occupied_min_z
+            .iter()
+            .map(|z| z.to_bits())
+            .eq(expected.occupied_min_z.iter().map(|z| z.to_bits())));
+
+        // Coordinates exceeding the 21-bit packed limit at 0.001 m fall back cleanly.
+        let tiny_pcd = b"VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nWIDTH 2\nHEIGHT 1\nPOINTS 2\nDATA ascii\n\
+1500.0 0.0 0.0\n\
+-1500.0 0.0 0.0\n";
+        assert!(pack_coord_limit(0.001) < 1500.0);
+        let fallback = load_pcd_voxels_from_bytes(tiny_pcd, 0.001).expect("unpacked fallback");
+        assert_eq!(fallback.point_count, 2);
+        assert_eq!(fallback.occupied.len(), 2);
+    }
+
+    #[test]
+    fn keeps_open_riser_stair_treads_and_drops_speckles() {
+        let mut pts = Vec::new();
+        for step in 1..=5 {
+            let x = step as f64 * 0.20 + 0.05;
+            for k in 0..40 {
+                pts.push((x + (k % 4) as f64 * 0.01, 0.05, 0.0));
+            }
+            for k in 0..3 {
+                pts.push((x + k as f64 * 0.02, 0.05, step as f64 * 0.20));
+            }
+        }
+        // Isolated 2-pt floating speckle above dense floor at (0, 0) -> pruned.
+        for i in 0..30 {
+            pts.push((0.05 + (i % 5) as f64 * 0.01, 0.05, -0.41));
+        }
+        pts.push((0.08, 0.08, -0.01));
+        pts.push((0.09, 0.08, -0.01));
+
+        let mut pcd = format!(
+            "VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nWIDTH {}\nHEIGHT 1\nPOINTS {}\nDATA ascii\n",
+            pts.len(),
+            pts.len()
+        );
+        for &(x, y, z) in &pts {
+            use std::fmt::Write;
+            let _ = writeln!(pcd, "{x:.3} {y:.3} {z:.3}");
+        }
+        let map = load_pcd_voxels_from_bytes(pcd.as_bytes(), 0.20).expect("stair+speckle");
+        for step in 1..=5 {
+            assert!(map.occupied.contains(&SurfaceCell::new(step, 0, step - 1)));
+        }
+        assert!(map.occupied.contains(&SurfaceCell::new(0, 0, -3)));
+        assert!(!map.occupied.contains(&SurfaceCell::new(0, 0, -1)));
+    }
+
+    // Trajectory-swept ghost carving removes robot-body / operator-torso ghosts directly
+    // over a walked path while keeping open-atrium stairs, wall-mounted fire cabinets,
+    // 45-deg low beams/ducts, 0.65 m doorframe lintels, and 0.65 m 4-leg tables 100% intact.
+    #[test]
+    fn corridor_ghost_carve_keeps_structures() {
+        let build = |extra: &[(f64, f64, f64)], traj: &[[f64; 3]]| -> PcdVoxelMap {
+            let mut pts: Vec<LtMapPointXyz> = Vec::new();
+            for ix in 0..60 {
+                for iy in 0..60 {
+                    pts.push(LtMapPointXyz {
+                        x: ix as f32 * 0.10 + 0.05,
+                        y: iy as f32 * 0.10 + 0.05,
+                        z: 0.0,
+                    });
+                }
+            }
+            for &(x, y, z) in extra {
+                pts.push(LtMapPointXyz {
+                    x: x as f32,
+                    y: y as f32,
+                    z: z as f32,
+                });
+            }
+            let mut map = voxelize_points(&pts, 0.10);
+            carve_trajectory_corridor_ghosts(&mut map, 0.10, traj, 0.38);
+            map
+        };
+
+        let straight_traj: Vec<[f64; 3]> =
+            (2..=55).step_by(2).map(|ix| [ix as f64 * 0.10 + 0.05, 3.05, 0.38]).collect();
+
+        // (0) Walked-corridor floating operator torso (0.52..1.55 m) + Zone 1 body hit -> carved.
+        let mut ghost = Vec::new();
+        for ix in 26..32 {
+            for iy in 28..33 {
+                for iz in 0..22 {
+                    ghost.push((
+                        ix as f64 * 0.10 + 0.05,
+                        iy as f64 * 0.10 + 0.05,
+                        0.52 + iz as f64 * 0.05,
+                    ));
+                }
+            }
+        }
+        ghost.push((2.05, 3.05, 0.30)); // Zone 1 robot body ghost
+        let map_ghost = build(&ghost, &straight_traj);
+        assert!(
+            map_ghost.occupied.iter().all(|c| c.z <= 0),
+            "walked-corridor operator torso + Zone 1 ghost must be carved"
+        );
+
+        // (1) Open-atrium 30-deg 1.2 m-wide staircase over 1F floor -> 100% INTACT.
+        let mut atrium_stair = Vec::new();
+        let tan30 = 30.0_f64.to_radians().tan();
+        for ix in 15..=48 {
+            let x = ix as f64 * 0.10 + 0.05;
+            let z = ((ix - 15) as f64 * 0.10) * tan30;
+            for iy in 24..36 {
+                let y = iy as f64 * 0.10 + 0.05;
+                for dz in 0..3 {
+                    atrium_stair.push((x, y, z + dz as f64 * 0.05));
+                }
+            }
+        }
+        let raw_stair = build(&atrium_stair, &[]);
+        let carved_stair = build(&atrium_stair, &straight_traj);
+        assert_eq!(
+            carved_stair.occupied.iter().filter(|c| c.z >= 5).count(),
+            raw_stair.occupied.iter().filter(|c| c.z >= 5).count(),
+            "open-atrium 30-deg 1.2 m staircase must remain 100% intact"
+        );
+
+        // (2) Wall-mounted fire cabinet 0.60 x 0.80 x 0.80 m at z = 0.45..1.25 m -> 100% INTACT.
+        let mut cabinet = Vec::new();
+        for ix in 10..50 {
+            let x = ix as f64 * 0.10 + 0.05;
+            for iz in 1..=48 {
+                cabinet.push((x, 2.05, iz as f64 * 0.05)); // solid wall at y=2.05
+            }
+        }
+        for ix in 26..34 {
+            for iy in 21..27 {
+                for iz in 9..=25 {
+                    cabinet.push((
+                        ix as f64 * 0.10 + 0.05,
+                        iy as f64 * 0.10 + 0.05,
+                        iz as f64 * 0.05,
+                    ));
+                }
+            }
+        }
+        let cab_traj: Vec<[f64; 3]> =
+            (10..=50).step_by(2).map(|ix| [ix as f64 * 0.10 + 0.05, 3.05, 0.38]).collect();
+        let raw_cab = build(&cabinet, &[]);
+        let carved_cab = build(&cabinet, &cab_traj);
+        let cab_count = |m: &PcdVoxelMap| {
+            m.occupied
+                .iter()
+                .filter(|c| (26..34).contains(&c.x) && (21..27).contains(&c.y) && c.z >= 4)
+                .count()
+        };
+        assert_eq!(
+            cab_count(&carved_cab),
+            cab_count(&raw_cab),
+            "wall-mounted fire cabinet 0.60x0.80x0.80 m must remain 100% intact"
+        );
+
+        // (3) 45-deg rotated 3.0 m low beam/duct (0.40 m wide, z = 0.60..1.15 m) -> 100% INTACT.
+        let mut beam = Vec::new();
+        let inv_s2 = std::f64::consts::FRAC_1_SQRT_2;
+        for iu in -15..=15 {
+            for iv in -2..=2 {
+                let u = iu as f64 * 0.10;
+                let v = iv as f64 * 0.10;
+                let x = 3.05 + (u - v) * inv_s2;
+                let y = 3.05 + (u + v) * inv_s2;
+                for iz in 12..=23 {
+                    beam.push((x, y, iz as f64 * 0.05));
+                }
+            }
+        }
+        let raw_beam = build(&beam, &[]);
+        let carved_beam = build(&beam, &straight_traj);
+        assert_eq!(
+            carved_beam.occupied.iter().filter(|c| c.z >= 5).count(),
+            raw_beam.occupied.iter().filter(|c| c.z >= 5).count(),
+            "45-deg rotated 3.0 m low beam/duct must remain 100% intact"
+        );
+
+        // (4a) Wall-attached doorframe + 0.65 m clearance lintel -> 100% INTACT.
+        let mut lintel = Vec::new();
+        for iy in 0..60 {
+            let y = iy as f64 * 0.10 + 0.05;
+            for iz in 2..=48 {
+                let z = iz as f64 * 0.05;
+                if y < 2.4 || y > 3.6 || z >= 0.65 {
+                    lintel.push((3.05, y, z));
+                }
+            }
+        }
+        let map_lintel = build(&lintel, &straight_traj);
+        assert!(
+            map_lintel.occupied.iter().any(|c| c.x == 30 && c.y == 30 && c.z == 6),
+            "wall-attached 0.65 m doorframe lintel must remain intact"
+        );
+
+        // (4b) 0.65 m clearance table with 4 legs touching floor -> 100% INTACT.
+        let mut table = Vec::new();
+        for ix in 24..=35 {
+            for iy in 24..=35 {
+                let x = ix as f64 * 0.10 + 0.05;
+                let y = iy as f64 * 0.10 + 0.05;
+                table.push((x, y, 0.65));
+                table.push((x, y, 0.72));
+            }
+        }
+        for &lx in &[2.45_f64, 3.55] {
+            for &ly in &[2.45_f64, 3.55] {
+                for iz in 1..=13 {
+                    table.push((lx, ly, iz as f64 * 0.05));
+                }
+            }
+        }
+        let map_table = build(&table, &straight_traj);
+        assert!(
+            map_table.occupied.iter().any(|c| c.x == 30 && c.y == 30 && c.z == 6),
+            "0.65 m 4-leg table must remain intact"
+        );
+
+        // (5) Isolated post-DUFO 2-voxel floating ghost speck at +0.70..0.76 m directly over
+        // walked corridor underneath a normal 1.65..2.10 m doorway transom -> speck is carved
+        // cleanly while the overhead transom remains 100% intact.
+        let mut dufo_speck = Vec::new();
+        for k in 0..6 {
+            dufo_speck.push((3.05, 3.05, 0.70 + k as f64 * 0.008));
+            dufo_speck.push((3.05, 3.15, 0.76 + k as f64 * 0.006));
+        }
+        for iz in 16..=21 {
+            dufo_speck.push((3.05, 3.05, iz as f64 * 0.10 + 0.08));
+            dufo_speck.push((3.05, 3.15, iz as f64 * 0.10 + 0.08));
+        }
+        let map_speck = build(&dufo_speck, &straight_traj);
+        let leftover: Vec<SurfaceCell> = map_speck
+            .occupied
+            .iter()
+            .copied()
+            .filter(|c| c.z > 0 && c.z < 16)
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "isolated mid-air post-DUFO ghost speck under doorway transom must be carved, leftover={leftover:?}"
+        );
+        assert!(
+            map_speck.occupied.iter().any(|c| c.x == 30 && c.y == 30 && c.z == 16),
+            "overhead doorway transom above carved speck must remain intact"
+        );
+    }
+
+    // L-shaped corridor with > 4500 m^2 AABB but small occupied 1 m^2 footprint stays at 0.10 m.
+    #[test]
+    fn adaptive_res_uses_occupied_area() {
+        let mut pts = Vec::with_capacity(60_000);
+        // Two 70 m x 3 m perpendicular wings: AABB = 4900 m^2 (> 3500), occupied_m2 ~ 410 m^2.
+        for i in 0..30_000 {
+            let x = (i % 700) as f32 * 0.10 + 0.05;
+            let y = ((i / 700) % 30) as f32 * 0.10 + 0.05;
+            pts.push(LtMapPointXyz { x, y, z: 0.0 });
+        }
+        for i in 0..30_000 {
+            let x = ((i / 700) % 30) as f32 * 0.10 + 0.05;
+            let y = (i % 700) as f32 * 0.10 + 0.05;
+            pts.push(LtMapPointXyz { x, y, z: 0.0 });
+        }
+        if env_voxel_resolution_override().is_none() {
+            assert_eq!(select_adaptive_voxel_resolution(&pts), 0.10);
+        }
+    }
+
+    // Empty or unparseable poses.txt must fall through to trajectory.txt.
+    #[test]
+    fn sibling_traj_falls_through_empty_poses() {
+        let dir = std::env::temp_dir().join(format!(
+            "lingtu_mls_traj_fallback_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pcd = dir.join("map.pcd");
+        std::fs::write(&pcd, b"").unwrap();
+        std::fs::write(dir.join("poses.txt"), b"# empty comment only\n\n").unwrap();
+        std::fs::write(
+            dir.join("trajectory.txt"),
+            b"0.0 1.0 2.0 0.4 0 0 0 1\n1.0 2.0 2.0 0.4 0 0 0 1\n",
+        )
+        .unwrap();
+        let poses = load_sibling_trajectory(&pcd);
+        assert_eq!(poses.len(), 2);
+        assert_eq!(poses[0], [1.0, 2.0, 0.4]);
+        let (tag, sz, _, enabled) = sibling_trajectory_stamp(&pcd);
+        assert!(enabled);
+        assert_eq!(tag, 2);
+        assert!(sz > 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Voxel elevation uses mean_z for floor height while preserving exact min_z/max_z bounds.
+    #[test]
+    fn voxel_mean_z_preserves_bounds() {
+        let pts = vec![
+            LtMapPointXyz { x: 0.05, y: 0.05, z: 0.00 },
+            LtMapPointXyz { x: 0.05, y: 0.05, z: 0.00 },
+            LtMapPointXyz { x: 0.05, y: 0.05, z: 0.00 },
+            LtMapPointXyz { x: 0.05, y: 0.05, z: 0.04 },
+        ];
+        let map = voxelize_points(&pts, 0.10);
+        assert_eq!(map.occupied.len(), 1);
+        assert!((map.occupied_z[0] - 0.01).abs() < 1e-5);
+        assert!((map.occupied_min_z[0] - 0.00).abs() < 1e-5);
+        assert!((map.occupied_max_z[0] - 0.04).abs() < 1e-5);
+    }
+
+    // Crouched/lying poses (sz = 0.05 m) must not carve holes into the z = 0.00 m floor.
+    #[test]
+    fn crouched_pose_preserves_floor() {
+        for res in [0.10_f64, 0.20_f64] {
+            let mut pts: Vec<LtMapPointXyz> = Vec::new();
+            let half = (2.0 / res).round() as i32;
+            for ix in 0..half * 2 {
+                for iy in 0..half * 2 {
+                    pts.push(LtMapPointXyz {
+                        x: (ix as f32 + 0.5) * res as f32,
+                        y: (iy as f32 + 0.5) * res as f32,
+                        z: 0.0,
+                    });
+                }
+            }
+            // Mixed standing (0.38 m) + crouched (0.05 m) trajectory.
+            let mut mixed_traj: Vec<[f64; 3]> = (4..=24)
+                .step_by(2)
+                .map(|i| [i as f64 * 0.10 + 0.05, 2.05, 0.38])
+                .collect();
+            mixed_traj.extend([[2.65, 2.05, 0.05], [2.75, 2.05, 0.05], [2.85, 2.05, 0.05]]);
+
+            let mut mixed_map = voxelize_points(&pts, res);
+            let before = mixed_map.occupied.len();
+            carve_trajectory_corridor_ghosts(&mut mixed_map, res, &mixed_traj, 0.38);
+            assert_eq!(
+                mixed_map.occupied.len(),
+                before,
+                "res={res}: mixed crouched pose must not carve floor voxels"
+            );
+
+            // All-crouched trajectory falling back to support_height_hint_m = 0.38 m.
+            let crouched_only = [[1.85, 2.05, 0.05], [2.05, 2.05, 0.05], [2.25, 2.05, 0.05]];
+            let mut crouched_map = voxelize_points(&pts, res);
+            carve_trajectory_corridor_ghosts(&mut crouched_map, res, &crouched_only, 0.38);
+            assert_eq!(
+                crouched_map.occupied.len(),
+                before,
+                "res={res}: crouched-only trajectory must not carve floor voxels"
+            );
+        }
+    }
+
     // Operator torso whose top grazes an overhead doorway transom by a few voxels is carved
     // along a walked corridor while transom, floor, and grounded doorway jamb stay intact.
     #[test]

@@ -889,4 +889,90 @@ mod tests {
         let curb_i = snap.traversability.index(curb_c.0, curb_c.1);
         assert_eq!(snap.traversability.data[curb_i], 100.0, "30 cm curb must stay blocked");
     }
+
+
+    // Standby navd (empty map_id) keeps live snapshots even when mapd advertises a saved active_map.
+    #[test]
+    fn dynamic_exp_identity_prefers_nav_state() {
+        let saved = ("map_1219_1432".to_owned(), 42);
+        let empty = (String::new(), 0);
+        assert_eq!(
+            resolve_dynamic_exp_identity(Some(&empty), Some(&saved)),
+            (true, String::new(), 0)
+        );
+        assert_eq!(
+            resolve_dynamic_exp_identity(Some(&saved), Some(&saved)),
+            (false, "map_1219_1432".to_owned(), 42)
+        );
+        // Nav map_id with zero epoch resolves epoch from matching mapd state.
+        let nav_no_epoch = ("map_1219_1432".to_owned(), 0);
+        assert_eq!(
+            resolve_dynamic_exp_identity(Some(&nav_no_epoch), Some(&saved)),
+            (false, "map_1219_1432".to_owned(), 42)
+        );
+        // Standalone fallback without navd still follows mapd active_map.
+        assert_eq!(
+            resolve_dynamic_exp_identity(None, Some(&saved)),
+            (false, "map_1219_1432".to_owned(), 42)
+        );
+        assert_eq!(
+            resolve_dynamic_exp_identity(None, None),
+            (true, String::new(), 0)
+        );
+    }
+
+    #[test]
+    fn parse_support_height() {
+        let cfg = parse_args(&["--support-height-m".into(), "0.42".into()])
+            .unwrap()
+            .unwrap();
+        assert!((cfg.support_height_m - 0.42).abs() < 1e-9);
+        let fallback = parse_args(&["--support-height-m".into(), "-0.5".into()])
+            .unwrap()
+            .unwrap();
+        assert!((fallback.support_height_m - 0.39).abs() < 1e-9);
+    }
+
+    #[test]
+    fn parse_raycast_threads_clamps() {
+        let def = parse_args(&[]).unwrap().unwrap();
+        assert_eq!(def.raycast_threads, 1);
+        let lo = parse_args(&["--raycast-threads".into(), "0".into()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(lo.raycast_threads, 1);
+        let two = parse_args(&["--raycast-threads".into(), "2".into()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(two.raycast_threads, 2);
+        let hi = parse_args(&["--raycast-threads".into(), "16".into()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(hi.raycast_threads, 2);
+    }
+
+    // Non-explore modes (teleop, teleop_avoid, static-map nav) stay idle unless UI
+    // subscribes to /nav/traversability or exploration activates.
+    #[test]
+    fn idle_gate_skips_non_explore_modes() {
+        let auto = Some(enums::NavigationControlMode::AUTONOMY);
+        let teleop = Some(enums::NavigationControlMode::TELEOP);
+        let teleop_avoid = Some(enums::NavigationControlMode::TELEOP_AVOID);
+
+        // Teleop / teleop_avoid / static-map nav idle when only navd/explore keep exp subs open.
+        assert!(!should_process_cloud(true, teleop, false, false, false, false, true, false));
+        assert!(!should_process_cloud(true, teleop_avoid, false, false, false, false, true, false));
+        assert!(!should_process_cloud(true, auto, true, false, false, false, true, false));
+
+        // Initial warmup, explicit UI /nav/traversability, explore mode, mapless autonomy,
+        // dedicated LINGTU_EXPLORE_ROUTE, and standalone (no navd) all process immediately.
+        assert!(should_process_cloud(true, teleop_avoid, false, false, false, false, true, true));
+        assert!(should_process_cloud(true, teleop_avoid, false, false, true, false, false, false));
+        assert!(should_process_cloud(true, auto, true, true, false, false, true, false));
+        assert!(should_process_cloud(true, auto, false, false, false, false, true, false));
+        assert!(should_process_cloud(false, auto, true, false, false, false, true, false));
+        assert!(should_process_cloud(true, None, false, false, false, false, true, false));
+        // Zero subscribers always stay idle.
+        assert!(!should_process_cloud(true, None, false, true, false, false, false, true));
+    }
 }

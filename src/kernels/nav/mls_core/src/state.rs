@@ -367,6 +367,24 @@ impl PlannerState {
         Self::from_pcd_bytes_with_metric(bytes, resolution, surface_config, graph_config, 0.0, 0.0)
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_pcd_bytes_with_step_limit(
+        bytes: &[u8],
+        resolution: f64,
+        surface_config: SurfaceConfig,
+        graph_config: GraphConfig,
+        metric_step_limit_m: f32,
+    ) -> Result<Self, PcdError> {
+        Self::from_pcd_bytes_with_metric(
+            bytes,
+            resolution,
+            surface_config,
+            graph_config,
+            metric_step_limit_m,
+            0.0,
+        )
+    }
+
     pub(crate) fn from_pcd_bytes_with_metric(
         bytes: &[u8],
         resolution: f64,
@@ -1532,4 +1550,288 @@ fn replace_region_cells(
         has_add_or_z_change,
         removed,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Clearing grazing lower wall voxels that leave clearance blocked skips full graph rebuild.
+    #[test]
+    fn clear_skips_inert_rebuild() {
+        let mut occupied = Vec::new();
+        for x in 0..=10 {
+            for y in 0..=6 {
+                occupied.push(SurfaceCell::new(x, y, 0));
+                if x == 5 {
+                    for z in 1..=8 {
+                        occupied.push(SurfaceCell::new(x, y, z));
+                    }
+                }
+            }
+        }
+        let mut state = PlannerState::new(
+            occupied,
+            Vec::new(),
+            SurfaceConfig {
+                clearance_cells: 4,
+                closing_passes: 0,
+                closing_radius_cells: 0.0,
+            },
+            GraphConfig {
+                node_spacing_cells: 2,
+                max_link_cells: 2,
+                wall_clearance_cells: 1,
+                max_step_cells: 1,
+                horizontal_hop_cells: 1,
+                ..GraphConfig::default()
+            },
+        );
+
+        // Grazing bottom 2 voxels (z=1..=2) of an 8-cell wall leaves z=3..=8 blocking clearance.
+        let (cleared, rep) = state
+            .clear_observed_columns(&[(5, 3, 0, 1, 2)])
+            .expect("grazing clear");
+        assert_eq!(cleared, 2);
+        let rep = rep.expect("report returned");
+        assert!(!rep.graph_rebuilt_globally, "inert clear must skip global rebuild");
+        assert!(!rep.route_replan_required);
+
+        // Removing an irrelevant interior wall voxel (z=4) via update_region also skips rebuild.
+        let rep2 = state
+            .update_region(RegionBounds::new(5, 5, 3, 3, 4, 4), &[], &[])
+            .expect("interior wall clear");
+        assert!(!rep2.graph_rebuilt_globally);
+        assert!(!rep2.route_replan_required);
+
+        // Removing the whole wall column (z=1..=8) uncovers floor & clears wall -> rebuilds.
+        let rep3 = state
+            .update_region(RegionBounds::new(5, 5, 3, 3, 1, 8), &[], &[])
+            .expect("full column clear");
+        assert!(rep3.graph_rebuilt_globally);
+        assert!(rep3.route_replan_required);
+    }
+
+    // Live ClearObserved rebuilds must preserve persisted trajectory-prior blind landings,
+    // and Laplacian smoothing must attenuate small floor spikes while preserving 0.16 m stairs.
+    #[test]
+    fn live_clear_retains_traj_prior_and_smooths_spikes() {
+        let res = 0.10_f64;
+        let mut occupied = Vec::new();
+        let mut occ_z = Vec::new();
+        // Anchor floors A (x=0..=15) and B (x=40..=55) at z=1.0 m, plus a 0.05 m spike at (5,5)
+        // and a removable pillar at (8,5) up to z=1.8 m.
+        for cx in (0..=15).chain(40..=55) {
+            for cy in 0..=12 {
+                let z = if cx == 5 && cy == 5 { 1.05_f32 } else { 1.0_f32 };
+                let cz = (f64::from(z) / res - 0.5).floor() as i32;
+                occupied.push(SurfaceCell::new(cx, cy, cz));
+                occ_z.push(z);
+                if cx == 8 && cy == 5 {
+                    for iz in 1..=8 {
+                        let pz = 1.0_f32 + iz as f32 * 0.10;
+                        let pcz = (f64::from(pz) / res - 0.5).floor() as i32;
+                        occupied.push(SurfaceCell::new(cx, cy, pcz));
+                        occ_z.push(pz);
+                    }
+                }
+            }
+        }
+        let mut pairs: Vec<(SurfaceCell, f32)> = occupied.into_iter().zip(occ_z).collect();
+        pairs.sort_unstable_by_key(|&(c, _)| c);
+        let occupied: Vec<SurfaceCell> = pairs.iter().map(|&(c, _)| c).collect();
+        let occ_z: Vec<f32> = pairs.iter().map(|&(_, z)| z).collect();
+        let vmap = pcd::PcdVoxelMap {
+            occupied,
+            occupied_z: occ_z.clone(),
+            occupied_min_z: occ_z.clone(),
+            occupied_max_z: occ_z,
+            bounds: MetricBounds {
+                min: crate::LtMlsPoint { x: 0.0, y: 0.0, z: 0.0 },
+                max: crate::LtMlsPoint { x: 5.6, y: 1.3, z: 2.0 },
+            },
+            point_count: 100,
+        };
+        let traj: Vec<[f64; 3]> = (0..=11)
+            .map(|k| [0.5 + k as f64 * 0.45, 0.65, 1.35])
+            .collect();
+        let mut state = PlannerState::from_voxel_map_with_metric_and_traj(
+            vmap,
+            res,
+            SurfaceConfig {
+                clearance_cells: 8,
+                closing_passes: 2,
+                closing_radius_cells: 2.0,
+            },
+            GraphConfig {
+                node_spacing_cells: 4,
+                max_link_cells: 3,
+                wall_clearance_cells: 2,
+                max_step_cells: 3,
+                ..GraphConfig::default()
+            },
+            0.265,
+            0.74,
+            2.0,
+            &traj,
+            0.35,
+        );
+        assert!(
+            state.artifact.surface.inferred.iter().any(|c| c.x == 27 && c.y == 6),
+            "initial build must bridge blind landing from trajectory"
+        );
+        let qs = state.query_surface.get().unwrap();
+        let spike_cz = (f64::from(1.05_f32) / res - 0.5).floor() as i32;
+        let spike_z = qs
+            .surface_z_for_cell(SurfaceCell::new(5, 5, spike_cz))
+            .unwrap();
+        assert!(
+            spike_z < 1.03,
+            "Laplacian smoothing should attenuate +0.05 m spike, got {spike_z}"
+        );
+        // Clear the pillar at (8, 5): triggers full rebuild via update_region_with_z.
+        let (cleared, rep) = state
+            .clear_observed_columns(&[(8, 5, 9, 10, 18)])
+            .expect("clear pillar");
+        assert!(cleared >= 5);
+        assert!(rep.expect("rebuilt").graph_rebuilt_globally);
+        assert!(
+            state.artifact.surface.inferred.iter().any(|c| c.x == 27 && c.y == 6),
+            "live ClearObserved rebuild must retain trajectory-prior blind landing"
+        );
+    }
+
+    // Flat-topped movable box beside 40 cm clutter and a taller adjacent wall must clear.
+    #[test]
+    fn clear_box_near_clutter() {
+        let mut occupied = Vec::new();
+        for x in 0..=8 {
+            for y in 0..=8 {
+                occupied.push(SurfaceCell::new(x, y, 0));
+            }
+        }
+        // Movable box at (4, 4), z = 1..=2.
+        for z in 1..=2 {
+            occupied.push(SurfaceCell::new(4, 4, z));
+        }
+        // Noisy clutter 2 cells (40 cm) away at dz = -1 and dz = +1.
+        occupied.push(SurfaceCell::new(2, 4, 1));
+        for z in 1..=3 {
+            occupied.push(SurfaceCell::new(6, 4, z));
+        }
+        // Taller adjacent wall/cabinet at dy = +1, dz = +1 (no lower step down).
+        for z in 1..=3 {
+            occupied.push(SurfaceCell::new(4, 5, z));
+        }
+        let mut state = PlannerState::new(
+            occupied,
+            Vec::new(),
+            SurfaceConfig {
+                clearance_cells: 4,
+                closing_passes: 0,
+                closing_radius_cells: 0.0,
+            },
+            GraphConfig {
+                node_spacing_cells: 1,
+                max_link_cells: 2,
+                wall_clearance_cells: 1,
+                max_step_cells: 1,
+                horizontal_hop_cells: 1,
+                ..GraphConfig::default()
+            },
+        );
+        let (cleared, rep) = state
+            .clear_observed_columns(&[(4, 4, 0, 1, 5)])
+            .expect("clear movable box");
+        assert_eq!(cleared, 2, "movable box must clear despite 40 cm clutter and adjacent wall");
+        assert!(rep.is_some());
+    }
+
+    // 0.10 m map with real `local_map` clear band (`clear_min_z = ground_z + 0.22..0.30 m`)
+    // and a metric-passable 0.78 m lintel (`hi.z - oz == clearance_cells = 8`) must clear
+    // the obstacle and trigger a graph rebuild instead of breaking on the first voxel or
+    // skipping the rebuild via integer clearance.
+    #[test]
+    fn clear_010m_local_band_and_lintel() {
+        let res = 0.10_f64;
+        let mut occupied = Vec::new();
+        let mut occ_z = Vec::new();
+        let mut occ_min_z = Vec::new();
+        let mut occ_max_z = Vec::new();
+        let mut push_vox = |cx: i32, cy: i32, cz: i32, z: f32, z_lo: f32, z_hi: f32| {
+            occupied.push(SurfaceCell::new(cx, cy, cz));
+            occ_z.push(z);
+            occ_min_z.push(z_lo);
+            occ_max_z.push(z_hi);
+        };
+        for cx in 0..=10 {
+            for cy in 0..=6 {
+                // Floor at z = 0.00 m -> cz = -1.
+                push_vox(cx, cy, -1, 0.0, 0.0, 0.0);
+                // Doorway obstacle at x = 5: solid cz = 0..=6 under a 0.90 m lintel at cz = 8
+                // (`min_z = 0.88 m`, so above surviving `cz = 0` (`max_z = 0.12 m`), metric
+                // headroom is `0.76 m >= 0.74 m` while integer `8 - 0 == 8 == clearance_cells`).
+                if cx == 5 {
+                    for cz in 0..=6 {
+                        let z = (cz as f32 + 1.0) * 0.10;
+                        push_vox(cx, cy, cz, z, z - 0.02, z + 0.02);
+                    }
+                    push_vox(cx, cy, 8, 0.90, 0.88, 0.92);
+                }
+            }
+        }
+        let mut idx: Vec<usize> = (0..occupied.len()).collect();
+        idx.sort_unstable_by_key(|&k| occupied[k]);
+        let vmap = pcd::PcdVoxelMap {
+            occupied: idx.iter().map(|&k| occupied[k]).collect(),
+            occupied_z: idx.iter().map(|&k| occ_z[k]).collect(),
+            occupied_min_z: idx.iter().map(|&k| occ_min_z[k]).collect(),
+            occupied_max_z: idx.iter().map(|&k| occ_max_z[k]).collect(),
+            bounds: MetricBounds {
+                min: crate::LtMlsPoint { x: 0.0, y: 0.0, z: -0.1 },
+                max: crate::LtMlsPoint { x: 1.1, y: 0.7, z: 0.9 },
+            },
+            point_count: occupied.len(),
+        };
+        let mut state = PlannerState::from_voxel_map_with_metric_and_traj(
+            vmap,
+            res,
+            SurfaceConfig {
+                clearance_cells: 8,
+                closing_passes: 0,
+                closing_radius_cells: 0.0,
+            },
+            GraphConfig {
+                node_spacing_cells: 2,
+                max_link_cells: 3,
+                wall_clearance_cells: 1,
+                max_step_cells: 3,
+                ..GraphConfig::default()
+            },
+            0.265,
+            0.74,
+            1.0,
+            &[],
+            0.39,
+        );
+        // Simulate `local_map.rs` band starting at `clear_min_z = +0.22 m` (cz = +1) for y=1..=5,
+        // and `floor_z = i32::MIN` (NaN floor) with horizontal rays starting at +0.30 m (cz = +2)
+        // on y=3.
+        let cols = vec![
+            (5, 1, -1, 0.0_f32, 1, 6),
+            (5, 2, -1, 0.0_f32, 1, 6),
+            (5, 3, i32::MIN, f32::NAN, 2, 6),
+            (5, 4, -1, 0.0_f32, 1, 6),
+            (5, 5, -1, 0.0_f32, 1, 6),
+        ];
+        let (cleared, rep) = state
+            .clear_observed_columns_with_z(&cols)
+            .expect("clear 0.10m door under lintel");
+        assert_eq!(cleared, 29, "4*6 + 5 voxels must clear across 0.10 m local_map band");
+        let rep = rep.expect("report returned");
+        assert!(
+            rep.graph_rebuilt_globally,
+            "metric-passable 0.76 m lintel must trigger rebuild after door clears"
+        );
+    }
 }

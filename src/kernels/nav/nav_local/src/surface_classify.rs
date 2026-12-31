@@ -2533,6 +2533,50 @@ mod tests {
         }
     }
 
+    #[test]
+    fn blocks_high_curb_and_overhang() {
+        let (sx, sy, sz, res) = (60usize, 30usize, 30usize, 0.05);
+        let aabb_min = [-1.0, -0.75, -0.10];
+        let bytes = (sx * sy * sz + 7) / 8;
+        let mut meas = vec![0u8; bytes];
+        let kf = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+
+        for ix in 0..sx {
+            for iy in 0..sy {
+                mark_voxel(&mut meas, sx, sy, ix, iy, 2); // z = 0.025
+            }
+        }
+        // 0.30 m curb starting at x = 1.0 (ix = 40), rising 6 cells (iz = 2..=8).
+        let curb_ix = ((1.0 - aabb_min[0]) / res) as usize;
+        for iy in 5..25 {
+            for iz in 2..=8 {
+                mark_voxel(&mut meas, sx, sy, curb_ix, iy, iz);
+            }
+        }
+        // Overhead lintel 0.35 m above floor at x = -0.45 (ix = 11, iz = 9).
+        let ov_ix = ((-0.45 - aabb_min[0]) / res) as usize;
+        let ov_iy = 15usize;
+        mark_voxel(&mut meas, sx, sy, ov_ix, ov_iy, 9);
+
+        let mut clf = LocalSurfaceClassifier::default();
+        clf.classify(
+            sx,
+            sy,
+            sz,
+            res,
+            aabb_min,
+            &meas,
+            &kf,
+            [0.0, 0.0, 0.46],
+            LocalSurfaceConfig::default(),
+            &mut sup,
+            &mut obs,
+        );
+        assert!(has_voxel(&obs, sx, sy, curb_ix, 15, 8), "30 cm curb must be obstacle");
+        assert!(has_voxel(&obs, sx, sy, ov_ix, ov_iy, 9), "low overhang must be obstacle");
+    }
 
     #[test]
     fn preserves_multi_level_decks() {
@@ -2643,4 +2687,1992 @@ mod tests {
         );
     }
 
+    #[test]
+    fn clears_noisy_24x28_stairs_blocks_box() {
+        let (sx, sy, sz, res) = (100usize, 70usize, 60usize, 0.05);
+        let aabb_min = [-1.0, -1.75, -0.50];
+        let bytes = (sx * sy * sz + 7) / 8;
+        let mut meas = vec![0u8; bytes];
+        let kf = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+
+        for ix in 6..92 {
+            let x = aabb_min[0] + (ix as f64 + 0.5) * res;
+            let z_top = if x < 0.80 {
+                0.0
+            } else {
+                (((x - 0.80) / 0.28).floor() + 1.0) * 0.24
+            };
+            let z_lo = ((z_top - 0.12 - aabb_min[2]) / res).floor().clamp(0.0, (sz - 1) as f64) as usize;
+            let z_hi = ((z_top + 0.06 - aabb_min[2]) / res).floor().clamp(0.0, (sz - 1) as f64) as usize;
+            let stair_rel = x - 0.80;
+            let step_idx = if stair_rel >= 0.0 {
+                (stair_rel / 0.28).floor() as isize
+            } else {
+                -1
+            };
+            let near_riser = (-0.06..=0.06).contains(&(stair_rel - (step_idx.max(0) as f64) * 0.28));
+            for iy in 6..64 {
+                for iz in z_lo..=z_hi {
+                    mark_voxel(&mut meas, sx, sy, ix, iy, iz);
+                }
+                // Fill noisy 8-cell riser connecting previous lower tread into this tread.
+                if near_riser && step_idx >= 0 {
+                    let prev_top = (step_idx as f64) * 0.24;
+                    let r_lo = ((prev_top - 0.12 - aabb_min[2]) / res)
+                        .floor()
+                        .clamp(0.0, (sz - 1) as f64) as usize;
+                    for iz in r_lo..=z_hi {
+                        mark_voxel(&mut meas, sx, sy, ix, iy, iz);
+                    }
+                }
+            }
+        }
+        // Stray subsurface noise 7 cells beneath Step 1 top without known_free separating them.
+        let s1_ix = ((0.95 - aabb_min[0]) / res) as usize;
+        let sub_iz = ((-0.05 - aabb_min[2]) / res) as usize;
+        let flank_iy = ((0.80 - aabb_min[1]) / res) as usize;
+        mark_voxel(&mut meas, sx, sy, s1_ix, flank_iy, sub_iz);
+
+        // 0.50 m tall box on Step 2 (z = 0.48..0.98) blocking the stair centerline.
+        let bx0 = ((1.08 - aabb_min[0]) / res).round() as usize;
+        let bx1 = ((1.36 - aabb_min[0]) / res).round() as usize;
+        let by0 = ((-0.30 - aabb_min[1]) / res).round() as usize;
+        let by1 = ((0.30 - aabb_min[1]) / res).round() as usize;
+        let bz0 = ((0.48 - aabb_min[2]) / res).round() as usize;
+        let bz1 = ((0.98 - aabb_min[2]) / res).round() as usize;
+        for ix in bx0..=bx1 {
+            for iy in by0..=by1 {
+                for iz in bz0..=bz1 {
+                    if ix == bx0 || ix == bx1 || iy == by0 || iy == by1 || iz == bz1 {
+                        mark_voxel(&mut meas, sx, sy, ix, iy, iz);
+                    }
+                }
+            }
+        }
+
+        let mut clf = LocalSurfaceClassifier::default();
+        clf.classify(
+            sx,
+            sy,
+            sz,
+            res,
+            aabb_min,
+            &meas,
+            &kf,
+            [0.0, 0.0, 0.437],
+            LocalSurfaceConfig::default(),
+            &mut sup,
+            &mut obs,
+        );
+
+        let s3_ix = ((1.50 - aabb_min[0]) / res) as usize;
+        let s3_top_iz = ((0.72 + 0.06 - aabb_min[2]) / res).floor() as usize;
+        assert!(
+            has_voxel(&sup, sx, sy, s3_ix, flank_iy, s3_top_iz)
+                || has_voxel(&sup, sx, sy, s3_ix, flank_iy, s3_top_iz - 1),
+            "flanking noisy 24x28 stair tread up to Step 3 must remain in support_out"
+        );
+        for ix in 6..92 {
+            let x = aabb_min[0] + (ix as f64 + 0.5) * res;
+            let z_top = if x < 0.80 {
+                0.0
+            } else {
+                (((x - 0.80) / 0.28).floor() + 1.0) * 0.24
+            };
+            let z_hi = ((z_top + 0.06 - aabb_min[2]) / res)
+                .floor()
+                .clamp(0.0, (sz - 1) as f64) as usize;
+            // Tread top and thin slab thickness (<= 0.15 m) produce zero false obstacles.
+            for iz in z_hi.saturating_sub(3)..=z_hi {
+                assert!(
+                    !has_voxel(&obs, sx, sy, ix, flank_iy, iz),
+                    "flanking noisy 24x28 stair tread must produce zero obstacle voxels (hit ix={ix} iz={iz})"
+                );
+            }
+        }
+        // Subsurface return 0.35 m below Step 1 (identical geometry to a stair soffit) stays in obs.
+        assert!(
+            has_voxel(&obs, sx, sy, s1_ix, flank_iy, sub_iz),
+            "subsurface/soffit voxel 0.35 m below stair tread must remain solid in obs"
+        );
+        let box_cy = (by0 + by1) / 2;
+        assert!(
+            has_voxel(&obs, sx, sy, (bx0 + bx1) / 2, box_cy, bz1)
+                && !has_voxel(&sup, sx, sy, (bx0 + bx1) / 2, box_cy, bz1),
+            "box top on Step 2 must be obstacle and excluded from support"
+        );
+        assert!(
+            has_voxel(&obs, sx, sy, bx0, box_cy, bz0 + 4),
+            "box front wall on Step 2 must remain FORBIDDEN_OBSTACLE"
+        );
+    }
+
+    #[test]
+    fn bridges_occluded_downhill_tread() {
+        let (sx, sy, sz, res) = (80usize, 40usize, 50usize, 0.05_f64);
+        let aabb_min: [f64; 3] = [-1.0, -1.0, -0.20];
+        let bytes = (sx * sy * sz + 7) / 8;
+        let mut meas = vec![0u8; bytes];
+        let mut kf = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+
+        // 24x28 stair treads with a 2-cell riser shadow behind Step 4 (x in [1.54, 1.64)).
+        // Place robot >0.65 m past the lip so Pass 2's underbody disc does not mask Pass 3 bridging.
+        let s3_iz = ((0.72 - aabb_min[2]) / res).round() as usize;
+        let s4_iz = ((0.96 - aabb_min[2]) / res).round() as usize;
+        for ix in 20..76 {
+            let x = aabb_min[0] + (ix as f64 + 0.5) * res;
+            let (step_iz, keep) = if x < 1.36 {
+                (((0.48 - aabb_min[2]) / res).round() as usize, true)
+            } else if x < 1.64 {
+                (s3_iz, x < 1.54)
+            } else {
+                (s4_iz, true)
+            };
+            if !keep {
+                continue;
+            }
+            for iy in 6..34 {
+                mark_voxel(&mut meas, sx, sy, ix, iy, step_iz);
+            }
+        }
+
+        let mut clf = LocalSurfaceClassifier::default();
+        let cfg = LocalSurfaceConfig::default();
+        clf.classify(
+            sx,
+            sy,
+            sz,
+            res,
+            aabb_min,
+            &meas,
+            &kf,
+            [2.35, 0.0, 0.96 + cfg.support_height_m],
+            cfg,
+            &mut sup,
+            &mut obs,
+        );
+
+        let cy = ((-aabb_min[1]) / res) as usize;
+        let s3_ix = ((1.45 - aabb_min[0]) / res) as usize;
+        let gap_ix = ((1.57 - aabb_min[0]) / res) as usize;
+        assert!(
+            has_voxel(&sup, sx, sy, s3_ix, cy, s3_iz),
+            "2-cell shadowed lower tread behind climbing robot must stay in support"
+        );
+        assert!(
+            has_voxel(&sup, sx, sy, gap_ix, cy, s3_iz) && !has_voxel(&sup, sx, sy, gap_ix, cy, s4_iz),
+            "shadowed downhill gap must fill at lower tread height, not upper lip"
+        );
+        let s3_lo = ((1.36 - aabb_min[0]) / res) as usize;
+        let s3_hi = ((1.64 - aabb_min[0]) / res) as usize;
+        for ix in s3_lo..s3_hi {
+            for iz in 0..sz {
+                assert!(
+                    !has_voxel(&obs, sx, sy, ix, cy, iz),
+                    "shadowed lower stair tread must produce zero obstacle voxels (ix={ix} iz={iz})"
+                );
+            }
+        }
+
+        // Confirmed known_free strictly below the lower tread (real cliff/overhang void)
+        // blocks downhill bridging, whereas open air above s3_iz in front of the riser does not.
+        let kf_ix = ((1.61 - aabb_min[0]) / res) as usize;
+        for iy in 6..34 {
+            mark_voxel(&mut kf, sx, sy, kf_ix, iy, s3_iz - 1);
+            mark_voxel(&mut kf, sx, sy, kf_ix, iy, s3_iz - 2);
+        }
+        clf.classify(
+            sx,
+            sy,
+            sz,
+            res,
+            aabb_min,
+            &meas,
+            &kf,
+            [2.35, 0.0, 0.96 + cfg.support_height_m],
+            cfg,
+            &mut sup,
+            &mut obs,
+        );
+        assert!(
+            !has_voxel(&sup, sx, sy, s3_ix, cy, s3_iz),
+            "confirmed air below lip must prevent downhill bridging"
+        );
+    }
+
+    // Live descending-stair LiDAR rays cross open air above the lip grazing line `z1 - m`
+    // while observing the lower tread; that air must not block downhill stair bridging.
+    #[test]
+    fn bridges_descending_stair_with_live_lidar_rays() {
+        let (sx, sy, sz, res) = (80usize, 40usize, 50usize, 0.05_f64);
+        let aabb_min: [f64; 3] = [-1.0, -1.0, -0.20];
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut meas = vec![0u8; bytes];
+        let mut kf = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+
+        let s3_iz = ((0.76 - aabb_min[2]) / res).round() as usize;
+        let s4_iz = ((0.96 - aabb_min[2]) / res).round() as usize;
+        for ix in 20..76 {
+            let x = aabb_min[0] + (ix as f64 + 0.5) * res;
+            let (step_iz, keep) = if x < 1.54 {
+                (s3_iz, true)
+            } else if x < 1.69 {
+                (s3_iz, false)
+            } else {
+                (s4_iz, true)
+            };
+            if !keep {
+                continue;
+            }
+            for iy in 6..34 {
+                mark_voxel(&mut meas, sx, sy, ix, iy, step_iz);
+            }
+        }
+        // Mark known_free along steep descending nose-LiDAR rays (> 45 deg down) above s3_iz.
+        let lip_ix = ((1.69 - aabb_min[0]) / res).ceil() as usize;
+        for iy in 6..34 {
+            mark_voxel(&mut kf, sx, sy, lip_ix - 1, iy, s4_iz - 1);
+            mark_voxel(&mut kf, sx, sy, lip_ix - 1, iy, s4_iz - 2);
+            mark_voxel(&mut kf, sx, sy, lip_ix - 2, iy, s4_iz - 1);
+            mark_voxel(&mut kf, sx, sy, lip_ix - 2, iy, s4_iz - 2);
+            mark_voxel(&mut kf, sx, sy, lip_ix - 2, iy, s4_iz - 3);
+            mark_voxel(&mut kf, sx, sy, lip_ix - 3, iy, s4_iz - 2);
+            mark_voxel(&mut kf, sx, sy, lip_ix - 3, iy, s4_iz - 3);
+        }
+
+        let mut clf = LocalSurfaceClassifier::default();
+        let cfg = LocalSurfaceConfig::default();
+        assert!(clf.classify(
+            sx, sy, sz, res, aabb_min, &meas, &kf, [2.40, 0.0, 0.96 + cfg.support_height_m], cfg, &mut sup, &mut obs,
+        ));
+        let cy = ((-aabb_min[1]) / res) as usize;
+        let s3_ix = ((1.45 - aabb_min[0]) / res) as usize;
+        assert!(
+            has_voxel(&sup, sx, sy, s3_ix, cy, s3_iz),
+            "descending stair tread observed through live LiDAR air must reach support"
+        );
+        assert!(
+            !has_voxel(&obs, sx, sy, s3_ix, cy, s3_iz),
+            "descending stair tread must not be dumped into obstacle_bits"
+        );
+    }
+
+    // Sparse flat LiDAR rings (0.25 m apart at 5 cm voxels) stay connected as floor support
+    // instead of becoming obstacle voxels, while confirmed known_free underneath still blocks.
+    #[test]
+    fn bridges_sparse_floor_rings() {
+        let (sx, sy, sz, res) = (80usize, 40usize, 24usize, 0.05_f64);
+        let aabb_min = [-0.5, -1.0, -0.30];
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut meas = vec![0u8; bytes];
+        let mut kf = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+        let fz = ((0.0 - aabb_min[2]) / res).round() as usize;
+
+        for ix in (0..sx).step_by(5) {
+            for iy in (2..sy - 2).step_by(5) {
+                mark_voxel(&mut meas, sx, sy, ix, iy, fz);
+            }
+        }
+        let mut clf = LocalSurfaceClassifier::default();
+        let cfg = LocalSurfaceConfig::default();
+        assert!(clf.classify(
+            sx, sy, sz, res, aabb_min, &meas, &kf, [0.0, 0.0, cfg.support_height_m], cfg, &mut sup, &mut obs,
+        ));
+        let far_ix = 50usize; // x = 2.0 m, well outside the 0.65 m underbody seed disc
+        let cy = 22usize;
+        assert!(has_voxel(&sup, sx, sy, far_ix, cy, fz), "sparse 0.25 m floor ring must reach support");
+        assert!(obs.iter().all(|&b| b == 0), "sparse flat floor must emit zero obstacle voxels");
+
+        // Confirmed known_free trench below floor level stops flat ring bridging across the trench.
+        for iy in 0..sy {
+            for iz in (fz - 4)..=(fz - 2) {
+                mark_voxel(&mut kf, sx, sy, 32, iy, iz);
+            }
+        }
+        assert!(clf.classify(
+            sx, sy, sz, res, aabb_min, &meas, &kf, [0.0, 0.0, cfg.support_height_m], cfg, &mut sup, &mut obs,
+        ));
+        assert!(
+            !has_voxel(&sup, sx, sy, far_ix, cy, fz),
+            "known_free trench below floor must stop flat bridging"
+        );
+    }
+
+    // Open-underside floating stairs and thin elevated decks over previously scanned lower-floor
+    // known_free must bridge 1-cell riser/ring shadows without turning upper treads into obstacles,
+    // while plane-piercing stairwell openings on the elevated deck remain blocked.
+    #[test]
+    fn floating_stair_and_deck_over_air() {
+        let (sx, sy, sz, res) = (80usize, 40usize, 50usize, 0.05_f64);
+        let aabb_min = [-0.5, -1.0, -0.10];
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut meas = vec![0u8; bytes];
+        let mut kf = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+
+        let z_ix = |z: f64| ((z - aabb_min[2]) / res).round() as usize;
+        let f1_iz = z_ix(0.0);
+        let s4_iz = z_ix(0.45);
+        let s5_iz = z_ix(0.56);
+        // Scanned Floor 1 + open room air beneath floating Steps 4 and 5.
+        for ix in 10..70 {
+            for iy in 6..34 {
+                mark_voxel(&mut meas, sx, sy, ix, iy, f1_iz);
+                for iz in (f1_iz + 1)..s4_iz {
+                    mark_voxel(&mut kf, sx, sy, ix, iy, iz);
+                }
+            }
+        }
+        // Floating Step 4 (ix 12..=36) and Step 5 (ix 38..=56) with 1-cell riser shadow at ix=37,
+        // placed >0.65 m ahead of robot_pos (ix=18.5) so Pass 2's disc does not mask Pass 3.
+        for iy in 8..32 {
+            for ix in 12..=36 {
+                mark_voxel(&mut meas, sx, sy, ix, iy, s4_iz);
+            }
+            for ix in 38..=56 {
+                mark_voxel(&mut meas, sx, sy, ix, iy, s5_iz);
+            }
+        }
+        // Horizontal Floor 1 rays underneath Step 5's soffit fill `[s4_iz, s5_iz - 1]` in the
+        // riser shadow column ix=37 without piercing Step 5's solid tread `s5_iz`.
+        for iy in 8..32 {
+            for iz in s4_iz..s5_iz {
+                mark_voxel(&mut kf, sx, sy, 37, iy, iz);
+            }
+        }
+        let mut clf = LocalSurfaceClassifier::default();
+        let cfg = LocalSurfaceConfig::default();
+        let robot_pos = [aabb_min[0] + 18.5 * res, 0.0, 0.45 + cfg.support_height_m];
+        assert!(clf.classify(
+            sx, sy, sz, res, aabb_min, &meas, &kf, robot_pos, cfg, &mut sup, &mut obs,
+        ));
+        let cy = 20usize;
+        assert!(
+            has_voxel(&sup, sx, sy, 42, cy, s5_iz),
+            "floating Step 5 over scanned Floor 1 under-soffit air must bridge into support"
+        );
+        assert!(
+            !has_voxel(&obs, sx, sy, 42, cy, s5_iz),
+            "floating Step 5 must not be dumped into obstacle_bits"
+        );
+
+        // Air at z2 (s5_iz) in riser gap column ix=37 (any ray hitting Step 5's riser passes
+        // through it) must NOT kill uphill bridging from Step 4 -> Step 5.
+        for iy in 8..32 {
+            mark_voxel(&mut kf, sx, sy, 37, iy, s5_iz);
+        }
+        assert!(clf.classify(
+            sx, sy, sz, res, aabb_min, &meas, &kf, robot_pos, cfg, &mut sup, &mut obs,
+        ));
+        assert!(
+            has_voxel(&sup, sx, sy, 42, cy, s5_iz),
+            "uphill riser air at z2 must NOT veto Step 4 -> Step 5 bridging"
+        );
+
+        // Plane-piercing stairwell opening through the FLAT elevated deck (dz=0 at ix=46)
+        // must still stay strictly blocked!
+        for iy in 8..32 {
+            let lin = (s5_iz * sy + iy) * sx + 46;
+            meas[lin >> 3] &= !(1u8 << (lin & 7));
+            mark_voxel(&mut kf, sx, sy, 46, iy, s5_iz);
+        }
+        assert!(clf.classify(
+            sx, sy, sz, res, aabb_min, &meas, &kf, robot_pos, cfg, &mut sup, &mut obs,
+        ));
+        assert!(
+            !has_voxel(&sup, sx, sy, 50, cy, s5_iz),
+            "plane-piercing opening in flat elevated deck must stay blocked"
+        );
+    }
+
+    // Stair treads flanked by side-wall rims at tread height stay walkable support, while
+    // occluded uphill treads tolerate riser-height voxels and single-cell grazing air.
+    #[test]
+    fn keeps_walled_treads_and_uphill_riser_noise() {
+        let (sx, sy, sz, res) = (100usize, 50usize, 50usize, 0.05_f64);
+        let aabb_min = [-1.0, -1.25, 0.0];
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut meas = vec![0u8; bytes];
+        let mut kf = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+
+        for ix in 6..92 {
+            let x = aabb_min[0] + (ix as f64 + 0.5) * res;
+            let z_top = if x < 0.80 {
+                0.0
+            } else {
+                (((x - 0.80) / 0.28).floor() + 1.0) * 0.20
+            };
+            let iz_top = (z_top / res).round().clamp(0.0, (sz - 1) as f64) as usize;
+            let step_idx = if x >= 0.80 { ((x - 0.80) / 0.28).floor() as usize } else { 0 };
+            let shadowed = x >= 0.80 && ((x - 0.80) % 0.28) < 0.06;
+            for iy in 14..36 {
+                if !shadowed {
+                    mark_voxel(&mut meas, sx, sy, ix, iy, iz_top);
+                }
+            }
+            // Side cheek-wall rims at iy=13 and iy=36 flush with each tread's height.
+            if x >= 0.80 && step_idx <= 4 {
+                for iz in 0..=iz_top {
+                    mark_voxel(&mut meas, sx, sy, ix, 13, iz);
+                    mark_voxel(&mut meas, sx, sy, ix, 36, iz);
+                }
+            }
+        }
+        // Tall riser-face column (wall_rim, not a candidate) plus single-cell grazing known_free
+        // at z1-1 before Step 3 (x=1.36) forces Pass 3 bridging past gap_ix.
+        let gap_ix = ((1.36 - aabb_min[0]) / res).floor() as usize;
+        let s2_iz = (0.40_f64 / res).round() as usize;
+        for iy in 14..36 {
+            for iz in 0..=(s2_iz + 2) {
+                mark_voxel(&mut meas, sx, sy, gap_ix, iy, iz);
+            }
+            mark_voxel(&mut kf, sx, sy, gap_ix, iy, s2_iz - 1);
+        }
+
+        let mut clf = LocalSurfaceClassifier::default();
+        let cfg = LocalSurfaceConfig::default();
+        assert!(clf.classify(
+            sx, sy, sz, res, aabb_min, &meas, &kf, [0.0, 0.0, cfg.support_height_m], cfg, &mut sup, &mut obs,
+        ));
+        let s2_ix = ((1.20 - aabb_min[0]) / res) as usize;
+        let s4_ix = ((1.80 - aabb_min[0]) / res) as usize;
+        let s4_iz = (0.80_f64 / res).round() as usize;
+        assert!(
+            has_voxel(&sup, sx, sy, s2_ix, 14, s2_iz) && !has_voxel(&obs, sx, sy, s2_ix, 14, s2_iz),
+            "tread cell right next to flush side wall rim must stay walkable"
+        );
+        assert!(
+            has_voxel(&obs, sx, sy, s2_ix, 13, s2_iz) && !has_voxel(&sup, sx, sy, s2_ix, 13, s2_iz),
+            "side wall rim itself must remain obstacle"
+        );
+        assert!(
+            has_voxel(&sup, sx, sy, s4_ix, 25, s4_iz),
+            "uphill tread behind riser voxel and z1-1 grazing ray must stay connected"
+        );
+        assert!(
+            !has_voxel(&obs, sx, sy, gap_ix, 25, s2_iz + 1)
+                && !has_voxel(&obs, sx, sy, gap_ix, 25, s2_iz + 2),
+            "bridged stair riser voxels must not be dumped into obstacle_bits"
+        );
+
+        // Real overhang above z2 blocks bridging across the gap column.
+        for iy in 14..36 {
+            mark_voxel(&mut meas, sx, sy, gap_ix, iy, s2_iz + 8);
+        }
+        assert!(clf.classify(
+            sx, sy, sz, res, aabb_min, &meas, &kf, [0.0, 0.0, cfg.support_height_m], cfg, &mut sup, &mut obs,
+        ));
+        assert!(
+            !has_voxel(&sup, sx, sy, s4_ix, 25, s4_iz),
+            "genuine overhang above z2 must still block uphill bridging"
+        );
+    }
+
+    // Production 8 cm voxels with 15 cm risers (quantizing to dz=1..2) and solid riser faces
+    // must keep the entire staircase walkable with zero false obstacles.
+    #[test]
+    fn clears_15cm_stairs_at_8cm_voxels() {
+        let (sx, sy, sz, res) = (80usize, 36usize, 40usize, 0.08_f64);
+        let aabb_min = [-1.0, -1.44, -0.24];
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut meas = vec![0u8; bytes];
+        let kf = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+
+        for ix in 4..74 {
+            let x = aabb_min[0] + (ix as f64 + 0.5) * res;
+            let (z_prev, z_top) = if x < 0.80 {
+                (0.0, 0.0)
+            } else {
+                let s = ((x - 0.80) / 0.28).floor();
+                (s * 0.15, (s + 1.0) * 0.15)
+            };
+            let iz_top = ((z_top - aabb_min[2]) / res).floor().clamp(0.0, (sz - 1) as f64) as usize;
+            let iz_prev = ((z_prev - aabb_min[2]) / res).floor().clamp(0.0, (sz - 1) as f64) as usize;
+            let on_riser = x >= 0.80 && ((x - 0.80) % 0.28) < 0.08;
+            // Narrow 0.88 m stairwell (11 cells) with side walls at iy=12 and iy=24.
+            for iy in 13..24 {
+                mark_voxel(&mut meas, sx, sy, ix, iy, iz_top);
+                if on_riser {
+                    for iz in iz_prev..=iz_top {
+                        mark_voxel(&mut meas, sx, sy, ix, iy, iz);
+                    }
+                }
+            }
+            for iz in iz_top..=(iz_top + 12).min(sz - 1) {
+                mark_voxel(&mut meas, sx, sy, ix, 12, iz);
+                mark_voxel(&mut meas, sx, sy, ix, 24, iz);
+            }
+        }
+
+        let mut clf = LocalSurfaceClassifier::default();
+        let cfg = LocalSurfaceConfig::default();
+        assert!(clf.classify(
+            sx,
+            sy,
+            sz,
+            res,
+            aabb_min,
+            &meas,
+            &kf,
+            [0.0, 0.0, cfg.support_height_m],
+            cfg,
+            &mut sup,
+            &mut obs,
+        ));
+        let s5_ix = ((2.20 - aabb_min[0]) / res) as usize;
+        let cy = 18usize;
+        let s5_iz = ((0.90 - aabb_min[2]) / res).floor() as usize;
+        assert!(
+            has_voxel(&sup, sx, sy, s5_ix, cy, s5_iz)
+                || has_voxel(&sup, sx, sy, s5_ix, cy, s5_iz.saturating_sub(1)),
+            "15 cm stairs at 8 cm voxels must stay connected in support_out"
+        );
+        for ix in 6..58 {
+            for iz in 0..sz {
+                assert!(
+                    !has_voxel(&obs, sx, sy, ix, cy, iz),
+                    "clean 15 cm stairs at 8 cm voxels emitted false obstacle at ix={ix} iz={iz}"
+                );
+            }
+        }
+    }
+
+    // TGS-Planner Eq. 11-12 prior-route protection keeps occluded/drifted 8 cm mapped stairs
+    // in support_out while preserving a 22 cm box standing on Step 2 as a hard obstacle.
+    #[test]
+    fn prior_route_protects_stairs_keeps_box() {
+        let (sx, sy, sz, res) = (80usize, 36usize, 40usize, 0.08_f64);
+        let aabb_min = [-1.0, -1.44, -0.24];
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut meas = vec![0u8; bytes];
+        let kf = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+        let cfg = LocalSurfaceConfig::default();
+
+        // Simulate +0.08 m vertical drift plus a 0.24 m occluded riser shadow before Step 3
+        // (bridged purely by 3D geometric BFS without a route-corridor hack).
+        let z_drift = 0.08_f64;
+        for ix in 4..68 {
+            let x = aabb_min[0] + (ix as f64 + 0.5) * res;
+            if (1.36..1.60).contains(&x) {
+                continue;
+            }
+            let z_top = if x < 0.80 {
+                z_drift
+            } else {
+                (((x - 0.80) / 0.28).floor() + 1.0) * 0.16 + z_drift
+            };
+            let iz_top = ((z_top - aabb_min[2]) / res).floor().clamp(0.0, (sz - 1) as f64) as usize;
+            for iy in 10..26 {
+                mark_voxel(&mut meas, sx, sy, ix, iy, iz_top);
+            }
+        }
+        // 40 cm obstacle box (> max_step_height_m) sitting on Step 5 (x=2.36..2.60, y=-0.16..0.16).
+        let bx0 = ((2.36 - aabb_min[0]) / res) as usize;
+        let bx1 = ((2.60 - aabb_min[0]) / res) as usize;
+        let s5_z = 6.0 * 0.16 + z_drift;
+        let box_iz0 = ((s5_z - aabb_min[2]) / res).floor() as usize;
+        let box_iz1 = ((s5_z + 0.40 - aabb_min[2]) / res).floor() as usize;
+        for ix in bx0..=bx1 {
+            for iy in 16..=20 {
+                for iz in box_iz0..=box_iz1 {
+                    mark_voxel(&mut meas, sx, sy, ix, iy, iz);
+                }
+            }
+        }
+
+        let mut route = vec![[0.0, 0.0, cfg.support_height_m], [0.80, 0.0, cfg.support_height_m]];
+        for s in 1..=10 {
+            route.push([0.80 + (s as f64 - 0.5) * 0.28, 0.0, s as f64 * 0.16 + cfg.support_height_m]);
+        }
+
+        let mut clf = LocalSurfaceClassifier::default();
+        assert!(clf.classify_with_prior_z(
+            sx,
+            sy,
+            sz,
+            res,
+            aabb_min,
+            &meas,
+            &kf,
+            [0.0, 0.0, z_drift + cfg.support_height_m],
+            cfg,
+            Some(&route),
+            |_, _, _| None,
+            &mut sup,
+            &mut obs,
+        ));
+
+        // Disconnected Step 5 flank is rescued into support_out (zero obstacle voxels).
+        let flank_iy = 13usize;
+        assert!(
+            has_voxel(&sup, sx, sy, bx0, flank_iy, box_iz0)
+                && !has_voxel(&obs, sx, sy, bx0, flank_iy, box_iz0),
+            "prior-route stair corridor must rescue clean occluded stairs into support"
+        );
+        // Box standing on Step 5 centerline stays a hard obstacle.
+        assert!(
+            has_voxel(&obs, sx, sy, bx0, 18, box_iz1),
+            "real box sitting above stair tread must stay in obstacle_out"
+        );
+    }
+
+    // Bug 5: on multi-floor routes where an upper-floor flat walkway passes directly over an
+    // active lower stair flight (and columns carry multi-level support), protect_stair_route_corridor
+    // must align bz across the full support list and protect the lower flight without shadowing.
+    #[test]
+    fn prior_route_stacked_floors() {
+        let (sx, sy, sz, res) = (80usize, 36usize, 48usize, 0.08_f64);
+        let aabb_min = [-1.0, -1.44, -0.24];
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut meas = vec![0u8; bytes];
+        let mut kf = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+        let cfg = LocalSurfaceConfig::default();
+
+        let z_drift = 0.08_f64;
+        let f2_z = 2.24_f64 + z_drift;
+        let f2_iz = ((f2_z - aabb_min[2]) / res).floor() as usize;
+        for ix in 4..68 {
+            let x = aabb_min[0] + (ix as f64 + 0.5) * res;
+            // Occluded riser shadow bridged cleanly by 3D geometric BFS beneath upper slab.
+            if !(1.36..1.60).contains(&x) {
+                let z_top = if x < 0.80 {
+                    z_drift
+                } else {
+                    (((x - 0.80) / 0.28).floor() + 1.0) * 0.16 + z_drift
+                };
+                let iz_top =
+                    ((z_top - aabb_min[2]) / res).floor().clamp(0.0, (sz - 1) as f64) as usize;
+                for iy in 10..26 {
+                    mark_voxel(&mut meas, sx, sy, ix, iy, iz_top);
+                }
+            }
+            // Upper-floor flat slab directly overhead inside local Z window, separated by room air.
+            for iy in 10..26 {
+                mark_voxel(&mut meas, sx, sy, ix, iy, f2_iz);
+                mark_voxel(&mut kf, sx, sy, ix, iy, f2_iz - 2);
+            }
+        }
+        // 40 cm obstacle box (> max_step_height_m) sitting on Step 5 centerline.
+        let bx0 = ((2.36 - aabb_min[0]) / res) as usize;
+        let bx1 = ((2.60 - aabb_min[0]) / res) as usize;
+        let s5_z = 6.0 * 0.16 + z_drift;
+        let box_iz0 = ((s5_z - aabb_min[2]) / res).floor() as usize;
+        let box_iz1 = ((s5_z + 0.40 - aabb_min[2]) / res).floor() as usize;
+        for ix in bx0..=bx1 {
+            for iy in 16..=20 {
+                for iz in box_iz0..=box_iz1 {
+                    mark_voxel(&mut meas, sx, sy, ix, iy, iz);
+                }
+            }
+        }
+
+        // Route climbs Floor 1 stairs, turns around, and returns along a flat Floor 2 walkway
+        // directly above the exact same XY (y = 0.0).
+        let mut route = vec![[0.0, 0.0, cfg.support_height_m], [0.80, 0.0, cfg.support_height_m]];
+        for s in 1..=14 {
+            route.push([
+                0.80 + (s as f64 - 0.5) * 0.28,
+                0.0,
+                s as f64 * 0.16 + cfg.support_height_m,
+            ]);
+        }
+        for k in 0..=10 {
+            let x = 3.60 - (k as f64) * 0.35;
+            route.push([x, 0.0, 2.24 + cfg.support_height_m]);
+        }
+
+        let mut clf = LocalSurfaceClassifier::default();
+        assert!(clf.classify_with_prior_z(
+            sx,
+            sy,
+            sz,
+            res,
+            aabb_min,
+            &meas,
+            &kf,
+            [0.0, 0.0, z_drift + cfg.support_height_m],
+            cfg,
+            Some(&route),
+            |_, _, _| None,
+            &mut sup,
+            &mut obs,
+        ));
+
+        assert!(
+            has_voxel(&sup, sx, sy, bx0, 13, box_iz0) && !has_voxel(&obs, sx, sy, bx0, 13, box_iz0),
+            "upper-floor flat walkway must not shadow lower stair flight protection"
+        );
+        assert!(
+            has_voxel(&obs, sx, sy, bx0, 18, box_iz1),
+            "box on lower stair tread must remain obstacle on multi-floor route"
+        );
+    }
+
+    // Configured max_occluded_bridge_m strictly bounds stair shadow bridging (0 disables it).
+    #[test]
+    fn honors_max_occluded_bridge_m() {
+        let (sx, sy, sz, res) = (80usize, 30usize, 40usize, 0.05_f64);
+        let aabb_min = [-1.0, -0.75, 0.0];
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut meas = vec![0u8; bytes];
+        let kf = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+
+        // Floor up to ix=36 (x=0.825), 4-cell shadow (0.25 m center-to-center span), step at ix>=41.
+        for iy in 6..24 {
+            for ix in 6..=36 {
+                mark_voxel(&mut meas, sx, sy, ix, iy, 0);
+            }
+            for ix in 41..66 {
+                mark_voxel(&mut meas, sx, sy, ix, iy, 4);
+            }
+        }
+        let mut clf = LocalSurfaceClassifier::default();
+        let robot = [0.0, 0.0, 0.39];
+        for (bridge_m, expect_bridged) in [(0.0, false), (0.15, false), (0.30, true)] {
+            let cfg = LocalSurfaceConfig {
+                max_occluded_bridge_m: bridge_m,
+                ..LocalSurfaceConfig::default()
+            };
+            assert!(clf.classify(sx, sy, sz, res, aabb_min, &meas, &kf, robot, cfg, &mut sup, &mut obs));
+            assert_eq!(
+                has_voxel(&sup, sx, sy, 45, 15, 4),
+                expect_bridged,
+                "bridge_m={bridge_m} expected bridged={expect_bridged}"
+            );
+        }
+    }
+
+    // Default config bridges sparse 0.48 m outdoor ground gaps and 0.50 m stair shadows
+    // while keeping known_free trenches blocked.
+    #[test]
+    fn bridges_outdoor_sparse_ground() {
+        let (sx, sy, sz, res) = (80usize, 30usize, 32usize, 0.08_f64);
+        let aabb_min = [-1.0, -1.20, -0.32];
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut meas = vec![0u8; bytes];
+        let mut kf = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+        let fz = ((0.0 - aabb_min[2]) / res).round() as usize;
+
+        // Sparse 6-cell (0.48 m) flat floor rings plus a 7-cell (0.56 m) occluded stair step.
+        for iy in 6..24 {
+            for ix in (6..=36).step_by(6) {
+                mark_voxel(&mut meas, sx, sy, ix, iy, fz);
+            }
+            for ix in 43..56 {
+                mark_voxel(&mut meas, sx, sy, ix, iy, fz + 2);
+            }
+        }
+        let mut clf = LocalSurfaceClassifier::default();
+        let cfg = LocalSurfaceConfig::default();
+        assert!(clf.classify(
+            sx, sy, sz, res, aabb_min, &meas, &kf, [0.0, 0.0, cfg.support_height_m], cfg, &mut sup, &mut obs,
+        ));
+        assert!(has_voxel(&sup, sx, sy, 36, 15, fz), "0.48 m sparse outdoor ground must bridge");
+        assert!(has_voxel(&sup, sx, sy, 45, 15, fz + 2), "0.56 m occluded stair shadow must bridge");
+
+        // Confirmed known_free trench below floor blocks flat outdoor bridging.
+        for iy in 0..sy {
+            for iz in (fz - 3)..=(fz - 2) {
+                mark_voxel(&mut kf, sx, sy, 33, iy, iz);
+            }
+        }
+        assert!(clf.classify(
+            sx, sy, sz, res, aabb_min, &meas, &kf, [0.0, 0.0, cfg.support_height_m], cfg, &mut sup, &mut obs,
+        ));
+        assert!(!has_voxel(&sup, sx, sy, 36, 15, fz), "known_free trench must reject outdoor bridge");
+    }
+
+    // Long flat outdoor route skips stair corridor arc-length construction in O(1) work.
+    #[test]
+    fn flat_route_skips_corridor() {
+        let (sx, sy, sz, res) = (40usize, 40usize, 24usize, 0.08_f64);
+        let aabb_min = [-1.6, -1.6, -0.32];
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut meas = vec![0u8; bytes];
+        let kf = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+        let fz = ((0.0 - aabb_min[2]) / res).round() as usize;
+        for iy in 8..32 {
+            for ix in 8..32 {
+                mark_voxel(&mut meas, sx, sy, ix, iy, fz);
+            }
+        }
+        let route: Vec<[f64; 3]> = (0..1000).map(|i| [i as f64 * 0.25, 0.0, 0.39]).collect();
+        let mut clf = LocalSurfaceClassifier::default();
+        let cfg = LocalSurfaceConfig::default();
+        assert!(clf.classify_with_prior_z(
+            sx, sy, sz, res, aabb_min, &meas, &kf, [0.0, 0.0, cfg.support_height_m], cfg,
+            Some(&route), |_, _, _| None, &mut sup, &mut obs,
+        ));
+        assert!(has_voxel(&sup, sx, sy, 20, 20, fz), "flat floor must stay support with prior route");
+        assert!(obs.iter().all(|&b| b == 0), "clean flat floor must emit zero obstacle voxels");
+    }
+
+    // Multi-floor indoor lobby (8 cm voxels, 5 cm floor noise, overhead 2nd floor, handrail
+    // trim at +0.64 m, and an isolated 6-face known-free mid-air speckle) must keep floor and
+    // stair treads as support with zero full-body collision, while walls, curbs, connected low
+    // overhangs, and unobserved lintels remain obstacles.
+    #[test]
+    fn indoor_lobby_trim_and_speckle() {
+        use lingtu_nav_geom::scan_grid::{
+            BodyProfile3d, LtScanGridConfig, ScanBitmaps, ScanGrid,
+        };
+
+        let (sx, sy, sz, res) = (64usize, 48usize, 48usize, 0.08_f64);
+        let aabb_min = [-2.56, -1.92, -0.80];
+        let aabb_max = [
+            aabb_min[0] + sx as f64 * res,
+            aabb_min[1] + sy as f64 * res,
+            aabb_min[2] + sz as f64 * res,
+        ];
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut meas = vec![0u8; bytes];
+        let mut kf = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+
+        // Lobby floor at z ~ -0.40 m (iz = 5, with +-5 cm jitter -> iz 5..6) and 2nd floor at +2.0 m.
+        let fz = 5usize;
+        let ceil_z = 35usize;
+        for iy in 4..44 {
+            for ix in 4..44 {
+                let jitter = usize::from((ix + iy) % 5 == 0);
+                mark_voxel(&mut meas, sx, sy, ix, iy, fz + jitter);
+                if jitter == 1 {
+                    mark_voxel(&mut meas, sx, sy, ix, iy, fz);
+                }
+                mark_voxel(&mut meas, sx, sy, ix, iy, ceil_z);
+                for kz in (fz + 2)..(fz + 14) {
+                    mark_voxel(&mut kf, sx, sy, ix, iy, kz);
+                }
+            }
+        }
+        // Overhead handrail/trim at +0.64 m (iz = fz + 8) across lobby side; floor below must stay support.
+        for ix in 16..34 {
+            mark_voxel(&mut meas, sx, sy, ix, 26, fz + 8);
+            mark_voxel(&mut meas, sx, sy, ix, 27, fz + 8);
+        }
+        // Stairwell ascending in +X for ix >= 44 with side handrail at +0.64 m above each tread.
+        for step in 0..4 {
+            let step_z = fz + (step + 1) * 2;
+            let x0 = 44 + step * 4;
+            for ix in x0..(x0 + 4).min(sx - 2) {
+                for iy in 18..30 {
+                    mark_voxel(&mut meas, sx, sy, ix, iy, step_z);
+                }
+                mark_voxel(&mut meas, sx, sy, ix, 18, step_z + 8);
+                mark_voxel(&mut meas, sx, sy, ix, 29, step_z + 8);
+            }
+        }
+        // Isolated 6-face known-free mid-air dust speckle at +0.48 m (iz = fz + 6) right over robot.
+        let (rx_i, ry_i) = (32usize, 24usize);
+        let speckle_z = fz + 6;
+        mark_voxel(&mut meas, sx, sy, rx_i, ry_i, speckle_z);
+        // Solid wall at ix = 8, 40 cm vertical box at (20..23, 14..17), and connected low beam at +0.48 m.
+        for iy in 6..42 {
+            for iz in fz..(fz + 20) {
+                mark_voxel(&mut meas, sx, sy, 8, iy, iz);
+            }
+        }
+        for iy in 14..18 {
+            for ix in 20..24 {
+                for iz in fz..=(fz + 5) {
+                    mark_voxel(&mut meas, sx, sy, ix, iy, iz);
+                }
+            }
+        }
+        for ix in 10..15 {
+            mark_voxel(&mut meas, sx, sy, ix, 24, fz + 6);
+            mark_voxel(&mut meas, sx, sy, ix, 25, fz + 6);
+        }
+        // Single-voxel lintel at same height (+0.48 m) in unknown space (kf=0) must stay obstacle.
+        let (lx, ly, lz) = (36usize, 12usize, fz + 6);
+        for dz in -1_isize..=1 {
+            for dy in -1_isize..=1 {
+                for dx in -1_isize..=1 {
+                    let lin = (((lz as isize + dz) as usize) * sy + (ly as isize + dy) as usize) * sx
+                        + (lx as isize + dx) as usize;
+                    kf[lin >> 3] &= !(1u8 << (lin & 7));
+                }
+            }
+        }
+        mark_voxel(&mut meas, sx, sy, lx, ly, lz);
+
+        let floor_z = aabb_min[2] + (fz as f64 + 0.5) * res;
+        let cfg = LocalSurfaceConfig {
+            support_height_m: 0.35,
+            headroom_m: 0.65,
+            max_step_height_m: 0.25,
+            min_tread_depth_m: 0.20,
+            max_climb_pitch_rad: 0.75,
+            max_occluded_bridge_m: 0.56,
+        };
+        let robot_pos = [
+            aabb_min[0] + (rx_i as f64 + 0.5) * res,
+            aabb_min[1] + (ry_i as f64 + 0.5) * res,
+            floor_z + cfg.support_height_m,
+        ];
+        let mut clf = LocalSurfaceClassifier::default();
+        assert!(clf.classify(
+            sx, sy, sz, res, aabb_min, &meas, &kf, robot_pos, cfg, &mut sup, &mut obs,
+        ));
+
+        // Floor under overhead trim (both jittered and flat cells), floor under speckle,
+        // and stair treads under handrail stay support without leaking floor voxels into obs.
+        assert!(has_voxel(&sup, sx, sy, 24, 26, fz + 1), "jittered lobby floor under +0.64 m trim must be support");
+        assert!(has_voxel(&sup, sx, sy, 25, 26, fz), "flat lobby floor under +0.64 m trim must be support");
+        assert!(
+            !has_voxel(&obs, sx, sy, 24, 26, fz)
+                && !has_voxel(&obs, sx, sy, 24, 26, fz + 1)
+                && !has_voxel(&obs, sx, sy, 25, 26, fz),
+            "lobby floor under +0.64 m trim must not leak into obs"
+        );
+        assert!(has_voxel(&sup, sx, sy, rx_i, ry_i, fz), "floor under dust speckle must be support");
+        assert!(!has_voxel(&obs, sx, sy, rx_i, ry_i, speckle_z), "isolated 6-face kf dust speckle must be ignored");
+        assert!(has_voxel(&sup, sx, sy, 46, 18, fz + 2), "stair tread under side handrail must be support");
+        assert!(has_voxel(&sup, sx, sy, 50, 29, fz + 4), "upper stair tread under handrail must be support");
+
+        // Real overhead trim, 2nd floor, wall, 40 cm box, connected low beam, and kf=0 lintel stay obs.
+        assert!(has_voxel(&obs, sx, sy, 24, 26, fz + 8), "overhead trim voxel itself must stay obs");
+        assert!(has_voxel(&obs, sx, sy, rx_i, ry_i, ceil_z), "2nd floor slab must stay obs");
+        assert!(has_voxel(&obs, sx, sy, 8, 24, fz + 4), "lobby wall must stay obs");
+        assert!(has_voxel(&obs, sx, sy, 22, 16, fz + 5), "40 cm vertical box top must stay obs");
+        assert!(has_voxel(&obs, sx, sy, 12, 24, fz + 6), "connected low overhang beam must stay obs");
+        assert!(has_voxel(&obs, sx, sy, lx, ly, lz), "lintel in unknown space (kf=0) must stay obs");
+
+        // Full-body 3D occupancy must be clear at robot start pose and hit when entering low beam.
+        let bp = BodyProfile3d {
+            support_height_m: cfg.support_height_m,
+            upper_half_length_m: 0.38,
+            upper_half_width_m: 0.18,
+            upper_clearance_below_m: 0.10,
+            upper_clearance_above_m: 0.24,
+            lower_half_length_m: 0.38,
+            lower_half_width_m: 0.16,
+            wheel_ground_margin_m: 0.06,
+            wheelbase_half_m: 0.25,
+            track_half_m: 0.14,
+            max_step_height_m: 0.25,
+            max_climb_pitch_rad: 0.75,
+        };
+        let gcfg = LtScanGridConfig {
+            valid: 1, check_obstacle: 1, collision_valid: 1, allow_boundary_departure: 1,
+            configured_resolution: res, cylinder_offset: 0.19, cylinder_radius: 0.25,
+            clearance_below: 0.10, clearance_above: 0.24, heading_align_threshold_rad: 0.90,
+            max_departure_yaw_rate_rad_s: 1.0, heading_sweep_padding: 0.0, robot_yaw: 0.0,
+            robot_pos, prediction_age_s: 0.0, prediction_horizon_s: 0.0,
+            size_x: sx as i32, size_y: sy as i32, size_z: sz as i32, resolution: res,
+            aabb_min, aabb_max, grid_from_planning_translation: [0.0; 3],
+            grid_from_planning_yaw: 0.0, grid_from_planning_cos: 1.0, grid_from_planning_sin: 0.0,
+            inflated_bits: std::ptr::null(), inflated_bytes: 0,
+            measured_bits: std::ptr::null(), measured_bytes: 0,
+            body_headings: std::ptr::null(), body_headings_count: 0,
+            no_go_boxes: std::ptr::null(), no_go_count: 0,
+            predictions: std::ptr::null(), prediction_count: 0,
+        };
+        let inf = vec![0u8; bytes];
+        let grid = ScanGrid::from_parts(&gcfg, Vec::new(), Vec::new()).with_body_profile(bp);
+        let view = grid
+            .view(ScanBitmaps { inflated: &inf, measured: &meas })
+            .with_surface_layers(&sup, &obs, &kf);
+        assert_eq!(
+            view.full_body_occupancy_3d(robot_pos, 0.0, 0.0, 0.0),
+            0,
+            "lobby start pose must not false-collide on noisy floor or isolated dust speckle"
+        );
+        let under_beam = [
+            aabb_min[0] + (12.0 + 0.5) * res,
+            aabb_min[1] + (24.0 + 0.5) * res,
+            floor_z + cfg.support_height_m,
+        ];
+        assert_eq!(
+            view.full_body_occupancy_3d(under_beam, 0.0, 0.0, 0.0),
+            1,
+            "connected low overhang beam must still trigger upper-body collision"
+        );
+    }
+
+    // Solid outdoor ground with grazing known_free rays below floor must close small enclosed
+    // pinholes (1x1, 2x2, 1x3 ring slits) while keeping 3x3 pits, full-width trenches, cliffs,
+    // and pierced floating-deck openings open.
+    #[test]
+    fn sparse_ground_pinhole_vs_pit() {
+        let (sx, sy, sz, res) = (64usize, 48usize, 32usize, 0.08_f64);
+        let aabb_min = [-2.56, -1.92, -1.28];
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let fz = 16usize;
+        let floor_z = aabb_min[2] + (fz as f64 + 0.5) * res;
+        let cfg = LocalSurfaceConfig::default();
+        let robot_pos = [0.0, 0.0, floor_z + cfg.support_height_m];
+
+        let mut meas = vec![0u8; bytes];
+        let mut kf = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+        let clear_voxel = |buf: &mut [u8], ix: usize, iy: usize, iz: usize| {
+            let lin = (iz * sy + iy) * sx + ix;
+            buf[lin >> 3] &= !(1u8 << (lin & 7));
+        };
+
+        // Solid outdoor road spanning x in 6..54, y in 6..42 (cliff at x >= 54).
+        for iy in 6..42 {
+            for ix in 6..54 {
+                mark_voxel(&mut meas, sx, sy, ix, iy, fz);
+            }
+        }
+        // 1. Enclosed 2x2 pinhole at (20..22, 20..22) with grazing sub-ground known_free.
+        for iy in 20..22 {
+            for ix in 20..22 {
+                clear_voxel(&mut meas, ix, iy, fz);
+                for iz in (fz - 4)..=(fz - 1) {
+                    mark_voxel(&mut kf, sx, sy, ix, iy, iz);
+                }
+            }
+        }
+        // 2. Enclosed 1x3 horizontal ring slit at (36..39, 24) with grazing sub-ground kf.
+        for ix in 36..39 {
+            clear_voxel(&mut meas, ix, 24, fz);
+            for iz in (fz - 4)..=(fz - 1) {
+                mark_voxel(&mut kf, sx, sy, ix, 24, iz);
+            }
+        }
+        // 3. Real 3x3 pit at (20..23, 30..33) with known_free below.
+        for iy in 30..33 {
+            for ix in 20..23 {
+                clear_voxel(&mut meas, ix, iy, fz);
+                for iz in (fz - 4)..=fz {
+                    mark_voxel(&mut kf, sx, sy, ix, iy, iz);
+                }
+            }
+        }
+        // 4. Full-width 1-cell trench at ix = 12 with known_free below.
+        for iy in 6..42 {
+            clear_voxel(&mut meas, 12, iy, fz);
+            for iz in (fz - 4)..=(fz - 1) {
+                mark_voxel(&mut kf, sx, sy, 12, iy, iz);
+            }
+        }
+        // 5. Real cliff beyond x = 54 with known_free below.
+        for iy in 6..42 {
+            for ix in 54..58 {
+                for iz in (fz - 5)..=fz {
+                    mark_voxel(&mut kf, sx, sy, ix, iy, iz);
+                }
+            }
+        }
+
+        let mut clf = LocalSurfaceClassifier::default();
+        assert!(clf.classify(
+            sx, sy, sz, res, aabb_min, &meas, &kf, robot_pos, cfg, &mut sup, &mut obs,
+        ));
+        assert!(has_voxel(&sup, sx, sy, 20, 20, fz), "2x2 sparse pinhole must close into support");
+        assert!(has_voxel(&sup, sx, sy, 21, 21, fz), "2x2 sparse pinhole far cell must close");
+        assert!(has_voxel(&sup, sx, sy, 36, 24, fz), "1x3 ring slit left cell must close");
+        assert!(has_voxel(&sup, sx, sy, 38, 24, fz), "1x3 ring slit right cell must close");
+        for iy in 30..33 {
+            for ix in 20..23 {
+                assert!(
+                    !has_voxel(&sup, sx, sy, ix, iy, fz),
+                    "3x3 pit cell ({ix},{iy}) must stay open"
+                );
+            }
+        }
+        assert!(!has_voxel(&sup, sx, sy, 12, 24, fz), "1-cell full-width trench must stay open");
+        assert!(!has_voxel(&sup, sx, sy, 54, 24, fz), "cliff edge must stay open");
+
+        // 6. Real floating elevated deck with multi-cell air beneath and a 1x1 pierced opening
+        // must NOT close the opening.
+        let mut deck_meas = vec![0u8; bytes];
+        let mut deck_kf = vec![0u8; bytes];
+        for iy in 12..36 {
+            for ix in 12..52 {
+                mark_voxel(&mut deck_meas, sx, sy, ix, iy, fz);
+                for iz in (fz - 6)..=(fz - 3) {
+                    mark_voxel(&mut deck_kf, sx, sy, ix, iy, iz);
+                }
+            }
+        }
+        clear_voxel(&mut deck_meas, 38, 24, fz);
+        mark_voxel(&mut deck_kf, sx, sy, 38, 24, fz);
+        assert!(clf.classify(
+            sx, sy, sz, res, aabb_min, &deck_meas, &deck_kf, robot_pos, cfg, &mut sup, &mut obs,
+        ));
+        assert!(
+            !has_voxel(&sup, sx, sy, 38, 24, fz),
+            "1x1 pierced opening in floating elevated deck must stay open"
+        );
+    }
+
+    // Flat upper floor slab directly over a lower-floor wall/pillar and road under a floating
+    // overhang (>= 2 known-free gap cells) stay walkable support, while the lower wall,
+    // real 40 cm boxes, and walls stay in obstacle_out.
+    #[test]
+    fn floor_over_lower_wall_and_twig() {
+        let (sx, sy, sz, res) = (64usize, 48usize, 40usize, 0.08_f64);
+        let aabb_min = [-2.56, -1.92, -1.60];
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut meas = vec![0u8; bytes];
+        let mut kf = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+
+        // Continuous upper floor at iz = 20 (z = 0.04 m) across x in 6..58, y in 6..42.
+        let fz = 20usize;
+        for iy in 6..42 {
+            for ix in 6..58 {
+                mark_voxel(&mut meas, sx, sy, ix, iy, fz);
+            }
+        }
+        // 1-cell-thick lower-floor wall directly beneath the upper slab at ix = 36 (iz 4..20),
+        // with no known-free below the slab (occluded from above).
+        for iy in 10..38 {
+            for iz in 4..fz {
+                mark_voxel(&mut meas, sx, sy, 36, iy, iz);
+            }
+        }
+        // Floating twig/overhang 3 cells (+0.24 m) above the floor at (22, 24, fz + 3) with
+        // 2 confirmed known-free air cells between floor and twig.
+        mark_voxel(&mut meas, sx, sy, 22, 24, fz + 3);
+        mark_voxel(&mut meas, sx, sy, 23, 24, fz + 3);
+        for ix in 22..=23 {
+            mark_voxel(&mut kf, sx, sy, ix, 24, fz + 1);
+            mark_voxel(&mut kf, sx, sy, ix, 24, fz + 2);
+        }
+        // Solid 40 cm obstacle box (5 cells tall) sitting on the floor at (44..48, 22..26).
+        for iy in 22..26 {
+            for ix in 44..48 {
+                for iz in fz..=(fz + 5) {
+                    mark_voxel(&mut meas, sx, sy, ix, iy, iz);
+                }
+            }
+        }
+
+        let floor_z = aabb_min[2] + (fz as f64 + 0.5) * res;
+        let cfg = LocalSurfaceConfig {
+            support_height_m: 0.35,
+            headroom_m: 0.65,
+            max_step_height_m: 0.25,
+            min_tread_depth_m: 0.20,
+            max_climb_pitch_rad: 0.75,
+            max_occluded_bridge_m: 0.56,
+        };
+        let mut clf = LocalSurfaceClassifier::default();
+        assert!(clf.classify(
+            sx,
+            sy,
+            sz,
+            res,
+            aabb_min,
+            &meas,
+            &kf,
+            [0.0, 0.0, floor_z + cfg.support_height_m],
+            cfg,
+            &mut sup,
+            &mut obs,
+        ));
+
+        // Upper floor directly above the lower wall stays walkable support (not wall-rim obs),
+        // while the lower wall strictly below the slab remains an obstacle.
+        assert!(has_voxel(&sup, sx, sy, 36, 24, fz), "upper floor over lower wall must be support");
+        assert!(!has_voxel(&obs, sx, sy, 36, 24, fz), "upper floor over lower wall must not be obs");
+        assert!(has_voxel(&sup, sx, sy, 35, 24, fz), "adjacent floor next to lower wall must be support");
+        assert!(has_voxel(&obs, sx, sy, 36, 24, 10), "lower-floor wall beneath slab must stay obs");
+
+        // Floor underneath a floating twig separated by >= 2 known-free cells stays support.
+        assert!(has_voxel(&sup, sx, sy, 22, 24, fz), "road under floating twig must remain support");
+        assert!(!has_voxel(&obs, sx, sy, 22, 24, fz), "road under floating twig must not leak to obs");
+
+        // Real 40 cm solid box stays strictly blocked in obstacle_out.
+        assert!(has_voxel(&obs, sx, sy, 45, 24, fz + 5), "40 cm solid box top must remain obs");
+        assert!(!has_voxel(&sup, sx, sy, 45, 24, fz + 5), "40 cm solid box top must not be support");
+        // Floating twig at +0.24 m stays strictly in obstacle_out (never promoted to support).
+        assert!(has_voxel(&obs, sx, sy, 22, 24, fz + 3), "floating +0.24 m twig must stay obs");
+        assert!(!has_voxel(&sup, sx, sy, 22, 24, fz + 3), "floating +0.24 m twig must not be support");
+    }
+
+    // Solid 0.16-0.24 m 2F concrete slab over 1F ceiling stays walkable SUPPORT at 8 cm voxels
+    // (never bridged into wall_rims), while a 0.35 m curb and 0.32 m box top stay obstacle_out.
+    #[test]
+    fn second_floor_slab_vs_curb_and_box() {
+        let (sx, sy, sz, res) = (64usize, 48usize, 48usize, 0.08_f64);
+        let aabb_min = [-2.56, -1.92, -1.60];
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut meas = vec![0u8; bytes];
+        let kf = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+
+        // 2F floor slab at iz = 24 (z = 0.36 m) with 2 empty core cells (0.16 m) above a
+        // noisy 2-voxel-thick 1F ceiling (iz = 20..=21) and a 1-cell-gap thin slab patch
+        // (iz = 22 empty, 1F duct at iz = 16..=21) in the +X half.
+        let f2_iz = 24usize;
+        for iy in 6..42 {
+            for ix in 6..58 {
+                mark_voxel(&mut meas, sx, sy, ix, iy, f2_iz);
+                if ix < 40 {
+                    // 0.16 m solid slab core (iz = 22, 23 empty, kf = 0) over 1F ceiling iz = 20..=21.
+                    mark_voxel(&mut meas, sx, sy, ix, iy, 21);
+                    mark_voxel(&mut meas, sx, sy, ix, iy, 20);
+                } else {
+                    // Thin 0.08 m slab gap (iz = 23 empty, kf = 0) over thick 1F soffit iz = 17..=22.
+                    for iz in 17..=22 {
+                        mark_voxel(&mut meas, sx, sy, ix, iy, iz);
+                    }
+                }
+            }
+        }
+        // 0.35 m vertical curb on 2F at ix = 16, iy in 12..36 (5 voxels tall: f2_iz..=f2_iz+4).
+        for iy in 12..36 {
+            for iz in f2_iz..=(f2_iz + 4) {
+                mark_voxel(&mut meas, sx, sy, 16, iy, iz);
+            }
+        }
+        // 0.32 m x 0.32 m solid box on 2F at ix in 46..50, iy in 20..24 (5 voxels tall).
+        for iy in 20..24 {
+            for ix in 46..50 {
+                for iz in f2_iz..=(f2_iz + 4) {
+                    mark_voxel(&mut meas, sx, sy, ix, iy, iz);
+                }
+            }
+        }
+
+        let f2_z = aabb_min[2] + (f2_iz as f64 + 0.5) * res;
+        let cfg = LocalSurfaceConfig {
+            support_height_m: 0.35,
+            headroom_m: 0.65,
+            max_step_height_m: 0.25,
+            min_tread_depth_m: 0.20,
+            max_climb_pitch_rad: 0.75,
+            max_occluded_bridge_m: 0.56,
+        };
+        let mut clf = LocalSurfaceClassifier::default();
+        assert!(clf.classify(
+            sx,
+            sy,
+            sz,
+            res,
+            aabb_min,
+            &meas,
+            &kf,
+            [0.0, 0.0, f2_z + cfg.support_height_m],
+            cfg,
+            &mut sup,
+            &mut obs,
+        ));
+
+        // Both the 0.16 m slab region and the 1-cell-gap soffit slab region stay walkable SUPPORT.
+        for &(ix, iy) in &[(28, 24), (36, 24), (42, 24), (54, 30)] {
+            assert!(
+                has_voxel(&sup, sx, sy, ix, iy, f2_iz) && !has_voxel(&obs, sx, sy, ix, iy, f2_iz),
+                "2F floor slab at ({ix},{iy}) must stay SUPPORT, not obstacle_out"
+            );
+        }
+        // 0.35 m curb and 0.32 m box top stay strictly FORBIDDEN_OBSTACLE.
+        assert!(
+            has_voxel(&obs, sx, sy, 16, 24, f2_iz + 4) && !has_voxel(&sup, sx, sy, 16, 24, f2_iz + 4),
+            "0.35 m curb must remain obstacle_out"
+        );
+        assert!(
+            has_voxel(&obs, sx, sy, 47, 22, f2_iz + 4) && !has_voxel(&sup, sx, sy, 47, 22, f2_iz + 4),
+            "0.32 m solid box top must remain obstacle_out"
+        );
+
+        // Verify classify_with_prior_cols_z produces bit-exact identical sup_cols/obs_cols/bitmaps.
+        let mut meas_cols = Vec::new();
+        let mut kf_cols = Vec::new();
+        build_z_cols_u128(&meas, sx, sy, sz, &mut meas_cols);
+        build_z_cols_u128(&kf, sx, sy, sz, &mut kf_cols);
+        let ref_sup_cols = clf.sup_cols().to_vec();
+        let ref_obs_cols = clf.obs_cols().to_vec();
+        let mut sup2 = vec![0u8; bytes];
+        let mut obs2 = vec![0u8; bytes];
+        assert!(clf.classify_with_prior_cols_z(
+            sx,
+            sy,
+            sz,
+            res,
+            aabb_min,
+            &meas_cols,
+            &kf_cols,
+            [0.0, 0.0, f2_z + cfg.support_height_m],
+            cfg,
+            None,
+            |_, _, _| None,
+            &mut sup2,
+            &mut obs2,
+        ));
+        assert_eq!(sup2, sup);
+        assert_eq!(obs2, obs);
+        assert_eq!(clf.sup_cols(), ref_sup_cols.as_slice());
+        assert_eq!(clf.obs_cols(), ref_obs_cols.as_slice());
+    }
+
+    // Narrow 0.85 m stairwell (11 cells at 8 cm) with 0.15 m steps (quantizing to dz = 1..2),
+    // flush cheek walls, and overhead handrails at +0.24..0.35 m: treads stay SUPPORT while
+    // cheek walls and overhead handrails stay strictly in obstacle_out.
+    #[test]
+    fn narrow_stairwell_handrail_and_cheeks() {
+        let (sx, sy, sz, res) = (72usize, 32usize, 40usize, 0.08_f64);
+        let aabb_min = [-1.0, -1.28, -0.24];
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut meas = vec![0u8; bytes];
+        let mut kf = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+
+        // 0.88 m stairwell (iy in 11..22, 11 cells) with solid cheek walls at iy = 10 and iy = 22.
+        for ix in 4..64 {
+            let x = aabb_min[0] + (ix as f64 + 0.5) * res;
+            let z_top = if x < 0.80 {
+                0.0
+            } else {
+                let s = ((x - 0.80) / 0.28).floor();
+                (s + 1.0) * 0.15
+            };
+            let iz_top = ((z_top - aabb_min[2]) / res).floor().clamp(0.0, (sz - 1) as f64) as usize;
+            for iy in 11..22 {
+                mark_voxel(&mut meas, sx, sy, ix, iy, iz_top);
+                // Overhead handrail at +0.35 m (+4..5 cells) above tread along side edge iy=11,
+                // and open balustrade at +0.24 m (+3 cells) with 1 kf cell along iy=21.
+                if x >= 0.80 && iy == 11 && iz_top + 5 < sz {
+                    mark_voxel(&mut meas, sx, sy, ix, iy, iz_top + 5);
+                    mark_voxel(&mut kf, sx, sy, ix, iy, iz_top + 2);
+                }
+                if x >= 0.80 && iy == 21 && iz_top + 3 < sz {
+                    mark_voxel(&mut meas, sx, sy, ix, iy, iz_top + 3);
+                    mark_voxel(&mut kf, sx, sy, ix, iy, iz_top + 2);
+                }
+            }
+            // Cheek wall rims rising from z=0 up to tread height (flush side curbs/walls).
+            for iz in 0..=iz_top {
+                mark_voxel(&mut meas, sx, sy, ix, 10, iz);
+                mark_voxel(&mut meas, sx, sy, ix, 22, iz);
+            }
+        }
+
+        let cfg = LocalSurfaceConfig {
+            support_height_m: 0.35,
+            headroom_m: 0.65,
+            max_step_height_m: 0.25,
+            min_tread_depth_m: 0.20,
+            max_climb_pitch_rad: 0.75,
+            max_occluded_bridge_m: 0.56,
+        };
+        let mut clf = LocalSurfaceClassifier::default();
+        assert!(clf.classify(
+            sx,
+            sy,
+            sz,
+            res,
+            aabb_min,
+            &meas,
+            &kf,
+            [0.0, 0.0, cfg.support_height_m],
+            cfg,
+            &mut sup,
+            &mut obs,
+        ));
+
+        let test_ix = ((1.80 - aabb_min[0]) / res) as usize;
+        let test_x = aabb_min[0] + (test_ix as f64 + 0.5) * res;
+        let test_z = (((test_x - 0.80) / 0.28).floor() + 1.0) * 0.15;
+        let test_iz = ((test_z - aabb_min[2]) / res).floor() as usize;
+
+        // Every tread column across the 0.85 m stairwell width (including under handrails) stays SUPPORT.
+        for iy in 11..22 {
+            assert!(
+                has_voxel(&sup, sx, sy, test_ix, iy, test_iz)
+                    && !has_voxel(&obs, sx, sy, test_ix, iy, test_iz),
+                "narrow stairwell tread at iy={iy} must remain SUPPORT"
+            );
+        }
+        // Cheek walls and overhead handrails stay strictly in obstacle_out (never support).
+        assert!(
+            has_voxel(&obs, sx, sy, test_ix, 10, test_iz)
+                && !has_voxel(&sup, sx, sy, test_ix, 10, test_iz),
+            "left cheek wall must remain obstacle_out"
+        );
+        assert!(
+            has_voxel(&obs, sx, sy, test_ix, 22, test_iz)
+                && !has_voxel(&sup, sx, sy, test_ix, 22, test_iz),
+            "right cheek wall must remain obstacle_out"
+        );
+        assert!(
+            has_voxel(&obs, sx, sy, test_ix, 11, test_iz + 5)
+                && !has_voxel(&sup, sx, sy, test_ix, 11, test_iz + 5),
+            "+0.35 m overhead handrail must remain obstacle_out"
+        );
+        assert!(
+            has_voxel(&obs, sx, sy, test_ix, 21, test_iz + 3)
+                && !has_voxel(&sup, sx, sy, test_ix, 21, test_iz + 3),
+            "+0.24 m balustrade rail must remain obstacle_out"
+        );
+
+        // Pass 3b (Fix D): an occluded stair tread under an overhead soffit/handrail (> 0.30 m
+        // above tread envelope) is still protected by the route prior without erasing the soffit.
+        let mut route = vec![[0.0, 0.0, cfg.support_height_m], [0.80, 0.0, cfg.support_height_m]];
+        for s in 1..=10 {
+            route.push([
+                0.80 + (s as f64 - 0.5) * 0.28,
+                0.0,
+                s as f64 * 0.15 + cfg.support_height_m,
+            ]);
+        }
+        // Carve a 0.16 m occluded riser shadow before test_ix and place an overhead soffit
+        // at test_iz + 7 (+0.56 m): 3D BFS bridges the tread while keeping the soffit in obs.
+        let gap_lo = test_ix.saturating_sub(2);
+        for ix in gap_lo..test_ix {
+            for iy in 11..22 {
+                for iz in 0..sz {
+                    let lin = (iz * sy + iy) * sx + ix;
+                    meas[lin >> 3] &= !(1u8 << (lin & 7));
+                }
+            }
+        }
+        mark_voxel(&mut meas, sx, sy, test_ix, 16, test_iz + 7);
+        assert!(clf.classify_with_prior_z(
+            sx,
+            sy,
+            sz,
+            res,
+            aabb_min,
+            &meas,
+            &kf,
+            [0.0, 0.0, cfg.support_height_m],
+            cfg,
+            Some(&route),
+            |_, _, _| None,
+            &mut sup,
+            &mut obs,
+        ));
+        assert!(
+            has_voxel(&sup, sx, sy, test_ix, 16, test_iz)
+                && !has_voxel(&obs, sx, sy, test_ix, 16, test_iz),
+            "3D BFS must bridge stair tread under >0.30 m overhead soffit"
+        );
+        assert!(
+            has_voxel(&obs, sx, sy, test_ix, 16, test_iz + 7)
+                && !has_voxel(&sup, sx, sy, test_ix, 16, test_iz + 7),
+            "overhead soffit >0.30 m above tread must remain obstacle_out"
+        );
+    }
+
+    // Exact metric hit-Z bounds separate 24-25 cm legal steps (all phases including phase-straddling
+    // 7.5 cm where dz=4) from 28-34 cm illegal ledges at both near-robot (64 cm) and far (120 cm)
+    // edges on 8 cm production voxels, while preserving continuous ramps and 25 cm multi-tread stairs.
+    #[test]
+    fn metric_z_step_separation() {
+        use crate::local_map::{LocalMapConfig, LocalObstacleMap};
+
+        let res = 0.08_f64;
+        let lm_cfg = LocalMapConfig {
+            resolution_m: res,
+            size_x: 80,
+            size_y: 48,
+            size_z: 32,
+            max_ray_range_m: 4.5,
+            min_range_m: 0.20,
+            inflation_radius_m: 0.31,
+            inflate_z_min_m: -0.35,
+            inflate_z_max_m: 0.05,
+            roll_slide_m: 0.16,
+        };
+        let surf_cfg = LocalSurfaceConfig::default();
+
+        for edge_m in [0.64_f64, 1.20] {
+            for phase_m in [0.01_f64, 0.03, 0.05, 0.07, 0.075] {
+                for (rise_m, expect_pass) in [
+                    (0.24_f64, true),
+                    (0.25, true),
+                    (0.28, false),
+                    (0.30, false),
+                    (0.32, false),
+                    (0.34, false),
+                ] {
+                    let mut map = LocalObstacleMap::new(lm_cfg).unwrap();
+                    let mut pts = Vec::new();
+                    for yi in -20..=20 {
+                        let y = yi as f32 * 0.04 + 0.01;
+                        for xi in -20..=60 {
+                            let x = xi as f32 * 0.04 + 0.01;
+                            let z = if (x as f64) >= edge_m {
+                                phase_m + rise_m
+                            } else {
+                                phase_m
+                            };
+                            pts.extend_from_slice(&[x, y, z as f32, 0.0]);
+                        }
+                        let steps = ((rise_m / 0.04).round() as usize).max(1);
+                        for k in 1..=steps {
+                            let rz = phase_m + (k as f64) * 0.04;
+                            pts.extend_from_slice(&[(edge_m + 0.01) as f32, y, rz as f32, 0.0]);
+                        }
+                    }
+                    let sensor = [0.40, 0.0, phase_m + 0.45];
+                    let meta = map.update(sensor, &pts);
+                    let mut meas_cols = Vec::new();
+                    let mut kf_cols = Vec::new();
+                    map.pack_z_cols_u128(&mut meas_cols, &mut kf_cols);
+
+                    let mut clf = LocalSurfaceClassifier::default();
+                    let mut sup = vec![0u8; meta.bitmap_bytes];
+                    let mut obs = vec![0u8; meta.bitmap_bytes];
+                    let robot_pos = [0.0, 0.0, phase_m + surf_cfg.support_height_m];
+                    assert!(clf.classify_with_prior_cols_z(
+                        meta.size_x,
+                        meta.size_y,
+                        meta.size_z,
+                        meta.resolution_m,
+                        meta.min_xyz,
+                        &meas_cols,
+                        &kf_cols,
+                        robot_pos,
+                        surf_cfg,
+                        None,
+                        |lx, ly, lz| map.hit_z_bounds_m(lx, ly, lz),
+                        &mut sup,
+                        &mut obs,
+                    ));
+
+                    let ux = (((edge_m + 0.40) - meta.min_xyz[0]) / res).floor() as usize;
+                    let uy = ((0.0 - meta.min_xyz[1]) / res).floor() as usize;
+                    let z_upper_m = (phase_m + rise_m) as f32 as f64;
+                    let uz = ((z_upper_m - meta.min_xyz[2]) / res).floor() as usize;
+                    let upper_sup = has_voxel(&sup, meta.size_x, meta.size_y, ux, uy, uz);
+                    let upper_obs = has_voxel(&obs, meta.size_x, meta.size_y, ux, uy, uz);
+                    assert_eq!(
+                        upper_sup, expect_pass,
+                        "edge={edge_m:.2} phase={phase_m:.3} rise={rise_m:.2}: expected support={expect_pass}"
+                    );
+                    assert_eq!(
+                        upper_obs, !expect_pass,
+                        "edge={edge_m:.2} phase={phase_m:.3} rise={rise_m:.2}: expected obs={}",
+                        !expect_pass
+                    );
+                }
+            }
+        }
+    }
+
+    // Continuous 30 deg ramp and 4-tread 25 cm staircase at worst-case 7.5 cm phase stay support.
+    #[test]
+    fn metric_z_ramp_and_25cm_stairs() {
+        use crate::local_map::{LocalMapConfig, LocalObstacleMap};
+
+        let res = 0.08_f64;
+        let lm_cfg = LocalMapConfig {
+            resolution_m: res,
+            size_x: 80,
+            size_y: 48,
+            size_z: 40,
+            max_ray_range_m: 4.5,
+            min_range_m: 0.20,
+            inflation_radius_m: 0.31,
+            inflate_z_min_m: -0.35,
+            inflate_z_max_m: 0.05,
+            roll_slide_m: 0.16,
+        };
+        let surf_cfg = LocalSurfaceConfig::default();
+        let base = 0.075_f64;
+
+        // 1) Continuous 30 deg ramp rising 0.80 m over 1.40 m.
+        let mut map = LocalObstacleMap::new(lm_cfg).unwrap();
+        let mut pts = Vec::new();
+        for yi in -16..=16 {
+            let y = yi as f32 * 0.04 + 0.01;
+            for xi in -16..=60 {
+                let x = xi as f32 * 0.04 + 0.01;
+                let z = if (x as f64) <= 0.64 {
+                    base
+                } else {
+                    base + ((x as f64 - 0.64) * 0.577).min(0.80)
+                };
+                pts.extend_from_slice(&[x, y, z as f32, 0.0]);
+            }
+        }
+        let meta = map.update([0.40, 0.0, base + 0.45], &pts);
+        let mut meas_cols = Vec::new();
+        let mut kf_cols = Vec::new();
+        map.pack_z_cols_u128(&mut meas_cols, &mut kf_cols);
+        let mut clf = LocalSurfaceClassifier::default();
+        let mut sup = vec![0u8; meta.bitmap_bytes];
+        let mut obs = vec![0u8; meta.bitmap_bytes];
+        assert!(clf.classify_with_prior_cols_z(
+            meta.size_x,
+            meta.size_y,
+            meta.size_z,
+            meta.resolution_m,
+            meta.min_xyz,
+            &meas_cols,
+            &kf_cols,
+            [0.0, 0.0, base + surf_cfg.support_height_m],
+            surf_cfg,
+            None,
+            |lx, ly, lz| map.hit_z_bounds_m(lx, ly, lz),
+            &mut sup,
+            &mut obs,
+        ));
+        let rx = ((2.20 - meta.min_xyz[0]) / res).floor() as usize;
+        let ry = ((0.0 - meta.min_xyz[1]) / res).floor() as usize;
+        let rz = (((base + 0.80) - meta.min_xyz[2]) / res).floor() as usize;
+        assert!(has_voxel(&sup, meta.size_x, meta.size_y, rx, ry, rz), "30 deg ramp top must be support");
+
+        // 2) 4-tread 25 cm x 32 cm staircase starting at x = 0.64 m with phase = 7.5 cm.
+        let mut smap = LocalObstacleMap::new(lm_cfg).unwrap();
+        pts.clear();
+        for yi in -16..=16 {
+            let y = yi as f32 * 0.04 + 0.01;
+            for xi in -16..=60 {
+                let x = xi as f32 * 0.04 + 0.01;
+                let step = if (x as f64) < 0.64 {
+                    0.0
+                } else {
+                    (((x as f64 - 0.64) / 0.32).floor() + 1.0).min(4.0)
+                };
+                let z = base + step * 0.25;
+                pts.extend_from_slice(&[x, y, z as f32, 0.0]);
+            }
+        }
+        let smeta = smap.update([0.40, 0.0, base + 0.45], &pts);
+        smap.pack_z_cols_u128(&mut meas_cols, &mut kf_cols);
+        sup.resize(smeta.bitmap_bytes, 0);
+        obs.resize(smeta.bitmap_bytes, 0);
+        assert!(clf.classify_with_prior_cols_z(
+            smeta.size_x,
+            smeta.size_y,
+            smeta.size_z,
+            smeta.resolution_m,
+            smeta.min_xyz,
+            &meas_cols,
+            &kf_cols,
+            [0.0, 0.0, base + surf_cfg.support_height_m],
+            surf_cfg,
+            None,
+            |lx, ly, lz| smap.hit_z_bounds_m(lx, ly, lz),
+            &mut sup,
+            &mut obs,
+        ));
+        let sx_top = ((2.10 - smeta.min_xyz[0]) / res).floor() as usize;
+        let sy_mid = ((0.0 - smeta.min_xyz[1]) / res).floor() as usize;
+        let sz_top = (((base + 1.00) - smeta.min_xyz[2]) / res).floor() as usize;
+        assert!(
+            has_voxel(&sup, smeta.size_x, smeta.size_y, sx_top, sy_mid, sz_top),
+            "4-tread 25 cm staircase at 7.5 cm phase must stay connected in support"
+        );
+    }
+
+    // Uphill tread bridging must NOT be vetoed when rays hitting the upper riser set kf_cols
+    // at z2 (air above the lower tread); clean slope and exact metric step height govern bridging.
+    #[test]
+    fn uphill_riser_air_kf_never_kills_stair() {
+        let (sx, sy, sz, res) = (80usize, 32usize, 40usize, 0.08_f64);
+        let aabb_min = [-1.0, -1.28, -0.24];
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut meas = vec![0u8; bytes];
+        let mut kf = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+
+        // Floor up to x=0.80, then 4 ascending 16 cm x 32 cm stairs with 1-cell riser shadow
+        // AND kf_cols set at z2 (air directly above lower tread in front of each higher riser).
+        let fz = ((0.0 - aabb_min[2]) / res).round() as usize;
+        for iy in 6..26 {
+            for ix in 4..23 {
+                mark_voxel(&mut meas, sx, sy, ix, iy, fz);
+            }
+            for step in 1..=4 {
+                let gap_ix = 23 + (step - 1) * 4;
+                let z2 = fz + step * 2;
+                // Riser-hitting ray marks open air at z2 in gap_ix.
+                mark_voxel(&mut kf, sx, sy, gap_ix, iy, z2);
+                for dx in 1..4 {
+                    mark_voxel(&mut meas, sx, sy, gap_ix + dx, iy, z2);
+                }
+            }
+        }
+        let mut clf = LocalSurfaceClassifier::default();
+        let cfg = LocalSurfaceConfig::default();
+        assert!(clf.classify(
+            sx, sy, sz, res, aabb_min, &meas, &kf, [0.0, 0.0, cfg.support_height_m], cfg,
+            &mut sup, &mut obs,
+        ));
+        let top_ix = 23 + 3 * 4 + 2;
+        let top_iz = fz + 8;
+        assert!(
+            has_voxel(&sup, sx, sy, top_ix, 16, top_iz),
+            "uphill staircase with kf air at z2 above lower tread must bridge cleanly into support"
+        );
+        assert!(
+            !has_voxel(&obs, sx, sy, top_ix, 16, top_iz),
+            "bridged uphill stair tread must not leak into obstacle_out"
+        );
+    }
+
+    // Pass 4 downward absorption stays strictly <= thin floor thickness (<= 0.16 m / <= 2 voxels
+    // at 8 cm) so switchback stair soffits 16-48 cm below upper treads stay 100% solid in obs_cols.
+    #[test]
+    fn pass4_preserves_switchback_stair_soffit() {
+        let (sx, sy, sz, res) = (64usize, 32usize, 48usize, 0.08_f64);
+        let aabb_min = [-2.56, -1.28, -0.32];
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut meas = vec![0u8; bytes];
+        let kf = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+
+        // Upper flight landing/tread at iz = 20 (z = 1.32 m) where robot stands.
+        let top_iz = 20usize;
+        for iy in 6..26 {
+            for ix in 10..54 {
+                mark_voxel(&mut meas, sx, sy, ix, iy, top_iz);
+            }
+        }
+        // Switchback stair undersides (soffits) beneath the upper tread:
+        // 1) 16 cm hollow slab soffit (iz=19 empty core, iz=18 soffit) at ix=20..30
+        // 2) 24-40 cm thick stair soffit (iz=15..=17, 24-40 cm below) at ix=34..46
+        for iy in 8..24 {
+            for ix in 20..30 {
+                mark_voxel(&mut meas, sx, sy, ix, iy, top_iz - 2);
+            }
+            for ix in 34..46 {
+                for iz in (top_iz - 5)..=(top_iz - 3) {
+                    mark_voxel(&mut meas, sx, sy, ix, iy, iz);
+                }
+            }
+        }
+        let top_z = aabb_min[2] + (top_iz as f64 + 0.5) * res;
+        let cfg = LocalSurfaceConfig::default();
+        let mut clf = LocalSurfaceClassifier::default();
+        assert!(clf.classify(
+            sx, sy, sz, res, aabb_min, &meas, &kf, [0.0, 0.0, top_z + cfg.support_height_m], cfg,
+            &mut sup, &mut obs,
+        ));
+        assert!(has_voxel(&sup, sx, sy, 25, 16, top_iz), "upper tread must stay support");
+        assert!(
+            has_voxel(&obs, sx, sy, 25, 16, top_iz - 2),
+            "16 cm hollow stair slab soffit must remain solid in obs_cols"
+        );
+        for dz in 3..=5 {
+            assert!(
+                has_voxel(&obs, sx, sy, 40, 16, top_iz - dz),
+                "switchback stair soffit {} cm below tread must remain solid in obs_cols",
+                dz * 8
+            );
+        }
+    }
+
+    // Pass 2 blind-spot disc stays strictly <= 0.30 m physical body footprint (never cantilevering
+    // 0.65 m phantom floor off an unobserved cliff in Mid-360's -7 deg lower blind zone).
+    #[test]
+    fn pass2_blind_disc_no_cliff_cantilever() {
+        let (sx, sy, sz, res) = (64usize, 40usize, 32usize, 0.08_f64);
+        let aabb_min = [-2.56, -1.60, -0.32];
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut meas = vec![0u8; bytes];
+        let kf = vec![0u8; bytes]; // Completely unobserved cliff (meas == 0 && kf == 0).
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+
+        // Floor observed only up to x = +0.16 m (unobserved drop-off past x > 0.16 m).
+        let fz = 12usize;
+        let edge_ix = ((0.16 - aabb_min[0]) / res).floor() as usize;
+        for iy in 6..34 {
+            for ix in 6..=edge_ix {
+                mark_voxel(&mut meas, sx, sy, ix, iy, fz);
+            }
+        }
+        let floor_z = aabb_min[2] + (fz as f64 + 0.5) * res;
+        let cfg = LocalSurfaceConfig::default();
+        let mut clf = LocalSurfaceClassifier::default();
+        assert!(clf.classify(
+            sx, sy, sz, res, aabb_min, &meas, &kf, [0.0, 0.0, floor_z + cfg.support_height_m], cfg,
+            &mut sup, &mut obs,
+        ));
+        let cy = ((0.0 - aabb_min[1]) / res).floor() as usize;
+        for x_off in [0.35_f64, 0.45, 0.60] {
+            let ix = ((x_off - aabb_min[0]) / res).floor() as usize;
+            assert!(
+                !has_voxel(&sup, sx, sy, ix, cy, fz),
+                "Pass 2 blind disc must NOT cantilever synthetic floor at x={x_off:.2} m off cliff"
+            );
+        }
+    }
+
+    // Direct 8-neighbor slope check rejects impossible 60 deg cliffs even when each step is
+    // <= max_step_height_m, and unknown/empty maps fail closed (return false with empty support).
+    #[test]
+    fn slope_rejects_steep_cliff_and_unknown_fails_safe() {
+        let (sx, sy, sz, res) = (64usize, 32usize, 40usize, 0.08_f64);
+        let aabb_min = [-2.56, -1.28, -0.32];
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut meas = vec![0u8; bytes];
+        let kf = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+        let cfg = LocalSurfaceConfig::default();
+
+        // 1) Completely unknown/empty map fails closed with zero synthetic support.
+        let mut clf = LocalSurfaceClassifier::default();
+        assert!(
+            !clf.classify(
+                sx, sy, sz, res, aabb_min, &meas, &kf, [0.0, 0.0, cfg.support_height_m], cfg,
+                &mut sup, &mut obs,
+            ),
+            "empty unknown map must return false"
+        );
+        assert!(sup.iter().all(|&b| b == 0), "empty unknown map must fabricate zero support");
+
+        // 2) Flat floor up to ix=36, then a 63 deg rock cliff rising 2 voxels (0.16 m) every
+        // 1 voxel (0.08 m) — each individual step is <= 0.25 m yet slope=2.0 >> max_climb_pitch.
+        let fz = 4usize;
+        for iy in 6..26 {
+            for ix in 6..=36 {
+                mark_voxel(&mut meas, sx, sy, ix, iy, fz);
+            }
+            for step in 1..=8 {
+                let ix = 36 + step;
+                let iz = fz + step * 2;
+                mark_voxel(&mut meas, sx, sy, ix, iy, iz);
+            }
+        }
+        let floor_z = aabb_min[2] + (fz as f64 + 0.5) * res;
+        assert!(clf.classify(
+            sx, sy, sz, res, aabb_min, &meas, &kf, [0.0, 0.0, floor_z + cfg.support_height_m], cfg,
+            &mut sup, &mut obs,
+        ));
+        assert!(
+            !has_voxel(&sup, sx, sy, 42, 16, fz + 12),
+            "63 deg cliff (> max_climb_pitch) must NOT become walkable support"
+        );
+        assert!(
+            has_voxel(&obs, sx, sy, 42, 16, fz + 12),
+            "63 deg cliff face must remain in obstacle_out"
+        );
+    }
+
+    // Descending a -32 deg stair with a blind-cone gap underfoot must keep rear uphill
+    // stair treads (0.24..0.80 m behind robot) in support_out rather than obstacle_out.
+    #[test]
+    fn descend_rear_uphill_treads() {
+        let (sx, sy, sz, res) = (80usize, 32usize, 48usize, 0.08_f64);
+        let aabb_min = [-3.20, -1.28, -2.00];
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut meas = vec![0u8; bytes];
+        let kf = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+
+        // -32 deg stairs descending along +X (tan = 0.625 -> 0.20 m rise per 0.32 m run).
+        // Carve a 0.48 m blind-cone gap directly under the robot (x in [-0.24, +0.24]).
+        for ix in 6..74 {
+            let x = aabb_min[0] + (ix as f64 + 0.5) * res;
+            if (-0.24..=0.24).contains(&x) {
+                continue;
+            }
+            let step_idx = (-x / 0.32).floor();
+            let z_top = step_idx * 0.20;
+            let iz = ((z_top - aabb_min[2]) / res).floor().clamp(0.0, (sz - 1) as f64) as usize;
+            for iy in 10..22 {
+                mark_voxel(&mut meas, sx, sy, ix, iy, iz);
+            }
+        }
+        let cfg = LocalSurfaceConfig::default();
+        let robot_pos = [0.0, 0.0, cfg.support_height_m];
+        let mut clf = LocalSurfaceClassifier::default();
+        assert!(clf.classify(
+            sx, sy, sz, res, aabb_min, &meas, &kf, robot_pos, cfg, &mut sup, &mut obs,
+        ));
+
+        // Rear uphill treads right behind the blind cone (-0.36 m and -0.68 m) must be support.
+        let cy = 16usize;
+        for &rx_m in &[-0.36_f64, -0.68, -1.00] {
+            let ix = ((rx_m - aabb_min[0]) / res).floor() as usize;
+            let z_top = (-rx_m / 0.32).floor() * 0.20;
+            let iz = ((z_top - aabb_min[2]) / res).floor() as usize;
+            assert!(
+                has_voxel(&sup, sx, sy, ix, cy, iz) && !has_voxel(&obs, sx, sy, ix, cy, iz),
+                "rear uphill stair tread at x={rx_m:.2} m must remain SUPPORT, not obstacle"
+            );
+        }
+    }
+
+    // A wide 25 cm floor slab (top 3 voxels above its underside with grazed air inside the slab
+    // cavity) must keep the upper floor in support and the underside in obstacle, while a narrow
+    // handrail 3 voxels above a tread still preserves the tread beneath it.
+    #[test]
+    fn floor_slab_keeps_upper_surface() {
+        let (sx, sy, sz, res) = (48usize, 32usize, 32usize, 0.08_f64);
+        let aabb_min = [-1.92, -1.28, -1.20];
+        let bytes = (sx * sy * sz).div_ceil(8);
+        let mut meas = vec![0u8; bytes];
+        let mut kf = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+
+        let z_bot = 8usize;
+        let z_top = z_bot + 3; // 24 cm slab thickness
+        for iy in 6..26 {
+            for ix in 6..42 {
+                mark_voxel(&mut meas, sx, sy, ix, iy, z_top);
+            }
+        }
+        // Wide concrete slab underside + grazed known_free air inside the slab cavity.
+        for iy in 10..22 {
+            for ix in 22..38 {
+                mark_voxel(&mut meas, sx, sy, ix, iy, z_bot);
+                mark_voxel(&mut kf, sx, sy, ix, iy, z_bot + 1);
+            }
+        }
+        // Narrow 1-cell handrail 3 voxels above the floor on the far side.
+        for ix in 10..20 {
+            mark_voxel(&mut meas, sx, sy, ix, 8, z_top + 3);
+            mark_voxel(&mut kf, sx, sy, ix, 8, z_top + 1);
+            mark_voxel(&mut kf, sx, sy, ix, 8, z_top + 2);
+        }
+
+        let cfg = LocalSurfaceConfig::default();
+        let floor_z = aabb_min[2] + (z_top as f64 + 0.5) * res;
+        let mut clf = LocalSurfaceClassifier::default();
+        assert!(clf.classify(
+            sx, sy, sz, res, aabb_min, &meas, &kf, [-0.5, 0.0, floor_z + cfg.support_height_m],
+            cfg, &mut sup, &mut obs,
+        ));
+
+        for ix in 24..36 {
+            assert!(
+                has_voxel(&sup, sx, sy, ix, 16, z_top) && !has_voxel(&obs, sx, sy, ix, 16, z_top),
+                "wide 2F floor slab top at ix={ix} must stay SUPPORT"
+            );
+            assert!(
+                !has_voxel(&sup, sx, sy, ix, 16, z_bot) && has_voxel(&obs, sx, sy, ix, 16, z_bot),
+                "slab underside at ix={ix} must stay OBSTACLE"
+            );
+        }
+        assert!(
+            has_voxel(&sup, sx, sy, 15, 8, z_top) && has_voxel(&obs, sx, sy, 15, 8, z_top + 3),
+            "narrow handrail must keep floor below in SUPPORT and rail in OBSTACLE"
+        );
+    }
 }

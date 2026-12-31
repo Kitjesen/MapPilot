@@ -706,3 +706,205 @@ pub fn plan_route_with_live_and_cost(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{GraphConfig, SurfaceCell, SurfaceConfig};
+
+    fn default_planner_cfg() -> LtMlsPlannerConfig {
+        LtMlsPlannerConfig {
+            surface_closing_radius_m: 0.0,
+            search_resolution_m: 0.20,
+            robot_radius: 0.20,
+            body_offset_m: 0.0,
+            body_clearance_below_m: 0.10,
+            body_clearance_above_m: 0.25,
+            terminal_goal_tolerance_m: 0.5,
+            terminal_goal_xy_tolerance_m: 0.5,
+            terminal_goal_z_tolerance_m: 0.10,
+            support_height_m: 0.35,
+            support_height_tolerance_m: 0.05,
+            floor_change_penalty: 0.0,
+            max_step_height: 0.45,
+            max_slope: 0.0,
+            obstacle_clearance_weight: 0.0,
+            max_iterations: 20_000,
+            snap_search_radius_cells: 4,
+            obstacle_clearance_radius_cells: 0,
+            _reserved: 0,
+            body_collision: 0,
+            ground_support: 1,
+            direct_support_only: 1,
+            _pad: [0; 2],
+        }
+    }
+
+    #[test]
+    fn planner_config_derivation_exact_multiples() {
+        let mut cfg = default_planner_cfg();
+        cfg.robot_radius = 0.30;
+        let (_, g) = derive_surface_and_graph_config(&cfg, 0.10).unwrap();
+        assert_eq!(g.wall_clearance_cells, 3);
+        cfg.robot_radius = 0.35;
+        cfg.search_resolution_m = 0.55;
+        cfg.max_step_height = 0.55;
+        cfg.max_slope = 1.0 / 7.0;
+        let (_, g) = derive_surface_and_graph_config(&cfg, 0.05).unwrap();
+        assert_eq!(g.wall_clearance_cells, 7);
+        assert_eq!(g.node_spacing_cells, 11);
+        assert_eq!(g.max_step_cells, 11);
+        cfg.search_resolution_m = 0.05;
+        let (_, g) = derive_surface_and_graph_config(&cfg, 0.05).unwrap();
+        assert_eq!(g.horizontal_hop_cells, 7);
+    }
+
+    #[test]
+    fn plan_route_lift_nogo_and_start_preblocked_failure() {
+        let mut occupied = Vec::new();
+        for x in -10..=10 {
+            for y in -6..=6 {
+                occupied.push(SurfaceCell::new(x, y, -1));
+            }
+        }
+        let cfg = default_planner_cfg();
+        let (sc, gc) = derive_surface_and_graph_config(&cfg, 0.20).unwrap();
+        let state = PlannerState::new(
+            occupied,
+            Vec::new(),
+            SurfaceConfig {
+                clearance_cells: sc.clearance_cells,
+                closing_passes: sc.closing_passes,
+                closing_radius_cells: sc.closing_radius_cells,
+            },
+            GraphConfig {
+                node_spacing_cells: gc.node_spacing_cells,
+                max_link_cells: gc.max_link_cells,
+                wall_clearance_cells: gc.wall_clearance_cells,
+                wall_buffer_cells: gc.wall_buffer_cells,
+                wall_buffer_weight: gc.wall_buffer_weight,
+                step_penalty_weight: gc.step_penalty_weight,
+                max_slope: gc.max_slope,
+                max_step_cells: gc.max_step_cells,
+                horizontal_hop_cells: gc.horizontal_hop_cells,
+            },
+        );
+        let bounds = compute_metric_bounds(&state, &cfg, 0.20).unwrap();
+        let start = LtMlsPose {
+            point: LtMlsPoint { x: -1.5, y: 0.1, z: 0.35 },
+            yaw: 0.0,
+            has_yaw: 0,
+        };
+        let goal = LtMlsPose {
+            point: LtMlsPoint { x: 1.5, y: 0.1, z: 0.35 },
+            yaw: 0.5,
+            has_yaw: 1,
+        };
+        let (poses, meta) =
+            plan_route(&state, &cfg, 0.20, Some(bounds), start, goal, &[], &[], || false).unwrap();
+        assert_eq!(meta.outcome, LT_MLS_OUTCOME_FOUND);
+        assert!(poses.len() >= 2);
+        assert!((poses[0].point.z - 0.35).abs() < 1e-6);
+        assert!((poses.last().unwrap().point.z - 0.35).abs() < 1e-6);
+
+        // Start inside external preblocked box classifies as ExternalPreblockedBody.
+        let ext = [LtMlsExternalBlockedRegion {
+            center: LtMlsPoint { x: -1.5, y: 0.1, z: 0.35 },
+            radius_xy_m: 0.30,
+            min_z: -0.2,
+            max_z: 1.0,
+        }];
+        let (blocked_poses, blocked_meta) =
+            plan_route(&state, &cfg, 0.20, Some(bounds), start, goal, &[], &ext, || false).unwrap();
+        assert!(blocked_poses.is_empty());
+        assert_eq!(blocked_meta.outcome, LT_MLS_OUTCOME_EXHAUSTED);
+        assert_eq!(blocked_meta.endpoint_failure, LT_MLS_ENDPOINT_FAIL_START_SNAP);
+        assert_eq!(blocked_meta.start_failure, LT_MLS_TRAV_FAIL_EXTERNAL_PREBLOCKED_BODY);
+
+        // Square corner of a no-go zone and low floor-band obstacle both classify identically
+        // to ground_query::region_blocks_segment (no start_snap_exhausted misclassification).
+        let corner_nogo = [LtMlsMetricRegion {
+            min: LtMlsPoint { x: -1.32, y: 0.28, z: 0.0 },
+            max: LtMlsPoint { x: -0.90, y: 0.70, z: 1.0 },
+        }];
+        let (_, corner_meta) =
+            plan_route(&state, &cfg, 0.20, Some(bounds), start, goal, &corner_nogo, &[], || false)
+                .unwrap();
+        assert_eq!(corner_meta.start_failure, LT_MLS_TRAV_FAIL_EXTERNAL_PREBLOCKED_BODY);
+
+        let low_band = [LtMlsExternalBlockedRegion {
+            center: LtMlsPoint { x: -1.5, y: 0.1, z: 0.05 },
+            radius_xy_m: 0.30,
+            min_z: 0.0,
+            max_z: 0.15,
+        }];
+        let (_, low_meta) =
+            plan_route(&state, &cfg, 0.20, Some(bounds), start, goal, &[], &low_band, || false)
+                .unwrap();
+        assert_eq!(low_meta.start_failure, LT_MLS_TRAV_FAIL_EXTERNAL_PREBLOCKED_BODY);
+    }
+
+    // Raw metric points strictly inside bounds.max.z + bh must not be rejected by Z quantization
+    // at either 0.10 m or 0.20 m.
+    #[test]
+    fn metric_bounds_no_z_round_reject() {
+        let mut cfg = default_planner_cfg();
+        cfg.support_height_m = 0.35;
+        cfg.body_clearance_above_m = 0.23; // bh = 0.58 m
+
+        for (res, top_z) in [(0.10_f64, 0.04_f64), (0.20_f64, 0.09_f64)] {
+            let pcd = format!(
+                "VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nWIDTH 4\nHEIGHT 1\nPOINTS 4\nDATA ascii\n\
+                0.0 0.0 0.0\n1.0 0.0 0.0\n0.0 1.0 0.0\n1.0 1.0 {top_z:.3}\n"
+            );
+            let (sc, gc) = derive_surface_and_graph_config(&cfg, res).unwrap();
+            let state = PlannerState::from_pcd_bytes(
+                pcd.as_bytes(),
+                res,
+                SurfaceConfig {
+                    clearance_cells: sc.clearance_cells,
+                    closing_passes: sc.closing_passes,
+                    closing_radius_cells: sc.closing_radius_cells,
+                },
+                GraphConfig {
+                    node_spacing_cells: gc.node_spacing_cells,
+                    max_link_cells: gc.max_link_cells,
+                    wall_clearance_cells: gc.wall_clearance_cells,
+                    wall_buffer_cells: gc.wall_buffer_cells,
+                    wall_buffer_weight: gc.wall_buffer_weight,
+                    step_penalty_weight: gc.step_penalty_weight,
+                    max_slope: gc.max_slope,
+                    max_step_cells: gc.max_step_cells,
+                    horizontal_hop_cells: gc.horizontal_hop_cells,
+                },
+            )
+            .unwrap();
+            let raw_max_z = state.bounds().unwrap().max.z;
+            let bh = body_height(&cfg, res);
+            let bounds = compute_metric_bounds(&state, &cfg, res).unwrap();
+            assert!(
+                bounds.max.z >= raw_max_z + bh - METRIC_EPS,
+                "res={res}: max_z {} < raw_max_z + bh {}",
+                bounds.max.z,
+                raw_max_z + bh
+            );
+            let inside = LtMlsPoint {
+                x: 0.5,
+                y: 0.5,
+                z: raw_max_z + bh - 0.01,
+            };
+            assert!(
+                is_inside_metric_bounds(bounds, inside),
+                "res={res}: point {:?} inside bounds.max.z+bh must be accepted (bounds={:?})",
+                inside,
+                bounds
+            );
+            let outside = LtMlsPoint {
+                x: 0.5,
+                y: 0.5,
+                z: bounds.max.z + 0.05,
+            };
+            assert!(!is_inside_metric_bounds(bounds, outside));
+        }
+    }
+}

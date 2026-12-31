@@ -7,6 +7,8 @@ use crate::adjacency::CsrAdjacency;
 use crate::fast_grid::{
     fast_map_with_capacity, ColumnGrid, DenseCols, DenseZCols, FastHashMap, OrderedF32,
 };
+#[cfg(test)]
+use crate::surfaces::squared_distance;
 use crate::{GraphConfig, SurfaceCell};
 
 pub(crate) const MIN_COMPONENT_CELLS: usize = 4;
@@ -1558,6 +1560,27 @@ fn sort_candidates_by_wall(
     candidates.into_iter().map(|(_, idx)| idx).collect()
 }
 
+#[cfg(test)]
+pub(crate) fn place_nodes_with_forced(
+    cells: &[SurfaceCell],
+    adjacency: &CsrAdjacency,
+    columns: &ColumnGrid<(i32, u32)>,
+    wall: &[f32],
+    config: GraphConfig,
+    forced_cells: &[SurfaceCell],
+) -> Vec<usize> {
+    place_nodes_with_forced_exempt(
+        cells,
+        adjacency,
+        columns,
+        wall,
+        &[],
+        config,
+        0.0,
+        forced_cells,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn place_nodes_with_forced_exempt(
     cells: &[SurfaceCell],
@@ -1912,6 +1935,902 @@ fn build_covered_mask(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn general_placement(
+        cells: &[SurfaceCell],
+        adjacency: &CsrAdjacency,
+        wall: &[f32],
+        config: GraphConfig,
+        forced: &[SurfaceCell],
+    ) -> Vec<usize> {
+        let spacing = i64::from(config.node_spacing_cells.max(1));
+        let clearance = config.wall_clearance_cells.max(0) as f32;
+        let mut nodes = forced
+            .iter()
+            .filter_map(|cell| cells.binary_search(cell).ok())
+            .collect::<Vec<_>>();
+        nodes.sort_unstable();
+        nodes.dedup();
+        let mut is_forced = vec![false; cells.len()];
+        for &idx in &nodes {
+            is_forced[idx] = true;
+        }
+        let min_comp = if cells.len() >= MIN_COMPONENT_CELLS {
+            MIN_COMPONENT_CELLS
+        } else {
+            1
+        };
+        let columns = ColumnGrid::from_sorted_indexed(cells);
+        let check_hops = clearance > 0.0;
+        let eligible = compute_eligible_mask(
+            cells,
+            &columns,
+            adjacency,
+            wall,
+            clearance,
+            &[],
+            &is_forced,
+            min_comp,
+            check_hops,
+        );
+        let reachable_within = |src: usize, dst: usize| -> bool {
+            let c = cells[src];
+            let max_depth = (spacing - 1) as u8;
+            let mut seen = std::collections::HashSet::new();
+            let mut q = std::collections::VecDeque::new();
+            seen.insert(src);
+            q.push_back((src, 0u8));
+            while let Some((cur, depth)) = q.pop_front() {
+                if depth >= max_depth {
+                    continue;
+                }
+                for &(nb_u32, _) in adjacency.neighbors(cur) {
+                    let nb = nb_u32 as usize;
+                    if !cell_allowed(nb, wall, clearance, &[])
+                        || squared_distance(c, cells[nb]) >= spacing * spacing
+                    {
+                        continue;
+                    }
+                    if check_hops
+                        && !crate::edges::hop_clears_wall(
+                            cells[cur],
+                            cells[nb],
+                            &columns,
+                            wall,
+                            &[],
+                            clearance,
+                        )
+                    {
+                        continue;
+                    }
+                    if nb == dst {
+                        return true;
+                    }
+                    if seen.insert(nb) {
+                        q.push_back((nb, depth + 1));
+                    }
+                }
+            }
+            false
+        };
+        let far = |nodes: &[usize], index: usize| {
+            nodes.iter().all(|&other| {
+                if other == index {
+                    return false;
+                }
+                let same_column = cells[index].x == cells[other].x
+                    && cells[index].y == cells[other].y
+                    && cells[index].z != cells[other].z;
+                if same_column {
+                    return true;
+                }
+                if spacing == 2 {
+                    !adjacency.has_edge(other, index as u32)
+                        || squared_distance(cells[index], cells[other]) >= 4
+                        || (check_hops
+                            && !crate::edges::hop_clears_wall(
+                                cells[other],
+                                cells[index],
+                                &columns,
+                                wall,
+                                &[],
+                                clearance,
+                            ))
+                } else if spacing <= 4
+                    && (wall[other] + 1e-6 < spacing as f32 || columns.as_dense().is_none())
+                {
+                    squared_distance(cells[index], cells[other]) >= spacing * spacing
+                        || !reachable_within(other, index)
+                } else {
+                    squared_distance(cells[index], cells[other]) >= spacing * spacing
+                }
+            })
+        };
+        let mut candidates = (0..cells.len())
+            .filter(|&index| eligible[index] != 0 && far(&nodes, index))
+            .collect::<Vec<_>>();
+        candidates.sort_by(|&a, &b| wall[b].total_cmp(&wall[a]).then(cells[a].cmp(&cells[b])));
+        for index in candidates {
+            if far(&nodes, index) {
+                nodes.push(index);
+            }
+        }
+        let mut seen = vec![false; cells.len()];
+        for seed in 0..cells.len() {
+            if eligible[seed] == 0 || seen[seed] {
+                continue;
+            }
+            let mut component = Vec::new();
+            let mut stack = vec![seed];
+            seen[seed] = true;
+            while let Some(current) = stack.pop() {
+                component.push(current);
+                for &(next_u32, _) in adjacency.neighbors(current) {
+                    let next = next_u32 as usize;
+                    if eligible[next] == 0 || seen[next] {
+                        continue;
+                    }
+                    if check_hops
+                        && !crate::edges::hop_clears_wall(
+                            cells[current],
+                            cells[next],
+                            &columns,
+                            wall,
+                            &[],
+                            clearance,
+                        )
+                    {
+                        continue;
+                    }
+                    seen[next] = true;
+                    stack.push(next);
+                }
+            }
+            if !component.iter().any(|index| nodes.contains(index)) {
+                if let Some(&best) = component
+                    .iter()
+                    .max_by(|&&a, &&b| wall[a].total_cmp(&wall[b]).then(cells[b].cmp(&cells[a])))
+                {
+                    nodes.push(best);
+                }
+            }
+        }
+        nodes.sort_unstable();
+        nodes
+    }
+
+    #[test]
+    fn placement_matches_general_selection() {
+        for levels in [&[0][..], &[0, 1, 5][..]] {
+            let mut cells = Vec::new();
+            for x in 0..8 {
+                for y in 0..5 {
+                    for &z in levels {
+                        cells.push(SurfaceCell::new(x, y, z));
+                    }
+                }
+            }
+            cells.push(SurfaceCell::new(20, 0, 0));
+            let wall = (0..cells.len())
+                .map(|index| (index % 4) as f32)
+                .collect::<Vec<_>>();
+            let forced = [cells[0], cells[0], cells[5], SurfaceCell::new(100, 100, 0)];
+            for spacing in [1, 2, 3] {
+                for clearance in [0, 2, 9] {
+                    let config = GraphConfig {
+                        node_spacing_cells: spacing,
+                        wall_clearance_cells: clearance,
+                        max_link_cells: 1,
+                        ..GraphConfig::default()
+                    };
+                    let columns = ColumnGrid::from_sorted_indexed(&cells);
+                    let adjacency = crate::adjacency::build_adjacency_with_columns(&cells, &columns, config);
+                    assert_eq!(
+                        place_nodes_with_forced(&cells, &adjacency, &columns, &wall, config, &forced),
+                        general_placement(&cells, &adjacency, &wall, config, &forced),
+                        "spacing={spacing} clearance={clearance} layers={levels:?}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn occupied_wall_distance_ignores_lidar_floor_shadows_and_marks_solid_walls() {
+        // 7x7 floor at z=0 with:
+        // - a 1-cell LiDAR floor shadow at (3, 3) directly under a 2F ceiling at z=10
+        // - a thin 1-cell solid partition wall at (2, 3, 1..=3) (no floor surface at (2, 3))
+        let mut cells = Vec::new();
+        for x in 0..7 {
+            for y in 0..7 {
+                if (x == 3 && y == 3) || (x == 2 && y == 3) {
+                    continue;
+                }
+                cells.push(SurfaceCell::new(x, y, 0));
+            }
+        }
+        cells.push(SurfaceCell::new(3, 3, 10));
+        cells.sort_unstable();
+
+        let config = GraphConfig {
+            node_spacing_cells: 1,
+            max_link_cells: 1,
+            wall_clearance_cells: 1,
+            ..GraphConfig::default()
+        };
+        let columns = ColumnGrid::from_sorted_indexed(&cells);
+        let adjacency = crate::adjacency::build_adjacency_with_columns(&cells, &columns, config);
+
+        let mut occupied_cells = cells.clone();
+        for z in 1..=3 {
+            occupied_cells.push(SurfaceCell::new(2, 3, z));
+        }
+        occupied_cells.sort_unstable();
+        occupied_cells.dedup();
+        let occupied = ColumnGrid::from_sorted_z(&occupied_cells);
+
+        let wall = wall_distances_grid_with_occupied(
+            &cells,
+            &adjacency,
+            &columns,
+            1,
+            Some((&occupied, 3)),
+            None,
+        );
+        let next_to_shadow = columns.find_index(SurfaceCell::new(4, 3, 0)).unwrap();
+        let next_to_solid = columns.find_index(SurfaceCell::new(1, 3, 0)).unwrap();
+        let outer_edge = columns.find_index(SurfaceCell::new(6, 3, 0)).unwrap();
+        assert!(
+            wall[next_to_shadow] >= 1.0,
+            "LiDAR floor shadow under 2F ceiling must not erode neighbor: wall={}",
+            wall[next_to_shadow]
+        );
+        assert_eq!(wall[next_to_solid], 0.0, "solid body-height wall must have wall=0");
+        assert_eq!(wall[outer_edge], 0.0, "outer cliff edge must still have wall=0");
+    }
+
+    // 0.80 m sheer drop-off (z=4 upper ledge over z=0 lower floor, res=0.20 m) must mark
+    // upper cliff edge wall=0 even with metric_step=0.28 m and step_cells=2.
+    #[test]
+    fn sheer_cliff_marks_wall_zero() {
+        let mut cells = Vec::new();
+        let mut surface_z = Vec::new();
+        for x in 0..16 {
+            for y in 0..9 {
+                let (cz, zm) = if x <= 7 { (4, 0.80_f32) } else { (0, 0.00_f32) };
+                cells.push(SurfaceCell::new(x, y, cz));
+                surface_z.push(zm);
+            }
+        }
+        let config = GraphConfig {
+            node_spacing_cells: 1,
+            max_link_cells: 2,
+            max_step_cells: 2,
+            wall_clearance_cells: 1,
+            ..GraphConfig::default()
+        };
+        let columns = ColumnGrid::from_sorted_indexed(&cells);
+        let metric = crate::adjacency::MetricStep::new(&surface_z, 0.28, 0.20);
+        let adjacency =
+            crate::adjacency::build_adjacency_with_columns_metric(&cells, &columns, config, metric);
+        let occupied = ColumnGrid::from_sorted_z(&cells);
+        let wall = wall_distances_grid_with_occupied(
+            &cells,
+            &adjacency,
+            &columns,
+            2,
+            Some((&occupied, 4)),
+            Some((&surface_z, 0.28)),
+        );
+        let upper_edge = columns.find_index(SurfaceCell::new(7, 4, 4)).unwrap();
+        let upper_inner = columns.find_index(SurfaceCell::new(5, 4, 4)).unwrap();
+        let lower_edge = columns.find_index(SurfaceCell::new(8, 4, 0)).unwrap();
+        assert_eq!(wall[upper_edge], 0.0, "0.80 m upper cliff edge must have wall=0");
+        assert!(wall[upper_inner] >= 2.0, "interior upper floor must keep clearance");
+        assert_eq!(wall[lower_edge], 0.0, "0.80 m lower cliff foot must have wall=0");
+    }
+
+    #[test]
+    fn delta_stepping_matches_dijkstra() {
+        // 240x240 floor (z=0) with obstacle cutouts, a solid partition wall, a ramp
+        // rising from z=0 to z=4 at x=116..120, and an overlapping upper deck across
+        // strip boundaries (>= 65_536 cells).
+        let mut cells = Vec::with_capacity(68_000);
+        for x in 0..240 {
+            for y in 0..240 {
+                let in_hole = (60..75).contains(&x) && (60..75).contains(&y)
+                    || (160..180).contains(&x) && (120..150).contains(&y)
+                    || (x == 90 && (30..80).contains(&y));
+                if !in_hole {
+                    cells.push(SurfaceCell::new(x, y, 0));
+                }
+                if (116..120).contains(&x) && (20..40).contains(&y) {
+                    cells.push(SurfaceCell::new(x, y, x - 115));
+                }
+                if (120..220).contains(&x) && (0..100).contains(&y) {
+                    let upper_hole = (150..160).contains(&x) && (40..55).contains(&y);
+                    if !upper_hole {
+                        cells.push(SurfaceCell::new(x, y, 4));
+                    }
+                }
+            }
+        }
+        cells.sort_unstable();
+        cells.dedup();
+        assert!(cells.len() >= DELTA_STEP_MIN_CELLS);
+
+        let config = GraphConfig {
+            node_spacing_cells: 2,
+            max_link_cells: 1,
+            max_step_cells: 1,
+            horizontal_hop_cells: 1,
+            wall_clearance_cells: 1,
+            ..GraphConfig::default()
+        };
+        let columns = ColumnGrid::from_sorted_indexed(&cells);
+        let adjacency = crate::adjacency::build_adjacency_with_columns(&cells, &columns, config);
+
+        let mut occ_cells = cells.clone();
+        for y in 30..80 {
+            for z in 1..=3 {
+                occ_cells.push(SurfaceCell::new(90, y, z));
+            }
+        }
+        occ_cells.sort_unstable();
+        occ_cells.dedup();
+        let occupied = ColumnGrid::from_sorted_z(&occ_cells);
+        let occ_arg = Some((&occupied, 3));
+
+        let mut ref_dist = vec![f32::INFINITY; cells.len()];
+        let mut ref_queue = MinQueue::new();
+        let strip_len = cells.len().div_ceil(4);
+        let mut seeds_per_strip = vec![Vec::new(); cells.len().div_ceil(strip_len)];
+        for (idx, &cell) in cells.iter().enumerate() {
+            if let Some(sd) = wall_seed_distance(idx, cell, &columns, 1, occ_arg, None, 0.20) {
+                ref_dist[idx] = sd;
+                ref_queue.push(Reverse((OrderedF32(sd), idx as u32)));
+                seeds_per_strip[idx / strip_len].push((idx as u32, sd));
+            }
+        }
+        let expected = finish_wall_dijkstra(ref_dist, ref_queue, &adjacency);
+        let delta = delta_step_wall_distances(cells.len(), &adjacency, strip_len, seeds_per_strip);
+        let full = wall_distances_grid_with_occupied(&cells, &adjacency, &columns, 1, occ_arg, None);
+
+        assert_eq!(delta.len(), expected.len());
+        assert_eq!(full.len(), expected.len());
+        for i in 0..cells.len() {
+            let e = expected[i];
+            let d = delta[i];
+            let f = full[i];
+            assert!(
+                (e.is_infinite() && d.is_infinite()) || (d - e).abs() <= 1e-5,
+                "delta mismatch at idx={i} cell={:?}: delta={d} expected={e}",
+                cells[i]
+            );
+            assert!(
+                (e.is_infinite() && f.is_infinite()) || (f - e).abs() <= 1e-5,
+                "wall_distances mismatch at idx={i} cell={:?}: full={f} expected={e}",
+                cells[i]
+            );
+        }
+    }
+
+    #[test]
+    fn fast_coverage_matches_full_dfs() {
+        // Case 1: main room + isolated T-branch whose side arm sits on DFS stack when
+        // the stem hits a covered cell + disconnected singletons and multi-cell/multi-floor islands.
+        let mut cells = Vec::new();
+        for x in 0..10 {
+            for y in 0..10 {
+                cells.push(SurfaceCell::new(x, y, 0));
+            }
+        }
+        for x in 20..=23 {
+            cells.push(SurfaceCell::new(x, 5, 0));
+        }
+        for y in 6..=8 {
+            cells.push(SurfaceCell::new(20, y, 0));
+        }
+        cells.push(SurfaceCell::new(30, 0, 0));
+        cells.push(SurfaceCell::new(35, 0, 0));
+        cells.push(SurfaceCell::new(40, 0, 5));
+        for x in 50..=51 {
+            for y in 0..=1 {
+                cells.push(SurfaceCell::new(x, y, 0));
+            }
+        }
+        for x in 60..65 {
+            cells.push(SurfaceCell::new(x, 0, 0));
+        }
+        for x in 70..74 {
+            cells.push(SurfaceCell::new(x, 0, 0));
+            cells.push(SurfaceCell::new(x, 0, 6));
+        }
+        cells.sort_unstable();
+        cells.dedup();
+
+        let wall: Vec<f32> = cells
+            .iter()
+            .map(|c| {
+                if c.x == 63 && c.y == 0 && c.z == 0 {
+                    1.5
+                } else if c.x < 10 && c.y < 10 {
+                    c.x.min(9 - c.x).min(c.y).min(9 - c.y) as f32
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let columns = ColumnGrid::from_sorted_indexed(&cells);
+        let forced = [SurfaceCell::new(23, 5, 0)];
+        for spacing in [1, 2, 3, 5] {
+            for clearance in [0, 2, 5] {
+                let config = GraphConfig {
+                    node_spacing_cells: spacing,
+                    wall_clearance_cells: clearance,
+                    max_link_cells: 1,
+                    ..GraphConfig::default()
+                };
+                let adjacency =
+                    crate::adjacency::build_adjacency_with_columns(&cells, &columns, config);
+                assert_eq!(
+                    place_nodes_with_forced(&cells, &adjacency, &columns, &wall, config, &forced),
+                    general_placement(&cells, &adjacency, &wall, config, &forced),
+                    "islands spacing={spacing} clearance={clearance}",
+                );
+                assert_eq!(
+                    place_nodes_with_forced(&cells, &adjacency, &columns, &wall, config, &[]),
+                    general_placement(&cells, &adjacency, &wall, config, &[]),
+                    "islands no-forced spacing={spacing} clearance={clearance}",
+                );
+            }
+        }
+
+        // Case 2: >= PARALLEL_COVER_CELLS cells exercising parallel build_covered_mask,
+        // wide uncovered wall border, and disconnected singletons/islands.
+        let side = 364i32;
+        let mut big = Vec::with_capacity((side * side) as usize + 16);
+        for x in 0..side {
+            for y in 0..side {
+                big.push(SurfaceCell::new(x, y, 0));
+            }
+        }
+        big.push(SurfaceCell::new(400, 0, 0));
+        big.push(SurfaceCell::new(405, 0, 0));
+        for x in 420..425 {
+            big.push(SurfaceCell::new(x, 0, 0));
+        }
+        big.sort_unstable();
+        assert!(big.len() >= PARALLEL_COVER_CELLS);
+
+        let big_wall: Vec<f32> = big
+            .iter()
+            .map(|c| {
+                if c.x < side && c.y < side {
+                    c.x.min(side - 1 - c.x).min(c.y).min(side - 1 - c.y) as f32
+                } else if c.x == 422 {
+                    2.0
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let big_config = GraphConfig {
+            node_spacing_cells: 36,
+            wall_clearance_cells: 10,
+            max_link_cells: 1,
+            ..GraphConfig::default()
+        };
+        let big_cols = ColumnGrid::from_sorted_indexed(&big);
+        let big_adj =
+            crate::adjacency::build_adjacency_with_columns(&big, &big_cols, big_config);
+        assert_eq!(
+            place_nodes_with_forced(&big, &big_adj, &big_cols, &big_wall, big_config, &[]),
+            general_placement(&big, &big_adj, &big_wall, big_config, &[]),
+        );
+    }
+
+    // Coarse `clearance == 1` stair exemption must reject floating tree canopies and single
+    // curbs while exempting genuine multi-step walled staircases anchored to an open floor.
+    #[test]
+    fn stair_exempt_filters_noise() {
+        let mut cells = Vec::new();
+        let mut z_map = Vec::new();
+        // 1. Open floor 7x7 at x=0..7, y=0..7 (interior has wall >= 2) at z=0.0 m.
+        for x in 0..7 {
+            for y in 0..7 {
+                cells.push(SurfaceCell::new(x, y, 0));
+                z_map.push(0.0_f32);
+            }
+        }
+        // 2. Real 6-step narrow walled staircase extending from x=7..13 along y=3 (0.18 m/step).
+        for step in 1..=6i32 {
+            let z_m = (step as f32) * 0.18;
+            let cz = (z_m / 0.20).floor() as i32;
+            cells.push(SurfaceCell::new(6 + step, 3, cz));
+            z_map.push(z_m);
+        }
+        // 3. Single 0.18 m curb along x=7, y=0 (1 step only, no consecutive flight).
+        cells.push(SurfaceCell::new(7, 0, 0));
+        z_map.push(0.18);
+        // 4. Floating tree-canopy stair-like blob far away at x=30..35, y=0 (wall == 0 everywhere).
+        for step in 0..=5i32 {
+            let z_m = (step as f32) * 0.18;
+            let cz = (z_m / 0.20).floor() as i32;
+            cells.push(SurfaceCell::new(30 + step, 0, cz));
+            z_map.push(z_m);
+        }
+        let mut paired: Vec<(SurfaceCell, f32)> = cells.into_iter().zip(z_map).collect();
+        paired.sort_unstable_by_key(|&(c, _)| c);
+        let cells: Vec<SurfaceCell> = paired.iter().map(|&(c, _)| c).collect();
+        let sz: Vec<f32> = paired.iter().map(|&(_, z)| z).collect();
+        let columns = ColumnGrid::from_sorted_indexed(&cells);
+        let cfg = GraphConfig {
+            node_spacing_cells: 1,
+            max_link_cells: 2,
+            wall_clearance_cells: 1,
+            max_step_cells: 2,
+            ..GraphConfig::default()
+        };
+        let adj = crate::adjacency::build_adjacency_with_columns(&cells, &columns, cfg);
+        let wall = wall_distances_grid_with_occupied(&cells, &adj, &columns, 2, None, Some((&sz, 0.28)));
+        let exempt =
+            compute_stair_exempt(&cells, &columns, &wall, cfg, 0.0, Some(&sz), 0.28, 0.20);
+        assert!(!exempt.is_empty());
+
+        let idx_of = |x: i32, y: i32| {
+            cells
+                .iter()
+                .position(|c| c.x == x && c.y == y)
+                .expect("cell present")
+        };
+        assert_eq!(
+            exempt[idx_of(9, 3)],
+            1,
+            "middle tread of anchored 5-step flight must be exempted"
+        );
+        assert_eq!(
+            exempt[idx_of(7, 0)],
+            0,
+            "single 0.18 m curb must not be exempted"
+        );
+        assert_eq!(
+            exempt[idx_of(32, 0)],
+            0,
+            "floating tree-canopy blob with no open floor must not be exempted"
+        );
+    }
+
+    // Wall-foot LiDAR shadows (empty cell in front of a concrete wall) must seed true
+    // distance (>= 1.0) instead of wall=0, while real adjacent walls and open cliffs stay 0.
+    #[test]
+    fn wall_foot_shadow_vs_real_wall_and_cliff() {
+        // Corridor x=1..=3, y=0..=8 at z=0:
+        // - Left side x=0 has a concrete wall right next to x=1 -> wall[x=1] must be 0.0.
+        // - Right side has an unscanned 1-cell shadow at x=4 and a concrete wall at x=5 ->
+        //   wall[x=3] must be 1.0 (not 0.0), keeping the corridor passable at clearance=1.
+        // - South/north ends y=0 and y=8 face open void (cliff) -> wall=0.0.
+        let mut cells = Vec::new();
+        let mut occ = Vec::new();
+        for y in 0..=8 {
+            for z in 0..=3 {
+                occ.push(SurfaceCell::new(0, y, z));
+                occ.push(SurfaceCell::new(5, y, z));
+            }
+            for x in 1..=3 {
+                cells.push(SurfaceCell::new(x, y, 0));
+                occ.push(SurfaceCell::new(x, y, 0));
+            }
+        }
+        cells.sort_unstable();
+        occ.sort_unstable();
+        occ.dedup();
+        let cols = ColumnGrid::from_sorted_indexed(&cells);
+        let occ_cols = ColumnGrid::from_sorted_z(&occ);
+        let cfg = GraphConfig {
+            node_spacing_cells: 1,
+            max_link_cells: 1,
+            wall_clearance_cells: 1,
+            max_step_cells: 1,
+            ..GraphConfig::default()
+        };
+        let adj = crate::adjacency::build_adjacency_with_columns(&cells, &cols, cfg);
+        let wall = wall_distances_grid_with_occupied_metric(
+            &cells,
+            &adj,
+            &cols,
+            1,
+            Some((&occ_cols, 3)),
+            None,
+            None,
+            0.20,
+        );
+        let idx = |x: i32, y: i32| cells.iter().position(|c| c.x == x && c.y == y).unwrap();
+        assert_eq!(wall[idx(1, 4)], 0.0, "adjacent concrete wall must stay 0.0");
+        assert!(
+            (wall[idx(3, 4)] - 1.0).abs() < 1e-4,
+            "1-cell wall-foot shadow in front of wall must seed 1.0, got {}",
+            wall[idx(3, 4)]
+        );
+        assert!(
+            (wall[idx(2, 4)] - 1.0).abs() < 1e-4,
+            "corridor center must have wall >= 1.0, got {}",
+            wall[idx(2, 4)]
+        );
+        assert_eq!(wall[idx(2, 0)], 0.0, "open void cliff edge must stay 0.0");
+        assert_eq!(wall[idx(2, 8)], 0.0, "open void cliff edge must stay 0.0");
+    }
+
+    // Diagonal occupied wall corners seed exact Euclidean offset (sqrt(2)/2 - 0.5 ≈ 0.2071)
+    // and diagonal cliff drops seed 0.0.
+    #[test]
+    fn diag_wall_corner_seeds_exact_offset() {
+        let mut cells = Vec::new();
+        let mut occ = Vec::new();
+        for x in 0..=10 {
+            for y in 0..=10 {
+                if x == 5 && y == 5 {
+                    for z in 0..=4 {
+                        occ.push(SurfaceCell::new(x, y, z));
+                    }
+                    continue;
+                }
+                cells.push(SurfaceCell::new(x, y, 0));
+                occ.push(SurfaceCell::new(x, y, 0));
+            }
+        }
+        cells.sort_unstable();
+        occ.sort_unstable();
+        occ.dedup();
+        let cols = ColumnGrid::from_sorted_indexed(&cells);
+        let occ_cols = ColumnGrid::from_sorted_z(&occ);
+        let cfg = GraphConfig {
+            node_spacing_cells: 1,
+            max_link_cells: 1,
+            wall_clearance_cells: 1,
+            max_step_cells: 1,
+            ..GraphConfig::default()
+        };
+        let adj = crate::adjacency::build_adjacency_with_columns(&cells, &cols, cfg);
+        let wall = wall_distances_grid_with_occupied_metric(
+            &cells,
+            &adj,
+            &cols,
+            1,
+            Some((&occ_cols, 3)),
+            None,
+            None,
+            0.20,
+        );
+        let idx = |x: i32, y: i32| cells.iter().position(|c| c.x == x && c.y == y).unwrap();
+        assert_eq!(wall[idx(4, 5)], 0.0);
+        assert!(
+            (wall[idx(4, 4)] - (std::f32::consts::FRAC_1_SQRT_2 - 0.5)).abs() < 1e-4,
+            "diagonal corner should seed ~0.2071, got {}",
+            wall[idx(4, 4)]
+        );
+    }
+
+    // Unscanned empty diagonal void whose two orthogonal cardinal neighbors are walkable floor
+    // must seed DIAG_CORNER_SEED (~0.2071), never stricter (0.0) than a solid wall.
+    #[test]
+    fn diag_void_corner_matches_wall_corner() {
+        let mut cells = Vec::new();
+        for x in 0..=10 {
+            for y in 0..=10 {
+                // Cut out an entire quadrant x >= 6, y >= 6 (unscanned empty void > 0.80 m deep).
+                if x >= 6 && y >= 6 {
+                    continue;
+                }
+                cells.push(SurfaceCell::new(x, y, 0));
+            }
+        }
+        cells.sort_unstable();
+        let cols = ColumnGrid::from_sorted_indexed(&cells);
+        let cfg = GraphConfig {
+            node_spacing_cells: 1,
+            max_link_cells: 1,
+            wall_clearance_cells: 1,
+            max_step_cells: 1,
+            ..GraphConfig::default()
+        };
+        let adj = crate::adjacency::build_adjacency_with_columns(&cells, &cols, cfg);
+        let wall = wall_distances_grid_with_occupied_metric(
+            &cells, &adj, &cols, 1, None, None, None, 0.20,
+        );
+        let idx = |x: i32, y: i32| cells.iter().position(|c| c.x == x && c.y == y).unwrap();
+        assert_eq!(wall[idx(5, 6)], 0.0, "cardinal void edge must stay 0.0");
+        assert_eq!(wall[idx(6, 5)], 0.0, "cardinal void edge must stay 0.0");
+        assert!(
+            (wall[idx(5, 5)] - (std::f32::consts::FRAC_1_SQRT_2 - 0.5)).abs() < 1e-4,
+            "inner diagonal void corner with both cardinals floor must seed ~0.2071, got {}",
+            wall[idx(5, 5)]
+        );
+    }
+
+    // Narrow 2-cell balustrade crest (+0.8 m above 2F) must never enter stair_exempt,
+    // while an adjacent 1.0 m-wide staircase remains exempted.
+    #[test]
+    fn balustrade_crest_rejected_from_stair_exempt() {
+        let res = 0.10_f64;
+        let mut paired: Vec<(SurfaceCell, f32)> = Vec::new();
+        // 2F open floor: x in 0..16, y in 0..30 at z = 3.80 m.
+        for x in 0..16 {
+            for y in 0..30 {
+                let cz = (3.80 / res - 0.5).floor() as i32;
+                paired.push((SurfaceCell::new(x, y, cz), 3.80));
+            }
+        }
+        // 2-cell balustrade top at x = 16..=17, y = 5..=24 rising 0.8 m above 2F (z = 4.60 m),
+        // with a small noisy ramp up at y = 5..=8 and drop to void on x = 18.
+        for y in 5..=24 {
+            let z = if y <= 8 {
+                3.80 + (y - 4) as f32 * 0.20
+            } else {
+                4.60
+            };
+            let cz = (f64::from(z) / res - 0.5).floor() as i32;
+            for x in 16..=17 {
+                paired.push((SurfaceCell::new(x, y, cz), z));
+            }
+        }
+        paired.sort_unstable_by_key(|&(c, _)| c);
+        let cells: Vec<SurfaceCell> = paired.iter().map(|&(c, _)| c).collect();
+        let sz: Vec<f32> = paired.iter().map(|&(_, z)| z).collect();
+        let cols = ColumnGrid::from_sorted_indexed(&cells);
+        let cfg = GraphConfig {
+            node_spacing_cells: 4,
+            max_link_cells: 4,
+            wall_clearance_cells: 3,
+            max_step_cells: 3,
+            ..GraphConfig::default()
+        };
+        let metric = crate::adjacency::MetricStep::new(&sz, 0.265, res);
+        let adj = crate::adjacency::build_adjacency_with_columns_metric(&cells, &cols, cfg, metric);
+        let wall =
+            wall_distances_grid_with_occupied_metric(&cells, &adj, &cols, 3, None, None, Some((&sz, 0.265)), res);
+        let exempt = compute_stair_exempt(&cells, &cols, &wall, cfg, 2.6, Some(&sz), 0.265, res);
+        if !exempt.is_empty() {
+            for (i, c) in cells.iter().enumerate() {
+                if (16..=17).contains(&c.x) && (10..=22).contains(&c.y) {
+                    assert_eq!(
+                        exempt[i], 0,
+                        "narrow balustrade top {c:?} (z={}) must not be stair_exempt",
+                        sz[i]
+                    );
+                }
+            }
+        }
+    }
+
+    // With spacing = 4, placing a node on one side of a 1-cell thin partition wall must NOT
+    // suppress candidate nodes on the opposite side of the partition.
+    #[test]
+    fn spacing4_near_wall_respects_partition() {
+        let mut cells = Vec::new();
+        for x in 0..20 {
+            for y in 0..=10 {
+                if y == 5 {
+                    continue; // thin 1-cell partition separating two corridors
+                }
+                cells.push(SurfaceCell::new(x, y, 0));
+            }
+        }
+        cells.sort_unstable();
+        let cols = ColumnGrid::from_sorted_indexed(&cells);
+        let cfg = GraphConfig {
+            node_spacing_cells: 4,
+            max_link_cells: 1,
+            wall_clearance_cells: 1,
+            max_step_cells: 1,
+            ..GraphConfig::default()
+        };
+        let adj = crate::adjacency::build_adjacency_with_columns(&cells, &cols, cfg);
+        let wall = wall_distances_grid_with_occupied(&cells, &adj, &cols, 1, None, None);
+        let placed = place_nodes_with_forced(&cells, &adj, &cols, &wall, cfg, &[]);
+        let south = placed.iter().filter(|&&i| cells[i].y < 5).count();
+        let north = placed.iter().filter(|&&i| cells[i].y > 5).count();
+        assert!(south >= 4, "south corridor should have >= 4 nodes, got {south}");
+        assert!(north >= 4, "north corridor should have >= 4 nodes, got {north}");
+    }
+
+    // Gentle 7 deg sidewalk borders must NOT strip wall clearance via stair_exempt.
+    #[test]
+    fn stair_exempt_rejects_gentle_slope() {
+        let res = 0.10_f64;
+        let mut paired: Vec<(SurfaceCell, f32)> = Vec::new();
+        for x in 0..40 {
+            let z = x as f32 * 0.012;
+            let cz = (f64::from(z) / res - 0.5).floor() as i32;
+            for y in 0..6 {
+                paired.push((SurfaceCell::new(x, y, cz), z));
+            }
+        }
+        paired.sort_unstable_by_key(|&(c, _)| c);
+        let cells: Vec<SurfaceCell> = paired.iter().map(|&(c, _)| c).collect();
+        let sz: Vec<f32> = paired.iter().map(|&(_, z)| z).collect();
+        let cols = ColumnGrid::from_sorted_indexed(&cells);
+        let cfg = GraphConfig {
+            node_spacing_cells: 2,
+            max_link_cells: 3,
+            wall_clearance_cells: 1,
+            max_step_cells: 3,
+            ..GraphConfig::default()
+        };
+        let metric = crate::adjacency::MetricStep::new(&sz, 0.265, res);
+        let adj = crate::adjacency::build_adjacency_with_columns_metric(&cells, &cols, cfg, metric);
+        let wall = wall_distances_grid_with_occupied_metric(
+            &cells,
+            &adj,
+            &cols,
+            2,
+            None,
+            None,
+            Some((&sz, 0.265)),
+            res,
+        );
+        let exempt = compute_stair_exempt(&cells, &cols, &wall, cfg, 1.0, Some(&sz), 0.265, res);
+        assert!(exempt.is_empty(), "7 deg sidewalk border must not be exempted");
+    }
+
+    // 0.10 m mezzanine at z=1.50 m overlooking 1F at z=0.00 m (zero shadows) must mark
+    // the upper cliff edge wall=0 instead of treating distant 1F as a same-layer resume.
+    #[test]
+    fn mezzanine_cliff_marks_wall_zero() {
+        let res = 0.10_f64;
+        let cz_1f = (0.00_f64 / res - 0.5).floor() as i32;
+        let cz_2f = (1.50_f64 / res - 0.5).floor() as i32;
+        let mut paired: Vec<(SurfaceCell, f32)> = Vec::new();
+        for x in 0..=25 {
+            for y in 0..=10 {
+                paired.push((SurfaceCell::new(x, y, cz_1f), 0.00_f32));
+                if x <= 10 {
+                    paired.push((SurfaceCell::new(x, y, cz_2f), 1.50_f32));
+                }
+            }
+        }
+        paired.sort_unstable_by_key(|&(c, _)| c);
+        let cells: Vec<SurfaceCell> = paired.iter().map(|&(c, _)| c).collect();
+        let sz: Vec<f32> = paired.iter().map(|&(_, z)| z).collect();
+        let cols = ColumnGrid::from_sorted_indexed(&cells);
+        let occ_cols = ColumnGrid::from_sorted_z(&cells);
+        let metric_occ = MetricOccClearance {
+            grid: &cols,
+            min_z: &sz,
+            max_z: &sz,
+            clearance_m: 0.74,
+        };
+        let cfg = GraphConfig {
+            node_spacing_cells: 4,
+            max_link_cells: 4,
+            wall_clearance_cells: 3,
+            max_step_cells: 3,
+            ..GraphConfig::default()
+        };
+        let metric = crate::adjacency::MetricStep::new(&sz, 0.265, res);
+        let adj = crate::adjacency::build_adjacency_with_columns_metric(&cells, &cols, cfg, metric);
+        let wall = wall_distances_grid_with_occupied_metric(
+            &cells,
+            &adj,
+            &cols,
+            3,
+            Some((&occ_cols, 8)),
+            Some(metric_occ),
+            Some((&sz, 0.265)),
+            res,
+        );
+        let edge_idx = cols.find_index(SurfaceCell::new(10, 5, cz_2f)).unwrap();
+        let inner_idx = cols.find_index(SurfaceCell::new(5, 5, cz_2f)).unwrap();
+        assert_eq!(
+            wall[edge_idx], 0.0,
+            "0.10 m mezzanine cliff edge over 1F must have wall=0"
+        );
+        assert!(
+            wall[inner_idx] >= 4.0,
+            "mezzanine interior must retain clearance, got {}",
+            wall[inner_idx]
+        );
+    }
 
     // Pass 4 bridges a 1-cell `wall = 0` tread pinch inside a verified stair flight for wider
     // robots (`clearance = 1.85`) while keeping flat-room debris and balustrade crests excluded.

@@ -1215,3 +1215,254 @@ fn main() -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    // Parses nested options, benchmark, escapes, and duplicate key text inside strings.
+    #[test]
+    fn parse_nested_and_escaped_request() {
+        let input = r#"{
+            "map_path": "D:\\maps\\\"start\":[9,9,9]\\sub\\map.pcd",
+            "note": "{\"options\":{\"robot_radius\":99.0}}",
+            "start": [1.25, -2.5, 0.35],
+            "goal": [4.0, 5.0],
+            "start_yaw": 0.5,
+            "goal_yaw": null,
+            "options": {
+                "robot_radius": 0.22,
+                "max_iterations": 12345,
+                "body_collision": true,
+                "support_depth_cells": 2,
+                "same_floor_preference": true,
+                "preblocked_costmap_weight": 1.0,
+                "nested_ignored": {"max_iterations": 1, "start": [0, 0, 0]}
+            },
+            "benchmark": {
+                "samples": 5,
+                "cache_directory": "C:\\cache\\dir\t1"
+            }
+        }"#;
+        let req = parse_request(input).unwrap();
+        assert_eq!(req.map_path, "D:\\maps\\\"start\":[9,9,9]\\sub\\map.pcd");
+        assert_eq!(req.plan.start.point.x, 1.25);
+        assert_eq!(req.plan.start.point.y, -2.5);
+        assert_eq!(req.plan.start.point.z, 0.35);
+        assert_eq!(req.plan.start.has_yaw, 1);
+        assert_eq!(req.plan.start.yaw, 0.5);
+        assert_eq!(req.plan.goal.point.x, 4.0);
+        assert_eq!(req.plan.goal.point.y, 5.0);
+        assert_eq!(req.plan.goal.point.z, 0.0);
+        assert_eq!(req.plan.goal.has_yaw, 0);
+        assert_eq!(req.plan.options.robot_radius, 0.22);
+        assert_eq!(req.plan.options.max_iterations, 12345);
+        assert_eq!(req.plan.options.body_collision, 1);
+        let bench = req.benchmark.unwrap();
+        assert_eq!(bench.samples, 5);
+        assert_eq!(bench.cache_directory, PathBuf::from("C:\\cache\\dir\t1"));
+    }
+
+    // Decodes unicode and surrogate escapes and rejects malformed JSON inputs.
+    #[test]
+    fn json_unicode_and_errors() {
+        let v = parse_json(r#"{"a":"\u0041\uD83D\uDE00","n":-1.5e2}"#).unwrap();
+        let obj = req_object(&v, "root").unwrap();
+        assert_eq!(req_str(obj, "a").unwrap(), "A😀");
+        assert_eq!(opt_f64(obj, "n", 0.0).unwrap(), -150.0);
+
+        assert!(parse_json("{trailing").is_err());
+        assert!(parse_json("{} extra").is_err());
+        assert!(parse_json("{\"x\":01}").is_err());
+        assert!(parse_json("{\"x\":\"\x01\"}").is_err());
+    }
+
+    // Validates benchmark.samples bounds with the exact legacy error message.
+    #[test]
+    fn reject_invalid_benchmark_samples() {
+        for samples in ["0", "-1", "1.5", "2147483648"] {
+            let input = format!(
+                r#"{{"map_path":"m.pcd","start":[0,0,0],"goal":[1,0,0],"benchmark":{{"samples":{samples},"cache_directory":"c"}}}}"#
+            );
+            let err = parse_request(&input).err().unwrap();
+            assert_eq!(err, "benchmark samples must be a positive integer");
+        }
+    }
+
+    // Escapes Windows backslashes, quotes, and control chars into valid round-trip JSON.
+    #[test]
+    fn escape_windows_paths_and_controls() {
+        let msg = "map_path does not exist: D:\\missing\\\"dir\"\\a\nb\rc\td\x07.pcd";
+        let rendered = format_error(msg, None);
+        let parsed = parse_json(&rendered).unwrap();
+        let obj = req_object(&parsed, "error").unwrap();
+        assert_eq!(req_str(obj, "error").unwrap(), msg);
+        let diag = req_object(obj.get("diagnostics").unwrap(), "diag").unwrap();
+        assert_eq!(diag.get("octomap_file"), Some(&JsonVal::Bool(false)));
+        assert_eq!(diag.get("pcd_conversion"), Some(&JsonVal::Bool(false)));
+    }
+
+    // Parses valid no_go.json and rejects invalid schema or inverted bounds.
+    #[test]
+    fn parse_no_go_regions_validation() {
+        let ok = parse_no_go_json(
+            r#"{"schema":"lingtu.no_go.v1","frame_id":"map","regions":[{"id":"box-1","kind":"glass","min":[-1,-2,0],"max":[1,2,3]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].min.x, -1.0);
+        assert_eq!(ok[0].max.z, 3.0);
+
+        assert!(parse_no_go_json(
+            r#"{"schema":"wrong","frame_id":"map","regions":[]}"#
+        )
+        .is_err());
+        assert!(parse_no_go_json(
+            r#"{"schema":"lingtu.no_go.v1","frame_id":"map","regions":[{"id":"a","min":[1,0,0],"max":[1,2,3]}]}"#
+        )
+        .is_err());
+    }
+
+    // Runs normal, no-go detour, and benchmark flows end-to-end on a temp PCD map.
+    #[test]
+    fn end_to_end_pcd_and_benchmark() {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "lingtu_headless_bin_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let map = dir.join("map.pcd");
+        let mut pcd = String::from(
+            "VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nDATA ascii\n",
+        );
+        for x in -10..=10 {
+            for y in -6..=6 {
+                let _ = writeln!(pcd, "{} {} 0.0", (x as f64 + 0.5) * 0.2, (y as f64 + 0.5) * 0.2);
+            }
+        }
+        std::fs::write(&map, pcd).unwrap();
+
+        let mut map_json = String::new();
+        write_json_str(&mut map_json, &map.to_string_lossy());
+        let mut cache_json = String::new();
+        write_json_str(&mut cache_json, &dir.join("cache").to_string_lossy());
+
+        let req = format!(
+            r#"{{"map_path":{map_json},"start":[-1.5,0.1,0.35],"goal":[1.5,0.1,0.35],"options":{{"robot_radius":0.15,"support_height_m":0.35,"support_height_tolerance_m":0.05,"search_resolution_m":0.2}},"benchmark":{{"samples":2,"cache_directory":{cache_json}}}}}"#
+        );
+        let (out, ok) = execute(&req).unwrap();
+        assert!(ok, "expected valid plan: {out}");
+        let doc = parse_json(&out).unwrap();
+        let root = req_object(&doc, "root").unwrap();
+        assert_eq!(root.get("ok"), Some(&JsonVal::Bool(true)));
+        let bench = req_object(root.get("benchmark").unwrap(), "benchmark").unwrap();
+        assert_eq!(bench.get("same_result"), Some(&JsonVal::Bool(true)));
+        assert_eq!(bench.get("prepare_count"), Some(&JsonVal::Number(1.0)));
+        assert_eq!(bench.get("restored_cache_load_count"), Some(&JsonVal::Number(1.0)));
+
+        // Full-width no_go.json blocks the corridor.
+        std::fs::write(
+            dir.join("no_go.json"),
+            r#"{"schema":"lingtu.no_go.v1","frame_id":"map","regions":[{"id":"wall","min":[-0.2,-3.0,-0.5],"max":[0.2,3.0,1.5]}]}"#,
+        )
+        .unwrap();
+        let blocked_req = format!(
+            r#"{{"map_path":{map_json},"start":[-1.5,0.1,0.35],"goal":[1.5,0.1,0.35],"options":{{"robot_radius":0.15,"support_height_m":0.35,"support_height_tolerance_m":0.05,"search_resolution_m":0.2}}}}"#
+        );
+        let (blocked_out, blocked_ok) = execute(&blocked_req).unwrap();
+        assert!(!blocked_ok, "expected no_go wall to block route: {blocked_out}");
+        assert!(parse_json(&blocked_out).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Reuses one prepared MLS surface graph across multi-query --batch requests and refreshes no_go.
+    #[test]
+    fn batch_mode_reuses_session() {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "lingtu_headless_batch_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let map = dir.join("map.pcd");
+        let mut pcd = String::from(
+            "VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nDATA ascii\n",
+        );
+        for x in -10..=10 {
+            for y in -6..=6 {
+                let _ = writeln!(
+                    pcd,
+                    "{} {} 0.0",
+                    (x as f64 + 0.5) * 0.2,
+                    (y as f64 + 0.5) * 0.2
+                );
+            }
+        }
+        std::fs::write(&map, pcd).unwrap();
+
+        let mut map_json = String::new();
+        write_json_str(&mut map_json, &map.to_string_lossy());
+        let opts = r#"{"robot_radius":0.15,"support_height_m":0.35,"support_height_tolerance_m":0.05,"search_resolution_m":0.2}"#;
+        let stream_in = format!(
+            "\n{{\"id\":\"q0\",\"map_path\":{map_json},\"start\":[-1.5,-0.5,0.35],\"goal\":[1.5,0.5,0.35],\"options\":{opts}}}\n\
+             \n\
+             {{\"id\":\"q1\",\"map_path\":{map_json},\"start\":[-1.5,0.5,0.35],\"goal\":[1.5,-0.5,0.35],\"options\":{opts}}}\n\
+             {{\"id\":\"q2\",\"map_path\":{map_json},\"start\":[1.5,0.1,0.35],\"goal\":[-1.5,0.1,0.35],\"options\":{opts}}}\n"
+        );
+
+        let mut batch = BatchSession::new();
+        let mut out_bytes = Vec::new();
+        batch
+            .run_stream(io::Cursor::new(stream_in.as_bytes()), &mut out_bytes)
+            .unwrap();
+        let out_str = String::from_utf8(out_bytes).unwrap();
+        let lines: Vec<&str> = out_str.lines().collect();
+        assert_eq!(lines.len(), 3, "expected 3 compact JSON lines: {out_str}");
+        for (i, line) in lines.iter().enumerate() {
+            let doc = parse_json(line).unwrap();
+            let root = req_object(&doc, "batch_out").unwrap();
+            assert_eq!(
+                root.get("id"),
+                Some(&JsonVal::String(format!("q{i}"))),
+                "expected echoed query id"
+            );
+            assert_eq!(root.get("ok"), Some(&JsonVal::Bool(true)));
+            assert_eq!(root.get("reached_goal"), Some(&JsonVal::Bool(true)));
+        }
+        let stats = batch.session.stats();
+        assert_eq!(stats.prepare_count, 1);
+        assert_eq!(stats.map_load_count, 1);
+
+        // Adding no_go.json must invalidate the no-go cache without rebuilding the MLS graph.
+        std::fs::write(
+            dir.join("no_go.json"),
+            r#"{"schema":"lingtu.no_go.v1","frame_id":"map","regions":[{"id":"wall","min":[-0.2,-3.0,-0.5],"max":[0.2,3.0,1.5]}]}"#,
+        )
+        .unwrap();
+        let blocked_line = format!(
+            "{{\"id\":\"q_blocked\",\"map_path\":{map_json},\"start\":[-1.5,0.1,0.35],\"goal\":[1.5,0.1,0.35],\"options\":{opts}}}\n"
+        );
+        let mut blocked_bytes = Vec::new();
+        batch
+            .run_stream(io::Cursor::new(blocked_line.as_bytes()), &mut blocked_bytes)
+            .unwrap();
+        let blocked_str = String::from_utf8(blocked_bytes).unwrap();
+        let blocked_doc = parse_json(blocked_str.trim()).unwrap();
+        let blocked_root = req_object(&blocked_doc, "blocked_out").unwrap();
+        assert_eq!(
+            blocked_root.get("id"),
+            Some(&JsonVal::String("q_blocked".to_string()))
+        );
+        assert_eq!(blocked_root.get("ok"), Some(&JsonVal::Bool(false)));
+        assert_eq!(batch.session.stats().prepare_count, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

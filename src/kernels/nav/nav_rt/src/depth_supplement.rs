@@ -610,3 +610,325 @@ impl DepthSupplementFilter {
         changed
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_intr(w: u32, h: u32, fx: f64, fy: f64) -> DepthIntrinsics {
+        DepthIntrinsics {
+            width: w,
+            height: h,
+            fx,
+            fy,
+            cx: (w as f64) * 0.5,
+            cy: (h as f64) * 0.5,
+            depth_scale: 0.001,
+        }
+    }
+
+    fn make_u16_frame(w: u32, h: u32, depths_m: &[f64], stamp_s: f64) -> DepthFrame {
+        let mut data = Vec::with_capacity((w * h * 2) as usize);
+        for &d in depths_m {
+            let raw = if d.is_finite() && d > 0.0 {
+                (d * 1000.0).round().clamp(0.0, u16::MAX as f64) as u16
+            } else {
+                0u16
+            };
+            data.extend_from_slice(&raw.to_le_bytes());
+        }
+        DepthFrame {
+            stamp_s,
+            width: w,
+            height: h,
+            step: (w * 2) as usize,
+            encoding: "16UC1".to_owned(),
+            data,
+            source: "unit_test",
+            inline_intrinsics: None,
+        }
+    }
+
+    // Isolated depth outliers and steep silhouettes fail the 4-neighbor jump check and never confirm.
+    #[test]
+    fn depth_drops_flying_pixels() {
+        let cfg = DepthConfig {
+            enabled: true,
+            camera_to_body: [0.42, 0.0, 0.11, -FRAC_PI_2, 0.0, -FRAC_PI_2],
+            extrinsic_set: true,
+            pixel_stride: 1,
+            min_frame_hits: 1,
+            confirm_frames: 2,
+            max_hz: 30.0,
+            ..DepthConfig::default()
+        };
+        let mut filter = DepthSupplementFilter::new(cfg, 0.05);
+        let intr = make_intr(24, 24, 60.0, 60.0);
+        let pose = RigidTransform {
+            tx: 0.0,
+            ty: 0.0,
+            tz: 0.45,
+            qx: 0.0,
+            qy: 0.0,
+            qz: 0.0,
+            qw: 1.0,
+            stamp_s: 0.0,
+        };
+
+        let mut depths = vec![0.0; 24 * 24];
+        // Isolated pixel amidst zeros + single close pixel surrounded by far background.
+        depths[12 * 24 + 12] = 0.85;
+        for dv in -1isize..=1 {
+            for du in -1isize..=1 {
+                depths[((6 + dv) as usize) * 24 + ((6 + du) as usize)] = 2.20;
+            }
+        }
+        depths[6 * 24 + 6] = 0.70;
+        let frame = make_u16_frame(24, 24, &depths, 100.0);
+
+        for i in 0..3 {
+            let changed = filter.ingest_frame(&frame, &intr, &pose, 0.45, 10.0 + i as f64 * 0.1);
+            assert!(!changed);
+        }
+        assert!(filter.confirmed_points().is_empty());
+        assert_eq!(filter.stats().confirmed_voxels, 0);
+        assert_eq!(filter.stats().frames_rx, 3);
+    }
+
+    // Thunder v4 optical-to-body extrinsics project a low near-field box in the LiDAR blind cone
+    // to expected world coordinates and estimate flat-ground pitch/delta-z telemetry.
+    #[test]
+    fn depth_thunder_blind_cone() {
+        let pose6 = [0.423359, -0.000496, 0.113707, -1.919862, 0.0, -FRAC_PI_2];
+        let cam_to_body = transform_from_xyz_rpy(pose6);
+        let cfg = DepthConfig {
+            enabled: true,
+            camera_to_body: pose6,
+            extrinsic_set: true,
+            pixel_stride: 2,
+            min_frame_hits: 1,
+            confirm_frames: 2,
+            max_hz: 30.0,
+            ..DepthConfig::default()
+        };
+        let mut filter = DepthSupplementFilter::new(cfg, 0.05);
+        let w = 160u32;
+        let h = 120u32;
+        let intr = make_intr(w, h, 120.0, 120.0);
+        let support_h = 0.35;
+        let map_body = RigidTransform {
+            tx: 1.0,
+            ty: 0.0,
+            tz: support_h,
+            qx: 0.0,
+            qy: 0.0,
+            qz: 0.0,
+            qw: 1.0,
+            stamp_s: 0.0,
+        };
+
+        // Ray-cast a flat floor (z_body = -support_h) plus a low obstacle face at x_body = 0.78 m.
+        let orig = [cam_to_body.tx, cam_to_body.ty, cam_to_body.tz];
+        let r_origin = RigidTransform { tx: 0.0, ty: 0.0, tz: 0.0, ..cam_to_body };
+        let mut depths = vec![0.0; (w * h) as usize];
+        for v in 0..h as usize {
+            for u in 0..w as usize {
+                let dir_opt = [
+                    (u as f64 - intr.cx) / intr.fx,
+                    (v as f64 - intr.cy) / intr.fy,
+                    1.0,
+                ];
+                let dir_b = r_origin.transform_point(dir_opt);
+                let mut best_d = f64::INFINITY;
+                if dir_b[2] < -1e-4 {
+                    let t = (-support_h - orig[2]) / dir_b[2];
+                    if t >= 0.35 && t <= 2.40 {
+                        let xb = orig[0] + t * dir_b[0];
+                        let yb = orig[1] + t * dir_b[1];
+                        if (0.65..=1.95).contains(&xb) && yb.abs() <= 0.38 {
+                            best_d = best_d.min(t);
+                        }
+                    }
+                }
+                if dir_b[0] > 1e-4 {
+                    let t = (0.78 - orig[0]) / dir_b[0];
+                    if t >= 0.30 && t <= 2.00 {
+                        let yb = orig[1] + t * dir_b[1];
+                        let zb = orig[2] + t * dir_b[2];
+                        if yb.abs() <= 0.16 && (-0.20..=0.05).contains(&zb) {
+                            best_d = best_d.min(t);
+                        }
+                    }
+                }
+                if best_d.is_finite() {
+                    depths[v * (w as usize) + u] = best_d;
+                }
+            }
+        }
+        let mut frame = make_u16_frame(w, h, &depths, 100.0);
+
+        assert!(!filter.ingest_frame(&frame, &intr, &map_body, support_h, 10.0));
+        assert_eq!(filter.stats().confirmed_voxels, 0);
+        frame.stamp_s = 100.15;
+        assert!(filter.ingest_frame(&frame, &intr, &map_body, support_h, 10.15));
+
+        let box_hits: Vec<[f64; 3]> = filter
+            .confirmed_points()
+            .iter()
+            .copied()
+            .filter(|p| (1.70..=1.86).contains(&p[0]) && p[2] >= 0.12 && p[2] <= 0.42)
+            .collect();
+        assert!(
+            !box_hits.is_empty(),
+            "expected confirmed voxels on blind-cone box at x~1.78, got {:?}",
+            filter.confirmed_points()
+        );
+    }
+
+    #[test]
+    fn duplicate_source_stamp_ignored() {
+        let pose6 = [0.423359, -0.000496, 0.113707, -1.919862, 0.0, -FRAC_PI_2];
+        let cfg = DepthConfig {
+            enabled: true,
+            camera_to_body: pose6,
+            extrinsic_set: true,
+            pixel_stride: 2,
+            min_frame_hits: 1,
+            confirm_frames: 2,
+            max_hz: 30.0,
+            ..DepthConfig::default()
+        };
+        let mut filter = DepthSupplementFilter::new(cfg, 0.05);
+        let intr = make_intr(32, 24, 30.0, 30.0);
+        let pose = RigidTransform {
+            tx: 0.0,
+            ty: 0.0,
+            tz: 0.39,
+            qx: 0.0,
+            qy: 0.0,
+            qz: 0.0,
+            qw: 1.0,
+            stamp_s: 0.0,
+        };
+        let depths = vec![0.8; 32 * 24];
+        let frame_a = make_u16_frame(32, 24, &depths, 100.0);
+        let frame_dup = make_u16_frame(32, 24, &depths, 100.0);
+        let frame_b = make_u16_frame(32, 24, &depths, 100.15);
+
+        assert!(!filter.ingest_frame(&frame_a, &intr, &pose, 0.39, 10.0));
+        assert_eq!(filter.stats().frames_applied, 1);
+
+        // Even past min_period_s, identical stamp_s must not count toward 2-frame confirmation.
+        assert!(!filter.ingest_frame(&frame_dup, &intr, &pose, 0.39, 10.2));
+        assert_eq!(filter.stats().frames_applied, 1);
+        assert_eq!(filter.stats().confirmed_voxels, 0);
+
+        assert!(filter.ingest_frame(&frame_b, &intr, &pose, 0.39, 10.35));
+        assert_eq!(filter.stats().frames_applied, 2);
+        assert!(filter.stats().confirmed_voxels > 0);
+    }
+
+    // Configured half-extents filter Thunder V4 front legs while default Go2 extents keep them outside.
+    #[test]
+    fn self_filter_extents() {
+        let leg_pt = [0.42, 0.25, -0.20];
+        let go2 = DepthConfig::default();
+        assert!(!chassis_self_filtered(
+            leg_pt,
+            go2.self_filter_half_length_m,
+            go2.self_filter_half_width_m,
+        ));
+        assert!(chassis_self_filtered(leg_pt, 0.50, 0.32));
+
+        // Verify end-to-end filtering of points inside configured half-length/width.
+        let cfg = DepthConfig {
+            enabled: true,
+            camera_to_body: [0.0, 0.0, 0.0, -FRAC_PI_2, 0.0, -FRAC_PI_2],
+            extrinsic_set: true,
+            pixel_stride: 1,
+            min_frame_hits: 1,
+            confirm_frames: 1,
+            self_filter_half_length_m: 0.50,
+            self_filter_half_width_m: 0.32,
+            ..DepthConfig::default()
+        };
+        let mut filter = DepthSupplementFilter::new(cfg, 0.05);
+        let intr = make_intr(16, 16, 40.0, 40.0);
+        let pose = RigidTransform {
+            tx: 0.0,
+            ty: 0.0,
+            tz: 0.40,
+            qx: 0.0,
+            qy: 0.0,
+            qz: 0.0,
+            qw: 1.0,
+            stamp_s: 0.0,
+        };
+        // Depth = 0.42 m straight ahead lies inside Thunder V4's 0.50 m half-length box.
+        let frame = make_u16_frame(16, 16, &vec![0.42; 16 * 16], 1.0);
+        assert!(!filter.ingest_frame(&frame, &intr, &pose, 0.40, 1.0));
+        assert!(filter.confirmed_points().is_empty());
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_depth_ingest() {
+        let pose6 = [0.423359, -0.000496, 0.113707, -1.919862, 0.0, -FRAC_PI_2];
+        let w = 640u32;
+        let h = 480u32;
+        let intr = make_intr(w, h, 385.0, 385.0);
+        let pose = RigidTransform {
+            tx: 1.5,
+            ty: -0.4,
+            tz: 0.39,
+            qx: 0.0,
+            qy: 0.0,
+            qz: 0.258819,
+            qw: 0.9659258,
+            stamp_s: 0.0,
+        };
+        let mut depths = vec![0.0_f64; (w * h) as usize];
+        for v in 0..h as usize {
+            for u in 0..w as usize {
+                // Realistic mix: 70% valid near-field floor/wall, 30% far/zero.
+                if (u + v) % 10 < 7 {
+                    depths[v * w as usize + u] = 0.65 + 1.4 * (v as f64 / h as f64);
+                }
+            }
+        }
+        let base_frame = make_u16_frame(w, h, &depths, 1.0);
+        for stride in [4usize, 2, 1] {
+            let cfg = DepthConfig {
+                enabled: true,
+                camera_to_body: pose6,
+                extrinsic_set: true,
+                pixel_stride: stride,
+                min_frame_hits: 2,
+                confirm_frames: 2,
+                max_hz: 30.0,
+                ..DepthConfig::default()
+            };
+            let mut filter = DepthSupplementFilter::new(cfg, 0.05);
+            let mut frame = base_frame.clone();
+            let iters = 200usize;
+            // Warmup
+            for i in 0..5 {
+                frame.stamp_s = 1.0 + i as f64 * 0.1;
+                let _ = filter.ingest_frame(&frame, &intr, &pose, 0.39, 1.0 + i as f64 * 0.1);
+            }
+            let t0 = std::time::Instant::now();
+            for i in 0..iters {
+                let ts = 10.0 + i as f64 * 0.1;
+                frame.stamp_s = ts;
+                let _ = filter.ingest_frame(&frame, &intr, &pose, 0.39, ts);
+            }
+            let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            eprintln!(
+                "[depth 640x480 stride={stride}] {:.1} us/frame | active={} confirmed={}",
+                us,
+                filter.stats().active_voxels,
+                filter.stats().confirmed_voxels
+            );
+        }
+    }
+}
