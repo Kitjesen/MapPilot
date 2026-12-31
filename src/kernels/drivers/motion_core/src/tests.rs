@@ -4,6 +4,7 @@ use crate::common::*;
 use crate::config::*;
 use crate::core::*;
 use crate::posture::*;
+use crate::profile_switch::*;
 use crate::status::*;
 
 const MS: i64 = 1_000_000;
@@ -118,8 +119,11 @@ fn config_validation_matrix() {
     close(cfg.poll_hz, 10.0);
     assert_eq!(cfg.limits.command_timeout_ns, 450 * MS);
 
-    // Retired CLI profile flags and tilt env vars remain silent no-ops.
-    assert!(load_config(
+    // Data-driven stair profile config stays empty by default (never hard-coded to one robot)
+    // and honors env vars and CLI overrides.
+    assert!(cfg.stairs_up_profile.is_empty());
+    assert!(cfg.stairs_down_profile.is_empty());
+    let cli_profiles = load_config(
         |k| local.get(k).cloned(),
         &[
             "--stairs-up-profile",
@@ -128,7 +132,9 @@ fn config_validation_matrix() {
             "stairs_down_v2",
         ],
     )
-    .is_ok());
+    .unwrap();
+    assert_eq!(cli_profiles.stairs_up_profile, "stairs_cts_v39");
+    assert_eq!(cli_profiles.stairs_down_profile, "stairs_down_v2");
 
     assert!(load_config(|k| local.get(k).cloned(), &["--poll-hz", "9"]).is_err());
 
@@ -139,8 +145,11 @@ fn config_validation_matrix() {
             ("LINGTU_DRIVER_TILT_LIMIT_DEG", retired_val),
             ("LINGTU_DRIVER_PITCH_TILT_LIMIT_DEG", retired_val),
             ("LINGTU_DRIVER_STAIRS_UP_PROFILE", "stairs"),
+            ("LINGTU_DRIVER_STAIRS_DOWN_PROFILE", "stairs"),
         ]);
-        assert!(load_config(|k| m.get(k).cloned(), &[]).is_ok());
+        let loaded = load_config(|k| m.get(k).cloned(), &[]).unwrap();
+        assert_eq!(loaded.stairs_up_profile, "stairs");
+        assert_eq!(loaded.stairs_down_profile, "stairs");
     }
 
     let help = load_config(|k| empty.get(k).cloned(), &["--help"]).unwrap();
@@ -544,4 +553,297 @@ fn status_motion_run_and_json() {
     assert!(json.contains("\"odometry_to_command_ratio\": 0.466667"));
     assert!(json.contains("\"end_output_kind\": \"commanded_zero\""));
     assert_eq!(json_escape("a\"b\\c\n\x01中文"), "a\\\"b\\\\c\\n中文");
+}
+
+// --- Stair Profile Switch Tests ---
+
+struct MockOnlineProfileBody {
+    fsm: String,
+    control_free: bool,
+    current: String,
+    active_mode_id: String,
+    available: Vec<String>,
+    reject_switch_reason: Option<String>,
+    stops: u32,
+    switches: Vec<String>,
+    refreshes: u32,
+}
+
+impl MockOnlineProfileBody {
+    fn thunder_online() -> Self {
+        Self {
+            fsm: "walking".to_string(),
+            control_free: false,
+            current: "thunder_flat_v1_0_0".to_string(),
+            active_mode_id: "flat".to_string(),
+            available: vec![
+                "thunder_flat_v1_0_0".to_string(),
+                "thunder_stairs_v0_0_13".to_string(),
+                "flat".to_string(),
+                "stairs".to_string(),
+            ],
+            reject_switch_reason: None,
+            stops: 0,
+            switches: Vec::new(),
+            refreshes: 0,
+        }
+    }
+}
+
+impl ProfileBody for MockOnlineProfileBody {
+    fn read_profile(&mut self) -> ProfileState {
+        ProfileState {
+            supported: true,
+            fresh: true,
+            grounded: self.fsm == "grounded",
+            fsm: self.fsm.clone(),
+            requires_grounded: false,
+            requires_disabled: false,
+            current: self.current.clone(),
+            active_mode_id: self.active_mode_id.clone(),
+            available: self.available.clone(),
+            motors_enabled: Some(true),
+            control_free: self.control_free,
+            critical_fault: false,
+            reason: String::new(),
+        }
+    }
+
+    fn body_posture(&self) -> Posture {
+        Posture::Standing
+    }
+
+    fn stop(&mut self) -> BodyResult {
+        self.stops += 1;
+        self.control_free = true;
+        BodyResult {
+            ok: true,
+            transport_ok: true,
+            accepted: true,
+            stop_confirmed: true,
+            ..BodyResult::default()
+        }
+    }
+
+    fn act(&mut self, _: BodyAction) -> BodyResult {
+        BodyResult::default()
+    }
+
+    fn motor_power(&mut self, _: bool) -> BodyResult {
+        BodyResult::default()
+    }
+
+    fn switch_profile(&mut self, profile: &str) -> BodyResult {
+        self.switches.push(profile.to_string());
+        if let Some(reason) = &self.reject_switch_reason {
+            let mut r = BodyResult {
+                ok: false,
+                transport_ok: true,
+                accepted: false,
+                ..BodyResult::default()
+            };
+            r.state.reason = reason.clone();
+            return r;
+        }
+        match profile {
+            "stairs" | "thunder_stairs_v0_0_13" => {
+                self.current = "thunder_stairs_v0_0_13".to_string();
+                self.active_mode_id = "stairs".to_string();
+            }
+            "flat" | "thunder_flat_v1_0_0" => {
+                self.current = "thunder_flat_v1_0_0".to_string();
+                self.active_mode_id = "flat".to_string();
+            }
+            other => {
+                self.current = other.to_string();
+                self.active_mode_id = other.to_string();
+            }
+        }
+        BodyResult {
+            ok: true,
+            transport_ok: true,
+            accepted: true,
+            ..BodyResult::default()
+        }
+    }
+
+    fn refresh(&mut self) -> BodyResult {
+        self.refreshes += 1;
+        self.control_free = false;
+        let mut r = BodyResult {
+            ok: true,
+            transport_ok: true,
+            accepted: true,
+            ..BodyResult::default()
+        };
+        r.state.connected = true;
+        r.state.ready = true;
+        r.state.control_assured = true;
+        r.state.lease_valid = true;
+        r.state.motors_enabled = true;
+        r.state.fsm = "standing".to_string();
+        r
+    }
+}
+
+// Verifies flat -> stairs -> flat transitions with entry debounce, walking->standing settle,
+// mid-landing restore cancellation hysteresis, and minimum stair dwell before restore.
+#[test]
+fn profile_switch_hysteresis_and_restore() {
+    let mut body = MockOnlineProfileBody::thunder_online();
+    let mut sw = ProfileSwitch::new("stairs", "stairs");
+    let up = ProfileRequest {
+        task_id: "nav-1".to_string(),
+        requirement: "stairs_up".to_string(),
+    };
+    let restore = ProfileRequest {
+        task_id: "nav-1".to_string(),
+        requirement: "restore".to_string(),
+    };
+
+    // 1. Single transient stairs_up glitch expires without stopping or switching.
+    let mut t = 1_000 * MS;
+    sw.request(&up, t);
+    sw.step(&mut body, t, true);
+    assert_eq!(sw.stage, ProfileStage::Debouncing);
+    assert!(!sw.holds_motion());
+    t += 1_700 * MS;
+    sw.step(&mut body, t, true);
+    assert_eq!(sw.stage, ProfileStage::Idle);
+    assert!(body.switches.is_empty());
+
+    // 2. Sustained stairs_up (>= 200 ms) enters Stop, waits for walking->standing, then switches.
+    sw.request(&up, t);
+    sw.step(&mut body, t, true);
+    assert_eq!(sw.stage, ProfileStage::Debouncing);
+    t += 200 * MS;
+    sw.request(&up, t);
+    sw.step(&mut body, t, true);
+    assert_eq!(sw.stage, ProfileStage::Stop);
+    assert!(sw.holds_motion());
+    assert_eq!(sw.previous_profile, "flat");
+
+    // Stop executes; while Brainstem still reports fsm="walking", SwitchProfile must wait.
+    t += 50 * MS;
+    sw.request(&up, t);
+    sw.step(&mut body, t, true);
+    assert_eq!(body.stops, 1);
+    t += 50 * MS;
+    sw.request(&up, t);
+    sw.step(&mut body, t, true);
+    assert_eq!(sw.status().reason, "waiting_for_standing");
+    assert!(body.switches.is_empty());
+
+    // Brainstem settles to standing -> SwitchProfile("stairs") -> Confirm -> Ready.
+    body.fsm = "standing".to_string();
+    t += 50 * MS;
+    sw.request(&up, t);
+    sw.step(&mut body, t, true);
+    assert_eq!(body.switches, vec!["stairs"]);
+    assert_eq!(sw.stage, ProfileStage::Confirm);
+    t += 50 * MS;
+    sw.request(&up, t);
+    sw.step(&mut body, t, true);
+    assert_eq!(sw.stage, ProfileStage::Ready);
+    assert!(!sw.holds_motion());
+    assert!(sw.stairs_active);
+    assert_eq!(sw.status().phase, "ready");
+    assert_eq!(sw.status().active_profile, "thunder_stairs_v0_0_13");
+    let stairs_ready_t = t;
+
+    // 3. Switchback mid-landing: brief restore cancelled by stairs_up with zero extra switches.
+    t = stairs_ready_t + 500 * MS;
+    sw.request(&restore, t);
+    sw.step(&mut body, t, true);
+    assert_eq!(sw.stage, ProfileStage::Debouncing);
+    assert!(!sw.holds_motion());
+    t += 400 * MS;
+    sw.request(&up, t);
+    assert_eq!(sw.stage, ProfileStage::Ready);
+    assert_eq!(sw.status().phase, "ready");
+    assert_eq!(body.switches, vec!["stairs"]);
+
+    // 4. Restore must respect both min_dwell (2000 ms) and restore_debounce (1000 ms).
+    t = stairs_ready_t + 1_200 * MS;
+    sw.request(&restore, t);
+    sw.step(&mut body, t, true);
+    assert_eq!(sw.stage, ProfileStage::Debouncing);
+    // At +1800 ms since ready (600 ms restore): still debouncing.
+    t = stairs_ready_t + 1_800 * MS;
+    sw.request(&restore, t);
+    sw.step(&mut body, t, true);
+    assert_eq!(sw.stage, ProfileStage::Debouncing);
+    // At +2200 ms since ready (1000 ms restore, >= 2000 ms dwell): triggers restore -> flat.
+    t = stairs_ready_t + 2_200 * MS;
+    sw.request(&restore, t);
+    sw.step(&mut body, t, true);
+    assert_eq!(sw.stage, ProfileStage::Stop);
+    t += 50 * MS;
+    sw.request(&restore, t);
+    sw.step(&mut body, t, true);
+    t += 50 * MS;
+    sw.request(&restore, t);
+    sw.step(&mut body, t, true);
+    assert_eq!(body.switches, vec!["stairs", "flat"]);
+    assert_eq!(sw.stage, ProfileStage::Confirm);
+    t += 50 * MS;
+    sw.request(&restore, t);
+    sw.step(&mut body, t, true);
+    assert_eq!(sw.stage, ProfileStage::Ready);
+    assert!(!sw.holds_motion());
+    assert!(!sw.stairs_active);
+    assert_eq!(sw.status().active_profile, "thunder_flat_v1_0_0");
+}
+
+// Verifies safe fallback (unsupported, zero motion hold) when stair profile is unconfigured,
+// missing from Brainstem capabilities, or rejected at runtime.
+#[test]
+fn profile_switch_unavailable_safe_fallback() {
+    let up = ProfileRequest {
+        task_id: "nav-fb".to_string(),
+        requirement: "stairs_up".to_string(),
+    };
+
+    // Case 1: unconfigured robot (e.g. Go2) reports unsupported immediately with zero RPCs.
+    let mut uncfg = ProfileSwitch::new("", "");
+    let mut body1 = MockOnlineProfileBody::thunder_online();
+    uncfg.request(&up, 1_000 * MS);
+    uncfg.step(&mut body1, 1_000 * MS, true);
+    assert_eq!(uncfg.stage, ProfileStage::Unsupported);
+    assert_eq!(uncfg.status().reason, "stair_profile_not_configured");
+    assert!(!uncfg.holds_motion());
+    assert!(body1.switches.is_empty());
+
+    // Case 2: Brainstem only exposes flat (stairs not installed).
+    let mut body2 = MockOnlineProfileBody::thunder_online();
+    body2.available = vec!["thunder_flat_v1_0_0".to_string(), "flat".to_string()];
+    let mut sw2 = ProfileSwitch::new("stairs", "stairs");
+    sw2.request(&up, 1_000 * MS);
+    sw2.request(&up, 1_200 * MS);
+    sw2.step(&mut body2, 1_200 * MS, true);
+    assert_eq!(sw2.stage, ProfileStage::Unsupported);
+    assert_eq!(sw2.status().reason, "stair_profile_not_installed");
+    assert!(!sw2.holds_motion());
+    assert_eq!(sw2.status().active_profile, "thunder_flat_v1_0_0");
+    assert!(body2.switches.is_empty());
+
+    // Case 3: Brainstem rejects SwitchProfile("stairs") at runtime with not_found ->
+    // falls back safely on flat without latching motion hold.
+    let mut body3 = MockOnlineProfileBody::thunder_online();
+    body3.fsm = "standing".to_string();
+    body3.control_free = true;
+    body3.reject_switch_reason = Some("not_found".to_string());
+    let mut sw3 = ProfileSwitch::new("stairs", "stairs");
+    let mut t = 1_000 * MS;
+    sw3.request(&up, t);
+    t += 200 * MS;
+    sw3.request(&up, t);
+    sw3.step(&mut body3, t, true); // Inspect -> Stop
+    t += 50 * MS;
+    sw3.request(&up, t);
+    sw3.step(&mut body3, t, true); // Stop -> Switch -> rejected -> Unsupported
+    assert_eq!(sw3.stage, ProfileStage::Unsupported);
+    assert_eq!(sw3.status().reason, "stair_profile_unavailable");
+    assert!(!sw3.holds_motion());
+    assert_eq!(body3.current, "thunder_flat_v1_0_0");
 }

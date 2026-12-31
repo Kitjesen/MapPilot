@@ -104,6 +104,7 @@ impl NavdRuntime {
         let Some((pos, yaw)) = self.pose else {
             return;
         };
+        let prune_radius_m = self.cfg.live_obstacle_ray_clear_max_range_m.clamp(4.0, 10.0);
         let nav_fsm = &mut self.nav_fsm;
         self.scene
             .with_predicted_grid_view(pos, yaw, &self.geofence, true, mono_s, |view| {
@@ -112,7 +113,7 @@ impl NavdRuntime {
                 };
                 let _ = nav_fsm.prune_blockages(|r| {
                     let d_robot = (r.center_x - pos[0]).hypot(r.center_y - pos[1]);
-                    if d_robot > 4.0 {
+                    if d_robot > prune_radius_m {
                         return true;
                     }
                     let center = [r.center_x, r.center_y, r.center_z];

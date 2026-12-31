@@ -9,12 +9,13 @@ use std::time::Duration;
 use lingtu_zenoh_bus::generated::topics;
 
 use crate::common::{
-    BodyResult, BodyState, HardwareTelemetry, MotionError, Velocity, K_DRIVER_MOTION_PRINCIPAL,
-    K_LEASE_REFRESH_PERIOD_MS,
+    BodyResult, BodyState, HardwareTelemetry, MotionError, Velocity, CMD_DAMP, CMD_DISABLE_MOTORS,
+    K_DRIVER_MOTION_PRINCIPAL, K_LEASE_REFRESH_PERIOD_MS,
 };
 use crate::config::DriverConfig;
 use crate::core::{Action, ActionReason, MotionCore, STALE_SAMPLE_MAX_AGE_NS};
 use crate::posture::PostureControl;
+use crate::profile_switch::ProfileSwitch;
 use crate::runtime::body::{steady_now_ns, wall_epoch_s, Body, BodyBridge};
 use crate::runtime::bus::DriverBus;
 use crate::status::{record_motion_output, write_status_file, RuntimeStats, StatusSnapshot};
@@ -49,6 +50,7 @@ struct LoopState<'a> {
     cfg: &'a DriverConfig,
     reconnect_delay_ns: i64,
     core: MotionCore,
+    profile_switch: ProfileSwitch,
     posture_control: PostureControl,
     stats: RuntimeStats,
     last_zero_cmd_ns: i64,
@@ -76,6 +78,7 @@ impl<'a> LoopState<'a> {
             cfg,
             reconnect_delay_ns: cfg.reconnect_delay_ms.saturating_mul(MS_NS),
             core,
+            profile_switch: ProfileSwitch::new(&cfg.stairs_up_profile, &cfg.stairs_down_profile),
             posture_control: PostureControl::new(),
             stats,
             last_zero_cmd_ns: 0,
@@ -331,13 +334,27 @@ impl<'a> LoopState<'a> {
     }
 
     fn tilt_exceeded(&self, body: &dyn Body) -> bool {
-        let limit = self.cfg.tilt_limit_deg;
-        if !limit.is_finite() || limit <= 0.0 {
+        let roll_limit = self.cfg.tilt_limit_deg;
+        if !roll_limit.is_finite() || roll_limit <= 0.0 {
             return false;
         }
+        // Climbing real 34-39 deg stairs pitches the chassis past the 30 deg flat-ground
+        // cap; allow up to 45 deg pitch while a stair gait profile is active while keeping
+        // the strict roll ceiling intact against lateral rollover.
+        let active = self.stats.control.active_profile.as_str();
+        let on_stairs_profile = self.profile_switch.stairs_active
+            || (!active.is_empty()
+                && (active == self.cfg.stairs_up_profile
+                    || active == self.cfg.stairs_down_profile));
+        let pitch_limit = if on_stairs_profile {
+            roll_limit.max(45.0)
+        } else {
+            roll_limit
+        };
         let tel = body.state().telemetry;
-        let over = |deg: Option<f64>| deg.is_some_and(|v| v.is_finite() && v.abs() > limit);
-        over(tel.roll_deg) || over(tel.pitch_deg)
+        let over =
+            |deg: Option<f64>, limit: f64| deg.is_some_and(|v| v.is_finite() && v.abs() > limit);
+        over(tel.roll_deg, roll_limit) || over(tel.pitch_deg, pitch_limit)
     }
 
     fn send(&mut self, body: &mut dyn Body, bus: &mut dyn DriverBus, action: &Action, now_ns: i64) {
@@ -607,6 +624,12 @@ pub fn run_driver_loop(
         state.observe_cmd_writers(bus, now_ns);
         state.receive_command(bus);
 
+        if let Some(req) = bus.take_profile_request(wall_epoch_s()) {
+            if !state.posture_control.holds_motion() {
+                state.profile_switch.request(&req, now_ns);
+            }
+        }
+
         if let Some(req) = bus.take_posture_request() {
             let fresh_zero = state.fresh_zero(now_ns);
             let reply = {
@@ -615,6 +638,21 @@ pub fn run_driver_loop(
                     .posture_control
                     .request(&req, &mut bridge, &state.zero_producer, fresh_zero)
             };
+            let disable = req.action == CMD_DISABLE_MOTORS;
+            let damp_cmd = req.action == CMD_DAMP;
+            if (disable || damp_cmd) && reply.result.as_ref().is_some_and(|r| r.calls > 0) {
+                state.profile_switch.cancel(if damp_cmd {
+                    "emergency_damp"
+                } else {
+                    "operator_motor_disable"
+                });
+            } else if reply.new_request
+                && !disable
+                && !damp_cmd
+                && (!reply.ack.final_result || reply.ack.accepted)
+            {
+                state.profile_switch.reset_blocked();
+            }
             if let Some(ref res) = reply.result {
                 if res.calls > 0 {
                     state.stats.backend_calls += u64::from(res.calls);
@@ -629,7 +667,19 @@ pub fn run_driver_loop(
             state.next_control_state_ns = now_ns;
         }
 
+        let profile_held_before = state.profile_switch.holds_motion();
         let posture_held_before = state.posture_control.holds_motion();
+        if !body.external_selected() && !posture_held_before {
+            let fresh_zero =
+                state.fresh_zero(now_ns) || !state.core.active() || state.stats.zero_output;
+            let mut bridge = BodyBridge::new(body);
+            state.profile_switch.step(&mut bridge, now_ns, fresh_zero);
+        }
+        let profile_hold = state.profile_switch.holds_motion();
+        if !state.profile_switch.status().active_profile.is_empty() {
+            state.stats.control.active_profile =
+                state.profile_switch.status().active_profile.clone();
+        }
         let external = bus.take_external();
 
         if body.external_selected() {
@@ -684,7 +734,31 @@ pub fn run_driver_loop(
             }
             state.posture_control.observe_control(&body.state(), &state.stats.control);
             state.core.reset();
+        } else if profile_hold {
+            if !profile_held_before {
+                if state.stats.capabilities.control_lease {
+                    let _ = state.stop_and_release(
+                        body,
+                        "profile_transition",
+                        "profile_transition_stop_unconfirmed",
+                    );
+                } else {
+                    state.stats.zero_output = body.stop().confirms_stop();
+                }
+            }
+            state.stats.ready = false;
+            state.stats.control.ready = false;
+            state.stats.control.control_assured = false;
+            state.stats.control.reason = "profile_transition".to_string();
+            state.stats.body = body.state();
+            state.core.reset();
         } else if state.stats.capabilities.control_lease {
+            if profile_held_before {
+                state.next_probe_ns = now_ns;
+                state.next_acquire_ns = now_ns;
+                state.next_control_state_ns = now_ns;
+                state.idle_lease_since_ns = now_ns;
+            }
             if now_ns >= state.next_probe_ns {
                 if state.stats.control.control_assured {
                     state.refresh_control(body, bus, now_ns, false);
@@ -805,8 +879,9 @@ pub fn run_driver_loop(
                 state.next_probe_ns = send_time_ns + CONTROL_INSPECT_PERIOD_NS;
             }
         } else {
-            if posture_held_before {
+            if profile_held_before || posture_held_before {
                 state.next_probe_ns = now_ns;
+                state.next_control_state_ns = now_ns;
             }
             if now_ns >= state.next_probe_ns {
                 if !state.stats.control.control_assured {
@@ -879,7 +954,9 @@ pub fn run_driver_loop(
             next_external_state_ns = post_step_ns + EXTERNAL_STATE_PERIOD_NS;
         }
         if post_step_ns >= state.next_control_state_ns {
+            let now_wall = wall_epoch_s();
             let _ = state.publish_control_state(bus);
+            let _ = bus.write_profile_state(state.profile_switch.status(), now_wall);
             state.next_control_state_ns = post_step_ns + CONTROL_STATE_PERIOD_NS;
         }
         if post_step_ns >= next_status_ns {
@@ -1240,5 +1317,52 @@ mod tests {
         let recorded = sent.lock().unwrap();
         assert!(recorded.iter().any(|v| v.is_zero()), "expected zeroed command while tilted");
         assert!(recorded.iter().any(|v| (v.vx_mps - 0.4).abs() < 1e-9), "expected motion after recovery");
+    }
+
+    // Active stair gait allows up to 45 deg pitch for real 34-39 deg stairs while keeping
+    // the 30 deg lateral roll ceiling and 30 deg flat-ground pitch limit enforced.
+    #[test]
+    fn stairs_pitch_clamp_guards_roll() {
+        struct StubBody {
+            roll_deg: f64,
+            pitch_deg: f64,
+        }
+        impl Body for StubBody {
+            fn refresh(&mut self) -> BodyResult { BodyResult::default() }
+            fn move_vel(&mut self, _: Velocity) -> BodyResult { BodyResult::default() }
+            fn stop(&mut self) -> BodyResult { BodyResult::default() }
+            fn act(&mut self, _: crate::common::BodyAction) -> BodyResult { BodyResult::default() }
+            fn capabilities(&self) -> crate::common::Capabilities { crate::common::Capabilities::default() }
+            fn state(&self) -> BodyState {
+                BodyState {
+                    fresh: true,
+                    telemetry: HardwareTelemetry {
+                        roll_deg: Some(self.roll_deg),
+                        pitch_deg: Some(self.pitch_deg),
+                        ..HardwareTelemetry::default()
+                    },
+                    ..BodyState::default()
+                }
+            }
+            fn health(&self) -> crate::common::HealthState { crate::common::HealthState::default() }
+            fn diagnostics(&self) -> crate::common::AdapterDiagnostics { crate::common::AdapterDiagnostics::default() }
+        }
+
+        let cfg = DriverConfig {
+            tilt_limit_deg: 30.0,
+            stairs_up_profile: "stairs".to_string(),
+            stairs_down_profile: "stairs".to_string(),
+            ..DriverConfig::default()
+        };
+        let flat_body = StubBody { roll_deg: 2.0, pitch_deg: 38.0 };
+        let mut loop_state = LoopState::new(&cfg, &flat_body, 0).unwrap();
+
+        // Flat ground clamps 38 deg pitch.
+        assert!(loop_state.tilt_exceeded(&flat_body));
+        // Active stairs gait allows 38 deg pitch, still clamps >45 deg pitch and >30 deg roll.
+        loop_state.profile_switch.stairs_active = true;
+        assert!(!loop_state.tilt_exceeded(&StubBody { roll_deg: 5.0, pitch_deg: 38.0 }));
+        assert!(loop_state.tilt_exceeded(&StubBody { roll_deg: 31.0, pitch_deg: 38.0 }));
+        assert!(loop_state.tilt_exceeded(&StubBody { roll_deg: 5.0, pitch_deg: 46.0 }));
     }
 }

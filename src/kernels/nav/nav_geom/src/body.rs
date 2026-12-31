@@ -349,14 +349,18 @@ impl NavTerrain {
         self.resolution_m
     }
 
-    /// Returns true if `occupied` voxel has observed sub-voxel hit bounds and none match `hits`.
-    pub fn hit_bounds_clear_by(
+    #[inline]
+    pub fn samples(&self) -> &[LtNavAabb] {
+        &self.samples
+    }
+
+    fn visit_voxel_hits(
         &self,
         occupied: &LtNavAabb,
-        mut hits: impl FnMut(&LtNavAabb) -> bool,
-    ) -> bool {
+        mut f: impl FnMut(&LtNavAabb) -> bool,
+    ) -> (bool, bool) {
         if self.hit_buckets.is_empty() {
-            return false;
+            return (false, true);
         }
         // Reconstructing the inclusive lower face from a rolling grid's origin and
         // cell center can round it above a hit already assigned to this bucket.
@@ -399,14 +403,37 @@ impl NavTerrain {
                             continue;
                         }
                         observed = true;
-                        if hits(sample) {
-                            return false;
+                        if !f(sample) {
+                            return (true, false);
                         }
                     }
                 }
             }
         }
-        observed
+        (observed, true)
+    }
+
+    /// Returns true if `occupied` voxel has observed sub-voxel hit bounds and none match `hits`.
+    pub fn hit_bounds_clear_by(
+        &self,
+        occupied: &LtNavAabb,
+        mut hits: impl FnMut(&LtNavAabb) -> bool,
+    ) -> bool {
+        let (observed, all_clear) = self.visit_voxel_hits(occupied, |s| !hits(s));
+        observed && all_clear
+    }
+
+    /// Returns observed `(min_z, max_z)` across all hit-bounds samples inside `occupied`,
+    /// or `None` when unobserved or empty.
+    pub fn voxel_hit_z_bounds(&self, occupied: &LtNavAabb) -> Option<(f64, f64)> {
+        let mut z_lo = f64::INFINITY;
+        let mut z_hi = f64::NEG_INFINITY;
+        let (observed, _) = self.visit_voxel_hits(occupied, |s| {
+            z_lo = z_lo.min(s.center.z - s.half_size.z);
+            z_hi = z_hi.max(s.center.z + s.half_size.z);
+            true
+        });
+        observed.then_some((z_lo, z_hi))
     }
 
     /// Returns true if `occupied` voxel has observed sub-voxel hit bounds and none intersect `obb`.

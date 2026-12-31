@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::camera_recording::{
-    camera_index_path, camera_segment_index_json, extract_camera_window, parse_segment_json,
-    read_camera_segment_index, record_camera_segments, resolve_camera_segment_path, segment_json,
+    camera_index_path, camera_segment_index_json, depth_frame_layout, extract_camera_window,
+    ffmpeg_segment_args, frame_layout, parse_segment_json, read_camera_segment_index,
+    record_camera_segments, resolve_camera_segment_path, segment_json, validate_depth_codec,
     verify_camera_segments, CameraFrame, CameraFrameSource, CameraRecordingOptions,
     CameraSegmentEncoder, CameraStreamDescription, CAMERA_MCAP_PROFILE,
 };
@@ -381,12 +382,22 @@ impl CameraFrameSource for VecSource {
 }
 
 struct DummyEncoder {
+    codec: String,
     file: Option<File>,
+}
+
+impl DummyEncoder {
+    fn new(codec: &str) -> Self {
+        Self {
+            codec: codec.to_owned(),
+            file: None,
+        }
+    }
 }
 
 impl CameraSegmentEncoder for DummyEncoder {
     fn codec(&self) -> String {
-        "fake-h264".into()
+        self.codec.clone()
     }
     fn container_extension(&self) -> String {
         ".mkv".into()
@@ -446,7 +457,7 @@ fn camera_recording_round_trip_verify_and_extract() {
         ],
         next: 0,
     };
-    let mut encoder = DummyEncoder { file: None };
+    let mut encoder = DummyEncoder::new("fake-h264");
     let options = CameraRecordingOptions {
         session_directory: tmp.path.clone(),
         camera_id: "color".into(),
@@ -510,7 +521,7 @@ fn nv12_recording_round_trip() {
         frames: vec![make_nv12(1, 100, 1), make_nv12(2, 150, 2)],
         next: 0,
     };
-    let mut encoder = DummyEncoder { file: None };
+    let mut encoder = DummyEncoder::new("fake-h264");
     let options = CameraRecordingOptions {
         session_directory: tmp.path.clone(),
         camera_id: "color".into(),
@@ -539,7 +550,7 @@ fn nv12_recording_round_trip() {
         session_directory: bad_dir.path.clone(),
         ..options.clone()
     };
-    assert!(record_camera_segments(&bad_opts, &mut bad_src, &mut DummyEncoder { file: None }).is_err());
+    assert!(record_camera_segments(&bad_opts, &mut bad_src, &mut DummyEncoder::new("fake-h264")).is_err());
 
     let mut odd_nv12 = make_nv12(1, 100, 1);
     odd_nv12.height = 3;
@@ -553,7 +564,226 @@ fn nv12_recording_round_trip() {
         session_directory: odd_dir.path.clone(),
         ..options
     };
-    assert!(record_camera_segments(&odd_opts, &mut odd_src, &mut DummyEncoder { file: None }).is_err());
+    assert!(record_camera_segments(&odd_opts, &mut odd_src, &mut DummyEncoder::new("fake-h264")).is_err());
+}
+
+// 16UC1 and mono16 depth layouts enforce width*2 bytes/row, even stride padding, and odd-byte rejection.
+#[test]
+fn depth_layout_and_odd_stride() {
+    for enc in ["16UC1", "mono16"] {
+        let packed = depth_frame_layout(enc, 640, 480, 1280).unwrap();
+        assert_eq!(packed.pixel_format, "gray16le");
+        assert_eq!(packed.visible_row_bytes, 1280);
+        assert_eq!(packed.row_count, 480);
+        assert_eq!(packed.expected_payload_bytes, 640 * 2 * 480);
+        assert!(packed.is_depth);
+        assert_eq!(frame_layout(enc, 640, 480, 1280), Some(packed));
+
+        // Padded even stride is accepted and preserves visible width*2 bytes/row.
+        let padded = depth_frame_layout(enc, 4, 3, 12).unwrap();
+        assert_eq!(padded.visible_row_bytes, 8);
+        assert_eq!(padded.row_count, 3);
+        assert_eq!(padded.expected_payload_bytes, 36);
+
+        // Odd pixel dimensions are valid in gray16le when byte stride is even and >= width*2.
+        let odd_dims = depth_frame_layout(enc, 3, 3, 6).unwrap();
+        assert_eq!(odd_dims.expected_payload_bytes, 18);
+
+        // Odd byte stride, undersized stride, and zero dimensions are rejected.
+        assert!(depth_frame_layout(enc, 4, 2, 9).is_none());
+        assert!(depth_frame_layout(enc, 4, 2, 7).is_none());
+        assert!(depth_frame_layout(enc, 4, 2, 6).is_none());
+        assert!(depth_frame_layout(enc, 0, 2, 8).is_none());
+        assert!(depth_frame_layout(enc, 4, 0, 8).is_none());
+    }
+
+    // Existing color encodings remain unchanged and are rejected by depth_frame_layout.
+    assert!(depth_frame_layout("bgr8", 4, 2, 12).is_none());
+    let bgr = frame_layout("bgr8", 4, 2, 12).unwrap();
+    assert_eq!((bgr.pixel_format, bgr.expected_payload_bytes, bgr.is_depth), ("bgr24", 24, false));
+    let nv12 = frame_layout("nv12", 4, 2, 4).unwrap();
+    assert_eq!((nv12.pixel_format, nv12.expected_payload_bytes, nv12.is_depth), ("nv12", 12, false));
+}
+
+// FFmpeg args use lossless ffv1 + gray16le for 16-bit depth and reject lossy codecs like libx264.
+#[test]
+fn depth_ffmpeg_args_and_lossy_guard() {
+    assert!(validate_depth_codec("ffv1").is_ok());
+    assert!(validate_depth_codec("png").is_ok());
+    assert!(validate_depth_codec("rawvideo").is_ok());
+    assert!(validate_depth_codec("libx264").is_err());
+    assert!(validate_depth_codec("libx265").is_err());
+
+    let depth_stream = CameraStreamDescription {
+        width: 640,
+        height: 480,
+        stride: 1280,
+        encoding: "16UC1".into(),
+        frame_id: "camera_depth_optical_frame".into(),
+        fx: 382.5,
+        fy: 382.5,
+        cx: 320.0,
+        cy: 240.0,
+        depth_scale: 0.001,
+        dist_k1: 0.0,
+        dist_k2: 0.0,
+        dist_p1: 0.0,
+        dist_p2: 0.0,
+        dist_k3: 0.0,
+        nominal_fps: 30.0,
+    };
+    let args = ffmpeg_segment_args("ffv1", &depth_stream, Path::new("depth.mkv.tmp")).unwrap();
+    let has_pair = |k: &str, v: &str| args.windows(2).any(|w| w[0] == k && w[1] == v);
+    assert!(has_pair("-pixel_format", "gray16le"), "args={args:?}");
+    assert!(has_pair("-c:v", "ffv1"), "args={args:?}");
+    assert!(has_pair("-level", "3"), "args={args:?}");
+    assert!(has_pair("-g", "1"), "args={args:?}");
+    assert!(has_pair("-pix_fmt", "gray16le"), "args={args:?}");
+    assert!(has_pair("-f", "matroska"), "args={args:?}");
+    assert!(!args.iter().any(|a| a == "yuv420p"));
+
+    assert!(ffmpeg_segment_args("libx264", &depth_stream, Path::new("depth.mkv.tmp")).is_err());
+
+    let mut color_stream = depth_stream;
+    color_stream.encoding = "bgr8".into();
+    color_stream.stride = 640 * 3;
+    let cargs = ffmpeg_segment_args("libx264", &color_stream, Path::new("color.mkv.tmp")).unwrap();
+    let chas = |k: &str, v: &str| cargs.windows(2).any(|w| w[0] == k && w[1] == v);
+    assert!(chas("-pixel_format", "bgr24"));
+    assert!(chas("-c:v", "libx264"));
+    assert!(chas("-preset", "ultrafast"));
+    assert!(chas("-tune", "zerolatency"));
+    assert!(chas("-pix_fmt", "yuv420p"));
+}
+
+// Color and depth streams coexist in one session without colliding filenames and preserve intrinsics.
+#[test]
+fn coexisting_color_and_depth_segments() {
+    let tmp = TempDir::new("color_and_depth");
+    let color_frame = CameraFrame {
+        sequence: 1,
+        timestamp_ns: 1_000,
+        width: 4,
+        height: 2,
+        stride: 12,
+        encoding: "bgr8".into(),
+        frame_id: "camera_color_optical_frame".into(),
+        fx: 601.5,
+        fy: 602.5,
+        cx: 320.0,
+        cy: 240.0,
+        depth_scale: 0.001,
+        dist_k1: 0.01,
+        dist_k2: -0.02,
+        dist_p1: 0.001,
+        dist_p2: -0.001,
+        dist_k3: 0.005,
+        payload: vec![42u8; 24],
+    };
+    // 4x2 16UC1 with 2 bytes of row padding (stride = 10 -> 20 bytes total).
+    let depth_frame = CameraFrame {
+        sequence: 1,
+        timestamp_ns: 1_000,
+        width: 4,
+        height: 2,
+        stride: 10,
+        encoding: "16UC1".into(),
+        frame_id: "camera_depth_optical_frame".into(),
+        fx: 382.25,
+        fy: 382.75,
+        cx: 319.5,
+        cy: 239.5,
+        depth_scale: 0.001,
+        dist_k1: -0.05,
+        dist_k2: 0.03,
+        dist_p1: 0.002,
+        dist_p2: -0.003,
+        dist_k3: 0.007,
+        payload: vec![0xE8, 0x03, 0xD0, 0x07, 0xB8, 0x0B, 0xA0, 0x0F, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0],
+    };
+
+    let color_opts = CameraRecordingOptions {
+        session_directory: tmp.path.clone(),
+        camera_id: "color".into(),
+        segment_duration_ns: 5_000_000_000,
+        nominal_fps: 30.0,
+    };
+    let depth_opts = CameraRecordingOptions {
+        session_directory: tmp.path.clone(),
+        camera_id: "camera_depth".into(),
+        segment_duration_ns: 5_000_000_000,
+        nominal_fps: 30.0,
+    };
+
+    let color_segs = record_camera_segments(
+        &color_opts,
+        &mut VecSource { frames: vec![color_frame], next: 0 },
+        &mut DummyEncoder::new("libx264"),
+    )
+    .unwrap();
+    let depth_segs = record_camera_segments(
+        &depth_opts,
+        &mut VecSource { frames: vec![depth_frame.clone()], next: 0 },
+        &mut DummyEncoder::new("ffv1"),
+    )
+    .unwrap();
+
+    assert_eq!(color_segs[0].relative_path, "camera_color/000000.mkv");
+    assert_eq!(depth_segs[0].relative_path, "camera_depth/depth_000000.mkv");
+    assert_eq!(depth_segs[0].camera_id, "camera_depth");
+    assert_eq!(depth_segs[0].source_encoding, "16UC1");
+    assert_eq!(depth_segs[0].codec, "ffv1");
+    assert_eq!(depth_segs[0].depth_scale, 0.001);
+    assert_eq!((depth_segs[0].fx, depth_segs[0].fy, depth_segs[0].cx, depth_segs[0].cy), (382.25, 382.75, 319.5, 239.5));
+    assert_eq!((depth_segs[0].dist_k1, depth_segs[0].dist_k2, depth_segs[0].dist_p1, depth_segs[0].dist_p2, depth_segs[0].dist_k3), (-0.05, 0.03, 0.002, -0.003, 0.007));
+
+    let color_idx = camera_index_path(&tmp.path, "color").unwrap();
+    let depth_idx = camera_index_path(&tmp.path, "camera_depth").unwrap();
+    assert_eq!(color_idx, tmp.path.join("camera_color.mcap"));
+    assert_eq!(depth_idx, tmp.path.join("camera_depth.mcap"));
+    assert_eq!(camera_index_path(&tmp.path, "depth").unwrap(), depth_idx);
+
+    assert_eq!(read_camera_segment_index(&color_idx).unwrap(), color_segs);
+    assert_eq!(read_camera_segment_index(&depth_idx).unwrap(), depth_segs);
+    assert!(verify_camera_segments(&color_idx).unwrap().is_empty());
+    assert!(verify_camera_segments(&depth_idx).unwrap().is_empty());
+
+    // Extracting both color and depth into one directory must not collide on filenames.
+    let extract_dir = tmp.path.join("extracted");
+    let c_ext = extract_camera_window(&color_idx, &extract_dir, 500, 1_500).unwrap();
+    let d_ext = extract_camera_window(&depth_idx, &extract_dir, 500, 1_500).unwrap();
+    assert_eq!(c_ext, vec![extract_dir.join("000000.mkv")]);
+    assert_eq!(d_ext, vec![extract_dir.join("depth_000000.mkv")]);
+
+    // Lossy codec must be refused for 16UC1 depth frames.
+    let lossy_dir = TempDir::new("depth_lossy_reject");
+    let lossy_opts = CameraRecordingOptions {
+        session_directory: lossy_dir.path.clone(),
+        camera_id: "camera_depth".into(),
+        segment_duration_ns: 5_000_000_000,
+        nominal_fps: 30.0,
+    };
+    assert!(record_camera_segments(
+        &lossy_opts,
+        &mut VecSource { frames: vec![depth_frame.clone()], next: 0 },
+        &mut DummyEncoder::new("libx264"),
+    )
+    .is_err());
+
+    // Odd-byte depth payload length must be rejected.
+    let odd_dir = TempDir::new("depth_odd_payload");
+    let mut odd_frame = depth_frame;
+    odd_frame.payload.pop();
+    let odd_opts = CameraRecordingOptions {
+        session_directory: odd_dir.path.clone(),
+        ..lossy_opts
+    };
+    assert!(record_camera_segments(
+        &odd_opts,
+        &mut VecSource { frames: vec![odd_frame], next: 0 },
+        &mut DummyEncoder::new("ffv1"),
+    )
+    .is_err());
 }
 
 struct FakeProc {
@@ -690,4 +920,140 @@ fn mcap_truncation_and_fuzz() {
     let huge_len = (bleed.len() - first_data_rec - 9) as u64;
     bleed[first_data_rec + 1..first_data_rec + 9].copy_from_slice(&huge_len.to_le_bytes());
     assert!(read_mcap_bytes(&bleed).is_err());
+}
+
+struct ExitedProc {
+    pid: i64,
+    code: i32,
+}
+
+impl RecordingProcess for ExitedProc {
+    fn snapshot(&mut self) -> RecResult<RecordingProcessSnapshot> {
+        Ok(RecordingProcessSnapshot {
+            process_id: self.pid,
+            running: false,
+            exit_code: Some(self.code),
+        })
+    }
+    fn request_stop(&mut self) -> RecResult<()> {
+        Ok(())
+    }
+    fn wait(&mut self, _timeout: Duration) -> RecResult<i32> {
+        Ok(self.code)
+    }
+}
+
+struct MixedDepthFactory {
+    next_pid: i64,
+    fail_depth: bool,
+}
+
+impl RecordingProcessFactory for MixedDepthFactory {
+    fn start(&mut self, spec: &RecordingProcessSpec) -> RecResult<Box<dyn RecordingProcess>> {
+        let pid = self.next_pid;
+        self.next_pid += 1;
+        if self.fail_depth && spec.name == "camera_depth" {
+            return Ok(Box::new(ExitedProc { pid, code: 1 }));
+        }
+        Ok(Box::new(FakeProc {
+            pid,
+            running: true,
+            exit_code: None,
+        }))
+    }
+}
+
+// Optional camera_depth exits cleanly when depth SHM is absent, and expands its segments when present.
+#[test]
+fn manager_optional_depth_child() {
+    let tmp = TempDir::new("manager_depth");
+
+    // 1. Absent depth SHM: optional camera_depth exits early without aborting color/DDS.
+    let s1 = tmp.path.join("no-depth");
+    let mut mgr1 = RecordingManager::new(
+        MixedDepthFactory { next_pid: 3000, fail_depth: true },
+        ConstProbe(10_000),
+        0,
+    )
+    .unwrap();
+    let spec1 = RecordingSpec {
+        session_directory: s1.clone(),
+        session_id: "no-depth".into(),
+        context: RecordingContext::default(),
+        minimum_free_bytes: 100,
+        children: vec![
+            RecordingChildSpec {
+                name: "dds".into(),
+                argv: vec!["lingtu_dds_recorder".into()],
+                required: true,
+                artifacts: vec![PathBuf::from("dds/sensors.mcap")],
+                selected_topics: vec!["/imu/raw".into()],
+                required_topics: vec!["/imu/raw".into()],
+            },
+            RecordingChildSpec {
+                name: "camera_depth".into(),
+                argv: vec!["lingtu_camera_recorder".into(), "--stream".into(), "depth".into()],
+                required: false,
+                artifacts: vec![PathBuf::from("camera_depth.mcap")],
+                selected_topics: Vec::new(),
+                required_topics: Vec::new(),
+            },
+        ],
+    };
+    let started1 = mgr1.start(&spec1).unwrap();
+    assert_eq!(started1.state, RecordingState::Recording);
+    fs::create_dir_all(s1.join("dds")).unwrap();
+    fs::write(s1.join("dds/sensors.mcap"), b"mcap-data").unwrap();
+    let done1 = mgr1.stop(100).unwrap();
+    assert_eq!(done1.state, RecordingState::Completed);
+    let depth_child = done1.children.iter().find(|c| c.name == "camera_depth").unwrap();
+    assert!(!depth_child.artifacts.iter().any(|a| a == Path::new("camera_depth.mcap")));
+
+    // 2. Active depth SHM: camera_depth.mcap expands its depth segment files into the manifest.
+    let s2 = tmp.path.join("with-depth");
+    let mut mgr2 = RecordingManager::new(
+        MixedDepthFactory { next_pid: 4000, fail_depth: false },
+        ConstProbe(10_000),
+        0,
+    )
+    .unwrap();
+    let spec2 = RecordingSpec {
+        session_directory: s2.clone(),
+        session_id: "with-depth".into(),
+        ..spec1
+    };
+    mgr2.start(&spec2).unwrap();
+    fs::create_dir_all(s2.join("dds")).unwrap();
+    fs::write(s2.join("dds/sensors.mcap"), b"mcap-data").unwrap();
+    let depth_frame = CameraFrame {
+        sequence: 1,
+        timestamp_ns: 500,
+        width: 2,
+        height: 2,
+        stride: 4,
+        encoding: "16UC1".into(),
+        frame_id: "camera_depth_optical_frame".into(),
+        depth_scale: 0.001,
+        payload: vec![1u8; 8],
+        ..CameraFrame::default()
+    };
+    record_camera_segments(
+        &CameraRecordingOptions {
+            session_directory: s2.clone(),
+            camera_id: "camera_depth".into(),
+            segment_duration_ns: 1_000_000,
+            nominal_fps: 30.0,
+        },
+        &mut VecSource { frames: vec![depth_frame], next: 0 },
+        &mut DummyEncoder::new("ffv1"),
+    )
+    .unwrap();
+    let done2 = mgr2.stop(100).unwrap();
+    assert_eq!(done2.state, RecordingState::Completed);
+    let depth_child = done2.children.iter().find(|c| c.name == "camera_depth").unwrap();
+    assert!(depth_child.artifacts.iter().any(|a| a == Path::new("camera_depth.mcap")));
+    assert!(depth_child
+        .artifacts
+        .iter()
+        .any(|a| a == Path::new("camera_depth/depth_000000.mkv")));
 }

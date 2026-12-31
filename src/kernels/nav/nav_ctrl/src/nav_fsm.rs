@@ -389,6 +389,20 @@ impl NavFsm {
         }
     }
 
+    fn cancel_stale_token(&mut self, goal: &NavGoal) -> NavDecision {
+        let same_map = goal.map_identity.valid()
+            && self
+                .map_identity
+                .as_ref()
+                .is_some_and(|m| m.same_map(&goal.map_identity));
+        self.cancel_attempt(if same_map {
+            "stale_active_goal_epoch"
+        } else {
+            "stale_map_identity"
+        });
+        self.decision(LT_NAV_ACTION_CANCEL)
+    }
+
     fn start_recovery_or_fail(&mut self, exhausted_reason: &str) -> NavDecision {
         if self.recoveries >= self.config.max_recoveries {
             self.cancel_attempt(exhausted_reason);
@@ -598,17 +612,7 @@ impl NavFsm {
                 return self.decision(LT_NAV_ACTION_IGNORE);
             }
             if !self.same_token(goal) {
-                let same_map = goal.map_identity.valid()
-                    && self
-                        .map_identity
-                        .as_ref()
-                        .is_some_and(|m| m.same_map(&goal.map_identity));
-                self.cancel_attempt(if same_map {
-                    "stale_active_goal_epoch"
-                } else {
-                    "stale_map_identity"
-                });
-                return self.decision(LT_NAV_ACTION_CANCEL);
+                return self.cancel_stale_token(goal);
             }
             if self.state == LT_NAV_STATE_CANCELLED {
                 return self.decision(LT_NAV_ACTION_REJECT);
@@ -680,17 +684,7 @@ impl NavFsm {
             self.set_state(LT_NAV_STATE_CONTROLLING, "new_goal_observed");
         }
         if !self.same_token(goal) {
-            let same_map = goal.map_identity.valid()
-                && self
-                    .map_identity
-                    .as_ref()
-                    .is_some_and(|m| m.same_map(&goal.map_identity));
-            self.cancel_attempt(if same_map {
-                "stale_active_goal_epoch"
-            } else {
-                "stale_map_identity"
-            });
-            return self.decision(LT_NAV_ACTION_CANCEL);
+            return self.cancel_stale_token(goal);
         }
         if self.state == LT_NAV_STATE_CANCELLED {
             return self.decision(LT_NAV_ACTION_REJECT);
@@ -767,17 +761,7 @@ impl NavFsm {
             self.set_state(LT_NAV_STATE_CONTROLLING, "new_goal_observed");
         }
         if !self.same_token(goal) {
-            let same_map = goal.map_identity.valid()
-                && self
-                    .map_identity
-                    .as_ref()
-                    .is_some_and(|m| m.same_map(&goal.map_identity));
-            self.cancel_attempt(if same_map {
-                "stale_active_goal_epoch"
-            } else {
-                "stale_map_identity"
-            });
-            return self.decision(LT_NAV_ACTION_CANCEL);
+            return self.cancel_stale_token(goal);
         }
         if self.state == LT_NAV_STATE_CANCELLED {
             return self.decision(LT_NAV_ACTION_REJECT);
@@ -819,17 +803,7 @@ impl NavFsm {
             return self.decision(LT_NAV_ACTION_IGNORE);
         }
         if !self.same_token(goal) {
-            let same_map = goal.map_identity.valid()
-                && self
-                    .map_identity
-                    .as_ref()
-                    .is_some_and(|m| m.same_map(&goal.map_identity));
-            self.cancel_attempt(if same_map {
-                "stale_active_goal_epoch"
-            } else {
-                "stale_map_identity"
-            });
-            return self.decision(LT_NAV_ACTION_CANCEL);
+            return self.cancel_stale_token(goal);
         }
         if self.state != LT_NAV_STATE_PLANNING || !self.backoff_pending {
             self.reason = "no_pending_replan".to_string();

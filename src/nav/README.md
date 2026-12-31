@@ -33,13 +33,14 @@ Host-side Python owns:
 
 Native Rust `navd` (`src/kernels/nav/nav_rt/`) owns:
 
-- saved-map goal admission and global planning;
+- saved-map goal admission and 3D MLS global planning (`mls_core`);
 - unified `ActiveGoal` execution covering single-goal, multi-point waypoint
-  missions, and exploration segments;
-- local planning through `LocalPlanner`, using SCAN;
-- route execution and path or trajectory tracking;
-- recovery, geofence, obstacle, traversability, and freshness gates;
-- final velocity shaping, motion authority, E-stop, and `/nav/cmd_vel` output.
+  missions, exploration segments, and inspection checkpoints;
+- 3D local perception and planning (`LocalObstacleMap`, `LocalSurfaceClassifier`,
+  `LocalEsdf3d`, `MotionLayer`, `ScanGrid`) driving `Mppi3dController`;
+- recovery (`RotateRecovery`), geofence, glass/depth fusion, and freshness gates;
+- final velocity shaping (`LtNavSmoother`), pitched 3D final safety, motion
+  authority, E-stop, and `/nav/cmd_vel` output.
 
 Map storage and live map state remain under `src/maps/`. SLAM,
 traversability, and the robot driver remain separate native processes connected
@@ -58,20 +59,23 @@ to `navd` through typed DDS.
 Native navigation crates live under `src/kernels/nav/` (`mls_core`,
 `nav_geom`, `nav_local`, `nav_ctrl`, `nav_core`, `inspection_core`,
 `nav_client`, `nav_rt`) and exploration core under
-`src/kernels/explore/explore_core/`.
+`src/kernels/explore/explore_core/`. See
+[`src/kernels/nav/README.md`](../kernels/nav/README.md) for the crate DAG,
+tick-by-tick pipeline, and lean safety-test contract.
 
-SCAN is the only local planner. It does not load a path library. The geometric
-path follower remains for recovery polylines; SCAN trajectories use the spline
-follower. Stateful obstacle fusion, the route guide, recovery, and final safety
-remain LingTu-owned.
+Local motion execution uses `Mppi3dController` over `ScanGrid` + `LocalEsdf3d`
++ `MotionLayer`, with `RotateRecovery` for collision-checked escape and
+`LtNavSmoother` + `evaluate_final_safety_with_grid_pitched` as the final 3D
+safety gate.
 
 ## Product rules
 
 - A goal is intent, not a motor command. It must pass through `navd` planning,
   tracking, safety, and authority before reaching the driver.
-- OctoPlanner3D is the default saved-map global planner. FAR is an explicit 2-D
-  occupancy option; it is not a silent fallback.
-- `LocalPlanner` is the local-planning module, and SCAN is its only algorithm.
+- `mls_core` (OctoPlanner3D) is the saved-map 3D global planner; it does not
+  silently fall back to a 2D occupancy grid.
+- Local avoidance, recovery, and final safety share the same 3D `ScanGrid`
+  geometry and quadruped `BodyProfile3d`.
 - `real` and `sim` differ in endpoints and devices, not in navigation
   ownership. Both use native `navd` rather than a Python planning substitute.
 - `/nav/global_path` and `/nav/local_path` are telemetry. Internal planner-to-

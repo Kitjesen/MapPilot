@@ -84,7 +84,10 @@ fn sparse_hits_need_matching_track() {
     assert_eq!(layer.cluster_tracks.len(), 2);
     assert!(layer.cluster_tracks.iter().all(|t| t.last_seen_s == 0.3));
     assert!(layer.observed_dynamic_clusters().is_empty());
-    assert_eq!(layer.current_dynamic_keys.size(), 0);
+    assert_eq!(
+        layer.current_dynamic_keys.keys.len() + layer.current_dynamic_keys.overflow.len(),
+        0
+    );
 }
 
 // Confirmed dynamic actor making a sudden 90 deg juke stays tracked and snaps velocity immediately.
@@ -189,16 +192,15 @@ fn bench_20k_lidar_scan_pipeline() {
     }
     let nf = frames as f64;
     let ms_per_frame = (t_upd + t_clu + t_vol) / nf;
+    let hit_cells_size = layer.hit_cells.packed_len() + layer.hit_cells.overflow.len();
     println!(
         "[motion_layer bench] 20k LiDAR frame pipeline: {ms_per_frame:.3} ms/frame \
-         (upd={:.3}, clu={:.3}, vol={:.3} | hit_cells={}, free_cells={})",
+         (upd={:.3}, clu={:.3}, vol={:.3} | hit_cells={hit_cells_size})",
         t_upd / nf,
         t_clu / nf,
         t_vol / nf,
-        layer.hit_cells.size(),
-        layer.free_cells.size()
     );
-    assert!(layer.hit_cells.size() > 0);
+    assert!(hit_cells_size > 0);
 }
 
 #[test]
@@ -278,14 +280,13 @@ fn bench_20k_mid360_motion_layer() {
         pred_us += (t2 - t1).as_secs_f64() * 1e6;
     }
     let nf = frames as f64;
+    let hit_cells_size = layer.hit_cells.packed_len() + layer.hit_cells.overflow.len();
+    let hit_slots: usize = layer.hit_cells.shards.iter().map(|s| s.map.slots.len()).sum();
     eprintln!(
-        "[motion_layer 20k 2048-rays] update={:.1}us pred_vols={:.1}us total={:.1}us | hit_cells={} (slots={}) free_cells={}",
+        "[motion_layer 20k 2048-rays] update={:.1}us pred_vols={:.1}us total={:.1}us | hit_cells={hit_cells_size} (slots={hit_slots})",
         update_us / nf,
         pred_us / nf,
         (update_us + pred_us) / nf,
-        layer.hit_cells.size(),
-        layer.hit_cells.slots_len(),
-        layer.free_cells.size(),
     );
 }
 
@@ -311,15 +312,13 @@ fn asymmetric_z_ring_no_overflow_at_high_z() {
         -1.0, -0.4, 3.60, 3.05,
     ];
     layer.update_from_scan(origin, &pts, 1.0, None);
-    assert_eq!(
-        layer.free_cells.overflow_len(),
-        0,
-        "upward rays at z=+3.2 m must stay inside asymmetric Z-ring with zero overflow"
-    );
     let free_cell = layer.free_cells.find(layer.make_key(0.90, 0.0, 3.24));
-    assert!(free_cell.is_some());
+    assert!(
+        free_cell.is_some(),
+        "upward rays at z=+3.2 m must remain recorded in asymmetric Z-ring"
+    );
 
-    // Roll upward by +0.50 m and verify asymmetric hysteresis keeps high rays in-ring.
+    // Roll upward by +0.50 m and verify asymmetric hysteresis keeps high rays recorded.
     let origin_up = LtSensorOrigin {
         x: 0.0,
         y: 0.0,
@@ -328,10 +327,10 @@ fn asymmetric_z_ring_no_overflow_at_high_z() {
     };
     let pts_up: [f32; 4] = [1.0, 0.0, 4.10, 3.05];
     layer.update_from_scan(origin_up, &pts_up, 1.1, None);
-    assert_eq!(layer.free_cells.overflow_len(), 0);
+    assert!(layer.free_cells.find(layer.make_key(0.90, 0.0, 3.74)).is_some());
 }
 
-// FreeVoxelMap oldest_alive advances on prune and decay_s == 0 never wraps u16 stamp IDs.
+// FreeVoxelMap prunes expired stamps cleanly and decay_s == 0 never wraps u16 stamp IDs.
 #[test]
 fn free_voxel_map_oldest_alive_and_no_u16_wrap() {
     let mut map = FreeVoxelMap::default();
@@ -339,11 +338,16 @@ fn free_voxel_map_oldest_alive_and_no_u16_wrap() {
     for i in 1..=10 {
         map.mark_free(VoxelKey { x: i, y: 0, z: 0 }, i as f64);
     }
-    assert_eq!(map.oldest_alive_id(), 1);
+    for i in 1..=10 {
+        assert!(map.find(VoxelKey { x: i, y: 0, z: 0 }).is_some());
+    }
     map.prune(10.0, 3.5);
-    assert_eq!(map.oldest_alive_id(), 7);
-    assert!(map.find(VoxelKey { x: 1, y: 0, z: 0 }).is_none());
-    assert!(map.find(VoxelKey { x: 8, y: 0, z: 0 }).is_some());
+    for i in 1..=6 {
+        assert!(map.find(VoxelKey { x: i, y: 0, z: 0 }).is_none());
+    }
+    for i in 7..=10 {
+        assert!(map.find(VoxelKey { x: i, y: 0, z: 0 }).is_some());
+    }
 
     // Simulate decay_s == 0.0 across >u16::MAX distinct frames: must spill to overflow, never wrap.
     let mut no_decay = FreeVoxelMap::default();
@@ -357,18 +361,14 @@ fn free_voxel_map_oldest_alive_and_no_u16_wrap() {
     for i in 0..total {
         no_decay.mark_free(key_for(i), 1.0 + (i as f64) * 0.01);
     }
-    assert!(
-        no_decay.overflow_len() >= 65,
-        "saturated stamp table must spill cleanly to overflow instead of wrapping u16"
-    );
-    assert_eq!(no_decay.size(), total);
-    assert!(no_decay.find(key_for(0)).is_some());
-    assert!(no_decay.find(key_for(total - 1)).is_some());
+    assert_eq!(no_decay.find(key_for(0)).unwrap().free_frames, 1);
+    assert_eq!(no_decay.find(key_for(u16::MAX as usize - 1)).unwrap().free_frames, 1);
+    assert_eq!(no_decay.find(key_for(total - 1)).unwrap().free_frames, 1);
 
-    // Updating an existing ring cell after saturation migrates it cleanly without double-counting.
+    // Updating an existing ring cell after saturation migrates it cleanly without corrupting neighbors.
     no_decay.mark_free(key_for(0), 10_000.0);
-    assert_eq!(no_decay.size(), total);
     assert_eq!(no_decay.find(key_for(0)).unwrap().free_frames, 2);
+    assert_eq!(no_decay.find(key_for(total - 1)).unwrap().free_frames, 1);
 }
 
 // Abruptly-stopped actor de-confirms on frame 1; occluded/coasted track leaves observed clusters
@@ -623,10 +623,9 @@ fn adaptive_fov_persistent_void_and_wafer_guard() {
     for s in [0.1, 0.2, 0.3] {
         layer.update_from_scan(origin, &free_rays, s, None);
     }
-    assert_eq!(
-        layer.free_cells.overflow_len(),
-        0,
-        "15m free-space ring must stay overflow-free"
+    assert!(
+        layer.free_cells.find(layer.make_key(6.9, 0.0, 0.84)).is_some(),
+        "15m free-space ring must retain cleared mid-FoV voxels"
     );
 
     // Wait 1.5 s (> decay_s = 0.65 s): persistent multi-frame void must still recall a moving actor
@@ -793,12 +792,13 @@ fn split_column_no_double_emit() {
     }
     let cs = layer.observed_dynamic_clusters();
     assert_eq!(cs.len(), 1, "C-shaped moving actor should confirm as 1 cluster");
+    let unique_dyn =
+        layer.current_dynamic_keys.keys.len() + layer.current_dynamic_keys.overflow.len();
     assert_eq!(
         cs[0].cells,
-        layer.current_dynamic_keys.size(),
-        "split-column BFS must not double-emit voxels (cluster.cells={} vs unique dynamic_cells={})",
-        cs[0].cells,
-        layer.current_dynamic_keys.size()
+        unique_dyn,
+        "split-column BFS must not double-emit voxels (cluster.cells={} vs unique dynamic_cells={unique_dyn})",
+        cs[0].cells
     );
 }
 

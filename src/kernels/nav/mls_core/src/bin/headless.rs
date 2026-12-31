@@ -1053,8 +1053,134 @@ impl BatchSession {
     }
 }
 
+fn run_prebuild(args: &[String]) -> ExitCode {
+    let mut map_path: Option<PathBuf> = None;
+    let mut cache_dir: Option<PathBuf> = None;
+    let mut map_id: Option<String> = None;
+    let mut frame_id = "map".to_string();
+    let mut force = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--prebuild" => {
+                if i + 1 < args.len() && !args[i + 1].starts_with("--") {
+                    map_path = Some(PathBuf::from(&args[i + 1]));
+                    i += 1;
+                }
+            }
+            "--cache-dir" if i + 1 < args.len() => {
+                cache_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            "--map-id" if i + 1 < args.len() => {
+                map_id = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--frame-id" if i + 1 < args.len() => {
+                frame_id = args[i + 1].clone();
+                i += 1;
+            }
+            "--force" => force = true,
+            _ => {}
+        }
+        i += 1;
+    }
+    let Some(map_path) = map_path else {
+        println!("{}", format_error("--prebuild requires <map.pcd>", None));
+        return ExitCode::from(2);
+    };
+    let resolved_id = map_id.unwrap_or_else(|| {
+        map_path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("offline")
+            .to_string()
+    });
+    let identity = MapIdentity::new(resolved_id, 1, frame_id);
+    let mut cfg = default_planner_config();
+    let env_f64 = |name: &str| -> Option<f64> {
+        std::env::var(name)
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+    };
+    let env_i32 = |name: &str| -> Option<i32> {
+        std::env::var(name)
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+    };
+    if let Some(v) = env_f64("LINGTU_NAV_OCTO_SEARCH_RESOLUTION_M") {
+        cfg.search_resolution_m = v;
+    }
+    if let Some(v) = env_f64("LINGTU_NAV_OCTO_SURFACE_CLOSING_RADIUS_M") {
+        cfg.surface_closing_radius_m = v;
+    }
+    if let Some(v) = env_f64("LINGTU_NAV_OCTO_SUPPORT_HEIGHT_M") {
+        cfg.support_height_m = v;
+    }
+    if let Some(v) = env_f64("LINGTU_NAV_OCTO_FLOOR_CHANGE_PENALTY") {
+        cfg.floor_change_penalty = v;
+    }
+    if let Some(v) = env_f64("LINGTU_NAV_OCTO_MAX_STEP_HEIGHT_M") {
+        cfg.max_step_height = v;
+    }
+    if let Some(v) = env_f64("LINGTU_NAV_OCTO_MAX_SLOPE") {
+        cfg.max_slope = v;
+    }
+    if let Some(v) = env_i32("LINGTU_NAV_OCTO_OBSTACLE_CLEARANCE_RADIUS_CELLS") {
+        cfg.obstacle_clearance_radius_cells = v;
+    }
+    if let Some(v) = env_f64("LINGTU_NAV_OCTO_OBSTACLE_CLEARANCE_WEIGHT") {
+        cfg.obstacle_clearance_weight = v;
+    }
+    if let Ok(raw) = std::env::var("LINGTU_NAV_OCTO_DIRECT_SUPPORT_ONLY") {
+        if matches!(raw.trim(), "1" | "true" | "TRUE" | "yes") {
+            cfg.direct_support_only = 1;
+        }
+    }
+    match lingtu_mls_core::offline::compile_map_to_cache(
+        &map_path,
+        &identity,
+        &cfg,
+        cache_dir.as_deref(),
+        force,
+    ) {
+        Ok(rep) => {
+            let mut out = String::from("{\"ok\":true,\"mode\":\"offline_prebuild\",\"resolution_m\":");
+            write_json_f64(&mut out, rep.resolution_m);
+            let _ = write!(
+                out,
+                ",\"occupied_cells\":{},\"observed_surfaces\":{},\"inferred_surfaces\":{},\"nodes\":{},\"edges\":{},\"trajectory_poses\":{},\"cache_hit\":{},\"elapsed_ms\":",
+                rep.occupied_cells,
+                rep.observed_surfaces,
+                rep.inferred_surfaces,
+                rep.nodes,
+                rep.edges,
+                rep.trajectory_poses,
+                rep.cache_hit,
+            );
+            write_json_f64(&mut out, rep.elapsed_ms);
+            out.push_str(",\"cache_path\":");
+            write_json_str(&mut out, &rep.cache_path.display().to_string());
+            out.push('}');
+            println!("{out}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            println!("{}", format_error(&err.0, None));
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn main() -> ExitCode {
-    if std::env::args().any(|a| a == "--batch") {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--prebuild") {
+        return run_prebuild(&args);
+    }
+    if args.iter().any(|a| a == "--batch") {
         let mut batch = BatchSession::new();
         let stdin = io::stdin();
         let stdout = io::stdout();

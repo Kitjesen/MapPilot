@@ -1375,6 +1375,68 @@ pub(crate) fn compute_stair_exempt(
     if !any_kept {
         return Vec::new();
     }
+
+    // Pass 4: when `stair_min_wall > 0.0` (e.g. wider robots with clearance >= 1.5 cells),
+    // bridge 1-cell non-crest `wall = 0` stair-tread pinches caused by small LiDAR tread
+    // shadows when sandwiched between verified wide (`wall >= 1.0`) stair treads and another
+    // allowed stair/floor cell on the opposite side. Wall-hugging debris along flat room
+    // walls has no adjacent verified stair flight and stays strictly excluded.
+    if stair_min_wall > 0.0 {
+        let mut bridges = Vec::new();
+        for (u, &cu) in cells.iter().enumerate() {
+            if exempt[u] != 0
+                || wall[u] + 1e-6 >= clearance
+                || wall[u] + 1e-4 >= stair_min_wall
+                || is_narrow_elevated_crest(u)
+            {
+                continue;
+            }
+            let zu = z_of(u);
+            let mut nbs: [(i32, i32, f32, bool); 8] = [(0, 0, 0.0, false); 8];
+            let mut nb_len = 0usize;
+            for &(dx, dy, run) in &DIRS_8 {
+                let Some(lvls) = get_levels(cu.x + dx, cu.y + dy) else {
+                    continue;
+                };
+                for &(tz, v_u32) in lvls {
+                    let v = v_u32 as usize;
+                    let is_wide_stair = exempt[v] != 0 && wall[v] + 1e-4 >= 1.0;
+                    let is_open_floor = wall[v] + 1e-6 >= clearance;
+                    if !(is_wide_stair || is_open_floor)
+                        || !walkable_step(u, cu, dx, dy, run, tz, v)
+                    {
+                        continue;
+                    }
+                    if nb_len < nbs.len() {
+                        nbs[nb_len] = (dx, dy, z_of(v) - zu, is_wide_stair);
+                        nb_len += 1;
+                    }
+                    break;
+                }
+            }
+            let mut bridged = false;
+            'pair: for i in 0..nb_len {
+                for j in (i + 1)..nb_len {
+                    let (ax, ay, adz, a_stair) = nbs[i];
+                    let (bx, by, bdz, b_stair) = nbs[j];
+                    if (a_stair || b_stair)
+                        && ax * bx + ay * by <= 0
+                        && (adz.abs() >= min_step || bdz.abs() >= min_step)
+                    {
+                        bridged = true;
+                        break 'pair;
+                    }
+                }
+            }
+            if bridged {
+                bridges.push(u);
+            }
+        }
+        for u in bridges {
+            exempt[u] = 1;
+        }
+    }
+
     exempt
 }
 
@@ -2767,6 +2829,107 @@ mod tests {
             wall[inner_idx] >= 4.0,
             "mezzanine interior must retain clearance, got {}",
             wall[inner_idx]
+        );
+    }
+
+    // Pass 4 bridges a 1-cell `wall = 0` tread pinch inside a verified stair flight for wider
+    // robots (`clearance = 1.85`) while keeping flat-room debris and balustrade crests excluded.
+    #[test]
+    fn stair_bridge_keeps_debris_out() {
+        let res = 0.10_f64;
+        let mut paired: Vec<(SurfaceCell, f32)> = Vec::new();
+        // Lower floor x=0..=9 (y=0..=10, z=0.00), upper floor x=22..=32 (y=0..=10, z=0.90),
+        // and stair flight x=10..=21 (y=3..=7) rising 0.075 m/cell, with a 2-cell handrail
+        // shadow at (15, 3..=4) so (15, 5) is pinched to wall = 0 between wide treads.
+        for x in 0..=32 {
+            for y in 0..=10 {
+                if x <= 9 {
+                    paired.push((SurfaceCell::new(x, y, -1), 0.00_f32));
+                } else if x >= 22 {
+                    paired.push((SurfaceCell::new(x, y, 8), 0.90_f32));
+                } else if (3..=7).contains(&y) {
+                    if x == 15 && y <= 4 {
+                        continue; // side tread shadow pinching (15, 5) to wall = 0
+                    }
+                    let z = (x - 9) as f32 * 0.075;
+                    let cz = (f64::from(z) / res - 0.5).floor() as i32;
+                    paired.push((SurfaceCell::new(x, y, cz), z));
+                }
+            }
+        }
+        // Flat-room wall-hugging debris bump along y = 10 at x = 4 (isolated from stair flight).
+        paired.retain(|&(c, _)| !(c.x == 4 && c.y == 10));
+        paired.push((SurfaceCell::new(4, 10, 0), 0.12_f32));
+        // Narrow 1-cell elevated balustrade crest at y = 0, x = 13..=17, z = 0.80 overlooking void.
+        for x in 13..=17 {
+            paired.push((SurfaceCell::new(x, 0, 7), 0.80_f32));
+        }
+
+        paired.sort_unstable_by_key(|&(c, _)| c);
+        let cells: Vec<SurfaceCell> = paired.iter().map(|&(c, _)| c).collect();
+        let sz: Vec<f32> = paired.iter().map(|&(_, z)| z).collect();
+        let cols = ColumnGrid::from_sorted_indexed(&cells);
+        // Solid side walls along stair flight (y = 2, y = 8) + handrail protrusion at (15, 4)
+        // so (15, 5) has real occupied wall distance = 0.0 while neighboring treads have wall >= 1.0.
+        let mut occ: Vec<SurfaceCell> = cells.clone();
+        for x in 10..=21 {
+            let z = (x - 9) as f32 * 0.075;
+            let cz = (f64::from(z) / res - 0.5).floor() as i32;
+            for dz in 1..=10 {
+                occ.push(SurfaceCell::new(x, 2, cz + dz));
+                occ.push(SurfaceCell::new(x, 8, cz + dz));
+            }
+        }
+        for dz in 1..=10 {
+            occ.push(SurfaceCell::new(15, 4, 3 + dz));
+            occ.push(SurfaceCell::new(4, 11, dz));
+        }
+        occ.sort_unstable();
+        occ.dedup();
+        let occ_cols = ColumnGrid::from_sorted_z(&occ);
+
+        let cfg = GraphConfig {
+            node_spacing_cells: 2,
+            max_link_cells: 3,
+            wall_clearance_cells: 2,
+            max_step_cells: 3,
+            ..GraphConfig::default()
+        };
+        let metric = crate::adjacency::MetricStep::new(&sz, 0.265, res);
+        let adj = crate::adjacency::build_adjacency_with_columns_metric(&cells, &cols, cfg, metric);
+        let wall = wall_distances_grid_with_occupied_metric(
+            &cells,
+            &adj,
+            &cols,
+            3,
+            Some((&occ_cols, 8)),
+            None,
+            Some((&sz, 0.265)),
+            res,
+        );
+        let pinch_idx = cells
+            .iter()
+            .position(|c| c.x == 15 && c.y == 5)
+            .expect("pinched stair cell");
+        let debris_idx = cols.find_index(SurfaceCell::new(4, 10, 0)).unwrap();
+        let crest_idx = cols.find_index(SurfaceCell::new(15, 0, 7)).unwrap();
+        assert_eq!(wall[pinch_idx], 0.0, "pinched stair cell must start at wall=0");
+
+        let exempt = compute_stair_exempt(&cells, &cols, &wall, cfg, 1.85, Some(&sz), 0.265, res);
+        assert_eq!(
+            exempt.get(pinch_idx).copied().unwrap_or(0),
+            1,
+            "Pass 4 must bridge 1-cell wall=0 stair-tread pinch between wide treads"
+        );
+        assert_eq!(
+            exempt.get(debris_idx).copied().unwrap_or(0),
+            0,
+            "flat-room wall-hugging debris must remain excluded"
+        );
+        assert_eq!(
+            exempt.get(crest_idx).copied().unwrap_or(0),
+            0,
+            "narrow elevated balustrade crest must remain excluded"
         );
     }
 }

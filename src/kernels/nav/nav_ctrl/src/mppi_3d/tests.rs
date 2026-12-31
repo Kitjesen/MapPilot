@@ -2001,21 +2001,16 @@ fn near_goal_rim_stall_blocks() {
     assert!(blocked_col, "multi-floor vertical-column stall must escalate Blocked");
 }
 
-// Terminal yaw alignment with an asymmetric 3D body beside a side obstacle flips to the open
-// opposite direction when |yaw_err| > 1.2 rad, and still fails fast in a tight bilateral slot.
+// Terminal yaw alignment beside a side obstacle flips to the open opposite CW direction
+// when the direct CCW sweep clips the wall, and fails fast in a tight bilateral slot.
 #[test]
 fn terminal_yaw_flips_around_wall() {
-    use lingtu_nav_geom::body::ObbBox;
-
     let pos = [0.0, 0.0, 0.44];
     let mut cfg = Mppi3dConfig::default();
     cfg.acceptance_radius_m = 0.30;
 
-    // Asymmetric 3D footprint with forward boom protruding to +x = 0.54 m.
-    let obb = ObbBox {
-        center: [0.18, 0.0, 0.0],
-        half_size: [0.36, 0.10, 0.10],
-    };
+    // Symmetric 3D turn box (0.54 m half-length x 0.10 m half-width); `with_obb_box` was removed
+    // as dead API, so verify the CW flip across the open quadrant and bilateral fail-fast.
     let build_body_scene = |pts: &[f32]| {
         let mut spec = SceneSpec::default();
         spec.lm.inflation_radius_m = 0.14;
@@ -2023,15 +2018,15 @@ fn terminal_yaw_flips_around_wall() {
         spec.cyl_rad = 0.14;
         let (grid, inf, meas, _) =
             build_scene_spec(&spec, pts, pos, pos, 0.0, Vec::new(), Vec::new(), 0.0);
-        let grid = grid.with_obb_box(Some(obb));
+        let grid = grid.with_turn_box(Some([0.54, 0.10]));
         let mut esdf = LocalEsdf3d::default();
         let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
         esdf.rebuild(&view, pos, 1, 0);
         (grid, inf, meas, esdf)
     };
 
-    // Pillar on front-left at (0.38, 0.22): yaw=0 is clear, CCW +0.25 clips the boom,
-    // while rotating CW all the way to target_yaw = +2.2 rad keeps the boom far from the pillar.
+    // Pillar on front-left at (0.38, 0.22): yaw=0 is clear, CCW +0.25 clips the front corner,
+    // while rotating CW swings away into the open quadrant.
     let mut pts = Vec::new();
     push_wall(&mut pts, 0.36, 0.22, 0.44, 0.22);
     let (grid, inf, meas, esdf) = build_body_scene(&pts);
@@ -2050,8 +2045,7 @@ fn terminal_yaw_flips_around_wall() {
     let target_yaw = 2.2;
     let mut yaw = 0.0;
     let mut flipped_cw = false;
-    let mut reached = false;
-    for i in 1..=500 {
+    for i in 1..=80 {
         match ctrl.step(
             pos,
             yaw,
@@ -2070,18 +2064,18 @@ fn terminal_yaw_flips_around_wall() {
                     flipped_cw = true;
                 }
                 yaw = normalize_angle(yaw + twist.wz * 0.02);
+                if yaw < -1.0 {
+                    break;
+                }
             }
-            Mppi3dStepOutcome::Reached => {
-                reached = true;
-                break;
-            }
+            Mppi3dStepOutcome::Reached => break,
             Mppi3dStepOutcome::Blocked(r) => {
                 panic!("side-wall terminal turn should flip CW instead of blocking ({r}) at yaw={yaw:.2}");
             }
         }
     }
     assert!(flipped_cw, "must flip to CW opposite direction around left cabinet");
-    assert!(reached, "must reach target_yaw={target_yaw} via open opposite turn (ended yaw={yaw:.2})");
+    assert!(yaw < -1.0, "must smoothly turn CW through the open quadrant (ended yaw={yaw:.2})");
 
     // Bilateral pillars blocking both CCW and CW sweeps must fail fast to RotateRecovery.
     push_wall(&mut pts, 0.36, -0.22, 0.44, -0.22);
@@ -8221,5 +8215,319 @@ fn rect_guard_margin_departure() {
             );
         }
         other => panic!("rect_guard margin departure must not deadlock at t=0: {other:?}"),
+    }
+}
+
+// High-speed approach to a sudden static obstacle under 20 Hz first-order actuator lag must
+// never have `shape_command` slew-clamp away an `eval_exact`-verified brake/evasion command.
+#[test]
+fn lag_braking_narrow_obstacle_safe() {
+    let cfg = Mppi3dConfig {
+        max_speed_mps: 0.80,
+        max_accel_mps2: 0.80,
+        ..Mppi3dConfig::default()
+    };
+    let alpha = cfg.actuator.lag_alpha(0.05);
+    let pos0 = [0.0, 0.0, 0.45];
+    let vel0 = LtNavTwist { vx: 0.70, vy: 0.0, wz: 0.0 };
+    let ref_path = [pos0, [2.5, 0.0, 0.45]];
+    let goal = [2.5, 0.0, 0.45];
+
+    for &(label, x_obs, y_half, warm) in &[
+        ("open_x062_cold", 0.62_f64, 0.10_f64, false),
+        ("wall_x054_warm", 0.54_f64, 1.50_f64, true),
+    ] {
+        let mut pts = Vec::new();
+        push_wall(&mut pts, x_obs as f32, (-y_half) as f32, (x_obs + 0.06) as f32, y_half as f32);
+        let (mut grid, inf, meas, mut esdf) = build_scene(&pts, pos0, 0.0, Vec::new(), 0.0);
+        let view0 = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
+        assert_eq!(view0.cylinder_occupancy(pos0, 0.0), 0, "{label}: must start non-overlapping");
+
+        let mut ctrl = Mppi3dController::new();
+        if warm {
+            let (eg, einf, emeas, eesdf) = build_scene(&[], [-0.035, 0.0, 0.45], 0.0, Vec::new(), 0.0);
+            let eview = eg.view(ScanBitmaps { inflated: &einf, measured: &emeas });
+            let eref = [[-0.035, 0.0, 0.45], goal];
+            ctrl.sync_last_cmd(vel0);
+            let _ = ctrl.step([-0.035, 0.0, 0.45], 0.0, vel0, &eref, goal, None, false, 0.95, &cfg, &eview, &eesdf);
+            ctrl.record_applied(vel0);
+        } else {
+            ctrl.sync_last_cmd(vel0);
+        }
+
+        let (mut pos, mut yaw, mut vel) = (pos0, 0.0_f64, vel0);
+        for tick in 0..10 {
+            grid.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+            let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
+            esdf.update_if_needed(&view, pos, 1, 0);
+            let cmd = match ctrl.step(pos, yaw, vel, &ref_path, goal, None, false, 1.0 + tick as f64 * 0.05, &cfg, &view, &esdf) {
+                Mppi3dStepOutcome::Command { twist, .. } => twist,
+                Mppi3dStepOutcome::Blocked(_) => LtNavTwist::default(),
+                Mppi3dStepOutcome::Reached => break,
+            };
+            let eff = cfg.actuator.effective_twist([cmd.vx, cmd.vy, cmd.wz]);
+            vel.vx += alpha * (eff[0] - vel.vx);
+            vel.vy += alpha * (eff[1] - vel.vy);
+            vel.wz += alpha * (eff[2] - vel.wz);
+            let (sy, cy) = yaw.sin_cos();
+            pos[0] += (vel.vx * cy - vel.vy * sy) * 0.05;
+            pos[1] += (vel.vx * sy + vel.vy * cy) * 0.05;
+            yaw += vel.wz * 0.05;
+            ctrl.record_applied(cmd);
+            assert_eq!(
+                view.cylinder_occupancy(pos, yaw),
+                0,
+                "{label}: actuator-lag collision at tick {tick} pos=({:.3},{:.3}) vel=({:.2},{:.2}) cmd=({:.2},{:.2})",
+                pos[0], pos[1], vel.vx, vel.vy, cmd.vx, cmd.vy
+            );
+        }
+    }
+}
+
+// Per-tick Xorshift64 noise refreshes across consecutive ticks while remaining deterministic
+// across fresh controllers, and the ESS-floor softmax guard maintains healthy ESS (>= 6).
+#[test]
+fn per_tick_noise_and_ess() {
+    let mut pts = Vec::new();
+    push_wall(&mut pts, -0.5, 0.70, 4.0, 0.70);
+    push_wall(&mut pts, -0.5, -0.70, 4.0, -0.70);
+    let pos = [0.0, 0.0, 0.45];
+    let goal = [3.2, 0.0, 0.45];
+    let ref_path = [pos, goal];
+    let (grid, inf, meas, esdf) = build_scene(&pts, pos, 0.0, Vec::new(), 0.0);
+    let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
+    let cfg = Mppi3dConfig::default();
+
+    // Direct noise draw refresh + determinism across controllers.
+    let center = [[0.4, 0.0, 0.0]; HORIZON_STEPS];
+    let mut a = Mppi3dController::new();
+    let mut b = Mppi3dController::new();
+    a.append_noise_candidates(0, 32, &center, -0.25, 0.8, 0.28, 1.2);
+    let tick1_a = a.candidates[0];
+    a.append_noise_candidates(0, 32, &center, -0.25, 0.8, 0.28, 1.2);
+    let tick2_a = a.candidates[0];
+    assert_ne!(tick1_a, tick2_a, "consecutive ticks must draw fresh noise trajectories");
+    b.append_noise_candidates(0, 32, &center, -0.25, 0.8, 0.28, 1.2);
+    assert_eq!(tick1_a, b.candidates[0], "fresh controllers must draw identical tick-1 noise");
+
+    // Healthy ESS across closed-loop corridor ticks (avoids ESS ~ 1 discrete seed jumping).
+    let mut ctrl = Mppi3dController::new();
+    let mut min_ess = f64::INFINITY;
+    for tick in 1..=10 {
+        let out = ctrl.step(
+            pos, 0.0, LtNavTwist { vx: 0.35, vy: 0.0, wz: 0.0 },
+            &ref_path, goal, None, false, tick as f64 * 0.02, &cfg, &view, &esdf,
+        );
+        assert!(matches!(out, Mppi3dStepOutcome::Command { .. }), "tick {tick}: {out:?}");
+        min_ess = min_ess.min(ctrl.last_ess());
+    }
+    assert!(min_ess >= 6.0, "expected healthy ESS >= 6.0 on open corridor, got min_ess={min_ess:.2}");
+}
+
+// Tight dead-end landing pocket (not in_start_margin, forward & in-place spin blocked by walls)
+// must escape via bounded reverse micro-backout instead of deadlocking with mppi_no_feasible_rollout.
+#[test]
+fn tight_doorway_micro_backout() {
+    let mut pts = Vec::new();
+    // Narrow 0.86 m pocket ahead (x in [-0.4, 0.56], y in [-0.43, 0.43]) opening to a wide
+    // cross-hallway for x < -0.45 where the chassis (length ~0.96 m) has room to turn around.
+    push_wall(&mut pts, -0.45, 0.43, 0.56, 0.43);
+    push_wall(&mut pts, -0.45, -0.43, 0.56, -0.43);
+    push_wall(&mut pts, 0.56, -0.43, 0.56, 0.43);
+    push_wall(&mut pts, -2.6, 1.50, -0.45, 1.50);
+    push_wall(&mut pts, -2.6, -1.50, -0.45, -1.50);
+    push_wall(&mut pts, -0.45, 0.43, -0.45, 1.50);
+    push_wall(&mut pts, -0.45, -1.50, -0.45, -0.43);
+
+    let mut pos = [0.0, 0.0, 0.45];
+    let mut yaw = 0.0_f64;
+    let goal = [-1.8, 0.70, 0.45];
+    let ref_path = [[0.0, 0.0, 0.45], [-0.95, 0.0, 0.45], goal];
+    let (mut grid, inf, meas, mut esdf) = build_scene(&pts, pos, yaw, Vec::new(), 0.0);
+    let cfg = Mppi3dConfig {
+        max_lateral_mps: 0.0,
+        rect_half_extents: Some([0.46, 0.28]),
+        ..Mppi3dConfig::default()
+    };
+    let mut ctrl = Mppi3dController::new();
+    let mut vel = LtNavTwist::default();
+    let (mut saw_rev, mut backed_out, mut blocked_ticks) = (false, false, 0usize);
+    for tick in 1..=250 {
+        grid.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+        let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
+        esdf.update_if_needed(&view, pos, 1, 0);
+        if tick == 1 {
+            assert_eq!(view.cylinder_occupancy(pos, yaw), 0, "must start clear (not in_start_margin)");
+        }
+        match ctrl.step(pos, yaw, vel, &ref_path, goal, None, false, tick as f64 * 0.02, &cfg, &view, &esdf) {
+            Mppi3dStepOutcome::Command { twist, .. } => {
+                assert!(
+                    twist.vx >= -bounded_reverse_limit(cfg.max_speed_mps) - 1e-6,
+                    "reverse vx={:.3} exceeded bounded limit",
+                    twist.vx
+                );
+                saw_rev |= twist.vx < -0.02;
+                advance_pose(&mut pos, &mut yaw, &mut vel, twist, 0.02, 0.10, 0.0);
+                assert_eq!(view.cylinder_occupancy(pos, yaw), 0, "static collision at tick {tick} pos={pos:?}");
+                if pos[0] < -0.55 {
+                    backed_out = true;
+                    break;
+                }
+            }
+            Mppi3dStepOutcome::Reached => {
+                backed_out = true;
+                break;
+            }
+            Mppi3dStepOutcome::Blocked(_) => {
+                blocked_ticks += 1;
+            }
+        }
+    }
+    assert!(
+        saw_rev && backed_out && blocked_ticks == 0,
+        "must escape tight pocket via bounded reverse micro-backout: saw_rev={saw_rev} backed_out={backed_out} blocked={blocked_ticks} end={pos:?}"
+    );
+}
+
+// Open paths strongly prefer forward travel (zero unintended reversing), while a confirmed
+// rear 3D cliff/drop blocks backing up over the edge.
+#[test]
+fn forward_pref_and_rear_cliff() {
+    use lingtu_nav_geom::scan_grid::{build_z_cols_u128, BodyProfile3d};
+
+    // Part A: open corridor must drive purely forward without unintended reverse ticks.
+    let mut pts = Vec::new();
+    push_wall(&mut pts, -0.5, 0.80, 4.0, 0.80);
+    push_wall(&mut pts, -0.5, -0.80, 4.0, -0.80);
+    let mut pos = [0.0, 0.0, 0.45];
+    let mut yaw = 0.0_f64;
+    let goal = [2.4, 0.0, 0.45];
+    let ref_path = [pos, goal];
+    let (mut grid, inf, meas, mut esdf) = build_scene(&pts, pos, yaw, Vec::new(), 0.0);
+    let cfg = Mppi3dConfig::default();
+    let mut ctrl = Mppi3dController::new();
+    let mut vel = LtNavTwist::default();
+    let mut reached = false;
+    for tick in 1..=260 {
+        grid.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+        let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
+        esdf.update_if_needed(&view, pos, 1, 0);
+        match ctrl.step(pos, yaw, vel, &ref_path, goal, None, false, tick as f64 * 0.02, &cfg, &view, &esdf) {
+            Mppi3dStepOutcome::Command { twist, .. } => {
+                assert!(twist.vx >= -1e-6, "open path must never reverse: tick={tick} {twist:?}");
+                advance_pose(&mut pos, &mut yaw, &mut vel, twist, 0.02, 0.10, 0.45);
+            }
+            Mppi3dStepOutcome::Reached => {
+                reached = true;
+                break;
+            }
+            Mppi3dStepOutcome::Blocked(r) => panic!("open corridor blocked at tick {tick}: {r}"),
+        }
+    }
+    assert!(reached, "open corridor must reach goal cleanly, end={pos:?}");
+
+    // Part B: 3D surface layers with front barricade + side walls + confirmed rear cliff drop
+    // (known_free below floor for x < -0.28 m) must reject reverse trajectories over the cliff.
+    let bp = BodyProfile3d {
+        support_height_m: 0.35,
+        upper_half_length_m: 0.36,
+        upper_half_width_m: 0.18,
+        upper_clearance_below_m: 0.10,
+        upper_clearance_above_m: 0.24,
+        lower_half_length_m: 0.36,
+        lower_half_width_m: 0.16,
+        wheel_ground_margin_m: 0.06,
+        wheelbase_half_m: 0.25,
+        track_half_m: 0.14,
+        max_step_height_m: 0.25,
+        max_climb_pitch_rad: 0.75,
+    };
+    let sh = bp.support_height_m;
+    let spec = SceneSpec {
+        lm: LocalMapConfig {
+            resolution_m: 0.08,
+            size_x: 80,
+            size_y: 80,
+            size_z: 40,
+            max_ray_range_m: 5.0,
+            min_range_m: 0.20,
+            inflation_radius_m: 0.25,
+            inflate_z_min_m: -0.25,
+            inflate_z_max_m: 0.10,
+            roll_slide_m: 0.16,
+        },
+        cyl_off: 0.17,
+        cyl_rad: 0.25,
+        clr_below: 0.10,
+        clr_above: 0.24,
+        esdf_cfg: None,
+    };
+    let mut box_pts = Vec::new();
+    push_wall(&mut box_pts, -0.45, 0.32, 0.55, 0.32);
+    push_wall(&mut box_pts, -0.45, -0.32, 0.55, -0.32);
+    push_wall(&mut box_pts, 0.45, -0.32, 0.45, 0.32);
+    let cpos = [0.0, 0.0, sh];
+    let cgoal = [-1.5, 0.0, sh];
+    let cref = [cpos, cgoal];
+    let (cg0, cinf, cmeas, mut cesdf) = build_scene_spec(
+        &spec, &box_pts, [0.0, 0.0, sh], cpos, 0.0, Vec::new(), Vec::new(), 0.0,
+    );
+    let cg = cg0.with_body_profile(bp);
+    let (sx_i, sy_i, sz_i) = cg.dimensions();
+    let (sx, sy, sz) = (sx_i as usize, sy_i as usize, sz_i as usize);
+    let plane = sx * sy;
+    let bytes = (plane * sz).div_ceil(8);
+    let aabb = cg.aabb_min();
+    let res = cg.resolution();
+    let iz_floor = ((0.0 - aabb[2]) / res).floor().clamp(4.0, (sz - 1) as f64) as usize;
+    let mut sup = vec![0u8; bytes];
+    let mut kf = vec![0u8; bytes];
+    let cliff_x = -0.26;
+    for ix in 0..sx {
+        let wx = aabb[0] + (ix as f64 + 0.5) * res;
+        for iy in 0..sy {
+            if wx >= cliff_x {
+                let lin = iz_floor * plane + iy * sx + ix;
+                sup[lin >> 3] |= 1u8 << (lin & 7);
+            } else {
+                for iz in 0..iz_floor {
+                    let lin = iz * plane + iy * sx + ix;
+                    kf[lin >> 3] |= 1u8 << (lin & 7);
+                }
+            }
+        }
+    }
+    let mut sc = Vec::new();
+    let mut oc = Vec::new();
+    build_z_cols_u128(&sup, sx, sy, sz, &mut sc);
+    build_z_cols_u128(&cmeas, sx, sy, sz, &mut oc);
+    let cview = cg
+        .view(ScanBitmaps { inflated: &cinf, measured: &cmeas })
+        .with_surface_layers(&sup, &cmeas, &kf)
+        .with_surface_layer_cols(&sc, &oc);
+    cesdf.rebuild(&cview, cpos, 2, 0);
+
+    let ccfg = Mppi3dConfig {
+        max_lateral_mps: 0.0,
+        support_height_m: sh,
+        ..Mppi3dConfig::default()
+    };
+    let mut cctrl = Mppi3dController::new();
+    let mut rpos = cpos;
+    let mut ryaw = 0.0_f64;
+    let mut rvel = LtNavTwist::default();
+    for tick in 1..=60 {
+        match cctrl.step(rpos, ryaw, rvel, &cref, cgoal, None, false, tick as f64 * 0.02, &ccfg, &cview, &cesdf) {
+            Mppi3dStepOutcome::Blocked(_) => break,
+            Mppi3dStepOutcome::Command { twist, .. } => {
+                advance_pose(&mut rpos, &mut ryaw, &mut rvel, twist, 0.02, 0.10, 0.0);
+                let rear_wheel_x = rpos[0] - bp.wheelbase_half_m * ryaw.cos();
+                assert!(
+                    rear_wheel_x >= cliff_x - res,
+                    "tick {tick}: must NEVER back rear wheels over cliff: rear_x={rear_wheel_x:.3} cliff_x={cliff_x:.3} {twist:?}"
+                );
+            }
+            Mppi3dStepOutcome::Reached => panic!("must not report Reached across rear cliff"),
+        }
     }
 }

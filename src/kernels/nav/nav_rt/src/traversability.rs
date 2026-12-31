@@ -452,7 +452,9 @@ impl RollingExplorationMap {
                                 if seen[si] {
                                     continue;
                                 }
-                                if let Some((_, nz_m)) = closest_z_in(lx + nx, ly + ny, cz_m, 0.28) {
+                                // Match `step_hard` (`>= 0.30 m` on `0.20 m` voxels) so 54-56 deg ramps
+                                // stay in the plane-fit sheet instead of splitting across a 0.28..0.30 m blind band.
+                                if let Some((_, nz_m)) = closest_z_in(lx + nx, ly + ny, cz_m, 0.30) {
                                     seen[si] = true;
                                     queue[qt] = (nx, ny, nz_m);
                                     qt += 1;

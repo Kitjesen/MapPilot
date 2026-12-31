@@ -49,6 +49,7 @@ function renderEditor(initialTool?: 'crop' | 'clean' | 'region', storedDraft: Ma
     'react-dom': { createPortal: (node: React.ReactNode, target: object) => { portals.push({ node, target }); return null } },
     './MapProgress.tsx': { MapProgress: () => null },
     './NoGoSettings.tsx': { NoGoSettings: () => React.createElement('section', { 'aria-label': '独立禁行区设置' }) },
+    './GlassBarrierSettings.tsx': { GlassBarrierSettings: () => React.createElement('section', { 'aria-label': '玻璃隔断设置' }) },
     '../services/api.ts': { makeRequestId: (prefix: string) => `${prefix}-test` },
     '../services/noGo.ts': {},
     '../services/mapDraft.ts': { readMapDraft: () => storedDraft },

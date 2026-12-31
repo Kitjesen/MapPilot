@@ -8,6 +8,7 @@ use lingtu_zenoh_bus::{BusSession, TypedPublisher, TypedSubscriber};
 
 use crate::common::{ControlState, ExternalState, MotionError};
 use crate::posture::{PostureAck, PostureRequest};
+use crate::profile_switch::{ProfileRequest, ProfileStatus};
 use crate::runtime::body::{
     steady_now_ns, ExternalFrame, ExternalJointTarget, JointState, EXTERNAL_JOINT_COUNT,
 };
@@ -135,6 +136,9 @@ pub trait DriverBus {
     fn host_boot_id(&self) -> &str;
     fn matched_cmd_writers(&self) -> u32;
     fn take_latest(&mut self) -> ReadResult;
+    fn take_profile_request(&mut self, _wall_s: f64) -> Option<ProfileRequest> {
+        None
+    }
     fn take_posture_request(&mut self) -> Option<PostureRequest>;
     fn take_external(&mut self) -> ExternalRead;
     fn write_control_state(
@@ -143,6 +147,9 @@ pub trait DriverBus {
         zero_output: bool,
         stamp_s: f64,
     ) -> bool;
+    fn write_profile_state(&mut self, _state: &ProfileStatus, _stamp_s: f64) -> bool {
+        true
+    }
     fn write_posture_ack(&mut self, ack: &PostureAck, stamp_s: f64) -> bool;
     fn write_external_state(&mut self, state: &ExternalState, stamp_s: f64) -> bool;
     fn write_joint_state(&mut self, state: &JointState) -> bool;
@@ -153,6 +160,8 @@ pub struct ZenohDriverBus {
     _session: BusSession,
     cmd_sub: TypedSubscriber<msg::FinalVelocityCommand>,
     control_pub: TypedPublisher<msg::DriverControlState>,
+    profile_sub: TypedSubscriber<msg::MotionProfileRequest>,
+    profile_pub: TypedPublisher<msg::MotionProfileState>,
     posture_sub: TypedSubscriber<msg::MotionPostureRequest>,
     posture_pub: TypedPublisher<msg::MotionPostureAck>,
     external_sub: TypedSubscriber<msg::ExternalCommand>,
@@ -172,6 +181,18 @@ impl ZenohDriverBus {
             .declare_typed_publisher(
                 topics::DRIVER_CONTROL_STATE.wire_key,
                 topics::DRIVER_CONTROL_STATE.qos,
+            )
+            .map_err(MotionError::runtime)?;
+        let profile_sub = session
+            .declare_typed_subscriber(
+                topics::MOTION_PROFILE_REQUEST.wire_key,
+                topics::MOTION_PROFILE_REQUEST.qos,
+            )
+            .map_err(MotionError::runtime)?;
+        let profile_pub = session
+            .declare_typed_publisher(
+                topics::MOTION_PROFILE_STATE.wire_key,
+                topics::MOTION_PROFILE_STATE.qos,
             )
             .map_err(MotionError::runtime)?;
         let posture_sub = session
@@ -210,6 +231,8 @@ impl ZenohDriverBus {
             _session: session,
             cmd_sub,
             control_pub,
+            profile_sub,
+            profile_pub,
             posture_sub,
             posture_pub,
             external_sub,
@@ -250,6 +273,29 @@ impl DriverBus for ZenohDriverBus {
             }
         }
         out
+    }
+
+    fn take_profile_request(&mut self, wall_s: f64) -> Option<ProfileRequest> {
+        let mut latest = None;
+        for _ in 0..8 {
+            match self.profile_sub.take() {
+                Ok(Some((sample, _))) => {
+                    let stamp = f64::from(sample.header.stamp.sec)
+                        + f64::from(sample.header.stamp.nanosec) * 1e-9;
+                    let age = wall_s - stamp;
+                    if !age.is_finite() || !(-0.5..=1.0).contains(&age) {
+                        continue;
+                    }
+                    latest = Some(ProfileRequest {
+                        task_id: sample.task_id,
+                        requirement: sample.requirement,
+                    });
+                }
+                Ok(None) => break,
+                Err(_) => continue,
+            }
+        }
+        latest
     }
 
     fn take_posture_request(&mut self) -> Option<PostureRequest> {
@@ -368,6 +414,19 @@ impl DriverBus for ZenohDriverBus {
             active_profile: state.active_profile.clone(),
         };
         self.control_pub.publish(&wire).is_ok()
+    }
+
+    fn write_profile_state(&mut self, state: &ProfileStatus, stamp_s: f64) -> bool {
+        let wire = msg::MotionProfileState {
+            header: fill_header(stamp_s, "body"),
+            task_id: state.task_id.clone(),
+            requirement: state.requirement.clone(),
+            phase: state.phase.clone(),
+            requested_profile: state.requested_profile.clone(),
+            active_profile: state.active_profile.clone(),
+            reason: state.reason.clone(),
+        };
+        self.profile_pub.publish(&wire).is_ok()
     }
 
     fn write_posture_ack(&mut self, ack: &PostureAck, stamp_s: f64) -> bool {

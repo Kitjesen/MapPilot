@@ -10,6 +10,8 @@ mod edges;
 mod fast_grid;
 mod ground_query;
 mod nodes;
+pub mod offline;
+pub mod online;
 mod pcd;
 pub mod planner;
 mod query;

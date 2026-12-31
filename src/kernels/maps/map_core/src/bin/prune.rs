@@ -56,6 +56,8 @@ where
         remove_under_floor: true,
         remove_pose_corridor: true,
         remove_vertical_glass: false,
+        fill_vertical_glass_barrier: false,
+        external_glass_planes: Vec::new(),
         collect_kept_xyz: false,
         skip_clean_pcd_write: false,
         skip_removed_and_backup_write: false,

@@ -111,8 +111,6 @@ pub struct TeleopAvoidPlanner {
     /// Body-frame stick angle stopped by final safety or opposed by a margin escape.
     blocked_stick: Option<f64>,
     escape_sector: Option<u8>,
-    /// Lifetime MPPI escape searches triggered while assisting teleop_avoid.
-    escape_searches: u64,
     last_avoid_s: f64,
     dead_end_latched: bool,
     dead_end_since_s: Option<f64>,
@@ -200,7 +198,7 @@ impl TeleopAvoidPlanner {
 
     /// Lifetime counts `(external_guides, mppi_escape_searches)`.
     pub fn search_counts(&self) -> (u64, u64) {
-        (0, self.escape_searches)
+        (0, 0)
     }
 
     pub fn is_active(&self) -> bool {
@@ -880,29 +878,26 @@ impl TeleopAvoidPlanner {
             }
         }
         let gf_rev = geofence.no_go_revision();
-        let (mppi_outcome, safe_twist, added_searches) =
+        let (mppi_outcome, safe_twist) =
             scene.with_predicted_grid_view(tc.pos, tc.yaw, geofence, true, tc.mono_s, |view| {
                 let Some(g) = view else {
-                    return (Mppi3dStepOutcome::Blocked("grid_unavailable"), None, 0);
+                    return (Mppi3dStepOutcome::Blocked("grid_unavailable"), None);
                 };
                 let fb = build_corridor_reference(&g, tc.pos, anchor_pos, anchor, s_cur, probe.detour_pitch, tc.support_h);
                 let (z_lo, z_hi) = Mppi3dController::local_z_bounds(tc.pos, &fb, g.grid.cylinder_offset());
                 esdf.update_if_needed_for_z_range(&g, tc.pos, z_lo, z_hi, map_gen, gf_rev);
-                let before = mppi.escape_searches();
                 let out = mppi.step(
                     tc.pos, tc.yaw, tc.measured, &fb, fb[fb.len() - 1], None, false, tc.mono_s,
                     &mppi_cfg, &g, esdf,
                 );
-                let added = mppi.escape_searches().saturating_sub(before);
                 let safe = match &out {
                     Mppi3dStepOutcome::Command { twist, margin_escaping, local_path, .. } => {
                         validate_mppi_twist(&g, tc, probe, anchor, *twist, *margin_escaping, local_path)
                     }
                     _ => None,
                 };
-                (out, safe, added)
+                (out, safe)
             });
-        self.escape_searches += added_searches;
 
         let (Mppi3dStepOutcome::Command { local_path, margin_escaping, .. }, Some(raw_cmd)) =
             (mppi_outcome, safe_twist)

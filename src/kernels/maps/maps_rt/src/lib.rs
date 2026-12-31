@@ -4,6 +4,7 @@
 //! (`rt/maps/query`), `lingtu-mapctl`, and `mapd`.
 
 pub mod activation;
+pub mod capture_bundle;
 pub mod live_engine;
 pub mod save_coord;
 pub mod service;

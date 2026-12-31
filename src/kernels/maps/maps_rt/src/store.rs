@@ -557,7 +557,10 @@ fn copy_capture_dir_inner(src: &Path, dst: &Path, link_files: bool) -> Result<()
             let child_link = link_files || name == "patches";
             copy_capture_dir_inner(&src_path, &dst_path, child_link)?;
         } else if file_type.is_file() {
-            if link_files || name == "map.pcd" || name == "dufo_cache.bin" {
+            let is_png = name
+                .to_str()
+                .is_some_and(|s| s.ends_with(".png"));
+            if link_files || name == "map.pcd" || name == "dufo_cache.bin" || is_png {
                 hard_link_or_copy_file(&src_path, &dst_path)?;
             } else {
                 fs::copy(&src_path, &dst_path)
@@ -601,7 +604,7 @@ pub fn copy_preserved_annotations(existing_dir: &Path, staging_dir: &Path) -> Re
     if !existing_dir.is_dir() {
         return Ok(());
     }
-    for name in ["no_go.json", "pois.tsv", "stairs.json"] {
+    for name in ["no_go.json", "pois.tsv", "stairs.json", "glass.json"] {
         let src = existing_dir.join(name);
         if src.is_file() {
             fs::copy(&src, staging_dir.join(name))

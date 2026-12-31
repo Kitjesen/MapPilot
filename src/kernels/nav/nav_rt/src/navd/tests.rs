@@ -1330,10 +1330,21 @@ fn doorway_turn_clearance() {
         }
         scene.ingest_cloud(pos, &make_test_cloud(&points, 1.0), 1.0, 1.0);
         let check = |grid: ScanGridView<'_>| {
-            assert_eq!(
-                grid.segment_inflated_occupancy([-0.8, 0., 0.39], 0., [0.8, 0., 0.39], 0.),
-                0
-            );
+            if grid.has_surface_layers() {
+                for step in -8..=8 {
+                    let x = step as f64 * 0.1;
+                    assert!(
+                        grid.pose_clear([x, 0., 0.39], 0.),
+                        "expected clear translation at x={x}, edge={edge}, z={z}"
+                    );
+                }
+            } else {
+                assert_eq!(
+                    grid.segment_inflated_occupancy([-0.8, 0., 0.39], 0., [0.8, 0., 0.39], 0.),
+                    0,
+                    "edge={edge}, z={z}"
+                );
+            }
             for yaw in [-PI / 6., PI / 6.] {
                 assert_eq!(grid.turn_clear(pos, 0., yaw), clear, "edge={edge}, z={z}, yaw={yaw}");
             }
@@ -2008,19 +2019,19 @@ fn blocked_forward_allows_inplace_turn() {
     // directly ahead of the robot: blocks every forward/arcing scale down to min_motion_speed_mps
     // while keeping pure in-place rotation physically collision-free.
     for &(x, y) in &[
-        (0.475_f32, -0.275_f32),
-        (0.525_f32, -0.225_f32),
-        (0.575_f32, -0.175_f32),
-        (0.575_f32, -0.125_f32),
-        (0.575_f32, -0.075_f32),
-        (0.575_f32, -0.025_f32),
-        (0.575_f32, 0.025_f32),
-        (0.575_f32, 0.075_f32),
-        (0.575_f32, 0.125_f32),
-        (0.575_f32, 0.175_f32),
-        (0.575_f32, 0.225_f32),
-        (0.575_f32, 0.275_f32),
-        (0.575_f32, 0.325_f32),
+        (0.451_f32, -0.251_f32),
+        (0.501_f32, -0.201_f32),
+        (0.551_f32, -0.175_f32),
+        (0.551_f32, -0.125_f32),
+        (0.551_f32, -0.075_f32),
+        (0.551_f32, -0.025_f32),
+        (0.551_f32, 0.025_f32),
+        (0.551_f32, 0.075_f32),
+        (0.551_f32, 0.125_f32),
+        (0.551_f32, 0.175_f32),
+        (0.551_f32, 0.225_f32),
+        (0.551_f32, 0.275_f32),
+        (0.551_f32, 0.325_f32),
     ] {
         for iz in 6..=14 {
             cloud_pts.push([x, y, iz as f32 * 0.05]);
@@ -2591,11 +2602,17 @@ fn classify_fail_keeps_unobs_layers() {
     let geofence = GeofenceStore::new(None);
     let robot_pos = [0.0, 0.0, 0.45];
 
-    // Empty / uninitialized grid must still keep surface layers disabled.
+    // Empty / uninitialized grid skips legacy inflated packing with all-zero surface layers.
     let mut empty_scene = ObstacleScene3D::new(&cfg);
     empty_scene.with_grid_view(robot_pos, 0.0, &geofence, false, |view| {
         let v = view.expect("empty grid view");
-        assert!(!v.has_surface_layers(), "unpopulated grid must not enable surface layers");
+        assert!(v.bits.inflated.is_empty(), "empty grid must skip legacy inflated packing");
+        assert!(v.has_surface_layers(), "empty grid uses zeroed surface layers");
+        assert!(
+            v.support_bits.iter().all(|&b| b == 0) && v.obstacle_bits.iter().all(|&b| b == 0),
+            "empty grid layers must be all-zero"
+        );
+        assert!(v.pose_clear(robot_pos, 0.0), "empty grid must stay clear");
     });
 
     // Pure obstacle-only wall cloud (no prior ground and no sub-ground void evidence) falls back
@@ -2779,4 +2796,161 @@ fn body_profile_explicit_bounds() {
     assert!((bp_f.lower_half_length_m - 0.44).abs() < 1e-9);
     assert!((bp_f.lower_half_width_m - 0.25).abs() < 1e-9);
     assert!((bp_f.upper_half_width_m - 0.25).abs() < 1e-9);
+}
+
+// Robot at top landing (ground z = 3.0 m) overlooking descending stairs: an oncoming pedestrian
+// walking up from lower treads (z = 1.6..2.9 m, below robot ground_z) must still be tracked.
+#[test]
+fn descending_stair_oncoming_pedestrian_tracked() {
+    let cfg = NavdConfig::default();
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let body_tf = RigidTransform {
+        tx: 0.0,
+        ty: 0.0,
+        tz: 3.0 + cfg.support_height_m(),
+        qx: 0.0,
+        qy: 0.0,
+        qz: 0.0,
+        qw: 1.0,
+        stamp_s: 0.0,
+    };
+    let origin = [0.0, 0.0, body_tf.tz + 0.10];
+
+    // Establish descending stair treads from x = 0.6..3.2 m dropping from z = 2.8 down to z = 1.4 m
+    // so the air above the treads is confirmed free before the pedestrian walks up.
+    let make_stairs = || {
+        let mut pts = Vec::new();
+        for ix in 0..=26 {
+            let x = 0.6 + ix as f32 * 0.10;
+            let z = 2.85 - (x - 0.6) * 0.55;
+            for iy in -6..=6 {
+                pts.push([x, iy as f32 * 0.10, z]);
+            }
+        }
+        pts
+    };
+    for k in 0..5 {
+        let t = 0.2 * (k as f64 + 1.0);
+        let cloud = make_test_cloud(&make_stairs(), t);
+        scene.ingest_cloud_transformed(origin, &cloud, Some(&body_tf), None, t, t);
+    }
+
+    // Pedestrian ascends along x = 2.9 -> 2.15 m (below robot ground_z = 3.0 m!).
+    for (k, &px) in [2.90_f32, 2.75, 2.60, 2.45, 2.30, 2.15].iter().enumerate() {
+        let t = 1.2 + k as f64 * 0.2;
+        let mut pts = make_stairs();
+        let tread_z = 2.85 - (px - 0.6) * 0.55;
+        for dx in -2..=2 {
+            for dy in -2..=2 {
+                for iz in 2..=12 {
+                    pts.push([
+                        px + dx as f32 * 0.05,
+                        dy as f32 * 0.05,
+                        tread_z + iz as f32 * 0.08,
+                    ]);
+                }
+            }
+        }
+        let cloud = make_test_cloud(&pts, t);
+        scene.ingest_cloud_transformed(origin, &cloud, Some(&body_tf), None, t, t);
+    }
+    assert!(
+        scene.dynamic_cluster_count() >= 1 && scene.predicted_volume_count() >= 1,
+        "oncoming pedestrian ascending below robot on descending stairs must be tracked & predicted (clusters={}, preds={})",
+        scene.dynamic_cluster_count(),
+        scene.predicted_volume_count()
+    );
+}
+
+// Classified 3D surface scenes skip redundant 3D inflation packing and expose
+// sub-voxel hit_bounds via zero-copy ScanGridView without cloning ScanGrid.
+#[test]
+fn scene_lazy_inflation_and_zerocopy_hit_bounds() {
+    let cfg = NavdConfig::default();
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let geofence = GeofenceStore::new(None);
+    let mut data = Vec::new();
+    for ix in -20..=20 {
+        for iy in -20..=20 {
+            let x = ix as f32 * 0.10;
+            let y = iy as f32 * 0.10;
+            for v in [x, y, 0.0_f32] {
+                data.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+    // Add an obstacle column at x = 1.2 m, y = 0.0 m.
+    for iz in 2..=8 {
+        for v in [1.2_f32, 0.0_f32, iz as f32 * 0.10] {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let n_pts = (data.len() / 12) as u32;
+    let cloud = msg::PointCloud2 {
+        header: msg::Header {
+            stamp: msg::Time { sec: 10, nanosec: 0 },
+            frame_id: "map".into(),
+        },
+        height: 1,
+        width: n_pts,
+        fields: vec![
+            msg::PointField { name: "x".into(), offset: 0, datatype: 7, count: 1 },
+            msg::PointField { name: "y".into(), offset: 4, datatype: 7, count: 1 },
+            msg::PointField { name: "z".into(), offset: 8, datatype: 7, count: 1 },
+        ],
+        is_bigendian: false,
+        point_step: 12,
+        row_step: n_pts * 12,
+        data,
+        is_dense: true,
+    };
+    scene.ingest_cloud_transformed([0.0, 0.0, 0.35], &cloud, None, None, 10.0, 10.0);
+
+    scene.with_predicted_grid_view([0.0, 0.0, 0.35], 0.0, &geofence, true, 10.0, |view| {
+        let gv = view.expect("predicted grid view");
+        assert!(gv.has_surface_layers(), "expected active 3D surface layers");
+        assert!(
+            gv.bits.inflated.is_empty(),
+            "3D surface-layer path must skip redundant 3D inflation packing"
+        );
+        assert!(
+            gv.hit_bounds().is_some(),
+            "zero-copy ScanGridView must expose hit_bounds without cloning ScanGrid"
+        );
+        assert!(gv.grid.hit_bounds().is_none(), "base ScanGrid must stay uncloned");
+        assert!(gv.pose_clear([0.0, 0.0, 0.35], 0.0), "start floor must be clear");
+        assert!(!gv.pose_clear([1.2, 0.0, 0.35], 0.0), "obstacle pose must be blocked");
+    });
+
+    // Floating wall-only cloud (zero floor, zero subground void): lazy fallback still blocks safely.
+    let mut wall_scene = ObstacleScene3D::new(&cfg);
+    let mut wall_data = Vec::new();
+    for iy in -5..=5 {
+        for iz in 2..=10 {
+            for v in [1.0_f32, iy as f32 * 0.10, iz as f32 * 0.10] {
+                wall_data.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+    let wn = (wall_data.len() / 12) as u32;
+    let wall_cloud = msg::PointCloud2 {
+        header: msg::Header {
+            stamp: msg::Time { sec: 11, nanosec: 0 },
+            frame_id: "map".into(),
+        },
+        height: 1,
+        width: wn,
+        fields: cloud.fields.clone(),
+        is_bigendian: false,
+        point_step: 12,
+        row_step: wn * 12,
+        data: wall_data,
+        is_dense: true,
+    };
+    wall_scene.ingest_cloud_transformed([0.0, 0.0, 0.35], &wall_cloud, None, None, 11.0, 11.0);
+    wall_scene.with_predicted_grid_view([0.0, 0.0, 0.35], 0.0, &geofence, true, 11.0, |view| {
+        let gv = view.expect("wall-only grid view");
+        assert!(gv.pose_clear([0.0, 0.0, 0.35], 0.0), "free start pose must stay clear");
+        assert!(!gv.pose_clear([1.0, 0.0, 0.35], 0.0), "wall pose must be blocked");
+    });
 }

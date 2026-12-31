@@ -35,6 +35,8 @@ import type { MapSceneAssets } from '../services/sceneAssets.ts'
 import type { AgentRecipeSpatialMarker } from '../services/agentRecipe.ts'
 import { createNoGoLayer } from './scene3d/layers/noGoLayer.ts'
 import type { NoGoRegion } from '../services/noGo.ts'
+import { createGlassBarrierLayer } from './scene3d/layers/glassBarrierLayer.ts'
+import type { GlassBarrier } from '../services/glassBarriers.ts'
 import { CLOUD_HEIGHT_MIN, CLOUD_HEIGHT_MAX, cloudColorRangeAt } from '../services/cloudHeightColor.ts'
 import { pcdCameraDistance } from '../services/pcdPreview.ts'
 import { queryLocalGroundZ, type GoalPickMode, type MapFloorLevel } from './scene3d/goalPicking.ts'
@@ -173,6 +175,7 @@ export interface Scene3DProps {
   savedMapVisible?: boolean
   sceneAssets?: MapSceneAssets | null
   noGoRegions?: readonly NoGoRegion[]
+  glassBarriers?: readonly GlassBarrier[]
   supportMap?: SurfaceMap
   voxelScale?: number
   cloudColorRange?: { min: number; max: number } | null
@@ -261,7 +264,7 @@ const LIVE_SCAN_COLOR_LIGHT = 0x2563eb
 export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Scene3D(
   {
     cloud, scanCloud, scanCloudStream, savedMapFlat, savedMapFrameId, savedMapEpoch, savedMapVisible = true, sceneAssets = null,
-    noGoRegions, supportMap, cloudColorRange, mappingObservation, mappingObservationVisible = false,
+    noGoRegions, glassBarriers, supportMap, cloudColorRange, mappingObservation, mappingObservationVisible = false,
     scanVisible = true, elevationState, nativeTraversabilityState, sceneGraph,
     robotX, robotY, robotZ = 0, orientation, poseStampS, poseEpoch, robotModel,
     jointTelemetry, motionTelemetry, snapshotStampS = null, snapshotReceivedAtMs = null, nativeLocalPathActive = false, showLocalPath = false,
@@ -288,6 +291,7 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null)
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null)
   const noGoRef = useRef<THREE.Group | null>(null)
+  const glassRef = useRef<THREE.Group | null>(null)
   const controlsRef = useRef<OrbitControls | null>(null)
   const rafRef = useRef(0)
   const stairToolRef = useRef(stairTool)
@@ -1154,6 +1158,7 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
       trailLineRef.current = null
       goalRef.current = null
       noGoRef.current = null
+      glassRef.current = null
       robotRef.current = null
       floorRef.current = null
       gridRef.current = null
@@ -2074,6 +2079,16 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
     markActivity()
     return () => { removeFrom(scene, noGoRef.current); noGoRef.current = null; markActivity() }
   }, [noGoRegions])
+
+  useEffect(() => {
+    const scene = sceneRef.current
+    if (!scene) return
+    removeFrom(scene, glassRef.current)
+    glassRef.current = glassBarriers?.length ? createGlassBarrierLayer(glassBarriers) : null
+    if (glassRef.current) scene.add(glassRef.current)
+    markActivity()
+    return () => { removeFrom(scene, glassRef.current); glassRef.current = null; markActivity() }
+  }, [glassBarriers])
 
   useEffect(() => {
     const scene = sceneRef.current

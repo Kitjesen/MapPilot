@@ -44,6 +44,8 @@ test('hover, focus and touch select one matching terrain and information without
     if (name.includes('useSavedCloud')) return { useSavedCloud: (_name: unknown, _epoch: unknown, enabled: boolean) => !enabled ? { status: 'idle' }
       : cloudError ? { status: 'error', message: cloudError } : complete ? { status: 'ready', cloud, frameId: 'floor' } : { status: 'loading' } }
     if (name.includes('useNoGo')) return { useNoGo: () => ({ map: { regions: [] } }) }
+    if (name.includes('useGlassBarriers')) return { useGlassBarriers: () => ({ map: { barriers: [] }, refresh() {} }) }
+    if (name.includes('GlassBarrierSettings')) return { GlassBarrierSettings: 'glass-settings' }
     if (name.includes('useOctomap')) return { useOctomap: (_name: unknown, _epoch: unknown, _frame: unknown, enabled: boolean) => !enabled ? { status: 'idle' }
       : voxelStatus !== 'ready' ? { status: voxelStatus, message: voxelStatus === 'error' ? '体素解析失败' : undefined } : ({ status: 'ready', map: {
       cells: new Float32Array([0, 0, 0, .1]), resolution: .1, bounds: { min: [0, 0, 0], max: [2, 2, 2] },

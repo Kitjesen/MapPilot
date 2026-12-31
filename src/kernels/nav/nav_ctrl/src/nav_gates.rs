@@ -170,11 +170,6 @@ impl GoalChecker {
         self.terminal_aligning
     }
 
-    #[inline]
-    pub fn turn_dir(&self) -> i8 {
-        0
-    }
-
     /// Stateful XY/Z arrival check + immediate-step 3D turn clearance (no 90 deg sweep veto).
     #[allow(clippy::too_many_arguments)]
     pub fn check(
@@ -282,8 +277,8 @@ impl Default for ProgressCheckerConfig {
             progress_yaw_rad: 0.20,
             yaw_progress_min_err_rad: 0.35,
             stall_timeout_s: 4.0,
-            dead_end_timeout_s: 4.0,
-            dead_end_speed_mps: 0.10,
+            dead_end_timeout_s: 1.50,
+            dead_end_speed_mps: 0.15,
             clear_hold_s: 0.30,
             max_dynamic_pause_s: 4.0,
         }
@@ -315,6 +310,7 @@ pub struct ProgressChecker {
     last_t: Option<f64>,
     stalled: bool,
     dynamic_pause_since_s: Option<f64>,
+    clear_since_s: Option<f64>,
 }
 
 impl Default for ProgressChecker {
@@ -331,6 +327,10 @@ impl ProgressChecker {
         cfg.yaw_progress_min_err_rad =
             nonneg_or(cfg.yaw_progress_min_err_rad, d.yaw_progress_min_err_rad);
         cfg.stall_timeout_s = positive_or(cfg.stall_timeout_s, d.stall_timeout_s);
+        cfg.dead_end_timeout_s = positive_or(cfg.dead_end_timeout_s, d.dead_end_timeout_s)
+            .min(cfg.stall_timeout_s);
+        cfg.dead_end_speed_mps = positive_or(cfg.dead_end_speed_mps, d.dead_end_speed_mps);
+        cfg.clear_hold_s = nonneg_or(cfg.clear_hold_s, d.clear_hold_s);
         cfg.max_dynamic_pause_s = nonneg_or(cfg.max_dynamic_pause_s, d.max_dynamic_pause_s);
         Self {
             cfg,
@@ -341,6 +341,7 @@ impl ProgressChecker {
             last_t: None,
             stalled: false,
             dynamic_pause_since_s: None,
+            clear_since_s: None,
         }
     }
 
@@ -352,6 +353,7 @@ impl ProgressChecker {
         self.anchor_t = t;
         self.stalled = false;
         self.dynamic_pause_since_s = None;
+        self.clear_since_s = None;
     }
 
     pub fn reset(&mut self) {
@@ -399,10 +401,10 @@ impl ProgressChecker {
         pos: [f64; 3],
         yaw: f64,
         yaw_err: f64,
-        _physical_speed_mps: f64,
+        physical_speed_mps: f64,
         now_s: f64,
         corridor_dynamic_blocking: bool,
-        _wall_to_wall_blocked: bool,
+        wall_to_wall_blocked: bool,
         timeout_scale: f64,
     ) -> ProgressStatus {
         if !finite3(pos) || !yaw.is_finite() || !now_s.is_finite() {
@@ -458,10 +460,37 @@ impl ProgressChecker {
 
         let elapsed_s = (now_s - self.anchor_t).max(0.0);
         let scale = if timeout_scale.is_finite() { timeout_scale.clamp(1.0, 4.0) } else { 1.0 };
-        if elapsed_s >= self.cfg.stall_timeout_s * scale {
+        let dead_end_active = wall_to_wall_blocked
+            && finite_zero(physical_speed_mps).abs() < self.cfg.dead_end_speed_mps;
+        let timeout_s = if dead_end_active {
+            self.cfg.dead_end_timeout_s * scale.min(2.0)
+        } else {
+            self.cfg.stall_timeout_s * scale
+        };
+        if elapsed_s >= timeout_s {
             self.stalled = true;
+            self.clear_since_s = None;
             return ProgressStatus::Stalled;
         }
+        // Keep a latched dead-end stall active across brief (< clear_hold_s) 1-tick LiDAR
+        // flicker so BlockageGate is not reset into paralysis; only release after sustained open.
+        if self.stalled {
+            if dead_end_active {
+                self.clear_since_s = None;
+                return ProgressStatus::Stalled;
+            }
+            let since = match self.clear_since_s {
+                Some(prev) if now_s >= prev => prev,
+                _ => {
+                    self.clear_since_s = Some(now_s);
+                    now_s
+                }
+            };
+            if now_s - since < self.cfg.clear_hold_s {
+                return ProgressStatus::Stalled;
+            }
+        }
+        self.clear_since_s = None;
         self.stalled = false;
         ProgressStatus::Progressing
     }

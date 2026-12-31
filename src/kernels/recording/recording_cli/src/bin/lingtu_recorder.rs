@@ -16,6 +16,9 @@ use lingtu_recording_cli::events::{EventLevel, RecordingEvent};
 use lingtu_recording_cli::incident::{export_incident, now_ns, IncidentWindow};
 use lingtu_recording_cli::segments::list_segments;
 use lingtu_recording_cli::{json_escape, unix_secs_to_utc};
+use lingtu_recording_core_rs::camera_recording::{
+    validate_depth_codec, DEFAULT_DEPTH_CODEC, DEFAULT_DEPTH_SHM,
+};
 use lingtu_recording_core_rs::path_util::{generic_string, make_absolute, weakly_canonical, RecError, RecResult};
 use lingtu_recording_core_rs::recording_catalog::{
     inspect_recording_catalog, read_recording_manifest, recording_state_is_active,
@@ -419,6 +422,9 @@ struct RecordCliOptions {
     dds_recorder: Option<PathBuf>,
     camera_recorder: Option<PathBuf>,
     color_shm: String,
+    depth_camera: bool,
+    depth_shm: String,
+    camera_depth_codec: String,
     camera_segment_seconds: f64,
     camera_fps: f64,
     camera_ffmpeg: String,
@@ -469,6 +475,9 @@ fn parse_record_options(args: &[String]) -> Result<RecordCliOptions, String> {
         dds_recorder: None,
         camera_recorder: None,
         color_shm: "/lingtu_cam_color_v1".into(),
+        depth_camera: true,
+        depth_shm: DEFAULT_DEPTH_SHM.into(),
+        camera_depth_codec: DEFAULT_DEPTH_CODEC.into(),
         camera_segment_seconds: 300.0,
         camera_fps: 30.0,
         camera_ffmpeg: "ffmpeg".into(),
@@ -523,6 +532,9 @@ fn parse_record_options(args: &[String]) -> Result<RecordCliOptions, String> {
             "--dds-recorder" => opts.dds_recorder = Some(PathBuf::from(next(&mut i)?)),
             "--camera-recorder" => opts.camera_recorder = Some(PathBuf::from(next(&mut i)?)),
             "--camera-color-shm" => opts.color_shm = next(&mut i)?,
+            "--camera-depth-shm" => opts.depth_shm = next(&mut i)?,
+            "--camera-depth-codec" => opts.camera_depth_codec = next(&mut i)?,
+            "--no-depth-camera" => opts.depth_camera = false,
             "--camera-segment-seconds" => {
                 opts.camera_segment_seconds = parse_nonneg_f64(&next(&mut i)?, a, false)?;
             }
@@ -571,6 +583,9 @@ fn parse_record_options(args: &[String]) -> Result<RecordCliOptions, String> {
     if opts.incident_root.is_some() && opts.dds_segment_seconds == 0.0 {
         return Err("--incident-root requires --dds-segment-seconds".into());
     }
+    if opts.depth_camera {
+        validate_depth_codec(&opts.camera_depth_codec).map_err(|e| e.message().to_owned())?;
+    }
     if let Some(root) = &opts.incident_root {
         opts.incident_root = Some(make_absolute(root).map_err(|e| e.to_string())?);
     }
@@ -585,6 +600,10 @@ fn build_spec(opts: &RecordCliOptions, self_exe: &Path) -> Result<RecordingSpec,
                 .into(),
         );
     }
+    build_spec_plan(opts, self_exe)
+}
+
+fn build_spec_plan(opts: &RecordCliOptions, self_exe: &Path) -> Result<RecordingSpec, String> {
 
     let dds_enabled = matches!(opts.dds, Selection::Auto | Selection::On);
     if !dds_enabled && !opts.camera {
@@ -696,6 +715,34 @@ fn build_spec(opts: &RecordCliOptions, self_exe: &Path) -> Result<RecordingSpec,
             selected_topics: Vec::new(),
             required_topics: Vec::new(),
         });
+        if opts.depth_camera {
+            validate_depth_codec(&opts.camera_depth_codec).map_err(|e| e.message().to_owned())?;
+            children.push(RecordingChildSpec {
+                name: "camera_depth".into(),
+                argv: vec![
+                    exe.to_string_lossy().into_owned(),
+                    "--output-dir".into(),
+                    ".".into(),
+                    "--stream".into(),
+                    "depth".into(),
+                    "--depth-shm".into(),
+                    opts.depth_shm.clone(),
+                    "--segment-seconds".into(),
+                    opts.camera_segment_seconds.to_string(),
+                    "--fps".into(),
+                    opts.camera_fps.to_string(),
+                    "--ffmpeg".into(),
+                    opts.camera_ffmpeg.clone(),
+                    "--codec".into(),
+                    opts.camera_depth_codec.clone(),
+                ],
+                // Depth SHM may be absent on RGB-only setups; do not abort color/DDS recording.
+                required: false,
+                artifacts: vec![PathBuf::from("camera_depth.mcap")],
+                selected_topics: Vec::new(),
+                required_topics: Vec::new(),
+            });
+        }
     }
 
     Ok(RecordingSpec {
@@ -1850,5 +1897,96 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert!(watch.workers.is_empty());
+    }
+
+    // Worker plan includes both camera_color and optional lossless camera_depth when camera is enabled.
+    #[test]
+    fn worker_plan_builds_color_and_depth() {
+        let to_args = |s: &[&str]| s.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+        let self_exe = Path::new("/opt/lingtu/bin/lingtu_recorder");
+
+        let opts = parse_record_options(&to_args(&[
+            "--output-dir",
+            "/tmp/rec-depth-plan",
+            "--dds",
+            "on",
+            "--camera",
+            "on",
+        ]))
+        .unwrap();
+        let spec = build_spec_plan(&opts, self_exe).unwrap();
+        let names: Vec<&str> = spec.children.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["dds", "camera_color", "camera_depth"]);
+
+        let color = &spec.children[1];
+        assert!(color.required);
+        assert_eq!(color.artifacts, vec![PathBuf::from("camera_color.mcap")]);
+
+        let depth = &spec.children[2];
+        assert!(!depth.required);
+        assert_eq!(depth.artifacts, vec![PathBuf::from("camera_depth.mcap")]);
+        let has_pair = |k: &str, v: &str| depth.argv.windows(2).any(|w| w[0] == k && w[1] == v);
+        assert!(has_pair("--stream", "depth"), "argv={:?}", depth.argv);
+        assert!(has_pair("--depth-shm", "/lingtu_camera_depth"), "argv={:?}", depth.argv);
+        assert!(has_pair("--codec", "ffv1"), "argv={:?}", depth.argv);
+
+        // Custom depth SHM and codec override propagate cleanly.
+        let custom = parse_record_options(&to_args(&[
+            "--output-dir",
+            "/tmp/rec-depth-custom",
+            "--dds",
+            "off",
+            "--camera",
+            "on",
+            "--camera-depth-shm",
+            "/lingtu_cam_depth_v1",
+            "--camera-depth-codec",
+            "png",
+        ]))
+        .unwrap();
+        let custom_spec = build_spec_plan(&custom, self_exe).unwrap();
+        let cdepth = custom_spec
+            .children
+            .iter()
+            .find(|c| c.name == "camera_depth")
+            .unwrap();
+        assert!(cdepth
+            .argv
+            .windows(2)
+            .any(|w| w[0] == "--depth-shm" && w[1] == "/lingtu_cam_depth_v1"));
+        assert!(cdepth
+            .argv
+            .windows(2)
+            .any(|w| w[0] == "--codec" && w[1] == "png"));
+
+        // --no-depth-camera omits camera_depth while keeping camera_color.
+        let no_depth = parse_record_options(&to_args(&[
+            "--output-dir",
+            "/tmp/rec-no-depth",
+            "--dds",
+            "on",
+            "--camera",
+            "on",
+            "--no-depth-camera",
+        ]))
+        .unwrap();
+        let no_depth_spec = build_spec_plan(&no_depth, self_exe).unwrap();
+        let no_depth_names: Vec<&str> = no_depth_spec
+            .children
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(no_depth_names, vec!["dds", "camera_color"]);
+
+        // Lossy depth codec is rejected during CLI parsing.
+        let bad = parse_record_options(&to_args(&[
+            "--output-dir",
+            "/tmp/rec-lossy-depth",
+            "--camera",
+            "on",
+            "--camera-depth-codec",
+            "libx264",
+        ]));
+        assert!(bad.is_err());
     }
 }

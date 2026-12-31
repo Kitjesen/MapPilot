@@ -668,23 +668,28 @@ pub(crate) fn hop_clears_wall(
     let steps = dx.abs().max(dy.abs());
     let z_lo = a.z.min(b.z);
     let z_hi = a.z.max(b.z);
-    if steps <= 1 {
-        // 1-cell diagonal corner guard: orthogonal corner cells lie up to 1/sqrt(2) (~0.71)
-        // cells closer to a 45-degree wall than the diagonal chord, so allow
-        // `(clearance - 0.85).max(0.15).min(clearance)` to pass 45-degree corridors
-        // (`DIAG_CORNER_SEED ≈ 0.2071`) while still blocking `wall == 0.0` corners.
-        if dx != 0 && dy != 0 {
-            let corner_min = (clearance - 0.85).max(0.15).min(clearance);
-            let corner_ok = |mx: i32, my: i32| {
-                columns.get(mx, my).is_some_and(|levels| {
-                    levels.iter().any(|&(z, idx)| {
-                        z >= z_lo - 1
-                            && z <= z_hi + 1
-                            && nodes::cell_allowed(idx as usize, wall, corner_min, stair_exempt)
-                    })
+    // Diagonal corner guard: orthogonal corner cells lie up to 1/sqrt(2) (~0.71) cells
+    // closer to a 45-degree wall than the diagonal chord, so allow
+    // `(clearance - 0.85).max(0.15).min(clearance)` to pass 45-degree corridors
+    // (`DIAG_CORNER_SEED ≈ 0.2071`) while still blocking `wall == 0.0` corners.
+    let corner_min = (clearance - 0.85).max(0.15).min(clearance);
+    let diag_corners_ok = |px: i32, py: i32, pz: i32, nx: i32, ny: i32, nz: i32| -> bool {
+        let clo = pz.min(nz) - 1;
+        let chi = pz.max(nz) + 1;
+        let ok = |mx: i32, my: i32| {
+            columns.get(mx, my).is_some_and(|levels| {
+                levels.iter().any(|&(z, idx)| {
+                    z >= clo
+                        && z <= chi
+                        && nodes::cell_allowed(idx as usize, wall, corner_min, stair_exempt)
                 })
-            };
-            return corner_ok(a.x + dx, a.y) && corner_ok(a.x, a.y + dy);
+            })
+        };
+        ok(nx, py) && ok(px, ny)
+    };
+    if steps <= 1 {
+        if dx != 0 && dy != 0 {
+            return diag_corners_ok(a.x, a.y, a.z, b.x, b.y, b.z);
         }
         return true;
     }
@@ -707,31 +712,48 @@ pub(crate) fn hop_clears_wall(
         let mx1 = a.x + if dx.abs() == 2 { sx } else { 0 };
         let my1 = a.y + if dy.abs() == 2 { sy } else { 0 };
         let z1 = a.z + (dz + dz.signum() * 2) / 4;
+        if mx1 != a.x && my1 != a.y && !diag_corners_ok(a.x, a.y, a.z, mx1, my1, z1) {
+            return false;
+        }
         if !check_pt(mx1, my1, z1) {
             return false;
         }
         let mx2 = a.x + sx;
         let my2 = a.y + sy;
         let z2 = a.z + (dz + dz.signum()) / 2;
-        if (mx2, my2, z2) != (mx1, my1, z1) && !check_pt(mx2, my2, z2) {
+        if (mx2, my2, z2) != (mx1, my1, z1) {
+            if mx2 != mx1 && my2 != my1 && !diag_corners_ok(mx1, my1, z1, mx2, my2, z2) {
+                return false;
+            }
+            if !check_pt(mx2, my2, z2) {
+                return false;
+            }
+        }
+        if b.x != mx2 && b.y != my2 && !diag_corners_ok(mx2, my2, z2, b.x, b.y, b.z) {
             return false;
         }
         return true;
     }
     let samples = steps * 2;
-    let mut last_sample = (i32::MIN, i32::MIN, i32::MIN);
+    let mut last_sample = (a.x, a.y, a.z);
     for k in 1..samples {
         let t = k as f32 / samples as f32;
         let mx = a.x + (dx as f32 * t).round() as i32;
         let my = a.y + (dy as f32 * t).round() as i32;
-        if (mx == a.x && my == a.y) || (mx == b.x && my == b.y) {
-            continue;
-        }
         let z_mid = a.z + (dz as f32 * t).round() as i32;
         if (mx, my, z_mid) == last_sample {
             continue;
         }
+        if mx != last_sample.0
+            && my != last_sample.1
+            && !diag_corners_ok(last_sample.0, last_sample.1, last_sample.2, mx, my, z_mid)
+        {
+            return false;
+        }
         last_sample = (mx, my, z_mid);
+        if (mx == a.x && my == a.y) || (mx == b.x && my == b.y) {
+            continue;
+        }
         let band_lo = z_lo.max(z_mid - 1);
         let band_hi = z_hi.min(z_mid + 1);
         let clear = columns.get(mx, my).is_some_and(|levels| {
@@ -744,6 +766,12 @@ pub(crate) fn hop_clears_wall(
         if !clear {
             return false;
         }
+    }
+    if b.x != last_sample.0
+        && b.y != last_sample.1
+        && !diag_corners_ok(last_sample.0, last_sample.1, last_sample.2, b.x, b.y, b.z)
+    {
+        return false;
     }
     true
 }

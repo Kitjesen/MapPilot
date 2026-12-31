@@ -71,6 +71,8 @@ function gallery() {
       return args[2] ? full : { status: 'idle' }
     } }
     if (name.includes('useNoGo')) return { useNoGo: () => ({ map: { regions: [{ id: 'stairs' }] } }) }
+    if (name.includes('useGlassBarriers')) return { useGlassBarriers: () => ({ map: { barriers: [] }, refresh() {} }) }
+    if (name.includes('GlassBarrierSettings')) return { GlassBarrierSettings: 'glass-settings' }
     if (name.includes('useOctomap')) return { useOctomap: () => ({ status: 'ready', map: { cells: new Float32Array(),
       resolution: .1, bounds: cloud.bounds } }) }
     if (name.includes('MapGalleryScene')) return { MapGalleryScene: 'map-scene' }

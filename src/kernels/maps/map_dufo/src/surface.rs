@@ -1510,6 +1510,16 @@ impl SurfaceIndex {
         self.inferred_surfaces
     }
 
+    pub fn inferred_cells(&self) -> Vec<LtMapSurfaceCell> {
+        let mut out = Vec::with_capacity(self.inferred_surfaces);
+        for (x, y, levels) in self.inferred.iter() {
+            for &z in levels {
+                out.push(LtMapSurfaceCell { x, y, z });
+            }
+        }
+        out
+    }
+
     #[inline]
     pub fn stats(&self) -> LtMapSurfaceStats {
         LtMapSurfaceStats {

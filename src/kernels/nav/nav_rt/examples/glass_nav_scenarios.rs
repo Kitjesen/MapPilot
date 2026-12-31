@@ -7,7 +7,7 @@
 //! braking, and foreground-occluded survival + door-open eviction.
 
 #[allow(dead_code)]
-#[path = "../tests/glass_eval.rs"]
+#[path = "../tests/integration/glass_eval.rs"]
 mod suite;
 
 use std::f64::consts::FRAC_PI_2;

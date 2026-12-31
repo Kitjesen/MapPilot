@@ -4368,3 +4368,140 @@ fn ghost_cleared_lintel_table_blocked() {
         "0.65 m table with floor-touching legs must remain 100% blocked for h=0.74 m"
     );
 }
+
+// Offline prebuild compiles (map.pcd + poses.txt) into .nav/ cache while trimming
+// stationary crouch endpoints and preserving stacked 2-floor stairs across blind gaps,
+// then online PlannerSession serves Floor 1 -> Floor 2 with a warm cache hit.
+#[test]
+fn offline_prebuild_and_stacked_stair_poses() {
+    use std::fmt::Write as _;
+    let tmp = std::env::temp_dir().join(format!(
+        "lingtu_mls_offline_stair_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Build a stacked two-floor U-turn stairwell with enclosing side walls:
+    // - Floor 1 slab at z = 0.00 (x in [0, 2.2], y in [-0.7, 0.7])
+    // - Enclosed flight rising z = 0.00 -> 1.60 along x in [2.2, 5.0], y in [-0.6, 0.6],
+    //   with side walls at y = +-0.72 and a 0.56 m blind tread gap (steps 4 & 5) bridged by poses.txt
+    // - Mid landing at z = 1.60 (x in [5.0, 6.4], y in [-0.7, 2.1])
+    // - Upper corridor at z = 1.60 (x in [0, 5.0], y in [0.9, 2.1]) returning to a
+    //   stacked Floor 2 slab directly above Floor 1 (x in [0, 2.2], y in [-0.7, 0.9], z = 1.60)
+    let mut pts: Vec<[f32; 3]> = Vec::new();
+    let mut add_rect = |x0: f32, x1: f32, y0: f32, y1: f32, z: f32| {
+        let mut x = x0;
+        while x <= x1 + 1e-4 {
+            let mut y = y0;
+            while y <= y1 + 1e-4 {
+                pts.push([x, y, z]);
+                y += 0.08;
+            }
+            x += 0.08;
+        }
+    };
+    add_rect(0.0, 2.2, -0.7, 0.7, 0.0);
+    // 10 stair steps (0.28 m tread, 0.16 m rise), intentionally omitting steps 4 & 5 as blind gap.
+    for step in 0..10 {
+        if step == 4 || step == 5 {
+            continue;
+        }
+        let x0 = 2.2 + step as f32 * 0.28;
+        let z = (step + 1) as f32 * 0.16;
+        add_rect(x0, x0 + 0.26, -0.6, 0.6, z);
+    }
+    add_rect(5.0, 6.4, -0.7, 2.1, 1.60);
+    add_rect(0.0, 5.0, 0.9, 2.1, 1.60);
+    add_rect(0.0, 2.2, -0.7, 0.9, 1.60); // Floor 2 stacked directly above Floor 1
+    // Enclosing stairwell side walls along the flight so the corridor width is bounded.
+    let mut wx = 2.2_f32;
+    while wx <= 5.0 + 1e-4 {
+        let wz_base = ((wx - 2.2) / 2.8).clamp(0.0, 1.0) * 1.60;
+        let mut dz = 0.0_f32;
+        while dz <= 1.20 + 1e-4 {
+            pts.push([wx, -0.72, wz_base + dz]);
+            pts.push([wx, 0.72, wz_base + dz]);
+            dz += 0.10;
+        }
+        wx += 0.10;
+    }
+
+    let mut pcd = format!(
+        "# .PCD v0.7\nVERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nWIDTH {}\nHEIGHT 1\nVIEWPOINT 0 0 0 1 0 0 0\nPOINTS {}\nDATA ascii\n",
+        pts.len(),
+        pts.len()
+    );
+    for [x, y, z] in &pts {
+        let _ = writeln!(pcd, "{x:.3} {y:.3} {z:.3}");
+    }
+    let map_path = tmp.join("map.pcd");
+    std::fs::write(&map_path, pcd).unwrap();
+
+    // Sibling poses.txt with stationary crouch->stand start (0.15 -> 0.45 m) that must be trimmed,
+    // followed by a continuous walk across Floor 1 -> blind stair flight -> landing -> Floor 2.
+    let mut poses = String::new();
+    let mut idx = 0usize;
+    let mut push_pose = |x: f64, y: f64, z: f64| {
+        let _ = writeln!(poses, "{idx:06}.pcd {x:.3} {y:.3} {z:.3} 1 0 0 0");
+        idx += 1;
+    };
+    push_pose(0.40, 0.0, 0.15); // stationary crouch frame
+    push_pose(0.41, 0.0, 0.30); // standing up
+    push_pose(0.42, 0.0, 0.45); // standing height (sensor_h = 0.45)
+    for k in 0..=8 {
+        push_pose(0.5 + k as f64 * 0.21, 0.0, 0.45);
+    }
+    for step in 0..10 {
+        let x = 2.2 + (step as f64 + 0.5) * 0.28;
+        let z = (step + 1) as f64 * 0.16 + 0.45;
+        push_pose(x, 0.0, z);
+    }
+    push_pose(5.2, 0.0, 2.05);
+    for k in 1..=6 {
+        push_pose(5.6, k as f64 * 0.25, 2.05);
+    }
+    for k in 1..=12 {
+        push_pose(5.6 - k as f64 * 0.40, 1.50, 2.05);
+    }
+    for k in 1..=6 {
+        push_pose(0.80, 1.50 - k as f64 * 0.25, 2.05);
+    }
+    std::fs::write(tmp.join("poses.txt"), poses).unwrap();
+
+    let id = crate::online::MapIdentity::new("stair_site", 1, "map");
+    let mut cfg = crate::online::default_planner_config();
+    cfg.support_height_m = 0.45;
+    cfg.robot_radius = 0.25;
+    cfg.max_step_height = 0.25;
+    cfg.surface_closing_radius_m = 0.0; // Direct support + poses.txt only
+
+    let report = crate::offline::compile_map_to_cache(&map_path, &id, &cfg, None, true)
+        .expect("offline compile succeeds");
+    assert!(!report.cache_hit);
+    assert!(report.cache_path.is_file());
+    assert!(report.trajectory_poses < idx, "stationary crouch frames must be trimmed");
+    assert!(report.inferred_surfaces > 0, "trajectory must bridge blind stair treads");
+
+    // Online session must hit the prebuilt cache without rebuilding from PCD and route
+    // Floor 1 (0.6, 0.0, 0.45) -> stacked Floor 2 directly overhead (0.6, 0.0, 2.05).
+    let session = crate::online::PlannerSession::new(Some(tmp.join(".nav")));
+    let req = crate::online::PlanRequest {
+        start: pt_pose(0.6, 0.0, 0.45),
+        goal: pt_pose(0.6, 0.0, 2.05),
+        options: cfg,
+        temporary_overlay: crate::online::TemporaryOverlay::default(),
+    };
+    let res = session
+        .run(&map_path, &id, &req, &[], || false)
+        .expect("online plan succeeds");
+    assert!(
+        res.ok && res.reached_goal,
+        "expected Floor 1 -> Floor 2 route (report={report:?}): {res:?}"
+    );
+    let stats = session.stats();
+    assert_eq!(stats.map_load_count, 0, "must use offline prebuilt cache");
+    assert_eq!(stats.cache_load_count, 1, "must record warm cache hit");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

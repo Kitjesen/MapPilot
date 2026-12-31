@@ -4,9 +4,10 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::Instant;
 
 use crate::cache::{self, CacheMeta};
+use crate::offline::{build_state_from_pcd, file_cache_stamp, profile_slot_path_for_map};
 use crate::planner::{
     self, LtMlsExternalBlockedRegion, LtMlsPlanMeta, LtMlsPlannerConfig,
     LT_MLS_ENDPOINT_FAIL_GOAL_SNAP, LT_MLS_ENDPOINT_FAIL_START_SNAP, LT_MLS_OUTCOME_CANCELLED,
@@ -15,9 +16,8 @@ use crate::planner::{
 };
 use crate::route_check::{LtMlsMetricRegion, LtMlsPoint, LtMlsPose};
 use crate::{
-    GraphConfig, PlannerState, SurfaceConfig, LT_MLS_QUERY_BUDGET, LT_MLS_QUERY_CANCELLED,
-    LT_MLS_QUERY_EDGE_SEARCH, LT_MLS_QUERY_ENDPOINT_ATTACH, LT_MLS_QUERY_GOAL_ATTACH,
-    LT_MLS_QUERY_START_ATTACH,
+    PlannerState, LT_MLS_QUERY_BUDGET, LT_MLS_QUERY_CANCELLED, LT_MLS_QUERY_EDGE_SEARCH,
+    LT_MLS_QUERY_ENDPOINT_ATTACH, LT_MLS_QUERY_GOAL_ATTACH, LT_MLS_QUERY_START_ATTACH,
 };
 
 pub const MAX_TEMPORARY_BLOCKED_REGIONS: usize = 64;
@@ -293,46 +293,6 @@ pub fn profile_slot_path(
     profile_slot_path_for_map(cache_dir, identity, profile, 0, 0, 0, true, 0.0)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn profile_slot_path_for_map(
-    cache_dir: &Path,
-    identity: &MapIdentity,
-    profile: &[f64; PREPARATION_PROFILE_LEN],
-    traj_present_tag: u8,
-    traj_file_size: u64,
-    traj_mtime_ns: i64,
-    traj_prior_enabled: bool,
-    voxel_resolution_override_m: f64,
-) -> PathBuf {
-    let mut h: u64 = 14_695_981_039_346_656_037;
-    let mut mix_bytes = |bytes: &[u8]| {
-        for &b in bytes {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(1_099_511_628_211);
-        }
-    };
-    let mut mix_str = |s: &str| {
-        mix_bytes(&(s.len() as u64).to_le_bytes());
-        mix_bytes(s.as_bytes());
-    };
-    mix_str(&identity.map_id);
-    mix_str(&identity.frame_id);
-    for &v in profile {
-        let normalized = if v == 0.0 { 0.0 } else { v };
-        mix_bytes(&normalized.to_bits().to_le_bytes());
-    }
-    mix_bytes(&[traj_present_tag, u8::from(traj_prior_enabled)]);
-    mix_bytes(&traj_file_size.to_le_bytes());
-    mix_bytes(&traj_mtime_ns.to_le_bytes());
-    let norm_res = if voxel_resolution_override_m == 0.0 {
-        0.0
-    } else {
-        voxel_resolution_override_m
-    };
-    mix_bytes(&norm_res.to_bits().to_le_bytes());
-    cache_dir.join(format!("profile-{h:016x}.bin"))
-}
-
 pub fn is_pcd_map_path(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|e| e.to_str()),
@@ -484,63 +444,6 @@ fn endpoint_failure_reason(meta: &LtMlsPlanMeta) -> &'static str {
             _ => "",
         },
     }
-}
-
-fn file_cache_stamp(map_path: &Path) -> Option<(u64, i64)> {
-    let meta = std::fs::metadata(map_path).ok()?;
-    let size = meta.len();
-    let modified = meta.modified().ok()?;
-    let mtime_ns = match modified.duration_since(UNIX_EPOCH) {
-        Ok(d) => i64::try_from(d.as_nanos()).unwrap_or(i64::MAX),
-        Err(e) => -(i64::try_from(e.duration().as_nanos()).unwrap_or(i64::MAX)),
-    };
-    Some((size, mtime_ns))
-}
-
-pub(crate) fn build_state_from_pcd(
-    map_path: &Path,
-    sanitized_cfg: &LtMlsPlannerConfig,
-) -> Result<(PlannerState, f64), SessionError> {
-    let points =
-        crate::pcd::load_pcd_points_from_path(map_path).map_err(|e| SessionError(e.0))?;
-    let resolution = crate::pcd::select_adaptive_voxel_resolution(&points);
-    let trajectory = crate::pcd::load_sibling_trajectory(map_path);
-    let voxel_map = crate::pcd::voxelize_loaded_points(
-        &points,
-        resolution,
-        &trajectory,
-        sanitized_cfg.support_height_m,
-    )
-    .map_err(|e| SessionError(e.0))?;
-    let (sc, gc, step_limit_m, clearance_m, wall_clearance_cells) =
-        planner::derive_pcd_surface_and_graph_config(sanitized_cfg, resolution)
-            .map_err(|code| SessionError(format!("invalid MLS surface/graph config: {code}")))?;
-    let state = PlannerState::from_voxel_map_with_metric_and_traj(
-        voxel_map,
-        resolution,
-        SurfaceConfig {
-            clearance_cells: sc.clearance_cells,
-            closing_passes: sc.closing_passes,
-            closing_radius_cells: sc.closing_radius_cells,
-        },
-        GraphConfig {
-            node_spacing_cells: gc.node_spacing_cells,
-            max_link_cells: gc.max_link_cells,
-            wall_clearance_cells: gc.wall_clearance_cells,
-            wall_buffer_cells: gc.wall_buffer_cells,
-            wall_buffer_weight: gc.wall_buffer_weight,
-            step_penalty_weight: gc.step_penalty_weight,
-            max_slope: gc.max_slope,
-            max_step_cells: gc.max_step_cells,
-            horizontal_hop_cells: gc.horizontal_hop_cells,
-        },
-        step_limit_m,
-        clearance_m,
-        wall_clearance_cells,
-        &trajectory,
-        sanitized_cfg.support_height_m,
-    );
-    Ok((state, resolution))
 }
 
 #[allow(clippy::too_many_arguments)]

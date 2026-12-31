@@ -269,27 +269,68 @@ impl Mppi3dController {
             }
         }
 
-        // Bounded reverse primitives (straight + gentle arcs + reverse-sidestep) in normal space.
+        // Bounded reverse primitives (straight + gentle arcs + 3-point backout + reverse-sidestep).
         if v_lo < -0.02 {
-            let vr = v_lo.max(-0.55);
-            for &wf in &[0.0, 0.45, -0.45] {
-                self.push_cand(
-                    &mut idx,
-                    K_MAX_SEEDS,
-                    [[vr, 0.0, (wf * w_max).clamp(-w_max, w_max)]; HORIZON_STEPS],
-                );
-            }
-            if vy_max > 0.02 {
-                for &sy in &[1.0_f64, -1.0] {
-                    self.push_cand(
-                        &mut idx,
-                        K_MAX_SEEDS,
-                        [[0.75 * vr, sy * vy_max, 0.0]; HORIZON_STEPS],
-                    );
-                }
-            }
+            idx = self.append_static_backout_seeds(
+                idx,
+                K_MAX_SEEDS,
+                v_lo.max(-0.55),
+                v_max,
+                vy_max,
+                w_max,
+            );
         }
 
+        idx
+    }
+
+    /// Append compact bounded reverse + 3-point micro-backout primitives for tight doorways,
+    /// bays, and pinched landings (reused by `build_core_seeds` and the on-demand pinch probe).
+    pub(super) fn append_static_backout_seeds(
+        &mut self,
+        start_idx: usize,
+        cap: usize,
+        vr: f64,
+        v_max: f64,
+        vy_max: f64,
+        w_max: f64,
+    ) -> usize {
+        let mut idx = start_idx;
+        for &wf in &[0.0, 0.45, -0.45] {
+            self.push_cand(
+                &mut idx,
+                cap,
+                [[vr, 0.0, (wf * w_max).clamp(-w_max, w_max)]; HORIZON_STEPS],
+            );
+        }
+        // 3-point micro-backout seeds: pull back ~14 cm then spin in place or counter-steer out.
+        for &s in &[1.0_f64, -1.0] {
+            let mut rev_spin = [[0.0; 3]; HORIZON_STEPS];
+            let mut rev_exit = [[0.0; 3]; HORIZON_STEPS];
+            for t in 0..HORIZON_STEPS {
+                rev_spin[t] = if t < 6 {
+                    [vr, 0.0, 0.0]
+                } else {
+                    [0.0, 0.0, s * 0.85 * w_max]
+                };
+                rev_exit[t] = if t < 6 {
+                    [vr, 0.0, s * 0.55 * w_max]
+                } else {
+                    [0.45 * v_max, 0.0, -s * 0.70 * w_max]
+                };
+            }
+            self.push_cand(&mut idx, cap, rev_spin);
+            self.push_cand(&mut idx, cap, rev_exit);
+        }
+        if vy_max > 0.02 {
+            for &sy in &[1.0_f64, -1.0] {
+                self.push_cand(
+                    &mut idx,
+                    cap,
+                    [[0.75 * vr, sy * vy_max, 0.0]; HORIZON_STEPS],
+                );
+            }
+        }
         idx
     }
 

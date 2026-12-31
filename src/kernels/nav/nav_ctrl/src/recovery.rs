@@ -611,25 +611,6 @@ impl BlockageGate {
         self.step_inner(input, plan_grid, route_xyz, false)
     }
 
-    /// Pass through MPPI's already-3D-verified `cmd_wz` without a duplicate 90 deg sweep veto.
-    pub fn preview_align_turn(
-        &mut self,
-        input: &LtNavBlockageGateInput,
-        _turn_grid: Option<&ScanGridView<'_>>,
-    ) -> (f64, bool) {
-        (input.cmd_wz, false)
-    }
-
-    pub fn step_with_turn_preview(
-        &mut self,
-        input: &LtNavBlockageGateInput,
-        plan_grid: Option<&ScanGridView<'_>>,
-        route_xyz: &[f64],
-        turn_preview: (f64, bool),
-    ) -> LtNavBlockageGateOutput {
-        self.step_inner(input, plan_grid, route_xyz, turn_preview.1)
-    }
-
     pub fn step_turn_blocked_with_grid(
         &mut self,
         input: &LtNavBlockageGateInput,

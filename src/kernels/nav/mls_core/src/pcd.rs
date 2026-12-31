@@ -1057,12 +1057,19 @@ pub(crate) fn carve_trajectory_corridor_ghosts(
         let vox_per_col = sz as f32 / xy_seen.len().max(1) as f32;
         let wall_ratio = touches_solid_wall6 as f32 / sz.max(1) as f32;
         let outer_ratio = outer_contacts as f32 / sz.max(1) as f32;
+        let ceil_ratio = touches_ceil_above as f32 / sz.max(1) as f32;
+        let floor_ratio = touches_floor_below as f32 / sz.max(1) as f32;
+        // Tolerate bounded peripheral grazing (e.g. a walking operator's head grazing a
+        // doorway transom by a few voxels) while requiring small clusters (< 50 voxels)
+        // to remain strictly unattached to ceilings and floors.
         let is_operator_torso = sz >= 10
             && min_dxy <= 0.65
             && outer_contacts <= 10
             && outer_ratio <= 0.08
-            && touches_ceil_above == 0
-            && touches_floor_below == 0
+            && touches_ceil_above <= 8
+            && ceil_ratio <= 0.02
+            && touches_floor_below <= 2
+            && floor_ratio <= 0.01
             && rel_lo >= 0.30
             && rel_hi <= 1.85
             && rel_hi >= 1.28
@@ -1319,8 +1326,39 @@ fn parse_pose_line(line: &str) -> Option<[f64; 3]> {
     }
 }
 
+/// Strip leading/trailing stationary crouch/stand-up posture transitions
+/// (`dxy < 0.08 m`, vertical shift `0.05..0.50 m`) so robot boot/shutdown
+/// posture changes do not bias sensor-height estimation or ground priors.
+pub(crate) fn trim_stationary_posture_ends(poses: Vec<[f64; 3]>) -> Vec<[f64; 3]> {
+    if poses.len() < 4 {
+        return poses;
+    }
+    let is_posture_step = |a: [f64; 3], b: [f64; 3]| -> bool {
+        let dxy = (b[0] - a[0]).hypot(b[1] - a[1]);
+        let dz = (b[2] - a[2]).abs();
+        dxy < 0.08 && (0.05..=0.50).contains(&dz)
+    };
+    let mut start = 0usize;
+    let max_trim = poses.len() / 4;
+    while start + 1 < poses.len() && start < max_trim && is_posture_step(poses[start], poses[start + 1]) {
+        start += 1;
+    }
+    let mut end = poses.len();
+    while end > start + 2
+        && (poses.len() - end) < max_trim
+        && is_posture_step(poses[end - 2], poses[end - 1])
+    {
+        end -= 1;
+    }
+    if start == 0 && end == poses.len() {
+        poses
+    } else {
+        poses[start..end].to_vec()
+    }
+}
+
 fn parse_trajectory_poses(text: &str) -> Vec<[f64; 3]> {
-    text.lines().filter_map(parse_pose_line).collect()
+    trim_stationary_posture_ends(text.lines().filter_map(parse_pose_line).collect())
 }
 
 fn has_parseable_pose_line(path: &Path) -> bool {
@@ -1992,5 +2030,85 @@ DATA binary_compressed\n"
                 "res={res}: crouched-only trajectory must not carve floor voxels"
             );
         }
+    }
+
+    // Operator torso whose top grazes an overhead doorway transom by a few voxels is carved
+    // along a walked corridor while transom, floor, and grounded doorway jamb stay intact.
+    #[test]
+    fn corridor_ghost_grazes_transom() {
+        let res = 0.10_f64;
+        let mut pts: Vec<LtMapPointXyz> = Vec::new();
+        for ix in 0..60 {
+            for iy in 0..60 {
+                pts.push(LtMapPointXyz {
+                    x: ix as f32 * 0.10 + 0.05,
+                    y: iy as f32 * 0.10 + 0.05,
+                    z: 0.0,
+                });
+            }
+        }
+        // Overhead doorway transom bar at x=3.0, y=2.0..4.0, z=1.90..2.20 (voxel centers).
+        for iy in 20..=40 {
+            for iz in 19..=22 {
+                pts.push(LtMapPointXyz {
+                    x: 3.05,
+                    y: iy as f32 * 0.10 + 0.05,
+                    z: iz as f32 * 0.10,
+                });
+            }
+        }
+        // Grounded doorframe jamb at x=3.0..3.2, y=2.0..2.1, z=0.10..1.80.
+        for ix in 30..=32 {
+            for iy in 20..=21 {
+                for iz in 1..=18 {
+                    pts.push(LtMapPointXyz {
+                        x: ix as f32 * 0.10 + 0.05,
+                        y: iy as f32 * 0.10 + 0.05,
+                        z: iz as f32 * 0.10,
+                    });
+                }
+            }
+        }
+        // Mid-air human torso (194 voxels) at x=2.6..2.9, y=2.9..3.2, z=0.50..1.60 plus
+        // narrow head peak at (29, 30, z=1.68..1.78, cz=16..=17) laterally grazing transom
+        // x=3.0, z=1.90 (cz=18): 3 transom contacts rejected by == 0, carved by bounded grazing.
+        for ix in 26..=29 {
+            for iy in 29..=32 {
+                for iz in 5..=16 {
+                    pts.push(LtMapPointXyz {
+                        x: ix as f32 * 0.10 + 0.05,
+                        y: iy as f32 * 0.10 + 0.05,
+                        z: iz as f32 * 0.10,
+                    });
+                }
+            }
+        }
+        pts.push(LtMapPointXyz { x: 2.95, y: 3.05, z: 1.68 });
+        pts.push(LtMapPointXyz { x: 2.95, y: 3.05, z: 1.78 });
+        let traj: Vec<[f64; 3]> = (5..=55)
+            .step_by(2)
+            .map(|i| [i as f64 * 0.10 + 0.05, 3.05, 0.38])
+            .collect();
+        let mut map = voxelize_points(&pts, res);
+        carve_trajectory_corridor_ghosts(&mut map, res, &traj, 0.38);
+
+        let torso_left = map
+            .occupied
+            .iter()
+            .filter(|c| {
+                (26..=29).contains(&c.x)
+                    && (29..=32).contains(&c.y)
+                    && (4..=17).contains(&c.z)
+            })
+            .count();
+        assert_eq!(torso_left, 0, "transom-grazing operator torso must be carved");
+        assert!(
+            map.occupied.iter().any(|c| c.x == 30 && c.y == 30 && c.z == 18),
+            "overhead doorway transom must remain intact"
+        );
+        assert!(
+            map.occupied.iter().any(|c| c.x == 30 && c.y == 20 && c.z == 9),
+            "grounded doorframe jamb must remain intact"
+        );
     }
 }

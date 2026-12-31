@@ -14,6 +14,11 @@ use lingtu_map_core_rs::edit::{
     LT_MAP_EDIT_KEEP_INSIDE, LT_MAP_EDIT_PLANE_CROP, LT_MAP_EDIT_RADIUS, LT_MAP_EDIT_STATISTICAL,
     LT_MAP_EDIT_VOXEL,
 };
+use lingtu_map_core_rs::glass_barriers::{
+    read_glass_barriers_file, serialize_glass_barriers_json_with_frame, GlassBarrierKind,
+    GlassBarrierRecord, GLASS_BARRIERS_FILENAME, GLASS_BARRIERS_SCHEMA,
+};
+use lingtu_map_core_rs::map_audit::{SceneType, MAP_AUDIT_FILENAME};
 use lingtu_map_core_rs::no_go::{
     parse_no_go_regions_json_for_frame, serialize_no_go_regions_json_with_frame,
     validate_no_go_polygon, validate_no_go_region, NoGoRegion,
@@ -93,6 +98,7 @@ fn artifact_type_for_file(filename: &str) -> &'static str {
         "semantic_map.bin" => "SEMANTIC",
         "metadata.json" => "MAP_METADATA",
         NO_GO_FILENAME => "NO_GO_REGIONS",
+        GLASS_BARRIERS_FILENAME => "GLASS_BARRIERS",
         _ => "ARTIFACT",
     }
 }
@@ -222,6 +228,17 @@ fn capabilities_list(record: &MapRecord) -> Vec<String> {
     caps.into_iter().collect()
 }
 
+fn read_map_audit_value(dir: &Path) -> Option<Value> {
+    let path = dir.join(MAP_AUDIT_FILENAME);
+    let meta = fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > 1024 * 1024 {
+        return None;
+    }
+    let text = fs::read_to_string(&path).ok()?;
+    let val: Value = serde_json::from_str(&text).ok()?;
+    val.is_object().then_some(val)
+}
+
 fn health_value(record: &MapRecord, activation_ready: bool) -> Value {
     let has_planning = !record.artifacts.is_empty();
     let blockers: Vec<&str> = if has_planning {
@@ -229,13 +246,26 @@ fn health_value(record: &MapRecord, activation_ready: bool) -> Value {
     } else {
         vec!["no_runtime_planning_artifact"]
     };
-    json!({
+    let mut out = json!({
         "schema_version": "map.health.v3",
         "state": "unknown",
         "runtime_health_state": "unknown",
         "activation_ready": activation_ready,
         "blockers": blockers,
-    })
+    });
+    if let Some(audit) = read_map_audit_value(&record.content_dir) {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert(
+                "audit_status".to_owned(),
+                audit.get("status").cloned().unwrap_or(Value::Null),
+            );
+            obj.insert(
+                "audit_label".to_owned(),
+                audit.get("label").cloned().unwrap_or(Value::Null),
+            );
+        }
+    }
+    out
 }
 
 fn record_value(record: &MapRecord, activation_ready: bool) -> Value {
@@ -377,6 +407,7 @@ impl MapsService {
                     record.content_dir.join("metadata.json")
                 }
                 "no_go" | "no_go_regions" => record.content_dir.join(NO_GO_FILENAME),
+                "glass" | "glass_barriers" => record.content_dir.join(GLASS_BARRIERS_FILENAME),
                 _ => {
                     if let Some(art) = find_record_artifact(&record, &cap) {
                         let p = Path::new(&art.uri);
@@ -554,6 +585,8 @@ impl MapsService {
             } else {
                 0.0
             };
+            let audit = read_map_audit_value(dir);
+            let health = health_value(&record, activation.ok);
             maps.push(json!({
                 "name": id,
                 "has_pcd": has_pcd,
@@ -567,6 +600,8 @@ impl MapsService {
                 "is_active": record.state == MapState::Active,
                 "size_mb": size_mb,
                 "patch_count": patch_count,
+                "audit": audit.unwrap_or(Value::Null),
+                "health": health,
                 "record": record_value(&record, activation.ok),
                 "state": record.state.as_str(),
             }));
@@ -696,6 +731,8 @@ impl MapsService {
             }
         };
         let ready = self.store.check_map_activation_unlocked(&active, false).ok;
+        let audit = read_map_audit_value(dir);
+        let health = health_value(&record, ready);
         json!({
             "action": "get_active",
             "success": true,
@@ -709,6 +746,8 @@ impl MapsService {
                 "traversability": existing_path("traversability.npz"),
                 "metadata": existing_path("metadata.json"),
             },
+            "audit": audit.unwrap_or(Value::Null),
+            "health": health,
             "record": record_value(&record, ready),
         })
         .to_string()
@@ -1135,6 +1174,170 @@ impl MapsService {
         )
     }
 
+    pub fn get_glass_barriers_json(&self, map_id: &str) -> String {
+        let (id, dir) = match self.resolve_map_dir(map_id) {
+            Ok(v) => v,
+            Err(e) => return failure_json("get_glass_barriers", &e, "map_not_found"),
+        };
+        let Some(rec) = self.store.get_map_record(&id) else {
+            return failure_json("get_glass_barriers", &format!("map not found: {id}"), "map_not_found");
+        };
+        let frame_id = if rec.frame_id.is_empty() { "map" } else { rec.frame_id.as_str() };
+        let path = dir.join(GLASS_BARRIERS_FILENAME);
+        let barriers = match read_glass_barriers_file(&path, frame_id) {
+            Ok(Some(b)) => b,
+            Ok(None) => Vec::new(),
+            Err(msg) => return failure_json("get_glass_barriers", &msg, "glass_store_corrupt"),
+        };
+        let serialized = serialize_glass_barriers_json_with_frame(&barriers, frame_id);
+        let doc: Value =
+            serde_json::from_str(&serialized).unwrap_or_else(|_| json!({"barriers": []}));
+        json!({
+            "action": "get_glass_barriers",
+            "success": true,
+            "schema": GLASS_BARRIERS_SCHEMA,
+            "map_id": id,
+            "frame_id": frame_id,
+            "content_epoch": rec.content_epoch,
+            "barriers": doc["barriers"],
+        })
+        .to_string()
+    }
+
+    fn mutate_glass_barriers(
+        &self,
+        action: &str,
+        lock_tag: &str,
+        map_id: &str,
+        expected_content_epoch: u64,
+        epoch_mismatch_msg: &str,
+        mutate: impl FnOnce(
+            &mut Vec<GlassBarrierRecord>,
+        ) -> Result<Option<(&'static str, Value)>, (&'static str, &'static str)>,
+    ) -> String {
+        let (id, dir) = match self.resolve_map_dir(map_id) {
+            Ok(v) => v,
+            Err(e) => return failure_json(action, &e, "map_not_found"),
+        };
+        let Some(_lock) = MapLock::try_acquire(self.store.root_dir(), &id, lock_tag) else {
+            return failure_json(
+                action,
+                &format!("map write in progress: {id}"),
+                "map_write_in_progress",
+            );
+        };
+        let Some(rec) = self.store.get_map_record(&id) else {
+            return failure_json(action, &format!("map not found: {id}"), "map_not_found");
+        };
+        if expected_content_epoch > 0 && expected_content_epoch != rec.content_epoch as u64 {
+            return json!({
+                "action": action,
+                "success": false,
+                "message": epoch_mismatch_msg,
+                "reason_code": "source_epoch_mismatch",
+                "content_epoch": rec.content_epoch,
+            })
+            .to_string();
+        }
+        let frame_id = if rec.frame_id.is_empty() { "map" } else { rec.frame_id.as_str() };
+        let path = dir.join(GLASS_BARRIERS_FILENAME);
+        let mut barriers = match read_glass_barriers_file(&path, frame_id) {
+            Ok(Some(b)) => b,
+            Ok(None) => Vec::new(),
+            Err(msg) => return failure_json(action, &msg, "glass_store_corrupt"),
+        };
+        let extra = match mutate(&mut barriers) {
+            Ok(v) => v,
+            Err((code, msg)) => return failure_json(action, msg, code),
+        };
+        let epoch = match self.store.allocate_content_epoch() {
+            Ok(ep) => ep,
+            Err(e) => return failure_json(action, &e, "io_error"),
+        };
+        let serialized = serialize_glass_barriers_json_with_frame(&barriers, frame_id);
+        if let Err(e) = write_text_atomic(&path, &serialized) {
+            return failure_json(action, &e, "io_error");
+        }
+        if let Err(e) = write_text_atomic(&dir.join(".content_epoch"), &format!("{epoch}\n")) {
+            return failure_json(action, &e, "io_error");
+        }
+        let doc: Value =
+            serde_json::from_str(&serialized).unwrap_or_else(|_| json!({"barriers": []}));
+        let mut resp = json!({
+            "action": action,
+            "success": true,
+            "schema": GLASS_BARRIERS_SCHEMA,
+            "map_id": id,
+            "frame_id": frame_id,
+            "content_epoch": epoch,
+            "barriers": doc["barriers"],
+        });
+        if let Some((extra_key, extra_val)) = extra {
+            resp[extra_key] = extra_val;
+            resp["message"] = json!("deleted");
+        }
+        resp.to_string()
+    }
+
+    pub fn set_glass_barrier_json(
+        &self,
+        map_id: &str,
+        barrier: GlassBarrierRecord,
+        expected_content_epoch: u64,
+    ) -> String {
+        if barrier.id.trim().is_empty()
+            || barrier.id.len() > 128
+            || !barrier
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return failure_json("set_glass_barrier", "invalid barrier id", "invalid_request");
+        }
+        if barrier.footprint_polygon(0.08).is_none() {
+            return failure_json(
+                "set_glass_barrier",
+                "barrier requires finite endpoints >= 0.25 m and z_max > z_min",
+                "invalid_request",
+            );
+        }
+        self.mutate_glass_barriers(
+            "set_glass_barrier",
+            "set-glass",
+            map_id,
+            expected_content_epoch,
+            "map content epoch mismatch; reload before saving",
+            move |barriers| {
+                barriers.retain(|b| b.id != barrier.id);
+                barriers.push(barrier);
+                Ok(None)
+            },
+        )
+    }
+
+    pub fn delete_glass_barrier_json(
+        &self,
+        map_id: &str,
+        barrier_id: &str,
+        expected_content_epoch: u64,
+    ) -> String {
+        self.mutate_glass_barriers(
+            "delete_glass_barrier",
+            "delete-glass",
+            map_id,
+            expected_content_epoch,
+            "map content epoch mismatch; reload before deleting",
+            |barriers| {
+                let before = barriers.len();
+                barriers.retain(|b| b.id != barrier_id);
+                if barriers.len() == before {
+                    return Err(("barrier_not_found", "glass barrier not found"));
+                }
+                Ok(Some(("barrier_id", json!(barrier_id))))
+            },
+        )
+    }
+
     pub fn import_pcd_json(
         &self,
         map_id: &str,
@@ -1528,10 +1731,12 @@ impl MapsService {
                     "build_failed",
                 );
             }
-            let src_nogo = dir.join(NO_GO_FILENAME);
-            if src_nogo.is_file() {
-                if let Err(e) = fs::copy(&src_nogo, staging_dir.join(NO_GO_FILENAME)) {
-                    return failure_json(action, &e.to_string(), "io_error");
+            for ann_name in [NO_GO_FILENAME, GLASS_BARRIERS_FILENAME] {
+                let src_ann = dir.join(ann_name);
+                if src_ann.is_file() {
+                    if let Err(e) = fs::copy(&src_ann, staging_dir.join(ann_name)) {
+                        return failure_json(action, &e.to_string(), "io_error");
+                    }
                 }
             }
             // Source edits preserve the source map frame; copy non-empty trajectory files
@@ -2728,7 +2933,29 @@ fn dispatch_query_inner(
         "save_map" => {
             let sc = save_coord.as_mut().ok_or_else(no_sc)?;
             let (request_id, map_id) = (need_str("request_id")?, need_str("map_id")?);
-            Ok(sc.with_mut(|c| c.save_map_json(request_id, map_id, req_bool_or(obj, "auto_process", true))))
+            let scene_type = match obj.get("scene_type") {
+                None | Some(Value::Null) => SceneType::Indoor,
+                Some(Value::String(raw)) => SceneType::parse(raw).ok_or_else(|| {
+                    (
+                        "invalid_scene_type".into(),
+                        "scene_type must be 'indoor' or 'outdoor'".into(),
+                    )
+                })?,
+                Some(_) => {
+                    return Err((
+                        "invalid_scene_type".into(),
+                        "scene_type must be 'indoor' or 'outdoor'".into(),
+                    ))
+                }
+            };
+            Ok(sc.with_mut(|c| {
+                c.save_map_json_with_scene(
+                    request_id,
+                    map_id,
+                    req_bool_or(obj, "auto_process", true),
+                    scene_type,
+                )
+            }))
         }
         "process_save_map" => {
             let sc = save_coord.as_mut().ok_or_else(no_sc)?;
@@ -2842,6 +3069,50 @@ fn dispatch_query_inner(
         "delete_no_go_region" => Ok(service.delete_no_go_region_json(
             need_str("map_id")?,
             need_str("region_id")?,
+            req_u64_or(obj, "expected_content_epoch", 0),
+        )),
+        "get_glass_barriers" => Ok(service.get_glass_barriers_json(need_str("map_id")?)),
+        "set_glass_barrier" => {
+            let map_id = need_str("map_id")?;
+            let kind = match req_str_or(obj, "kind", "wall").trim().to_ascii_lowercase().as_str() {
+                "wall" | "glass_wall" => GlassBarrierKind::Wall,
+                "door" | "glass_door" => GlassBarrierKind::Door,
+                _ => {
+                    return Err((
+                        "invalid_request".into(),
+                        "glass barrier kind must be 'wall' or 'door'".into(),
+                    ))
+                }
+            };
+            let parse_pt2 = |key: &str| -> Result<[f64; 2], (String, String)> {
+                let arr = obj
+                    .get(key)
+                    .and_then(Value::as_array)
+                    .filter(|a| a.len() >= 2)
+                    .ok_or_else(|| ("invalid_request".into(), format!("missing 2D point '{key}'")))?;
+                let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64()) else {
+                    return Err(("invalid_request".into(), format!("non-numeric point '{key}'")));
+                };
+                Ok([x, y])
+            };
+            let barrier = GlassBarrierRecord {
+                id: need_str("barrier_id")?.to_owned(),
+                kind,
+                p0: parse_pt2("p0")?,
+                p1: parse_pt2("p1")?,
+                z_min: need_f64("z_min")?,
+                z_max: need_f64("z_max")?,
+                source: req_str_or(obj, "source", "manual").to_owned(),
+            };
+            Ok(service.set_glass_barrier_json(
+                map_id,
+                barrier,
+                req_u64_or(obj, "expected_content_epoch", 0),
+            ))
+        }
+        "delete_glass_barrier" => Ok(service.delete_glass_barrier_json(
+            need_str("map_id")?,
+            need_str("barrier_id")?,
             req_u64_or(obj, "expected_content_epoch", 0),
         )),
         "import_pcd" => {
@@ -4134,6 +4405,8 @@ mod tests {
         fs::write(src_dir.join("poses.txt"), poses_body).unwrap();
         fs::write(src_dir.join("trajectory.txt"), traj_body).unwrap();
         fs::write(src_dir.join("no_go.json"), r#"{"regions":[]}"#).unwrap();
+        let glass_body = r#"{"schema":"lingtu.glass.v1","frame_id":"map","barriers":[{"id":"g0","kind":"door","p0":[1,0],"p1":[1,1],"z_min":0.15,"z_max":1.6,"source":"manual"}]}"#;
+        fs::write(src_dir.join("glass.json"), glass_body).unwrap();
 
         let edited: Value = serde_json::from_str(&dispatch_query_json(
             &svc,
@@ -4160,6 +4433,7 @@ mod tests {
         assert_eq!(fs::read_to_string(dst_dir.join("poses.txt")).unwrap(), poses_body);
         assert_eq!(fs::read_to_string(dst_dir.join("trajectory.txt")).unwrap(), traj_body);
         assert_eq!(fs::read_to_string(dst_dir.join("no_go.json")).unwrap(), r#"{"regions":[]}"#);
+        assert_eq!(fs::read_to_string(dst_dir.join("glass.json")).unwrap(), glass_body);
 
         // Empty 0-byte poses.txt must be skipped while non-empty trajectory.txt is still copied.
         fs::write(src_dir.join("poses.txt"), "").unwrap();
@@ -4183,6 +4457,231 @@ mod tests {
         let dst_fb = store.map_path("traj_edited_fallback").unwrap();
         assert!(!dst_fb.join("poses.txt").exists());
         assert_eq!(fs::read_to_string(dst_fb.join("trajectory.txt")).unwrap(), traj_body);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn glass_barriers_rpc_crud_and_epoch_bump() {
+        let tmp = temp_dir("glass_rpc");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let svc = MapsService::new(store.clone());
+        let src = tmp.join("in.pcd");
+        write_binary_xyz_pcd_file(
+            &src,
+            &[
+                LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 },
+                LtMapPointXyz { x: 2.0, y: 0.0, z: 0.0 },
+            ],
+        )
+        .unwrap();
+        let imp: Value = serde_json::from_str(&dispatch_query_json(
+            &svc,
+            None,
+            &json!({"action": "import_pcd", "map_id": "office", "source_path": src.to_string_lossy()}).to_string(),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(imp["success"], true);
+
+        let g0: Value = serde_json::from_str(&dispatch_query_json(
+            &svc,
+            None,
+            &json!({"action": "get_glass_barriers", "map_id": "office"}).to_string(),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(g0["success"], true);
+        assert_eq!(g0["barriers"].as_array().unwrap().len(), 0);
+        let ep0 = g0["content_epoch"].as_u64().unwrap();
+
+        let s1: Value = serde_json::from_str(&dispatch_query_json(
+            &svc,
+            None,
+            &json!({
+                "action": "set_glass_barrier",
+                "map_id": "office",
+                "expected_content_epoch": ep0,
+                "barrier_id": "front_0",
+                "kind": "wall",
+                "p0": [1.5, -1.0],
+                "p1": [1.5, 1.0],
+                "z_min": 0.15,
+                "z_max": 1.60,
+                "source": "manual"
+            })
+            .to_string(),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(s1["success"], true);
+        let ep1 = s1["content_epoch"].as_u64().unwrap();
+        assert!(ep1 > ep0);
+        assert_eq!(s1["barriers"][0]["kind"], "wall");
+
+        // Stale epoch must fail; fresh epoch toggles wall -> door.
+        let stale: Value = serde_json::from_str(&dispatch_query_json(
+            &svc,
+            None,
+            &json!({
+                "action": "set_glass_barrier",
+                "map_id": "office",
+                "expected_content_epoch": ep0,
+                "barrier_id": "front_0",
+                "kind": "door",
+                "p0": [1.5, -1.0],
+                "p1": [1.5, 1.0],
+                "z_min": 0.15,
+                "z_max": 1.60
+            })
+            .to_string(),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(stale["reason_code"], "source_epoch_mismatch");
+
+        let s2: Value = serde_json::from_str(&dispatch_query_json(
+            &svc,
+            None,
+            &json!({
+                "action": "set_glass_barrier",
+                "map_id": "office",
+                "expected_content_epoch": ep1,
+                "barrier_id": "front_0",
+                "kind": "door",
+                "p0": [1.5, -1.0],
+                "p1": [1.5, 1.0],
+                "z_min": 0.15,
+                "z_max": 1.60
+            })
+            .to_string(),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(s2["success"], true);
+        let ep2 = s2["content_epoch"].as_u64().unwrap();
+        assert_eq!(s2["barriers"][0]["kind"], "door");
+
+        let del: Value = serde_json::from_str(&dispatch_query_json(
+            &svc,
+            None,
+            &json!({
+                "action": "delete_glass_barrier",
+                "map_id": "office",
+                "expected_content_epoch": ep2,
+                "barrier_id": "front_0"
+            })
+            .to_string(),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(del["success"], true);
+        assert_eq!(del["barriers"].as_array().unwrap().len(), 0);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn map_audit_surfaces_in_list_active_and_health() {
+        let tmp = temp_dir("audit_rpc");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let svc = MapsService::new(store.clone());
+
+        for name in ["audited_map", "legacy_map"] {
+            let dir = store.root_dir().join(name);
+            fs::create_dir_all(&dir).unwrap();
+            write_binary_xyz_pcd_file(
+                &dir.join("map.pcd"),
+                &[
+                    LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 },
+                    LtMapPointXyz { x: 1.0, y: 0.0, z: 0.0 },
+                ],
+            )
+            .unwrap();
+            fs::write(dir.join(".content_epoch"), "1\n").unwrap();
+            fs::write(dir.join("metadata.json"), r#"{"frame_id":"map"}"#).unwrap();
+        }
+        fs::write(
+            store.root_dir().join("audited_map").join(MAP_AUDIT_FILENAME),
+            r#"{"schema_version":"lingtu.map.audit.v1","status":"pass","label":"建图合格","issues":[],"repaired":false,"rolled_back":false,"point_count":2,"walkable_cells":2,"stair_cells":0,"detached_ghost_clusters":0,"detached_ghost_pts":0,"corridor_conflict_pts":0,"removed_ghost_pts":0,"sparse_hole_count":0,"struct_retention":1,"walkable_retention":1,"stair_retention":1,"elapsed_ms":3}"#,
+        )
+        .unwrap();
+        fs::write(store.root_dir().join("active_map.txt"), "audited_map\n").unwrap();
+
+        let listed: Value = serde_json::from_str(&svc.list_maps_json()).unwrap();
+        let maps = listed["maps"].as_array().unwrap();
+        let audited = maps.iter().find(|m| m["name"] == "audited_map").unwrap();
+        assert_eq!(audited["audit"]["status"], "pass");
+        assert_eq!(audited["audit"]["label"], "建图合格");
+        assert_eq!(audited["health"]["audit_status"], "pass");
+        assert_eq!(audited["health"]["audit_label"], "建图合格");
+        assert_eq!(audited["record"]["health"]["audit_label"], "建图合格");
+
+        let legacy = maps.iter().find(|m| m["name"] == "legacy_map").unwrap();
+        assert!(legacy["audit"].is_null());
+        assert!(legacy["health"].get("audit_status").is_none());
+
+        let active: Value = serde_json::from_str(&svc.get_active_map_json()).unwrap();
+        assert_eq!(active["audit"]["status"], "pass");
+        assert_eq!(active["health"]["audit_label"], "建图合格");
+
+        let health: Value = serde_json::from_str(&svc.get_health_json("audited_map")).unwrap();
+        assert_eq!(health["health"]["audit_status"], "pass");
+        assert_eq!(health["health"]["audit_label"], "建图合格");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // SaveMap RPC validates scene_type ("indoor" | "outdoor") and defaults omitted values to "indoor".
+    #[test]
+    fn save_map_rpc_scene_type_validation() {
+        use crate::save_coord::SaveCoordinatorConfig;
+
+        let tmp = temp_dir("save_scene_rpc");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let svc = MapsService::new(store.clone());
+        let mut sc = SaveCoordinator::new(store, SaveCoordinatorConfig::default());
+
+        let def_resp: Value = serde_json::from_str(&dispatch_query_json(
+            &svc,
+            Some(&mut sc),
+            &json!({"action": "save_map", "request_id": "req-def", "map_id": "m_def"}).to_string(),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(def_resp["success"], true);
+        assert_eq!(def_resp["status"]["scene_type"], "indoor");
+
+        let out_resp: Value = serde_json::from_str(&dispatch_query_json(
+            &svc,
+            Some(&mut sc),
+            &json!({
+                "action": "save_map",
+                "request_id": "req-out",
+                "map_id": "m_out",
+                "scene_type": "outdoor"
+            })
+            .to_string(),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(out_resp["success"], true);
+        assert_eq!(out_resp["status"]["scene_type"], "outdoor");
+
+        let bad_resp: Value = serde_json::from_str(&dispatch_query_json(
+            &svc,
+            Some(&mut sc),
+            &json!({
+                "action": "save_map",
+                "request_id": "req-bad",
+                "map_id": "m_bad",
+                "scene_type": "mars"
+            })
+            .to_string(),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(bad_resp["success"], false);
+        assert_eq!(bad_resp["reason_code"], "invalid_scene_type");
 
         let _ = fs::remove_dir_all(&tmp);
     }

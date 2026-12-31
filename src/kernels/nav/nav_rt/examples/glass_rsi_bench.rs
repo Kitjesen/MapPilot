@@ -4,7 +4,7 @@
 //! a compact Markdown summary table.
 
 #[allow(dead_code)]
-#[path = "../tests/glass_eval.rs"]
+#[path = "../tests/integration/glass_eval.rs"]
 mod suite;
 
 fn main() {

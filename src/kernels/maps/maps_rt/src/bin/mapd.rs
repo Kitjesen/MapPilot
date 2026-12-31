@@ -23,6 +23,7 @@ use lingtu_maps_rt::activation::{
     format_activation_result_json, ActivationCoordinator, ActivationOperation, ActivationRequest,
     ActivationResult,
 };
+use lingtu_maps_rt::capture_bundle::SessionCaptureBuffer;
 use lingtu_maps_rt::live_engine::{
     LiveEngineConfig, LiveEngineStats, LiveIngestMask, LiveMapEngine,
 };
@@ -53,7 +54,10 @@ fn cleanup_stale_save_artifacts(map_root: &std::path::Path, keep_save_jobs: usiz
             let name = entry.file_name();
             let Some(name_s) = name.to_str() else { continue };
             let path = entry.path();
-            if name_s.starts_with(".save_staging_") || name_s.starts_with(".save_work_") {
+            if name_s.starts_with(".save_staging_")
+                || name_s.starts_with(".save_work_")
+                || name_s == ".live_capture"
+            {
                 let _ = std::fs::remove_dir_all(&path);
                 continue;
             }
@@ -738,6 +742,30 @@ fn run_daemon(opts: Options) -> Result<(), String> {
         "rt/perception/semantic_terrain",
         QosProfile::Default,
     )?;
+    let glass_planes_sub = session.declare_subscriber(
+        "rt/nav/glass_planes",
+        QosProfile::Default,
+    )?;
+    let odom_sub = session.declare_typed_subscriber::<msg::Odometry>(
+        topics::ODOMETRY.wire_key,
+        topics::ODOMETRY.qos,
+    )?;
+    let gnss_sub = session.declare_typed_subscriber::<msg::GnssFix>(
+        topics::GNSS_FIX.wire_key,
+        topics::GNSS_FIX.qos,
+    )?;
+    let depth_sub = session.declare_typed_subscriber::<msg::Image>(
+        topics::CAMERA_DEPTH.wire_key,
+        topics::CAMERA_DEPTH.qos,
+    )?;
+    let cam_info_sub = session.declare_typed_subscriber::<msg::CameraInfo>(
+        topics::CAMERA_INFO.wire_key,
+        topics::CAMERA_INFO.qos,
+    )?;
+    let mut session_glass_planes = lingtu_maps_rt::save_coord::SessionGlassPlanes::new();
+    let mut session_capture =
+        SessionCaptureBuffer::new(opts.map_root.join(".live_capture").join(&boot_id));
+    let mut last_glass_reset_epoch = engine.stats().reset_epoch;
 
     // Publishers
     let terrain_pub = session.declare_publisher(
@@ -913,7 +941,13 @@ fn run_daemon(opts: Options) -> Result<(), String> {
                 }
             }
         }
-        let pending_commits = prepare_commit_batch(archived_commits, fresh_commits, &engine);
+        let pending_commits = prepare_commit_batch(
+            archived_commits,
+            fresh_commits,
+            &engine,
+            &session_glass_planes.snapshot(),
+            &session_capture,
+        );
         for work in pending_commits {
             let sc_clone = Arc::clone(&save_coord);
             commit_handles.push(thread::spawn(move || {
@@ -1000,9 +1034,33 @@ fn run_daemon(opts: Options) -> Result<(), String> {
                 }
             };
             engine.ingest_observation_masked(&obs, mask);
+            session_capture.ingest_map_observation(&obs);
         }
         while let Some(sample) = terrain_sub.take() {
             let _ = engine.ingest_terrain_observation(&sample.as_bytes());
+        }
+        let cur_reset_epoch = engine.stats().reset_epoch;
+        if cur_reset_epoch != last_glass_reset_epoch {
+            session_glass_planes.clear();
+            session_capture.reset();
+            last_glass_reset_epoch = cur_reset_epoch;
+        }
+        while let Some(sample) = glass_planes_sub.take() {
+            session_glass_planes.ingest_json(&sample.as_bytes());
+        }
+        if let Ok(Some((odom, _, _))) = odom_sub.take_latest() {
+            session_capture.ingest_odom(&odom);
+        }
+        if let Ok(Some((info, _, _))) = cam_info_sub.take_latest() {
+            session_capture.ingest_camera_info(&info);
+        }
+        while let Ok(Some((fix, _))) = gnss_sub.take() {
+            session_capture.ingest_gnss_fix(&fix);
+        }
+        if let Ok(Some((depth_img, _, _))) = depth_sub.take_latest() {
+            if let Err(err) = session_capture.ingest_depth_image(&depth_img) {
+                eprintln!("mapd: depth keyframe capture warning: {err}");
+            }
         }
 
         let now = Instant::now();
@@ -1239,6 +1297,7 @@ fn run_daemon(opts: Options) -> Result<(), String> {
     for handle in commit_handles {
         let _ = handle.join();
     }
+    session_capture.cleanup_session_dir();
 
     if let Some(ref status_path) = opts.status_file {
         let active_id = activation
@@ -1279,17 +1338,30 @@ fn run_daemon(opts: Options) -> Result<(), String> {
     Ok(())
 }
 
-// Attach live persistent terrain semantics only to fresh snapshot ACK commits;
-// archived reoptimize/retry/process commits keep None so existing terrain_semantics.bin is preserved.
+// Attach live persistent terrain semantics, online confirmed glass planes, and live
+// depth/GNSS/camera capture snapshots only to fresh snapshot ACK commits; archived
+// reoptimize/retry/process commits preserve prior state.
 fn prepare_commit_batch(
     archived: Vec<SaveCommitWork>,
     mut fresh: Vec<SaveCommitWork>,
     engine: &LiveMapEngine,
+    session_glass: &[lingtu_map_core_rs::dufo::ExternalGlassPlane],
+    session_capture: &SessionCaptureBuffer,
 ) -> Vec<SaveCommitWork> {
     if !fresh.is_empty() {
         let persistent_terrain = engine.snapshot_terrain_persistent();
         for work in &mut fresh {
             work.terrain_semantics = persistent_terrain.clone();
+            work.external_glass_planes = session_glass.to_vec();
+            match session_capture.snapshot_into_capture_dir(&work.capture_dir) {
+                Ok(snap) => work.capture_bundle = Some(snap),
+                Err(err) => {
+                    eprintln!(
+                        "mapd: failed to snapshot capture bundle for '{}': {err}",
+                        work.map_id
+                    );
+                }
+            }
         }
     }
     let mut batch = archived;
@@ -1459,6 +1531,9 @@ mod tests {
             clone_from_dir: None,
             cancel: Arc::new(AtomicBool::new(false)),
             terrain_semantics: None,
+            external_glass_planes: Vec::new(),
+            scene_type: lingtu_map_core_rs::map_audit::SceneType::Indoor,
+            capture_bundle: None,
         };
         let fresh_work = SaveCommitWork {
             job_id: "fresh-1".into(),
@@ -1471,9 +1546,14 @@ mod tests {
             clone_from_dir: None,
             cancel: Arc::new(AtomicBool::new(false)),
             terrain_semantics: None,
+            external_glass_planes: Vec::new(),
+            scene_type: lingtu_map_core_rs::map_audit::SceneType::Indoor,
+            capture_bundle: None,
         };
 
-        let batch = prepare_commit_batch(vec![archived_work], vec![fresh_work], &engine);
+        let capture_buf = super::SessionCaptureBuffer::new(tmp.join("live_cap"));
+        let batch =
+            prepare_commit_batch(vec![archived_work], vec![fresh_work], &engine, &[], &capture_buf);
         assert_eq!(batch.len(), 2);
         assert!(batch[0].terrain_semantics.is_none(), "archived work must keep None");
         assert!(batch[1].terrain_semantics.is_some(), "fresh work must capture live terrain");

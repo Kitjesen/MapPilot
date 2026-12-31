@@ -135,6 +135,7 @@ def _canonical_request(command: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         "get_bundle", "get_map_points", "validate_artifacts",
         "get_voxel_edits", "edit_octomap_voxels", "build_occupancy_snapshot",
         "build_octomap_artifact", "get_no_go_regions", "set_no_go_region", "delete_no_go_region",
+        "get_glass_barriers", "set_glass_barrier", "delete_glass_barrier",
         "get_surface_map",
     }
     if action in map_actions:
@@ -174,6 +175,20 @@ def _canonical_request(command: dict[str, Any]) -> tuple[str, dict[str, Any]]:
                 arguments[f"max_{axis}"] = region["max"][index]
         else:
             arguments["region_id"] = command["region_id"]
+    elif action in {"set_glass_barrier", "delete_glass_barrier"}:
+        arguments["expected_content_epoch"] = command["expected_content_epoch"]
+        if action == "set_glass_barrier":
+            barrier = command["barrier"]
+            arguments["barrier_id"] = barrier["id"]
+            arguments["kind"] = barrier.get("kind", "wall")
+            arguments["p0"] = list(barrier["p0"])
+            arguments["p1"] = list(barrier["p1"])
+            arguments["z_min"] = barrier["z_min"]
+            arguments["z_max"] = barrier["z_max"]
+            if "source" in barrier:
+                arguments["source"] = barrier["source"]
+        else:
+            arguments["barrier_id"] = command["barrier_id"]
     elif action == "build_octomap_artifact":
         if "inherit_saved_metadata" in command:
             arguments["inherit_saved_metadata"] = command["inherit_saved_metadata"]

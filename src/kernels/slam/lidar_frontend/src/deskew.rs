@@ -107,6 +107,19 @@ impl Default for LtSlamDeskewConfig {
 ///   high (`0`) and medium (`1`) returns and leaving `bits [7:6]` unchecked.
 /// - Reason: drops hardware-flagged atmospheric and edge-dragging noise at intake while
 ///   staying compatible with sim (`0x00`), FAST-LIO2 `0x00`/`0x10`, and normal Mid-360 returns.
+// Livox Mid-360 encodes diffuse Lambertian targets in 0..=150 and specular/retroreflective
+// returns in 151..=255. Thresholding strictly above 150 preserves normal-incidence Fresnel
+// glass peaks while keeping diffuse white walls/ceilings under normal tag/stride filtering.
+const SPECULAR_GLASS_INTENSITY: f32 = 155.0;
+
+#[inline]
+fn is_specular_glass_peak(pt: &LtSlamRawTimedPoint) -> bool {
+    pt.line < 6
+        && (pt.tag & 0xF0) < 0x20
+        && pt.intensity.is_finite()
+        && pt.intensity >= SPECULAR_GLASS_INTENSITY
+}
+
 pub fn select_timed_points(
     raw: &[LtSlamRawTimedPoint],
     cfg: &LtSlamDeskewConfig,
@@ -158,13 +171,14 @@ pub fn select_timed_points(
     }
     if stride == 1 {
         for pt in slice {
+            let specular = is_specular_glass_peak(pt);
             // Align Mid-360 bits [5:4] with FAST-LIO2 (`preprocess.cpp:168`): keep both
             // high (0x00) and medium (0x10) confidence returns, rejecting only low/reserved
-            // (>= 0x20), alongside low/reserved flags on spatial [3:2] and edge [1:0].
+            // (>= 0x20), alongside low/reserved flags on spatial [3:2] and edge [1:0]
+            // (exempting valid-group specular glass peaks so Fresnel hits are not dropped).
             if pt.line >= 6
                 || (pt.tag & 0x30) >= 0x20
-                || (pt.tag & 0x0C) >= 0x08
-                || (pt.tag & 0x03) >= 0x02
+                || (!specular && ((pt.tag & 0x0C) >= 0x08 || (pt.tag & 0x03) >= 0x02))
             {
                 continue;
             }
@@ -191,19 +205,20 @@ pub fn select_timed_points(
     }
 
     for pt in slice {
+        let specular = is_specular_glass_peak(pt);
         if check_tag {
             // Align Mid-360 bits [5:4] with FAST-LIO2 (`preprocess.cpp:168`): keep high (0x00)
-            // and medium (0x10) returns, rejecting only low/reserved (>= 0x20) and [3:0] lows.
+            // and medium (0x10) returns, rejecting only low/reserved (>= 0x20) and [3:0] lows
+            // (exempting valid-group specular glass peaks).
             if pt.line >= 6
                 || (pt.tag & 0x30) >= 0x20
-                || (pt.tag & 0x0C) >= 0x08
-                || (pt.tag & 0x03) >= 0x02
+                || (!specular && ((pt.tag & 0x0C) >= 0x08 || (pt.tag & 0x03) >= 0x02))
             {
                 continue;
             }
         }
         valid_num = valid_num.wrapping_add(1);
-        if valid_num % stride != 0 {
+        if !specular && valid_num % stride != 0 {
             continue;
         }
         // Match C++ `float range_sq = p.x * p.x + p.y * p.y + p.z * p.z;` promoted to double.
@@ -769,5 +784,28 @@ mod tests {
         let n2 = select_timed_points(&strided, &cfg2, &mut out2).unwrap();
         assert_eq!(n2, 1);
         assert_eq!(out2[0].intensity as u8, 0x10);
+    }
+
+    // Specular Fresnel glass peaks (intensity >= 140, valid tag group) survive Mid-360
+    // edge/spatial flags (tag=2/8) and stride thinning while low-intensity tag=8 noise drops.
+    #[test]
+    fn specular_glass_peak_survives_tag_and_stride() {
+        let mut glass_peak = raw_pt(1.2, 0, 0x08);
+        glass_peak.intensity = 255.0;
+        let mut diffuse_noise = raw_pt(1.2, 0, 0x08);
+        diffuse_noise.intensity = 15.0;
+        let normal_pt = raw_pt(2.0, 0, 0x00);
+
+        let raw = [glass_peak, diffuse_noise, normal_pt];
+        let cfg = LtSlamDeskewConfig {
+            stride: 3,
+            skip_first: 0,
+            check_livox_tag: 1,
+            ..LtSlamDeskewConfig::default()
+        };
+        let mut out = vec![LtSlamPoint::default(); raw.len()];
+        let n = select_timed_points(&raw, &cfg, &mut out).unwrap();
+        assert_eq!(n, 1, "only specular glass peak should survive stride=3 & tag=0x08");
+        assert_eq!(out[0].intensity, 255.0);
     }
 }

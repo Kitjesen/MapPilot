@@ -11,16 +11,25 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use lingtu_map_core_rs::common::{fast_map_with_capacity, FastHashMap, LtMapPointXyz};
 use lingtu_map_core_rs::dufo::clean_static_map_with_cancel;
-use lingtu_map_core_rs::dufo::{clean_static_map, CleanStaticOptions};
+use lingtu_map_core_rs::dufo::{clean_static_map, CleanStaticOptions, ExternalGlassPlane};
+use lingtu_map_core_rs::glass_barriers::{
+    write_glass_barriers_atomic, GlassBarrierKind, GlassBarrierRecord, GLASS_BARRIERS_FILENAME,
+};
 use lingtu_map_core_rs::grids::{
     compute_esdf_2d_from_occupancy, fuse_traversability_2d_in_place, occupancy_to_cost_2d,
     write_esdf_npz_file, write_occupancy_npz_file, write_traversability_npz_file, LtMapGridMeta,
     LtMapTraversabilityParams,
 };
+use lingtu_map_core_rs::map_audit::{
+    audit_and_repair_xyz, serialize_map_audit_json, write_map_audit_atomic, SceneType,
+    MAP_AUDIT_FILENAME,
+};
+use lingtu_map_core_rs::map_polish::{fill_floor_pinholes_xyz, prune_isolated_speckles_xyz};
 use lingtu_map_core_rs::pcd::{
     load_pcd_file, load_pcd_sampled_file, read_pcd_declared_point_count, validate_pcd_file,
     write_binary_xyz_pcd_file,
 };
+use lingtu_map_core_rs::pose_corridor::prune_floating_corridor_ghosts_xyz;
 use lingtu_map_core_rs::spatial_chunks::{
     build_spatial_chunk_plan, clamp_chunk_size, DEFAULT_CHUNK_SIZE_M,
     DEFAULT_MIN_POINTS_FOR_CHUNKING,
@@ -38,6 +47,7 @@ use lingtu_map_opt_core::pipeline::{
 use lingtu_zenoh_bus::generated::messages as msg;
 use serde_json::{json, Value};
 
+use crate::capture_bundle::{stage_capture_bundle_artifacts, CaptureBundleSnapshot};
 use crate::store::{
     atomic_commit_dir, copy_capture_dir_for_work, copy_preserved_annotations, create_staging_dir,
     move_or_copy_dir, move_or_copy_file, verify_staged_map_artifacts, write_text_atomic, MapLock,
@@ -96,6 +106,7 @@ pub struct SaveJob {
     pub capture_dir: PathBuf,
     pub output_path: PathBuf,
     pub auto_process: bool,
+    pub scene_type: SceneType,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
     pub completed_at_ms: u64,
@@ -121,6 +132,7 @@ impl SaveJob {
             "message": self.message,
             "capture_dir": self.capture_dir.to_string_lossy(),
             "auto_process": self.auto_process,
+            "scene_type": self.scene_type.as_str(),
             "created_at_ms": self.created_at_ms,
             "updated_at_ms": self.updated_at_ms,
             "created_at_ns": self.created_at_ms.saturating_mul(1_000_000),
@@ -155,6 +167,145 @@ pub struct SaveCommitWork {
     pub clone_from_dir: Option<PathBuf>,
     pub cancel: Arc<AtomicBool>,
     pub terrain_semantics: Option<TerrainSemanticsGrid>,
+    pub external_glass_planes: Vec<ExternalGlassPlane>,
+    pub scene_type: SceneType,
+    pub capture_bundle: Option<CaptureBundleSnapshot>,
+}
+
+/// Session-scoped deduplicated accumulator for online confirmed RGB-D glass planes
+/// published by `navd` on `rt/nav/glass_planes`.
+#[derive(Clone, Debug, Default)]
+pub struct SessionGlassPlanes {
+    planes: Vec<ExternalGlassPlane>,
+}
+
+const MAX_SESSION_GLASS_PLANES: usize = 64;
+
+impl SessionGlassPlanes {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.planes.clear();
+    }
+
+    pub fn snapshot(&self) -> Vec<ExternalGlassPlane> {
+        self.planes.clone()
+    }
+
+    pub fn ingest_json(&mut self, bytes: &[u8]) -> usize {
+        let parsed = parse_glass_planes_json(bytes);
+        let mut added = 0usize;
+        for plane in parsed {
+            if self.upsert(plane) {
+                added += 1;
+            }
+        }
+        added
+    }
+
+    fn upsert(&mut self, cand: ExternalGlassPlane) -> bool {
+        let dx = cand.p1[0] - cand.p0[0];
+        let dy = cand.p1[1] - cand.p0[1];
+        let len = dx.hypot(dy);
+        if !(0.45..=20.0).contains(&len) || !(0.10..=3.5).contains(&(cand.z_max - cand.z_min)) {
+            return false;
+        }
+        let (tx, ty) = (dx / len, dy / len);
+        let (nx, ny) = (ty, -tx);
+        for existing in &mut self.planes {
+            let edx = existing.p1[0] - existing.p0[0];
+            let edy = existing.p1[1] - existing.p0[1];
+            let elen = edx.hypot(edy);
+            if elen < 1e-6 {
+                continue;
+            }
+            let (etx, ety) = (edx / elen, edy / elen);
+            if (tx * etx + ty * ety).abs() < 0.985 {
+                continue;
+            }
+            let mid = [0.5 * (cand.p0[0] + cand.p1[0]), 0.5 * (cand.p0[1] + cand.p1[1])];
+            let emid = [
+                0.5 * (existing.p0[0] + existing.p1[0]),
+                0.5 * (existing.p0[1] + existing.p1[1]),
+            ];
+            let dist = ((mid[0] - emid[0]) * nx + (mid[1] - emid[1]) * ny).abs();
+            if dist > 0.15 {
+                continue;
+            }
+            let s0 = (cand.p0[0] - existing.p0[0]) * etx + (cand.p0[1] - existing.p0[1]) * ety;
+            let s1 = (cand.p1[0] - existing.p0[0]) * etx + (cand.p1[1] - existing.p0[1]) * ety;
+            let c_lo = s0.min(s1);
+            let c_hi = s0.max(s1);
+            if c_hi < -0.25 || c_lo > elen + 0.25 {
+                continue;
+            }
+            if cand.z_max < existing.z_min - 0.30 || cand.z_min > existing.z_max + 0.30 {
+                continue;
+            }
+            let lo = c_lo.min(0.0);
+            let hi = c_hi.max(elen);
+            let base = existing.p0;
+            existing.p0 = [base[0] + lo * etx, base[1] + lo * ety];
+            existing.p1 = [base[0] + hi * etx, base[1] + hi * ety];
+            existing.z_min = existing.z_min.min(cand.z_min);
+            existing.z_max = existing.z_max.max(cand.z_max);
+            existing.is_door |= cand.is_door;
+            return false;
+        }
+        if self.planes.len() >= MAX_SESSION_GLASS_PLANES {
+            return false;
+        }
+        self.planes.push(cand);
+        true
+    }
+}
+
+pub fn parse_glass_planes_json(bytes: &[u8]) -> Vec<ExternalGlassPlane> {
+    let Ok(val) = serde_json::from_slice::<Value>(bytes) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.get("planes").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(p0) = item.get("p0").and_then(Value::as_array) else {
+            continue;
+        };
+        let Some(p1) = item.get("p1").and_then(Value::as_array) else {
+            continue;
+        };
+        if p0.len() < 2 || p1.len() < 2 {
+            continue;
+        }
+        let (Some(x0), Some(y0), Some(x1), Some(y1), Some(z_min), Some(z_max)) = (
+            p0[0].as_f64(),
+            p0[1].as_f64(),
+            p1[0].as_f64(),
+            p1[1].as_f64(),
+            item.get("z_min").and_then(Value::as_f64),
+            item.get("z_max").and_then(Value::as_f64),
+        ) else {
+            continue;
+        };
+        if [x0, y0, x1, y1, z_min, z_max].iter().all(|v| v.is_finite()) && z_max > z_min {
+            let is_door = item
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(|k| k.trim().to_ascii_lowercase())
+                .is_some_and(|k| matches!(k.as_str(), "door" | "glass_door" | "sliding_glass_door"));
+            out.push(ExternalGlassPlane {
+                p0: [x0, y0],
+                p1: [x1, y1],
+                z_min,
+                z_max,
+                is_door,
+            });
+        }
+    }
+    out
 }
 
 #[derive(Clone, Debug)]
@@ -189,7 +340,7 @@ where
             return Err("cancelled".into());
         }
     }
-    commit_captured_map_with_cancel_and_semantics(
+    commit_captured_map_impl(
         &work.store,
         &work.map_id,
         &work.capture_dir,
@@ -198,6 +349,9 @@ where
         work.force_reoptimize,
         Some(work.cancel.as_ref()),
         work.terrain_semantics.as_ref(),
+        &work.external_glass_planes,
+        work.scene_type,
+        work.capture_bundle.as_ref(),
         DynamicFilterPolicy::from_env(),
         on_phase,
     )
@@ -373,6 +527,16 @@ impl SaveCoordinator {
         map_id: &str,
         auto_process: bool,
     ) -> String {
+        self.save_map_json_with_scene(request_id, map_id, auto_process, SceneType::Indoor)
+    }
+
+    pub fn save_map_json_with_scene(
+        &mut self,
+        request_id: &str,
+        map_id: &str,
+        auto_process: bool,
+        scene_type: SceneType,
+    ) -> String {
         if !self.session_allowed() {
             return save_failure(
                 "save_map",
@@ -431,6 +595,7 @@ impl SaveCoordinator {
             capture_dir,
             output_path: output_path.clone(),
             auto_process,
+            scene_type,
             created_at_ms: now,
             updated_at_ms: now,
             completed_at_ms: 0,
@@ -736,6 +901,7 @@ impl SaveCoordinator {
             capture_dir: new_capture_dir,
             output_path: new_output_path,
             auto_process: true,
+            scene_type: source.scene_type,
             created_at_ms: now,
             updated_at_ms: now,
             completed_at_ms: 0,
@@ -874,6 +1040,9 @@ impl SaveCoordinator {
             clone_from_dir: None,
             cancel,
             terrain_semantics: None,
+            external_glass_planes: Vec::new(),
+            scene_type: job.scene_type,
+            capture_bundle: None,
         }))
     }
 
@@ -1903,6 +2072,36 @@ impl DynamicFilterPolicy {
     }
 }
 
+fn load_trajectory_xyz(dir: &Path) -> Vec<[f64; 3]> {
+    let poses_path = dir.join("poses.txt");
+    if let Ok(kfs) = read_poses(&poses_path) {
+        if kfs.len() >= 2 {
+            return kfs
+                .iter()
+                .map(|kf| [kf.pose.x, kf.pose.y, kf.pose.z])
+                .collect();
+        }
+    }
+    let traj_path = dir.join("trajectory.txt");
+    let Ok(text) = fs::read_to_string(&traj_path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        let _ts = it.next();
+        let (Some(xs), Some(ys), Some(zs)) = (it.next(), it.next(), it.next()) else {
+            continue;
+        };
+        if let (Ok(x), Ok(y), Ok(z)) = (xs.parse::<f64>(), ys.parse::<f64>(), zs.parse::<f64>()) {
+            if x.is_finite() && y.is_finite() && z.is_finite() {
+                out.push([x, y, z]);
+            }
+        }
+    }
+    out
+}
+
 /// Drops points outside the XY/Z envelope around spatially decimated poses.
 /// Axes with threshold <= 0.0 are disabled; missing poses or empty results keep input.
 #[cfg(test)]
@@ -2251,6 +2450,164 @@ pub(crate) fn prune_points_to_trajectory_envelope_in_place(
     orig_len - total_kept
 }
 
+fn resolve_mls_prebuild_binary() -> Result<Option<PathBuf>, &'static str> {
+    if let Ok(raw) = std::env::var("LINGTU_MLS_PREBUILD_BIN") {
+        let trimmed = raw.trim();
+        if matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "none" | "disabled"
+        ) {
+            return Err("disabled");
+        }
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            return if p.is_file() {
+                Ok(Some(p))
+            } else {
+                Err("configured_binary_missing")
+            };
+        }
+    }
+    let bin_name = format!("octoplanner3d_headless{}", std::env::consts::EXE_SUFFIX);
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let direct = dir.join(&bin_name);
+            if direct.is_file() {
+                return Ok(Some(direct));
+            }
+            if let Some(parent) = dir.parent() {
+                let sibling = parent.join(&bin_name);
+                if sibling.is_file() {
+                    return Ok(Some(sibling));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Invoke sibling `octoplanner3d_headless --prebuild` on the staged `map.pcd` (+ sibling
+/// `poses.txt`) to populate `staging_dir/.nav/` before atomic commit. Keeps `maps_rt`
+/// acyclic (no crate dependency on `nav/`) and fails soft so map saving never blocks if
+/// the optional planner binary is unavailable.
+fn prebuild_mls_nav_cache(
+    staging_dir: &Path,
+    map_id: &str,
+    frame_id: &str,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Value {
+    use std::io::Read as _;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const PREBUILD_TIMEOUT_S: u64 = 120;
+    let map_pcd = staging_dir.join("map.pcd");
+    if !map_pcd.is_file() {
+        return json!({ "performed": false, "skipped_reason": "missing_map_pcd" });
+    }
+    let bin = match resolve_mls_prebuild_binary() {
+        Ok(Some(path)) => path,
+        Ok(None) => PathBuf::from(format!(
+            "octoplanner3d_headless{}",
+            std::env::consts::EXE_SUFFIX
+        )),
+        Err(reason) => return json!({ "performed": false, "skipped_reason": reason }),
+    };
+
+    let cache_dir = staging_dir.join(".nav");
+    let mut child = match Command::new(&bin)
+        .arg("--prebuild")
+        .arg(&map_pcd)
+        .arg("--cache-dir")
+        .arg(&cache_dir)
+        .arg("--map-id")
+        .arg(map_id)
+        .arg("--frame-id")
+        .arg(frame_id)
+        .arg("--force")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return json!({ "performed": false, "skipped_reason": "binary_not_found" });
+        }
+        Err(e) => {
+            return json!({ "performed": false, "error": format!("spawn failed: {e}") });
+        }
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(PREBUILD_TIMEOUT_S);
+    let status = loop {
+        if is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_dir_all(&cache_dir);
+            return json!({ "performed": false, "skipped_reason": "cancelled" });
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = fs::remove_dir_all(&cache_dir);
+                    return json!({ "performed": false, "error": "prebuild_timeout" });
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return json!({ "performed": false, "error": format!("wait failed: {e}") });
+            }
+        }
+    };
+
+    let mut stdout = String::new();
+    if let Some(mut out) = child.stdout.take() {
+        let _ = out.read_to_string(&mut stdout);
+    }
+    let mut stderr = String::new();
+    if let Some(mut err) = child.stderr.take() {
+        let _ = err.read_to_string(&mut stderr);
+    }
+    if !status.success() {
+        let _ = fs::remove_dir_all(&cache_dir);
+        let detail = if !stdout.trim().is_empty() {
+            stdout.trim().to_owned()
+        } else {
+            stderr.trim().to_owned()
+        };
+        return json!({
+            "performed": false,
+            "exit_code": status.code(),
+            "error": detail,
+        });
+    }
+    if let Ok(parsed) = serde_json::from_str::<Value>(stdout.trim()) {
+        if parsed.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+            return json!({
+                "performed": true,
+                "resolution_m": parsed.get("resolution_m"),
+                "occupied_cells": parsed.get("occupied_cells"),
+                "observed_surfaces": parsed.get("observed_surfaces"),
+                "inferred_surfaces": parsed.get("inferred_surfaces"),
+                "nodes": parsed.get("nodes"),
+                "edges": parsed.get("edges"),
+                "trajectory_poses": parsed.get("trajectory_poses"),
+                "elapsed_ms": parsed.get("elapsed_ms"),
+            });
+        }
+    }
+    json!({
+        "performed": false,
+        "error": format!("unexpected prebuild output: {}", stdout.trim()),
+    })
+}
+
 /// Atomically commits a captured `map.pcd` using an isolated work copy (running `lingtu_map_opt_core`
 /// PGO loop-closure optimization before pure-Rust DUFOMap dynamic cleanup when `patches/` + `poses.txt`
 /// exist) and a crash-safe staged directory swap into `<root>/<map_id>`.
@@ -2286,6 +2643,42 @@ fn commit_captured_map_with_cancel_and_semantics<F>(
     force_reoptimize: bool,
     cancel: Option<&AtomicBool>,
     terrain_semantics: Option<&TerrainSemanticsGrid>,
+    dynamic_filter_policy: DynamicFilterPolicy,
+    on_phase: F,
+) -> Result<SaveCommitSummary, String>
+where
+    F: FnMut(&str, f64, &str),
+{
+    commit_captured_map_impl(
+        store,
+        map_id,
+        capture_dir,
+        src_pcd,
+        frame_id,
+        force_reoptimize,
+        cancel,
+        terrain_semantics,
+        &[],
+        SceneType::Indoor,
+        None,
+        dynamic_filter_policy,
+        on_phase,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_captured_map_impl<F>(
+    store: &MapStore,
+    map_id: &str,
+    capture_dir: &Path,
+    src_pcd: &Path,
+    frame_id: &str,
+    force_reoptimize: bool,
+    cancel: Option<&AtomicBool>,
+    terrain_semantics: Option<&TerrainSemanticsGrid>,
+    external_glass_planes: &[ExternalGlassPlane],
+    scene_type: SceneType,
+    capture_bundle: Option<&CaptureBundleSnapshot>,
     dynamic_filter_policy: DynamicFilterPolicy,
     mut on_phase: F,
 ) -> Result<SaveCommitSummary, String>
@@ -2391,10 +2784,16 @@ where
     let mut under_floor_evaluated = false;
     let mut under_floor_skip_reason: Option<String> = None;
     let mut vertical_glass_removed = 0u64;
+    let mut vertical_glass_restored = 0u64;
+    let mut vertical_glass_barrier_added = 0u64;
     let mut vertical_glass_evaluated = false;
     let mut vertical_glass_planes_found = 0usize;
     let mut vertical_glass_candidates = 0u64;
     let mut vertical_glass_skip_reason: Option<String> = None;
+    let mut discovered_glass_barriers: Vec<GlassBarrierRecord> = Vec::new();
+    let mut pose_corridor_removed = 0u64;
+    let mut pose_corridor_floating_removed = 0u64;
+    let remove_pose_corridor = save_env_bool("LINGTU_SAVE_REMOVE_POSE_CORRIDOR", true);
     let mut dufo_code = if !has_patch_bundle {
         "no_patch_bundle"
     } else if !dynamic_filter_policy.enabled {
@@ -2413,7 +2812,13 @@ where
         opts.skip_clean_pcd_write = true;
         opts.skip_removed_and_backup_write = !keep_clean_backup;
         opts.remove_under_floor = save_env_bool("LINGTU_SAVE_REMOVE_UNDER_FLOOR", true);
+        opts.remove_pose_corridor = remove_pose_corridor;
         opts.remove_vertical_glass = save_env_bool("LINGTU_SAVE_REMOVE_VERTICAL_GLASS", false);
+        // Keep map.pcd pure static geometry by default; confirmed glass walls/doors persist
+        // into semantic `glass.json` so openable doors never weld shut into map.pcd.
+        opts.fill_vertical_glass_barrier =
+            opts.remove_vertical_glass && save_env_bool("LINGTU_SAVE_FILL_GLASS_BARRIER", false);
+        opts.external_glass_planes = external_glass_planes.to_vec();
         let clean_res = match cancel {
             Some(flag) => clean_static_map_with_cancel(&opts, Some(flag)),
             None => clean_static_map(&opts),
@@ -2430,6 +2835,8 @@ where
             dufo_kept_xyz = clean_res.kept_points_xyz;
             under_floor_removed = clean_res.under_floor.removed;
             under_floor_evaluated = clean_res.under_floor.evaluated;
+            pose_corridor_removed = clean_res.pose_corridor.removed;
+            pose_corridor_floating_removed = clean_res.pose_corridor.floating_removed;
             if !clean_res.under_floor.skip_reason.is_empty() {
                 if clean_res.under_floor.skip_reason != "disabled" {
                     eprintln!(
@@ -2442,6 +2849,9 @@ where
                 under_floor_skip_reason = Some(clean_res.under_floor.skip_reason);
             }
             vertical_glass_removed = clean_res.vertical_glass.removed;
+            discovered_glass_barriers = clean_res.glass_barriers;
+            vertical_glass_restored = clean_res.vertical_glass.restored;
+            vertical_glass_barrier_added = clean_res.vertical_glass.barrier_added;
             vertical_glass_evaluated = clean_res.vertical_glass.evaluated;
             vertical_glass_planes_found = clean_res.vertical_glass.planes_found;
             vertical_glass_candidates = clean_res.vertical_glass.candidates;
@@ -2517,6 +2927,28 @@ where
         env_z_below_m,
         env_z_above_m,
     );
+    // Patchless / non-DUFO saves still prune floating operator ghosts over the walked trajectory
+    // so committed `map.pcd` never retains mid-air human silhouettes along the corridor.
+    let traj_xyz = load_trajectory_xyz(processed_dir);
+    if !dufo_applied && remove_pose_corridor && dynamic_filter_policy.enabled && traj_xyz.len() >= 2
+    {
+        let fg_stats = prune_floating_corridor_ghosts_xyz(&mut pts, &traj_xyz, 0.0);
+        pose_corridor_removed = fg_stats.removed;
+        pose_corridor_floating_removed = fg_stats.floating_removed;
+    }
+    let clean_speckles = save_env_bool("LINGTU_SAVE_CLEAN_SPECKLES", true);
+    let fill_pinholes = save_env_bool("LINGTU_SAVE_FILL_FLOOR_PINHOLES", true);
+    let speckle_removed = if clean_speckles && dynamic_filter_policy.enabled {
+        prune_isolated_speckles_xyz(&mut pts).removed
+    } else {
+        0
+    };
+    let floor_pinholes_filled = if fill_pinholes && traj_xyz.len() >= 2 {
+        fill_floor_pinholes_xyz(&mut pts, &traj_xyz).points_added
+    } else {
+        0
+    };
+    let mut audit_report = audit_and_repair_xyz(&mut pts, &traj_xyz);
     let point_count = pts.len() as u64;
     if point_count == 0 {
         return Err("committed map.pcd has zero finite points".into());
@@ -2570,6 +3002,17 @@ where
         pgo_outcome.performed || floor_leveled,
         keep_clean_backup,
     )?;
+    let capture_summary = stage_capture_bundle_artifacts(
+        &staging_dir,
+        &source_work,
+        scene_type,
+        capture_bundle,
+    )?;
+    let has_valid_gnss = capture_summary.has_georef || capture_summary.gnss_samples > 0;
+    audit_report.apply_scene_context(scene_type, has_valid_gnss);
+    let audit_json_val: Value =
+        serde_json::from_str(&serialize_map_audit_json(&audit_report)).unwrap_or_else(|_| json!({}));
+    let capture_json_val = capture_summary.to_metadata_json(scene_type);
 
     let mut artifacts = json!({
         "map_pcd": {
@@ -2601,16 +3044,40 @@ where
         });
     }
     let orientation = estimate_map_orientation_json(&pts, &staging_dir.join("poses.txt"));
+    on_phase("PREBUILD", 0.88, "prebuilding 3D navigation cache");
+    let mls_prebuild = prebuild_mls_nav_cache(&staging_dir, &id, &frame, &is_cancelled);
+    if is_cancelled() {
+        return Err("cancelled".into());
+    }
+    if mls_prebuild
+        .get("performed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        artifacts["mls_nav_cache"] = json!({
+            "path": ".nav",
+            "frame_id": frame,
+            "data_source": "octoplanner3d_headless",
+            "source_profile": "save_map",
+            "resolution_m": mls_prebuild.get("resolution_m"),
+            "nodes": mls_prebuild.get("nodes"),
+            "edges": mls_prebuild.get("edges"),
+            "trajectory_poses": mls_prebuild.get("trajectory_poses"),
+        });
+    }
     let mut metadata = json!({
         "schema_version": "lingtu.saved_map_artifacts.v1",
         "map_name": id,
         "frame_id": frame,
+        "scene_type": scene_type.as_str(),
         "data_source": "mapd_rust",
         "source_profile": "save_map",
         "created_at": now_unix_ms().to_string(),
         "point_count": point_count,
+        "capture": capture_json_val.clone(),
         "orientation": orientation,
         "floor_leveling": floor_leveling,
+        "mls_prebuild": mls_prebuild.clone(),
         "pgo": {
             "performed": pgo_outcome.performed,
             "code": pgo_outcome.code,
@@ -2624,13 +3091,20 @@ where
             "under_floor_removed_points": under_floor_removed,
             "under_floor_evaluated": under_floor_evaluated,
             "under_floor_skip_reason": under_floor_skip_reason.as_deref(),
+            "pose_corridor_removed_points": pose_corridor_removed,
+            "pose_corridor_floating_removed_points": pose_corridor_floating_removed,
+            "speckle_removed_points": speckle_removed,
+            "floor_pinholes_filled_points": floor_pinholes_filled,
             "vertical_glass_removed_points": vertical_glass_removed,
+            "vertical_glass_restored_points": vertical_glass_restored,
+            "vertical_glass_barrier_added_points": vertical_glass_barrier_added,
             "vertical_glass_evaluated": vertical_glass_evaluated,
             "vertical_glass_planes_found": vertical_glass_planes_found,
             "vertical_glass_candidates": vertical_glass_candidates,
             "vertical_glass_skip_reason": vertical_glass_skip_reason.as_deref(),
         },
         "envelope_prune": envelope_prune.clone(),
+        "audit": audit_json_val.clone(),
         "artifacts": artifacts,
     });
     if let Some(ref err) = occ_err {
@@ -2667,7 +3141,33 @@ where
             write_terrain_semantics_atomic(&staging_dir.join(TERRAIN_SEMANTICS_FILENAME), grid)?;
         }
     }
+    if discovered_glass_barriers.is_empty() && !external_glass_planes.is_empty() {
+        for (idx, ext) in external_glass_planes.iter().enumerate() {
+            discovered_glass_barriers.push(GlassBarrierRecord {
+                id: format!("glass_{idx}"),
+                kind: if ext.is_door {
+                    GlassBarrierKind::Door
+                } else {
+                    GlassBarrierKind::Wall
+                },
+                p0: ext.p0,
+                p1: ext.p1,
+                z_min: ext.z_min,
+                z_max: ext.z_max,
+                source: "rgbd".to_owned(),
+            });
+        }
+    }
+    if !discovered_glass_barriers.is_empty() {
+        write_glass_barriers_atomic(
+            &staging_dir.join(GLASS_BARRIERS_FILENAME),
+            &discovered_glass_barriers,
+            frame,
+        )?;
+    }
     let epoch = store.allocate_content_epoch()?;
+    write_map_audit_atomic(&staging_dir.join(MAP_AUDIT_FILENAME), &audit_report)
+        .map_err(|e| format!("failed to write {MAP_AUDIT_FILENAME}: {}", e.message))?;
     write_text_atomic(&staging_dir.join(".content_epoch"), &format!("{epoch}\n"))?;
     write_text_atomic(&staging_dir.join("metadata.json"), &metadata.to_string())?;
     verify_staged_map_artifacts(&staging_dir)?;
@@ -2693,13 +3193,23 @@ where
             "under_floor_removed_points": under_floor_removed,
             "under_floor_evaluated": under_floor_evaluated,
             "under_floor_skip_reason": under_floor_skip_reason.as_deref(),
+            "pose_corridor_removed_points": pose_corridor_removed,
+            "pose_corridor_floating_removed_points": pose_corridor_floating_removed,
+            "speckle_removed_points": speckle_removed,
+            "floor_pinholes_filled_points": floor_pinholes_filled,
             "vertical_glass_removed_points": vertical_glass_removed,
+            "vertical_glass_restored_points": vertical_glass_restored,
+            "vertical_glass_barrier_added_points": vertical_glass_barrier_added,
             "vertical_glass_evaluated": vertical_glass_evaluated,
             "vertical_glass_planes_found": vertical_glass_planes_found,
             "vertical_glass_candidates": vertical_glass_candidates,
             "vertical_glass_skip_reason": vertical_glass_skip_reason.as_deref(),
         },
         "envelope_prune": envelope_prune,
+        "mls_prebuild": mls_prebuild,
+        "scene_type": scene_type.as_str(),
+        "capture": capture_json_val,
+        "audit": audit_json_val,
     });
     if let Some(err) = occ_err {
         source_report["grid_build_error"] = json!(err);
@@ -4016,6 +4526,658 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
+    // Required dynamic filter failure on a scan bundle aborts before staging, surfaces the
+    // DUFO reason/message, marks the SaveCoordinator job FAILED, and leaves existing maps intact.
+    #[test]
+    fn required_dufo_fails_closed() {
+        let tmp = temp_root("dufo_req_fail");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let existing_dir = seed_existing_map(&store, "site_a");
+
+        let orig_pcd = fs::read(existing_dir.join("map.pcd")).unwrap();
+        let orig_epoch = fs::read_to_string(existing_dir.join(".content_epoch")).unwrap();
+        let orig_meta = fs::read_to_string(existing_dir.join("metadata.json")).unwrap();
+        let orig_nogo = fs::read_to_string(existing_dir.join("no_go.json")).unwrap();
+
+        let assert_preserved = || {
+            assert_eq!(fs::read(existing_dir.join("map.pcd")).unwrap(), orig_pcd);
+            assert_eq!(
+                fs::read_to_string(existing_dir.join(".content_epoch")).unwrap(),
+                orig_epoch
+            );
+            assert_eq!(
+                fs::read_to_string(existing_dir.join("metadata.json")).unwrap(),
+                orig_meta
+            );
+            assert_eq!(
+                fs::read_to_string(existing_dir.join("no_go.json")).unwrap(),
+                orig_nogo
+            );
+            assert_no_temp_dirs(store.root_dir());
+        };
+
+        // 1. Scan bundle missing scan_origin.txt triggers DUFO missing_sensor_origin failure.
+        let missing_origin_cap = tmp.join("cap_missing_origin");
+        fs::create_dir_all(missing_origin_cap.join("patches")).unwrap();
+        let patch0 = small_scene_patch(0.0, 0.0);
+        write_pcd_binary(&missing_origin_cap.join("map.pcd"), &patch0).unwrap();
+        write_pcd_binary(&missing_origin_cap.join("patches").join("0.pcd"), &patch0).unwrap();
+        fs::write(missing_origin_cap.join("poses.txt"), "0.pcd 0 0 0 1 0 0 0\n").unwrap();
+
+        let mut phases = Vec::new();
+        let err = commit_captured_map_with_cancel_and_semantics(
+            &store,
+            "site_a",
+            &missing_origin_cap,
+            &missing_origin_cap.join("map.pcd"),
+            "map",
+            false,
+            None,
+            None,
+            DynamicFilterPolicy {
+                enabled: true,
+                required: true,
+            },
+            |phase, _, _| phases.push(phase.to_owned()),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("missing_sensor_origin") && err.contains("scan_origin.txt"),
+            "expected actionable DUFO reason & message, got: {err}"
+        );
+        assert!(
+            !phases.iter().any(|p| matches!(p.as_str(), "BUILD_ARTIFACTS" | "VERIFY" | "COMMIT")),
+            "must fail before staging/commit, saw phases: {phases:?}"
+        );
+        assert_preserved();
+
+        // 2. Scan bundle with valid scan_origin.txt but corrupt patch PCD also fails closed.
+        let corrupt_patch_cap = tmp.join("cap_corrupt_patch");
+        fs::create_dir_all(corrupt_patch_cap.join("patches")).unwrap();
+        write_pcd_binary(&corrupt_patch_cap.join("map.pcd"), &patch0).unwrap();
+        fs::write(corrupt_patch_cap.join("patches").join("0.pcd"), b"CORRUPT_PATCH").unwrap();
+        fs::write(corrupt_patch_cap.join("poses.txt"), "0.pcd 0 0 0 1 0 0 0\n").unwrap();
+        fs::write(
+            corrupt_patch_cap.join("scan_origin.txt"),
+            "lidar_origin_in_patch 0 0 0\n",
+        )
+        .unwrap();
+
+        let corrupt_err = commit_captured_map_with_cancel_and_semantics(
+            &store,
+            "site_a",
+            &corrupt_patch_cap,
+            &corrupt_patch_cap.join("map.pcd"),
+            "map",
+            false,
+            None,
+            None,
+            DynamicFilterPolicy {
+                enabled: true,
+                required: true,
+            },
+            |_, _, _| {},
+        )
+        .unwrap_err();
+        assert!(
+            corrupt_err.contains("required dynamic filter failed")
+                && corrupt_err.contains("exception"),
+            "unexpected corrupt-patch error: {corrupt_err}"
+        );
+        assert_preserved();
+
+        // 3. SaveCoordinator propagates the required-filter error as FAILED instead of SUCCEEDED.
+        let mut sc = SaveCoordinator::new(store.clone(), SaveCoordinatorConfig::default());
+        let saved: Value =
+            serde_json::from_str(&sc.save_map_json("req-dufo-req", "site_a", true)).unwrap();
+        let job_id = saved["status"]["job_id"].as_str().unwrap().to_owned();
+        let req = sc.drain_outbound_requests().pop().unwrap();
+        let cap_pcd = PathBuf::from(&req.output_path);
+        let cap_dir = cap_pcd.parent().unwrap();
+        fs::create_dir_all(cap_dir.join("patches")).unwrap();
+        write_pcd_binary(&cap_pcd, &patch0).unwrap();
+        write_pcd_binary(&cap_dir.join("patches").join("0.pcd"), &patch0).unwrap();
+        fs::write(cap_dir.join("poses.txt"), "0.pcd 0 0 0 1 0 0 0\n").unwrap();
+        let work = sc
+            .handle_snapshot_ack_async(&msg::SlamMapSnapshotAck {
+                request_id: req.request_id,
+                map_id: req.map_id,
+                product_session_id: req.product_session_id,
+                output_path: req.output_path,
+                success: true,
+                frame_id: "map".into(),
+                point_count: patch0.len() as u64,
+                ..Default::default()
+            })
+            .expect("commit work");
+        let commit_res = commit_captured_map_with_cancel_and_semantics(
+            &work.store,
+            &work.map_id,
+            &work.capture_dir,
+            &work.src_pcd,
+            &work.frame_id,
+            work.force_reoptimize,
+            Some(work.cancel.as_ref()),
+            work.terrain_semantics.as_ref(),
+            DynamicFilterPolicy {
+                enabled: true,
+                required: true,
+            },
+            |_, _, _| {},
+        );
+        assert!(sc.finish_commit_job(&job_id, commit_res).is_err());
+        let st: Value = serde_json::from_str(&sc.get_status_json(&job_id)).unwrap();
+        assert_eq!(st["status"]["state"], "FAILED");
+        assert_eq!(st["status"]["reason_code"], "save_commit_failed");
+        assert!(st["status"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("missing_sensor_origin"));
+        assert_preserved();
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn save_commit_prebuilds_mls_nav_cache() {
+        let tmp = std::env::temp_dir().join(format!(
+            "lingtu_save_prebuild_{}_{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let store = MapStore::new(&tmp).unwrap();
+        let cap = tmp.join("cap");
+        fs::create_dir_all(&cap).unwrap();
+        let mut pts = Vec::new();
+        for ix in 0..20 {
+            for iy in 0..20 {
+                pts.push(LtMapPointXyz {
+                    x: ix as f32 * 0.10,
+                    y: iy as f32 * 0.10,
+                    z: 0.0,
+                });
+            }
+        }
+        write_binary_xyz_pcd_file(&cap.join("map.pcd"), &pts).unwrap();
+        fs::write(&cap.join("poses.txt"), "0.pcd 0.5 0.5 0.40 1 0 0 0\n1.pcd 1.2 0.5 0.40 1 0 0 0\n")
+            .unwrap();
+
+        let summary = commit_captured_map_with_cancel_and_semantics(
+            &store,
+            "prebuild_site",
+            &cap,
+            &cap.join("map.pcd"),
+            "map",
+            false,
+            None,
+            None,
+            DynamicFilterPolicy::default(),
+            |_, _, _| {},
+        )
+        .expect("commit succeeds");
+
+        let map_dir = store.root_dir().join("prebuild_site");
+        let meta_text = fs::read_to_string(map_dir.join("metadata.json"))
+            .expect("metadata written");
+        let meta: Value = serde_json::from_str(&meta_text).expect("valid metadata json");
+        assert!(meta.get("mls_prebuild").is_some(), "metadata records mls_prebuild");
+        assert!(
+            summary.source_report.get("mls_prebuild").is_some(),
+            "source_report records mls_prebuild"
+        );
+        // When octoplanner3d_headless is built in the cargo target dir, `.nav/profile-*.bin`
+        // is compiled and committed atomically alongside `map.pcd`.
+        if resolve_mls_prebuild_binary().ok().flatten().is_some() {
+            assert_eq!(meta["mls_prebuild"]["performed"], json!(true));
+            let nav_dir = map_dir.join(".nav");
+            let has_bin = fs::read_dir(&nav_dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .any(|e| {
+                    e.file_name()
+                        .to_str()
+                        .is_some_and(|n| n.starts_with("profile-") && n.ends_with(".bin"))
+                });
+            assert!(has_bin, "expected prebuilt .nav/profile-*.bin in committed map dir");
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn session_glass_planes_parse_dedup_and_clear() {
+        let mut acc = SessionGlassPlanes::new();
+        let payload1 = br#"{"schema":"glass_planes_v1","planes":[{"p0":[3.0,-1.0],"p1":[3.0,1.0],"z_min":0.2,"z_max":1.4}]}"#;
+        let payload2 = br#"{"schema":"glass_planes_v1","planes":[{"p0":[3.04,0.8],"p1":[3.04,2.2],"z_min":0.15,"z_max":1.5},{"p0":[-2.0,4.0],"p1":[1.0,4.0],"z_min":0.2,"z_max":1.6}]}"#;
+        assert_eq!(acc.ingest_json(payload1), 1);
+        assert_eq!(acc.ingest_json(payload2), 1);
+        let snap = acc.snapshot();
+        assert_eq!(snap.len(), 2);
+        // First plane extended collinearly from y=-1.0..1.0 to y=-1.0..2.2.
+        assert!((snap[0].p0[1] - (-1.0)).abs() < 1e-6);
+        assert!((snap[0].p1[1] - 2.2).abs() < 1e-6);
+        assert!((snap[0].z_min - 0.15).abs() < 1e-6);
+        assert!((snap[0].z_max - 1.5).abs() < 1e-6);
+        acc.clear();
+        assert!(acc.snapshot().is_empty());
+    }
+
+    #[test]
+    fn save_commit_persists_glass_barriers() {
+        let tmp = temp_root("glass_commit");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let cap_dir = tmp.join("cap");
+        fs::create_dir_all(&cap_dir).unwrap();
+        let src_pcd = cap_dir.join("map.pcd");
+        write_binary_xyz_pcd_file(
+            &src_pcd,
+            &[
+                LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 },
+                LtMapPointXyz { x: 1.0, y: 0.0, z: 0.0 },
+                LtMapPointXyz { x: 1.0, y: 1.0, z: 0.0 },
+            ],
+        )
+        .unwrap();
+        let work = SaveCommitWork {
+            job_id: "job-glass".into(),
+            store: store.clone(),
+            map_id: "office_glass".into(),
+            capture_dir: cap_dir,
+            src_pcd,
+            frame_id: "map".into(),
+            force_reoptimize: false,
+            clone_from_dir: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            terrain_semantics: None,
+            external_glass_planes: vec![
+                ExternalGlassPlane {
+                    p0: [2.0, -1.0],
+                    p1: [2.0, 1.5],
+                    z_min: 0.15,
+                    z_max: 1.45,
+                    is_door: false,
+                },
+                ExternalGlassPlane {
+                    p0: [3.5, -0.5],
+                    p1: [3.5, 0.5],
+                    z_min: 0.15,
+                    z_max: 1.60,
+                    is_door: true,
+                },
+            ],
+            scene_type: SceneType::Indoor,
+            capture_bundle: None,
+        };
+        let summary = run_commit_work(&work).expect("commit with glass planes");
+        assert!(summary.point_count >= 3);
+        let glass_path = store
+            .root_dir()
+            .join("office_glass")
+            .join(GLASS_BARRIERS_FILENAME);
+        let loaded = lingtu_map_core_rs::glass_barriers::read_glass_barriers_file(&glass_path, "map")
+            .expect("read glass.json")
+            .expect("glass.json exists");
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].kind, GlassBarrierKind::Wall);
+        assert_eq!(loaded[1].kind, GlassBarrierKind::Door);
+        assert_eq!(loaded[0].source, "rgbd");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // SaveMap commit audits the saved cloud, excises detached ghosts, and writes map_audit.json atomically.
+    #[test]
+    fn save_commit_audits_and_repairs_ghosts() {
+        let tmp = temp_root("audit_commit");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let cap_dir = tmp.join("cap");
+        fs::create_dir_all(&cap_dir).unwrap();
+
+        let mut pts = Vec::new();
+        for ix in 0..=50 {
+            for iy in 0..=30 {
+                pts.push(LtMapPointXyz {
+                    x: ix as f32 * 0.10,
+                    y: iy as f32 * 0.10,
+                    z: 0.0,
+                });
+            }
+        }
+        for iz in 0..=22 {
+            let z = iz as f32 * 0.10;
+            for ix in 0..=50 {
+                pts.push(LtMapPointXyz { x: ix as f32 * 0.10, y: 0.0, z });
+                pts.push(LtMapPointXyz { x: ix as f32 * 0.10, y: 3.0, z });
+            }
+        }
+        let clean_len = pts.len() as u64;
+        // Inject a detached floating torso ghost suspended 0.65..1.45 m above the floor.
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for iz in 0..=8 {
+                    pts.push(LtMapPointXyz {
+                        x: 2.5 + dx as f32 * 0.08,
+                        y: 1.5 + dy as f32 * 0.08,
+                        z: 0.65 + iz as f32 * 0.10,
+                    });
+                }
+            }
+        }
+
+        let src_pcd = cap_dir.join("map.pcd");
+        write_binary_xyz_pcd_file(&src_pcd, &pts).unwrap();
+        let work = SaveCommitWork {
+            job_id: "job-audit".into(),
+            store: store.clone(),
+            map_id: "audited_hall".into(),
+            capture_dir: cap_dir,
+            src_pcd,
+            frame_id: "map".into(),
+            force_reoptimize: false,
+            clone_from_dir: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            terrain_semantics: None,
+            external_glass_planes: Vec::new(),
+            scene_type: SceneType::Indoor,
+            capture_bundle: None,
+        };
+
+        let summary = run_commit_work(&work).expect("commit audited map");
+        assert_eq!(
+            summary.point_count, clean_len,
+            "audit={}",
+            summary.source_report["audit"]
+        );
+
+        let audit_path = store
+            .root_dir()
+            .join("audited_hall")
+            .join(MAP_AUDIT_FILENAME);
+        let audit_raw = fs::read_to_string(&audit_path).expect("read map_audit.json");
+        let audit: Value = serde_json::from_str(&audit_raw).expect("parse map_audit.json");
+        assert_eq!(audit["schema_version"], "lingtu.map.audit.v1");
+        assert_eq!(audit["status"], "repaired");
+        assert_eq!(audit["label"], "已自动修复");
+        assert_eq!(audit["repaired"], true);
+        assert_eq!(audit["rolled_back"], false);
+        assert!(audit["removed_ghost_pts"].as_u64().unwrap() > 0);
+        assert!(audit["walkable_retention"].as_f64().unwrap() >= 0.98);
+        assert_eq!(summary.source_report["audit"]["status"], "repaired");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // End-to-end outdoor SaveCommitWork stages calibration.json, trajectory_tum.txt (xyzw),
+    // gnss.csv, RFC 7946 trajectory.geojson, georef.json, gnss_priors.txt, and SLERP-realigned depth/.
+    #[test]
+    fn save_commit_full_outdoor_capture_bundle() {
+        use crate::capture_bundle::{
+            encode_gray16_png, read_depth_index_csv, write_depth_index_csv_atomic,
+            CameraIntrinsics, CaptureBundleSnapshot, DepthKeyframeEntry, GnssSample,
+            CALIBRATION_FILENAME, CALIBRATION_SCHEMA_VERSION, DEPTH_DIRNAME, DEPTH_INDEX_FILENAME,
+            GEOREF_FILENAME, GNSS_CSV_FILENAME, GNSS_CSV_HEADER_BASE, GNSS_PRIORS_FILENAME,
+            TRAJECTORY_GEOJSON_FILENAME, TRAJECTORY_TUM_FILENAME,
+        };
+
+        let tmp = temp_root("outdoor_bundle");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let cap_dir = tmp.join("cap");
+        let depth_dir = cap_dir.join(DEPTH_DIRNAME);
+        fs::create_dir_all(&depth_dir).unwrap();
+
+        let mut pts = Vec::new();
+        for ix in 0..=40 {
+            for iy in 0..=30 {
+                pts.push(LtMapPointXyz {
+                    x: ix as f32 * 0.10,
+                    y: iy as f32 * 0.10,
+                    z: 0.0,
+                });
+            }
+        }
+        let src_pcd = cap_dir.join("map.pcd");
+        write_binary_xyz_pcd_file(&src_pcd, &pts).unwrap();
+
+        // Poses in legacy LingTu wxyz format (rotates 0 -> 90 deg yaw over t=100..102 s).
+        let ang90 = std::f64::consts::FRAC_PI_2;
+        let qw1 = (ang90 * 0.5).cos();
+        let qz1 = (ang90 * 0.5).sin();
+        fs::write(
+            cap_dir.join("poses.txt"),
+            format!(
+                "0.pcd 0.0 0.0 0.4 1.0 0.0 0.0 0.0\n\
+                 1.pcd 4.0 2.0 0.6 {qw1:.12} 0.0 0.0 {qz1:.12}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            cap_dir.join("keyframes.timestamps.txt"),
+            "0.pcd 100.000000000\n1.pcd 102.000000000\n",
+        )
+        .unwrap();
+        fs::write(
+            cap_dir.join(GEOREF_FILENAME),
+            r#"{"origin_lat": 31.2304, "origin_lon": 121.4737, "origin_alt": 12.0}"#,
+        )
+        .unwrap();
+        fs::write(cap_dir.join(GNSS_PRIORS_FILENAME), "0 0.0 0.0 0.0 0.05\n").unwrap();
+
+        // Seed 16-bit depth PNG and pre-PGO index.csv at midpoint t=101.0s.
+        let png_bytes = encode_gray16_png(4, 4, &[1200u16; 16]);
+        fs::write(depth_dir.join("000000.png"), &png_bytes).unwrap();
+        write_depth_index_csv_atomic(
+            &depth_dir.join(DEPTH_INDEX_FILENAME),
+            &[DepthKeyframeEntry {
+                kf_id: 0,
+                timestamp_s: 101.0,
+                depth_file: "000000.png".into(),
+                tx: 0.1,
+                ty: 0.1,
+                tz: 0.1,
+                qx: 0.0,
+                qy: 0.0,
+                qz: 0.0,
+                qw: 1.0,
+                valid_ratio: 1.0,
+            }],
+        )
+        .unwrap();
+
+        let snapshot = CaptureBundleSnapshot {
+            gnss_samples: vec![
+                GnssSample {
+                    timestamp_s: 100.0,
+                    lat_deg: 31.2304,
+                    lon_deg: 121.4737,
+                    alt_m: 12.5,
+                    fix_type: 4,
+                    num_sat: 24,
+                    num_sat_used: 18,
+                    hdop: 0.6,
+                    rtcm_age_s: 0.4,
+                    cov_xx: 0.01,
+                    cov_yy: 0.01,
+                    cov_zz: 0.03,
+                    yaw_enu_rad: None,
+                    yaw_std_rad: None,
+                },
+                GnssSample {
+                    timestamp_s: 102.0,
+                    lat_deg: 31.2306,
+                    lon_deg: 121.4740,
+                    alt_m: 12.8,
+                    fix_type: 4,
+                    num_sat: 24,
+                    num_sat_used: 18,
+                    hdop: 0.6,
+                    rtcm_age_s: 0.5,
+                    cov_xx: 0.01,
+                    cov_yy: 0.01,
+                    cov_zz: 0.03,
+                    yaw_enu_rad: None,
+                    yaw_std_rad: None,
+                },
+            ],
+            camera_intrinsics: Some(CameraIntrinsics {
+                width: 640,
+                height: 480,
+                fx: 612.0,
+                fy: 613.0,
+                cx: 321.0,
+                cy: 239.0,
+                depth_scale_m: 0.001,
+                distortion_model: "plumb_bob".into(),
+                distortion: [0.01, -0.02, 0.0, 0.0, 0.0],
+                source: "camera_info".into(),
+            }),
+            depth_source_dir: Some(depth_dir),
+        };
+
+        let work = SaveCommitWork {
+            job_id: "job-outdoor-full".into(),
+            store: store.clone(),
+            map_id: "campus_quad".into(),
+            capture_dir: cap_dir,
+            src_pcd,
+            frame_id: "map".into(),
+            force_reoptimize: false,
+            clone_from_dir: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            terrain_semantics: None,
+            external_glass_planes: Vec::new(),
+            scene_type: SceneType::Outdoor,
+            capture_bundle: Some(snapshot),
+        };
+
+        let summary = run_commit_work(&work).expect("commit outdoor bundle");
+        assert!(summary.point_count >= 1000);
+        let map_dir = store.map_path("campus_quad").unwrap();
+
+        // 1. calibration.json
+        let cal: Value =
+            serde_json::from_str(&fs::read_to_string(map_dir.join(CALIBRATION_FILENAME)).unwrap())
+                .unwrap();
+        assert_eq!(cal["schema_version"], CALIBRATION_SCHEMA_VERSION);
+        assert_eq!(cal["scene_type"], "outdoor");
+        assert_eq!(cal["camera_intrinsics"]["fx"], 612.0);
+        assert_eq!(cal["camera_intrinsics"]["source"], "camera_info");
+
+        // 2. trajectory_tum.txt (wxyz -> xyzw)
+        let tum = fs::read_to_string(map_dir.join(TRAJECTORY_TUM_FILENAME)).unwrap();
+        let tum_lines: Vec<&str> = tum.lines().collect();
+        assert_eq!(tum_lines[0], "# timestamp tx ty tz qx qy qz qw");
+        let row1: Vec<f64> = tum_lines[2]
+            .split_whitespace()
+            .map(|s| s.parse::<f64>().unwrap())
+            .collect();
+        assert!((row1[6] - qz1).abs() < 1e-6);
+        assert!((row1[7] - qw1).abs() < 1e-6);
+
+        // 3. gnss.csv + RFC 7946 trajectory.geojson + georef.json + gnss_priors.txt
+        let csv = fs::read_to_string(map_dir.join(GNSS_CSV_FILENAME)).unwrap();
+        assert_eq!(csv.lines().next().unwrap(), GNSS_CSV_HEADER_BASE);
+        assert_eq!(csv.lines().count(), 3);
+        let geo: Value = serde_json::from_str(
+            &fs::read_to_string(map_dir.join(TRAJECTORY_GEOJSON_FILENAME)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(geo["type"], "FeatureCollection");
+        assert_eq!(geo["features"][0]["geometry"]["type"], "LineString");
+        assert_eq!(geo["features"][0]["geometry"]["coordinates"][0][0], 121.4737);
+        assert!(map_dir.join(GEOREF_FILENAME).is_file());
+        assert!(map_dir.join(GNSS_PRIORS_FILENAME).is_file());
+
+        // 4. depth/000000.png + SLERP-realigned depth/index.csv at midpoint t=101.0s
+        assert!(map_dir.join(DEPTH_DIRNAME).join("000000.png").is_file());
+        let aligned =
+            read_depth_index_csv(&map_dir.join(DEPTH_DIRNAME).join(DEPTH_INDEX_FILENAME)).unwrap();
+        assert_eq!(aligned.len(), 1);
+        assert!((aligned[0].tx - 2.0).abs() < 1e-6);
+        assert!((aligned[0].ty - 1.0).abs() < 1e-6);
+        assert!((aligned[0].tz - 0.5).abs() < 1e-6);
+        assert!((aligned[0].qz - (std::f64::consts::FRAC_PI_4 * 0.5).sin()).abs() < 1e-6);
+        assert!((aligned[0].qw - (std::f64::consts::FRAC_PI_4 * 0.5).cos()).abs() < 1e-6);
+
+        // 5. metadata.json capture block & map_audit.json pass
+        let meta: Value =
+            serde_json::from_str(&fs::read_to_string(map_dir.join("metadata.json")).unwrap())
+                .unwrap();
+        assert_eq!(meta["scene_type"], "outdoor");
+        assert_eq!(meta["capture"]["scene_type"], "outdoor");
+        assert_eq!(meta["capture"]["depth_frames"], 1);
+        assert_eq!(meta["capture"]["gnss_samples"], 2);
+        assert_eq!(meta["capture"]["has_calibration"], true);
+        assert_eq!(meta["capture"]["has_trajectory_tum"], true);
+        assert_eq!(meta["capture"]["has_geojson"], true);
+        assert_eq!(meta["capture"]["has_georef"], true);
+
+        let audit: Value =
+            serde_json::from_str(&fs::read_to_string(map_dir.join(MAP_AUDIT_FILENAME)).unwrap())
+                .unwrap();
+        assert_eq!(audit["scene_type"], "outdoor");
+        assert_eq!(audit["status"], "pass");
+        assert_eq!(audit["label"], "建图合格");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Outdoor SaveCommitWork without GNSS/georef warns "缺少定位"; indoor without GNSS stays "建图合格".
+    #[test]
+    fn save_commit_outdoor_missing_gnss_warns_indoor_passes() {
+        let tmp = temp_root("outdoor_missing_gnss");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+
+        let mut pts = Vec::new();
+        for ix in 0..=40 {
+            for iy in 0..=30 {
+                pts.push(LtMapPointXyz {
+                    x: ix as f32 * 0.10,
+                    y: iy as f32 * 0.10,
+                    z: 0.0,
+                });
+            }
+        }
+
+        for (map_id, scene_type, expected_status, expected_label) in [
+            ("outdoor_no_gps", SceneType::Outdoor, "warn", "缺少定位"),
+            ("indoor_no_gps", SceneType::Indoor, "pass", "建图合格"),
+        ] {
+            let cap_dir = tmp.join(format!("cap_{map_id}"));
+            fs::create_dir_all(&cap_dir).unwrap();
+            let src_pcd = cap_dir.join("map.pcd");
+            write_binary_xyz_pcd_file(&src_pcd, &pts).unwrap();
+
+            let work = SaveCommitWork {
+                job_id: format!("job-{map_id}"),
+                store: store.clone(),
+                map_id: map_id.into(),
+                capture_dir: cap_dir,
+                src_pcd,
+                frame_id: "map".into(),
+                force_reoptimize: false,
+                clone_from_dir: None,
+                cancel: Arc::new(AtomicBool::new(false)),
+                terrain_semantics: None,
+                external_glass_planes: Vec::new(),
+                scene_type,
+                capture_bundle: None,
+            };
+            let _ = run_commit_work(&work).expect("commit map");
+            let map_dir = store.map_path(map_id).unwrap();
+            let audit: Value = serde_json::from_str(
+                &fs::read_to_string(map_dir.join(MAP_AUDIT_FILENAME)).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(audit["scene_type"], scene_type.as_str());
+            assert_eq!(audit["status"], expected_status, "audit={audit}");
+            assert_eq!(audit["label"], expected_label, "audit={audit}");
+            assert!(map_dir.join("calibration.json").is_file());
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
     // Verifies non-fatal PGO skips for online ISAM2, <2 patches, no-loop open trajectory, and incomplete manifest.
     #[test]
     fn pgo_skip_policies() {
@@ -4172,6 +5334,7 @@ mod tests {
                 "PROCESS_SOURCE",
                 "BUILD_ARTIFACTS",
                 "BUILD_ARTIFACTS",
+                "PREBUILD",
                 "VERIFY",
                 "COMMIT",
             ]
@@ -4724,6 +5887,9 @@ mod tests {
             clone_from_dir: None,
             cancel: Arc::new(AtomicBool::new(false)),
             terrain_semantics: Some(grid),
+            external_glass_planes: Vec::new(),
+            scene_type: SceneType::Indoor,
+            capture_bundle: None,
         };
         let summary = run_commit_work(&work).expect("commit work with terrain semantics");
         assert!(summary.content_epoch > 0);
@@ -5590,158 +6756,6 @@ mod tests {
                 required: true,
             }
         );
-    }
-
-    // Required dynamic filter failure on a scan bundle aborts before staging, surfaces the
-    // DUFO reason/message, marks the SaveCoordinator job FAILED, and leaves existing maps intact.
-    #[test]
-    fn required_dufo_fails_closed() {
-        let tmp = temp_root("dufo_req_fail");
-        let store = MapStore::new(tmp.join("store")).unwrap();
-        let existing_dir = seed_existing_map(&store, "site_a");
-
-        let orig_pcd = fs::read(existing_dir.join("map.pcd")).unwrap();
-        let orig_epoch = fs::read_to_string(existing_dir.join(".content_epoch")).unwrap();
-        let orig_meta = fs::read_to_string(existing_dir.join("metadata.json")).unwrap();
-        let orig_nogo = fs::read_to_string(existing_dir.join("no_go.json")).unwrap();
-
-        let assert_preserved = || {
-            assert_eq!(fs::read(existing_dir.join("map.pcd")).unwrap(), orig_pcd);
-            assert_eq!(
-                fs::read_to_string(existing_dir.join(".content_epoch")).unwrap(),
-                orig_epoch
-            );
-            assert_eq!(
-                fs::read_to_string(existing_dir.join("metadata.json")).unwrap(),
-                orig_meta
-            );
-            assert_eq!(
-                fs::read_to_string(existing_dir.join("no_go.json")).unwrap(),
-                orig_nogo
-            );
-            assert_no_temp_dirs(store.root_dir());
-        };
-
-        // 1. Scan bundle missing scan_origin.txt triggers DUFO missing_sensor_origin failure.
-        let missing_origin_cap = tmp.join("cap_missing_origin");
-        fs::create_dir_all(missing_origin_cap.join("patches")).unwrap();
-        let patch0 = small_scene_patch(0.0, 0.0);
-        write_pcd_binary(&missing_origin_cap.join("map.pcd"), &patch0).unwrap();
-        write_pcd_binary(&missing_origin_cap.join("patches").join("0.pcd"), &patch0).unwrap();
-        fs::write(missing_origin_cap.join("poses.txt"), "0.pcd 0 0 0 1 0 0 0\n").unwrap();
-
-        let mut phases = Vec::new();
-        let err = commit_captured_map_with_cancel_and_semantics(
-            &store,
-            "site_a",
-            &missing_origin_cap,
-            &missing_origin_cap.join("map.pcd"),
-            "map",
-            false,
-            None,
-            None,
-            DynamicFilterPolicy {
-                enabled: true,
-                required: true,
-            },
-            |phase, _, _| phases.push(phase.to_owned()),
-        )
-        .unwrap_err();
-        assert!(
-            err.contains("missing_sensor_origin") && err.contains("scan_origin.txt"),
-            "expected actionable DUFO reason & message, got: {err}"
-        );
-        assert!(
-            !phases.iter().any(|p| matches!(p.as_str(), "BUILD_ARTIFACTS" | "VERIFY" | "COMMIT")),
-            "must fail before staging/commit, saw phases: {phases:?}"
-        );
-        assert_preserved();
-
-        // 2. Scan bundle with valid scan_origin.txt but corrupt patch PCD also fails closed.
-        let corrupt_patch_cap = tmp.join("cap_corrupt_patch");
-        fs::create_dir_all(corrupt_patch_cap.join("patches")).unwrap();
-        write_pcd_binary(&corrupt_patch_cap.join("map.pcd"), &patch0).unwrap();
-        fs::write(corrupt_patch_cap.join("patches").join("0.pcd"), b"CORRUPT_PATCH").unwrap();
-        fs::write(corrupt_patch_cap.join("poses.txt"), "0.pcd 0 0 0 1 0 0 0\n").unwrap();
-        fs::write(
-            corrupt_patch_cap.join("scan_origin.txt"),
-            "lidar_origin_in_patch 0 0 0\n",
-        )
-        .unwrap();
-
-        let corrupt_err = commit_captured_map_with_cancel_and_semantics(
-            &store,
-            "site_a",
-            &corrupt_patch_cap,
-            &corrupt_patch_cap.join("map.pcd"),
-            "map",
-            false,
-            None,
-            None,
-            DynamicFilterPolicy {
-                enabled: true,
-                required: true,
-            },
-            |_, _, _| {},
-        )
-        .unwrap_err();
-        assert!(
-            corrupt_err.contains("required dynamic filter failed")
-                && corrupt_err.contains("exception"),
-            "unexpected corrupt-patch error: {corrupt_err}"
-        );
-        assert_preserved();
-
-        // 3. SaveCoordinator propagates the required-filter error as FAILED instead of SUCCEEDED.
-        let mut sc = SaveCoordinator::new(store.clone(), SaveCoordinatorConfig::default());
-        let saved: Value =
-            serde_json::from_str(&sc.save_map_json("req-dufo-req", "site_a", true)).unwrap();
-        let job_id = saved["status"]["job_id"].as_str().unwrap().to_owned();
-        let req = sc.drain_outbound_requests().pop().unwrap();
-        let cap_pcd = PathBuf::from(&req.output_path);
-        let cap_dir = cap_pcd.parent().unwrap();
-        fs::create_dir_all(cap_dir.join("patches")).unwrap();
-        write_pcd_binary(&cap_pcd, &patch0).unwrap();
-        write_pcd_binary(&cap_dir.join("patches").join("0.pcd"), &patch0).unwrap();
-        fs::write(cap_dir.join("poses.txt"), "0.pcd 0 0 0 1 0 0 0\n").unwrap();
-        let work = sc
-            .handle_snapshot_ack_async(&msg::SlamMapSnapshotAck {
-                request_id: req.request_id,
-                map_id: req.map_id,
-                product_session_id: req.product_session_id,
-                output_path: req.output_path,
-                success: true,
-                frame_id: "map".into(),
-                point_count: patch0.len() as u64,
-                ..Default::default()
-            })
-            .expect("commit work");
-        let commit_res = commit_captured_map_with_cancel_and_semantics(
-            &work.store,
-            &work.map_id,
-            &work.capture_dir,
-            &work.src_pcd,
-            &work.frame_id,
-            work.force_reoptimize,
-            Some(work.cancel.as_ref()),
-            work.terrain_semantics.as_ref(),
-            DynamicFilterPolicy {
-                enabled: true,
-                required: true,
-            },
-            |_, _, _| {},
-        );
-        assert!(sc.finish_commit_job(&job_id, commit_res).is_err());
-        let st: Value = serde_json::from_str(&sc.get_status_json(&job_id)).unwrap();
-        assert_eq!(st["status"]["state"], "FAILED");
-        assert_eq!(st["status"]["reason_code"], "save_commit_failed");
-        assert!(st["status"]["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("missing_sensor_origin"));
-        assert_preserved();
-
-        let _ = fs::remove_dir_all(&tmp);
     }
 
     // Best-effort mode (required = false), disabled mode, and pure PCD captures without a scan

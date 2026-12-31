@@ -15,6 +15,7 @@ use bytes::Bytes;
 use futures_util::stream::try_unfold;
 use http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use lingtu_map_core_rs::common::{LtMapBounds, LtMapPointXyz};
+use lingtu_map_core_rs::map_audit::SceneType;
 use lingtu_map_core_rs::pcd::{
     filter_pcd_points, load_pcd_sampled_file, write_binary_xyz_pcd_file, LtMapPcdFilterOptions,
 };
@@ -64,6 +65,8 @@ pub struct SaveMapRequest {
     pub auto_process: Option<bool>,
     #[serde(default)]
     pub request_id: Option<String>,
+    #[serde(default)]
+    pub scene_type: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -136,6 +139,68 @@ fn write_active_map_file(maps_dir: &Path, name: Option<&str>) -> std::io::Result
     }
 }
 
+fn read_map_audit(dir: &Path) -> Option<Value> {
+    let path = dir.join("map_audit.json");
+    let meta = fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > 1024 * 1024 {
+        return None;
+    }
+    let raw = fs::read_to_string(&path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    val.is_object().then_some(val)
+}
+
+fn enrich_map_audit(obj: &mut serde_json::Map<String, Value>, dir: &Path) {
+    let audit = obj
+        .get("audit")
+        .filter(|v| v.is_object())
+        .cloned()
+        .or_else(|| read_map_audit(dir));
+    let audit_status = audit
+        .as_ref()
+        .and_then(|a| a.get("status"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let audit_label = audit
+        .as_ref()
+        .and_then(|a| a.get("label"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    obj.insert("audit".to_owned(), audit.unwrap_or(Value::Null));
+
+    let merge_health = |health_val: &mut Value| {
+        if let Some(h) = health_val.as_object_mut() {
+            if !h.contains_key("audit_status") || h["audit_status"].is_null() {
+                h.insert(
+                    "audit_status".to_owned(),
+                    audit_status.clone().map_or(Value::Null, Value::String),
+                );
+            }
+            if !h.contains_key("audit_label") || h["audit_label"].is_null() {
+                h.insert(
+                    "audit_label".to_owned(),
+                    audit_label.clone().map_or(Value::Null, Value::String),
+                );
+            }
+        }
+    };
+
+    if let Some(h) = obj.get_mut("health") {
+        merge_health(h);
+    } else {
+        obj.insert(
+            "health".to_owned(),
+            json!({
+                "audit_status": audit_status,
+                "audit_label": audit_label,
+            }),
+        );
+    }
+    if let Some(rec_health) = obj.get_mut("record").and_then(|r| r.get_mut("health")) {
+        merge_health(rec_health);
+    }
+}
+
 fn scan_map_entry(dir: &Path, name: &str, active: Option<&str>) -> Value {
     let meta_path = dir.join("metadata.json");
     let meta: Value = fs::read_to_string(&meta_path)
@@ -165,7 +230,7 @@ fn scan_map_entry(dir: &Path, name: &str, active: Option<&str>) -> Value {
     let content_epoch = read_local_content_epoch(dir, &meta);
     let size_mb = (pcd_bytes as f64) / (1024.0 * 1024.0);
 
-    json!({
+    let mut entry = json!({
         "name": name,
         "map_id": name,
         "active": active == Some(name),
@@ -182,7 +247,11 @@ fn scan_map_entry(dir: &Path, name: &str, active: Option<&str>) -> Value {
         "created_at": created_at,
         "updated_at": updated_at,
         "metadata": meta,
-    })
+    });
+    if let Some(obj) = entry.as_object_mut() {
+        enrich_map_audit(obj, dir);
+    }
+    entry
 }
 
 fn list_maps_fs(maps_dir: &Path) -> (Vec<Value>, Option<String>) {
@@ -464,6 +533,14 @@ pub async fn get_maps(State(state): State<Arc<GatewayState>>) -> Response {
                             obj.insert("is_active".to_owned(), json!(act));
                         }
                     }
+                    let map_name = obj
+                        .get("name")
+                        .or_else(|| obj.get("map_id"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    if let Some(name) = map_name.filter(|n| is_safe_map_name(n)) {
+                        enrich_map_audit(obj, &state.config.maps_dir.join(name));
+                    }
                 }
             }
             return json_response(StatusCode::OK, reply);
@@ -483,7 +560,18 @@ pub async fn get_maps(State(state): State<Arc<GatewayState>>) -> Response {
 }
 
 pub async fn get_active_map(State(state): State<Arc<GatewayState>>) -> Response {
-    if let Some(reply) = mapd_rpc_optional(&state, json!({"action": "get_active_map"})).await {
+    if let Some(mut reply) = mapd_rpc_optional(&state, json!({"action": "get_active_map"})).await {
+        if let Some(active_name) =
+            extract_active_map_from_reply(&reply).filter(|n| is_safe_map_name(n))
+        {
+            let dir = state.config.maps_dir.join(&active_name);
+            if let Some(obj) = reply.as_object_mut() {
+                enrich_map_audit(obj, &dir);
+                if let Some(map_obj) = obj.get_mut("map").and_then(Value::as_object_mut) {
+                    enrich_map_audit(map_obj, &dir);
+                }
+            }
+        }
         return json_response(StatusCode::OK, reply);
     }
 
@@ -512,6 +600,7 @@ const EXTERNAL_STATUS_SCALAR_FIELDS: &[&str] = &[
     "request_id",
     "map_id",
     "name",
+    "scene_type",
     "state",
     "phase",
     "progress",
@@ -560,6 +649,7 @@ fn public_operation_message(
             "cancelled" | "canceled" => return "Map save was cancelled.",
             "invalid_operation_id" | "invalid_job_id" => return "Invalid map-save operation ID.",
             "invalid_map_name" => return "Invalid map name.",
+            "invalid_scene_type" => return "Invalid scene_type; expected 'indoor' or 'outdoor'.",
             "operation_not_found" | "job_not_found" => return "Map-save operation was not found.",
             "map_save_failed" => return "Map save failed.",
             "map_save_unsupported" => {
@@ -622,6 +712,27 @@ fn project_map_processing(source_report: Option<&Value>) -> Option<Value> {
         }
         if !step.is_empty() {
             out.insert(public_key.to_owned(), Value::Object(step));
+        }
+    }
+    if let Some(audit) = obj.get("audit").and_then(Value::as_object) {
+        let mut step = serde_json::Map::new();
+        for key in ["status", "label", "scene_type"] {
+            if let Some(s) = audit.get(key).and_then(Value::as_str) {
+                step.insert(key.to_owned(), Value::String(s.to_owned()));
+            }
+        }
+        for key in ["repaired", "rolled_back"] {
+            if let Some(b) = audit.get(key).and_then(Value::as_bool) {
+                step.insert(key.to_owned(), Value::Bool(b));
+            }
+        }
+        for key in ["removed_ghost_pts", "sparse_hole_count"] {
+            if let Some(n) = audit.get(key).and_then(Value::as_u64) {
+                step.insert(key.to_owned(), Value::Number(n.into()));
+            }
+        }
+        if !step.is_empty() {
+            out.insert("audit".to_owned(), Value::Object(step));
         }
     }
     (!out.is_empty()).then_some(Value::Object(out))
@@ -754,6 +865,20 @@ pub async fn post_save_map(
     State(state): State<Arc<GatewayState>>,
     OptionalJsonBody(req): OptionalJsonBody<SaveMapRequest>,
 ) -> Response {
+    let scene_type = match req.scene_type.as_deref() {
+        None => SceneType::Indoor,
+        Some(raw) => match SceneType::parse(raw) {
+            Some(st) => st,
+            None => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_scene_type",
+                    "scene_type must be 'indoor' or 'outdoor'",
+                );
+            }
+        },
+    };
+    let scene_type_str = scene_type.as_str();
     let generated_name;
     let name = if req.name.trim().is_empty() {
         generated_name = format!("map_{}", (unix_now_s() * 1000.0) as u64);
@@ -782,6 +907,7 @@ pub async fn post_save_map(
             "map_id": name,
             "name": name,
             "auto_process": auto_process,
+            "scene_type": scene_type_str,
         });
         if !notes.is_empty() {
             cmd["notes"] = Value::String(notes);
@@ -894,6 +1020,7 @@ pub async fn post_save_map(
     let meta = json!({
         "name": name,
         "map_id": name,
+        "scene_type": scene_type_str,
         "created_at": iso_now_utc(),
         "point_count": point_count,
         "notes": req.notes.unwrap_or_default(),
@@ -911,6 +1038,7 @@ pub async fn post_save_map(
         "operation_id": op_id,
         "map_id": name,
         "name": name,
+        "scene_type": scene_type_str,
         "state": "SUCCEEDED",
         "phase": "completed",
         "progress": 1.0,
@@ -937,6 +1065,7 @@ pub async fn post_save_map(
             "request_id": req_id,
             "name": name,
             "map_id": name,
+            "scene_type": scene_type_str,
             "operation_id": op_id,
             "operation": op_record,
             "point_count": point_count,
@@ -3125,6 +3254,7 @@ fn mapd_error_status(reply: &Value) -> StatusCode {
         | "stair_not_found"
         | "region_not_found"
         | "no_go_not_found"
+        | "barrier_not_found"
         | "artifact_not_found"
         | "missing_artifact" => StatusCode::NOT_FOUND,
         "content_epoch_conflict"
@@ -4908,6 +5038,206 @@ async fn delete_map_no_go_inner(
     .await
 }
 
+fn translate_glass_set_command(map_name: &str, body: &Value) -> Result<Value, HttpErr> {
+    let Some(root) = body.as_object() else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "glass barrier payload must be a JSON object".into(),
+        ));
+    };
+    let expected = root
+        .get("expected_content_epoch")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let item = root
+        .get("barrier")
+        .and_then(Value::as_object)
+        .unwrap_or(root);
+    let Some(barrier_id) = item
+        .get("id")
+        .or_else(|| item.get("barrier_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_request",
+            "barrier.id is required".into(),
+        ));
+    };
+    let kind = item
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("wall");
+    let source = item
+        .get("source")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("manual");
+    let parse_pt2 = |key: &str| -> Result<[f64; 2], HttpErr> {
+        let arr = item
+            .get(key)
+            .and_then(Value::as_array)
+            .filter(|a| a.len() >= 2)
+            .ok_or_else(|| {
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_request",
+                    format!("barrier.{key} must be [x, y]"),
+                )
+            })?;
+        let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64()) else {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_request",
+                format!("barrier.{key} coordinates must be numbers"),
+            ));
+        };
+        Ok([x, y])
+    };
+    let p0 = parse_pt2("p0")?;
+    let p1 = parse_pt2("p1")?;
+    let (Some(z_min), Some(z_max)) = (
+        item.get("z_min").and_then(Value::as_f64),
+        item.get("z_max").and_then(Value::as_f64),
+    ) else {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_request",
+            "barrier.z_min and barrier.z_max are required".into(),
+        ));
+    };
+    Ok(json!({
+        "action": "set_glass_barrier",
+        "map_id": map_name,
+        "expected_content_epoch": expected,
+        "barrier_id": barrier_id,
+        "kind": kind,
+        "p0": p0,
+        "p1": p1,
+        "z_min": z_min,
+        "z_max": z_max,
+        "source": source,
+    }))
+}
+
+pub async fn get_map_glass(
+    State(state): State<Arc<GatewayState>>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    let map_name = name.trim().to_owned();
+    if let Err(resp) = map_dir_checked(&state, &map_name) {
+        return resp;
+    }
+    forward_mapd_query(
+        &state,
+        json!({"action": "get_glass_barriers", "map_id": map_name}),
+        "get_glass_barriers",
+    )
+    .await
+}
+
+pub async fn put_map_glass(
+    State(state): State<Arc<GatewayState>>,
+    headers: HeaderMap,
+    AxumPath(name): AxumPath<String>,
+    JsonBody(body): JsonBody<Value>,
+) -> Response {
+    let caller = caller_client_id(body.get("client_id").and_then(Value::as_str), &headers);
+    if let Err(resp) = state.check_control_lease(caller) {
+        return resp;
+    }
+    let map_name = name.trim().to_owned();
+    if let Err(resp) = map_dir_checked(&state, &map_name) {
+        return resp;
+    }
+    let cmd = match translate_glass_set_command(&map_name, &body) {
+        Ok(c) => c,
+        Err((st, code, msg)) => return error_response(st, code, msg),
+    };
+    forward_no_go_mutation(&state, &map_name, cmd, "set_glass_barrier").await
+}
+
+pub async fn delete_map_glass(
+    State(state): State<Arc<GatewayState>>,
+    AxumPath(name): AxumPath<String>,
+    req: Request,
+) -> Response {
+    if let Err(resp) = state.check_control_lease(header_client_id(req.headers())) {
+        return resp;
+    }
+    let q = parse_query_map(req.uri());
+    let barrier_id = q.get("barrier_id").or_else(|| q.get("id")).cloned();
+    delete_map_glass_inner(
+        state,
+        name,
+        barrier_id,
+        q.get("expected_content_epoch")
+            .and_then(|s| s.parse::<u64>().ok()),
+    )
+    .await
+}
+
+pub async fn delete_map_glass_by_id(
+    State(state): State<Arc<GatewayState>>,
+    AxumPath((name, barrier_id)): AxumPath<(String, String)>,
+    req: Request,
+) -> Response {
+    if let Err(resp) = state.check_control_lease(header_client_id(req.headers())) {
+        return resp;
+    }
+    let q = parse_query_map(req.uri());
+    delete_map_glass_inner(
+        state,
+        name,
+        Some(barrier_id),
+        q.get("expected_content_epoch")
+            .and_then(|s| s.parse::<u64>().ok()),
+    )
+    .await
+}
+
+async fn delete_map_glass_inner(
+    state: Arc<GatewayState>,
+    name: String,
+    barrier_id: Option<String>,
+    expected_epoch: Option<u64>,
+) -> Response {
+    let map_name = name.trim().to_owned();
+    if let Err(resp) = map_dir_checked(&state, &map_name) {
+        return resp;
+    }
+    let Some(bid) = barrier_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+    else {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_barrier_id",
+            "barrier_id is required to delete a glass barrier",
+        );
+    };
+    forward_no_go_mutation(
+        &state,
+        &map_name,
+        json!({
+            "action": "delete_glass_barrier",
+            "map_id": map_name,
+            "barrier_id": bid,
+            "expected_content_epoch": expected_epoch.unwrap_or(0),
+        }),
+        "delete_glass_barrier",
+    )
+    .await
+}
+
 pub async fn get_map_stairs(
     State(state): State<Arc<GatewayState>>,
     AxumPath(name): AxumPath<String>,
@@ -5366,6 +5696,179 @@ mod tests {
         let (st, ok) = call(json!({"name": "site_a", "relocalize": true, "client_id": "op-a"})).await;
         assert_eq!(st, StatusCode::OK, "body={ok}");
         assert_eq!(ok["active_map"], "site_a");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    // GET /api/v1/maps & /api/v1/maps/active surface map_audit.json and degrade gracefully for legacy maps.
+    #[tokio::test]
+    async fn maps_list_surfaces_audit_and_legacy_fallback() {
+        use http_body_util::BodyExt as _;
+
+        let base = std::env::temp_dir().join(format!(
+            "lingtu_gw_map_audit_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let maps_dir = base.join("maps");
+        let audited_dir = maps_dir.join("audited_a");
+        let legacy_dir = maps_dir.join("legacy_b");
+        fs::create_dir_all(&audited_dir).unwrap();
+        fs::create_dir_all(&legacy_dir).unwrap();
+
+        let sample_pts = vec![
+            LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 },
+            LtMapPointXyz { x: 1.0, y: 0.0, z: 0.0 },
+        ];
+        write_binary_xyz_pcd_file(&audited_dir.join("map.pcd"), &sample_pts).unwrap();
+        write_binary_xyz_pcd_file(&legacy_dir.join("map.pcd"), &sample_pts).unwrap();
+        fs::write(
+            audited_dir.join("map_audit.json"),
+            json!({
+                "schema_version": "lingtu.map.audit.v1",
+                "status": "repaired",
+                "label": "已自动修复",
+                "issues": [],
+                "repaired": true,
+                "rolled_back": false,
+                "point_count": 2,
+                "walkable_cells": 10,
+                "stair_cells": 0,
+                "detached_ghost_clusters": 1,
+                "detached_ghost_pts": 12,
+                "corridor_conflict_pts": 0,
+                "removed_ghost_pts": 12,
+                "sparse_hole_count": 0,
+                "struct_retention": 0.995,
+                "walkable_retention": 1.0,
+                "stair_retention": 1.0,
+                "elapsed_ms": 14
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(maps_dir.join("active_map.txt"), "audited_a\n").unwrap();
+
+        let mock = crate::zenoh_bridge::OfflineMockBackend::new();
+        let mut cfg = crate::state::GatewayConfig::default();
+        cfg.no_zenoh = true;
+        cfg.maps_dir = maps_dir;
+        let state = GatewayState::new(cfg, mock);
+
+        let resp = get_maps(State(Arc::clone(&state))).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let maps = body["maps"].as_array().unwrap();
+        assert_eq!(maps.len(), 2);
+
+        let audited = maps.iter().find(|m| m["name"] == "audited_a").unwrap();
+        assert_eq!(audited["audit"]["status"], "repaired");
+        assert_eq!(audited["audit"]["label"], "已自动修复");
+        assert_eq!(audited["audit"]["removed_ghost_pts"], 12);
+        assert_eq!(audited["health"]["audit_status"], "repaired");
+        assert_eq!(audited["health"]["audit_label"], "已自动修复");
+
+        let legacy = maps.iter().find(|m| m["name"] == "legacy_b").unwrap();
+        assert!(legacy["audit"].is_null(), "legacy={legacy}");
+        assert!(legacy["health"]["audit_status"].is_null());
+        assert!(legacy["health"]["audit_label"].is_null());
+
+        let active_resp = get_active_map(State(state)).await;
+        assert_eq!(active_resp.status(), StatusCode::OK);
+        let active_bytes = active_resp.into_body().collect().await.unwrap().to_bytes();
+        let active_body: Value = serde_json::from_slice(&active_bytes).unwrap();
+        assert_eq!(active_body["map"]["audit"]["status"], "repaired");
+        assert_eq!(active_body["map"]["health"]["audit_label"], "已自动修复");
+
+        // Live mapd reply enrichment merges sibling map_audit.json into health and record.health.
+        let mut live_audited = json!({
+            "name": "audited_a",
+            "record": { "health": { "schema_version": "map.health.v3", "activation_ready": true } }
+        });
+        enrich_map_audit(live_audited.as_object_mut().unwrap(), &audited_dir);
+        assert_eq!(live_audited["audit"]["label"], "已自动修复");
+        assert_eq!(live_audited["health"]["audit_status"], "repaired");
+        assert_eq!(live_audited["record"]["health"]["audit_label"], "已自动修复");
+
+        let mut live_legacy = json!({
+            "name": "legacy_b",
+            "record": { "health": { "schema_version": "map.health.v3", "activation_ready": true } }
+        });
+        enrich_map_audit(live_legacy.as_object_mut().unwrap(), &legacy_dir);
+        assert!(live_legacy["audit"].is_null());
+        assert!(live_legacy["health"]["audit_status"].is_null());
+        assert!(live_legacy["record"]["health"]["audit_label"].is_null());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    // POST /api/v1/maps/save validates scene_type strictly ("indoor" | "outdoor"), defaulting to "indoor".
+    #[tokio::test]
+    async fn save_map_validates_scene_type() {
+        use http_body_util::BodyExt as _;
+
+        let base = std::env::temp_dir().join(format!(
+            "lingtu_gw_save_scene_type_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let maps_dir = base.join("maps");
+        fs::create_dir_all(&maps_dir).unwrap();
+
+        let mock = crate::zenoh_bridge::OfflineMockBackend::new();
+        let mut cfg = crate::state::GatewayConfig::default();
+        cfg.no_zenoh = true;
+        cfg.maps_dir = maps_dir.clone();
+        let state = GatewayState::new(cfg, mock);
+
+        let call = |name: &str, scene_type: Option<&str>| {
+            let st = Arc::clone(&state);
+            let req = SaveMapRequest {
+                name: name.to_owned(),
+                notes: None,
+                auto_process: Some(true),
+                request_id: None,
+                scene_type: scene_type.map(str::to_owned),
+            };
+            async move {
+                let resp = post_save_map(State(st), OptionalJsonBody(req)).await;
+                let status = resp.status();
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                let json: Value = serde_json::from_slice(&bytes).unwrap();
+                (status, json)
+            }
+        };
+
+        // Omitted scene_type defaults to "indoor".
+        let (st, ok_def) = call("site_default", None).await;
+        assert_eq!(st, StatusCode::OK, "body={ok_def}");
+        assert_eq!(ok_def["scene_type"], "indoor");
+        let meta_def: Value = serde_json::from_str(
+            &fs::read_to_string(maps_dir.join("site_default").join("metadata.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta_def["scene_type"], "indoor");
+
+        // Explicit "indoor" and "outdoor" succeed and persist to metadata.json.
+        let (st, ok_in) = call("site_indoor", Some("indoor")).await;
+        assert_eq!(st, StatusCode::OK, "body={ok_in}");
+        assert_eq!(ok_in["scene_type"], "indoor");
+
+        let (st, ok_out) = call("site_outdoor", Some("outdoor")).await;
+        assert_eq!(st, StatusCode::OK, "body={ok_out}");
+        assert_eq!(ok_out["scene_type"], "outdoor");
+        let meta_out: Value = serde_json::from_str(
+            &fs::read_to_string(maps_dir.join("site_outdoor").join("metadata.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(meta_out["scene_type"], "outdoor");
+
+        // Invalid strings are rejected with HTTP 400 before creating any map directory.
+        for bad in ["forest", "", "OUTDOOR", "mixed"] {
+            let (st, err) = call("site_bad", Some(bad)).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "bad={bad} body={err}");
+            assert_eq!(err["error"], "invalid_scene_type");
+        }
+        assert!(!maps_dir.join("site_bad").exists());
 
         let _ = fs::remove_dir_all(&base);
     }

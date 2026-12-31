@@ -157,14 +157,14 @@ pub(crate) struct MetricOccupied<'a> {
 
 impl MetricOccupied<'_> {
     /// True when no occupied voxel in `(x, y)` overlaps the candidate floor's
-    /// vertical clearance envelope `(cand_z_m - 0.05, cand_z_m + clearance_m)`.
+    /// vertical clearance envelope `(cand_z_m - 0.05, cand_z_m + clearance)`.
     #[inline]
-    pub(crate) fn is_standable_at(self, x: i32, y: i32, cand_z_m: f32) -> bool {
+    pub(crate) fn is_standable_with_clearance(self, x: i32, y: i32, cand_z_m: f32, clearance_m: f32) -> bool {
         let Some(levels) = self.grid.get(x, y) else {
             return true;
         };
         let lo_band = cand_z_m - 0.05;
-        let hi_band = cand_z_m + self.clearance_m - 1e-4;
+        let hi_band = cand_z_m + clearance_m - 1e-4;
         for &(_, idx) in levels {
             let i = idx as usize;
             if self.max_z[i] > lo_band && self.min_z[i] < hi_band {
@@ -172,6 +172,11 @@ impl MetricOccupied<'_> {
             }
         }
         true
+    }
+
+    #[inline]
+    pub(crate) fn is_standable_at(self, x: i32, y: i32, cand_z_m: f32) -> bool {
+        self.is_standable_with_clearance(x, y, cand_z_m, self.clearance_m)
     }
 }
 
@@ -266,7 +271,7 @@ pub(crate) fn extract_surfaces_from_sorted_metric_with_traj(
             resolution,
             max_step_cells,
         );
-        if !trajectory.is_empty() && closing_passes(config) > 0 {
+        if !trajectory.is_empty() {
             inject_trajectory_ground_prior(
                 &observed_z,
                 &obs_cols,
@@ -1366,17 +1371,75 @@ fn inject_trajectory_ground_prior(
         return;
     };
 
+    // Detect continuous sloped stair segments along the walked trajectory so stacked
+    // multi-level flights keep strict vertical sheet separation and are never mis-flagged
+    // as underground craters by higher treads ahead in the 0.30..0.70 m ring.
+    let mut on_stair_seg = vec![false; trajectory.len()];
+    for k in 0..trajectory.len() {
+        let lo = k.saturating_sub(2);
+        let hi = (k + 2).min(trajectory.len() - 1);
+        if hi > lo {
+            let a = trajectory[lo];
+            let b = trajectory[hi];
+            let dxy = (b[0] - a[0]).hypot(b[1] - a[1]);
+            let dz = (b[2] - a[2]).abs();
+            if dxy <= 2.40 && dz >= 0.12 && (dz / dxy.max(0.20)) >= 0.18 {
+                on_stair_seg[k] = true;
+            }
+        }
+    }
+
     // 2. Anchor each pose's ground Z to nearby measured support when present.
     let mut pose_gz = Vec::with_capacity(trajectory.len());
     let mut pose_witness = Vec::with_capacity(trajectory.len());
-    for &[px, py, pz] in trajectory {
+    let r_ring_hi = (0.70 / res).ceil().clamp(2.0, 14.0) as i32;
+    let r_ring_lo_sq = (0.30 / res) * (0.30 / res);
+    let r_ring_hi_sq = (0.70 / res) * (0.70 / res);
+    // True when `(cx, cy, gz)` sits > 0.15 m below an observed floor surrounding it in
+    // >= 3 of 4 XY quadrants (0.30..0.70 m ring) with zero observed floor near/below `gz`.
+    // Distinguishes a real crouched-pose underground crater from a 1-sided stairwell wall
+    // ledge or higher adjacent stair tread.
+    let is_under_ring_floor = |cx: i32, cy: i32, gz: f32| -> bool {
+        let mut quad_mask = 0u8;
+        for dx in -r_ring_hi..=r_ring_hi {
+            for dy in -r_ring_hi..=r_ring_hi {
+                let d2 = f64::from(dx * dx + dy * dy);
+                if d2 < r_ring_lo_sq - 1e-6 || d2 > r_ring_hi_sq + 1e-6 {
+                    continue;
+                }
+                let Some(lvls) = obs_cols.get(cx + dx, cy + dy) else {
+                    continue;
+                };
+                for &(_, oidx) in lvls {
+                    let oz = observed_z[oidx as usize];
+                    if oz >= gz - 0.45 && oz <= gz + 0.15 {
+                        return false;
+                    }
+                    if oz > gz + 0.15 && oz <= gz + 0.70 {
+                        let q = u8::from(dx >= 0) | (u8::from(dy >= 0) << 1);
+                        quad_mask |= 1u8 << q;
+                    }
+                }
+            }
+        }
+        quad_mask.count_ones() >= 3
+    };
+
+    for (k, &[px, py, pz]) in trajectory.iter().enumerate() {
         let cx0 = (px / res).floor() as i32;
         let cy0 = (py / res).floor() as i32;
         let est_gz = pz as f32 - sensor_h;
-        let mut best_diff = 0.25_f32;
+        let stair = on_stair_seg[k];
+        let max_probe_diff = if stair { 0.18_f32 } else { 0.25_f32 };
+        let max_witness_diff = if stair { 0.28_f32 } else { 0.50_f32 };
+        // On sloped stairs, only snap to observed ground in the pose's own column so a
+        // blind tread keeps its continuous `pz - sensor_h` elevation instead of pulling
+        // onto an adjacent riser (+/-0.16 m) and breaking step-height continuity.
+        let r_snap = if stair { 0 } else { r_probe };
+        let mut best_diff = max_probe_diff;
         let mut snapped = est_gz;
-        for dx in -r_probe..=r_probe {
-            for dy in -r_probe..=r_probe {
+        for dx in -r_snap..=r_snap {
+            for dy in -r_snap..=r_snap {
                 let Some(lvls) = obs_cols.get(cx0 + dx, cy0 + dy) else {
                     continue;
                 };
@@ -1390,7 +1453,7 @@ fn inject_trajectory_ground_prior(
                 }
             }
         }
-        let mut has_witness = best_diff < 0.25;
+        let mut has_witness = best_diff < max_probe_diff;
         if !has_witness {
             let mut witness_z: Option<f32> = None;
             let mut witness_diff = f32::INFINITY;
@@ -1404,7 +1467,7 @@ fn inject_trajectory_ground_prior(
                     for &(_, oidx) in lvls {
                         let oz = observed_z[oidx as usize];
                         let diff = (oz - est_gz).abs();
-                        if diff <= 0.50
+                        if diff <= max_witness_diff
                             && (diff + 1e-4 < witness_diff
                                 || ((diff - witness_diff).abs() <= 1e-4 && d2 < witness_d2))
                         {
@@ -1417,9 +1480,10 @@ fn inject_trajectory_ground_prior(
             }
             if let Some(wz) = witness_z {
                 has_witness = true;
-                // Crouched/lying-down pose puts `est_gz = pz - sensor_h` underground beneath
-                // the surrounding observed floor; anchor to the observed floor height instead.
-                if wz > est_gz + 0.15 {
+                // On flat ground, only snap upward onto an observed floor when surrounded in
+                // >= 3 quadrants (real crouched/lying-down crater), never onto a 1-sided
+                // stairwell wall sill.
+                if !stair && wz > est_gz + 0.15 && is_under_ring_floor(cx0, cy0, est_gz) {
                     snapped = wz;
                 }
             }
@@ -1474,35 +1538,6 @@ fn inject_trajectory_ground_prior(
     };
     let has_trench_below = |cx: i32, cy: i32, gz: f32| -> bool {
         has_trench_below_metric(cx, cy, gz, metric, obs_cols, observed_z, true)
-    };
-    let r_ring_hi = (0.70 / res).ceil().clamp(2.0, 14.0) as i32;
-    let r_ring_lo_sq = (0.30 / res) * (0.30 / res);
-    let r_ring_hi_sq = (0.70 / res) * (0.70 / res);
-    // Reject underground crater emission > 0.15 m below an observed floor in the
-    // surrounding 0.30..0.70 m ring when no observed floor sits near/below `gz`.
-    let is_under_ring_floor = |cx: i32, cy: i32, gz: f32| -> bool {
-        let mut has_above = false;
-        for dx in -r_ring_hi..=r_ring_hi {
-            for dy in -r_ring_hi..=r_ring_hi {
-                let d2 = f64::from(dx * dx + dy * dy);
-                if d2 < r_ring_lo_sq - 1e-6 || d2 > r_ring_hi_sq + 1e-6 {
-                    continue;
-                }
-                let Some(lvls) = obs_cols.get(cx + dx, cy + dy) else {
-                    continue;
-                };
-                for &(_, oidx) in lvls {
-                    let oz = observed_z[oidx as usize];
-                    if oz >= gz - 0.45 && oz <= gz + 0.15 {
-                        return false;
-                    }
-                    if oz > gz + 0.15 && oz <= gz + 0.70 {
-                        has_above = true;
-                    }
-                }
-            }
-        }
-        has_above
     };
 
     // Blind centerline extrusion stays strictly within the robot's walked footprint
@@ -1560,24 +1595,30 @@ fn inject_trajectory_ground_prior(
         false
     };
 
+    let stair_center_clearance = (metric.clearance_m - 0.10).max(0.45);
     let mut added: Vec<(SurfaceCell, f32)> = Vec::new();
     // Returns `false` when the column is blocked by a wall/obstacle/trench so outward
     // lateral sweeps stop immediately instead of jumping across thin walls or railings.
-    let mut try_emit = |x: f64, y: f64, gz: f32| -> bool {
+    let mut try_emit = |x: f64, y: f64, gz: f32, stair_center: bool| -> bool {
         let cx = (x / res).floor() as i32;
         let cy = (y / res).floor() as i32;
         if has_obs_near(cx, cy, gz) {
             return true;
         }
-        if has_trench_below(cx, cy, gz) || !metric.is_standable_at(cx, cy, gz) {
+        let clr = if stair_center {
+            stair_center_clearance
+        } else {
+            metric.clearance_m
+        };
+        if has_trench_below(cx, cy, gz) || !metric.is_standable_with_clearance(cx, cy, gz, clr) {
             return false;
         }
         let cz = (f64::from(gz) / res - 0.5).floor() as i32;
         added.push((SurfaceCell::new(cx, cy, cz), gz));
         true
     };
-    let mut emit_with_rays = |x: f64, y: f64, gz: f32, dirs: &[(f64, f64)]| {
-        if !try_emit(x, y, gz) {
+    let mut emit_with_rays = |x: f64, y: f64, gz: f32, dirs: &[(f64, f64)], stair: bool| {
+        if !try_emit(x, y, gz, stair) {
             return;
         }
         for &(dir_x, dir_y) in dirs {
@@ -1591,16 +1632,17 @@ fn inject_trajectory_ground_prior(
                 if dist > BLIND_CENTER_HW + 1e-6 && !has_outward_floor(wx, wy, dir_x, dir_y, gz) {
                     break;
                 }
-                if !try_emit(wx, wy, gz) {
+                if !try_emit(wx, wy, gz, stair && dist <= BLIND_CENTER_HW + 1e-6) {
                     break;
                 }
             }
         }
     };
 
-    // Drop un-snapped crouched/underground poses before emitting points or segments.
+    // Drop un-snapped crouched/underground poses on flat ground before emitting segments.
+    // Sloped stair poses naturally have higher treads ahead in the 0.30..0.70 m ring.
     for k in 0..trajectory.len() {
-        if !pose_witness[k] {
+        if !pose_witness[k] || on_stair_seg[k] {
             continue;
         }
         let [px, py, _] = trajectory[k];
@@ -1615,7 +1657,7 @@ fn inject_trajectory_ground_prior(
     for k in 0..trajectory.len() {
         if pose_witness[k] {
             let [px, py, _] = trajectory[k];
-            emit_with_rays(px, py, pose_gz[k], &POSE_DIRS);
+            emit_with_rays(px, py, pose_gz[k], &POSE_DIRS, on_stair_seg[k]);
         }
         if k + 1 >= trajectory.len() || !(pose_witness[k] && pose_witness[k + 1]) {
             continue;
@@ -1629,6 +1671,7 @@ fn inject_trajectory_ground_prior(
         if dxy > 1.80 || dz.abs() > 1.25 || dz.abs() / dxy.max(0.20) > 0.85 {
             continue;
         }
+        let seg_stair = on_stair_seg[k] || on_stair_seg[k + 1] || dz.abs() >= 0.08;
         let n_steps = ((dxy / (0.5 * res)).ceil() as usize).max(1);
         let (nx, ny) = if dxy > 1e-4 {
             (-dy / dxy, dx / dxy)
@@ -1641,7 +1684,7 @@ fn inject_trajectory_ground_prior(
             let x = a[0] + dx * t;
             let y = a[1] + dy * t;
             let gz = pose_gz[k] + (pose_gz[k + 1] - pose_gz[k]) * (t as f32);
-            emit_with_rays(x, y, gz, &seg_dirs);
+            emit_with_rays(x, y, gz, &seg_dirs, seg_stair);
         }
     }
 
@@ -2243,12 +2286,14 @@ mod tests {
             closing_passes: 2,
             closing_radius_cells: 2.0,
         };
-        // Standing walk at `floor_z + 0.40` ending with crouched/lying-down pose at `floor_z`.
+        // Standing walk at `floor_z + 0.40` ending with a single crouched/lying-down pose
+        // at `floor_z`: `on_stair_seg` treats the abrupt 0.40 m drop as a sloped transition
+        // and safely drops it (zero underground crater).
         let mut traj: Vec<[f64; 3]> = (0..6)
             .map(|k| [0.55 + k as f64 * 0.40, 1.05, f64::from(floor_z) + 0.40])
             .collect();
         traj.push([3.05, 1.05, f64::from(floor_z)]);
-        let (sm, _, inf_z) = extract_surfaces_from_sorted_metric_with_traj(
+        let (_, _, single_inf_z) = extract_surfaces_from_sorted_metric_with_traj(
             &occ,
             &[],
             cfg,
@@ -2258,11 +2303,40 @@ mod tests {
             &traj,
             0.40,
         );
+        let single_inf_z = single_inf_z.expect("metric mode returns inferred_z");
+        let single_underground = single_inf_z.iter().filter(|&&z| z < floor_z - 0.15).count();
+        assert_eq!(
+            single_underground, 0,
+            "crouched final pose must never emit underground cells below floor_z - 0.15"
+        );
+
+        // Low-slope crouch (`0.30 m` drop over `1.80 m`, slope 0.167 < 0.18 stair threshold)
+        // over the 4-quadrant surrounded crater engages `is_under_ring_floor` upward snap and
+        // heals `(30, 10)` at real floor height with zero underground cells.
+        let gradual_traj: Vec<[f64; 3]> = vec![
+            [0.15, 1.05, f64::from(floor_z) + 0.40],
+            [0.45, 1.05, f64::from(floor_z) + 0.40],
+            [0.75, 1.05, f64::from(floor_z) + 0.40],
+            [1.05, 1.05, f64::from(floor_z) + 0.40],
+            [1.25, 1.05, f64::from(floor_z) + 0.40],
+            [2.15, 1.05, f64::from(floor_z) + 0.25],
+            [3.05, 1.05, f64::from(floor_z) + 0.10],
+        ];
+        let (sm, _, inf_z) = extract_surfaces_from_sorted_metric_with_traj(
+            &occ,
+            &[],
+            cfg,
+            Some(res),
+            3,
+            Some(metric),
+            &gradual_traj,
+            0.40,
+        );
         let inf_z = inf_z.expect("metric mode returns inferred_z");
         let underground = inf_z.iter().filter(|&&z| z < floor_z - 0.15).count();
         assert_eq!(
             underground, 0,
-            "crouched final pose must never emit underground cells below floor_z - 0.15"
+            "crouched poses must never emit underground cells below floor_z - 0.15"
         );
         let healed_center = sm
             .inferred
@@ -2531,4 +2605,69 @@ mod tests {
         );
     }
 
+    // Walking past a 1-sided +0.27 m stairwell wall sill must keep injected floor at z=0.00
+    // rather than snapping upward or rejecting the real floor as an underground crater.
+    #[test]
+    fn traj_wall_ledge_keeps_floor_z() {
+        let res = 0.10_f64;
+        let cz_fl = (0.00_f64 / res - 0.5).floor() as i32;
+        let cz_sill = (0.27_f64 / res - 0.5).floor() as i32;
+        let mut raw: Vec<(SurfaceCell, f32)> = Vec::new();
+        for cx in 0..=24 {
+            for cy in 0..=16 {
+                // Blind strip along cy = 8..=10 where the robot walks beside a 1-sided sill at cy >= 12.
+                if (8..=10).contains(&cy) && (8..=16).contains(&cx) {
+                    continue;
+                }
+                if cy >= 12 {
+                    raw.push((SurfaceCell::new(cx, cy, cz_sill), 0.27_f32));
+                } else {
+                    raw.push((SurfaceCell::new(cx, cy, cz_fl), 0.00_f32));
+                }
+            }
+        }
+        raw.sort_unstable_by_key(|&(c, _)| c);
+        let occ: Vec<SurfaceCell> = raw.iter().map(|&(c, _)| c).collect();
+        let occ_z: Vec<f32> = raw.iter().map(|&(_, z)| z).collect();
+        let occ_grid = ColumnGrid::from_sorted_indexed(&occ);
+        let metric = MetricOccupied {
+            grid: &occ_grid,
+            min_z: &occ_z,
+            max_z: &occ_z,
+            floor_z: &occ_z,
+            clearance_m: 0.74,
+            step_limit_m: 0.265,
+            resolution: res as f32,
+        };
+        let cfg = SurfaceConfig {
+            clearance_cells: 8,
+            closing_passes: 2,
+            closing_radius_cells: 2.0,
+        };
+        let traj: Vec<[f64; 3]> = (4..=20)
+            .step_by(2)
+            .map(|cx| [cx as f64 * 0.10 + 0.05, 0.95, 0.38])
+            .collect();
+        let (sm, _, inf_z) = extract_surfaces_from_sorted_metric_with_traj(
+            &occ,
+            &[],
+            cfg,
+            Some(res),
+            3,
+            Some(metric),
+            &traj,
+            0.38,
+        );
+        let inf_z = inf_z.expect("metric mode must return inferred elevations");
+        let idx = sm
+            .inferred
+            .iter()
+            .position(|c| c.x == 12 && c.y == 9)
+            .expect("walked floor beside 1-sided wall sill must be injected");
+        assert!(
+            inf_z[idx].abs() < 0.08,
+            "injected floor beside 1-sided +0.27 m sill must stay near 0.00 m, got {}",
+            inf_z[idx]
+        );
+    }
 }

@@ -240,6 +240,7 @@ pub struct ProfileState {
     pub supported: bool,
     pub fresh: bool,
     pub grounded: bool,
+    pub fsm: String,
     pub requires_grounded: bool,
     pub current: String,
     pub active_mode_id: String,
@@ -257,6 +258,14 @@ impl ProfileState {
             && (self.current == target
                 || (!self.active_mode_id.is_empty() && self.active_mode_id == target))
     }
+
+    pub fn active_label(&self) -> &str {
+        if !self.active_mode_id.is_empty() {
+            &self.active_mode_id
+        } else {
+            &self.current
+        }
+    }
 }
 
 impl Default for ProfileState {
@@ -265,6 +274,7 @@ impl Default for ProfileState {
             supported: false,
             fresh: false,
             grounded: false,
+            fsm: String::new(),
             requires_grounded: false,
             current: String::new(),
             active_mode_id: String::new(),

@@ -1,4 +1,4 @@
-//! Linux POSIX shared-memory color camera frame source and external FFmpeg MKV encoder.
+//! Linux POSIX shared-memory color and depth camera frame source and external FFmpeg MKV encoder.
 //!
 //! Pure-Rust replacement for `src/native/recording/src/camera_linux.cpp` that matches
 //! `src/drivers/real/camera/native/shm_frame_ring.hpp` byte-for-byte.
@@ -17,7 +17,12 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lingtu_recording_core_rs::camera_recording::{
-    CameraFrame, CameraFrameSource, CameraSegmentEncoder, CameraStreamDescription,
+    ffmpeg_segment_args, is_color_encoding, is_depth_encoding, CameraFrame, CameraFrameSource,
+    CameraSegmentEncoder, CameraStreamDescription, DEFAULT_COLOR_CODEC, DEFAULT_COLOR_SHM,
+    DEFAULT_DEPTH_CODEC, DEFAULT_DEPTH_SHM,
+};
+pub use lingtu_recording_core_rs::camera_recording::{
+    depth_frame_layout, frame_layout, CameraFrameLayout,
 };
 use lingtu_recording_core_rs::path_util::{RecError, RecResult};
 
@@ -26,8 +31,10 @@ pub const SHM_SCHEMA_VERSION: u16 = 1;
 pub const STREAM_KIND_INFO: u16 = 1;
 pub const STREAM_KIND_COLOR: u16 = 2;
 pub const STREAM_KIND_DEPTH: u16 = 3;
-pub const DEFAULT_SHM_NAME: &str = "/lingtu_camera_color";
-pub const DEFAULT_CODEC: &str = "libx264";
+pub const DEFAULT_SHM_NAME: &str = DEFAULT_COLOR_SHM;
+pub const DEFAULT_DEPTH_SHM_NAME: &str = DEFAULT_DEPTH_SHM;
+pub const DEFAULT_CODEC: &str = DEFAULT_COLOR_CODEC;
+pub const DEFAULT_DEPTH_CODEC_NAME: &str = DEFAULT_DEPTH_CODEC;
 pub const DEFAULT_FFMPEG: &str = "ffmpeg";
 
 #[repr(C, align(64))]
@@ -91,46 +98,6 @@ const _: () = {
     assert!(offset_of!(SlotHeader, frame_id) == 80);
     assert!(offset_of!(SlotHeader, guard_end) == 248);
 };
-
-struct ColorFrameLayout {
-    pixel_format: &'static str,
-    visible_row_bytes: usize,
-    row_count: usize,
-    expected_payload_bytes: usize,
-}
-
-fn color_frame_layout(
-    encoding: &str,
-    width: u32,
-    height: u32,
-    stride: u32,
-) -> Option<ColorFrameLayout> {
-    if width == 0 || height == 0 {
-        return None;
-    }
-    let (pixel_format, visible_row_bytes, row_count) = match encoding {
-        "rgb8" => ("rgb24", (width as usize).checked_mul(3)?, height as usize),
-        "bgr8" => ("bgr24", (width as usize).checked_mul(3)?, height as usize),
-        "nv12" => {
-            if width % 2 != 0 || height % 2 != 0 {
-                return None;
-            }
-            let h = height as usize;
-            ("nv12", width as usize, h.checked_add(h / 2)?)
-        }
-        _ => return None,
-    };
-    if (stride as usize) < visible_row_bytes {
-        return None;
-    }
-    let expected_payload_bytes = (stride as usize).checked_mul(row_count)?;
-    Some(ColorFrameLayout {
-        pixel_format,
-        visible_row_bytes,
-        row_count,
-        expected_payload_bytes,
-    })
-}
 
 fn system_error(operation: &str, err: io::Error) -> RecError {
     RecError::runtime(format!("{operation} failed: {err}"))
@@ -221,6 +188,7 @@ unsafe fn atomic_store_u32(ptr: *mut u32, value: u32) {
 
 pub struct PosixShmCameraSourceOptions {
     pub name: String,
+    pub expected_stream_kind: u16,
     pub poll_interval: Duration,
     pub max_frames: u64,
     pub stop_requested: Option<Box<dyn Fn() -> bool>>,
@@ -230,6 +198,7 @@ impl Default for PosixShmCameraSourceOptions {
     fn default() -> Self {
         Self {
             name: DEFAULT_SHM_NAME.to_owned(),
+            expected_stream_kind: STREAM_KIND_COLOR,
             poll_interval: Duration::from_millis(2),
             max_frames: 0,
             stop_requested: None,
@@ -253,6 +222,13 @@ pub struct PosixShmCameraFrameSource {
 
 impl PosixShmCameraFrameSource {
     pub fn open(options: PosixShmCameraSourceOptions) -> RecResult<Self> {
+        if options.expected_stream_kind != STREAM_KIND_COLOR
+            && options.expected_stream_kind != STREAM_KIND_DEPTH
+        {
+            return Err(RecError::invalid_arg(
+                "camera SHM expected_stream_kind must be color or depth",
+            ));
+        }
         let c_name = validate_shm_name(&options.name)?;
         let fd = unsafe { libc::shm_open(c_name.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC, 0) };
         if fd < 0 {
@@ -482,7 +458,7 @@ impl PosixShmCameraFrameSource {
         }
         if snapshot.schema_version != SHM_SCHEMA_VERSION
             || snapshot.header_size != size_of::<SlotHeader>() as u16
-            || snapshot.stream_kind != STREAM_KIND_COLOR
+            || snapshot.stream_kind != self.options.expected_stream_kind
         {
             return Err(RecError::runtime(
                 "camera SHM slot schema or stream kind is invalid",
@@ -495,17 +471,31 @@ impl PosixShmCameraFrameSource {
         let encoding = std::str::from_utf8(&snapshot.encoding[..enc_len])
             .map_err(|_| RecError::runtime("camera SHM encoding field is invalid"))?
             .to_owned();
-        if encoding != "rgb8" && encoding != "bgr8" && encoding != "nv12" {
-            return Err(RecError::runtime(
-                "camera recorder accepts only rgb8, bgr8, or nv12 SHM frames",
-            ));
-        }
+        let is_depth = self.options.expected_stream_kind == STREAM_KIND_DEPTH;
+        let layout = if is_depth {
+            if !is_depth_encoding(&encoding) {
+                return Err(RecError::runtime(
+                    "depth camera recorder accepts only 16UC1 or mono16 SHM frames",
+                ));
+            }
+            depth_frame_layout(&encoding, snapshot.width, snapshot.height, snapshot.stride)
+        } else {
+            if !is_color_encoding(&encoding) {
+                return Err(RecError::runtime(
+                    "camera recorder accepts only rgb8, bgr8, or nv12 SHM frames",
+                ));
+            }
+            frame_layout(&encoding, snapshot.width, snapshot.height, snapshot.stride)
+        };
         let frame_id = fixed_string(&snapshot.frame_id, "frame_id")?;
-        let layout = color_frame_layout(&encoding, snapshot.width, snapshot.height, snapshot.stride);
         if snapshot.timestamp_ns == 0
             || layout.map_or(true, |l| l.expected_payload_bytes != payload_len)
         {
-            return Err(RecError::runtime("camera SHM color geometry is invalid"));
+            return Err(RecError::runtime(if is_depth {
+                "camera SHM depth geometry is invalid"
+            } else {
+                "camera SHM color geometry is invalid"
+            }));
         }
 
         self.last_sequence = snapshot.sequence;
@@ -1016,8 +1006,18 @@ impl FfmpegSegmentEncoder {
     }
 
     /// Checks the configured executable/codec/pixel-format/container combination
-    /// before a camera SHM ring is opened for a recording session.
+    /// for color streams before a camera SHM ring is opened.
     pub fn verify(&mut self) -> RecResult<()> {
+        self.verify_probe("bgr8", 16 * 3)
+    }
+
+    /// Checks the configured executable/codec/pixel-format/container combination
+    /// for lossless 16-bit depth streams before a depth SHM ring is opened.
+    pub fn verify_depth(&mut self) -> RecResult<()> {
+        self.verify_probe("16UC1", 16 * 2)
+    }
+
+    fn verify_probe(&mut self, encoding: &str, stride: u32) -> RecResult<()> {
         if self.child.is_some() || self.stdin.is_some() {
             return Err(RecError::logic(
                 "cannot verify an open FFmpeg camera encoder",
@@ -1028,8 +1028,8 @@ impl FfmpegSegmentEncoder {
         let probe_stream = CameraStreamDescription {
             width: 16,
             height: 16,
-            stride: 16 * 3,
-            encoding: "bgr8".to_owned(),
+            stride,
+            encoding: encoding.to_owned(),
             frame_id: String::new(),
             fx: 0.0,
             fy: 0.0,
@@ -1103,74 +1103,13 @@ impl CameraSegmentEncoder for FfmpegSegmentEncoder {
         if self.child.is_some() || self.stdin.is_some() {
             return Err(RecError::logic("FFmpeg camera segment is already open"));
         }
-        if path.as_os_str().is_empty()
-            || input_stream.width == 0
-            || input_stream.height == 0
-            || !matches!(input_stream.encoding.as_str(), "rgb8" | "bgr8" | "nv12")
-            || !input_stream.nominal_fps.is_finite()
-            || input_stream.nominal_fps <= 0.0
-        {
-            return Err(RecError::invalid_arg(
-                "FFmpeg camera stream description is invalid",
-            ));
-        }
-        if input_stream.width % 2 != 0 || input_stream.height % 2 != 0 {
-            return Err(RecError::invalid_arg(
-                "FFmpeg camera encoder uses yuv420p and requires even frame dimensions",
-            ));
-        }
-        let Some(layout) = color_frame_layout(
-            &input_stream.encoding,
-            input_stream.width,
-            input_stream.height,
-            input_stream.stride,
-        ) else {
-            return Err(RecError::invalid_arg(
-                "FFmpeg camera stream description is invalid",
-            ));
-        };
+        let args = ffmpeg_segment_args(&self.options.codec, input_stream, path)?;
         if path.exists() {
             return Err(RecError::runtime(format!(
                 "FFmpeg camera output already exists: {}",
                 path.display()
             )));
         }
-
-        let pixel_format = layout.pixel_format;
-        let video_size = format!("{}x{}", input_stream.width, input_stream.height);
-        // Rust f64 formatting is always C-locale dot-decimal invariant.
-        let fps = format!("{}", input_stream.nominal_fps);
-        let mut args: Vec<String> = vec![
-            "-hide_banner".into(),
-            "-loglevel".into(),
-            "error".into(),
-            "-nostdin".into(),
-            "-n".into(),
-            "-f".into(),
-            "rawvideo".into(),
-            "-pixel_format".into(),
-            pixel_format.into(),
-            "-video_size".into(),
-            video_size,
-            "-framerate".into(),
-            fps,
-            "-i".into(),
-            "pipe:0".into(),
-            "-an".into(),
-            "-c:v".into(),
-            self.options.codec.clone(),
-        ];
-        if self.options.codec == "libx264" {
-            args.push("-preset".into());
-            args.push("ultrafast".into());
-            args.push("-tune".into());
-            args.push("zerolatency".into());
-        }
-        args.push("-pix_fmt".into());
-        args.push("yuv420p".into());
-        args.push("-f".into());
-        args.push("matroska".into());
-        args.push(path.to_string_lossy().into_owned());
 
         let mut cmd = Command::new(&self.options.executable);
         cmd.args(&args)
@@ -1208,7 +1147,7 @@ impl CameraSegmentEncoder for FfmpegSegmentEncoder {
         let Some(stream) = self.stream.as_ref() else {
             return Err(RecError::logic("FFmpeg camera segment is not open"));
         };
-        let layout = color_frame_layout(&frame.encoding, frame.width, frame.height, frame.stride);
+        let layout = frame_layout(&frame.encoding, frame.width, frame.height, frame.stride);
         if frame.width != stream.width
             || frame.height != stream.height
             || frame.stride != stream.stride

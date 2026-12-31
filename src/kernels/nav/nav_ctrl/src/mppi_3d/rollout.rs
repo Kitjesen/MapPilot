@@ -11,15 +11,18 @@ use super::*;
 const DT: f64 = HORIZON_DT_S;
 const UNOBS_SAFE_V: f64 = 0.24;
 const UNSEEN_EXTRA_COST_PER_M: f64 = 8.5;
+const UNSEEN_BYPASS_COST_PER_M: f64 = 4.0;
 const UNSEEN_STAIR_COST_PER_M: f64 = 2.0;
 const STEP_EXTRA_COST_PER_M: f64 = 4.0;
 const STEP_STAIR_COST_PER_M: f64 = 2.0;
 const STEP_SAFE_V: f64 = 0.38;
 
 #[inline(always)]
-fn unobs_step_parts(step_xy: f64, speed: f64, on_slope: bool) -> (f64, f64) {
+fn unobs_step_parts(step_xy: f64, speed: f64, on_slope: bool, bypass_active: bool) -> (f64, f64) {
     let per_m = if on_slope {
         UNSEEN_STAIR_COST_PER_M
+    } else if bypass_active {
+        UNSEEN_BYPASS_COST_PER_M
     } else {
         UNSEEN_EXTRA_COST_PER_M
     };
@@ -977,7 +980,7 @@ impl Mppi3dController {
                     let tan_c = (sp_c / (1.0 - sp_c * sp_c).sqrt()).clamp(-0.85, 0.85);
                     z += (step_fwd * tan_c).clamp(-0.12, 0.12);
                 }
-                ctx.start_pos[2]
+                ctx.start_pos[2] + ctx.step_z_bias
             } else {
                 let z_decay = (1.0 - (s_cur - ctx.start_s).abs() * (1.0 / 1.2)).clamp(0.0, 1.0);
                 let z_ref_target = z_ref + ctx.z_ref_offset * z_decay;
@@ -1164,7 +1167,8 @@ impl Mppi3dController {
             let tilted_terrain =
                 step_on_slope || ctx.start_roll_abs >= 0.18 || ctx.start_pitch_sin.abs() >= 0.14;
             if step_unobs {
-                let (dist_c, spd_c) = unobs_step_parts(step_xy, speed, tilted_terrain);
+                let (dist_c, spd_c) =
+                    unobs_step_parts(step_xy, speed, tilted_terrain, ctx.bypass_active);
                 cost += dist_c;
                 if tilted_terrain {
                     cost += spd_c;
@@ -1183,11 +1187,11 @@ impl Mppi3dController {
                         cy,
                         sy,
                         sp,
-                        z_ref_step + ctx.step_z_bias,
+                        z_ref_step,
                     ) {
                         cost += soft_step_cost(step_xy, speed, false);
                     }
-                } else if (sp.base_z - (z_ref_step + ctx.step_z_bias)).abs() >= 0.12
+                } else if (sp.base_z - z_ref_step).abs() >= 0.12
                     || (sp.roll.abs() >= 0.18 && (sp.roll.abs() - ctx.start_roll_abs).abs() >= 0.12)
                 {
                     cost += soft_step_cost(step_xy, speed, true);
@@ -1205,8 +1209,8 @@ impl Mppi3dController {
         let regrounded_floor = has_full_body
             && !ctx.on_slope
             && gap_dist_m == 0.0
-            && supported_ahead >= 4
-            && (last_supported || supported_ahead >= 6);
+            && ((supported_ahead >= 4 && (last_supported || supported_ahead >= 6))
+                || (ctx.bypass_active && supported_ahead >= 1));
         if unobs_spd_pen > 0.0 && !regrounded_floor {
             cost += unobs_spd_pen;
         }
@@ -1214,9 +1218,10 @@ impl Mppi3dController {
         if ctx.soft_dyn && max_relaxed_pen > 0.0 {
             cost += 1400.0 * max_relaxed_pen * max_relaxed_pen;
         }
-        // Penalize ending on unobserved ground equally for stationary and moving rollouts so
-        // `[0, 0, 0]` inside the Mid-360 blind cone never gets a free discount over stepping out.
-        if has_full_body && !last_supported && !ctx.on_slope {
+        // Penalize staying inside a blind cone when starting unobserved so `[0, 0, 0]` never gets
+        // a free discount over stepping out, without creating a discontinuous barrier when
+        // creeping from observed ground onto an unobserved sparse landing.
+        if has_full_body && !ctx.start_supported && !last_supported && !ctx.on_slope {
             cost += 2.0;
         }
 

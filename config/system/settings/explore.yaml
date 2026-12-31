@@ -11,7 +11,7 @@ topics:
 
 parameters:
   # Outdoor-ready segment distance matching Mid-360 range and local_route_radius_m (25 m),
-  # keeping multi-floor stairs (risk ~64-68) executable while >=35 deg stays blocked.
+  # keeping real 36-38 deg stairs executable while >=45 deg cliffs/walls stay blocked.
   segment.max_distance_m: 25.0
   segment.max_waypoints: 128
   # Separate stop/resume thresholds provide hysteresis for the risk score.
