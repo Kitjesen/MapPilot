@@ -25,6 +25,11 @@ def _read(rel_path: str) -> str:
     return (ROOT / rel_path).read_text(encoding="utf-8-sig")
 
 
+def _read_dir_rs(rel_dir: str) -> str:
+    base = ROOT / rel_dir
+    return "\n".join(p.read_text(encoding="utf-8-sig") for p in sorted(base.glob("*.rs")))
+
+
 
 def test_traversability_service_uses_product_session_body_to_lidar_translation() -> None:
     text = _read("scripts/deploy/thunder/lt-terrain.service")
@@ -511,7 +516,7 @@ def test_thunder_traversability_dds_service_runs_cpp_runtime() -> None:
     assert "LINGTU_TRAVERSABILITY_TERRAIN_SOFT_HEIGHT_M=0.14" in text
     assert "LINGTU_TRAVERSABILITY_TERRAIN_HARD_HEIGHT_M=0.25" in text
     assert "LINGTU_TRAVERSABILITY_TERRAIN_SOFT_SLOPE_DEG=20" in text
-    assert "LINGTU_TRAVERSABILITY_TERRAIN_HARD_SLOPE_DEG=35" in text
+    assert "LINGTU_TRAVERSABILITY_TERRAIN_HARD_SLOPE_DEG=45" in text
     assert '--terrain-soft-height-m "$${LINGTU_TRAVERSABILITY_TERRAIN_SOFT_HEIGHT_M}"' in text
     assert '--terrain-hard-height-m "$${LINGTU_TRAVERSABILITY_TERRAIN_HARD_HEIGHT_M}"' in text
     assert '--terrain-soft-slope-deg "$${LINGTU_TRAVERSABILITY_TERRAIN_SOFT_SLOPE_DEG}"' in text
@@ -595,7 +600,7 @@ def test_thunder_traversability_dds_service_runs_cpp_runtime() -> None:
     assert "terrain_soft_height_m: 0.14," in source
     assert "terrain_hard_height_m: 0.25," in source
     assert "terrain_soft_slope_deg: 20.0," in source
-    assert "terrain_hard_slope_deg: 35.0," in source
+    assert '.unwrap_or(45.0),' in source
     assert "re.clear();" in source
     assert 'topic: "/nav/map_clearing",\n    wire_key: "rt/nav/map_clearing"' in topics
     assert 'topic: "/nav/cloud_clearing",\n    wire_key: "rt/nav/cloud_clearing"' in topics
@@ -764,8 +769,8 @@ def test_thunder_camera_dds_service_is_optional_and_fails_without_native_publish
 def test_thunder_nav_dds_service_enables_bounded_local_planner_diagnostics() -> None:
     text = _read("scripts/deploy/thunder/lt-nav.service")
     config = _read("src/kernels/nav/nav_rt/src/navd.rs")
-    navd_scene = _read("src/kernels/nav/nav_rt/src/navd/scene.rs")
-    navd_bin = _read("src/kernels/nav/nav_rt/src/bin/navd.rs")
+    navd_scene = _read_dir_rs("src/kernels/nav/nav_rt/src/navd/scene")
+    navd_status = _read("src/kernels/nav/nav_rt/src/bin/navd/status.rs")
 
     assert "LINGTU_INSPECTION_DIR=/var/lib/lingtu/inspection" in text
     assert "Environment=LINGTU_NAV_STATUS_S=" not in text
@@ -775,7 +780,7 @@ def test_thunder_nav_dds_service_enables_bounded_local_planner_diagnostics() -> 
     assert 'env_f64("LINGTU_NAV_STATUS_S")' in config
     assert '"--local-map-debug-points"' in config
     assert "worker_scene.sample_debug_obstacle_points(" in navd_scene
-    assert "self.scene.debug_obstacle_points()" in navd_bin
+    assert "self.scene.debug_obstacle_points()" in navd_status
 
 
 def test_nav_session_rejects_a_removed_path_library() -> None:
@@ -891,7 +896,7 @@ def test_thunder_nav_dds_service_diagnoses_missing_endpoint_binary() -> None:
     text = _read("scripts/deploy/thunder/lt-nav.service")
     runner = _read("scripts/deploy/thunder/run_nav_dds.sh")
     config_source = _read("src/kernels/nav/nav_rt/src/navd.rs")
-    status = _read("src/kernels/nav/nav_rt/src/bin/navd.rs")
+    status = _read("src/kernels/nav/nav_rt/src/bin/navd.rs") + "\n" + _read("src/kernels/nav/nav_rt/src/bin/navd/status.rs")
 
     assert "Description=LingTu native navigation DDS endpoint" in text
     assert "Wants=network-online.target lt-terrain.service" not in text
@@ -961,7 +966,7 @@ def test_thunder_nav_dds_service_diagnoses_missing_endpoint_binary() -> None:
 
 
 def test_native_endpoint_accepts_only_typed_command_and_operator_motion_inputs() -> None:
-    navd_bin = _read("src/kernels/nav/nav_rt/src/bin/navd.rs")
+    navd_bin = _read("src/kernels/nav/nav_rt/src/bin/navd.rs") + "\n" + _read_dir_rs("src/kernels/nav/nav_rt/src/bin/navd")
     navd_lib = _read("src/kernels/nav/nav_rt/src/navd.rs")
     runner = _read("scripts/deploy/thunder/run_nav_dds.sh")
 
@@ -990,11 +995,12 @@ def test_native_endpoint_accepts_only_typed_command_and_operator_motion_inputs()
 
 
 def test_nav_endpoint_uses_relative_height_when_cloud_has_no_height_field() -> None:
-    navd_bin = _read("src/kernels/nav/nav_rt/src/bin/navd.rs")
-    navd_scene = _read("src/kernels/nav/nav_rt/src/navd/scene.rs")
+    navd_bin = _read("src/kernels/nav/nav_rt/src/bin/navd/loop_run.rs") + "\n" + _read("src/kernels/nav/nav_rt/src/bin/navd/status.rs")
+    navd_scene = _read("src/kernels/nav/nav_rt/src/navd/scene/mod.rs")
 
     assert "let ground_z = (sensor_origin[2] - self.sensor_offset_z_m) as f32;" in navd_scene
-    assert "(wz - ground_z).max(0.0)" in navd_scene
+    assert "compute_local_point_heights(&mut self.scratch_xyzh, ground_z);" in navd_scene
+    assert "(wz - local_floor).max(0.0)" in navd_scene
     assert "topics::MAP_CLEARING.wire_key" in navd_bin
     assert "topics::CLOUD_CLEARING.wire_key" in navd_bin
     assert "rt.scene.clear();" in navd_bin
@@ -1193,7 +1199,7 @@ def test_typed_navigation_client_uses_application_ack_as_authority() -> None:
 
 
 def test_native_nav_endpoint_uses_shared_dds_qos_catalog() -> None:
-    navd_bin = _read("src/kernels/nav/nav_rt/src/bin/navd.rs")
+    navd_bin = _read("src/kernels/nav/nav_rt/src/bin/navd.rs") + "\n" + _read("src/kernels/nav/nav_rt/src/bin/navd/loop_run.rs")
     cargo = _read("src/kernels/nav/nav_rt/Cargo.toml")
 
     assert "use lingtu_zenoh_bus::{BusSession, QosProfile};" in navd_bin
@@ -1275,7 +1281,7 @@ def test_robot_ops_is_a_thin_product_control_adapter() -> None:
 
 def test_native_endpoint_uses_and_reports_compiled_product_motion_parameters() -> None:
     config = _read("src/kernels/nav/nav_rt/src/navd.rs")
-    status = _read("src/kernels/nav/nav_rt/src/bin/navd.rs")
+    status = _read("src/kernels/nav/nav_rt/src/bin/navd/status.rs")
 
     for key in (
         "LINGTU_NAV_GOAL_REACHED_M",

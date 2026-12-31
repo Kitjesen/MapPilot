@@ -977,7 +977,7 @@ impl Mppi3dController {
                     let tan_c = (sp_c / (1.0 - sp_c * sp_c).sqrt()).clamp(-0.85, 0.85);
                     z += (step_fwd * tan_c).clamp(-0.12, 0.12);
                 }
-                ctx.start_pos[2]
+                ctx.start_pos[2] + ctx.step_z_bias
             } else {
                 let z_decay = (1.0 - (s_cur - ctx.start_s).abs() * (1.0 / 1.2)).clamp(0.0, 1.0);
                 let z_ref_target = z_ref + ctx.z_ref_offset * z_decay;
@@ -1183,11 +1183,11 @@ impl Mppi3dController {
                         cy,
                         sy,
                         sp,
-                        z_ref_step + ctx.step_z_bias,
+                        z_ref_step,
                     ) {
                         cost += soft_step_cost(step_xy, speed, false);
                     }
-                } else if (sp.base_z - (z_ref_step + ctx.step_z_bias)).abs() >= 0.12
+                } else if (sp.base_z - z_ref_step).abs() >= 0.12
                     || (sp.roll.abs() >= 0.18 && (sp.roll.abs() - ctx.start_roll_abs).abs() >= 0.12)
                 {
                     cost += soft_step_cost(step_xy, speed, true);
@@ -1214,9 +1214,10 @@ impl Mppi3dController {
         if ctx.soft_dyn && max_relaxed_pen > 0.0 {
             cost += 1400.0 * max_relaxed_pen * max_relaxed_pen;
         }
-        // Penalize ending on unobserved ground equally for stationary and moving rollouts so
-        // `[0, 0, 0]` inside the Mid-360 blind cone never gets a free discount over stepping out.
-        if has_full_body && !last_supported && !ctx.on_slope {
+        // Penalize staying inside a blind cone when starting unobserved so `[0, 0, 0]` never gets
+        // a free discount over stepping out, without creating a discontinuous barrier when
+        // creeping from observed ground onto an unobserved sparse landing.
+        if has_full_body && !ctx.start_supported && !last_supported && !ctx.on_slope {
             cost += 2.0;
         }
 

@@ -457,17 +457,6 @@ impl<V: Clone> ShardedVoxelMap<V> {
         self.shards.iter().map(|s| s.map.entries.len()).sum()
     }
 
-    #[cfg(test)]
-    #[inline]
-    pub(super) fn size(&self) -> usize {
-        self.packed_len() + self.overflow.len()
-    }
-
-    #[cfg(test)]
-    pub(super) fn slots_len(&self) -> usize {
-        self.shards.iter().map(|s| s.map.slots.len()).sum()
-    }
-
     #[inline(always)]
     pub(super) fn find_packed(&self, packed: u64) -> Option<&V> {
         self.shards[shard_for_packed(packed)].map.find_packed(packed)
@@ -542,12 +531,6 @@ impl FlatVoxelSet {
                 self.gen = 1;
             }
         }
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(super) fn size(&self) -> usize {
-        self.keys.len() + self.overflow.len()
     }
 
     #[inline]
@@ -735,16 +718,6 @@ impl FreeVoxelMap {
         self.overflow_bbox = EMPTY_OV_BBOX;
     }
 
-    #[cfg(test)]
-    pub(super) fn overflow_len(&self) -> usize {
-        self.overflow.len()
-    }
-
-    #[cfg(test)]
-    pub(super) fn oldest_alive_id(&self) -> usize {
-        self.oldest_alive
-    }
-
     #[inline]
     fn advance_oldest_alive(&mut self) {
         let len = self.stamp_alive.len();
@@ -758,12 +731,6 @@ impl FreeVoxelMap {
         if self.next_compact_at == usize::MAX {
             self.next_compact_at = u16::MAX as usize;
         }
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(super) fn size(&self) -> usize {
-        self.ring_live_size + self.overflow.len()
     }
 
     #[inline(always)]

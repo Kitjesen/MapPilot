@@ -170,11 +170,6 @@ impl GoalChecker {
         self.terminal_aligning
     }
 
-    #[inline]
-    pub fn turn_dir(&self) -> i8 {
-        0
-    }
-
     /// Stateful XY/Z arrival check + immediate-step 3D turn clearance (no 90 deg sweep veto).
     #[allow(clippy::too_many_arguments)]
     pub fn check(

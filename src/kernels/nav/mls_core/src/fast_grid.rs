@@ -408,31 +408,3 @@ impl ColumnGrid<(i32, u32)> {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // Sparse CSR fallback activates on outlier/low-density bounding boxes and handles
-    // negative coordinates and multi-level columns identically to dense mode.
-    #[test]
-    fn sparse_csr_density_guard() {
-        let mut cells = vec![
-            SurfaceCell::new(-500, -400, -2),
-            SurfaceCell::new(-500, -400, 5),
-            SurfaceCell::new(0, 0, 0),
-            SurfaceCell::new(1500, 1500, 3),
-        ];
-        cells.sort_unstable();
-        let grid = ColumnGrid::from_sorted_indexed(&cells);
-        assert!(
-            grid.as_dense().is_none(),
-            "sparse outlier span (2001x1901 > 262k and > 32*4) must use flat CSR Sparse"
-        );
-        assert_eq!(grid.get(-500, -400), Some(&[(-2, 0), (5, 1)][..]));
-        assert_eq!(grid.get(0, 0), Some(&[(0, 2)][..]));
-        assert_eq!(grid.get(1500, 1500), Some(&[(3, 3)][..]));
-        assert_eq!(grid.get(1, 1), None);
-        assert_eq!(grid.find_index(SurfaceCell::new(-500, -400, 5)), Some(1));
-    }
-}

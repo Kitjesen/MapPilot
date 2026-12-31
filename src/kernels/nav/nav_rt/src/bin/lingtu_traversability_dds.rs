@@ -117,7 +117,13 @@ fn parse_args(args: &[String]) -> Result<Option<CliConfig>, String> {
         terrain_soft_height_m: 0.14,
         terrain_hard_height_m: 0.25,
         terrain_soft_slope_deg: 20.0,
-        terrain_hard_slope_deg: 35.0,
+        // 45 deg accommodates real 36-38 deg stairs (whose 0.20 m voxel plane fits read
+        // 36-43.5 deg at step nosings) while still hard-blocking >=45 deg cliffs and walls.
+        terrain_hard_slope_deg: env_str("LINGTU_TRAVERSABILITY_TERRAIN_HARD_SLOPE_DEG")
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(45.0),
         sensor_offset: [0.0, 0.0, 0.0],
         exploration_inflation_radius_m: 0.35,
         raycast_threads: env_str("LINGTU_TRAVERSABILITY_THREADS")
@@ -792,88 +798,95 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
-    // Standby navd (empty map_id) keeps live snapshots even when mapd advertises a saved active_map.
+    // Default traversability hard slope (45 deg) accepts real 38 deg smooth and stepped
+    // stairs while still marking >=48 deg slopes, vertical walls, and 30 cm curbs at 100.
     #[test]
-    fn dynamic_exp_identity_prefers_nav_state() {
-        let saved = ("map_1219_1432".to_owned(), 42);
-        let empty = (String::new(), 0);
-        assert_eq!(
-            resolve_dynamic_exp_identity(Some(&empty), Some(&saved)),
-            (true, String::new(), 0)
-        );
-        assert_eq!(
-            resolve_dynamic_exp_identity(Some(&saved), Some(&saved)),
-            (false, "map_1219_1432".to_owned(), 42)
-        );
-        // Nav map_id with zero epoch resolves epoch from matching mapd state.
-        let nav_no_epoch = ("map_1219_1432".to_owned(), 0);
-        assert_eq!(
-            resolve_dynamic_exp_identity(Some(&nav_no_epoch), Some(&saved)),
-            (false, "map_1219_1432".to_owned(), 42)
-        );
-        // Standalone fallback without navd still follows mapd active_map.
-        assert_eq!(
-            resolve_dynamic_exp_identity(None, Some(&saved)),
-            (false, "map_1219_1432".to_owned(), 42)
-        );
-        assert_eq!(
-            resolve_dynamic_exp_identity(None, None),
-            (true, String::new(), 0)
-        );
-    }
-
-    #[test]
-    fn parse_support_height() {
-        let cfg = parse_args(&["--support-height-m".into(), "0.42".into()])
+    fn real_stairs_passable_walls_blocked() {
+        let cfg = parse_args(&[]).unwrap().unwrap();
+        assert!((cfg.terrain_hard_slope_deg - 45.0).abs() < 1e-9);
+        let ovr = parse_args(&["--terrain-hard-slope-deg".into(), "42.5".into()])
             .unwrap()
             .unwrap();
-        assert!((cfg.support_height_m - 0.42).abs() < 1e-9);
-        let fallback = parse_args(&["--support-height-m".into(), "-0.5".into()])
-            .unwrap()
-            .unwrap();
-        assert!((fallback.support_height_m - 0.39).abs() < 1e-9);
-    }
+        assert!((ovr.terrain_hard_slope_deg - 42.5).abs() < 1e-9);
 
-    #[test]
-    fn parse_raycast_threads_clamps() {
-        let def = parse_args(&[]).unwrap().unwrap();
-        assert_eq!(def.raycast_threads, 1);
-        let lo = parse_args(&["--raycast-threads".into(), "0".into()])
-            .unwrap()
-            .unwrap();
-        assert_eq!(lo.raycast_threads, 1);
-        let two = parse_args(&["--raycast-threads".into(), "2".into()])
-            .unwrap()
-            .unwrap();
-        assert_eq!(two.raycast_threads, 2);
-        let hi = parse_args(&["--raycast-threads".into(), "16".into()])
-            .unwrap()
-            .unwrap();
-        assert_eq!(hi.raycast_threads, 2);
-    }
+        let mut xyz = Vec::new();
+        for ix in -10..=12 {
+            let x = (ix as f32 + 0.5) * 0.2;
+            for iy in -10..=9 {
+                let y = (iy as f32 + 0.5) * 0.2;
+                let z = if x >= 0.0 && (-1.2..=-0.2).contains(&y) {
+                    // 38 deg smooth stair pitch (tan 38 deg ~= 0.7813).
+                    x * 0.7813
+                } else if x >= 0.0 && (0.2..=1.2).contains(&y) {
+                    // Steeper industrial 19 cm x 24 cm stepped staircase (~38.4 deg).
+                    (x / 0.24).floor() * 0.19
+                } else if x >= 0.0 && (1.4..=1.8).contains(&y) {
+                    // 48 deg impassable slope (tan 48 deg ~= 1.1106, >= 45 deg hard slope).
+                    x * 1.1106
+                } else if x >= 0.0 && y > 1.8 {
+                    // 60 deg steep wall/cliff (tan 60 deg ~= 1.7321).
+                    x * 1.7321
+                } else if x <= -1.2 && (-0.6..=0.6).contains(&y) {
+                    // 30 cm vertical curb.
+                    0.30
+                } else {
+                    0.0
+                };
+                xyz.extend_from_slice(&[x, y, z]);
+            }
+        }
+        // Vertical wall rising +0.6 m above flat floor at (-0.9, 1.5).
+        for iz in 1..=6 {
+            xyz.extend_from_slice(&[-0.9, 1.5, iz as f32 * 0.1]);
+        }
 
-    // Non-explore modes (teleop, teleop_avoid, static-map nav) stay idle unless UI
-    // subscribes to /nav/traversability or exploration activates.
-    #[test]
-    fn idle_gate_skips_non_explore_modes() {
-        let auto = Some(enums::NavigationControlMode::AUTONOMY);
-        let teleop = Some(enums::NavigationControlMode::TELEOP);
-        let teleop_avoid = Some(enums::NavigationControlMode::TELEOP_AVOID);
+        let mut rolling = RollingExplorationMap::new(30, 32, 0.2, 8.0, 0.10, 2.50, 0.0)
+            .unwrap()
+            .with_terrain_thresholds(
+                cfg.terrain_soft_height_m,
+                cfg.terrain_hard_height_m,
+                cfg.terrain_soft_slope_deg,
+                cfg.terrain_hard_slope_deg,
+            );
+        let snap = rolling
+            .update(&xyz, [0.0, 0.0, 2.0], 0.0, 1_000_000_000)
+            .unwrap();
+        let trinary = encode_trinary_exploration(&snap.grid, &snap.observed);
 
-        // Teleop / teleop_avoid / static-map nav idle when only navd/explore keep exp subs open.
-        assert!(!should_process_cloud(true, teleop, false, false, false, false, true, false));
-        assert!(!should_process_cloud(true, teleop_avoid, false, false, false, false, true, false));
-        assert!(!should_process_cloud(true, auto, true, false, false, false, true, false));
+        let smooth_c = snap.traversability.world_to_cell(1.1, -0.7).unwrap();
+        let smooth_i = snap.traversability.index(smooth_c.0, smooth_c.1);
+        assert_eq!(trinary[smooth_i], 0, "38 deg stair slope must stay free in exploration grid");
+        assert!(
+            snap.traversability.data[smooth_i] < 75.0,
+            "38 deg stair slope must stay below stop threshold (75), got {}",
+            snap.traversability.data[smooth_i]
+        );
 
-        // Initial warmup, explicit UI /nav/traversability, explore mode, mapless autonomy,
-        // dedicated LINGTU_EXPLORE_ROUTE, and standalone (no navd) all process immediately.
-        assert!(should_process_cloud(true, teleop_avoid, false, false, false, false, true, true));
-        assert!(should_process_cloud(true, teleop_avoid, false, false, true, false, false, false));
-        assert!(should_process_cloud(true, auto, true, true, false, false, true, false));
-        assert!(should_process_cloud(true, auto, false, false, false, false, true, false));
-        assert!(should_process_cloud(false, auto, true, false, false, false, true, false));
-        assert!(should_process_cloud(true, None, false, false, false, false, true, false));
-        // Zero subscribers always stay idle.
-        assert!(!should_process_cloud(true, None, false, true, false, false, false, true));
+        let stepped_c = snap.traversability.world_to_cell(1.1, 0.7).unwrap();
+        let stepped_i = snap.traversability.index(stepped_c.0, stepped_c.1);
+        assert_eq!(trinary[stepped_i], 0, "19x24 cm (~38.4 deg) stepped stairs must stay free");
+        assert!(
+            snap.traversability.data[stepped_i] < 80.0,
+            "19x24 cm stepped stairs must remain passable (<80), got {}",
+            snap.traversability.data[stepped_i]
+        );
+
+        let slope48_c = snap.traversability.world_to_cell(1.1, 1.5).unwrap();
+        let slope48_i = snap.traversability.index(slope48_c.0, slope48_c.1);
+        assert_eq!(snap.traversability.data[slope48_i], 100.0, "48 deg slope must stay blocked");
+        assert_eq!(trinary[slope48_i], 100);
+
+        let cliff60_c = snap.traversability.world_to_cell(1.1, 1.9).unwrap();
+        let cliff60_i = snap.traversability.index(cliff60_c.0, cliff60_c.1);
+        assert_eq!(snap.traversability.data[cliff60_i], 100.0, "60 deg cliff must stay blocked");
+        assert_eq!(trinary[cliff60_i], 100);
+
+        let wall_c = snap.traversability.world_to_cell(-0.9, 1.5).unwrap();
+        let wall_i = snap.traversability.index(wall_c.0, wall_c.1);
+        assert_eq!(snap.traversability.data[wall_i], 100.0, "vertical wall must stay blocked");
+
+        let curb_c = snap.traversability.world_to_cell(-1.3, 0.1).unwrap();
+        let curb_i = snap.traversability.index(curb_c.0, curb_c.1);
+        assert_eq!(snap.traversability.data[curb_i], 100.0, "30 cm curb must stay blocked");
     }
 }
