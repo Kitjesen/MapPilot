@@ -15,6 +15,7 @@ and which capabilities still need qualification. The shared delivery workflow is
 | Understand product scope, user workflow, and delivery limits | [Product](product.md) |
 | Install and make a first run | [Getting started](getting-started.md) |
 | Map, save/reload, navigate, take over, and stop | [Operations](operations.md) |
+| Map acquisition, save audit, Agent repair, and planning pipeline | [Map pipeline](map-pipeline.md) |
 | Offline Go2 mapping handoff | [Go2 offline mapping](operations/go2-offline-mapping.md) |
 | Decide whether the workflow has passed | [Testing](testing.md) |
 | Run MuJoCo or inspect simulation evidence | [Simulation](simulation.md) |

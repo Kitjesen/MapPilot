@@ -18,6 +18,7 @@ use lingtu_map_core_rs::glass_barriers::{
     read_glass_barriers_file, serialize_glass_barriers_json_with_frame, GlassBarrierKind,
     GlassBarrierRecord, GLASS_BARRIERS_FILENAME, GLASS_BARRIERS_SCHEMA,
 };
+use lingtu_map_core_rs::map_audit::{SceneType, MAP_AUDIT_FILENAME};
 use lingtu_map_core_rs::no_go::{
     parse_no_go_regions_json_for_frame, serialize_no_go_regions_json_with_frame,
     validate_no_go_polygon, validate_no_go_region, NoGoRegion,
@@ -227,6 +228,17 @@ fn capabilities_list(record: &MapRecord) -> Vec<String> {
     caps.into_iter().collect()
 }
 
+fn read_map_audit_value(dir: &Path) -> Option<Value> {
+    let path = dir.join(MAP_AUDIT_FILENAME);
+    let meta = fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > 1024 * 1024 {
+        return None;
+    }
+    let text = fs::read_to_string(&path).ok()?;
+    let val: Value = serde_json::from_str(&text).ok()?;
+    val.is_object().then_some(val)
+}
+
 fn health_value(record: &MapRecord, activation_ready: bool) -> Value {
     let has_planning = !record.artifacts.is_empty();
     let blockers: Vec<&str> = if has_planning {
@@ -234,13 +246,26 @@ fn health_value(record: &MapRecord, activation_ready: bool) -> Value {
     } else {
         vec!["no_runtime_planning_artifact"]
     };
-    json!({
+    let mut out = json!({
         "schema_version": "map.health.v3",
         "state": "unknown",
         "runtime_health_state": "unknown",
         "activation_ready": activation_ready,
         "blockers": blockers,
-    })
+    });
+    if let Some(audit) = read_map_audit_value(&record.content_dir) {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert(
+                "audit_status".to_owned(),
+                audit.get("status").cloned().unwrap_or(Value::Null),
+            );
+            obj.insert(
+                "audit_label".to_owned(),
+                audit.get("label").cloned().unwrap_or(Value::Null),
+            );
+        }
+    }
+    out
 }
 
 fn record_value(record: &MapRecord, activation_ready: bool) -> Value {
@@ -560,6 +585,8 @@ impl MapsService {
             } else {
                 0.0
             };
+            let audit = read_map_audit_value(dir);
+            let health = health_value(&record, activation.ok);
             maps.push(json!({
                 "name": id,
                 "has_pcd": has_pcd,
@@ -573,6 +600,8 @@ impl MapsService {
                 "is_active": record.state == MapState::Active,
                 "size_mb": size_mb,
                 "patch_count": patch_count,
+                "audit": audit.unwrap_or(Value::Null),
+                "health": health,
                 "record": record_value(&record, activation.ok),
                 "state": record.state.as_str(),
             }));
@@ -702,6 +731,8 @@ impl MapsService {
             }
         };
         let ready = self.store.check_map_activation_unlocked(&active, false).ok;
+        let audit = read_map_audit_value(dir);
+        let health = health_value(&record, ready);
         json!({
             "action": "get_active",
             "success": true,
@@ -715,6 +746,8 @@ impl MapsService {
                 "traversability": existing_path("traversability.npz"),
                 "metadata": existing_path("metadata.json"),
             },
+            "audit": audit.unwrap_or(Value::Null),
+            "health": health,
             "record": record_value(&record, ready),
         })
         .to_string()
@@ -2900,7 +2933,29 @@ fn dispatch_query_inner(
         "save_map" => {
             let sc = save_coord.as_mut().ok_or_else(no_sc)?;
             let (request_id, map_id) = (need_str("request_id")?, need_str("map_id")?);
-            Ok(sc.with_mut(|c| c.save_map_json(request_id, map_id, req_bool_or(obj, "auto_process", true))))
+            let scene_type = match obj.get("scene_type") {
+                None | Some(Value::Null) => SceneType::Indoor,
+                Some(Value::String(raw)) => SceneType::parse(raw).ok_or_else(|| {
+                    (
+                        "invalid_scene_type".into(),
+                        "scene_type must be 'indoor' or 'outdoor'".into(),
+                    )
+                })?,
+                Some(_) => {
+                    return Err((
+                        "invalid_scene_type".into(),
+                        "scene_type must be 'indoor' or 'outdoor'".into(),
+                    ))
+                }
+            };
+            Ok(sc.with_mut(|c| {
+                c.save_map_json_with_scene(
+                    request_id,
+                    map_id,
+                    req_bool_or(obj, "auto_process", true),
+                    scene_type,
+                )
+            }))
         }
         "process_save_map" => {
             let sc = save_coord.as_mut().ok_or_else(no_sc)?;
@@ -4522,6 +4577,112 @@ mod tests {
         .unwrap();
         assert_eq!(del["success"], true);
         assert_eq!(del["barriers"].as_array().unwrap().len(), 0);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn map_audit_surfaces_in_list_active_and_health() {
+        let tmp = temp_dir("audit_rpc");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let svc = MapsService::new(store.clone());
+
+        for name in ["audited_map", "legacy_map"] {
+            let dir = store.root_dir().join(name);
+            fs::create_dir_all(&dir).unwrap();
+            write_binary_xyz_pcd_file(
+                &dir.join("map.pcd"),
+                &[
+                    LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 },
+                    LtMapPointXyz { x: 1.0, y: 0.0, z: 0.0 },
+                ],
+            )
+            .unwrap();
+            fs::write(dir.join(".content_epoch"), "1\n").unwrap();
+            fs::write(dir.join("metadata.json"), r#"{"frame_id":"map"}"#).unwrap();
+        }
+        fs::write(
+            store.root_dir().join("audited_map").join(MAP_AUDIT_FILENAME),
+            r#"{"schema_version":"lingtu.map.audit.v1","status":"pass","label":"建图合格","issues":[],"repaired":false,"rolled_back":false,"point_count":2,"walkable_cells":2,"stair_cells":0,"detached_ghost_clusters":0,"detached_ghost_pts":0,"corridor_conflict_pts":0,"removed_ghost_pts":0,"sparse_hole_count":0,"struct_retention":1,"walkable_retention":1,"stair_retention":1,"elapsed_ms":3}"#,
+        )
+        .unwrap();
+        fs::write(store.root_dir().join("active_map.txt"), "audited_map\n").unwrap();
+
+        let listed: Value = serde_json::from_str(&svc.list_maps_json()).unwrap();
+        let maps = listed["maps"].as_array().unwrap();
+        let audited = maps.iter().find(|m| m["name"] == "audited_map").unwrap();
+        assert_eq!(audited["audit"]["status"], "pass");
+        assert_eq!(audited["audit"]["label"], "建图合格");
+        assert_eq!(audited["health"]["audit_status"], "pass");
+        assert_eq!(audited["health"]["audit_label"], "建图合格");
+        assert_eq!(audited["record"]["health"]["audit_label"], "建图合格");
+
+        let legacy = maps.iter().find(|m| m["name"] == "legacy_map").unwrap();
+        assert!(legacy["audit"].is_null());
+        assert!(legacy["health"].get("audit_status").is_none());
+
+        let active: Value = serde_json::from_str(&svc.get_active_map_json()).unwrap();
+        assert_eq!(active["audit"]["status"], "pass");
+        assert_eq!(active["health"]["audit_label"], "建图合格");
+
+        let health: Value = serde_json::from_str(&svc.get_health_json("audited_map")).unwrap();
+        assert_eq!(health["health"]["audit_status"], "pass");
+        assert_eq!(health["health"]["audit_label"], "建图合格");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // SaveMap RPC validates scene_type ("indoor" | "outdoor") and defaults omitted values to "indoor".
+    #[test]
+    fn save_map_rpc_scene_type_validation() {
+        use crate::save_coord::SaveCoordinatorConfig;
+
+        let tmp = temp_dir("save_scene_rpc");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let svc = MapsService::new(store.clone());
+        let mut sc = SaveCoordinator::new(store, SaveCoordinatorConfig::default());
+
+        let def_resp: Value = serde_json::from_str(&dispatch_query_json(
+            &svc,
+            Some(&mut sc),
+            &json!({"action": "save_map", "request_id": "req-def", "map_id": "m_def"}).to_string(),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(def_resp["success"], true);
+        assert_eq!(def_resp["status"]["scene_type"], "indoor");
+
+        let out_resp: Value = serde_json::from_str(&dispatch_query_json(
+            &svc,
+            Some(&mut sc),
+            &json!({
+                "action": "save_map",
+                "request_id": "req-out",
+                "map_id": "m_out",
+                "scene_type": "outdoor"
+            })
+            .to_string(),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(out_resp["success"], true);
+        assert_eq!(out_resp["status"]["scene_type"], "outdoor");
+
+        let bad_resp: Value = serde_json::from_str(&dispatch_query_json(
+            &svc,
+            Some(&mut sc),
+            &json!({
+                "action": "save_map",
+                "request_id": "req-bad",
+                "map_id": "m_bad",
+                "scene_type": "mars"
+            })
+            .to_string(),
+            None,
+        ))
+        .unwrap();
+        assert_eq!(bad_resp["success"], false);
+        assert_eq!(bad_resp["reason_code"], "invalid_scene_type");
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

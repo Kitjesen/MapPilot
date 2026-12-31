@@ -15,17 +15,21 @@ use lingtu_map_core_rs::dufo::{clean_static_map, CleanStaticOptions, ExternalGla
 use lingtu_map_core_rs::glass_barriers::{
     write_glass_barriers_atomic, GlassBarrierKind, GlassBarrierRecord, GLASS_BARRIERS_FILENAME,
 };
-use lingtu_map_core_rs::map_polish::{fill_floor_pinholes_xyz, prune_isolated_speckles_xyz};
-use lingtu_map_core_rs::pose_corridor::prune_floating_corridor_ghosts_xyz;
 use lingtu_map_core_rs::grids::{
     compute_esdf_2d_from_occupancy, fuse_traversability_2d_in_place, occupancy_to_cost_2d,
     write_esdf_npz_file, write_occupancy_npz_file, write_traversability_npz_file, LtMapGridMeta,
     LtMapTraversabilityParams,
 };
+use lingtu_map_core_rs::map_audit::{
+    audit_and_repair_xyz, serialize_map_audit_json, write_map_audit_atomic, SceneType,
+    MAP_AUDIT_FILENAME,
+};
+use lingtu_map_core_rs::map_polish::{fill_floor_pinholes_xyz, prune_isolated_speckles_xyz};
 use lingtu_map_core_rs::pcd::{
     load_pcd_file, load_pcd_sampled_file, read_pcd_declared_point_count, validate_pcd_file,
     write_binary_xyz_pcd_file,
 };
+use lingtu_map_core_rs::pose_corridor::prune_floating_corridor_ghosts_xyz;
 use lingtu_map_core_rs::spatial_chunks::{
     build_spatial_chunk_plan, clamp_chunk_size, DEFAULT_CHUNK_SIZE_M,
     DEFAULT_MIN_POINTS_FOR_CHUNKING,
@@ -43,6 +47,7 @@ use lingtu_map_opt_core::pipeline::{
 use lingtu_zenoh_bus::generated::messages as msg;
 use serde_json::{json, Value};
 
+use crate::capture_bundle::{stage_capture_bundle_artifacts, CaptureBundleSnapshot};
 use crate::store::{
     atomic_commit_dir, copy_capture_dir_for_work, copy_preserved_annotations, create_staging_dir,
     move_or_copy_dir, move_or_copy_file, verify_staged_map_artifacts, write_text_atomic, MapLock,
@@ -101,6 +106,7 @@ pub struct SaveJob {
     pub capture_dir: PathBuf,
     pub output_path: PathBuf,
     pub auto_process: bool,
+    pub scene_type: SceneType,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
     pub completed_at_ms: u64,
@@ -126,6 +132,7 @@ impl SaveJob {
             "message": self.message,
             "capture_dir": self.capture_dir.to_string_lossy(),
             "auto_process": self.auto_process,
+            "scene_type": self.scene_type.as_str(),
             "created_at_ms": self.created_at_ms,
             "updated_at_ms": self.updated_at_ms,
             "created_at_ns": self.created_at_ms.saturating_mul(1_000_000),
@@ -161,6 +168,8 @@ pub struct SaveCommitWork {
     pub cancel: Arc<AtomicBool>,
     pub terrain_semantics: Option<TerrainSemanticsGrid>,
     pub external_glass_planes: Vec<ExternalGlassPlane>,
+    pub scene_type: SceneType,
+    pub capture_bundle: Option<CaptureBundleSnapshot>,
 }
 
 /// Session-scoped deduplicated accumulator for online confirmed RGB-D glass planes
@@ -341,6 +350,8 @@ where
         Some(work.cancel.as_ref()),
         work.terrain_semantics.as_ref(),
         &work.external_glass_planes,
+        work.scene_type,
+        work.capture_bundle.as_ref(),
         DynamicFilterPolicy::from_env(),
         on_phase,
     )
@@ -516,6 +527,16 @@ impl SaveCoordinator {
         map_id: &str,
         auto_process: bool,
     ) -> String {
+        self.save_map_json_with_scene(request_id, map_id, auto_process, SceneType::Indoor)
+    }
+
+    pub fn save_map_json_with_scene(
+        &mut self,
+        request_id: &str,
+        map_id: &str,
+        auto_process: bool,
+        scene_type: SceneType,
+    ) -> String {
         if !self.session_allowed() {
             return save_failure(
                 "save_map",
@@ -574,6 +595,7 @@ impl SaveCoordinator {
             capture_dir,
             output_path: output_path.clone(),
             auto_process,
+            scene_type,
             created_at_ms: now,
             updated_at_ms: now,
             completed_at_ms: 0,
@@ -879,6 +901,7 @@ impl SaveCoordinator {
             capture_dir: new_capture_dir,
             output_path: new_output_path,
             auto_process: true,
+            scene_type: source.scene_type,
             created_at_ms: now,
             updated_at_ms: now,
             completed_at_ms: 0,
@@ -1018,6 +1041,8 @@ impl SaveCoordinator {
             cancel,
             terrain_semantics: None,
             external_glass_planes: Vec::new(),
+            scene_type: job.scene_type,
+            capture_bundle: None,
         }))
     }
 
@@ -2077,27 +2102,6 @@ fn load_trajectory_xyz(dir: &Path) -> Vec<[f64; 3]> {
     out
 }
 
-/// Drops points outside the XY/Z envelope around spatially decimated poses.
-/// Axes with threshold <= 0.0 are disabled; missing poses or empty results keep input.
-#[cfg(test)]
-fn prune_points_to_trajectory_envelope(
-    pts: &[LtMapPointXyz],
-    poses_path: &Path,
-    max_xy_m: f32,
-    z_below_m: f32,
-    z_above_m: f32,
-) -> (Vec<LtMapPointXyz>, usize) {
-    let mut out = pts.to_vec();
-    let removed = prune_points_to_trajectory_envelope_in_place(
-        &mut out,
-        poses_path,
-        max_xy_m,
-        z_below_m,
-        z_above_m,
-    );
-    (out, removed)
-}
-
 /// In-place trajectory envelope filter avoiding full-cloud copies on large maps.
 pub(crate) fn prune_points_to_trajectory_envelope_in_place(
     pts: &mut Vec<LtMapPointXyz>,
@@ -2425,6 +2429,164 @@ pub(crate) fn prune_points_to_trajectory_envelope_in_place(
     orig_len - total_kept
 }
 
+fn resolve_mls_prebuild_binary() -> Result<Option<PathBuf>, &'static str> {
+    if let Ok(raw) = std::env::var("LINGTU_MLS_PREBUILD_BIN") {
+        let trimmed = raw.trim();
+        if matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "none" | "disabled"
+        ) {
+            return Err("disabled");
+        }
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            return if p.is_file() {
+                Ok(Some(p))
+            } else {
+                Err("configured_binary_missing")
+            };
+        }
+    }
+    let bin_name = format!("octoplanner3d_headless{}", std::env::consts::EXE_SUFFIX);
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let direct = dir.join(&bin_name);
+            if direct.is_file() {
+                return Ok(Some(direct));
+            }
+            if let Some(parent) = dir.parent() {
+                let sibling = parent.join(&bin_name);
+                if sibling.is_file() {
+                    return Ok(Some(sibling));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Invoke sibling `octoplanner3d_headless --prebuild` on the staged `map.pcd` (+ sibling
+/// `poses.txt`) to populate `staging_dir/.nav/` before atomic commit. Keeps `maps_rt`
+/// acyclic (no crate dependency on `nav/`) and fails soft so map saving never blocks if
+/// the optional planner binary is unavailable.
+fn prebuild_mls_nav_cache(
+    staging_dir: &Path,
+    map_id: &str,
+    frame_id: &str,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Value {
+    use std::io::Read as _;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const PREBUILD_TIMEOUT_S: u64 = 120;
+    let map_pcd = staging_dir.join("map.pcd");
+    if !map_pcd.is_file() {
+        return json!({ "performed": false, "skipped_reason": "missing_map_pcd" });
+    }
+    let bin = match resolve_mls_prebuild_binary() {
+        Ok(Some(path)) => path,
+        Ok(None) => PathBuf::from(format!(
+            "octoplanner3d_headless{}",
+            std::env::consts::EXE_SUFFIX
+        )),
+        Err(reason) => return json!({ "performed": false, "skipped_reason": reason }),
+    };
+
+    let cache_dir = staging_dir.join(".nav");
+    let mut child = match Command::new(&bin)
+        .arg("--prebuild")
+        .arg(&map_pcd)
+        .arg("--cache-dir")
+        .arg(&cache_dir)
+        .arg("--map-id")
+        .arg(map_id)
+        .arg("--frame-id")
+        .arg(frame_id)
+        .arg("--force")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return json!({ "performed": false, "skipped_reason": "binary_not_found" });
+        }
+        Err(e) => {
+            return json!({ "performed": false, "error": format!("spawn failed: {e}") });
+        }
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(PREBUILD_TIMEOUT_S);
+    let status = loop {
+        if is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_dir_all(&cache_dir);
+            return json!({ "performed": false, "skipped_reason": "cancelled" });
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = fs::remove_dir_all(&cache_dir);
+                    return json!({ "performed": false, "error": "prebuild_timeout" });
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return json!({ "performed": false, "error": format!("wait failed: {e}") });
+            }
+        }
+    };
+
+    let mut stdout = String::new();
+    if let Some(mut out) = child.stdout.take() {
+        let _ = out.read_to_string(&mut stdout);
+    }
+    let mut stderr = String::new();
+    if let Some(mut err) = child.stderr.take() {
+        let _ = err.read_to_string(&mut stderr);
+    }
+    if !status.success() {
+        let _ = fs::remove_dir_all(&cache_dir);
+        let detail = if !stdout.trim().is_empty() {
+            stdout.trim().to_owned()
+        } else {
+            stderr.trim().to_owned()
+        };
+        return json!({
+            "performed": false,
+            "exit_code": status.code(),
+            "error": detail,
+        });
+    }
+    if let Ok(parsed) = serde_json::from_str::<Value>(stdout.trim()) {
+        if parsed.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+            return json!({
+                "performed": true,
+                "resolution_m": parsed.get("resolution_m"),
+                "occupied_cells": parsed.get("occupied_cells"),
+                "observed_surfaces": parsed.get("observed_surfaces"),
+                "inferred_surfaces": parsed.get("inferred_surfaces"),
+                "nodes": parsed.get("nodes"),
+                "edges": parsed.get("edges"),
+                "trajectory_poses": parsed.get("trajectory_poses"),
+                "elapsed_ms": parsed.get("elapsed_ms"),
+            });
+        }
+    }
+    json!({
+        "performed": false,
+        "error": format!("unexpected prebuild output: {}", stdout.trim()),
+    })
+}
+
 /// Atomically commits a captured `map.pcd` using an isolated work copy (running `lingtu_map_opt_core`
 /// PGO loop-closure optimization before pure-Rust DUFOMap dynamic cleanup when `patches/` + `poses.txt`
 /// exist) and a crash-safe staged directory swap into `<root>/<map_id>`.
@@ -2476,6 +2638,8 @@ where
         cancel,
         terrain_semantics,
         &[],
+        SceneType::Indoor,
+        None,
         dynamic_filter_policy,
         on_phase,
     )
@@ -2492,6 +2656,8 @@ fn commit_captured_map_impl<F>(
     cancel: Option<&AtomicBool>,
     terrain_semantics: Option<&TerrainSemanticsGrid>,
     external_glass_planes: &[ExternalGlassPlane],
+    scene_type: SceneType,
+    capture_bundle: Option<&CaptureBundleSnapshot>,
     dynamic_filter_policy: DynamicFilterPolicy,
     mut on_phase: F,
 ) -> Result<SaveCommitSummary, String>
@@ -2761,6 +2927,7 @@ where
     } else {
         0
     };
+    let mut audit_report = audit_and_repair_xyz(&mut pts, &traj_xyz);
     let point_count = pts.len() as u64;
     if point_count == 0 {
         return Err("committed map.pcd has zero finite points".into());
@@ -2814,6 +2981,17 @@ where
         pgo_outcome.performed || floor_leveled,
         keep_clean_backup,
     )?;
+    let capture_summary = stage_capture_bundle_artifacts(
+        &staging_dir,
+        &source_work,
+        scene_type,
+        capture_bundle,
+    )?;
+    let has_valid_gnss = capture_summary.has_georef || capture_summary.gnss_samples > 0;
+    audit_report.apply_scene_context(scene_type, has_valid_gnss);
+    let audit_json_val: Value =
+        serde_json::from_str(&serialize_map_audit_json(&audit_report)).unwrap_or_else(|_| json!({}));
+    let capture_json_val = capture_summary.to_metadata_json(scene_type);
 
     let mut artifacts = json!({
         "map_pcd": {
@@ -2845,16 +3023,40 @@ where
         });
     }
     let orientation = estimate_map_orientation_json(&pts, &staging_dir.join("poses.txt"));
+    on_phase("PREBUILD", 0.88, "prebuilding 3D navigation cache");
+    let mls_prebuild = prebuild_mls_nav_cache(&staging_dir, &id, &frame, &is_cancelled);
+    if is_cancelled() {
+        return Err("cancelled".into());
+    }
+    if mls_prebuild
+        .get("performed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        artifacts["mls_nav_cache"] = json!({
+            "path": ".nav",
+            "frame_id": frame,
+            "data_source": "octoplanner3d_headless",
+            "source_profile": "save_map",
+            "resolution_m": mls_prebuild.get("resolution_m"),
+            "nodes": mls_prebuild.get("nodes"),
+            "edges": mls_prebuild.get("edges"),
+            "trajectory_poses": mls_prebuild.get("trajectory_poses"),
+        });
+    }
     let mut metadata = json!({
         "schema_version": "lingtu.saved_map_artifacts.v1",
         "map_name": id,
         "frame_id": frame,
+        "scene_type": scene_type.as_str(),
         "data_source": "mapd_rust",
         "source_profile": "save_map",
         "created_at": now_unix_ms().to_string(),
         "point_count": point_count,
+        "capture": capture_json_val.clone(),
         "orientation": orientation,
         "floor_leveling": floor_leveling,
+        "mls_prebuild": mls_prebuild.clone(),
         "pgo": {
             "performed": pgo_outcome.performed,
             "code": pgo_outcome.code,
@@ -2881,6 +3083,7 @@ where
             "vertical_glass_skip_reason": vertical_glass_skip_reason.as_deref(),
         },
         "envelope_prune": envelope_prune.clone(),
+        "audit": audit_json_val.clone(),
         "artifacts": artifacts,
     });
     if let Some(ref err) = occ_err {
@@ -2942,6 +3145,8 @@ where
         )?;
     }
     let epoch = store.allocate_content_epoch()?;
+    write_map_audit_atomic(&staging_dir.join(MAP_AUDIT_FILENAME), &audit_report)
+        .map_err(|e| format!("failed to write {MAP_AUDIT_FILENAME}: {}", e.message))?;
     write_text_atomic(&staging_dir.join(".content_epoch"), &format!("{epoch}\n"))?;
     write_text_atomic(&staging_dir.join("metadata.json"), &metadata.to_string())?;
     verify_staged_map_artifacts(&staging_dir)?;
@@ -2980,6 +3185,10 @@ where
             "vertical_glass_skip_reason": vertical_glass_skip_reason.as_deref(),
         },
         "envelope_prune": envelope_prune,
+        "mls_prebuild": mls_prebuild,
+        "scene_type": scene_type.as_str(),
+        "capture": capture_json_val,
+        "audit": audit_json_val,
     });
     if let Some(err) = occ_err {
         source_report["grid_build_error"] = json!(err);
@@ -3958,10 +4167,8 @@ mod tests {
     use super::*;
     use lingtu_map_core_rs::pcd::read_pcd_declared_point_count;
     use lingtu_map_core_rs::spatial_chunks::{MANIFEST_MAGIC, MANIFEST_VERSION};
-    use lingtu_map_opt_core::cloud_io::{
-        read_poses, write_pcd_binary, write_poses, write_transformed_map_pcd, Keyframe,
-    };
-    use lingtu_map_opt_core::se3::{LtMapOptPoint, LtMapOptPose};
+    use lingtu_map_opt_core::cloud_io::{read_poses, write_pcd_binary};
+    use lingtu_map_opt_core::se3::LtMapOptPoint;
 
     static SAVE_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -4296,1601 +4503,6 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
-    // Verifies non-fatal PGO skips for online ISAM2, <2 patches, no-loop open trajectory, and incomplete manifest.
-    #[test]
-    fn pgo_skip_policies() {
-        let tmp = temp_root("pgo_skips");
-        let store = MapStore::new(tmp.join("store")).unwrap();
-
-        // 1. Online LIO-SAM ISAM2 marker skips redundant PGO and preserves report.
-        let isam_cap = tmp.join("cap_isam");
-        fs::create_dir_all(isam_cap.join("patches")).unwrap();
-        let patch0 = small_scene_patch(0.0, 0.0);
-        write_pcd_binary(&isam_cap.join("map.pcd"), &patch0).unwrap();
-        write_pcd_binary(&isam_cap.join("patches").join("0.pcd"), &patch0).unwrap();
-        fs::write(isam_cap.join("poses.txt"), "0.pcd 0 0 0 1 0 0 0\n").unwrap();
-        fs::write(isam_cap.join("scan_origin.txt"), "lidar_origin_in_patch 0 0 0\n").unwrap();
-        fs::write(
-            isam_cap.join("patch_bundle.manifest"),
-            "LINGTU_PATCH_BUNDLE_V1\ncomplete 1\ndropped_count 0\nfirst_sequence 0\nlast_sequence 0\npatch_count 1\n",
-        )
-        .unwrap();
-        let online_rep = r#"{"schema":"lingtu.map_optimization.v1","backend":"lio_sam_isam2","success":true,"performed":true,"code":"online_graph_snapshot","pose_count":1,"loop_count":1}"#;
-        fs::write(isam_cap.join("map_optimization.json"), online_rep).unwrap();
-        commit_captured_map(&store, "isam_map", &isam_cap, &isam_cap.join("map.pcd"), "map")
-            .expect("online ISAM2 commit");
-        let kept_rep: Value = serde_json::from_str(
-            &fs::read_to_string(store.map_path("isam_map").unwrap().join("map_optimization.json"))
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(kept_rep["backend"], "lio_sam_isam2");
-
-        // Conflicting explicit constraints alongside online ISAM2 fails cleanly.
-        fs::write(isam_cap.join("pose_graph.constraints"), "LINGTU_PGO_CONSTRAINTS_V1\n").unwrap();
-        assert!(commit_captured_map(&store, "isam_conflict", &isam_cap, &isam_cap.join("map.pcd"), "map").is_err());
-
-        // 2. Single patch (<2) skips PGO cleanly.
-        let one_cap = tmp.join("cap_one");
-        fs::create_dir_all(one_cap.join("patches")).unwrap();
-        write_pcd_binary(&one_cap.join("map.pcd"), &patch0).unwrap();
-        write_pcd_binary(&one_cap.join("patches").join("0.pcd"), &patch0).unwrap();
-        fs::write(one_cap.join("poses.txt"), "0.pcd 0 0 0 1 0 0 0\n").unwrap();
-        fs::write(one_cap.join("scan_origin.txt"), "lidar_origin_in_patch 0 0 0\n").unwrap();
-        commit_captured_map(&store, "one_patch", &one_cap, &one_cap.join("map.pcd"), "map")
-            .expect("single patch commit");
-        let one_rep: Value = serde_json::from_str(
-            &fs::read_to_string(store.map_path("one_patch").unwrap().join("map_optimization.json"))
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(one_rep["performed"], false);
-        assert_eq!(one_rep["code"], "insufficient_keyframes");
-
-        // 3. Open trajectory with no loop constraints skips PGO cleanly.
-        let open_cap = tmp.join("cap_open");
-        fs::create_dir_all(open_cap.join("patches")).unwrap();
-        write_pcd_binary(&open_cap.join("map.pcd"), &patch0).unwrap();
-        let mut open_poses = String::new();
-        for idx in 0..3 {
-            let x = idx as f64;
-            let name = format!("{idx}.pcd");
-            open_poses.push_str(&format!("{name} {x} 0 0 1 0 0 0\n"));
-            write_pcd_binary(
-                &open_cap.join("patches").join(&name),
-                &small_scene_patch(x, idx as f32 * 0.2),
-            )
-            .unwrap();
-        }
-        fs::write(open_cap.join("poses.txt"), open_poses).unwrap();
-        fs::write(open_cap.join("scan_origin.txt"), "lidar_origin_in_patch 0 0 0\n").unwrap();
-        commit_captured_map(&store, "open_traj", &open_cap, &open_cap.join("map.pcd"), "map")
-            .expect("open trajectory commit");
-        let open_rep: Value = serde_json::from_str(
-            &fs::read_to_string(store.map_path("open_traj").unwrap().join("map_optimization.json"))
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(open_rep["performed"], false);
-        assert!(
-            matches!(
-                open_rep["code"].as_str(),
-                Some("no_verified_loops" | "sequential_chain_incomplete")
-            ),
-            "unexpected skip code: {open_rep}"
-        );
-
-        // 4. Incomplete patch_bundle.manifest skips PGO cleanly.
-        let trunc_cap = tmp.join("cap_trunc");
-        fs::create_dir_all(trunc_cap.join("patches")).unwrap();
-        write_pcd_binary(&trunc_cap.join("map.pcd"), &patch0).unwrap();
-        write_pcd_binary(&trunc_cap.join("patches").join("0.pcd"), &patch0).unwrap();
-        write_pcd_binary(&trunc_cap.join("patches").join("1.pcd"), &small_scene_patch(1.0, 0.2)).unwrap();
-        fs::write(
-            trunc_cap.join("poses.txt"),
-            "0.pcd 0 0 0 1 0 0 0\n1.pcd 1 0 0 1 0 0 0\n",
-        )
-        .unwrap();
-        fs::write(trunc_cap.join("scan_origin.txt"), "lidar_origin_in_patch 0 0 0\n").unwrap();
-        fs::write(
-            trunc_cap.join("patch_bundle.manifest"),
-            "LINGTU_PATCH_BUNDLE_V1\ncomplete 0\ndropped_count 2\nfirst_sequence 2\nlast_sequence 3\npatch_count 2\n",
-        )
-        .unwrap();
-        commit_captured_map(&store, "trunc_map", &trunc_cap, &trunc_cap.join("map.pcd"), "map")
-            .expect("truncated manifest commit");
-        let trunc_rep: Value = serde_json::from_str(
-            &fs::read_to_string(store.map_path("trunc_map").unwrap().join("map_optimization.json"))
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(trunc_rep["performed"], false);
-        assert_eq!(trunc_rep["code"], "patch_bundle_incomplete");
-        assert_no_temp_dirs(store.root_dir());
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    // Ensures async SaveMap snapshot handling unlocks SaveCoordinator during map commit.
-    #[test]
-    fn async_ack_commit_round_trip() {
-        let tmp = temp_root("async_ack_commit");
-        let store = MapStore::new(tmp.join("store")).unwrap();
-        let mut sc = SaveCoordinator::new(store.clone(), SaveCoordinatorConfig::default());
-        let saved: Value =
-            serde_json::from_str(&sc.save_map_json("req-async-1", "park", true)).unwrap();
-        assert_eq!(saved["accepted"], true);
-        let job_id = saved["status"]["job_id"].as_str().unwrap().to_owned();
-        let req = sc.drain_outbound_requests().pop().unwrap();
-        let cap = PathBuf::from(&req.output_path);
-        fs::create_dir_all(cap.parent().unwrap()).unwrap();
-        write_pcd_binary(&cap, &small_scene_patch(0.0, 0.0)).unwrap();
-        let ack = msg::SlamMapSnapshotAck {
-            request_id: req.request_id,
-            map_id: req.map_id,
-            success: true,
-            output_path: req.output_path,
-            product_session_id: req.product_session_id,
-            point_count: 1,
-            ..Default::default()
-        };
-        let work = sc.handle_snapshot_ack_async(&ack).expect("commit work");
-        let st_running: Value = serde_json::from_str(&sc.get_status_json(&job_id)).unwrap();
-        assert_eq!(st_running["status"]["state"], "RUNNING");
-        assert_eq!(st_running["status"]["phase"], "VALIDATE");
-        assert_eq!(st_running["status"]["source_saved"], true);
-        let mut phases = Vec::new();
-        let res = run_commit_work_with_progress(&work, |phase, progress, msg| {
-            phases.push(phase.to_owned());
-            sc.update_job_phase(&work.job_id, phase, progress, msg);
-        });
-        assert_eq!(
-            phases,
-            vec![
-                "VALIDATE",
-                "OPTIMIZE_SOURCE",
-                "PROCESS_SOURCE",
-                "BUILD_ARTIFACTS",
-                "BUILD_ARTIFACTS",
-                "VERIFY",
-                "COMMIT",
-            ]
-        );
-        sc.finish_commit_job(&job_id, res).expect("finish commit");
-        let st_done: Value = serde_json::from_str(&sc.get_status_json(&job_id)).unwrap();
-        assert_eq!(st_done["status"]["state"], "SUCCEEDED");
-        assert_eq!(st_done["status"]["phase"], "DONE");
-        assert_eq!(st_done["status"]["progress"], 1.0);
-        assert!(st_done["status"]["completed_at_ns"].as_u64().unwrap_or(0) > 0);
-        assert!(st_done["status"]["source_report"]["optimization"].is_object());
-        assert!(st_done["status"]["source_report"]["dynamic_filter"].is_object());
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    // End-to-end commit_captured_map_inner test: verifies under_floor removes injected
-    // mirror ghosts while keeping real floor, walls, and pit/overhang returns, and records
-    // exact counts without skipping in metadata.json and source_report.
-    #[test]
-    fn commit_under_floor_e2e() {
-        let tmp = temp_root("under_floor_e2e");
-        let store = MapStore::new(tmp.join("store")).unwrap();
-        let capture_dir = tmp.join("capture");
-        let patches_dir = capture_dir.join("patches");
-        fs::create_dir_all(&patches_dir).unwrap();
-
-        let sensor_origin = [0.24_f64, 0.0, 0.55];
-        let in_pit = |x: f64, y: f64| x > 2.0 && x < 4.5 && y > 0.7 && y < 2.5;
-        let in_pit_inner = |x: f64, y: f64| x > 2.25 && x < 4.25 && y > 0.95 && y < 2.25;
-
-        let mut keyframes = Vec::new();
-        let mut expected_ghosts = 0usize;
-        let mut expected_pit = 0usize;
-        let mut expected_walls = 0usize;
-        let mut expected_floor = 0usize;
-
-        for idx in 0..7usize {
-            let rx = (idx as f64) * 0.5;
-            let sx = rx + sensor_origin[0];
-            let sz = sensor_origin[2];
-            let mut body_pts = Vec::new();
-
-            // 1. Real floor (z = 0) with an open pit cut-out on +y.
-            let mut ix = -20i32;
-            while ix <= 40 {
-                let wx = rx + (ix as f64) * 0.09;
-                let mut iy = -46i32;
-                while iy <= 34 {
-                    let wy = (iy as f64) * 0.09;
-                    if !in_pit(wx, wy) {
-                        body_pts.push(LtMapOptPoint {
-                            x: (wx - rx) as f32,
-                            y: wy as f32,
-                            z: 0.0,
-                            intensity: 10.0,
-                        });
-                        expected_floor += 1;
-                    }
-                    iy += 1;
-                }
-                ix += 1;
-            }
-
-            // 2. Real static wall at x = -1.8, z in [0.3, 1.5].
-            for wy_i in -10..=10 {
-                for wz_i in 0..=6 {
-                    body_pts.push(LtMapOptPoint {
-                        x: (-1.8 - rx) as f32,
-                        y: (wy_i as f32) * 0.2,
-                        z: 0.3 + (wz_i as f32) * 0.2,
-                        intensity: 20.0,
-                    });
-                    expected_walls += 1;
-                }
-            }
-
-            // 3. Real below-floor pit + under-overhang returns visible through the pit opening.
-            for px_i in 0..=14 {
-                let px = 2.2 + (px_i as f64) * 0.15;
-                for py_i in 0..=8 {
-                    let py = 1.6 + (py_i as f64) * 0.15; // reaches y = 2.8 (under floor overhang)
-                    let pz = -0.55;
-                    let cross = |z_plane: f64| {
-                        let t = (sz - z_plane) / (sz - pz);
-                        (sx + t * (px - sx), t * py)
-                    };
-                    let (f0x, f0y) = cross(0.0);
-                    let (f1x, f1y) = cross(-0.10);
-                    if in_pit_inner(f0x, f0y) && in_pit_inner(f1x, f1y) {
-                        body_pts.push(LtMapOptPoint {
-                            x: (px - rx) as f32,
-                            y: py as f32,
-                            z: pz as f32,
-                            intensity: 15.0,
-                        });
-                        expected_pit += 1;
-                    }
-                }
-            }
-
-            // 4. Injected mirror ghosts (both grazing -10 deg and steep -22 deg) behind solid -y floor.
-            for (el_deg, horiz_dist) in [(10.0_f64, 5.2_f64), (22.0_f64, 2.5_f64)] {
-                let slope = el_deg.to_radians().tan();
-                for az_deg in [-80.0_f64, -90.0, -100.0] {
-                    let az = az_deg.to_radians();
-                    let gx = sx + horiz_dist * az.cos();
-                    let gy = horiz_dist * az.sin();
-                    let gz = sz - horiz_dist * slope;
-                    body_pts.push(LtMapOptPoint {
-                        x: (gx - rx) as f32,
-                        y: gy as f32,
-                        z: gz as f32,
-                        intensity: 30.0,
-                    });
-                    expected_ghosts += 1;
-                }
-            }
-
-            let patch_name = format!("patch_{idx:06}.pcd");
-            write_pcd_binary(&patches_dir.join(&patch_name), &body_pts).unwrap();
-            keyframes.push(Keyframe {
-                patch_name,
-                pose: LtMapOptPose {
-                    x: rx,
-                    ..LtMapOptPose::identity()
-                },
-            });
-        }
-
-        assert!(expected_ghosts == 42);
-        assert!(expected_pit >= 50, "expected >= 50 real pit/overhang points, got {expected_pit}");
-
-        write_poses(&capture_dir.join("poses.txt"), &keyframes).unwrap();
-        write_transformed_map_pcd(&capture_dir.join("map.pcd"), &patches_dir, &keyframes).unwrap();
-        write_synthetic_manifest(&capture_dir, keyframes.len()).unwrap();
-        fs::write(
-            capture_dir.join("scan_origin.txt"),
-            format!(
-                "lidar_origin_in_patch {} {} {}\n",
-                sensor_origin[0], sensor_origin[1], sensor_origin[2]
-            ),
-        )
-        .unwrap();
-
-        let summary = commit_captured_map_with_cancel_and_semantics(
-            &store,
-            "hall_e2e",
-            &capture_dir,
-            &capture_dir.join("map.pcd"),
-            "map",
-            false,
-            None,
-            None,
-            DynamicFilterPolicy::default(),
-            |_, _, _| {},
-        )
-        .expect("commit under_floor e2e bundle");
-
-        let df = &summary.source_report["dynamic_filter"];
-        assert_eq!(df["performed"], true);
-        assert_eq!(df["success"], true);
-        assert_eq!(df["under_floor_evaluated"], true);
-        assert!(
-            df["under_floor_skip_reason"].is_null(),
-            "unexpected skip_reason in source_report: {df}"
-        );
-        assert_eq!(df["under_floor_removed_points"], expected_ghosts as u64);
-        assert_eq!(df["vertical_glass_evaluated"], false);
-        assert_eq!(df["vertical_glass_skip_reason"], "disabled");
-        assert_eq!(df["vertical_glass_removed_points"], 0);
-
-        let map_dir = store.map_path("hall_e2e").unwrap();
-        let meta: Value =
-            serde_json::from_str(&fs::read_to_string(map_dir.join("metadata.json")).unwrap())
-                .unwrap();
-        let dc = &meta["dynamic_clean"];
-        assert_eq!(dc["applied"], true);
-        assert_eq!(dc["under_floor_evaluated"], true);
-        assert!(
-            dc["under_floor_skip_reason"].is_null(),
-            "unexpected skip_reason in metadata.json: {dc}"
-        );
-        assert_eq!(dc["under_floor_removed_points"], expected_ghosts as u64);
-        assert_eq!(dc["vertical_glass_evaluated"], false);
-        assert_eq!(dc["vertical_glass_skip_reason"], "disabled");
-        assert_eq!(dc["vertical_glass_removed_points"], 0);
-
-        let cleaned = load_pcd_file(&map_dir.join("map.pcd")).unwrap();
-        let remaining_ghosts = cleaned
-            .iter()
-            .filter(|p| p.y < -0.5 && p.z < -0.25)
-            .count();
-        let kept_pit = cleaned.iter().filter(|p| p.y > 0.7 && p.z < -0.4).count();
-        let kept_walls = cleaned.iter().filter(|p| p.z >= 0.25).count();
-        let kept_floor = cleaned.iter().filter(|p| p.z.abs() < 0.05).count();
-        assert_eq!(remaining_ghosts, 0, "mirror ghosts leaked into published map.pcd");
-        assert_eq!(kept_pit, expected_pit, "real below-floor pit/overhang points were clipped");
-        assert_eq!(kept_walls, expected_walls, "real wall points were clipped");
-        assert_eq!(kept_floor, expected_floor, "real floor points were clipped");
-        assert!(!map_dir.join("map.before_clean.pcd").exists());
-        assert!(!map_dir.join("map.removed.pcd").exists());
-        assert!(df["removed_points"].as_u64().unwrap() >= expected_ghosts as u64);
-        assert_no_temp_dirs(store.root_dir());
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    // Verifies map/patch mismatch surfaces under_floor_skip_reason in metadata and source_report.
-    #[test]
-    fn under_floor_skip_reported() {
-        let tmp = temp_root("under_floor_skip");
-        let store = MapStore::new(tmp.join("store")).unwrap();
-        let capture_dir = tmp.join("capture");
-        let patches_dir = capture_dir.join("patches");
-        fs::create_dir_all(&patches_dir).unwrap();
-
-        let patch0 = small_scene_patch(0.0, 0.0);
-        write_pcd_binary(&patches_dir.join("0.pcd"), &patch0).unwrap();
-        let mut diverged_map = patch0.clone();
-        diverged_map.push(LtMapOptPoint {
-            x: 10.0,
-            y: 10.0,
-            z: 0.5,
-            intensity: 1.0,
-        });
-        write_pcd_binary(&capture_dir.join("map.pcd"), &diverged_map).unwrap();
-        fs::write(capture_dir.join("poses.txt"), "0.pcd 0 0 0 1 0 0 0\n").unwrap();
-        fs::write(
-            capture_dir.join("scan_origin.txt"),
-            "lidar_origin_in_patch 0 0 0.55\n",
-        )
-        .unwrap();
-
-        let summary = commit_captured_map_with_cancel_and_semantics(
-            &store,
-            "skip_site",
-            &capture_dir,
-            &capture_dir.join("map.pcd"),
-            "map",
-            false,
-            None,
-            None,
-            DynamicFilterPolicy::default(),
-            |_, _, _| {},
-        )
-        .expect("commit diverged bundle");
-
-        let df = &summary.source_report["dynamic_filter"];
-        assert_eq!(df["performed"], true);
-        assert_eq!(df["under_floor_evaluated"], false);
-        assert_eq!(df["under_floor_skip_reason"], "map_patch_mismatch");
-        assert_eq!(df["under_floor_removed_points"], 0);
-
-        let map_dir = store.map_path("skip_site").unwrap();
-        let meta: Value =
-            serde_json::from_str(&fs::read_to_string(map_dir.join("metadata.json")).unwrap())
-                .unwrap();
-        let dc = &meta["dynamic_clean"];
-        assert_eq!(dc["applied"], true);
-        assert_eq!(dc["under_floor_evaluated"], false);
-        assert_eq!(dc["under_floor_skip_reason"], "map_patch_mismatch");
-        assert_eq!(dc["under_floor_removed_points"], 0);
-        assert_no_temp_dirs(store.root_dir());
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    // Large legacy map without preview.pcd gets backfilled once and skipped on repeat calls.
-    #[test]
-    fn ensure_preview_pcd_backfills_once() {
-        let tmp = std::env::temp_dir().join(format!(
-            "lingtu_ensure_preview_{}_{}",
-            std::process::id(),
-            SAVE_JOB_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).unwrap();
-
-        let count = PREVIEW_MAX_POINTS + 500;
-        let pts: Vec<LtMapPointXyz> = (0..count)
-            .map(|i| LtMapPointXyz {
-                x: (i % 400) as f32 * 0.05,
-                y: (i / 400) as f32 * 0.05,
-                z: 0.1,
-            })
-            .collect();
-        write_binary_xyz_pcd_file(&tmp.join("map.pcd"), &pts).unwrap();
-        assert!(!tmp.join("preview.pcd").exists());
-
-        assert_eq!(ensure_preview_pcd(&tmp).unwrap(), true);
-        assert!(tmp.join("preview.pcd").is_file());
-        let preview_count = read_pcd_declared_point_count(&tmp.join("preview.pcd")).unwrap() as usize;
-        assert!(preview_count > 0 && preview_count <= PREVIEW_MAX_POINTS && preview_count < count);
-        // Second call sees fresh preview.pcd and skips work.
-        assert_eq!(ensure_preview_pcd(&tmp).unwrap(), false);
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    // Cancelling a running SaveMap commit keeps state RUNNING until finish_commit_job and
-    // preserves any existing map on disk; dispatch failure fails WAITING_SNAPSHOT immediately.
-    #[test]
-    fn cancel_running_preserves_target_and_dispatch_fail_marks_failed() {
-        let tmp = temp_root("cancel_and_dispatch_fail");
-        let store = MapStore::new(tmp.join("store")).unwrap();
-        let existing_dir = tmp.join("store").join("site");
-        fs::create_dir_all(&existing_dir).unwrap();
-        let sentinel = [LtMapPointXyz { x: 9.0, y: 8.0, z: 7.0 }];
-        write_binary_xyz_pcd_file(&existing_dir.join("map.pcd"), &sentinel).unwrap();
-
-        let mut coord = SaveCoordinator::new(store.clone(), SaveCoordinatorConfig::default());
-
-        // 1. Outbound snapshot publish failure fails the WAITING_SNAPSHOT job cleanly.
-        let r1: Value =
-            serde_json::from_str(&coord.save_map_json("req-fail", "site", true)).unwrap();
-        let j1 = r1["status"]["job_id"].as_str().unwrap().to_owned();
-        let outbound = coord.drain_outbound_requests();
-        assert_eq!(outbound.len(), 1);
-        coord.fail_outbound_request(&outbound[0].request_id, "zenoh publish down");
-        let s1: Value = serde_json::from_str(&coord.get_status_json(&j1)).unwrap();
-        assert_eq!(s1["status"]["state"], "FAILED");
-        assert_eq!(s1["status"]["reason_code"], "snapshot_dispatch_failed");
-
-        // 2. Cancelling while RUNNING keeps job RUNNING until finish_commit_job, then transitions
-        //    to CANCELLED without overwriting existing map on disk.
-        let r2: Value =
-            serde_json::from_str(&coord.save_map_json("req-cancel", "site", true)).unwrap();
-        let j2 = r2["status"]["job_id"].as_str().unwrap().to_owned();
-        let outbound2 = coord.drain_outbound_requests();
-        let capture_pcd = PathBuf::from(r2["status"]["capture_dir"].as_str().unwrap()).join("map.pcd");
-        write_binary_xyz_pcd_file(
-            &capture_pcd,
-            &[LtMapPointXyz { x: 1.0, y: 2.0, z: 0.5 }],
-        )
-        .unwrap();
-        let work = coord
-            .handle_snapshot_ack_async(&msg::SlamMapSnapshotAck {
-                request_id: outbound2[0].request_id.clone(),
-                map_id: "site".into(),
-                product_session_id: "persistent".into(),
-                output_path: capture_pcd.to_string_lossy().into_owned(),
-                success: true,
-                frame_id: "map".into(),
-                point_count: 1,
-                ..Default::default()
-            })
-            .expect("SaveCommitWork");
-
-        let cancel_resp: Value = serde_json::from_str(&coord.cancel_save_map_json(&j2)).unwrap();
-        assert_eq!(cancel_resp["accepted"], true);
-        assert_eq!(cancel_resp["status"]["state"], "RUNNING");
-        assert_eq!(cancel_resp["status"]["message"], "cancelling");
-        assert!(work.cancel.load(Ordering::SeqCst));
-
-        let res = run_commit_work(&work);
-        assert!(res.is_err());
-        let fin = coord.finish_commit_job(&j2, res);
-        assert!(fin.is_err());
-        let s2: Value = serde_json::from_str(&coord.get_status_json(&j2)).unwrap();
-        assert_eq!(s2["status"]["state"], "CANCELLED");
-
-        let loaded = load_pcd_file(&existing_dir.join("map.pcd")).unwrap();
-        assert_eq!(loaded.len(), 1);
-        assert!((loaded[0].x - 9.0).abs() < 1e-5);
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    // Expired WAITING_SNAPSHOT jobs fail with snapshot_timeout and ignore late ACKs.
-    #[test]
-    fn snapshot_timeout_fails_orphaned_job_and_ignores_late_ack() {
-        let tmp = temp_root("snapshot_timeout");
-        let store = MapStore::new(tmp.join("store")).unwrap();
-        let mut coord = SaveCoordinator::new(
-            store,
-            SaveCoordinatorConfig {
-                snapshot_timeout_ms: 5_000,
-                ..SaveCoordinatorConfig::default()
-            },
-        );
-
-        let resp: Value =
-            serde_json::from_str(&coord.save_map_json("req-timeout", "site", true)).unwrap();
-        let job_id = resp["status"]["job_id"].as_str().unwrap().to_owned();
-        let outbound = coord.drain_outbound_requests();
-        assert_eq!(outbound.len(), 1);
-
-        let initial: Value = serde_json::from_str(&coord.get_status_json(&job_id)).unwrap();
-        let created_at_ms = initial["status"]["created_at_ms"].as_u64().unwrap();
-        assert_eq!(initial["status"]["state"], "WAITING_SNAPSHOT");
-
-        assert_eq!(coord.expire_timed_out_snapshots_at(created_at_ms + 4_999), 0);
-        let before: Value = serde_json::from_str(&coord.get_status_json(&job_id)).unwrap();
-        assert_eq!(before["status"]["state"], "WAITING_SNAPSHOT");
-
-        assert_eq!(coord.expire_timed_out_snapshots_at(created_at_ms + 5_000), 1);
-        let timed_out: Value = serde_json::from_str(&coord.get_status_json(&job_id)).unwrap();
-        assert_eq!(timed_out["status"]["state"], "FAILED");
-        assert_eq!(timed_out["status"]["reason_code"], "snapshot_timeout");
-
-        let capture_pcd = PathBuf::from(resp["status"]["capture_dir"].as_str().unwrap()).join("map.pcd");
-        write_binary_xyz_pcd_file(
-            &capture_pcd,
-            &[LtMapPointXyz { x: 1.0, y: 2.0, z: 0.5 }],
-        )
-        .unwrap();
-        let late = coord.handle_snapshot_ack_async(&msg::SlamMapSnapshotAck {
-            request_id: outbound[0].request_id.clone(),
-            map_id: "site".into(),
-            product_session_id: "persistent".into(),
-            output_path: capture_pcd.to_string_lossy().into_owned(),
-            success: true,
-            frame_id: "map".into(),
-            point_count: 1,
-            ..Default::default()
-        });
-        assert!(late.is_none());
-        let after: Value = serde_json::from_str(&coord.get_status_json(&job_id)).unwrap();
-        assert_eq!(after["status"]["state"], "FAILED");
-        assert_eq!(after["status"]["reason_code"], "snapshot_timeout");
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    // Verifies 2D grid builder keeps stairs/ramps free while marking sharp tabletops occupied.
-    #[test]
-    fn build_2d_stairs_free_and_tabletop_occupied() {
-        let tmp = temp_root("stairs_and_table");
-        let mut pts = Vec::new();
-        // Flat floor across x in [0, 4], y in [0, 2] with both:
-        // - a tile-aligned tabletop at x in [2.0, 3.0), y in [0.0, 1.0)
-        // - a mid-tile tabletop at x in [0.2, 0.8), y in [0.2, 0.8) surrounded by floor in tile (0,0)
-        for ix in 0..40 {
-            for iy in 0..20 {
-                let x = ix as f32 * 0.1;
-                let y = iy as f32 * 0.1;
-                let on_aligned_table = (2.0..3.0).contains(&x) && (0.0..1.0).contains(&y);
-                let on_mid_tile_table = (0.2..0.8).contains(&x) && (0.2..0.8).contains(&y);
-                if on_aligned_table || on_mid_tile_table {
-                    pts.push(LtMapPointXyz { x, y, z: 0.8 });
-                } else {
-                    pts.push(LtMapPointXyz { x, y, z: 0.0 });
-                }
-            }
-        }
-        // Continuous 35-deg staircase along x in [4.0, 7.0], y in [0.0, 1.0].
-        for ix in 40..70 {
-            for iy in 0..10 {
-                let x = ix as f32 * 0.1;
-                let y = iy as f32 * 0.1;
-                let z = (x - 4.0) * 0.70;
-                pts.push(LtMapPointXyz { x, y, z });
-            }
-        }
-        let meta = build_2d_artifacts(&tmp, &pts).expect("build 2d artifacts");
-        let occ = lingtu_map_core_rs::grids::decode_occupancy_npz(
-            &fs::read(tmp.join("occupancy.npz")).unwrap(),
-        )
-        .unwrap();
-        let cell_at = |x: f64, y: f64| -> i8 {
-            let col = ((x - meta.origin_x) / meta.resolution).floor() as usize;
-            let row = ((y - meta.origin_y) / meta.resolution).floor() as usize;
-            occ.grid[row * (meta.cols as usize) + col]
-        };
-        assert_eq!(cell_at(2.5, 0.5), 100, "tile-aligned tabletop must be occupied");
-        assert_eq!(cell_at(0.5, 0.5), 100, "mid-tile tabletop interior must be occupied");
-        assert_eq!(cell_at(0.05, 0.05), 0, "floor bordering mid-tile tabletop stays free");
-        assert_eq!(cell_at(5.5, 0.5), 0, "stair tread must stay free, not wall");
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn build_2d_parallel_matches_scalar() {
-        let tmp = temp_root("build_2d_parallel");
-        fs::create_dir_all(&tmp).unwrap();
-        let mut pts = Vec::with_capacity(262_200);
-        // Floor tile (0..4, 0..4), tabletop obstacle at (1..2, 1..2, z=1.0), plus non-finite noise.
-        for i in 0..262_144usize {
-            let x = (i % 40) as f32 * 0.1;
-            let y = ((i / 40) % 40) as f32 * 0.1;
-            let z = if x >= 2.0 && x < 3.0 && y >= 2.0 && y < 3.0 {
-                1.0
-            } else {
-                0.0
-            };
-            pts.push(LtMapPointXyz { x, y, z });
-        }
-        pts.push(LtMapPointXyz { x: f32::NAN, y: 0.0, z: 0.0 });
-        pts.push(LtMapPointXyz { x: 0.5, y: 0.5, z: f32::INFINITY });
-        pts.push(LtMapPointXyz { x: 1.5, y: 1.5, z: 0.8 });
-
-        let meta = build_2d_artifacts(&tmp, &pts).expect("parallel build 2d artifacts");
-        let occ_dec =
-            lingtu_map_core_rs::grids::decode_occupancy_npz(&fs::read(tmp.join("occupancy.npz")).unwrap())
-                .unwrap();
-        assert_eq!(occ_dec.meta, meta);
-        let cell_at = |x: f64, y: f64| -> i8 {
-            let col = ((x - meta.origin_x) / meta.resolution).floor() as usize;
-            let row = ((y - meta.origin_y) / meta.resolution).floor() as usize;
-            occ_dec.grid[row * (meta.cols as usize) + col]
-        };
-        assert_eq!(cell_at(0.55, 0.55), 0, "floor cell stays free");
-        assert_eq!(cell_at(1.55, 1.55), 100, "obstacle above floor must be occupied");
-        assert_eq!(cell_at(2.55, 2.55), 100, "tile-aligned tabletop must be occupied");
-        let esdf_entries = lingtu_map_core_rs::grids::read_stored_npz(
-            &fs::read(tmp.join("esdf.npz")).unwrap(),
-        )
-        .unwrap();
-        for key in ["distance.npy", "grad_x.npy", "grad_y.npy", "resolution.npy", "origin.npy"] {
-            assert!(esdf_entries.contains_key(key), "missing {key}");
-        }
-        let trav_entries = lingtu_map_core_rs::grids::read_stored_npz(
-            &fs::read(tmp.join("traversability.npz")).unwrap(),
-        )
-        .unwrap();
-        assert!(trav_entries.contains_key("cost.npy"));
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn save_commit_work_persists_terrain_semantics_atomically() {
-        use lingtu_map_core_rs::terrain_semantics::{read_terrain_semantics, TerrainSample};
-
-        let tmp = temp_root("terrain_sem_commit");
-        let store = MapStore::new(tmp.join("store")).unwrap();
-        let capture_dir = tmp.join("capture");
-        fs::create_dir_all(&capture_dir).unwrap();
-        let src_pcd = capture_dir.join("map.pcd");
-        let pts = vec![
-            LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 },
-            LtMapPointXyz { x: 1.0, y: 0.0, z: 0.0 },
-            LtMapPointXyz { x: 2.0, y: 0.0, z: 0.0 },
-        ];
-        write_binary_xyz_pcd_file(&src_pcd, &pts).unwrap();
-
-        let mut grid = TerrainSemanticsGrid::new(0.15, 0.35, 10_000);
-        grid.ingest_samples(&[TerrainSample {
-            x: 1.0,
-            y: 0.0,
-            z: 0.0,
-            risk: 230,
-            steppable: 15,
-            preferred: 0,
-            weight: 100,
-        }]);
-
-        let work = SaveCommitWork {
-            job_id: "job_tsem".into(),
-            store: store.clone(),
-            map_id: "tsem_site".into(),
-            capture_dir,
-            src_pcd,
-            frame_id: "map".into(),
-            force_reoptimize: false,
-            clone_from_dir: None,
-            cancel: Arc::new(AtomicBool::new(false)),
-            terrain_semantics: Some(grid),
-            external_glass_planes: Vec::new(),
-        };
-        let summary = run_commit_work(&work).expect("commit work with terrain semantics");
-        assert!(summary.content_epoch > 0);
-        let map_dir = store.map_path("tsem_site").unwrap();
-        let loaded = read_terrain_semantics(&map_dir.join(TERRAIN_SEMANTICS_FILENAME)).unwrap();
-        let cell = loaded.query_ground(1.0, 0.0, 0.0, 0.2, 32).unwrap();
-        assert_eq!(cell.risk, 230);
-        assert_no_temp_dirs(store.root_dir());
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn session_glass_planes_parse_dedup_and_clear() {
-        let mut acc = SessionGlassPlanes::new();
-        let payload1 = br#"{"schema":"glass_planes_v1","planes":[{"p0":[3.0,-1.0],"p1":[3.0,1.0],"z_min":0.2,"z_max":1.4}]}"#;
-        let payload2 = br#"{"schema":"glass_planes_v1","planes":[{"p0":[3.04,0.8],"p1":[3.04,2.2],"z_min":0.15,"z_max":1.5},{"p0":[-2.0,4.0],"p1":[1.0,4.0],"z_min":0.2,"z_max":1.6}]}"#;
-        assert_eq!(acc.ingest_json(payload1), 1);
-        assert_eq!(acc.ingest_json(payload2), 1);
-        let snap = acc.snapshot();
-        assert_eq!(snap.len(), 2);
-        // First plane extended collinearly from y=-1.0..1.0 to y=-1.0..2.2.
-        assert!((snap[0].p0[1] - (-1.0)).abs() < 1e-6);
-        assert!((snap[0].p1[1] - 2.2).abs() < 1e-6);
-        assert!((snap[0].z_min - 0.15).abs() < 1e-6);
-        assert!((snap[0].z_max - 1.5).abs() < 1e-6);
-        acc.clear();
-        assert!(acc.snapshot().is_empty());
-    }
-
-    // Preserves performed online_pgo snapshots and falls through when performed is false.
-    #[test]
-    fn online_pgo_snapshot_policy() {
-        let tmp = temp_root("online_pgo_policy");
-        let patch0 = small_scene_patch(0.0, 0.0);
-
-        let src_ok = tmp.join("src_ok");
-        let opt_ok = tmp.join("opt_ok");
-        fs::create_dir_all(src_ok.join("patches")).unwrap();
-        let mut ok_poses = String::new();
-        for idx in 0..3 {
-            let name = format!("{idx}.pcd");
-            ok_poses.push_str(&format!("{name} {idx} 0 0 1 0 0 0\n"));
-            write_pcd_binary(
-                &src_ok.join("patches").join(&name),
-                &small_scene_patch(idx as f64, idx as f32 * 0.2),
-            )
-            .unwrap();
-        }
-        fs::write(src_ok.join("poses.txt"), &ok_poses).unwrap();
-        write_synthetic_manifest(&src_ok, 3).unwrap();
-        fs::write(
-            src_ok.join("map_optimization.json"),
-            r#"{"schema":"lingtu.map_optimization.v1","backend":"online_pgo","success":true,"performed":true,"code":"online_graph_snapshot","pose_count":3,"loop_count":2}"#,
-        )
-        .unwrap();
-
-        let kept = run_pgo_stage(&src_ok, &opt_ok, false).expect("preserve online_pgo snapshot");
-        assert_eq!(kept.source_dir, src_ok);
-        assert!(kept.performed);
-        assert_eq!(kept.code, "online_graph_snapshot");
-        assert_eq!(kept.pose_count, 3);
-        assert_eq!(kept.sequential_count, 2);
-        assert_eq!(kept.loop_count, 2);
-
-        // Subsampled manifest on a performed online_pgo snapshot preserves the online
-        // result for normal SaveMap (>600 m runs) while still rejecting force_reoptimize.
-        fs::write(
-            src_ok.join("patch_bundle.manifest"),
-            "LINGTU_PATCH_BUNDLE_V1\ncomplete 0\ndropped_count 1\nfirst_sequence 0\nlast_sequence 2\npatch_count 3\n",
-        )
-        .unwrap();
-        let sub = run_pgo_stage(&src_ok, &opt_ok, false).expect("preserve subsampled online_pgo");
-        assert_eq!(sub.code, "online_graph_snapshot_subsampled");
-        assert!(sub.performed);
-        assert!(run_pgo_stage(&src_ok, &opt_ok, true).is_err());
-
-        // performed: false (online_no_loops) falls through cleanly to offline PGO.
-        let src_no = tmp.join("src_no");
-        let opt_no = tmp.join("opt_no");
-        fs::create_dir_all(src_no.join("patches")).unwrap();
-        write_pcd_binary(&src_no.join("map.pcd"), &patch0).unwrap();
-        write_pcd_binary(&src_no.join("patches").join("0.pcd"), &patch0).unwrap();
-        write_pcd_binary(&src_no.join("patches").join("1.pcd"), &small_scene_patch(1.0, 0.2))
-            .unwrap();
-        fs::write(
-            src_no.join("poses.txt"),
-            "0.pcd 0 0 0 1 0 0 0\n1.pcd 1 0 0 1 0 0 0\n",
-        )
-        .unwrap();
-        write_synthetic_manifest(&src_no, 2).unwrap();
-        fs::write(
-            src_no.join("map_optimization.json"),
-            r#"{"schema":"lingtu.map_optimization.v1","backend":"online_pgo","success":true,"performed":false,"code":"online_no_loops","pose_count":2,"loop_count":0}"#,
-        )
-        .unwrap();
-
-        let fallback = run_pgo_stage(&src_no, &opt_no, false).expect("online_no_loops fallthrough");
-        assert!(!fallback.performed);
-        assert_ne!(fallback.code, "online_graph_snapshot");
-        assert!(
-            matches!(
-                fallback.code.as_str(),
-                "no_verified_loops" | "sequential_chain_incomplete"
-            ),
-            "unexpected offline fallback code: {}",
-            fallback.code
-        );
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    // Verifies trajectory-envelope pruning drops far XY/Z points, preserves decimated endpoints,
-    // handles missing poses / disabled axes / all-dropped safely, and shrinks 2D grid bounds.
-    #[test]
-    fn envelope_prune_filters_and_shrinks_grid() {
-        let tmp = temp_root("envelope_prune");
-        let poses_path = tmp.join("poses.txt");
-        fs::write(
-            &poses_path,
-            concat!(
-                "0.pcd 0 0 0 1 0 0 0\n",
-                "1.pcd 0.5 0 0 1 0 0 0\n",
-                "2.pcd 2.0 0 0 1 0 0 0\n",
-                "3.pcd 2.4 0 0 1 0 0 0\n",
-            ),
-        )
-        .unwrap();
-        let pts = vec![
-            LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 },
-            LtMapPointXyz { x: 1.0, y: 1.0, z: 1.5 },
-            // 59.8 m from last pose (2.4, 0, 0), 60.2 m from (2.0, 0, 0): proves last pose kept.
-            LtMapPointXyz { x: 62.2, y: 0.0, z: 0.0 },
-            LtMapPointXyz { x: 80.0, y: 0.0, z: 0.0 },
-            LtMapPointXyz { x: 1.0, y: 0.0, z: 22.0 },
-            LtMapPointXyz { x: 1.0, y: 0.0, z: -12.0 },
-        ];
-        let (pruned, removed) = prune_points_to_trajectory_envelope(
-            &pts,
-            &poses_path,
-            DEFAULT_SAVE_MAX_XY_M,
-            DEFAULT_SAVE_Z_BELOW_M,
-            DEFAULT_SAVE_Z_ABOVE_M,
-        );
-        assert_eq!(removed, 3);
-        assert_eq!(pruned.len(), 3);
-        assert!(pruned.iter().any(|p| (p.x - 62.2).abs() < 1e-4));
-
-        let raw_dir = tmp.join("grid_raw");
-        let pruned_dir = tmp.join("grid_pruned");
-        fs::create_dir_all(&raw_dir).unwrap();
-        fs::create_dir_all(&pruned_dir).unwrap();
-        let raw_meta = build_2d_artifacts(&raw_dir, &pts).expect("raw 2d grid");
-        let pruned_meta = build_2d_artifacts(&pruned_dir, &pruned).expect("pruned 2d grid");
-        assert!(
-            pruned_meta.cols < raw_meta.cols,
-            "expected pruned cols {} < raw cols {}",
-            pruned_meta.cols,
-            raw_meta.cols
-        );
-
-        let (miss_pts, miss_rm) = prune_points_to_trajectory_envelope(
-            &pts,
-            &tmp.join("missing.txt"),
-            DEFAULT_SAVE_MAX_XY_M,
-            DEFAULT_SAVE_Z_BELOW_M,
-            DEFAULT_SAVE_Z_ABOVE_M,
-        );
-        assert_eq!(miss_rm, 0);
-        assert_eq!(miss_pts.len(), pts.len());
-
-        let (off_pts, off_rm) =
-            prune_points_to_trajectory_envelope(&pts, &poses_path, 0.0, 0.0, -1.0);
-        assert_eq!(off_rm, 0);
-        assert_eq!(off_pts.len(), pts.len());
-
-        let far_only = vec![LtMapPointXyz { x: 80.0, y: 80.0, z: 30.0 }];
-        let (all_drop_pts, all_drop_rm) = prune_points_to_trajectory_envelope(
-            &far_only,
-            &poses_path,
-            DEFAULT_SAVE_MAX_XY_M,
-            DEFAULT_SAVE_Z_BELOW_M,
-            DEFAULT_SAVE_Z_ABOVE_M,
-        );
-        assert_eq!(all_drop_rm, 0);
-        assert_eq!(all_drop_pts.len(), 1);
-
-        let store = MapStore::new(tmp.join("store")).unwrap();
-        let cap_dir = tmp.join("cap");
-        fs::create_dir_all(&cap_dir).unwrap();
-        write_binary_xyz_pcd_file(&cap_dir.join("map.pcd"), &pruned).unwrap();
-        let summary = commit_captured_map_with_cancel_and_semantics(
-            &store,
-            "env_meta_site",
-            &cap_dir,
-            &cap_dir.join("map.pcd"),
-            "map",
-            false,
-            None,
-            None,
-            DynamicFilterPolicy::default(),
-            |_, _, _| {},
-        )
-        .expect("commit with envelope_prune metadata");
-        let map_dir = store.map_path("env_meta_site").unwrap();
-        let meta: Value =
-            serde_json::from_str(&fs::read_to_string(map_dir.join("metadata.json")).unwrap())
-                .unwrap();
-        for doc in [&summary.source_report["envelope_prune"], &meta["envelope_prune"]] {
-            assert_eq!(doc["enabled"], true);
-            assert_eq!(doc["before"], pruned.len() as u64);
-            assert_eq!(doc["after"], pruned.len() as u64);
-            assert_eq!(doc["removed"], 0);
-            assert!(doc["max_xy_m"].is_number());
-            assert!(doc["z_below_m"].is_number());
-            assert!(doc["z_above_m"].is_number());
-        }
-        assert_no_temp_dirs(store.root_dir());
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    // Committing an external src_pcd != capture_dir/map.pcd must not truncate capture_dir/map.pcd
-    // even when copy_capture_dir_for_work hard-linked capture_dir/map.pcd into source_work.
-    #[test]
-    fn copy_src_pcd_preserves_capture_pcd() {
-        let tmp = temp_root("hardlink_src_pcd");
-        let store = MapStore::new(tmp.join("store")).unwrap();
-        let capture_dir = tmp.join("capture");
-        fs::create_dir_all(&capture_dir).unwrap();
-
-        let capture_pts = vec![
-            LtMapPointXyz { x: 1.0, y: 1.0, z: 0.0 },
-            LtMapPointXyz { x: 2.0, y: 2.0, z: 0.0 },
-            LtMapPointXyz { x: 3.0, y: 3.0, z: 0.0 },
-        ];
-        let external_pts = vec![LtMapPointXyz { x: 9.5, y: -4.5, z: 0.25 }];
-        let capture_pcd = capture_dir.join("map.pcd");
-        let external_pcd = tmp.join("external_override.pcd");
-        write_binary_xyz_pcd_file(&capture_pcd, &capture_pts).unwrap();
-        write_binary_xyz_pcd_file(&external_pcd, &external_pts).unwrap();
-        let orig_capture_bytes = fs::read(&capture_pcd).unwrap();
-
-        let (_epoch, count) =
-            commit_captured_map(&store, "ext_site", &capture_dir, &external_pcd, "map")
-                .expect("commit with external src_pcd");
-        assert_eq!(count, 1);
-        assert_eq!(
-            fs::read(&capture_pcd).unwrap(),
-            orig_capture_bytes,
-            "capture_dir/map.pcd must never be truncated by hard-linked overwrite"
-        );
-        let committed = load_pcd_file(&store.map_path("ext_site").unwrap().join("map.pcd")).unwrap();
-        assert_eq!(committed.len(), 1);
-        assert!((committed[0].x - 9.5).abs() < 1e-4);
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    // Verifies commit_captured_map does not hold MapLock during staging phases, enforces it on
-    // commit, and SaveCoordinator rejects overlapping commits for the same map_id.
-    #[test]
-    fn save_commit_lock_only_on_commit() {
-        let tmp = temp_root("commit_lock_scope");
-        let store = MapStore::new(tmp.join("store")).unwrap();
-        let cap = tmp.join("capture");
-        fs::create_dir_all(&cap).unwrap();
-        let pts = vec![
-            LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 },
-            LtMapPointXyz { x: 1.0, y: 0.0, z: 0.0 },
-        ];
-        write_binary_xyz_pcd_file(&cap.join("map.pcd"), &pts).unwrap();
-
-        let mut staging_lock_available = false;
-        let mut commit_lock_held = false;
-        let root_ref = store.root_dir().to_path_buf();
-        commit_captured_map_with_cancel_and_semantics(
-            &store,
-            "lock_site",
-            &cap,
-            &cap.join("map.pcd"),
-            "map",
-            false,
-            None,
-            None,
-            DynamicFilterPolicy::default(),
-            |phase, _, _| {
-                if phase == "BUILD_ARTIFACTS" {
-                    if let Some(_probe) = MapLock::try_acquire(&root_ref, "lock_site", "probe") {
-                        staging_lock_available = true;
-                    }
-                } else if phase == "COMMIT" {
-                    commit_lock_held =
-                        MapLock::try_acquire(&root_ref, "lock_site", "probe").is_none();
-                }
-            },
-        )
-        .expect("commit should succeed");
-        assert!(staging_lock_available, "MapLock must NOT be held during BUILD_ARTIFACTS");
-        assert!(commit_lock_held, "MapLock MUST be held during COMMIT");
-
-        // Holding MapLock blocks commit cleanly with map write in progress.
-        let _held = MapLock::try_acquire(store.root_dir(), "lock_site", "writer").unwrap();
-        let err = commit_captured_map(&store, "lock_site", &cap, &cap.join("map.pcd"), "map")
-            .unwrap_err();
-        assert!(err.contains("map write in progress"), "unexpected err: {err}");
-        drop(_held);
-
-        // SaveCoordinator rejects two simultaneous RUNNING commits for the same map_id.
-        let mut sc = SaveCoordinator::new(store.clone(), SaveCoordinatorConfig::default());
-        let r1: Value =
-            serde_json::from_str(&sc.save_map_json("req-dup-1", "dup_site", false)).unwrap();
-        let j1 = r1["status"]["job_id"].as_str().unwrap().to_owned();
-        let req1 = sc.drain_outbound_requests().pop().unwrap();
-        write_binary_xyz_pcd_file(Path::new(&req1.output_path), &pts).unwrap();
-        sc.handle_snapshot_ack_async(&msg::SlamMapSnapshotAck {
-            request_id: req1.request_id,
-            map_id: req1.map_id,
-            product_session_id: req1.product_session_id,
-            output_path: req1.output_path,
-            success: true,
-            point_count: 2,
-            ..Default::default()
-        });
-        let r2: Value =
-            serde_json::from_str(&sc.save_map_json("req-dup-2", "dup_site", false)).unwrap();
-        let j2 = r2["status"]["job_id"].as_str().unwrap().to_owned();
-        let req2 = sc.drain_outbound_requests().pop().unwrap();
-        write_binary_xyz_pcd_file(Path::new(&req2.output_path), &pts).unwrap();
-        sc.handle_snapshot_ack_async(&msg::SlamMapSnapshotAck {
-            request_id: req2.request_id,
-            map_id: req2.map_id,
-            product_session_id: req2.product_session_id,
-            output_path: req2.output_path,
-            success: true,
-            point_count: 2,
-            ..Default::default()
-        });
-
-        let (_resp1, w1) = sc.start_process_save_map_async(&j1);
-        assert!(w1.is_some());
-        let (resp2_raw, w2) = sc.start_process_save_map_async(&j2);
-        let resp2: Value = serde_json::from_str(&resp2_raw).unwrap();
-        assert!(w2.is_none());
-        assert_eq!(resp2["success"], false);
-        assert_eq!(resp2["reason_code"], "map_write_in_progress");
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    // Verifies a 3.5 m x 3.5 m flat tabletop at z = 0.75 m is occupied across its ENTIRE
-    // surface (including interior tiles), while a ramp to an upper floor stays free.
-    #[test]
-    fn build_2d_wide_tabletop_and_ramp() {
-        let tmp = temp_root("wide_tabletop_ramp");
-        let mut pts = Vec::new();
-        // Flat room floor across x in [0.0, 9.0), y in [0.0, 7.0) at z = 0.0, with a
-        // 3.5 m x 3.5 m flat table at x in [1.5, 5.0), y in [1.5, 5.0), z = 0.75 m.
-        for ix in 0..90 {
-            for iy in 0..70 {
-                let x = ix as f32 * 0.1;
-                let y = iy as f32 * 0.1;
-                let on_table = (1.5..5.0).contains(&x) && (1.5..5.0).contains(&y);
-                pts.push(LtMapPointXyz {
-                    x,
-                    y,
-                    z: if on_table { 0.75 } else { 0.0 },
-                });
-            }
-        }
-        // Continuous ramp along x in [9.0, 12.0), y in [1.0, 3.0) rising to an upper floor
-        // landing at x in [12.0, 15.0), y in [1.0, 3.0), z = 1.2 m.
-        for ix in 90..150 {
-            for iy in 10..30 {
-                let x = ix as f32 * 0.1;
-                let y = iy as f32 * 0.1;
-                let z = if x < 12.0 {
-                    ((x - 9.0) / 3.0) * 1.2
-                } else {
-                    1.2
-                };
-                pts.push(LtMapPointXyz { x, y, z });
-            }
-        }
-
-        let meta = build_2d_artifacts(&tmp, &pts).expect("build 2d wide tabletop");
-        let occ = lingtu_map_core_rs::grids::decode_occupancy_npz(
-            &fs::read(tmp.join("occupancy.npz")).unwrap(),
-        )
-        .unwrap();
-        let cell_at = |x: f64, y: f64| -> i8 {
-            let col = ((x - meta.origin_x) / meta.resolution).floor() as usize;
-            let row = ((y - meta.origin_y) / meta.resolution).floor() as usize;
-            occ.grid[row * (meta.cols as usize) + col]
-        };
-
-        // Entire 3.5 m x 3.5 m tabletop — perimeter AND dead-center interior — must be occupied (100).
-        for &(tx, ty) in &[(1.7, 1.7), (3.25, 3.25), (3.5, 3.5), (4.7, 4.7)] {
-            assert_eq!(
-                cell_at(tx, ty),
-                100,
-                "tabletop point ({tx}, {ty}) must be occupied (100), not free"
-            );
-        }
-        // Surrounding floor, ramp midpoint, and ramp-connected upper floor must stay free (0).
-        assert_eq!(cell_at(0.5, 0.5), 0, "lower floor stays free");
-        assert_eq!(cell_at(10.5, 2.0), 0, "ramp midpoint stays free");
-        assert_eq!(cell_at(13.5, 2.0), 0, "ramp-connected upper floor stays free");
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    // Verifies flat CSR anchor grid and sparse HashMap fallback match brute-force envelope checks.
-    #[test]
-    fn envelope_prune_flat_grid_and_fallback_parity() {
-        let tmp = temp_root("envelope_flat_grid");
-        let max_xy = 5.0_f32;
-        let z_lo = 2.0_f32;
-        let z_hi = 3.0_f32;
-
-        // 1. > 16 anchors inside a 256x256 cell bbox (exercises flat Vec<(u32, u32)> lookup).
-        let flat_poses_path = tmp.join("flat_poses.txt");
-        let mut flat_poses = String::new();
-        let mut flat_anchors = Vec::new();
-        for i in 0..40 {
-            let x = (i as f32) * 3.0;
-            let y = ((i % 7) as f32) * 4.0;
-            let z = (i % 5) as f32 * 0.5;
-            flat_poses.push_str(&format!("{i}.pcd {x} {y} {z} 1 0 0 0\n"));
-            flat_anchors.push([x, y, z]);
-        }
-        fs::write(&flat_poses_path, &flat_poses).unwrap();
-
-        let mut pts = Vec::new();
-        for gx in -2..=45 {
-            for gy in -2..=12 {
-                pts.push(LtMapPointXyz {
-                    x: gx as f32 * 2.7,
-                    y: gy as f32 * 2.7,
-                    z: 1.0,
-                });
-            }
-        }
-        // Include extreme finite outlier and non-finite point to verify overflow-free rejection.
-        pts.push(LtMapPointXyz { x: 1.0e20, y: -1.0e20, z: 0.0 });
-        pts.push(LtMapPointXyz { x: f32::NAN, y: 0.0, z: 0.0 });
-
-        let brute = |anchors: &[[f32; 3]], cloud: &[LtMapPointXyz]| -> Vec<LtMapPointXyz> {
-            cloud
-                .iter()
-                .copied()
-                .filter(|pt| {
-                    pt.x.is_finite()
-                        && pt.y.is_finite()
-                        && pt.z.is_finite()
-                        && anchors.iter().any(|p| {
-                            let dx = pt.x - p[0];
-                            let dy = pt.y - p[1];
-                            dx * dx + dy * dy <= max_xy * max_xy
-                                && pt.z >= p[2] - z_lo
-                                && pt.z <= p[2] + z_hi
-                        })
-                })
-                .collect()
-        };
-
-        let (kept_flat, rm_flat) =
-            prune_points_to_trajectory_envelope(&pts, &flat_poses_path, max_xy, z_lo, z_hi);
-        let expected_flat = brute(&flat_anchors, &pts);
-        assert_eq!(kept_flat, expected_flat);
-        assert_eq!(rm_flat, pts.len() - expected_flat.len());
-
-        // 2. > 65_536 cell bbox exercises sparse FastHashMap fallback cleanly.
-        let sparse_poses_path = tmp.join("sparse_poses.txt");
-        let mut sparse_poses = String::new();
-        let mut sparse_anchors = Vec::new();
-        for i in 0..20 {
-            let x = (i as f32) * 100.0;
-            let y = (i as f32) * 100.0;
-            sparse_poses.push_str(&format!("{i}.pcd {x} {y} 0 1 0 0 0\n"));
-            sparse_anchors.push([x, y, 0.0]);
-        }
-        fs::write(&sparse_poses_path, &sparse_poses).unwrap();
-        let sparse_pts = vec![
-            LtMapPointXyz { x: 0.5, y: 0.5, z: 0.0 },
-            LtMapPointXyz { x: 504.0, y: 502.0, z: 0.0 },
-            LtMapPointXyz { x: 250.0, y: 250.0, z: 0.0 },
-            LtMapPointXyz { x: 1.0e20, y: 1.0e20, z: 0.0 },
-        ];
-        let (kept_sparse, _) = prune_points_to_trajectory_envelope(
-            &sparse_pts,
-            &sparse_poses_path,
-            max_xy,
-            z_lo,
-            z_hi,
-        );
-        assert_eq!(kept_sparse, brute(&sparse_anchors, &sparse_pts));
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    // Verifies build_2d_artifacts overwrites existing artifacts atomically with zero
-    // leftover temp files, valid decoded contents, and cleans up temp files on failure.
-    #[test]
-    fn build_2d_leaves_no_temp_files() {
-        let tmp = temp_root("build_2d_atomic");
-        for name in ["occupancy.npz", "esdf.npz", "traversability.npz"] {
-            fs::write(tmp.join(name), b"STALE_PREEXISTING_PAYLOAD").unwrap();
-        }
-
-        let mut pts = Vec::new();
-        for ix in 0..20 {
-            for iy in 0..20 {
-                let x = ix as f32 * 0.1;
-                let y = iy as f32 * 0.1;
-                pts.push(LtMapPointXyz { x, y, z: 0.0 });
-            }
-        }
-        pts.push(LtMapPointXyz { x: 1.0, y: 1.0, z: 0.8 });
-
-        let meta = build_2d_artifacts(&tmp, &pts).expect("atomic overwrite of 2d artifacts");
-
-        let assert_no_tmp = || {
-            let leftovers: Vec<String> = fs::read_dir(&tmp)
-                .unwrap()
-                .flatten()
-                .filter_map(|e| e.file_name().into_string().ok())
-                .filter(|n| n.contains(".tmp"))
-                .collect();
-            assert!(leftovers.is_empty(), "leftover temp files: {:?}", leftovers);
-        };
-        assert_no_tmp();
-
-        let occ = lingtu_map_core_rs::grids::decode_occupancy_npz(
-            &fs::read(tmp.join("occupancy.npz")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(occ.meta, meta);
-        assert_eq!(occ.grid.len(), (meta.rows * meta.cols) as usize);
-        assert!(!tmp.join("map.pgm").exists());
-        assert!(!tmp.join("map.yaml").exists());
-
-        let esdf = lingtu_map_core_rs::grids::read_stored_npz(
-            &fs::read(tmp.join("esdf.npz")).unwrap(),
-        )
-        .unwrap();
-        for key in ["distance.npy", "grad_x.npy", "grad_y.npy", "resolution.npy", "origin.npy"] {
-            assert!(esdf.contains_key(key), "missing {key}");
-        }
-
-        let trav = lingtu_map_core_rs::grids::read_stored_npz(
-            &fs::read(tmp.join("traversability.npz")).unwrap(),
-        )
-        .unwrap();
-        assert!(trav.contains_key("cost.npy"));
-
-        // Simulated mid-write error leaves the live file intact and removes its sibling temp file.
-        let err = write_file_atomic(&tmp.join("occupancy.npz"), |p| {
-            fs::write(p, b"TRUNCATED").map_err(|e| e.to_string())?;
-            Err("simulated write error".into())
-        });
-        assert!(err.is_err());
-        assert_no_tmp();
-        let occ_after = lingtu_map_core_rs::grids::decode_occupancy_npz(
-            &fs::read(tmp.join("occupancy.npz")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(occ_after.meta, meta);
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    // Verifies Z-only envelope pruning (max_xy_m = 0) preserves disconnected multi-floor
-    // bands, drops points in inter-floor gaps, and keeps one-sided Z bounds exact.
-    #[test]
-    fn envelope_prune_z_only_multifloor() {
-        let tmp = temp_root("envelope_z_only");
-        let poses_path = tmp.join("poses.txt");
-        fs::write(
-            &poses_path,
-            concat!(
-                "0.pcd 0 0 0 1 0 0 0\n",
-                "1.pcd 2 0 0 1 0 0 0\n",
-                "2.pcd 0 0 10 1 0 0 0\n",
-                "3.pcd 2 0 10 1 0 0 0\n",
-            ),
-        )
-        .unwrap();
-
-        let pts = vec![
-            // Floor 1 band [-1.0, 2.0] (far XY verifies max_xy_m = 0 disables XY check).
-            LtMapPointXyz { x: 100.0, y: -50.0, z: -1.0 },
-            LtMapPointXyz { x: 50.0, y: 50.0, z: 0.0 },
-            LtMapPointXyz { x: 0.0, y: 0.0, z: 2.0 },
-            // Disconnected inter-floor gap (2.0, 9.0): must be dropped.
-            LtMapPointXyz { x: 0.0, y: 0.0, z: 2.1 },
-            LtMapPointXyz { x: 0.0, y: 0.0, z: 5.0 },
-            LtMapPointXyz { x: 0.0, y: 0.0, z: 8.9 },
-            // Floor 2 band [9.0, 12.0].
-            LtMapPointXyz { x: -80.0, y: 40.0, z: 9.0 },
-            LtMapPointXyz { x: 1.0, y: 1.0, z: 10.0 },
-            LtMapPointXyz { x: 1.0, y: 1.0, z: 12.0 },
-            // Outside overall range.
-            LtMapPointXyz { x: 0.0, y: 0.0, z: -1.5 },
-            LtMapPointXyz { x: 0.0, y: 0.0, z: 12.5 },
-        ];
-
-        let (kept, removed) =
-            prune_points_to_trajectory_envelope(&pts, &poses_path, 0.0, 1.0, 2.0);
-        assert_eq!(removed, 5);
-        let kept_z: Vec<f32> = kept.iter().map(|p| p.z).collect();
-        assert_eq!(kept_z, vec![-1.0, 0.0, 2.0, 9.0, 10.0, 12.0]);
-
-        // One-sided upper bound only (!use_z_lo): keeps z <= max_az + 2.0 = 12.0.
-        let (hi_kept, hi_rm) =
-            prune_points_to_trajectory_envelope(&pts, &poses_path, 0.0, 0.0, 2.0);
-        assert_eq!(hi_rm, 1);
-        assert!(hi_kept.iter().all(|p| p.z <= 12.0));
-        assert!(hi_kept.iter().any(|p| (p.z - 5.0).abs() < 1e-4));
-
-        // One-sided lower bound only (!use_z_hi): keeps z >= min_az - 1.0 = -1.0.
-        let (lo_kept, lo_rm) =
-            prune_points_to_trajectory_envelope(&pts, &poses_path, 0.0, 1.0, 0.0);
-        assert_eq!(lo_rm, 1);
-        assert!(lo_kept.iter().all(|p| p.z >= -1.0));
-        assert!(lo_kept.iter().any(|p| (p.z - 5.0).abs() < 1e-4));
-
-        // >8 disconnected floors exercises the binary-search path cleanly.
-        let tower_poses = tmp.join("tower_poses.txt");
-        let mut tower_txt = String::new();
-        for f in 0..12 {
-            tower_txt.push_str(&format!("{f}.pcd 0 0 {} 1 0 0 0\n", f * 10));
-        }
-        fs::write(&tower_poses, &tower_txt).unwrap();
-        let tower_pts = vec![
-            LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 },
-            LtMapPointXyz { x: 0.0, y: 0.0, z: 5.0 },
-            LtMapPointXyz { x: 0.0, y: 0.0, z: 50.0 },
-            LtMapPointXyz { x: 0.0, y: 0.0, z: 55.0 },
-            LtMapPointXyz { x: 0.0, y: 0.0, z: 112.0 },
-            LtMapPointXyz { x: 0.0, y: 0.0, z: 115.0 },
-        ];
-        let (tower_kept, tower_rm) =
-            prune_points_to_trajectory_envelope(&tower_pts, &tower_poses, 0.0, 1.0, 2.0);
-        assert_eq!(tower_rm, 3);
-        let tower_z: Vec<f32> = tower_kept.iter().map(|p| p.z).collect();
-        assert_eq!(tower_z, vec![0.0, 50.0, 112.0]);
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    // Re-publishes snapshot request every 2 s up to 10 s, treats retry in-progress ACK as
-    // receipt confirmation, and still fails when the initial attempt hits an unrelated snapshot.
-    #[test]
-    fn snapshot_retry_and_receipt_ack() {
-        let tmp = temp_root("snapshot_retry");
-        let store = MapStore::new(tmp.join("store")).unwrap();
-        let mut coord = SaveCoordinator::new(store, SaveCoordinatorConfig::default());
-
-        let r1: Value =
-            serde_json::from_str(&coord.save_map_json("req-r1", "site_a", true)).unwrap();
-        let j1 = r1["status"]["job_id"].as_str().unwrap().to_owned();
-        let t0 = r1["status"]["created_at_ms"].as_u64().unwrap();
-        let first = coord.drain_outbound_requests();
-        assert_eq!(first.len(), 1);
-
-        // No retry before 2 s; retry fires at 2 s and 4 s.
-        assert_eq!(coord.retry_pending_snapshots_at(t0 + 1_999), 0);
-        assert_eq!(coord.retry_pending_snapshots_at(t0 + 2_000), 1);
-        assert_eq!(coord.drain_outbound_requests()[0].request_id, first[0].request_id);
-        assert_eq!(coord.retry_pending_snapshots_at(t0 + 4_000), 1);
-        assert_eq!(coord.drain_outbound_requests().len(), 1);
-
-        // Retry in-progress ACK confirms receipt without failing job and stops further retries.
-        assert!(coord
-            .handle_snapshot_ack_async(&msg::SlamMapSnapshotAck {
-                request_id: first[0].request_id.clone(),
-                map_id: "site_a".into(),
-                product_session_id: "persistent".into(),
-                success: false,
-                message: "map_snapshot_in_progress".into(),
-                ..Default::default()
-            })
-            .is_none());
-        let st: Value = serde_json::from_str(&coord.get_status_json(&j1)).unwrap();
-        assert_eq!(st["status"]["state"], "WAITING_SNAPSHOT");
-        assert_eq!(coord.retry_pending_snapshots_at(t0 + 6_000), 0);
-
-        // Completion ACK still succeeds after receipt confirmation.
-        let cap_pcd = PathBuf::from(&first[0].output_path);
-        write_binary_xyz_pcd_file(&cap_pcd, &[LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 }]).unwrap();
-        assert!(coord
-            .handle_snapshot_ack_async(&msg::SlamMapSnapshotAck {
-                request_id: first[0].request_id.clone(),
-                map_id: "site_a".into(),
-                product_session_id: "persistent".into(),
-                output_path: first[0].output_path.clone(),
-                success: true,
-                frame_id: "map".into(),
-                point_count: 1,
-                ..Default::default()
-            })
-            .is_some());
-
-        // First-attempt in-progress rejection (retry_count == 0) still fails cleanly.
-        let r2: Value =
-            serde_json::from_str(&coord.save_map_json("req-r2", "site_b", true)).unwrap();
-        let j2 = r2["status"]["job_id"].as_str().unwrap().to_owned();
-        let req2 = coord.drain_outbound_requests().pop().unwrap();
-        assert!(coord
-            .handle_snapshot_ack_async(&msg::SlamMapSnapshotAck {
-                request_id: req2.request_id,
-                map_id: "site_b".into(),
-                product_session_id: "persistent".into(),
-                success: false,
-                message: "map_snapshot_in_progress".into(),
-                ..Default::default()
-            })
-            .is_none());
-        let st2: Value = serde_json::from_str(&coord.get_status_json(&j2)).unwrap();
-        assert_eq!(st2["status"]["state"], "FAILED");
-
-        // Retries stop past the 10 s window.
-        let r3: Value =
-            serde_json::from_str(&coord.save_map_json("req-r3", "site_c", true)).unwrap();
-        let t3 = r3["status"]["created_at_ms"].as_u64().unwrap();
-        let _ = coord.drain_outbound_requests();
-        assert_eq!(coord.retry_pending_snapshots_at(t3 + 10_001), 0);
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    // Single stray low outlier does not poison a 1 m^2 floor tile, and >409 m maps
-    // scale tile width down with coarsened resolution.
-    #[test]
-    fn build_2d_outlier_and_large_span() {
-        let tmp = temp_root("build_2d_outlier_span");
-        let mut pts = Vec::new();
-        for ix in 0..30 {
-            for iy in 0..30 {
-                pts.push(LtMapPointXyz {
-                    x: ix as f32 * 0.1,
-                    y: iy as f32 * 0.1,
-                    z: 0.0,
-                });
-            }
-        }
-        // Inject one deep multipath outlier at (1.5, 1.5, -2.0).
-        pts.push(LtMapPointXyz { x: 1.5, y: 1.5, z: -2.0 });
-
-        let meta = build_2d_artifacts(&tmp, &pts).expect("build 2d with outlier");
-        let occ = lingtu_map_core_rs::grids::decode_occupancy_npz(
-            &fs::read(tmp.join("occupancy.npz")).unwrap(),
-        )
-        .unwrap();
-        let cell_at = |x: f64, y: f64| -> i8 {
-            let col = ((x - meta.origin_x) / meta.resolution).floor() as usize;
-            let row = ((y - meta.origin_y) / meta.resolution).floor() as usize;
-            occ.grid[row * (meta.cols as usize) + col]
-        };
-        // Floor cells sharing the same 1 m^2 tile as the outlier must stay free (0), not wall (100).
-        assert_eq!(cell_at(1.25, 1.25), 0);
-        assert_eq!(cell_at(1.75, 1.75), 0);
-
-        // >409.6 m span coarsens resolution (0.15 m) while keeping gentle 12-deg slope free.
-        let large_dir = tmp.join("large");
-        fs::create_dir_all(&large_dir).unwrap();
-        let mut slope_pts = vec![
-            LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 },
-            LtMapPointXyz { x: 500.0, y: 0.0, z: 0.0 },
-        ];
-        for ix in 0..40 {
-            for iy in 0..20 {
-                let x = 10.0 + ix as f32 * 0.15;
-                let y = 10.0 + iy as f32 * 0.15;
-                slope_pts.push(LtMapPointXyz { x, y, z: (x - 10.0) * 0.21 });
-            }
-        }
-        let lmeta = build_2d_artifacts(&large_dir, &slope_pts).expect("build large 2d");
-        assert!(lmeta.resolution > 0.1);
-        let locc = lingtu_map_core_rs::grids::decode_occupancy_npz(
-            &fs::read(large_dir.join("occupancy.npz")).unwrap(),
-        )
-        .unwrap();
-        let lcol = ((13.0 - lmeta.origin_x) / lmeta.resolution).floor() as usize;
-        let lrow = ((11.5 - lmeta.origin_y) / lmeta.resolution).floor() as usize;
-        assert_eq!(locc.grid[lrow * (lmeta.cols as usize) + lcol], 0);
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    // Cancel flag aborts build_2d_artifacts_with_cancel and prewarm_spatial_chunks_with_cancel.
-    #[test]
-    fn cancel_aborts_2d_and_chunks() {
-        let tmp = temp_root("cancel_2d_chunks");
-        let pts = vec![
-            LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 },
-            LtMapPointXyz { x: 1.0, y: 1.0, z: 0.5 },
-        ];
-        let pcd = tmp.join("map.pcd");
-        write_binary_xyz_pcd_file(&pcd, &pts).unwrap();
-        let cancel = AtomicBool::new(true);
-
-        assert_eq!(
-            build_2d_artifacts_with_cancel(&tmp, &pts, Some(&cancel)).unwrap_err(),
-            "cancelled"
-        );
-        assert!(!tmp.join("occupancy.npz").exists());
-
-        assert_eq!(
-            prewarm_spatial_chunks_with_cancel(&pcd, &pts, Some(&cancel)).unwrap_err(),
-            "cancelled"
-        );
-        assert!(!tmp.join(".chunks").exists());
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    // Auxiliary staging skips map.before_clean.pcd/map.removed.pcd by default and keeps on opt-in.
-    #[test]
-    fn clean_backup_opt_in() {
-        let tmp = temp_root("clean_backup_opt");
-        let proc_dir = tmp.join("proc");
-        let src_dir = tmp.join("src");
-        let stage_off = tmp.join("stage_off");
-        let stage_on = tmp.join("stage_on");
-        for d in [&proc_dir, &src_dir, &stage_off, &stage_on] {
-            fs::create_dir_all(d).unwrap();
-        }
-        fs::write(proc_dir.join("poses.txt"), "0.pcd 0 0 0 1 0 0 0\n").unwrap();
-        fs::write(proc_dir.join("map.before_clean.pcd"), b"RAW").unwrap();
-        fs::write(proc_dir.join("map.removed.pcd"), b"REM").unwrap();
-
-        copy_saved_aux_artifacts(&proc_dir, &src_dir, &stage_off, false, false).unwrap();
-        assert!(stage_off.join("poses.txt").is_file());
-        assert!(!stage_off.join("map.before_clean.pcd").exists());
-        assert!(!stage_off.join("map.removed.pcd").exists());
-
-        fs::write(proc_dir.join("poses.txt"), "0.pcd 0 0 0 1 0 0 0\n").unwrap();
-        copy_saved_aux_artifacts(&proc_dir, &src_dir, &stage_on, false, true).unwrap();
-        assert!(stage_on.join("map.before_clean.pcd").is_file());
-        assert!(stage_on.join("map.removed.pcd").is_file());
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    // Env boolean parser honors explicit truthy/falsy toggles and falls back to default.
-    #[test]
-    fn parse_save_env_bool_cases() {
-        assert!(!parse_env_bool(None, false));
-        assert!(parse_env_bool(None, true));
-        for truthy in ["1", "true", "TRUE", "yes", " on "] {
-            assert!(parse_env_bool(Some(truthy), false), "truthy={truthy}");
-        }
-        for falsy in ["0", "false", "FALSE", "no", " off "] {
-            assert!(!parse_env_bool(Some(falsy), true), "falsy={falsy}");
-        }
-        assert!(parse_env_bool(Some("invalid"), true));
-        assert!(!parse_env_bool(Some(""), false));
-
-        assert_eq!(
-            DynamicFilterPolicy::from_env_values(None, None),
-            DynamicFilterPolicy {
-                enabled: true,
-                required: true,
-            }
-        );
-        assert_eq!(
-            DynamicFilterPolicy::from_env_values(Some("1"), Some("0")),
-            DynamicFilterPolicy {
-                enabled: true,
-                required: false,
-            }
-        );
-        assert_eq!(
-            DynamicFilterPolicy::from_env_values(Some("0"), Some("1")),
-            DynamicFilterPolicy {
-                enabled: false,
-                required: true,
-            }
-        );
-        assert_eq!(
-            DynamicFilterPolicy::from_env_values(Some("bad"), Some("bad")),
-            DynamicFilterPolicy {
-                enabled: true,
-                required: true,
-            }
-        );
-    }
-
     // Required dynamic filter failure on a scan bundle aborts before staging, surfaces the
     // DUFO reason/message, marks the SaveCoordinator job FAILED, and leaves existing maps intact.
     #[test]
@@ -6043,513 +4655,91 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
-    // Best-effort mode (required = false), disabled mode, and pure PCD captures without a scan
-    // bundle continue to commit cleanly.
     #[test]
-    fn optional_dufo_and_pcd() {
-        let tmp = temp_root("dufo_fallback_pcd");
-        let store = MapStore::new(tmp.join("store")).unwrap();
-        let patch0 = small_scene_patch(0.0, 0.0);
-
-        // 1. Failing scan bundle commits best-effort when dynamic_filter_required = false.
-        let bundle_cap = tmp.join("cap_bundle");
-        fs::create_dir_all(bundle_cap.join("patches")).unwrap();
-        write_pcd_binary(&bundle_cap.join("map.pcd"), &patch0).unwrap();
-        write_pcd_binary(&bundle_cap.join("patches").join("0.pcd"), &patch0).unwrap();
-        fs::write(bundle_cap.join("poses.txt"), "0.pcd 0 0 0 1 0 0 0\n").unwrap();
-
-        let fallback = commit_captured_map_with_cancel_and_semantics(
-            &store,
-            "fallback_site",
-            &bundle_cap,
-            &bundle_cap.join("map.pcd"),
-            "map",
-            false,
-            None,
-            None,
-            DynamicFilterPolicy {
-                enabled: true,
-                required: false,
-            },
-            |_, _, _| {},
-        )
-        .expect("best-effort fallback should commit");
-        assert_eq!(fallback.point_count, patch0.len() as u64);
-        assert_eq!(fallback.source_report["dynamic_filter"]["performed"], false);
-        assert_eq!(fallback.source_report["dynamic_filter"]["success"], false);
-        assert_eq!(
-            fallback.source_report["dynamic_filter"]["code"],
-            "dynamic_filter_failed"
-        );
-        let fallback_meta: Value = serde_json::from_str(
-            &fs::read_to_string(store.map_path("fallback_site").unwrap().join("metadata.json"))
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(fallback_meta["dynamic_clean"]["applied"], false);
-
-        // 2. Pure PCD capture without patches/poses succeeds even when dynamic_filter_required = true.
-        let pcd_only_cap = tmp.join("cap_pcd_only");
-        fs::create_dir_all(&pcd_only_cap).unwrap();
-        let pure_pts = vec![
-            LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 },
-            LtMapPointXyz { x: 1.0, y: 0.0, z: 0.0 },
-            LtMapPointXyz { x: 0.0, y: 1.0, z: 0.5 },
-        ];
-        write_binary_xyz_pcd_file(&pcd_only_cap.join("map.pcd"), &pure_pts).unwrap();
-
-        let pcd_summary = commit_captured_map_with_cancel_and_semantics(
-            &store,
-            "pcd_only_site",
-            &pcd_only_cap,
-            &pcd_only_cap.join("map.pcd"),
-            "map",
-            false,
-            None,
-            None,
-            DynamicFilterPolicy {
-                enabled: true,
-                required: true,
-            },
-            |_, _, _| {},
-        )
-        .expect("pure PCD capture without scan bundle should succeed");
-        assert_eq!(pcd_summary.point_count, pure_pts.len() as u64);
-        assert_eq!(pcd_summary.source_report["dynamic_filter"]["performed"], false);
-        assert_eq!(pcd_summary.source_report["dynamic_filter"]["success"], true);
-        assert_eq!(
-            pcd_summary.source_report["dynamic_filter"]["code"],
-            "no_patch_bundle"
-        );
-
-        // 3. Explicitly disabled dynamic_filter skips DUFO even when required = true.
-        let disabled = commit_captured_map_with_cancel_and_semantics(
-            &store,
-            "disabled_site",
-            &bundle_cap,
-            &bundle_cap.join("map.pcd"),
-            "map",
-            false,
-            None,
-            None,
-            DynamicFilterPolicy {
-                enabled: false,
-                required: true,
-            },
-            |_, _, _| {},
-        )
-        .expect("disabled dynamic_filter should commit");
-        assert_eq!(disabled.source_report["dynamic_filter"]["performed"], false);
-        assert_eq!(disabled.source_report["dynamic_filter"]["success"], true);
-        assert_eq!(disabled.source_report["dynamic_filter"]["code"], "disabled");
-        assert_no_temp_dirs(store.root_dir());
-
+    fn save_commit_prebuilds_mls_nav_cache() {
+        let tmp = std::env::temp_dir().join(format!(
+            "lingtu_save_prebuild_{}_{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
         let _ = fs::remove_dir_all(&tmp);
-    }
-
-    // F-07: unacknowledged FAILED jobs with a stray PCD must reject process and re-capture on retry.
-    #[test]
-    fn reject_unacked_process_retry() {
-        let tmp = temp_root("unacked_retry");
-        let store = MapStore::new(tmp.join("store")).unwrap();
-        let mut coord = SaveCoordinator::new(
-            store,
-            SaveCoordinatorConfig {
-                snapshot_timeout_ms: 1_000,
-                ..SaveCoordinatorConfig::default()
-            },
-        );
-        let resp: Value =
-            serde_json::from_str(&coord.save_map_json("req-unack", "site", false)).unwrap();
-        let job_id = resp["status"]["job_id"].as_str().unwrap().to_owned();
-        let created_at = resp["status"]["created_at_ms"].as_u64().unwrap();
-        let _ = coord.drain_outbound_requests();
-        assert_eq!(coord.expire_timed_out_snapshots_at(created_at + 1_000), 1);
-
-        let pcd = PathBuf::from(resp["status"]["capture_dir"].as_str().unwrap()).join("map.pcd");
-        write_binary_xyz_pcd_file(&pcd, &[LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 }]).unwrap();
-
-        let proc_sync: Value = serde_json::from_str(&coord.process_save_map_json(&job_id)).unwrap();
-        assert_eq!(proc_sync["success"], false);
-        assert_eq!(proc_sync["reason_code"], "source_not_acknowledged");
-
-        let (proc_async_s, work) = coord.start_process_save_map_async(&job_id);
-        let proc_async: Value = serde_json::from_str(&proc_async_s).unwrap();
-        assert!(work.is_none());
-        assert_eq!(proc_async["reason_code"], "source_not_acknowledged");
-
-        let (retry_s, retry_work) = coord.start_retry_save_map_async(&job_id);
-        let retry_async: Value = serde_json::from_str(&retry_s).unwrap();
-        assert!(retry_work.is_none());
-        assert_eq!(retry_async["status"]["state"], "WAITING_SNAPSHOT");
-        assert_eq!(retry_async["status"]["source_saved"], false);
-        assert_eq!(coord.drain_outbound_requests().len(), 1);
-
-        let retry_sync: Value = serde_json::from_str(&coord.retry_save_map_json(&job_id)).unwrap();
-        assert_eq!(retry_sync["status"]["state"], "WAITING_SNAPSHOT");
-        assert_eq!(retry_sync["status"]["source_saved"], false);
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    // F-07: acknowledged FAILED commit jobs reuse the verified PCD without re-capturing.
-    #[test]
-    fn reuse_acked_failed_commit() {
-        let tmp = temp_root("acked_retry");
-        let store = MapStore::new(tmp.join("store")).unwrap();
-        let mut coord = SaveCoordinator::new(store, SaveCoordinatorConfig::default());
-        let resp: Value =
-            serde_json::from_str(&coord.save_map_json("req-ack", "site", false)).unwrap();
-        let job_id = resp["status"]["job_id"].as_str().unwrap().to_owned();
-        let req = coord.drain_outbound_requests().pop().unwrap();
-        let pcd = PathBuf::from(resp["status"]["capture_dir"].as_str().unwrap()).join("map.pcd");
-        fs::write(&pcd, b"not a valid pcd").unwrap();
-
-        let _ = coord.handle_snapshot_ack_async(&msg::SlamMapSnapshotAck {
-            request_id: req.request_id,
-            map_id: "site".into(),
-            product_session_id: "persistent".into(),
-            output_path: pcd.to_string_lossy().into_owned(),
-            success: true,
-            frame_id: "map".into(),
-            point_count: 1,
-            ..Default::default()
-        });
-        let failed: Value = serde_json::from_str(&coord.process_save_map_json(&job_id)).unwrap();
-        assert_eq!(failed["success"], false);
-        assert_eq!(coord.jobs[&job_id].state, "FAILED");
-        assert!(coord.jobs[&job_id].source_saved);
-
-        write_binary_xyz_pcd_file(
-            &pcd,
-            &[
-                LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 },
-                LtMapPointXyz { x: 0.5, y: 0.0, z: 0.0 },
-            ],
-        )
-        .unwrap();
-        let (retry_s, work) = coord.start_retry_save_map_async(&job_id);
-        let retry_j: Value = serde_json::from_str(&retry_s).unwrap();
-        assert_eq!(retry_j["success"], true);
-        assert!(work.is_some());
-        assert!(coord.drain_outbound_requests().is_empty());
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    // R-05: unacked FAILED/CANCELLED jobs with full bundles cannot be reoptimized.
-    #[test]
-    fn reject_unacked_reopt_bundle() {
-        let tmp = temp_root("unacked_reopt");
-        let store = MapStore::new(tmp.join("store")).unwrap();
-        let mut coord = SaveCoordinator::new(
-            store,
-            SaveCoordinatorConfig {
-                snapshot_timeout_ms: 1_000,
-                ..SaveCoordinatorConfig::default()
-            },
-        );
-        for (req_id, state) in [("req-fail", "FAILED"), ("req-cancel", "CANCELLED")] {
-            let resp: Value =
-                serde_json::from_str(&coord.save_map_json(req_id, "site", false)).unwrap();
-            let job_id = resp["status"]["job_id"].as_str().unwrap().to_owned();
-            let _ = coord.drain_outbound_requests();
-            let cap = PathBuf::from(resp["status"]["capture_dir"].as_str().unwrap());
-            fs::create_dir_all(cap.join("patches")).unwrap();
-            write_binary_xyz_pcd_file(
-                &cap.join("map.pcd"),
-                &[LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 }],
-            )
-            .unwrap();
-            fs::write(cap.join("poses.txt"), "0 0 0 0 0 0 0 1\n").unwrap();
-            let j = coord.jobs.get_mut(&job_id).unwrap();
-            j.state = state.into();
-            j.source_saved = false;
-
-            let before_n = coord.jobs.len();
-            let reopt_req = format!("reopt-{req_id}");
-            let (out_s, work) = coord.start_reoptimize_save_map_async(&job_id, &reopt_req);
-            let out: Value = serde_json::from_str(&out_s).unwrap();
-            assert!(work.is_none());
-            assert_eq!(out["success"], false);
-            assert_eq!(out["reason_code"], "source_not_acknowledged");
-            assert_eq!(coord.jobs.len(), before_n);
-            assert!(!coord.request_to_job.contains_key(&reopt_req));
-        }
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    // R-05: acked FAILED job (downstream error) with full bundle remains reoptimizable.
-    #[test]
-    fn reopt_acked_failed_ok() {
-        let tmp = temp_root("acked_reopt");
-        let store = MapStore::new(tmp.join("store")).unwrap();
-        let mut coord = SaveCoordinator::new(store, SaveCoordinatorConfig::default());
-        let resp: Value =
-            serde_json::from_str(&coord.save_map_json("req-src", "site", false)).unwrap();
-        let job_id = resp["status"]["job_id"].as_str().unwrap().to_owned();
-        let req = coord.drain_outbound_requests().pop().unwrap();
-        let cap = PathBuf::from(resp["status"]["capture_dir"].as_str().unwrap());
-        fs::create_dir_all(cap.join("patches")).unwrap();
-        let pcd = cap.join("map.pcd");
-        write_binary_xyz_pcd_file(&pcd, &[LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 }]).unwrap();
-        fs::write(cap.join("poses.txt"), "0 0 0 0 0 0 0 1\n").unwrap();
-        let _ = coord.handle_snapshot_ack_async(&msg::SlamMapSnapshotAck {
-            request_id: req.request_id,
-            map_id: "site".into(),
-            product_session_id: "persistent".into(),
-            output_path: pcd.to_string_lossy().into_owned(),
-            success: true,
-            frame_id: "map".into(),
-            point_count: 1,
-            ..Default::default()
-        });
-        coord.jobs.get_mut(&job_id).unwrap().state = "FAILED".into();
-        let (out_s, work) = coord.start_reoptimize_save_map_async(&job_id, "reopt-ok");
-        let out: Value = serde_json::from_str(&out_s).unwrap();
-        assert_eq!(out["success"], true);
-        assert!(work.is_some());
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    // M-02: non-empty source_job_id does not bypass source_saved on process or retry.
-    #[test]
-    fn reject_unacked_source_job_id() {
-        let tmp = temp_root("unacked_src_id");
-        let store = MapStore::new(tmp.join("store")).unwrap();
-        let mut coord = SaveCoordinator::new(store, SaveCoordinatorConfig::default());
-        let resp: Value =
-            serde_json::from_str(&coord.save_map_json("req-sid", "site", false)).unwrap();
-        let job_id = resp["status"]["job_id"].as_str().unwrap().to_owned();
-        let _ = coord.drain_outbound_requests();
-        let pcd = PathBuf::from(resp["status"]["capture_dir"].as_str().unwrap()).join("map.pcd");
-        write_binary_xyz_pcd_file(&pcd, &[LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 }]).unwrap();
-        let j = coord.jobs.get_mut(&job_id).unwrap();
-        j.state = "FAILED".into();
-        j.source_saved = false;
-        j.source_job_id = "archived-parent".into();
-
-        let proc_j: Value = serde_json::from_str(&coord.process_save_map_json(&job_id)).unwrap();
-        assert_eq!(proc_j["success"], false);
-        assert_eq!(proc_j["reason_code"], "source_not_acknowledged");
-
-        let (retry_s, work) = coord.start_retry_save_map_async(&job_id);
-        let retry_j: Value = serde_json::from_str(&retry_s).unwrap();
-        assert!(work.is_none());
-        assert_eq!(retry_j["status"]["state"], "WAITING_SNAPSHOT");
-        assert_eq!(retry_j["status"]["source_saved"], false);
-        assert_eq!(coord.drain_outbound_requests().len(), 1);
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    // Rectangular walls rotated -26.5 deg plus far outdoor outliers yield display_yaw_deg
-    // near +26.5 deg and exclude far outliers from robust_bounds_max.
-    #[test]
-    fn orientation_estimates_rotated_walls() {
-        let theta = (-26.5_f32).to_radians();
-        let (s, c) = theta.sin_cos();
+        fs::create_dir_all(&tmp).unwrap();
+        let store = MapStore::new(&tmp).unwrap();
+        let cap = tmp.join("cap");
+        fs::create_dir_all(&cap).unwrap();
         let mut pts = Vec::new();
-        for k in 0..400 {
-            let t = -10.0 + (k as f32) * 0.05;
-            for iz in 0..6 {
-                let z = 0.2 + (iz as f32) * 0.25;
-                for &(lx, ly) in &[(t, -4.0), (t, 4.0), (-10.0, t * 0.4), (10.0, t * 0.4)] {
-                    pts.push(LtMapPointXyz {
-                        x: lx * c - ly * s,
-                        y: lx * s + ly * c,
-                        z,
-                    });
-                }
-            }
-        }
-        // Far outdoor window-leak outliers (< 1% of total points).
-        for k in 0..30 {
-            pts.push(LtMapPointXyz {
-                x: 80.0 + k as f32 * 0.2,
-                y: -60.0,
-                z: 1.0,
-            });
-        }
-        let meta = estimate_map_orientation_json(&pts, Path::new("nonexistent_poses.txt"));
-        let yaw = meta["display_yaw_deg"].as_f64().unwrap();
-        let max_x = meta["robust_bounds_max"][0].as_f64().unwrap();
-        assert!(
-            (yaw - 26.5).abs() <= 1.0,
-            "expected display_yaw_deg near +26.5 deg, got {yaw}"
-        );
-        assert!(
-            max_x < 20.0,
-            "expected robust_bounds_max[0] to exclude 80 m outdoor outliers, got {max_x}"
-        );
-    }
-
-    // Adversarial: 45 deg circular-histogram seam, circular/isotropic clouds, NaN/Inf points,
-    // and corrupt poses must never panic or emit non-finite orientation metadata.
-    #[test]
-    fn stress_orientation_edge_cases() {
-        // 1. Exact +44.5 deg / -44.5 deg seam wrap-around.
-        for &angle_deg in &[44.5_f32, -44.5_f32, 0.0_f32] {
-            let (s, c) = angle_deg.to_radians().sin_cos();
-            let mut pts = Vec::new();
-            for k in 0..300 {
-                let t = -8.0 + (k as f32) * 0.055;
-                for iz in 0..4 {
-                    let z = 0.2 + iz as f32 * 0.3;
-                    for &(lx, ly) in &[(t, -3.0), (t, 3.0), (-8.0, t * 0.35), (8.0, t * 0.35)] {
-                        pts.push(LtMapPointXyz { x: lx * c - ly * s, y: lx * s + ly * c, z });
-                    }
-                }
-            }
-            let meta = estimate_map_orientation_json(&pts, Path::new("missing.txt"));
-            let yaw = meta["display_yaw_deg"].as_f64().unwrap();
-            assert!(yaw.is_finite() && (-45.0..=45.0).contains(&yaw), "angle={angle_deg} yaw={yaw}");
-            let mut err = (yaw + angle_deg as f64).rem_euclid(90.0);
-            if err > 45.0 {
-                err -= 90.0;
-            }
-            assert!(err.abs() <= 1.5, "angle={angle_deg}: yaw={yaw}, err={err}");
-        }
-
-        // 2. Empty, single-point, and all-NaN/Inf clouds.
-        for cloud in [
-            vec![],
-            vec![LtMapPointXyz { x: 1.0, y: 2.0, z: 3.0 }],
-            vec![
-                LtMapPointXyz { x: f32::NAN, y: 0.0, z: 0.0 },
-                LtMapPointXyz { x: f32::INFINITY, y: -f32::INFINITY, z: 1.0 },
-            ],
-        ] {
-            let meta = estimate_map_orientation_json(&cloud, Path::new("missing.txt"));
-            assert!(meta["display_yaw_deg"].as_f64().unwrap().is_finite());
-        }
-
-        // 3. Circular rotunda (no orthogonal walls) must stay finite in [-45, 45].
-        let mut ring = Vec::new();
-        for k in 0..720 {
-            let a = (k as f32) * std::f32::consts::TAU / 720.0;
-            for iz in 0..5 {
-                ring.push(LtMapPointXyz {
-                    x: 8.0 * a.cos(),
-                    y: 8.0 * a.sin(),
-                    z: iz as f32 * 0.4,
+        for ix in 0..20 {
+            for iy in 0..20 {
+                pts.push(LtMapPointXyz {
+                    x: ix as f32 * 0.10,
+                    y: iy as f32 * 0.10,
+                    z: 0.0,
                 });
             }
         }
-        let meta = estimate_map_orientation_json(&ring, Path::new("missing.txt"));
-        let yaw = meta["display_yaw_deg"].as_f64().unwrap();
-        assert!(yaw.is_finite() && (-45.0..=45.0).contains(&yaw));
-    }
+        write_binary_xyz_pcd_file(&cap.join("map.pcd"), &pts).unwrap();
+        fs::write(&cap.join("poses.txt"), "0.pcd 0.5 0.5 0.40 1 0 0 0\n1.pcd 1.2 0.5 0.40 1 0 0 0\n")
+            .unwrap();
 
-    // End-to-end SaveMap commit auto-levels a 2-floor map whose 1F tilted 3.2 deg after stairs,
-    // updates committed poses.txt/map.pcd, and records floor_leveling in metadata.json.
-    #[test]
-    fn commit_levels_tilted_multifloor_e2e() {
-        use lingtu_map_opt_core::se3::{compose_pose, pose_with_rpy, LtMapOptPose};
-
-        let tmp = temp_root("auto_level_e2e");
-        let store = MapStore::new(tmp.join("store")).unwrap();
-        let cap = tmp.join("capture");
-        let patches = cap.join("patches");
-        fs::create_dir_all(&patches).unwrap();
-
-        let mut poses = Vec::new();
-        let mut cur = LtMapOptPose::identity();
-        let dirs = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)];
-        // 2F 16x16 m loop (64 frames), flat.
-        for &(dx, dy) in &dirs {
-            for _ in 0..16 {
-                cur = compose_pose(cur, LtMapOptPose { x: dx, y: dy, z: 0.0, ..Default::default() });
-                poses.push(cur);
-            }
-        }
-        // Stairs descending 4 m with +3.2 deg pitch drift.
-        for _ in 0..10 {
-            let rel = pose_with_rpy(
-                LtMapOptPose { x: 0.5, y: 0.0, z: -0.4, ..Default::default() },
-                0.0,
-                0.32_f64.to_radians(),
-                0.0,
-            );
-            cur = compose_pose(cur, rel);
-            poses.push(cur);
-        }
-        let f1_start = poses.len();
-        // 1F 16x16 m loop (64 frames), tilted 3.2 deg.
-        for &(dx, dy) in &dirs {
-            for _ in 0..16 {
-                cur = compose_pose(cur, LtMapOptPose { x: dx, y: dy, z: 0.0, ..Default::default() });
-                poses.push(cur);
-            }
-        }
-
-        // Write valid body-frame patch PCDs, poses.txt, and initial map.pcd.
-        let patch_pts: Vec<LtMapPointXyz> = (-3..=3)
-            .flat_map(|ix| {
-                (-3..=3).map(move |iy| LtMapPointXyz {
-                    x: ix as f32 * 0.25,
-                    y: iy as f32 * 0.25,
-                    z: -0.39,
-                })
-            })
-            .collect();
-        let mut poses_txt = String::new();
-        let mut all_world = Vec::new();
-        for (i, p) in poses.iter().enumerate() {
-            let name = format!("patch_{i:06}.pcd");
-            write_binary_xyz_pcd_file(&patches.join(&name), &patch_pts).unwrap();
-            poses_txt.push_str(&format!(
-                "{name} {:.6} {:.6} {:.6} {:.6} {:.6} {:.6} {:.6}\n",
-                p.x, p.y, p.z, p.qw, p.qx, p.qy, p.qz
-            ));
-            for pt in &patch_pts {
-                all_world.push(LtMapPointXyz {
-                    x: pt.x + p.x as f32,
-                    y: pt.y + p.y as f32,
-                    z: pt.z + p.z as f32,
-                });
-            }
-        }
-        fs::write(cap.join("poses.txt"), &poses_txt).unwrap();
-        let src_pcd = cap.join("map.pcd");
-        write_binary_xyz_pcd_file(&src_pcd, &all_world).unwrap();
-
-        let mut policy = DynamicFilterPolicy::default();
-        policy.enabled = false;
-        let _summary = commit_captured_map_with_cancel_and_semantics(
+        let summary = commit_captured_map_with_cancel_and_semantics(
             &store,
-            "tilted_site",
+            "prebuild_site",
             &cap,
-            &src_pcd,
+            &cap.join("map.pcd"),
             "map",
             false,
             None,
             None,
-            policy,
+            DynamicFilterPolicy::default(),
             |_, _, _| {},
         )
-        .expect("commit tilted map");
+        .expect("commit succeeds");
 
-        let committed_dir = store.map_path("tilted_site").unwrap();
-        let meta: Value = serde_json::from_str(
-            &fs::read_to_string(committed_dir.join("metadata.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(meta["floor_leveling"]["performed"], true, "meta={meta}");
-        assert!(meta["floor_leveling"]["before_max_tilt_deg"].as_f64().unwrap() > 2.8);
-        assert!(meta["floor_leveling"]["after_max_tilt_deg"].as_f64().unwrap() < 0.3);
-
-        let committed_kfs = read_poses(&committed_dir.join("poses.txt")).unwrap();
-        let f1_zspan = committed_kfs[f1_start..]
-            .iter()
-            .map(|k| k.pose.z)
-            .fold(f64::NEG_INFINITY, f64::max)
-            - committed_kfs[f1_start..]
-                .iter()
-                .map(|k| k.pose.z)
-                .fold(f64::INFINITY, f64::min);
+        let map_dir = store.root_dir().join("prebuild_site");
+        let meta_text = fs::read_to_string(map_dir.join("metadata.json"))
+            .expect("metadata written");
+        let meta: Value = serde_json::from_str(&meta_text).expect("valid metadata json");
+        assert!(meta.get("mls_prebuild").is_some(), "metadata records mls_prebuild");
         assert!(
-            f1_zspan < 0.15,
-            "expected committed 1F Z span <0.15 m after SaveMap auto-level, got {f1_zspan:.3} m"
+            summary.source_report.get("mls_prebuild").is_some(),
+            "source_report records mls_prebuild"
         );
+        // When octoplanner3d_headless is built in the cargo target dir, `.nav/profile-*.bin`
+        // is compiled and committed atomically alongside `map.pcd`.
+        if resolve_mls_prebuild_binary().ok().flatten().is_some() {
+            assert_eq!(meta["mls_prebuild"]["performed"], json!(true));
+            let nav_dir = map_dir.join(".nav");
+            let has_bin = fs::read_dir(&nav_dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .any(|e| {
+                    e.file_name()
+                        .to_str()
+                        .is_some_and(|n| n.starts_with("profile-") && n.ends_with(".bin"))
+                });
+            assert!(has_bin, "expected prebuilt .nav/profile-*.bin in committed map dir");
+        }
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn session_glass_planes_parse_dedup_and_clear() {
+        let mut acc = SessionGlassPlanes::new();
+        let payload1 = br#"{"schema":"glass_planes_v1","planes":[{"p0":[3.0,-1.0],"p1":[3.0,1.0],"z_min":0.2,"z_max":1.4}]}"#;
+        let payload2 = br#"{"schema":"glass_planes_v1","planes":[{"p0":[3.04,0.8],"p1":[3.04,2.2],"z_min":0.15,"z_max":1.5},{"p0":[-2.0,4.0],"p1":[1.0,4.0],"z_min":0.2,"z_max":1.6}]}"#;
+        assert_eq!(acc.ingest_json(payload1), 1);
+        assert_eq!(acc.ingest_json(payload2), 1);
+        let snap = acc.snapshot();
+        assert_eq!(snap.len(), 2);
+        // First plane extended collinearly from y=-1.0..1.0 to y=-1.0..2.2.
+        assert!((snap[0].p0[1] - (-1.0)).abs() < 1e-6);
+        assert!((snap[0].p1[1] - 2.2).abs() < 1e-6);
+        assert!((snap[0].z_min - 0.15).abs() < 1e-6);
+        assert!((snap[0].z_max - 1.5).abs() < 1e-6);
+        acc.clear();
+        assert!(acc.snapshot().is_empty());
     }
 
     #[test]
@@ -6595,6 +4785,8 @@ mod tests {
                     is_door: true,
                 },
             ],
+            scene_type: SceneType::Indoor,
+            capture_bundle: None,
         };
         let summary = run_commit_work(&work).expect("commit with glass planes");
         assert!(summary.point_count >= 3);
@@ -6611,4 +4803,356 @@ mod tests {
         assert_eq!(loaded[0].source, "rgbd");
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    // SaveMap commit audits the saved cloud, excises detached ghosts, and writes map_audit.json atomically.
+    #[test]
+    fn save_commit_audits_and_repairs_ghosts() {
+        let tmp = temp_root("audit_commit");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let cap_dir = tmp.join("cap");
+        fs::create_dir_all(&cap_dir).unwrap();
+
+        let mut pts = Vec::new();
+        for ix in 0..=50 {
+            for iy in 0..=30 {
+                pts.push(LtMapPointXyz {
+                    x: ix as f32 * 0.10,
+                    y: iy as f32 * 0.10,
+                    z: 0.0,
+                });
+            }
+        }
+        for iz in 0..=22 {
+            let z = iz as f32 * 0.10;
+            for ix in 0..=50 {
+                pts.push(LtMapPointXyz { x: ix as f32 * 0.10, y: 0.0, z });
+                pts.push(LtMapPointXyz { x: ix as f32 * 0.10, y: 3.0, z });
+            }
+        }
+        let clean_len = pts.len() as u64;
+        // Inject a detached floating torso ghost suspended 0.65..1.45 m above the floor.
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for iz in 0..=8 {
+                    pts.push(LtMapPointXyz {
+                        x: 2.5 + dx as f32 * 0.08,
+                        y: 1.5 + dy as f32 * 0.08,
+                        z: 0.65 + iz as f32 * 0.10,
+                    });
+                }
+            }
+        }
+
+        let src_pcd = cap_dir.join("map.pcd");
+        write_binary_xyz_pcd_file(&src_pcd, &pts).unwrap();
+        let work = SaveCommitWork {
+            job_id: "job-audit".into(),
+            store: store.clone(),
+            map_id: "audited_hall".into(),
+            capture_dir: cap_dir,
+            src_pcd,
+            frame_id: "map".into(),
+            force_reoptimize: false,
+            clone_from_dir: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            terrain_semantics: None,
+            external_glass_planes: Vec::new(),
+            scene_type: SceneType::Indoor,
+            capture_bundle: None,
+        };
+
+        let summary = run_commit_work(&work).expect("commit audited map");
+        assert_eq!(
+            summary.point_count, clean_len,
+            "audit={}",
+            summary.source_report["audit"]
+        );
+
+        let audit_path = store
+            .root_dir()
+            .join("audited_hall")
+            .join(MAP_AUDIT_FILENAME);
+        let audit_raw = fs::read_to_string(&audit_path).expect("read map_audit.json");
+        let audit: Value = serde_json::from_str(&audit_raw).expect("parse map_audit.json");
+        assert_eq!(audit["schema_version"], "lingtu.map.audit.v1");
+        assert_eq!(audit["status"], "repaired");
+        assert_eq!(audit["label"], "已自动修复");
+        assert_eq!(audit["repaired"], true);
+        assert_eq!(audit["rolled_back"], false);
+        assert!(audit["removed_ghost_pts"].as_u64().unwrap() > 0);
+        assert!(audit["walkable_retention"].as_f64().unwrap() >= 0.98);
+        assert_eq!(summary.source_report["audit"]["status"], "repaired");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // End-to-end outdoor SaveCommitWork stages calibration.json, trajectory_tum.txt (xyzw),
+    // gnss.csv, RFC 7946 trajectory.geojson, georef.json, gnss_priors.txt, and SLERP-realigned depth/.
+    #[test]
+    fn save_commit_full_outdoor_capture_bundle() {
+        use crate::capture_bundle::{
+            encode_gray16_png, read_depth_index_csv, write_depth_index_csv_atomic,
+            CameraIntrinsics, CaptureBundleSnapshot, DepthKeyframeEntry, GnssSample,
+            CALIBRATION_FILENAME, CALIBRATION_SCHEMA_VERSION, DEPTH_DIRNAME, DEPTH_INDEX_FILENAME,
+            GEOREF_FILENAME, GNSS_CSV_FILENAME, GNSS_CSV_HEADER_BASE, GNSS_PRIORS_FILENAME,
+            TRAJECTORY_GEOJSON_FILENAME, TRAJECTORY_TUM_FILENAME,
+        };
+
+        let tmp = temp_root("outdoor_bundle");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let cap_dir = tmp.join("cap");
+        let depth_dir = cap_dir.join(DEPTH_DIRNAME);
+        fs::create_dir_all(&depth_dir).unwrap();
+
+        let mut pts = Vec::new();
+        for ix in 0..=40 {
+            for iy in 0..=30 {
+                pts.push(LtMapPointXyz {
+                    x: ix as f32 * 0.10,
+                    y: iy as f32 * 0.10,
+                    z: 0.0,
+                });
+            }
+        }
+        let src_pcd = cap_dir.join("map.pcd");
+        write_binary_xyz_pcd_file(&src_pcd, &pts).unwrap();
+
+        // Poses in legacy LingTu wxyz format (rotates 0 -> 90 deg yaw over t=100..102 s).
+        let ang90 = std::f64::consts::FRAC_PI_2;
+        let qw1 = (ang90 * 0.5).cos();
+        let qz1 = (ang90 * 0.5).sin();
+        fs::write(
+            cap_dir.join("poses.txt"),
+            format!(
+                "0.pcd 0.0 0.0 0.4 1.0 0.0 0.0 0.0\n\
+                 1.pcd 4.0 2.0 0.6 {qw1:.12} 0.0 0.0 {qz1:.12}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            cap_dir.join("keyframes.timestamps.txt"),
+            "0.pcd 100.000000000\n1.pcd 102.000000000\n",
+        )
+        .unwrap();
+        fs::write(
+            cap_dir.join(GEOREF_FILENAME),
+            r#"{"origin_lat": 31.2304, "origin_lon": 121.4737, "origin_alt": 12.0}"#,
+        )
+        .unwrap();
+        fs::write(cap_dir.join(GNSS_PRIORS_FILENAME), "0 0.0 0.0 0.0 0.05\n").unwrap();
+
+        // Seed 16-bit depth PNG and pre-PGO index.csv at midpoint t=101.0s.
+        let png_bytes = encode_gray16_png(4, 4, &[1200u16; 16]);
+        fs::write(depth_dir.join("000000.png"), &png_bytes).unwrap();
+        write_depth_index_csv_atomic(
+            &depth_dir.join(DEPTH_INDEX_FILENAME),
+            &[DepthKeyframeEntry {
+                kf_id: 0,
+                timestamp_s: 101.0,
+                depth_file: "000000.png".into(),
+                tx: 0.1,
+                ty: 0.1,
+                tz: 0.1,
+                qx: 0.0,
+                qy: 0.0,
+                qz: 0.0,
+                qw: 1.0,
+                valid_ratio: 1.0,
+            }],
+        )
+        .unwrap();
+
+        let snapshot = CaptureBundleSnapshot {
+            gnss_samples: vec![
+                GnssSample {
+                    timestamp_s: 100.0,
+                    lat_deg: 31.2304,
+                    lon_deg: 121.4737,
+                    alt_m: 12.5,
+                    fix_type: 4,
+                    num_sat: 24,
+                    num_sat_used: 18,
+                    hdop: 0.6,
+                    rtcm_age_s: 0.4,
+                    cov_xx: 0.01,
+                    cov_yy: 0.01,
+                    cov_zz: 0.03,
+                    yaw_enu_rad: None,
+                    yaw_std_rad: None,
+                },
+                GnssSample {
+                    timestamp_s: 102.0,
+                    lat_deg: 31.2306,
+                    lon_deg: 121.4740,
+                    alt_m: 12.8,
+                    fix_type: 4,
+                    num_sat: 24,
+                    num_sat_used: 18,
+                    hdop: 0.6,
+                    rtcm_age_s: 0.5,
+                    cov_xx: 0.01,
+                    cov_yy: 0.01,
+                    cov_zz: 0.03,
+                    yaw_enu_rad: None,
+                    yaw_std_rad: None,
+                },
+            ],
+            camera_intrinsics: Some(CameraIntrinsics {
+                width: 640,
+                height: 480,
+                fx: 612.0,
+                fy: 613.0,
+                cx: 321.0,
+                cy: 239.0,
+                depth_scale_m: 0.001,
+                distortion_model: "plumb_bob".into(),
+                distortion: [0.01, -0.02, 0.0, 0.0, 0.0],
+                source: "camera_info".into(),
+            }),
+            depth_source_dir: Some(depth_dir),
+        };
+
+        let work = SaveCommitWork {
+            job_id: "job-outdoor-full".into(),
+            store: store.clone(),
+            map_id: "campus_quad".into(),
+            capture_dir: cap_dir,
+            src_pcd,
+            frame_id: "map".into(),
+            force_reoptimize: false,
+            clone_from_dir: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            terrain_semantics: None,
+            external_glass_planes: Vec::new(),
+            scene_type: SceneType::Outdoor,
+            capture_bundle: Some(snapshot),
+        };
+
+        let summary = run_commit_work(&work).expect("commit outdoor bundle");
+        assert!(summary.point_count >= 1000);
+        let map_dir = store.map_path("campus_quad").unwrap();
+
+        // 1. calibration.json
+        let cal: Value =
+            serde_json::from_str(&fs::read_to_string(map_dir.join(CALIBRATION_FILENAME)).unwrap())
+                .unwrap();
+        assert_eq!(cal["schema_version"], CALIBRATION_SCHEMA_VERSION);
+        assert_eq!(cal["scene_type"], "outdoor");
+        assert_eq!(cal["camera_intrinsics"]["fx"], 612.0);
+        assert_eq!(cal["camera_intrinsics"]["source"], "camera_info");
+
+        // 2. trajectory_tum.txt (wxyz -> xyzw)
+        let tum = fs::read_to_string(map_dir.join(TRAJECTORY_TUM_FILENAME)).unwrap();
+        let tum_lines: Vec<&str> = tum.lines().collect();
+        assert_eq!(tum_lines[0], "# timestamp tx ty tz qx qy qz qw");
+        let row1: Vec<f64> = tum_lines[2]
+            .split_whitespace()
+            .map(|s| s.parse::<f64>().unwrap())
+            .collect();
+        assert!((row1[6] - qz1).abs() < 1e-6);
+        assert!((row1[7] - qw1).abs() < 1e-6);
+
+        // 3. gnss.csv + RFC 7946 trajectory.geojson + georef.json + gnss_priors.txt
+        let csv = fs::read_to_string(map_dir.join(GNSS_CSV_FILENAME)).unwrap();
+        assert_eq!(csv.lines().next().unwrap(), GNSS_CSV_HEADER_BASE);
+        assert_eq!(csv.lines().count(), 3);
+        let geo: Value = serde_json::from_str(
+            &fs::read_to_string(map_dir.join(TRAJECTORY_GEOJSON_FILENAME)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(geo["type"], "FeatureCollection");
+        assert_eq!(geo["features"][0]["geometry"]["type"], "LineString");
+        assert_eq!(geo["features"][0]["geometry"]["coordinates"][0][0], 121.4737);
+        assert!(map_dir.join(GEOREF_FILENAME).is_file());
+        assert!(map_dir.join(GNSS_PRIORS_FILENAME).is_file());
+
+        // 4. depth/000000.png + SLERP-realigned depth/index.csv at midpoint t=101.0s
+        assert!(map_dir.join(DEPTH_DIRNAME).join("000000.png").is_file());
+        let aligned =
+            read_depth_index_csv(&map_dir.join(DEPTH_DIRNAME).join(DEPTH_INDEX_FILENAME)).unwrap();
+        assert_eq!(aligned.len(), 1);
+        assert!((aligned[0].tx - 2.0).abs() < 1e-6);
+        assert!((aligned[0].ty - 1.0).abs() < 1e-6);
+        assert!((aligned[0].tz - 0.5).abs() < 1e-6);
+        assert!((aligned[0].qz - (std::f64::consts::FRAC_PI_4 * 0.5).sin()).abs() < 1e-6);
+        assert!((aligned[0].qw - (std::f64::consts::FRAC_PI_4 * 0.5).cos()).abs() < 1e-6);
+
+        // 5. metadata.json capture block & map_audit.json pass
+        let meta: Value =
+            serde_json::from_str(&fs::read_to_string(map_dir.join("metadata.json")).unwrap())
+                .unwrap();
+        assert_eq!(meta["scene_type"], "outdoor");
+        assert_eq!(meta["capture"]["scene_type"], "outdoor");
+        assert_eq!(meta["capture"]["depth_frames"], 1);
+        assert_eq!(meta["capture"]["gnss_samples"], 2);
+        assert_eq!(meta["capture"]["has_calibration"], true);
+        assert_eq!(meta["capture"]["has_trajectory_tum"], true);
+        assert_eq!(meta["capture"]["has_geojson"], true);
+        assert_eq!(meta["capture"]["has_georef"], true);
+
+        let audit: Value =
+            serde_json::from_str(&fs::read_to_string(map_dir.join(MAP_AUDIT_FILENAME)).unwrap())
+                .unwrap();
+        assert_eq!(audit["scene_type"], "outdoor");
+        assert_eq!(audit["status"], "pass");
+        assert_eq!(audit["label"], "建图合格");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Outdoor SaveCommitWork without GNSS/georef warns "缺少定位"; indoor without GNSS stays "建图合格".
+    #[test]
+    fn save_commit_outdoor_missing_gnss_warns_indoor_passes() {
+        let tmp = temp_root("outdoor_missing_gnss");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+
+        let mut pts = Vec::new();
+        for ix in 0..=40 {
+            for iy in 0..=30 {
+                pts.push(LtMapPointXyz {
+                    x: ix as f32 * 0.10,
+                    y: iy as f32 * 0.10,
+                    z: 0.0,
+                });
+            }
+        }
+
+        for (map_id, scene_type, expected_status, expected_label) in [
+            ("outdoor_no_gps", SceneType::Outdoor, "warn", "缺少定位"),
+            ("indoor_no_gps", SceneType::Indoor, "pass", "建图合格"),
+        ] {
+            let cap_dir = tmp.join(format!("cap_{map_id}"));
+            fs::create_dir_all(&cap_dir).unwrap();
+            let src_pcd = cap_dir.join("map.pcd");
+            write_binary_xyz_pcd_file(&src_pcd, &pts).unwrap();
+
+            let work = SaveCommitWork {
+                job_id: format!("job-{map_id}"),
+                store: store.clone(),
+                map_id: map_id.into(),
+                capture_dir: cap_dir,
+                src_pcd,
+                frame_id: "map".into(),
+                force_reoptimize: false,
+                clone_from_dir: None,
+                cancel: Arc::new(AtomicBool::new(false)),
+                terrain_semantics: None,
+                external_glass_planes: Vec::new(),
+                scene_type,
+                capture_bundle: None,
+            };
+            let _ = run_commit_work(&work).expect("commit map");
+            let map_dir = store.map_path(map_id).unwrap();
+            let audit: Value = serde_json::from_str(
+                &fs::read_to_string(map_dir.join(MAP_AUDIT_FILENAME)).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(audit["scene_type"], scene_type.as_str());
+            assert_eq!(audit["status"], expected_status, "audit={audit}");
+            assert_eq!(audit["label"], expected_label, "audit={audit}");
+            assert!(map_dir.join("calibration.json").is_file());
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
 }

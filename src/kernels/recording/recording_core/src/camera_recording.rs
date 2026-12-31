@@ -12,6 +12,20 @@ use crate::path_util::{
 };
 
 pub const CAMERA_MCAP_PROFILE: &str = "lingtu.camera.v1";
+pub const DEFAULT_COLOR_SHM: &str = "/lingtu_camera_color";
+pub const DEFAULT_DEPTH_SHM: &str = "/lingtu_camera_depth";
+pub const DEFAULT_COLOR_CODEC: &str = "libx264";
+pub const DEFAULT_DEPTH_CODEC: &str = "ffv1";
+pub const LOSSLESS_DEPTH_CODECS: &[&str] = &["ffv1", "png", "rawvideo"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CameraFrameLayout {
+    pub pixel_format: &'static str,
+    pub visible_row_bytes: usize,
+    pub row_count: usize,
+    pub expected_payload_bytes: usize,
+    pub is_depth: bool,
+}
 const CAMERA_SCHEMA_NAME: &str = "lingtu.recording.CameraSegment";
 const CAMERA_SCHEMA: &str = r#"{
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -260,33 +274,181 @@ fn validate_relative_segment_path(value: &str) -> RecResult<()> {
     Ok(())
 }
 
-fn is_supported_encoding(encoding: &str) -> bool {
+pub fn is_color_encoding(encoding: &str) -> bool {
     matches!(encoding, "rgb8" | "bgr8" | "nv12")
 }
 
-fn expected_payload_len(encoding: &str, width: u32, height: u32, stride: u32) -> Option<usize> {
+pub fn is_depth_encoding(encoding: &str) -> bool {
+    matches!(encoding, "16UC1" | "mono16")
+}
+
+pub fn is_supported_encoding(encoding: &str) -> bool {
+    is_color_encoding(encoding) || is_depth_encoding(encoding)
+}
+
+pub fn is_lossless_depth_codec(codec: &str) -> bool {
+    LOSSLESS_DEPTH_CODECS.contains(&codec)
+}
+
+pub fn validate_depth_codec(codec: &str) -> RecResult<()> {
+    if is_lossless_depth_codec(codec) {
+        Ok(())
+    } else {
+        Err(RecError::invalid_arg(format!(
+            "depth stream requires a lossless 16-bit codec (ffv1, png, rawvideo); refusing '{codec}'"
+        )))
+    }
+}
+
+pub fn depth_frame_layout(
+    encoding: &str,
+    width: u32,
+    height: u32,
+    stride: u32,
+) -> Option<CameraFrameLayout> {
+    if !is_depth_encoding(encoding) || width == 0 || height == 0 {
+        return None;
+    }
+    let visible_row_bytes = (width as usize).checked_mul(2)?;
+    // 16-bit depth rows must start on 2-byte sample boundaries.
+    if (stride as usize) < visible_row_bytes || stride % 2 != 0 {
+        return None;
+    }
+    let row_count = height as usize;
+    let expected_payload_bytes = (stride as usize).checked_mul(row_count)?;
+    Some(CameraFrameLayout {
+        pixel_format: "gray16le",
+        visible_row_bytes,
+        row_count,
+        expected_payload_bytes,
+        is_depth: true,
+    })
+}
+
+pub fn frame_layout(
+    encoding: &str,
+    width: u32,
+    height: u32,
+    stride: u32,
+) -> Option<CameraFrameLayout> {
+    if is_depth_encoding(encoding) {
+        return depth_frame_layout(encoding, width, height, stride);
+    }
     if width == 0 || height == 0 {
         return None;
     }
-    let (min_stride, rows) = match encoding {
-        "rgb8" | "bgr8" => (width.checked_mul(3)?, height as usize),
+    let (pixel_format, visible_row_bytes, row_count) = match encoding {
+        "rgb8" => ("rgb24", (width as usize).checked_mul(3)?, height as usize),
+        "bgr8" => ("bgr24", (width as usize).checked_mul(3)?, height as usize),
         "nv12" => {
             if width % 2 != 0 || height % 2 != 0 {
                 return None;
             }
             let h = height as usize;
-            (width, h.checked_add(h / 2)?)
+            ("nv12", width as usize, h.checked_add(h / 2)?)
         }
         _ => return None,
     };
-    if stride < min_stride {
+    if (stride as usize) < visible_row_bytes {
         return None;
     }
-    (stride as usize).checked_mul(rows)
+    let expected_payload_bytes = (stride as usize).checked_mul(row_count)?;
+    Some(CameraFrameLayout {
+        pixel_format,
+        visible_row_bytes,
+        row_count,
+        expected_payload_bytes,
+        is_depth: false,
+    })
+}
+
+pub fn ffmpeg_segment_args(
+    codec: &str,
+    input_stream: &CameraStreamDescription,
+    output_path: &Path,
+) -> RecResult<Vec<String>> {
+    if output_path.as_os_str().is_empty()
+        || codec.is_empty()
+        || codec.contains('\0')
+        || input_stream.width == 0
+        || input_stream.height == 0
+        || !is_supported_encoding(&input_stream.encoding)
+        || !input_stream.nominal_fps.is_finite()
+        || input_stream.nominal_fps <= 0.0
+    {
+        return Err(RecError::invalid_arg(
+            "FFmpeg camera stream description is invalid",
+        ));
+    }
+    let Some(layout) = frame_layout(
+        &input_stream.encoding,
+        input_stream.width,
+        input_stream.height,
+        input_stream.stride,
+    ) else {
+        return Err(RecError::invalid_arg(
+            "FFmpeg camera stream description is invalid",
+        ));
+    };
+    if layout.is_depth {
+        validate_depth_codec(codec)?;
+    } else if input_stream.width % 2 != 0 || input_stream.height % 2 != 0 {
+        return Err(RecError::invalid_arg(
+            "FFmpeg camera encoder uses yuv420p and requires even frame dimensions",
+        ));
+    }
+
+    let video_size = format!("{}x{}", input_stream.width, input_stream.height);
+    // Rust f64 formatting is always C-locale dot-decimal invariant.
+    let fps = format!("{}", input_stream.nominal_fps);
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-nostdin".into(),
+        "-n".into(),
+        "-f".into(),
+        "rawvideo".into(),
+        "-pixel_format".into(),
+        layout.pixel_format.into(),
+        "-video_size".into(),
+        video_size,
+        "-framerate".into(),
+        fps,
+        "-i".into(),
+        "pipe:0".into(),
+        "-an".into(),
+        "-c:v".into(),
+        codec.to_owned(),
+    ];
+    if layout.is_depth {
+        if codec == "ffv1" {
+            args.push("-level".into());
+            args.push("3".into());
+            args.push("-g".into());
+            args.push("1".into());
+        }
+        args.push("-pix_fmt".into());
+        args.push("gray16le".into());
+    } else {
+        if codec == "libx264" {
+            args.push("-preset".into());
+            args.push("ultrafast".into());
+            args.push("-tune".into());
+            args.push("zerolatency".into());
+        }
+        args.push("-pix_fmt".into());
+        args.push("yuv420p".into());
+    }
+    args.push("-f".into());
+    args.push("matroska".into());
+    args.push(output_path.to_string_lossy().into_owned());
+    Ok(args)
 }
 
 fn validate_frame(frame: &CameraFrame) -> RecResult<()> {
-    let expected_len = expected_payload_len(&frame.encoding, frame.width, frame.height, frame.stride);
+    let expected_len = frame_layout(&frame.encoding, frame.width, frame.height, frame.stride)
+        .map(|l| l.expected_payload_bytes);
     let valid = frame.sequence != 0
         && frame.timestamp_ns != 0
         && expected_len == Some(frame.payload.len())
@@ -303,7 +465,7 @@ fn validate_frame(frame: &CameraFrame) -> RecResult<()> {
         && frame.dist_k3.is_finite();
     if !valid {
         return Err(RecError::runtime(
-            "camera frame is not a valid rgb8/bgr8/nv12 image",
+            "camera frame is not a valid rgb8/bgr8/nv12/16UC1/mono16 image",
         ));
     }
     Ok(())
@@ -776,6 +938,26 @@ fn write_camera_segment_index(index_path: &Path, segments: &[CameraSegment]) -> 
     Ok(())
 }
 
+fn camera_prefix(camera_id: &str) -> String {
+    if camera_id.starts_with("camera_") {
+        camera_id.to_owned()
+    } else {
+        format!("camera_{camera_id}")
+    }
+}
+
+fn segment_stem(camera_id: &str, index: u32) -> String {
+    if camera_id == "color" {
+        return format!("{index:06}");
+    }
+    let short_id = camera_id.strip_prefix("camera_").unwrap_or(camera_id);
+    if short_id.is_empty() {
+        format!("{index:06}")
+    } else {
+        format!("{short_id}_{index:06}")
+    }
+}
+
 pub fn camera_index_path(session_directory: &Path, camera_id: &str) -> RecResult<PathBuf> {
     validate_camera_id(camera_id)?;
     if session_directory.as_os_str().is_empty() {
@@ -783,7 +965,7 @@ pub fn camera_index_path(session_directory: &Path, camera_id: &str) -> RecResult
             "camera session directory must not be empty",
         ));
     }
-    Ok(session_directory.join(format!("camera_{camera_id}.mcap")))
+    Ok(session_directory.join(format!("{}.mcap", camera_prefix(camera_id))))
 }
 
 pub fn resolve_camera_segment_path(index_path: &Path, relative_path: &str) -> RecResult<PathBuf> {
@@ -867,9 +1049,8 @@ pub fn record_camera_segments<S: CameraFrameSource, E: CameraSegmentEncoder>(
             index_path.display()
         )));
     }
-    let segment_directory = options
-        .session_directory
-        .join(format!("camera_{}", options.camera_id));
+    let prefix = camera_prefix(&options.camera_id);
+    let segment_directory = options.session_directory.join(&prefix);
     fs::create_dir_all(&segment_directory).map_err(|e| {
         RecError::runtime(format!(
             "failed to create camera segment directory {}: {e}",
@@ -971,6 +1152,9 @@ pub fn record_camera_segments<S: CameraFrameSource, E: CameraSegmentEncoder>(
             }
 
             if !encoder_open {
+                if is_depth_encoding(&frame.encoding) {
+                    validate_depth_codec(&codec)?;
+                }
                 active = CameraSegment::default();
                 active.index = segments.len() as u32;
                 active.camera_id = options.camera_id.clone();
@@ -994,10 +1178,10 @@ pub fn record_camera_segments<S: CameraFrameSource, E: CameraSegmentEncoder>(
                 active.dist_p2 = frame.dist_p2;
                 active.dist_k3 = frame.dist_k3;
                 active.nominal_fps = options.nominal_fps;
-                let stem = format!("{:06}", active.index);
+                let stem = segment_stem(&options.camera_id, active.index);
                 active.relative_path = format!(
-                    "camera_{}/{}{}",
-                    options.camera_id,
+                    "{}/{}{}",
+                    prefix,
                     stem,
                     encoder.container_extension()
                 );

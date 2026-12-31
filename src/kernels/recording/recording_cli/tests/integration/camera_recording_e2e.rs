@@ -84,12 +84,22 @@ impl CameraFrameSource for VecSource {
 }
 
 struct FileEncoder {
+    codec: String,
     file: Option<File>,
+}
+
+impl FileEncoder {
+    fn new(codec: &str) -> Self {
+        Self {
+            codec: codec.to_owned(),
+            file: None,
+        }
+    }
 }
 
 impl CameraSegmentEncoder for FileEncoder {
     fn codec(&self) -> String {
-        "fake-h264".to_owned()
+        self.codec.clone()
     }
     fn container_extension(&self) -> String {
         ".mkv".to_owned()
@@ -162,12 +172,16 @@ fn camera_recorder_help_succeeds() {
     let (code, stdout, stderr) = run_bin(&recorder_bin(), &["--help"]);
     assert_eq!(code, 0, "stderr={stderr}");
     assert!(stdout.contains("--output-dir"));
+    assert!(stdout.contains("--stream"));
     assert!(stdout.contains("--color-shm"));
+    assert!(stdout.contains("--depth-shm"));
+    assert!(stdout.contains("--shm"));
     assert!(stdout.contains("--segment-seconds"));
     assert!(stdout.contains("--fps"));
     assert!(stdout.contains("--ffmpeg"));
     assert!(stdout.contains("--codec"));
     assert!(stdout.contains("--max-frames"));
+    assert!(stdout.contains("ffv1"));
     assert!(stdout.to_ascii_lowercase().contains("generic software"));
 }
 
@@ -183,7 +197,7 @@ fn camera_segment_rotation_legacy_compat_and_player_cli() {
         ],
         next: 0,
     };
-    let mut encoder = FileEncoder { file: None };
+    let mut encoder = FileEncoder::new("fake-h264");
     let options = CameraRecordingOptions {
         session_directory: session.clone(),
         camera_id: "color".to_owned(),
@@ -348,7 +362,7 @@ fn nv12_recording_and_player_verify() {
         frames: vec![mk_nv12(1, 100, 10), mk_nv12(2, 150, 20)],
         next: 0,
     };
-    let mut encoder = FileEncoder { file: None };
+    let mut encoder = FileEncoder::new("fake-h264");
     let options = CameraRecordingOptions {
         session_directory: session.clone(),
         camera_id: "color".to_owned(),
@@ -365,6 +379,90 @@ fn nv12_recording_and_player_verify() {
     assert_eq!(stdout.trim(), "verified=1");
 }
 
+// Lossless 16UC1 depth and color segments coexist in one session and pass player verification;
+// recorder CLI rejects lossy codecs for --stream depth.
+#[test]
+fn depth_recording_and_player_verify() {
+    let tmp = TempDir::new("depth_player");
+    let session = tmp.path.join("session");
+    let mk_depth = |seq: u64, ts: u64, mm: u16| {
+        let [lo, hi] = mm.to_le_bytes();
+        CameraFrame {
+            sequence: seq,
+            timestamp_ns: ts,
+            width: 4,
+            height: 2,
+            stride: 8,
+            encoding: "16UC1".to_owned(),
+            frame_id: "camera_depth_optical_frame".to_owned(),
+            fx: 382.5,
+            fy: 382.5,
+            cx: 320.0,
+            cy: 240.0,
+            depth_scale: 0.001,
+            payload: vec![lo, hi, lo, hi, lo, hi, lo, hi, lo, hi, lo, hi, lo, hi, lo, hi],
+            ..CameraFrame::default()
+        }
+    };
+
+    record_camera_segments(
+        &CameraRecordingOptions {
+            session_directory: session.clone(),
+            camera_id: "color".to_owned(),
+            segment_duration_ns: 1_000,
+            nominal_fps: 30.0,
+        },
+        &mut VecSource {
+            frames: vec![sample_frame(1, 100, 7)],
+            next: 0,
+        },
+        &mut FileEncoder::new("libx264"),
+    )
+    .unwrap();
+    let depth_written = record_camera_segments(
+        &CameraRecordingOptions {
+            session_directory: session.clone(),
+            camera_id: "camera_depth".to_owned(),
+            segment_duration_ns: 1_000,
+            nominal_fps: 30.0,
+        },
+        &mut VecSource {
+            frames: vec![mk_depth(1, 100, 1000), mk_depth(2, 150, 1500)],
+            next: 0,
+        },
+        &mut FileEncoder::new("ffv1"),
+    )
+    .unwrap();
+    assert_eq!(depth_written[0].relative_path, "camera_depth/depth_000000.mkv");
+
+    let color_idx = camera_index_path(&session, "color").unwrap();
+    let depth_idx = camera_index_path(&session, "camera_depth").unwrap();
+    for idx in [&color_idx, &depth_idx] {
+        let (code, stdout, stderr) = run_bin(&player_bin(), &[idx.to_str().unwrap(), "--verify"]);
+        assert_eq!(code, 0, "stderr={stderr}");
+        assert_eq!(stdout.trim(), "verified=1");
+    }
+
+    let (code, stdout, stderr) = run_bin(&player_bin(), &[depth_idx.to_str().unwrap(), "--list"]);
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert!(stdout.contains("camera=camera_depth file=camera_depth/depth_000000.mkv codec=ffv1"));
+
+    // CLI rejects lossy libx264 for --stream depth with a clear validation error.
+    let (code, _stdout, stderr) = run_bin(
+        &recorder_bin(),
+        &[
+            "--output-dir",
+            session.to_str().unwrap(),
+            "--stream",
+            "depth",
+            "--codec",
+            "libx264",
+        ],
+    );
+    assert_eq!(code, 1);
+    assert!(stderr.contains("lossless 16-bit codec"), "stderr={stderr}");
+}
+
 #[test]
 fn camera_timestamp_regression_and_path_escape_rejected() {
     let tmp = TempDir::new("safety");
@@ -373,7 +471,7 @@ fn camera_timestamp_regression_and_path_escape_rejected() {
         frames: vec![sample_frame(1, 200, 1), sample_frame(2, 100, 2)],
         next: 0,
     };
-    let mut encoder = FileEncoder { file: None };
+    let mut encoder = FileEncoder::new("fake-h264");
     let options = CameraRecordingOptions {
         session_directory: session.clone(),
         camera_id: "color".to_owned(),
@@ -407,7 +505,7 @@ fn camera_timestamp_regression_and_path_escape_rejected() {
             frames: vec![sample_frame(1, 100, 1)],
             next: 0,
         };
-        let mut sym_encoder = FileEncoder { file: None };
+        let mut sym_encoder = FileEncoder::new("fake-h264");
         let sym_options = CameraRecordingOptions {
             session_directory: sym_session,
             camera_id: "color".to_owned(),
@@ -429,7 +527,7 @@ mod unix_camera_tests {
     use lingtu_recording_cli::camera_linux::{
         FfmpegSegmentEncoder, FfmpegSegmentEncoderOptions, PosixShmCameraFrameSource,
         PosixShmCameraSourceOptions, PosixShmFrameMetadata, PosixShmFrameWriter,
-        PosixShmWriterConfig, STREAM_KIND_COLOR,
+        PosixShmWriterConfig, STREAM_KIND_COLOR, STREAM_KIND_DEPTH,
     };
 
     fn unique_shm_name(suffix: &str) -> String {
@@ -476,6 +574,7 @@ done
 if [ "$codec" = "intentional-failure" ]; then exit 17; fi
 if [ "$codec" = "expect-dot-decimal" ] && [ "$framerate" != "29.5" ]; then exit 21; fi
 if [ "$codec" = "expect-nv12" ] && [ "$pixfmt" != "nv12" ]; then exit 24; fi
+if [ "$codec" = "ffv1" ] && [ "$pixfmt" != "gray16le" ]; then exit 25; fi
 if [ "$codec" = "libx264" ] && { [ "$has_ultrafast" -ne 1 ] || [ "$has_zerolatency" -ne 1 ]; }; then exit 23; fi
 if [ -z "$last" ]; then exit 18; fi
 exec cat > "$last"
@@ -563,6 +662,87 @@ exec cat > "$last"
         assert_eq!(
             fs::read(&out).unwrap(),
             vec![1, 2, 3, 4, 5, 6, 7, 8, 10, 20, 30, 40]
+        );
+    }
+
+    // 16UC1 depth SHM frames strip even row padding and pass -pixel_format gray16le with ffv1.
+    #[test]
+    fn depth_shm_and_ffv1_encoder() {
+        let name = unique_shm_name("depth16");
+        let mut writer = PosixShmFrameWriter::open(PosixShmWriterConfig {
+            name: name.clone(),
+            slot_count: 2,
+            slot_capacity: 1024,
+            unlink_on_destroy: true,
+            ..PosixShmWriterConfig::default()
+        })
+        .unwrap();
+        let meta = PosixShmFrameMetadata {
+            stream_kind: STREAM_KIND_DEPTH,
+            timestamp_ns: 223_456_789,
+            width: 3,
+            height: 2,
+            stride: 8,
+            encoding: "16UC1".to_owned(),
+            frame_id: "camera_depth_optical_frame".to_owned(),
+            fx: 382.5,
+            fy: 382.5,
+            cx: 320.0,
+            cy: 240.0,
+            depth_scale: 0.001,
+            ..PosixShmFrameMetadata::default()
+        };
+        // Two rows of 3 u16 pixels (6 visible bytes) + 2 bytes of padding per row.
+        let payload = vec![
+            1, 2, 3, 4, 5, 6, 99, 99,
+            7, 8, 9, 10, 11, 12, 99, 99,
+        ];
+        writer.publish(&meta, &payload).unwrap();
+
+        let mut source = PosixShmCameraFrameSource::open(PosixShmCameraSourceOptions {
+            name,
+            expected_stream_kind: STREAM_KIND_DEPTH,
+            max_frames: 1,
+            ..PosixShmCameraSourceOptions::default()
+        })
+        .unwrap();
+        let frame = source.next_frame().unwrap().expect("16UC1 SHM frame");
+        assert_eq!(frame.encoding, "16UC1");
+        assert_eq!(frame.payload, payload);
+
+        let tmp = TempDir::new("depth_ffmpeg");
+        let fake = write_fake_ffmpeg(&tmp.path);
+        let out = tmp.path.join("depth.mkv.tmp");
+        let mut enc = FfmpegSegmentEncoder::new(FfmpegSegmentEncoderOptions {
+            executable: fake.to_string_lossy().into_owned(),
+            codec: "ffv1".to_owned(),
+        })
+        .unwrap();
+        enc.verify_depth().unwrap();
+        let stream = CameraStreamDescription {
+            width: 3,
+            height: 2,
+            stride: 8,
+            encoding: "16UC1".to_owned(),
+            frame_id: "camera_depth_optical_frame".to_owned(),
+            fx: 382.5,
+            fy: 382.5,
+            cx: 320.0,
+            cy: 240.0,
+            depth_scale: 0.001,
+            dist_k1: 0.0,
+            dist_k2: 0.0,
+            dist_p1: 0.0,
+            dist_p2: 0.0,
+            dist_k3: 0.0,
+            nominal_fps: 30.0,
+        };
+        enc.begin(&out, &stream).unwrap();
+        enc.write(&frame).unwrap();
+        enc.finish().unwrap();
+        assert_eq!(
+            fs::read(&out).unwrap(),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
         );
     }
 

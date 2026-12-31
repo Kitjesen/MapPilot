@@ -547,7 +547,7 @@ impl Default for VoxelAccum {
 }
 
 /// Deterministic voxel centroid downsampling matching `loop_constraints.cpp::voxel_downsample`,
-/// while preserving narrow specular Fresnel glass peaks (`intensity >= 140`) without mean dilution.
+/// while preserving narrow specular Fresnel glass peaks (`intensity >= 155`) without mean dilution.
 pub fn voxel_downsample(
     input: &[LtMapOptPoint],
     resolution: f64,
@@ -3609,7 +3609,7 @@ mod tests {
         assert!((scaled_xy_limit(3.0, 400.0, MAX_DRIFT_SCALED_CORRECTION_M) - 12.0).abs() < 1e-9);
     }
 
-    // Specular Fresnel glass peak (>= 140) inside a voxel is preserved without mean
+    // Specular Fresnel glass peak (>= 155) inside a voxel is preserved without mean
     // dilution and survives stride thinning when max_points < occupied voxels.
     #[test]
     fn voxel_downsample_preserves_specular_glass_peak() {

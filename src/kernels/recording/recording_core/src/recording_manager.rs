@@ -651,7 +651,7 @@ impl<F: RecordingProcessFactory, P: RecordingStorageProbe> RecordingManager<F, P
                 };
                 let mut process = self.process_factory.start(&proc_spec)?;
                 let snap = process.snapshot()?;
-                if !snap.running {
+                if child_spec.required && !snap.running {
                     return Err(RecError::runtime(format!(
                         "recording child did not remain running: {}",
                         child_spec.name
@@ -799,33 +799,38 @@ impl<F: RecordingProcessFactory, P: RecordingStorageProbe> RecordingManager<F, P
             if child.name == "dds" {
                 declare_dds_outputs(&session_dir, &mut child.artifacts);
             }
-            let camera_index = session_dir.join("camera_color.mcap");
-            if child.name == "camera_color" && is_regular_file(&camera_index) {
-                let expand_res = (|| -> RecResult<()> {
-                    for segment in read_camera_segment_index(&camera_index)? {
-                        let path =
-                            resolve_camera_segment_path(&camera_index, &segment.relative_path)?;
-                        let relative = lexically_relative(&path, &canonical_session_dir);
-                        if !is_relative_artifact_path(&relative) {
-                            return Err(RecError::runtime(
-                                "camera segment is outside its recording session",
-                            ));
+            if matches!(child.name.as_str(), "camera_color" | "camera_depth") {
+                let camera_index = session_dir.join(format!("{}.mcap", child.name));
+                if is_regular_file(&camera_index) {
+                    let expand_res = (|| -> RecResult<()> {
+                        for segment in read_camera_segment_index(&camera_index)? {
+                            let path =
+                                resolve_camera_segment_path(&camera_index, &segment.relative_path)?;
+                            let relative = lexically_relative(&path, &canonical_session_dir);
+                            if !is_relative_artifact_path(&relative) {
+                                return Err(RecError::runtime(
+                                    "camera segment is outside its recording session",
+                                ));
+                            }
+                            if !child.artifacts.iter().any(|a| a == &relative) {
+                                child.artifacts.push(relative);
+                            }
                         }
-                        if !child.artifacts.iter().any(|a| a == &relative) {
-                            child.artifacts.push(relative);
+                        Ok(())
+                    })();
+                    if let Err(index_err) = expand_res {
+                        required_failed = required_failed || child.required;
+                        if error.is_empty() {
+                            error = index_err.message().to_string();
                         }
-                    }
-                    Ok(())
-                })();
-                if let Err(index_err) = expand_res {
-                    required_failed = required_failed || child.required;
-                    if error.is_empty() {
-                        error = index_err.message().to_string();
                     }
                 }
             }
 
             if !child.required {
+                child
+                    .artifacts
+                    .retain(|art| is_regular_file(&session_dir.join(art)));
                 continue;
             }
             for artifact in &child.artifacts {
