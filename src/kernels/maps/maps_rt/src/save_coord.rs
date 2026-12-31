@@ -11,7 +11,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use lingtu_map_core_rs::common::{fast_map_with_capacity, FastHashMap, LtMapPointXyz};
 use lingtu_map_core_rs::dufo::clean_static_map_with_cancel;
-use lingtu_map_core_rs::dufo::{clean_static_map, CleanStaticOptions};
+use lingtu_map_core_rs::dufo::{clean_static_map, CleanStaticOptions, ExternalGlassPlane};
+use lingtu_map_core_rs::glass_barriers::{
+    write_glass_barriers_atomic, GlassBarrierKind, GlassBarrierRecord, GLASS_BARRIERS_FILENAME,
+};
+use lingtu_map_core_rs::map_polish::{fill_floor_pinholes_xyz, prune_isolated_speckles_xyz};
+use lingtu_map_core_rs::pose_corridor::prune_floating_corridor_ghosts_xyz;
 use lingtu_map_core_rs::grids::{
     compute_esdf_2d_from_occupancy, fuse_traversability_2d_in_place, occupancy_to_cost_2d,
     write_esdf_npz_file, write_occupancy_npz_file, write_traversability_npz_file, LtMapGridMeta,
@@ -155,6 +160,143 @@ pub struct SaveCommitWork {
     pub clone_from_dir: Option<PathBuf>,
     pub cancel: Arc<AtomicBool>,
     pub terrain_semantics: Option<TerrainSemanticsGrid>,
+    pub external_glass_planes: Vec<ExternalGlassPlane>,
+}
+
+/// Session-scoped deduplicated accumulator for online confirmed RGB-D glass planes
+/// published by `navd` on `rt/nav/glass_planes`.
+#[derive(Clone, Debug, Default)]
+pub struct SessionGlassPlanes {
+    planes: Vec<ExternalGlassPlane>,
+}
+
+const MAX_SESSION_GLASS_PLANES: usize = 64;
+
+impl SessionGlassPlanes {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.planes.clear();
+    }
+
+    pub fn snapshot(&self) -> Vec<ExternalGlassPlane> {
+        self.planes.clone()
+    }
+
+    pub fn ingest_json(&mut self, bytes: &[u8]) -> usize {
+        let parsed = parse_glass_planes_json(bytes);
+        let mut added = 0usize;
+        for plane in parsed {
+            if self.upsert(plane) {
+                added += 1;
+            }
+        }
+        added
+    }
+
+    fn upsert(&mut self, cand: ExternalGlassPlane) -> bool {
+        let dx = cand.p1[0] - cand.p0[0];
+        let dy = cand.p1[1] - cand.p0[1];
+        let len = dx.hypot(dy);
+        if !(0.45..=20.0).contains(&len) || !(0.10..=3.5).contains(&(cand.z_max - cand.z_min)) {
+            return false;
+        }
+        let (tx, ty) = (dx / len, dy / len);
+        let (nx, ny) = (ty, -tx);
+        for existing in &mut self.planes {
+            let edx = existing.p1[0] - existing.p0[0];
+            let edy = existing.p1[1] - existing.p0[1];
+            let elen = edx.hypot(edy);
+            if elen < 1e-6 {
+                continue;
+            }
+            let (etx, ety) = (edx / elen, edy / elen);
+            if (tx * etx + ty * ety).abs() < 0.985 {
+                continue;
+            }
+            let mid = [0.5 * (cand.p0[0] + cand.p1[0]), 0.5 * (cand.p0[1] + cand.p1[1])];
+            let emid = [
+                0.5 * (existing.p0[0] + existing.p1[0]),
+                0.5 * (existing.p0[1] + existing.p1[1]),
+            ];
+            let dist = ((mid[0] - emid[0]) * nx + (mid[1] - emid[1]) * ny).abs();
+            if dist > 0.15 {
+                continue;
+            }
+            let s0 = (cand.p0[0] - existing.p0[0]) * etx + (cand.p0[1] - existing.p0[1]) * ety;
+            let s1 = (cand.p1[0] - existing.p0[0]) * etx + (cand.p1[1] - existing.p0[1]) * ety;
+            let c_lo = s0.min(s1);
+            let c_hi = s0.max(s1);
+            if c_hi < -0.25 || c_lo > elen + 0.25 {
+                continue;
+            }
+            if cand.z_max < existing.z_min - 0.30 || cand.z_min > existing.z_max + 0.30 {
+                continue;
+            }
+            let lo = c_lo.min(0.0);
+            let hi = c_hi.max(elen);
+            let base = existing.p0;
+            existing.p0 = [base[0] + lo * etx, base[1] + lo * ety];
+            existing.p1 = [base[0] + hi * etx, base[1] + hi * ety];
+            existing.z_min = existing.z_min.min(cand.z_min);
+            existing.z_max = existing.z_max.max(cand.z_max);
+            existing.is_door |= cand.is_door;
+            return false;
+        }
+        if self.planes.len() >= MAX_SESSION_GLASS_PLANES {
+            return false;
+        }
+        self.planes.push(cand);
+        true
+    }
+}
+
+pub fn parse_glass_planes_json(bytes: &[u8]) -> Vec<ExternalGlassPlane> {
+    let Ok(val) = serde_json::from_slice::<Value>(bytes) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.get("planes").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(p0) = item.get("p0").and_then(Value::as_array) else {
+            continue;
+        };
+        let Some(p1) = item.get("p1").and_then(Value::as_array) else {
+            continue;
+        };
+        if p0.len() < 2 || p1.len() < 2 {
+            continue;
+        }
+        let (Some(x0), Some(y0), Some(x1), Some(y1), Some(z_min), Some(z_max)) = (
+            p0[0].as_f64(),
+            p0[1].as_f64(),
+            p1[0].as_f64(),
+            p1[1].as_f64(),
+            item.get("z_min").and_then(Value::as_f64),
+            item.get("z_max").and_then(Value::as_f64),
+        ) else {
+            continue;
+        };
+        if [x0, y0, x1, y1, z_min, z_max].iter().all(|v| v.is_finite()) && z_max > z_min {
+            let is_door = item
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(|k| k.trim().to_ascii_lowercase())
+                .is_some_and(|k| matches!(k.as_str(), "door" | "glass_door" | "sliding_glass_door"));
+            out.push(ExternalGlassPlane {
+                p0: [x0, y0],
+                p1: [x1, y1],
+                z_min,
+                z_max,
+                is_door,
+            });
+        }
+    }
+    out
 }
 
 #[derive(Clone, Debug)]
@@ -189,7 +331,7 @@ where
             return Err("cancelled".into());
         }
     }
-    commit_captured_map_with_cancel_and_semantics(
+    commit_captured_map_impl(
         &work.store,
         &work.map_id,
         &work.capture_dir,
@@ -198,6 +340,7 @@ where
         work.force_reoptimize,
         Some(work.cancel.as_ref()),
         work.terrain_semantics.as_ref(),
+        &work.external_glass_planes,
         DynamicFilterPolicy::from_env(),
         on_phase,
     )
@@ -874,6 +1017,7 @@ impl SaveCoordinator {
             clone_from_dir: None,
             cancel,
             terrain_semantics: None,
+            external_glass_planes: Vec::new(),
         }))
     }
 
@@ -1903,6 +2047,36 @@ impl DynamicFilterPolicy {
     }
 }
 
+fn load_trajectory_xyz(dir: &Path) -> Vec<[f64; 3]> {
+    let poses_path = dir.join("poses.txt");
+    if let Ok(kfs) = read_poses(&poses_path) {
+        if kfs.len() >= 2 {
+            return kfs
+                .iter()
+                .map(|kf| [kf.pose.x, kf.pose.y, kf.pose.z])
+                .collect();
+        }
+    }
+    let traj_path = dir.join("trajectory.txt");
+    let Ok(text) = fs::read_to_string(&traj_path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        let _ts = it.next();
+        let (Some(xs), Some(ys), Some(zs)) = (it.next(), it.next(), it.next()) else {
+            continue;
+        };
+        if let (Ok(x), Ok(y), Ok(z)) = (xs.parse::<f64>(), ys.parse::<f64>(), zs.parse::<f64>()) {
+            if x.is_finite() && y.is_finite() && z.is_finite() {
+                out.push([x, y, z]);
+            }
+        }
+    }
+    out
+}
+
 /// Drops points outside the XY/Z envelope around spatially decimated poses.
 /// Axes with threshold <= 0.0 are disabled; missing poses or empty results keep input.
 #[cfg(test)]
@@ -2287,6 +2461,38 @@ fn commit_captured_map_with_cancel_and_semantics<F>(
     cancel: Option<&AtomicBool>,
     terrain_semantics: Option<&TerrainSemanticsGrid>,
     dynamic_filter_policy: DynamicFilterPolicy,
+    on_phase: F,
+) -> Result<SaveCommitSummary, String>
+where
+    F: FnMut(&str, f64, &str),
+{
+    commit_captured_map_impl(
+        store,
+        map_id,
+        capture_dir,
+        src_pcd,
+        frame_id,
+        force_reoptimize,
+        cancel,
+        terrain_semantics,
+        &[],
+        dynamic_filter_policy,
+        on_phase,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_captured_map_impl<F>(
+    store: &MapStore,
+    map_id: &str,
+    capture_dir: &Path,
+    src_pcd: &Path,
+    frame_id: &str,
+    force_reoptimize: bool,
+    cancel: Option<&AtomicBool>,
+    terrain_semantics: Option<&TerrainSemanticsGrid>,
+    external_glass_planes: &[ExternalGlassPlane],
+    dynamic_filter_policy: DynamicFilterPolicy,
     mut on_phase: F,
 ) -> Result<SaveCommitSummary, String>
 where
@@ -2391,10 +2597,16 @@ where
     let mut under_floor_evaluated = false;
     let mut under_floor_skip_reason: Option<String> = None;
     let mut vertical_glass_removed = 0u64;
+    let mut vertical_glass_restored = 0u64;
+    let mut vertical_glass_barrier_added = 0u64;
     let mut vertical_glass_evaluated = false;
     let mut vertical_glass_planes_found = 0usize;
     let mut vertical_glass_candidates = 0u64;
     let mut vertical_glass_skip_reason: Option<String> = None;
+    let mut discovered_glass_barriers: Vec<GlassBarrierRecord> = Vec::new();
+    let mut pose_corridor_removed = 0u64;
+    let mut pose_corridor_floating_removed = 0u64;
+    let remove_pose_corridor = save_env_bool("LINGTU_SAVE_REMOVE_POSE_CORRIDOR", true);
     let mut dufo_code = if !has_patch_bundle {
         "no_patch_bundle"
     } else if !dynamic_filter_policy.enabled {
@@ -2413,7 +2625,13 @@ where
         opts.skip_clean_pcd_write = true;
         opts.skip_removed_and_backup_write = !keep_clean_backup;
         opts.remove_under_floor = save_env_bool("LINGTU_SAVE_REMOVE_UNDER_FLOOR", true);
+        opts.remove_pose_corridor = remove_pose_corridor;
         opts.remove_vertical_glass = save_env_bool("LINGTU_SAVE_REMOVE_VERTICAL_GLASS", false);
+        // Keep map.pcd pure static geometry by default; confirmed glass walls/doors persist
+        // into semantic `glass.json` so openable doors never weld shut into map.pcd.
+        opts.fill_vertical_glass_barrier =
+            opts.remove_vertical_glass && save_env_bool("LINGTU_SAVE_FILL_GLASS_BARRIER", false);
+        opts.external_glass_planes = external_glass_planes.to_vec();
         let clean_res = match cancel {
             Some(flag) => clean_static_map_with_cancel(&opts, Some(flag)),
             None => clean_static_map(&opts),
@@ -2430,6 +2648,8 @@ where
             dufo_kept_xyz = clean_res.kept_points_xyz;
             under_floor_removed = clean_res.under_floor.removed;
             under_floor_evaluated = clean_res.under_floor.evaluated;
+            pose_corridor_removed = clean_res.pose_corridor.removed;
+            pose_corridor_floating_removed = clean_res.pose_corridor.floating_removed;
             if !clean_res.under_floor.skip_reason.is_empty() {
                 if clean_res.under_floor.skip_reason != "disabled" {
                     eprintln!(
@@ -2442,6 +2662,9 @@ where
                 under_floor_skip_reason = Some(clean_res.under_floor.skip_reason);
             }
             vertical_glass_removed = clean_res.vertical_glass.removed;
+            discovered_glass_barriers = clean_res.glass_barriers;
+            vertical_glass_restored = clean_res.vertical_glass.restored;
+            vertical_glass_barrier_added = clean_res.vertical_glass.barrier_added;
             vertical_glass_evaluated = clean_res.vertical_glass.evaluated;
             vertical_glass_planes_found = clean_res.vertical_glass.planes_found;
             vertical_glass_candidates = clean_res.vertical_glass.candidates;
@@ -2517,6 +2740,27 @@ where
         env_z_below_m,
         env_z_above_m,
     );
+    // Patchless / non-DUFO saves still prune floating operator ghosts over the walked trajectory
+    // so committed `map.pcd` never retains mid-air human silhouettes along the corridor.
+    let traj_xyz = load_trajectory_xyz(processed_dir);
+    if !dufo_applied && remove_pose_corridor && dynamic_filter_policy.enabled && traj_xyz.len() >= 2
+    {
+        let fg_stats = prune_floating_corridor_ghosts_xyz(&mut pts, &traj_xyz, 0.0);
+        pose_corridor_removed = fg_stats.removed;
+        pose_corridor_floating_removed = fg_stats.floating_removed;
+    }
+    let clean_speckles = save_env_bool("LINGTU_SAVE_CLEAN_SPECKLES", true);
+    let fill_pinholes = save_env_bool("LINGTU_SAVE_FILL_FLOOR_PINHOLES", true);
+    let speckle_removed = if clean_speckles && dynamic_filter_policy.enabled {
+        prune_isolated_speckles_xyz(&mut pts).removed
+    } else {
+        0
+    };
+    let floor_pinholes_filled = if fill_pinholes && traj_xyz.len() >= 2 {
+        fill_floor_pinholes_xyz(&mut pts, &traj_xyz).points_added
+    } else {
+        0
+    };
     let point_count = pts.len() as u64;
     if point_count == 0 {
         return Err("committed map.pcd has zero finite points".into());
@@ -2624,7 +2868,13 @@ where
             "under_floor_removed_points": under_floor_removed,
             "under_floor_evaluated": under_floor_evaluated,
             "under_floor_skip_reason": under_floor_skip_reason.as_deref(),
+            "pose_corridor_removed_points": pose_corridor_removed,
+            "pose_corridor_floating_removed_points": pose_corridor_floating_removed,
+            "speckle_removed_points": speckle_removed,
+            "floor_pinholes_filled_points": floor_pinholes_filled,
             "vertical_glass_removed_points": vertical_glass_removed,
+            "vertical_glass_restored_points": vertical_glass_restored,
+            "vertical_glass_barrier_added_points": vertical_glass_barrier_added,
             "vertical_glass_evaluated": vertical_glass_evaluated,
             "vertical_glass_planes_found": vertical_glass_planes_found,
             "vertical_glass_candidates": vertical_glass_candidates,
@@ -2667,6 +2917,30 @@ where
             write_terrain_semantics_atomic(&staging_dir.join(TERRAIN_SEMANTICS_FILENAME), grid)?;
         }
     }
+    if discovered_glass_barriers.is_empty() && !external_glass_planes.is_empty() {
+        for (idx, ext) in external_glass_planes.iter().enumerate() {
+            discovered_glass_barriers.push(GlassBarrierRecord {
+                id: format!("glass_{idx}"),
+                kind: if ext.is_door {
+                    GlassBarrierKind::Door
+                } else {
+                    GlassBarrierKind::Wall
+                },
+                p0: ext.p0,
+                p1: ext.p1,
+                z_min: ext.z_min,
+                z_max: ext.z_max,
+                source: "rgbd".to_owned(),
+            });
+        }
+    }
+    if !discovered_glass_barriers.is_empty() {
+        write_glass_barriers_atomic(
+            &staging_dir.join(GLASS_BARRIERS_FILENAME),
+            &discovered_glass_barriers,
+            frame,
+        )?;
+    }
     let epoch = store.allocate_content_epoch()?;
     write_text_atomic(&staging_dir.join(".content_epoch"), &format!("{epoch}\n"))?;
     write_text_atomic(&staging_dir.join("metadata.json"), &metadata.to_string())?;
@@ -2693,7 +2967,13 @@ where
             "under_floor_removed_points": under_floor_removed,
             "under_floor_evaluated": under_floor_evaluated,
             "under_floor_skip_reason": under_floor_skip_reason.as_deref(),
+            "pose_corridor_removed_points": pose_corridor_removed,
+            "pose_corridor_floating_removed_points": pose_corridor_floating_removed,
+            "speckle_removed_points": speckle_removed,
+            "floor_pinholes_filled_points": floor_pinholes_filled,
             "vertical_glass_removed_points": vertical_glass_removed,
+            "vertical_glass_restored_points": vertical_glass_restored,
+            "vertical_glass_barrier_added_points": vertical_glass_barrier_added,
             "vertical_glass_evaluated": vertical_glass_evaluated,
             "vertical_glass_planes_found": vertical_glass_planes_found,
             "vertical_glass_candidates": vertical_glass_candidates,
@@ -4724,6 +5004,7 @@ mod tests {
             clone_from_dir: None,
             cancel: Arc::new(AtomicBool::new(false)),
             terrain_semantics: Some(grid),
+            external_glass_planes: Vec::new(),
         };
         let summary = run_commit_work(&work).expect("commit work with terrain semantics");
         assert!(summary.content_epoch > 0);
@@ -4733,6 +5014,24 @@ mod tests {
         assert_eq!(cell.risk, 230);
         assert_no_temp_dirs(store.root_dir());
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn session_glass_planes_parse_dedup_and_clear() {
+        let mut acc = SessionGlassPlanes::new();
+        let payload1 = br#"{"schema":"glass_planes_v1","planes":[{"p0":[3.0,-1.0],"p1":[3.0,1.0],"z_min":0.2,"z_max":1.4}]}"#;
+        let payload2 = br#"{"schema":"glass_planes_v1","planes":[{"p0":[3.04,0.8],"p1":[3.04,2.2],"z_min":0.15,"z_max":1.5},{"p0":[-2.0,4.0],"p1":[1.0,4.0],"z_min":0.2,"z_max":1.6}]}"#;
+        assert_eq!(acc.ingest_json(payload1), 1);
+        assert_eq!(acc.ingest_json(payload2), 1);
+        let snap = acc.snapshot();
+        assert_eq!(snap.len(), 2);
+        // First plane extended collinearly from y=-1.0..1.0 to y=-1.0..2.2.
+        assert!((snap[0].p0[1] - (-1.0)).abs() < 1e-6);
+        assert!((snap[0].p1[1] - 2.2).abs() < 1e-6);
+        assert!((snap[0].z_min - 0.15).abs() < 1e-6);
+        assert!((snap[0].z_max - 1.5).abs() < 1e-6);
+        acc.clear();
+        assert!(acc.snapshot().is_empty());
     }
 
     // Preserves performed online_pgo snapshots and falls through when performed is false.
@@ -6250,6 +6549,66 @@ mod tests {
             f1_zspan < 0.15,
             "expected committed 1F Z span <0.15 m after SaveMap auto-level, got {f1_zspan:.3} m"
         );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn save_commit_persists_glass_barriers() {
+        let tmp = temp_root("glass_commit");
+        let store = MapStore::new(tmp.join("store")).unwrap();
+        let cap_dir = tmp.join("cap");
+        fs::create_dir_all(&cap_dir).unwrap();
+        let src_pcd = cap_dir.join("map.pcd");
+        write_binary_xyz_pcd_file(
+            &src_pcd,
+            &[
+                LtMapPointXyz { x: 0.0, y: 0.0, z: 0.0 },
+                LtMapPointXyz { x: 1.0, y: 0.0, z: 0.0 },
+                LtMapPointXyz { x: 1.0, y: 1.0, z: 0.0 },
+            ],
+        )
+        .unwrap();
+        let work = SaveCommitWork {
+            job_id: "job-glass".into(),
+            store: store.clone(),
+            map_id: "office_glass".into(),
+            capture_dir: cap_dir,
+            src_pcd,
+            frame_id: "map".into(),
+            force_reoptimize: false,
+            clone_from_dir: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            terrain_semantics: None,
+            external_glass_planes: vec![
+                ExternalGlassPlane {
+                    p0: [2.0, -1.0],
+                    p1: [2.0, 1.5],
+                    z_min: 0.15,
+                    z_max: 1.45,
+                    is_door: false,
+                },
+                ExternalGlassPlane {
+                    p0: [3.5, -0.5],
+                    p1: [3.5, 0.5],
+                    z_min: 0.15,
+                    z_max: 1.60,
+                    is_door: true,
+                },
+            ],
+        };
+        let summary = run_commit_work(&work).expect("commit with glass planes");
+        assert!(summary.point_count >= 3);
+        let glass_path = store
+            .root_dir()
+            .join("office_glass")
+            .join(GLASS_BARRIERS_FILENAME);
+        let loaded = lingtu_map_core_rs::glass_barriers::read_glass_barriers_file(&glass_path, "map")
+            .expect("read glass.json")
+            .expect("glass.json exists");
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].kind, GlassBarrierKind::Wall);
+        assert_eq!(loaded[1].kind, GlassBarrierKind::Door);
+        assert_eq!(loaded[0].source, "rgbd");
         let _ = fs::remove_dir_all(&tmp);
     }
 }

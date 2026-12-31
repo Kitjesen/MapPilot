@@ -114,6 +114,8 @@ CLIENT_LINKS: dict[str, str] = {
     "map_no_go": "/api/v1/maps/{name}/no_go",
     "map_surface": "/api/v1/maps/{name}/surface",
     "map_no_go_region": "/api/v1/maps/{name}/no_go/{region_id}",
+    "map_glass": "/api/v1/maps/{name}/glass",
+    "map_glass_barrier": "/api/v1/maps/{name}/glass/{barrier_id}",
     "map_mark_zone": "/api/v1/maps/{name}/mark_zone",
     "map_build_octomap": "/api/v1/maps/{name}/build_octomap",
     "map_validate_plan": "/api/v1/maps/{name}/validate_plan",
@@ -250,6 +252,9 @@ CLIENT_ENDPOINTS: dict[str, dict[str, dict[str, str]]] = {
         "map_surface": {"method": "GET", "path": CLIENT_LINKS["map_surface"]},
         "map_no_go_set": {"method": "PUT", "path": CLIENT_LINKS["map_no_go"]},
         "map_no_go_delete": {"method": "DELETE", "path": CLIENT_LINKS["map_no_go_region"]},
+        "map_glass": {"method": "GET", "path": CLIENT_LINKS["map_glass"]},
+        "map_glass_set": {"method": "PUT", "path": CLIENT_LINKS["map_glass"]},
+        "map_glass_delete": {"method": "DELETE", "path": CLIENT_LINKS["map_glass_barrier"]},
         "map_mark_zone": {"method": "POST", "path": CLIENT_LINKS["map_mark_zone"]},
         "map_build_octomap": {
             "method": "POST",

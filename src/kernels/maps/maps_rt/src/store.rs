@@ -601,7 +601,7 @@ pub fn copy_preserved_annotations(existing_dir: &Path, staging_dir: &Path) -> Re
     if !existing_dir.is_dir() {
         return Ok(());
     }
-    for name in ["no_go.json", "pois.tsv", "stairs.json"] {
+    for name in ["no_go.json", "pois.tsv", "stairs.json", "glass.json"] {
         let src = existing_dir.join(name);
         if src.is_file() {
             fs::copy(&src, staging_dir.join(name))

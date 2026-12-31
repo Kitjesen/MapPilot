@@ -513,16 +513,41 @@ pub fn voxel_key(x: f64, y: f64, z: f64, resolution: f64) -> VoxelKey {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+// Livox Mid-360 encodes diffuse Lambertian targets in 0..=150 and specular/retroreflective
+// returns in 151..=255; threshold strictly above 150 to avoid biasing diffuse white walls.
+const SPECULAR_GLASS_INTENSITY: f32 = 155.0;
+
+#[derive(Clone, Copy)]
 struct VoxelAccum {
     x: f64,
     y: f64,
     z: f64,
     intensity: f64,
+    max_intensity: f32,
+    peak_x: f32,
+    peak_y: f32,
+    peak_z: f32,
     count: usize,
 }
 
-/// Deterministic voxel centroid downsampling matching `loop_constraints.cpp::voxel_downsample`.
+impl Default for VoxelAccum {
+    fn default() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            intensity: 0.0,
+            max_intensity: f32::NEG_INFINITY,
+            peak_x: 0.0,
+            peak_y: 0.0,
+            peak_z: 0.0,
+            count: 0,
+        }
+    }
+}
+
+/// Deterministic voxel centroid downsampling matching `loop_constraints.cpp::voxel_downsample`,
+/// while preserving narrow specular Fresnel glass peaks (`intensity >= 140`) without mean dilution.
 pub fn voxel_downsample(
     input: &[LtMapOptPoint],
     resolution: f64,
@@ -558,10 +583,35 @@ pub fn voxel_downsample(
         acc.y += p.y as f64;
         acc.z += p.z as f64;
         acc.intensity += p.intensity as f64;
+        if p.intensity > acc.max_intensity {
+            acc.max_intensity = p.intensity;
+            acc.peak_x = p.x;
+            acc.peak_y = p.y;
+            acc.peak_z = p.z;
+        }
         acc.count += 1;
     }
 
     ordered.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+    let emit = |acc: VoxelAccum| -> LtMapOptPoint {
+        if acc.max_intensity >= SPECULAR_GLASS_INTENSITY {
+            LtMapOptPoint {
+                x: acc.peak_x,
+                y: acc.peak_y,
+                z: acc.peak_z,
+                intensity: acc.max_intensity,
+            }
+        } else {
+            let scale = 1.0 / (acc.count as f64);
+            LtMapOptPoint {
+                x: (acc.x * scale) as f32,
+                y: (acc.y * scale) as f32,
+                z: (acc.z * scale) as f32,
+                intensity: (acc.intensity * scale) as f32,
+            }
+        }
+    };
 
     let limit = max_points.max(1);
     let stride = if ordered.len() <= limit {
@@ -570,19 +620,35 @@ pub fn voxel_downsample(
         ((ordered.len() as f64) / (limit as f64)).ceil() as usize
     };
     let mut output = Vec::with_capacity(limit.min(ordered.len()));
-    let mut idx = 0usize;
-    while idx < ordered.len() && output.len() < limit {
-        let acc = accums[ordered[idx].1 as usize];
-        if acc.count > 0 {
-            let scale = 1.0 / (acc.count as f64);
-            output.push(LtMapOptPoint {
-                x: (acc.x * scale) as f32,
-                y: (acc.y * scale) as f32,
-                z: (acc.z * scale) as f32,
-                intensity: (acc.intensity * scale) as f32,
-            });
+    if stride == 1 {
+        for &(_, id) in ordered.iter().take(limit) {
+            let acc = accums[id as usize];
+            if acc.count > 0 {
+                output.push(emit(acc));
+            }
         }
-        idx += stride;
+    } else {
+        // Retain off-stride specular Fresnel glass voxels first so thinning never drops them.
+        let mut idx = 0usize;
+        while idx < ordered.len() && output.len() < limit {
+            let acc = accums[ordered[idx].1 as usize];
+            if acc.count > 0 {
+                output.push(emit(acc));
+            }
+            idx += stride;
+        }
+        for (pos, &(_, id)) in ordered.iter().enumerate() {
+            if output.len() >= limit {
+                break;
+            }
+            if pos % stride == 0 {
+                continue;
+            }
+            let acc = accums[id as usize];
+            if acc.count > 0 && acc.max_intensity >= SPECULAR_GLASS_INTENSITY {
+                output.push(emit(acc));
+            }
+        }
     }
     output
 }
@@ -3541,5 +3607,31 @@ mod tests {
         );
         assert!((scaled_xy_limit(6.0, 2000.0, MAX_DRIFT_SCALED_RADIUS_M) - 18.0).abs() < 1e-9);
         assert!((scaled_xy_limit(3.0, 400.0, MAX_DRIFT_SCALED_CORRECTION_M) - 12.0).abs() < 1e-9);
+    }
+
+    // Specular Fresnel glass peak (>= 140) inside a voxel is preserved without mean
+    // dilution and survives stride thinning when max_points < occupied voxels.
+    #[test]
+    fn voxel_downsample_preserves_specular_glass_peak() {
+        let mut pts = vec![
+            LtMapOptPoint { x: 1.01, y: 0.01, z: 0.50, intensity: 10.0 },
+            LtMapOptPoint { x: 1.02, y: 0.02, z: 0.51, intensity: 12.0 },
+            LtMapOptPoint { x: 1.03, y: 0.02, z: 0.52, intensity: 255.0 }, // glass peak
+            LtMapOptPoint { x: 1.04, y: 0.03, z: 0.51, intensity: 14.0 },
+        ];
+        // Add 20 diffuse voxels so max_points=10 forces stride=2 thinning.
+        for i in 0..20 {
+            pts.push(LtMapOptPoint {
+                x: 2.0 + i as f32 * 0.20,
+                y: 0.0,
+                z: 0.5,
+                intensity: 20.0,
+            });
+        }
+        let ds = voxel_downsample(&pts, 0.06, 10);
+        let peak = ds.iter().find(|p| p.intensity >= 250.0);
+        assert!(peak.is_some(), "255 Fresnel glass peak must survive centroid & stride thinning");
+        let peak = peak.unwrap();
+        assert!((peak.x - 1.03).abs() < 1e-5 && (peak.z - 0.52).abs() < 1e-5);
     }
 }

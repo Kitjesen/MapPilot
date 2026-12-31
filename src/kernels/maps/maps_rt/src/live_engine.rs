@@ -402,6 +402,12 @@ impl LiveMapEngine {
                     Ok(occ) => {
                         if let Err(e) = occ.update(&slice, frame, &occ_params) {
                             self.stats.last_error = e.message;
+                        } else if mask.voxel && self.voxel.voxel_count() > 0 {
+                            // Prune departed dynamic ghosts from the live preview voxel cloud
+                            // using 3D ray-cleared free cells without touching SLAM keyframes.
+                            if self.voxel.clear_observed_free(occ).is_ok() {
+                                self.stats.voxel_cells = self.voxel.voxel_count() as u64;
+                            }
                         }
                     }
                     Err(e) => self.stats.last_error = e,
@@ -1503,5 +1509,87 @@ mod tests {
         assert!(scene.voxel_cloud.cloud.width >= 2);
         assert!(!scene.occupancy.data.is_empty());
         assert!(!scene.esdf.data.is_empty());
+    }
+
+    // Departed dynamic ghosts in the live voxel preview must be erased once subsequent
+    // scans confirm free space along the ray while static background walls remain intact.
+    #[test]
+    fn clears_departed_dynamic_voxels_from_live_preview() {
+        let mut engine = LiveMapEngine::new(LiveEngineConfig::default()).expect("engine");
+        let make_obs = |seq: u64, pts: &[[f32; 3]]| msg::MapObservation {
+            header: msg::Header {
+                stamp: msg::Time {
+                    sec: 10 + seq as i32,
+                    nanosec: 0,
+                },
+                frame_id: "map".into(),
+            },
+            observation_sequence: seq,
+            reset_epoch: 1,
+            sensor_frame: "map".into(),
+            map_sensor: msg::Transform {
+                translation: msg::Vector3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.5,
+                },
+                rotation: msg::Quaternion {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                    w: 1.0,
+                },
+            },
+            sensor_origin: msg::Vector3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.5,
+            },
+            scan: pack_xyz_cloud("map", pts),
+            pose_confidence: 0.95,
+            localization_quality: 0.95,
+            pose_state: "TRACKING".into(),
+            ..Default::default()
+        };
+
+        let mut wall = Vec::new();
+        for iy in -10..=10 {
+            for iz in 2..=8 {
+                wall.push([4.0_f32, iy as f32 * 0.12, iz as f32 * 0.12]);
+            }
+        }
+        let mut with_person = wall.clone();
+        for dy in [-0.1_f32, 0.0, 0.1] {
+            for dz in [0.4_f32, 0.5, 0.6] {
+                with_person.push([2.0, dy, dz]);
+            }
+        }
+
+        // Frame 1: person stands at x = 2.0 in front of static wall at x = 4.0.
+        engine.ingest_observation(&make_obs(1, &with_person));
+        let v1 = engine.build_voxel_cloud();
+        let mut xs = Vec::new();
+        let mut ys = Vec::new();
+        let mut zs = Vec::new();
+        decode_transformed_xyz_soa(&v1.cloud, None, &mut xs, &mut ys, &mut zs).unwrap();
+        let has_person_1 = xs
+            .iter()
+            .zip(ys.iter())
+            .any(|(&x, &y)| (x - 2.0).abs() < 0.25 && y.abs() < 0.25);
+        assert!(has_person_1, "person voxels must appear while present");
+
+        // Frames 2..=6: person departs and rays hit the static wall at x = 4.0.
+        for seq in 2..=6 {
+            engine.ingest_observation(&make_obs(seq, &wall));
+        }
+        let v2 = engine.build_voxel_cloud();
+        decode_transformed_xyz_soa(&v2.cloud, None, &mut xs, &mut ys, &mut zs).unwrap();
+        let has_person_2 = xs
+            .iter()
+            .zip(ys.iter())
+            .any(|(&x, &y)| (x - 2.0).abs() < 0.25 && y.abs() < 0.25);
+        let wall_pts = xs.iter().filter(|&&x| (x - 4.0).abs() < 0.25).count();
+        assert!(!has_person_2, "departed person ghost must be cleared from live voxel preview");
+        assert!(wall_pts >= 20, "static background wall must remain intact (got {wall_pts})");
     }
 }

@@ -738,6 +738,12 @@ fn run_daemon(opts: Options) -> Result<(), String> {
         "rt/perception/semantic_terrain",
         QosProfile::Default,
     )?;
+    let glass_planes_sub = session.declare_subscriber(
+        "rt/nav/glass_planes",
+        QosProfile::Default,
+    )?;
+    let mut session_glass_planes = lingtu_maps_rt::save_coord::SessionGlassPlanes::new();
+    let mut last_glass_reset_epoch = engine.stats().reset_epoch;
 
     // Publishers
     let terrain_pub = session.declare_publisher(
@@ -913,7 +919,12 @@ fn run_daemon(opts: Options) -> Result<(), String> {
                 }
             }
         }
-        let pending_commits = prepare_commit_batch(archived_commits, fresh_commits, &engine);
+        let pending_commits = prepare_commit_batch(
+            archived_commits,
+            fresh_commits,
+            &engine,
+            &session_glass_planes.snapshot(),
+        );
         for work in pending_commits {
             let sc_clone = Arc::clone(&save_coord);
             commit_handles.push(thread::spawn(move || {
@@ -1003,6 +1014,14 @@ fn run_daemon(opts: Options) -> Result<(), String> {
         }
         while let Some(sample) = terrain_sub.take() {
             let _ = engine.ingest_terrain_observation(&sample.as_bytes());
+        }
+        let cur_reset_epoch = engine.stats().reset_epoch;
+        if cur_reset_epoch != last_glass_reset_epoch {
+            session_glass_planes.clear();
+            last_glass_reset_epoch = cur_reset_epoch;
+        }
+        while let Some(sample) = glass_planes_sub.take() {
+            session_glass_planes.ingest_json(&sample.as_bytes());
         }
 
         let now = Instant::now();
@@ -1279,17 +1298,19 @@ fn run_daemon(opts: Options) -> Result<(), String> {
     Ok(())
 }
 
-// Attach live persistent terrain semantics only to fresh snapshot ACK commits;
-// archived reoptimize/retry/process commits keep None so existing terrain_semantics.bin is preserved.
+// Attach live persistent terrain semantics and online confirmed glass planes only to
+// fresh snapshot ACK commits; archived reoptimize/retry/process commits preserve prior state.
 fn prepare_commit_batch(
     archived: Vec<SaveCommitWork>,
     mut fresh: Vec<SaveCommitWork>,
     engine: &LiveMapEngine,
+    session_glass: &[lingtu_map_core_rs::dufo::ExternalGlassPlane],
 ) -> Vec<SaveCommitWork> {
     if !fresh.is_empty() {
         let persistent_terrain = engine.snapshot_terrain_persistent();
         for work in &mut fresh {
             work.terrain_semantics = persistent_terrain.clone();
+            work.external_glass_planes = session_glass.to_vec();
         }
     }
     let mut batch = archived;
@@ -1459,6 +1480,7 @@ mod tests {
             clone_from_dir: None,
             cancel: Arc::new(AtomicBool::new(false)),
             terrain_semantics: None,
+            external_glass_planes: Vec::new(),
         };
         let fresh_work = SaveCommitWork {
             job_id: "fresh-1".into(),
@@ -1471,9 +1493,10 @@ mod tests {
             clone_from_dir: None,
             cancel: Arc::new(AtomicBool::new(false)),
             terrain_semantics: None,
+            external_glass_planes: Vec::new(),
         };
 
-        let batch = prepare_commit_batch(vec![archived_work], vec![fresh_work], &engine);
+        let batch = prepare_commit_batch(vec![archived_work], vec![fresh_work], &engine, &[]);
         assert_eq!(batch.len(), 2);
         assert!(batch[0].terrain_semantics.is_none(), "archived work must keep None");
         assert!(batch[1].terrain_semantics.is_some(), "fresh work must capture live terrain");

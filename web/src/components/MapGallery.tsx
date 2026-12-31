@@ -5,6 +5,7 @@ import type { MapSaves } from '../hooks/useMapSaves.ts'
 import { useMapThumbnails, type Thumbnail } from '../hooks/useMapThumbnails.ts'
 import { useSavedCloud } from '../hooks/useSavedCloud.ts'
 import { useNoGo } from '../hooks/useNoGo.ts'
+import { useGlassBarriers } from '../hooks/useGlassBarriers.ts'
 import type { MapEditScene } from '../types/mapEdit.ts'
 import { mapBlockerLabel, mapLibraryStatus, type MapLibraryEntry } from '../services/mapSavePresentation.ts'
 import { mapCleanupLabel, mapUpdateTime } from '../services/mapThumbnail.ts'
@@ -16,6 +17,7 @@ import { MapInspectionPoints } from './MapInspectionPoints.tsx'
 import type { LocationEntry } from '../types/index.ts'
 import type { XYZ } from '../types/stairs.ts'
 import { MapEditor, type MapEditorHandle, type MapEditorTool } from './MapEditor.tsx'
+import { GlassBarrierSettings } from './GlassBarrierSettings.tsx'
 import styles from './MapGallery.module.css'
 
 interface Props {
@@ -99,6 +101,7 @@ export function MapGallery({ open, entries, selectedMap, saves, loading, error, 
   const [opacity, setOpacity] = useState(.9)
   const [grid, setGrid] = useState(false)
   const [gridStep, setGridStep] = useState(1)
+  const [showGlass, setShowGlass] = useState(true)
   const [height, setHeight] = useState<{ key: string; value: number } | null>(null)
   const [libraryPinned, setLibraryPinned] = useState(() => {
     if (typeof localStorage === 'undefined') return false
@@ -132,6 +135,7 @@ export function MapGallery({ open, entries, selectedMap, saves, loading, error, 
   const fullCloud = useSavedCloud(current?.name, current?.map?.content_epoch, open && Boolean(current?.map?.has_pcd), refreshToken ? { lod: 'full', refreshToken } : 'full')
   const cloud = fullCloud.status === 'ready' ? fullCloud.cloud : undefined
   const noGo = useNoGo(current?.name, current?.map?.content_epoch)
+  const glass = useGlassBarriers(current?.name, current?.map?.content_epoch)
   const previewStatus = fullCloud.status
   const points = useMemo(() => ready?.data.points.flat(), [ready])
   const bounds = useMemo(() => {
@@ -249,6 +253,12 @@ export function MapGallery({ open, entries, selectedMap, saves, loading, error, 
       {grid && <label className={styles.settingRow}><span>网格间距</span><select aria-label="参考网格间距" value={gridStep} onChange={event => setGridStep(Number(event.target.value))}>
         {[.5, 1, 2, 5, 10].map(step => <option key={step} value={step}>{step} m</option>)}
       </select></label>}
+      <label className={styles.settingRow}><span>玻璃图层</span><input type="checkbox" checked={showGlass} onChange={event => setShowGlass(event.target.checked)} /></label>
+      {current?.map?.content_epoch && <GlassBarrierSettings
+        map={{ name: current.name, contentEpoch: current.map.content_epoch, active: Boolean(current.map.is_active), readOnly, onChanged: onRefresh }}
+        editing={Boolean(editing)}
+        barriersState={glass}
+      />}
       </div>
     </section>
     </details>
@@ -262,6 +272,7 @@ export function MapGallery({ open, entries, selectedMap, saves, loading, error, 
           pointPicking={editing?.tool === 'point'} onPointPick={point => setPickedPoint({ key, point })}
           inspectionPoints={editing?.tool === 'point' && inspectionPoints?.key === key ? inspectionPoints.points : undefined}
           noGoRegions={noGo.map?.regions}
+          glassBarriers={showGlass ? glass.map?.barriers : undefined}
           onMapEditBounds={bounds => editor.current?.setBounds(bounds)} onMapEditAnchor={setAnchor} />}
         {previewMessage && <div className={points?.length || cloud ? styles.loadingStatus : styles.placeholder}
           role={error || previewStatus === 'error' ? 'alert' : 'status'}>

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import logging
 import math
 import os
@@ -105,9 +106,99 @@ def _trt_cache_dir() -> str:
     return str(fallback)
 
 
+class _TrtTensorMeta:
+    def __init__(self, name: str, shape: tuple[int, ...]) -> None:
+        self.name = name
+        self.shape = list(shape)
+        self.type = "tensor(float)"
+
+
+class _TrtEngineSession:
+    """Thin ctypes wrapper around liblingtu_glass_trt.so matching ORT session API."""
+
+    def __init__(self, engine_path: str, lib_path: Path) -> None:
+        lib = ctypes.CDLL(str(lib_path))
+        lib.glass_trt_create.argtypes = [ctypes.c_char_p]
+        lib.glass_trt_create.restype = ctypes.c_void_p
+        lib.glass_trt_dims.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_int32),
+        ]
+        lib.glass_trt_dims.restype = ctypes.c_int
+        lib.glass_trt_infer.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_float),
+        ]
+        lib.glass_trt_infer.restype = ctypes.c_int
+        lib.glass_trt_destroy.argtypes = [ctypes.c_void_p]
+        lib.glass_trt_destroy.restype = None
+
+        handle = lib.glass_trt_create(engine_path.encode())
+        if not handle:
+            raise RuntimeError(f"failed to load TensorRT glass engine: {engine_path}")
+        in_d = (ctypes.c_int32 * 4)()
+        out_d = (ctypes.c_int32 * 4)()
+        if lib.glass_trt_dims(handle, in_d, out_d) != 0:
+            lib.glass_trt_destroy(handle)
+            raise RuntimeError(f"failed to query TensorRT dims: {engine_path}")
+        self._lib = lib
+        self._handle: int | None = int(handle)
+        self._in_shape = tuple(int(v) for v in in_d)
+        self._out_shape = tuple(int(v) for v in out_d)
+
+    def get_inputs(self) -> list[_TrtTensorMeta]:
+        return [_TrtTensorMeta("input", self._in_shape)]
+
+    def get_outputs(self) -> list[_TrtTensorMeta]:
+        return [_TrtTensorMeta("output", self._out_shape)]
+
+    def run(self, _output_names: Any, inputs: dict[str, np.ndarray]) -> list[np.ndarray]:
+        if not self._handle:
+            raise RuntimeError("TensorRT glass session is closed")
+        blob = np.ascontiguousarray(next(iter(inputs.values())), dtype=np.float32)
+        out = np.empty(self._out_shape, dtype=np.float32)
+        rc = self._lib.glass_trt_infer(
+            self._handle,
+            blob.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        )
+        if rc != 0:
+            raise RuntimeError(f"TensorRT glass infer failed with rc={rc}")
+        return [out]
+
+    def close(self) -> None:
+        handle, self._handle = self._handle, None
+        if handle:
+            self._lib.glass_trt_destroy(handle)
+
+
+def _find_glass_trt_lib(engine_path: Path) -> Path | None:
+    env_lib = os.getenv("LINGTU_GLASS_TRT_LIB", "").strip()
+    candidates = [Path(env_lib)] if env_lib else []
+    candidates.extend(
+        [
+            engine_path.with_name("liblingtu_glass_trt.so"),
+            Path("/var/lib/lingtu/models/liblingtu_glass_trt.so"),
+            Path("/opt/lingtu/current/lib/liblingtu_glass_trt.so"),
+        ]
+    )
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
 def _create_ort_session(model_path: str) -> Any | None:
     if not model_path or not Path(model_path).is_file():
         return None
+    path = Path(model_path)
+    if path.suffix.lower() in {".engine", ".trt"}:
+        lib_path = _find_glass_trt_lib(path)
+        if lib_path is None:
+            raise RuntimeError(f"liblingtu_glass_trt.so not found for {path}")
+        return _TrtEngineSession(str(path), lib_path)
     import onnxruntime as ort  # type: ignore[import-not-found]
 
     avail = set(ort.get_available_providers())
@@ -311,9 +402,13 @@ def apply_depth_align(
     return out
 
 
+_ADE20K_GLASS_CLASS_IDS = (8, 27, 58, 147)  # windowpane, mirror, screen door, glass.
+_TRANS10K_GLASS_CLASS_IDS = (3, 5, 7, 9)  # window, freezer, door, wall.
+
+
 def _parse_class_ids(raw: str | None) -> tuple[int, ...]:
     if not raw:
-        return (8, 27, 58, 147)  # ADE20K: windowpane, mirror, screen door, glass.
+        return _ADE20K_GLASS_CLASS_IDS
     ids = []
     for tok in raw.split(","):
         tok = tok.strip()
@@ -323,7 +418,7 @@ def _parse_class_ids(raw: str | None) -> tuple[int, ...]:
             ids.append(int(tok))
         except ValueError:
             continue
-    return tuple(ids) if ids else (8, 27, 58, 147)
+    return tuple(ids) if ids else _ADE20K_GLASS_CLASS_IDS
 
 
 def _dynamic_resize_hw(orig_h: int, orig_w: int, max_side: int, multiple: int = 14) -> tuple[int, int]:
@@ -486,7 +581,10 @@ class OnnxDepthPrior:
         return _resize_nearest(prior, orig_h, orig_w)
 
     def close(self) -> None:
-        self._session = None
+        sess, self._session = self._session, None
+        close_fn = getattr(sess, "close", None)
+        if callable(close_fn):
+            close_fn()
 
 
 class OnnxGlassMaskSegmenter:
@@ -502,10 +600,12 @@ class OnnxGlassMaskSegmenter:
         raw = model_path if model_path is not None else os.getenv("LINGTU_GLASS_MASK_MODEL", "")
         self._model_path = raw.strip()
         self._threshold = float(threshold)
+        env_ids = os.getenv("LINGTU_GLASS_MASK_CLASS_IDS", "").strip()
+        self._explicit_class_ids = (class_ids is not None) or bool(env_ids)
         self._class_ids = (
             tuple(int(c) for c in class_ids)
             if class_ids is not None
-            else _parse_class_ids(os.getenv("LINGTU_GLASS_MASK_CLASS_IDS"))
+            else _parse_class_ids(env_ids or None)
         )
         self._session: Any | None = None
         self._input_name = ""
@@ -617,12 +717,18 @@ class OnnxGlassMaskSegmenter:
             return (), None
         raw = np.asarray(out, dtype=np.float32)
         logits = np.squeeze(raw)
+        probs_c: np.ndarray | None = None
         if logits.ndim == 3 and logits.shape[0] >= 10:
             self._multiclass = True
             shifted = logits - np.max(logits, axis=0, keepdims=True)
             exp_l = np.exp(np.clip(shifted, -30.0, 0.0))
             probs_c = exp_l / np.maximum(np.sum(exp_l, axis=0, keepdims=True), 1e-8)
-            valid_ids = [cid for cid in self._class_ids if 0 <= cid < probs_c.shape[0]]
+            target_ids = (
+                _TRANS10K_GLASS_CLASS_IDS
+                if (not self._explicit_class_ids and probs_c.shape[0] == 12)
+                else self._class_ids
+            )
+            valid_ids = [cid for cid in target_ids if 0 <= cid < probs_c.shape[0]]
             if not valid_ids:
                 return (), None
             probs = np.sum(probs_c[valid_ids], axis=0)
@@ -642,6 +748,11 @@ class OnnxGlassMaskSegmenter:
         sub_h = max(1, math.ceil(orig_h / stride))
         sub_w = max(1, math.ceil(orig_w / stride))
         prob_sub = _resize_nearest(probs, sub_h, sub_w)
+        door_sub = (
+            _resize_nearest(probs_c[7], sub_h, sub_w)
+            if (probs_c is not None and probs_c.shape[0] == 12)
+            else None
+        )
         binary = prob_sub >= self._threshold
         if not np.any(binary):
             return (), None
@@ -657,6 +768,11 @@ class OnnxGlassMaskSegmenter:
             comp = labeled == (int(idx) + 1)
             ys, xs = np.nonzero(comp)
             conf = float(np.mean(prob_sub[comp]))
+            label = (
+                "glass_door"
+                if (door_sub is not None and float(np.mean(door_sub[comp])) >= 0.5 * conf)
+                else "glass_wall"
+            )
             mask_w, mask_h, mask_rle = encode_mask_rle(comp)
             bbox = (
                 float(xs.min() * stride),
@@ -667,7 +783,7 @@ class OnnxGlassMaskSegmenter:
             instances.append(
                 GlassInstance2D(
                     instance_id=len(instances) + 1,
-                    label="glass_wall",
+                    label=label,
                     confidence=min(0.95, max(0.45, conf)),
                     bbox=bbox,
                     mask_w=mask_w,
@@ -682,7 +798,10 @@ class OnnxGlassMaskSegmenter:
         return tuple(instances), full_mask
 
     def close(self) -> None:
-        self._session = None
+        sess, self._session = self._session, None
+        close_fn = getattr(sess, "close", None)
+        if callable(close_fn):
+            close_fn()
 
 
 def _read_intrinsics(
@@ -1448,6 +1567,10 @@ def fit_masked_glass_planes_3d(
     return tuple(out)
 
 
+def _bbox_area(b: tuple[float, float, float, float]) -> float:
+    return max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+
+
 def _merge_mask_and_recon(
     mask_obs: tuple[GlassInstance2D, ...],
     recon_obs: tuple[GlassInstance2D, ...],
@@ -1465,7 +1588,10 @@ def _merge_mask_and_recon(
         )
         if dup_idx is None:
             merged.append(m_ins)
-        elif merged[dup_idx].plane_3d is None and m_ins.plane_3d is not None:
+        elif m_ins.plane_3d is not None and (
+            merged[dup_idx].plane_3d is None
+            or _bbox_area(m_ins.bbox) >= _bbox_area(merged[dup_idx].bbox)
+        ):
             merged[dup_idx] = m_ins
     renumbered = [
         GlassInstance2D(
@@ -1494,11 +1620,23 @@ class GlassReconExtractor:
         max_instances: int = 8,
         prior_is_inverse: bool = True,
         min_prior_interval_s: float | None = None,
+        use_depth_prior: bool | None = None,
     ) -> None:
+        self._explicit_depth_prior = depth_prior is not None
         self._depth_prior = depth_prior if depth_prior is not None else OnnxDepthPrior()
         self._mask_segmenter = (
             mask_segmenter if mask_segmenter is not None else OnnxGlassMaskSegmenter()
         )
+        if use_depth_prior is None:
+            env_dp = os.getenv("LINGTU_GLASS_USE_DEPTH_PRIOR", "").strip().lower()
+            self._use_depth_prior_with_mask = self._explicit_depth_prior or env_dp in (
+                "1",
+                "true",
+                "yes",
+                "on",
+            )
+        else:
+            self._use_depth_prior_with_mask = bool(use_depth_prior)
         self._max_instances = int(max_instances)
         self._prior_is_inverse = bool(prior_is_inverse)
         if min_prior_interval_s is None:
@@ -1574,17 +1712,21 @@ class GlassReconExtractor:
                         map_from_camera,
                         depth_scale=depth_scale,
                     )
-            recon_obs = extract_glass_recon_instances(
-                color_bgr,
-                depth_m,
-                intrinsics,
-                map_from_camera,
-                depth_prior_fn=self._depth_prior,
-                depth_scale=depth_scale,
-                max_instances=self._max_instances,
-                prior_is_inverse=self._prior_is_inverse,
-                exclude_mask=exclude_mask,
-            )
+            run_depth_prior = (not self.has_mask_model) or self._use_depth_prior_with_mask
+            if run_depth_prior:
+                recon_obs = extract_glass_recon_instances(
+                    color_bgr,
+                    depth_m,
+                    intrinsics,
+                    map_from_camera,
+                    depth_prior_fn=self._depth_prior,
+                    depth_scale=depth_scale,
+                    max_instances=self._max_instances,
+                    prior_is_inverse=self._prior_is_inverse,
+                    exclude_mask=exclude_mask,
+                )
+            else:
+                recon_obs = ()
             return _merge_mask_and_recon(mask_obs, recon_obs, self._max_instances)
         finally:
             if ran_model:

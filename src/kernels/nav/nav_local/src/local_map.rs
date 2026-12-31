@@ -334,7 +334,20 @@ const L_HIT: i8 = 12;
 const L_MISS: i8 = -8;
 const L_MIN: i8 = -32;
 const L_MAX: i8 = 100;
+// Dynablox ever-free cap: voxels previously confirmed saturated-free (L_MIN, >=4 misses)
+// still block immediately when hit (>= L_OCC_EXIT) but never lock as permanent L_MAX walls,
+// so a pedestrian stopping in an aisle clears quickly once they walk away.
+const L_EVER_FREE_MAX: i8 = 36;
 const L_OCC_EXIT: i8 = 4;
+// Spherical min-range buffer for STVL/M-detector FOV open-sky ghost decay:
+// 72 azimuth bins (5 deg) x 16 elevation bins (3 deg, covering [-8 deg, +40 deg]).
+const FOV_AZ_BINS: usize = 72;
+const FOV_EL_BINS: usize = 16;
+const FOV_BINS: usize = FOV_AZ_BINS * FOV_EL_BINS;
+const FOV_EL_MIN_RAD: f64 = -8.0 * std::f64::consts::PI / 180.0;
+const FOV_EL_STEP_RAD: f64 = 3.0 * std::f64::consts::PI / 180.0;
+const FOV_AZ_STEP_RAD: f64 = (2.0 * std::f64::consts::PI) / (FOV_AZ_BINS as f64);
+const FOV_CLEAR_MARGIN_M: f32 = 0.35;
 // Downward cliff/drop evidence thresholds: only non-truncated rays steeper than -10 deg
 // write drop-evidence `known_free_bits` strictly > DROP_STEP_MARGIN_M above the hit point,
 // decaying every DROP_FREE_DECAY_STRIDE scans (~1.5-3.0 s TTL at 10 Hz).
@@ -348,6 +361,7 @@ const _: () = assert!(L_MIN + L_HIT > L_MIN && 0 > L_MIN);
 const _: () = assert!(L_HIT + L_MISS >= L_OCC_EXIT && L_HIT + 2 * L_MISS < L_OCC_EXIT);
 const _: () = assert!(L_MIN + L_HIT + L_MISS < L_OCC_EXIT);
 const _: () = assert!(L_HIT * 6 < L_MAX && L_HIT * 9 >= L_MAX);
+const _: () = assert!(L_EVER_FREE_MAX > L_OCC_EXIT && L_EVER_FREE_MAX < L_MAX);
 
 #[derive(Clone, Copy, Debug)]
 pub struct LocalMapConfig {
@@ -599,6 +613,12 @@ pub struct LocalObstacleMap {
     drop_fresh_bits: Vec<u64>,
     // Bit p is 1 iff log_odds[p] == L_MIN (guarantees !occupied && ray_free).
     saturated_free_bits: Vec<u64>,
+    // Dynablox ever-free bitmask: set once a voxel reaches L_MIN (saturated free air) and
+    // cleared only on ring-slide eviction or full map reset.
+    ever_free_bits: Vec<u64>,
+    // Per-scan spherical min-range depth buffer and active azimuth bitmask for FOV open-sky decay.
+    fov_min_range: Vec<f32>,
+    fov_az_hits: u128,
     // Per-physical-Z occupied counts and conservative free flags (skip empty slices).
     z_occ_counts: Vec<u32>,
     z_has_rf: Vec<bool>,
@@ -1771,6 +1791,33 @@ fn trace_rays_batches(
 }
 
 #[inline(always)]
+fn clear_bit_range(a: &mut [u64], rel_start: usize, run_len: usize) {
+    if run_len == 0 {
+        return;
+    }
+    let rel_end = rel_start + run_len;
+    let first_wi = rel_start >> 6;
+    let last_wi = (rel_end - 1) >> 6;
+    let start_mask = u64::MAX << (rel_start & 63);
+    let end_off = rel_end & 63;
+    let end_mask = if end_off == 0 {
+        u64::MAX
+    } else {
+        (1u64 << end_off) - 1
+    };
+    for wi in first_wi..=last_wi {
+        let mut mask = u64::MAX;
+        if wi == first_wi {
+            mask &= start_mask;
+        }
+        if wi == last_wi {
+            mask &= end_mask;
+        }
+        a[wi] &= !mask;
+    }
+}
+
+#[inline(always)]
 fn clear_bit_range_pair(a: &mut [u64], b: &mut [u64], rel_start: usize, run_len: usize) -> usize {
     if run_len == 0 {
         return 0;
@@ -2029,6 +2076,9 @@ impl LocalObstacleMap {
             known_free_bits: vec![0; words + 2],
             drop_fresh_bits: vec![0; words + 2],
             saturated_free_bits: vec![0; words + 2],
+            ever_free_bits: vec![0; words + 2],
+            fov_min_range: vec![f32::INFINITY; FOV_BINS],
+            fov_az_hits: 0,
             z_occ_counts: vec![0; sz],
             z_has_rf: vec![false; sz],
             z_has_kf: vec![false; sz],
@@ -2154,6 +2204,9 @@ impl LocalObstacleMap {
         self.known_free_bits.fill(0);
         self.drop_fresh_bits.fill(0);
         self.saturated_free_bits.fill(0);
+        self.ever_free_bits.fill(0);
+        self.fov_min_range.fill(f32::INFINITY);
+        self.fov_az_hits = 0;
         self.z_occ_counts.fill(0);
         self.z_has_rf.fill(false);
         self.z_has_kf.fill(false);
@@ -2696,6 +2749,11 @@ impl LocalObstacleMap {
     #[inline(always)]
     fn apply_hit_phys_deferred(&mut self, p: usize, lz: usize) {
         let cur = self.log_odds[p];
+        let cap = if test_bit(&self.ever_free_bits, p) {
+            L_EVER_FREE_MAX
+        } else {
+            L_MAX
+        };
         // Saturated L_MAX cells are guaranteed occupied, non-free, and non-saturated-free.
         if cur == L_MAX {
             return;
@@ -2703,7 +2761,7 @@ impl LocalObstacleMap {
         if cur == L_MIN {
             clear_bit(&mut self.saturated_free_bits, p);
         }
-        let next = cur.saturating_add(L_HIT).min(L_MAX);
+        let next = cur.saturating_add(L_HIT).min(cap);
         self.log_odds[p] = next;
         if !test_bit(&self.occupied_bits, p) {
             set_bit(&mut self.occupied_bits, p);
@@ -2731,6 +2789,7 @@ impl LocalObstacleMap {
         }
         if next == L_MIN {
             set_bit(&mut self.saturated_free_bits, p);
+            set_bit(&mut self.ever_free_bits, p);
         }
         let (pz, _) = self.div_plane.div_rem(p);
         if test_bit(&self.occupied_bits, p) {
@@ -2826,6 +2885,9 @@ impl LocalObstacleMap {
         );
         self.occupied_count -= occ_dec as usize;
         self.z_occ_counts[pz] -= occ_dec;
+        if self.z_has_rf[pz] {
+            clear_bit_range(&mut self.ever_free_bits, run_start, run_len);
+        }
         if self.z_has_kf[pz] {
             self.known_free_count -= clear_bit_range_pair(
                 &mut self.known_free_bits,
@@ -3029,25 +3091,35 @@ impl LocalObstacleMap {
                 },
             );
             for pz in 0..sz {
-                if !self.z_has_kf[pz] {
+                let has_ef = self.z_has_rf[pz];
+                let has_kf = self.z_has_kf[pz];
+                if !has_ef && !has_kf {
                     continue;
                 }
                 let z_base = pz * plane;
                 for py in 0..sy {
                     let row = z_base + py * sx;
-                    self.known_free_count -= clear_bit_range_pair(
-                        &mut self.known_free_bits,
-                        &mut self.drop_fresh_bits,
-                        row + px_start,
-                        first,
-                    );
-                    if second > 0 {
+                    if has_ef {
+                        clear_bit_range(&mut self.ever_free_bits, row + px_start, first);
+                        if second > 0 {
+                            clear_bit_range(&mut self.ever_free_bits, row, second);
+                        }
+                    }
+                    if has_kf {
                         self.known_free_count -= clear_bit_range_pair(
                             &mut self.known_free_bits,
                             &mut self.drop_fresh_bits,
-                            row,
-                            second,
+                            row + px_start,
+                            first,
                         );
+                        if second > 0 {
+                            self.known_free_count -= clear_bit_range_pair(
+                                &mut self.known_free_bits,
+                                &mut self.drop_fresh_bits,
+                                row,
+                                second,
+                            );
+                        }
                     }
                 }
             }
@@ -3113,18 +3185,25 @@ impl LocalObstacleMap {
                 },
             );
             for pz in 0..sz {
-                if !self.z_has_kf[pz] {
+                let has_ef = self.z_has_rf[pz];
+                let has_kf = self.z_has_kf[pz];
+                if !has_ef && !has_kf {
                     continue;
                 }
                 let z_base = pz * plane;
                 for ly in evict_start..evict_end {
                     let py = wrap_add(ry_old, ly, sy);
-                    self.known_free_count -= clear_bit_range_pair(
-                        &mut self.known_free_bits,
-                        &mut self.drop_fresh_bits,
-                        z_base + py * sx,
-                        sx,
-                    );
+                    if has_ef {
+                        clear_bit_range(&mut self.ever_free_bits, z_base + py * sx, sx);
+                    }
+                    if has_kf {
+                        self.known_free_count -= clear_bit_range_pair(
+                            &mut self.known_free_bits,
+                            &mut self.drop_fresh_bits,
+                            z_base + py * sx,
+                            sx,
+                        );
+                    }
                 }
             }
         } else {
@@ -3192,6 +3271,7 @@ impl LocalObstacleMap {
         self.hit_cells.clear();
         self.ray_targets.clear();
         self.far_targets.clear();
+        self.record_fov_scan(sensor_origin, points_xyzh);
         let prev_kf = self.known_free_count;
 
         let min_r_sq = (self.cfg.min_range_m * self.cfg.min_range_m).max(1e-12);
@@ -3649,7 +3729,7 @@ impl LocalObstacleMap {
                 ];
                 let occ_miss_words: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
 
-                worker_pool::parallel_for_chunks_mut3(
+                worker_pool::parallel_for_chunks_mut4(
                     span,
                     &mut self.log_odds[pz0 * plane..pz1 * plane],
                     plane,
@@ -3657,8 +3737,10 @@ impl LocalObstacleMap {
                     slice_words,
                     &mut self.saturated_free_bits[pz0 * slice_words..pz1 * slice_words],
                     slice_words,
+                    &mut self.ever_free_bits[pz0 * slice_words..pz1 * slice_words],
+                    slice_words,
                     1,
-                    |rel_start, rel_end, lo_sub, rf_sub, sat_sub| {
+                    |rel_start, rel_end, lo_sub, rf_sub, sat_sub, ef_sub| {
                         let mut local_z_rf = [0u64; 4];
                         let mut local_occ: Vec<(usize, u64)> = Vec::new();
                         for off in 0..(rel_end - rel_start) {
@@ -3671,6 +3753,7 @@ impl LocalObstacleMap {
                             let rf_slice = &mut rf_sub[off * slice_words..(off + 1) * slice_words];
                             let sat_slice =
                                 &mut sat_sub[off * slice_words..(off + 1) * slice_words];
+                            let ef_slice = &mut ef_sub[off * slice_words..(off + 1) * slice_words];
                             let mut slice_rf = false;
                             for local_wi in 0..slice_words {
                                 let wi = wi_base + local_wi;
@@ -3699,6 +3782,7 @@ impl LocalObstacleMap {
                                     let sat_set = apply_miss_word_free(&mut lo_slice[base..base + 64], w_free);
                                     if sat_set != 0 {
                                         sat_slice[local_wi] |= sat_set;
+                                        ef_slice[local_wi] |= sat_set;
                                     }
                                 }
                             }
@@ -3789,6 +3873,7 @@ impl LocalObstacleMap {
                             };
                             if sat_set != 0 {
                                 self.saturated_free_bits[wi] |= sat_set;
+                                self.ever_free_bits[wi] |= sat_set;
                             }
                         } else {
                             while w != 0 {
@@ -3970,6 +4055,7 @@ impl LocalObstacleMap {
                 let slice_words = plane >> 6;
                 let offsets = &self.hit_z_offsets;
                 let sorted = &self.hit_z_sorted;
+                let ef_bits: &[u64] = &self.ever_free_bits;
                 let occ_added = AtomicUsize::new(0);
                 let z_occ_add: [AtomicU32; 256] = std::array::from_fn(|_| AtomicU32::new(0));
                 let occ_dirty_atom = [
@@ -4007,7 +4093,8 @@ impl LocalObstacleMap {
                             let z_base = pz * plane;
                             let mut slice_occ = 0u32;
                             for &p_u32 in &sorted[s0..s1] {
-                                let rel_p = (p_u32 as usize) - z_base;
+                                let p_idx = p_u32 as usize;
+                                let rel_p = p_idx - z_base;
                                 let cur = lo_s[rel_p];
                                 if cur == L_MAX {
                                     continue;
@@ -4015,7 +4102,12 @@ impl LocalObstacleMap {
                                 if cur == L_MIN {
                                     clear_bit(sat_s, rel_p);
                                 }
-                                lo_s[rel_p] = cur.saturating_add(L_HIT).min(L_MAX);
+                                let cap = if test_bit(ef_bits, p_idx) {
+                                    L_EVER_FREE_MAX
+                                } else {
+                                    L_MAX
+                                };
+                                lo_s[rel_p] = cur.saturating_add(L_HIT).min(cap);
                                 if !test_bit(occ_s, rel_p) {
                                     set_bit(occ_s, rel_p);
                                     slice_occ += 1;
@@ -4981,6 +5073,236 @@ impl LocalObstacleMap {
         self.mark_render_dirty();
         self.generation = self.generation.wrapping_add(1);
         to_clear.len()
+    }
+
+    /// Refresh the per-scan spherical min-range depth buffer used by `prune_fov_open_sky_ghosts`.
+    /// Call with the unfiltered raw scan when dynamic points were stripped before `update()` so
+    /// moving actors still register as foreground occluders protecting static walls behind them.
+    pub fn record_fov_scan(&mut self, sensor_origin: [f64; 3], points_xyzh: &[f32]) {
+        self.fov_min_range.fill(f32::INFINITY);
+        self.fov_az_hits = 0;
+        if !sensor_origin.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        let ox = sensor_origin[0];
+        let oy = sensor_origin[1];
+        let oz = sensor_origin[2];
+        let min_r = self.cfg.min_range_m.max(0.15);
+        let min_r_sq = min_r * min_r;
+        let inv_az = 1.0 / FOV_AZ_STEP_RAD;
+        let inv_el = 1.0 / FOV_EL_STEP_RAD;
+        for chunk in points_xyzh.chunks_exact(4) {
+            let dx = chunk[0] as f64 - ox;
+            let dy = chunk[1] as f64 - oy;
+            let dz = chunk[2] as f64 - oz;
+            let r_xy_sq = dx * dx + dy * dy;
+            let dist_sq = r_xy_sq + dz * dz;
+            if !dist_sq.is_finite() || dist_sq < min_r_sq || r_xy_sq < 0.0225 {
+                continue;
+            }
+            let r_xy = r_xy_sq.sqrt();
+            let dist = dist_sq.sqrt() as f32;
+            let az = dy.atan2(dx) + std::f64::consts::PI;
+            let az_bin = ((az * inv_az).floor() as isize).rem_euclid(FOV_AZ_BINS as isize) as usize;
+            self.fov_az_hits |= 1u128 << az_bin;
+            let el = dz.atan2(r_xy);
+            let el_f = (el - FOV_EL_MIN_RAD) * inv_el;
+            if el_f >= 0.0 && el_f < FOV_EL_BINS as f64 {
+                let idx = (el_f as usize) * FOV_AZ_BINS + az_bin;
+                if dist < self.fov_min_range[idx] {
+                    self.fov_min_range[idx] = dist;
+                }
+            }
+        }
+    }
+
+    /// Decay unrefreshed above-ground voxels staring into confirmed-empty open sky within the
+    /// sensor's active angular FoV (STVL/M-detector depth-map occlusion guard).
+    /// - Protects unseen/blind azimuth sectors (`fov_az_hits == 0` in 3-bin band).
+    /// - Protects walls/poles/occluded objects whenever any 3x3 angular neighbor has a return
+    ///   at or closer than `dist + 0.35 m`.
+    /// - Protects floor and continuous stair treads/ramps.
+    /// - Decays toward Unknown (`0`), never fabricating `ray_free` evidence on open sky.
+    pub fn prune_fov_open_sky_ghosts(
+        &mut self,
+        min_age_scans: u64,
+        min_z_world: f64,
+        max_range_m: f64,
+        sensor_origin: [f64; 3],
+    ) -> usize {
+        if !self.initialized
+            || self.fov_az_hits == 0
+            || min_age_scans == 0
+            || !min_z_world.is_finite()
+            || !max_range_m.is_finite()
+            || max_range_m <= 0.0
+            || !sensor_origin.iter().all(|v| v.is_finite())
+        {
+            return 0;
+        }
+        let res = self.cfg.resolution_m;
+        let max_r_sq = max_range_m * max_range_m;
+        let sx = self.sx;
+        let sy = self.sy;
+        let sz = self.sz;
+        let plane = self.plane_xy;
+        let rx = self.ring[0];
+        let ry = self.ring[1];
+        let rz = self.ring[2];
+        let z_wrap = (sz - 1) * plane;
+        let min_above_cells = ((0.16 / res).ceil() as usize).max(1);
+        let below_search_cells = ((1.50 / res).ceil() as usize).max(min_above_cells);
+        let inv_az = 1.0 / FOV_AZ_STEP_RAD;
+        let inv_el = 1.0 / FOV_EL_STEP_RAD;
+        let ever_free_min_age = min_age_scans.min(8);
+        let mut to_decay: Vec<(usize, usize)> = Vec::new();
+
+        for shard in &self.hit_bounds.shards {
+            for &mv in &shard.map.meta {
+                let p = hit_meta_phys(mv) as usize;
+                if !test_bit(&self.occupied_bits, p) {
+                    continue;
+                }
+                let last_scan = self.scan_epoch_base + (hit_meta_scan_off(mv) as u64);
+                let age = self.scan_seq.saturating_sub(last_scan);
+                let req_age = if test_bit(&self.ever_free_bits, p) {
+                    ever_free_min_age
+                } else {
+                    min_age_scans
+                };
+                if age < req_age {
+                    continue;
+                }
+                let (px, py, pz) = self.phys_to_coords(p);
+                let lx = unwrap_sub(px, rx, sx);
+                let ly = unwrap_sub(py, ry, sy);
+                let lz = unwrap_sub(pz, rz, sz);
+                let cx = ((self.origin_cell[0] + lx as i32) as f64 + 0.5) * res;
+                let cy = ((self.origin_cell[1] + ly as i32) as f64 + 0.5) * res;
+                let cz = ((self.origin_cell[2] + lz as i32) as f64 + 0.5) * res;
+                let dx = cx - sensor_origin[0];
+                let dy = cy - sensor_origin[1];
+                let dz = cz - sensor_origin[2];
+                let r_xy_sq = dx * dx + dy * dy;
+                let dist_sq = r_xy_sq + dz * dz;
+                if dist_sq < 0.25 || dist_sq > max_r_sq || r_xy_sq < 0.09 {
+                    continue;
+                }
+                let r_xy = r_xy_sq.sqrt();
+                let el = dz.atan2(r_xy);
+                let el_f = (el - FOV_EL_MIN_RAD) * inv_el;
+                // Strictly interior elevation bins [1, FOV_EL_BINS - 2] ensure a complete 3x3
+                // angular neighborhood and never clip at lower/upper sensor FoV limits.
+                if !(el_f >= 1.0 && el_f < (FOV_EL_BINS - 1) as f64) {
+                    continue;
+                }
+                let el_bin = el_f as usize;
+                let az = dy.atan2(dx) + std::f64::consts::PI;
+                let az_bin =
+                    ((az * inv_az).floor() as isize).rem_euclid(FOV_AZ_BINS as isize) as usize;
+                let az_prev = if az_bin == 0 { FOV_AZ_BINS - 1 } else { az_bin - 1 };
+                let az_next = if az_bin + 1 == FOV_AZ_BINS { 0 } else { az_bin + 1 };
+                let az_mask = (1u128 << az_prev) | (1u128 << az_bin) | (1u128 << az_next);
+                if (self.fov_az_hits & az_mask) == 0 {
+                    continue;
+                }
+                let clear_thresh = dist_sq.sqrt() as f32 + FOV_CLEAR_MARGIN_M;
+                let mut occluded_or_present = false;
+                'ang: for eb in (el_bin - 1)..=(el_bin + 1) {
+                    let row_off = eb * FOV_AZ_BINS;
+                    for ab in [az_prev, az_bin, az_next] {
+                        if self.fov_min_range[row_off + ab] <= clear_thresh {
+                            occluded_or_present = true;
+                            break 'ang;
+                        }
+                    }
+                }
+                if occluded_or_present {
+                    continue;
+                }
+
+                let p_z_dn = if pz == 0 { p + z_wrap } else { p - plane };
+                let p_z_up = if pz + 1 == sz { p - z_wrap } else { p + plane };
+                let up_is_occ = lz + 1 < sz && test_bit(&self.occupied_bits, p_z_up);
+                let dn_is_occ = lz > 0 && test_bit(&self.occupied_bits, p_z_dn);
+                let dn_is_free = lz > 0 && test_bit(&self.ray_free_bits, p_z_dn);
+                if cz < min_z_world && !dn_is_free {
+                    let mut has_lower_surface = false;
+                    if lz >= min_above_cells {
+                        let z_lo = lz.saturating_sub(below_search_cells);
+                        let z_hi = lz - min_above_cells;
+                        let col_xy = py * sx + px;
+                        for nz in (z_lo..=z_hi).rev() {
+                            let npz = wrap_add(rz, nz, sz);
+                            if self.z_occ_counts[npz] > 0
+                                && test_bit(&self.occupied_bits, npz * plane + col_xy)
+                            {
+                                has_lower_surface = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !has_lower_surface {
+                        continue;
+                    }
+                }
+                // Preserve flat floors, landings, and wide stair treads (coplanar horizontal
+                // slabs with nothing stacked above), while allowing multi-voxel vertical
+                // pedestrian/vehicle torsos in open sky to dissolve back to Unknown.
+                let mut coplanar_nb = 0u8;
+                let nx0 = lx.saturating_sub(1);
+                let nx1 = (lx + 1).min(sx - 1);
+                let ny0 = ly.saturating_sub(1);
+                let ny1 = (ly + 1).min(sy - 1);
+                for ny in ny0..=ny1 {
+                    let npy = wrap_add(ry, ny, sy) * sx;
+                    for nx in nx0..=nx1 {
+                        if nx == lx && ny == ly {
+                            continue;
+                        }
+                        let col_nb = npy + wrap_add(rx, nx, sx);
+                        if test_bit(&self.occupied_bits, pz * plane + col_nb) {
+                            coplanar_nb += 1;
+                        }
+                    }
+                }
+                // Preserve thin horizontal slabs (floors, landings, open stair treads:
+                // coplanar >= 3 with nothing stacked above or directly below), while allowing
+                // full multi-voxel vertical pedestrian/vehicle bodies in open sky to dissolve.
+                if coplanar_nb >= 3 && !up_is_occ && !dn_is_occ {
+                    continue;
+                }
+                to_decay.push((lz, p));
+            }
+        }
+
+        if to_decay.is_empty() {
+            return 0;
+        }
+        let mut cleared = 0usize;
+        for &(lz, p) in &to_decay {
+            let next = self.log_odds[p].saturating_add(L_MISS).max(0);
+            self.log_odds[p] = next;
+            if next < L_OCC_EXIT && test_bit(&self.occupied_bits, p) {
+                clear_bit(&mut self.occupied_bits, p);
+                self.occupied_count -= 1;
+                let pz = wrap_add(self.ring[2], lz, self.sz);
+                self.z_occ_counts[pz] -= 1;
+                self.hit_bounds.remove(p as u32);
+                set_bit(&mut self.occ_z_dirty, lz);
+                cleared += 1;
+            }
+        }
+        if cleared > 0 {
+            self.mark_render_dirty();
+            self.generation = self.generation.wrapping_add(1);
+        }
+        cleared
+    }
+
+    pub fn is_ever_free_at(&self, x: f64, y: f64, z: f64) -> bool {
+        self.world_to_logical(x, y, z)
+            .is_some_and(|(lx, ly, lz)| test_bit(&self.ever_free_bits, self.phys_index(lx, ly, lz)))
     }
 
     /// Extract coarse columns confirmed free of live obstacles across the body band
@@ -8052,5 +8374,147 @@ mod tests {
                 assert!(col[2].is_finite() && (col[2] - 0.06).abs() < 0.07);
             }
         }
+    }
+
+    // Dynablox ever-free protection: a pedestrian stopping in a previously-clear aisle stays
+    // occupied while present but never locks L_MAX, whereas a never-free wall locks L_MAX.
+    #[test]
+    fn ever_free_aisle_never_locks_lmax() {
+        let mut map = LocalObstacleMap::new(LocalMapConfig {
+            resolution_m: 0.05,
+            size_x: 128,
+            size_y: 128,
+            size_z: 48,
+            max_ray_range_m: 5.0,
+            min_range_m: 0.2,
+            inflation_radius_m: 0.20,
+            inflate_z_min_m: -0.60,
+            inflate_z_max_m: 0.15,
+            roll_slide_m: 0.5,
+        })
+        .unwrap();
+        let origin = [0.025, 0.025, 0.525];
+        // 6 scans clear aisle at (1.525, 0.025, 0.525) down to L_MIN -> sets ever_free_bits.
+        let back_wall = [3.525_f32, 0.025, 0.525, 0.0];
+        for _ in 0..6 {
+            map.update(origin, &back_wall);
+        }
+        assert!(map.is_ever_free_at(1.525, 0.025, 0.525));
+
+        // Pedestrian stops in the cleared aisle for 20 scans (~2.0 s) while a fresh side wall
+        // (never saturated-free) is observed simultaneously.
+        let ped_and_wall = [
+            1.525_f32, 0.025, 0.525, 0.0,
+            1.525_f32, 1.025, 0.525, 0.0,
+        ];
+        for _ in 0..20 {
+            map.update(origin, &ped_and_wall);
+        }
+        assert!(map.is_measured_at(1.525, 0.025, 0.525), "stopped pedestrian must block while present");
+        assert!(
+            !map.is_saturated_static_near(1.525, 0.025, 0.525),
+            "ever-free aisle cell must never lock L_MAX static wall"
+        );
+        assert!(
+            map.is_saturated_static_near(1.525, 1.025, 0.525),
+            "never-free side wall must still lock L_MAX"
+        );
+        // Transient wake clear removes the stopped pedestrian while leaving the L_MAX wall intact.
+        let cleared = map.clear_transient_occupied_box([1.40, -0.10, 0.40], [1.65, 1.15, 0.65]);
+        assert_eq!(cleared, 1);
+        assert!(!map.is_measured_at(1.525, 0.025, 0.525));
+        assert!(map.is_measured_at(1.525, 1.025, 0.525));
+    }
+
+    // STVL/M-detector FOV open-sky decay: clears a departed open-sky pedestrian with zero
+    // background wall while preserving blind-sector walls, occluded obstacles, and stair treads.
+    #[test]
+    fn fov_open_sky_clears_ghost_keeps_blind_and_occluded() {
+        let mut map = LocalObstacleMap::new(LocalMapConfig {
+            resolution_m: 0.05,
+            size_x: 128,
+            size_y: 128,
+            size_z: 48,
+            max_ray_range_m: 6.0,
+            min_range_m: 0.2,
+            inflation_radius_m: 0.20,
+            inflate_z_min_m: -0.60,
+            inflate_z_max_m: 0.15,
+            roll_slide_m: 0.5,
+        })
+        .unwrap();
+        let origin = [0.025, 0.025, 0.425];
+        // Frame 1..5: open-sky ghost at (+2.0, 0.0, 0.72), rear blind-sector wall at (-2.0, 0.0, 0.72),
+        // occluded chair at (0.0, +2.5, 0.72), foreground occluder at (0.0, +1.5, 0.72),
+        // plus ground hits in +X and +Y active sectors (never in -X blind sector).
+        let mut init_pts = Vec::new();
+        // Open-sky multi-voxel pedestrian torso (3x3x5, no wall behind +X)
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for iz in 0..=4 {
+                    init_pts.extend_from_slice(&[
+                        2.025_f32 + dx as f32 * 0.05,
+                        0.025 + dy as f32 * 0.05,
+                        0.525 + iz as f32 * 0.05,
+                        0.0,
+                    ]);
+                }
+            }
+        }
+        // Blind-sector wall in -X (only visible during setup, later absent from front-only sensor)
+        init_pts.extend_from_slice(&[-2.025_f32, 0.025, 0.725, 0.0]);
+        // Occluded chair in +Y at z=0.725 (ray passes z=0.605 at y=1.525) behind a vertical pole.
+        init_pts.extend_from_slice(&[0.025_f32, 2.525, 0.725, 0.0]);
+        for iz in 0..=8 {
+            init_pts.extend_from_slice(&[0.025_f32, 1.525, 0.475 + iz as f32 * 0.05, 0.0]);
+        }
+        // Stair tread patch in +X/+Y (3x3 coplanar slab)
+        for ix in 0..=2 {
+            for iy in 0..=2 {
+                init_pts.extend_from_slice(&[
+                    1.525 + ix as f32 * 0.05,
+                    1.525 + iy as f32 * 0.05,
+                    0.725,
+                    0.0,
+                ]);
+            }
+        }
+        for _ in 0..3 {
+            map.update(origin, &init_pts);
+        }
+
+        // Next 25 scans: front/right ground points + foreground vertical pole at y=1.525 only;
+        // open-sky ghost at (+2.0, 0, 0.72) is gone with NO wall behind it; -X sector has NO rays.
+        let mut open_sky_scan = Vec::new();
+        open_sky_scan.extend_from_slice(&[2.025_f32, 0.025, 0.025, 0.0]); // ground in +X azimuth
+        open_sky_scan.extend_from_slice(&[1.625_f32, 1.625, 0.025, 0.0]); // ground in +X/+Y azimuth
+        for iz in 0..=8 {
+            open_sky_scan.extend_from_slice(&[0.025_f32, 1.525, 0.475 + iz as f32 * 0.05, 0.0]);
+        }
+        for _ in 0..25 {
+            map.update(origin, &open_sky_scan);
+            let _ = map.prune_fov_open_sky_ghosts(14, 0.16, 6.0, origin);
+        }
+
+        assert!(
+            !map.is_measured_at(2.025, 0.025, 0.725),
+            "departed open-sky ghost must dissolve even without background wall"
+        );
+        assert!(
+            !map.is_ever_free_at(2.025, 0.025, 0.725),
+            "open-sky decay must return to unknown, never fabricate ray-free evidence"
+        );
+        assert!(
+            map.is_measured_at(-2.025, 0.025, 0.725),
+            "blind-sector wall with no returns in its azimuth must stay intact"
+        );
+        assert!(
+            map.is_measured_at(0.025, 2.525, 0.725),
+            "obstacle occluded behind closer pole must stay intact"
+        );
+        assert!(
+            map.is_measured_at(1.575, 1.575, 0.725),
+            "continuous horizontal stair tread slab must stay intact"
+        );
     }
 }

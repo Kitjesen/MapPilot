@@ -5,8 +5,9 @@
 //! Stage 1 discovers reflective vertical planes across keyframes using narrow
 //! Fresnel specular peaks (or high-intensity mirror returns) paired with
 //! behind-plane returns in the same `+/-2 deg` azimuth halo, followed by
-//! deterministic 2D RANSAC, halo-backed coplanar TLS refinement, 3D verticality
-//! checking, segment splitting, and plane merging.
+//! deterministic Fresnel-gated 2D Radon proposal, halo-backed coplanar TLS
+//! refinement, 3D verticality checking, segment splitting, merging, and local
+//! wall-normal alignment validation.
 //!
 //! Stage 2 identifies kept behind-plane voxels whose rays cross a confirmed
 //! plane, checks whether each voxel is also directly observed without crossing
@@ -17,7 +18,10 @@
 
 use std::collections::VecDeque;
 
-use lingtu_map_io::common::{fast_map_with_capacity, fast_set_with_capacity, FastHashMap, FastHashSet};
+use lingtu_map_io::common::{
+    fast_map_with_capacity, fast_set_with_capacity, FastHashMap, FastHashSet, LtMapPointXyz,
+};
+use lingtu_map_io::glass_barriers::{GlassBarrierKind, GlassBarrierRecord};
 use crate::dufo::{LtMapDufoPointXyzi, LtMapDufoPose, PoseTransform};
 
 const VOXEL_M: f64 = 0.15;
@@ -25,24 +29,30 @@ const MAX_CELL: i32 = 1_000_000;
 const CELL_BIAS: i64 = 1 << 20;
 
 const AZ_BINS: usize = 180;
-const MAX_PEAK_BINS: usize = 6; // 12 deg at 2 deg/bin
+const MAX_PEAK_BINS: usize = 4; // 8 deg at 2 deg/bin (narrow Fresnel spike, not diffuse wall)
 const Z_BELOW_M: f64 = 0.15;
-const Z_ABOVE_M: f64 = 2.20;
+// Stay strictly below typical 2.4-2.8 m ceilings so ceiling tiles/lights never seed vertical planes.
+const Z_ABOVE_M: f64 = 1.65;
 const SPEC_MIN_R_M: f64 = 0.40;
 const SPEC_MAX_R_M: f64 = 8.00;
 const HALO_MAX_R_M: f64 = 20.0;
 const BEHIND_GAP_M: f64 = 0.40;
 const ABS_INTENSITY: f32 = 155.0;
-const MIN_PROM_INT: f32 = 115.0;
-const PROM_ADD: f32 = 60.0;
-const PROM_MUL_INT: f32 = 1.8;
+const MIN_PROM_INT: f32 = 140.0;
+const PROM_ADD: f32 = 85.0;
+const PROM_MUL_INT: f32 = 2.2;
 const MIN_FRAME_PTS: usize = 10;
 
 const PLANE_INLIER_M: f64 = 0.08;
+const SEED_INLIER_M: f64 = 0.04;
+const SEED_SEG_GAP_M: f64 = 0.65;
+// Fresnel specular reflection on vertical glass/mirrors occurs near normal incidence;
+// requiring |dot(ray_xy, plane_normal)| >= cos(25 deg) rejects oblique clutter/skewed chords at birth.
+const FRESNEL_INCIDENCE_COS: f64 = 0.906_307_787_036_649_9; // cos(25 deg)
+const REFINE_INLIER_M: f64 = 0.05;
+const REFINE_EXTEND_M: f64 = 0.90;
+const REFINE_MAX_DRIFT_COS: f64 = 0.994_521_895_368_273_3; // cos(6 deg)
 const MAX_NORMAL_Z: f64 = 0.15;
-const RANSAC_ITERS: usize = 256;
-const RANSAC_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
-const MIN_PAIR_DIST_M: f64 = 0.15;
 const MAX_PLANES: usize = 24;
 const SEED_MIN_PTS: usize = 12;
 const PLANE_MIN_PTS: usize = 20;
@@ -50,8 +60,8 @@ const PLANE_MIN_FRAMES: usize = 2;
 const PLANE_MIN_LEN_M: f64 = 0.50;
 const PLANE_MIN_ZSPAN_M: f64 = 0.10;
 const SEG_GAP_M: f64 = 1.00;
-const MERGE_COS: f64 = 0.984_807_753_012_208; // cos(10 deg)
-const MERGE_OFF_M: f64 = 0.20;
+const MERGE_COS: f64 = 0.996_194_698_091_745_5; // cos(5 deg)
+const MERGE_OFF_M: f64 = 0.10;
 const MERGE_SPAN_M: f64 = 0.20;
 
 const RAY_T_MIN: f64 = 0.15;
@@ -62,7 +72,7 @@ const MIN_BEHIND_M: f64 = 0.25;
 const MIRROR_CLEAR_M: f64 = 0.14;
 const CC_MIN_MATCH: usize = 8;
 const CC_MIN_MATCH_RATIO: f64 = 0.45;
-const CC_MAX_DIRECT_RATIO: f64 = 0.08;
+const CC_MAX_DIRECT_RATIO: f64 = 0.12;
 const PLANE_PROTECT_M: f64 = 0.18;
 const PLANE_PROTECT_PAD_M: f64 = 0.15;
 const SAT_LOW_INTENSITY: f32 = 80.0;
@@ -79,6 +89,19 @@ pub struct VerticalGlassStats {
     pub planes_found: usize,
     pub candidates: u64,
     pub removed: u64,
+    pub restored: u64,
+    pub barrier_added: u64,
+}
+
+/// Confirmed vertical glass segment supplied by an online detector (e.g. RGB-D
+/// `GlassBarrierTracker`) for cross-modal fusion into offline `SaveMap`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ExternalGlassPlane {
+    pub p0: [f64; 2],
+    pub p1: [f64; 2],
+    pub z_min: f64,
+    pub z_max: f64,
+    pub is_door: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -86,6 +109,8 @@ struct SpecPt {
     x: f64,
     y: f64,
     z: f64,
+    rx: f64,
+    ry: f64,
     frame: usize,
 }
 
@@ -99,6 +124,9 @@ struct GlassPlane {
     z_min: f64,
     z_max: f64,
     support: usize,
+    from_lidar: bool,
+    external_confirmed: bool,
+    from_door_hint: bool,
 }
 
 impl GlassPlane {
@@ -125,10 +153,10 @@ impl GlassPlane {
         self
     }
 
-    /// Returns `Some(sensor_pos_side)` if ray `o -> p` crosses this finite
+    /// Returns `Some((sensor_pos_side, s_hit))` if ray `o -> p` crosses this finite
     /// vertical plane strictly between `o` and `p` with `d_behind >= MIN_BEHIND_M`.
     #[inline]
-    fn ray_crosses(&self, o: [f64; 3], p: [f64; 3]) -> Option<bool> {
+    fn ray_crosses(&self, o: [f64; 3], p: [f64; 3]) -> Option<(bool, f64)> {
         let sd_o = self.sd(o[0], o[1]);
         let sd_p = self.sd(p[0], p[1]);
         if sd_o * sd_p >= 0.0 || sd_p.abs() < MIN_BEHIND_M || sd_p.abs() > MAX_SENSOR_SIDE_DIST_M {
@@ -147,7 +175,7 @@ impl GlassPlane {
             && hz >= self.z_min - HIT_PAD_M
             && hz <= self.z_max + HIT_PAD_M
         {
-            Some(sd_o > 0.0)
+            Some((sd_o > 0.0, sh))
         } else {
             None
         }
@@ -156,6 +184,7 @@ impl GlassPlane {
 
 struct FrameScan {
     halo_max: [f32; AZ_BINS],
+    z_lo: f64,
     specs: Vec<SpecPt>,
 }
 
@@ -165,25 +194,6 @@ struct CandVox {
     side_mask: u8,
     direct: bool,
     pts: Vec<usize>,
-}
-
-struct Rng(u64);
-
-impl Rng {
-    #[inline]
-    fn next_u64(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        self.0 = x;
-        x
-    }
-
-    #[inline]
-    fn next_usize(&mut self, upper: usize) -> usize {
-        (self.next_u64() as usize) % upper
-    }
 }
 
 #[inline]
@@ -284,33 +294,160 @@ pub fn mark_vertical_glass_threads(
     mask: &mut [u8],
     num_threads: usize,
 ) -> VerticalGlassStats {
+    mark_vertical_glass_with_barrier(
+        poses,
+        sensor_origin,
+        frame_spans,
+        source,
+        mask,
+        num_threads,
+        false,
+    )
+    .0
+}
+
+/// Discovers multi-frame vertical glass/mirror planes, restores glass-surface points
+/// erroneously erased by DUFO oblique raycasting, removes behind-plane mirror ghosts,
+/// and optionally synthesizes a dense obstacle barrier across confirmed transparent planes.
+pub fn mark_vertical_glass_with_barrier(
+    poses: &[LtMapDufoPose],
+    sensor_origin: [f32; 3],
+    frame_spans: &[(usize, usize)],
+    source: &[LtMapDufoPointXyzi],
+    mask: &mut [u8],
+    num_threads: usize,
+    fill_barrier: bool,
+) -> (VerticalGlassStats, Vec<LtMapPointXyz>) {
+    mark_vertical_glass_with_external(
+        poses,
+        sensor_origin,
+        frame_spans,
+        source,
+        mask,
+        num_threads,
+        true,
+        fill_barrier,
+        &[],
+    )
+}
+
+fn external_to_glass_plane(ext: &ExternalGlassPlane) -> Option<GlassPlane> {
+    if !ext.p0[0].is_finite()
+        || !ext.p0[1].is_finite()
+        || !ext.p1[0].is_finite()
+        || !ext.p1[1].is_finite()
+        || !ext.z_min.is_finite()
+        || !ext.z_max.is_finite()
+    {
+        return None;
+    }
+    let dx = ext.p1[0] - ext.p0[0];
+    let dy = ext.p1[1] - ext.p0[1];
+    let len = dx.hypot(dy);
+    let z_span = ext.z_max - ext.z_min;
+    if !(PLANE_MIN_LEN_M..=20.0).contains(&len)
+        || !(PLANE_MIN_ZSPAN_M..=MAX_PLANE_ZSPAN_M).contains(&z_span)
+    {
+        return None;
+    }
+    let tx = dx / len;
+    let ty = dy / len;
+    let nx = ty;
+    let ny = -tx;
+    let d = nx * ext.p0[0] + ny * ext.p0[1];
+    let s0 = -ny * ext.p0[0] + nx * ext.p0[1];
+    let s1 = -ny * ext.p1[0] + nx * ext.p1[1];
+    Some(
+        GlassPlane {
+            nx,
+            ny,
+            d,
+            s_min: s0.min(s1),
+            s_max: s0.max(s1),
+            z_min: ext.z_min,
+            z_max: ext.z_max,
+            support: PLANE_MIN_PTS,
+            from_lidar: false,
+            external_confirmed: true,
+            from_door_hint: ext.is_door,
+        }
+        .canon(),
+    )
+}
+
+/// Discovers multi-frame vertical glass/mirror planes and/or fuses externally confirmed
+/// online RGB-D glass planes, restores glass-surface points, removes behind-plane mirror
+/// ghosts, and optionally synthesizes a dense obstacle curtain across confirmed planes.
+#[allow(clippy::too_many_arguments)]
+pub fn mark_vertical_glass_with_external(
+    poses: &[LtMapDufoPose],
+    sensor_origin: [f32; 3],
+    frame_spans: &[(usize, usize)],
+    source: &[LtMapDufoPointXyzi],
+    mask: &mut [u8],
+    num_threads: usize,
+    discover_lidar_planes: bool,
+    fill_barrier: bool,
+    external_planes: &[ExternalGlassPlane],
+) -> (VerticalGlassStats, Vec<LtMapPointXyz>) {
+    let (stats, barrier_pts, _) = mark_vertical_glass_full(
+        poses,
+        sensor_origin,
+        frame_spans,
+        source,
+        mask,
+        num_threads,
+        discover_lidar_planes,
+        fill_barrier,
+        external_planes,
+    );
+    (stats, barrier_pts)
+}
+
+/// Full offline vertical glass pipeline returning `(stats, optional_barrier_pts, semantic_records)`.
+/// Semantic records classify planes crossed by the mapping trajectory as `GlassBarrierKind::Door`
+/// and uncrossed planes as `GlassBarrierKind::Wall` for persistence into `glass.json`.
+#[allow(clippy::too_many_arguments)]
+pub fn mark_vertical_glass_full(
+    poses: &[LtMapDufoPose],
+    sensor_origin: [f32; 3],
+    frame_spans: &[(usize, usize)],
+    source: &[LtMapDufoPointXyzi],
+    mask: &mut [u8],
+    num_threads: usize,
+    discover_lidar_planes: bool,
+    fill_barrier: bool,
+    external_planes: &[ExternalGlassPlane],
+) -> (VerticalGlassStats, Vec<LtMapPointXyz>, Vec<GlassBarrierRecord>) {
     let mut stats = VerticalGlassStats {
         frames: poses.len(),
         ..VerticalGlassStats::default()
     };
+    let mut barrier_pts = Vec::new();
+    let mut records = Vec::new();
     if poses.len() != frame_spans.len() || source.len() != mask.len() {
         stats.skip_reason = "map_patch_mismatch".into();
-        return stats;
+        return (stats, barrier_pts, records);
     }
     let mut expected = 0usize;
     for &(start, end) in frame_spans {
         if start != expected || end < start || end > source.len() {
             stats.skip_reason = "map_patch_mismatch".into();
-            return stats;
+            return (stats, barrier_pts, records);
         }
         expected = end;
     }
     if expected != source.len() {
         stats.skip_reason = "map_patch_mismatch".into();
-        return stats;
+        return (stats, barrier_pts, records);
     }
     if !sensor_origin.iter().all(|v| v.is_finite()) {
         stats.skip_reason = "invalid_sensor_origin".into();
-        return stats;
+        return (stats, barrier_pts, records);
     }
-    if poses.len() < PLANE_MIN_FRAMES {
+    if poses.is_empty() || (poses.len() < PLANE_MIN_FRAMES && external_planes.is_empty()) {
         stats.skip_reason = "insufficient_frames".into();
-        return stats;
+        return (stats, barrier_pts, records);
     }
 
     let sensors: Vec<Option<[f64; 3]>> = poses
@@ -340,45 +477,72 @@ pub fn mark_vertical_glass_threads(
 
     let workers = resolve_threads(num_threads, poses.len());
     let chunks = partition_frames(frame_spans, workers);
-    let mask_ref: &[u8] = mask;
 
-    // Stage 1A: collect per-frame halo ranges and Fresnel/mirror candidates.
-    let (frame_halos, spec_pts) = scan_spec_frames(&sensors, frame_spans, source, mask_ref, &chunks);
-    if spec_pts.len() < SEED_MIN_PTS {
-        stats.evaluated = true;
-        return stats;
+    let mut planes: Vec<GlassPlane> = Vec::new();
+    if discover_lidar_planes && poses.len() >= PLANE_MIN_FRAMES {
+        // Stage 1A: collect per-frame halo ranges, local floor-relative z_lo, and Fresnel
+        // candidates (including specular peaks temporarily masked by DUFO oblique ray-through).
+        let (frame_halos, frame_z_los, spec_pts) =
+            scan_spec_frames(&sensors, frame_spans, source, mask, &chunks);
+        if spec_pts.len() >= SEED_MIN_PTS {
+            // Stage 1B: voxel-downsample dense candidate sets before Fresnel-gated 2D Radon proposal.
+            let ds_specs = downsample_specs(&spec_pts);
+            let seed_planes = discover_planes(&ds_specs);
+            if !seed_planes.is_empty() {
+                // Stage 1C: refine planes with halo-backed coplanar torso points, check 3D
+                // verticality, split distant facade segments, and merge duplicates.
+                planes = refine_and_merge(
+                    &seed_planes,
+                    &sensors,
+                    &frame_halos,
+                    &frame_z_los,
+                    frame_spans,
+                    source,
+                    mask,
+                    &chunks,
+                );
+            }
+        }
     }
 
-    // Stage 1B: voxel-downsample dense candidate sets before deterministic 2D RANSAC.
-    let ds_specs = downsample_specs(&spec_pts);
-    let seed_planes = discover_planes(&ds_specs);
-    if seed_planes.is_empty() {
-        stats.evaluated = true;
-        return stats;
+    let mut added_external = false;
+    for ext in external_planes {
+        if let Some(gp) = external_to_glass_plane(ext) {
+            planes.push(gp);
+            added_external = true;
+        }
+    }
+    if added_external && planes.len() > 1 {
+        planes = merge_planes(planes);
     }
 
-    // Stage 1C: refine planes with halo-backed coplanar torso points, check 3D
-    // verticality, split distant facade segments, and merge duplicates.
-    let planes = refine_and_merge(
-        &seed_planes,
-        &sensors,
-        &frame_halos,
-        frame_spans,
-        source,
-        mask_ref,
-        &chunks,
-    );
     stats.planes_found = planes.len();
     if planes.is_empty() {
         stats.evaluated = true;
-        return stats;
+        return (stats, barrier_pts, records);
     }
 
+    // Restore scanned points lying directly on a confirmed glass/mirror plane
+    // that DUFO erroneously removed due to oblique rays piercing the transparent pane.
+    let mut restored = 0u64;
+    for (idx, p) in source.iter().enumerate() {
+        if mask[idx] == 1 && finite_pt(p) {
+            let pt = [p.x as f64, p.y as f64, p.z as f64];
+            if on_glass_surface(pt, &planes) {
+                mask[idx] = 0;
+                restored += 1;
+            }
+        }
+    }
+    stats.restored = restored;
+
+    let mask_ref: &[u8] = mask;
     // Build 0.15 m voxel occupancy map of currently kept points.
     let kept_voxels = build_kept_voxels(source, mask_ref, frame_spans, &chunks);
 
-    // Stage 2A: collect behind-plane ray-crossing candidate voxels per plane.
-    let mut cand_maps = collect_cands(&planes, &sensors, frame_spans, source, mask_ref, &chunks);
+    // Stage 2A: collect behind-plane ray-crossing candidate voxels and per-plane crossing meta.
+    let (mut cand_maps, cross_meta) =
+        collect_cands(&planes, &sensors, frame_spans, source, mask_ref, &chunks);
     let mut unique_cands: FastHashSet<usize> = fast_set_with_capacity(256);
     let mut bbox_min = [f64::INFINITY; 3];
     let mut bbox_max = [f64::NEG_INFINITY; 3];
@@ -398,45 +562,60 @@ pub fn mark_vertical_glass_threads(
         }
     }
     stats.candidates = unique_cands.len() as u64;
-    if !any_cand {
-        stats.evaluated = true;
-        return stats;
-    }
-    for k in 0..3 {
-        bbox_min[k] -= VOXEL_M;
-        bbox_max[k] += VOXEL_M;
-    }
-
-    // Stage 2B: mark candidate voxels directly observed without crossing P.
-    mark_direct_views(
-        &planes,
-        &sensors,
-        frame_spans,
-        source,
-        mask_ref,
-        &chunks,
-        bbox_min,
-        bbox_max,
-        &mut cand_maps,
-    );
-
-    // Stage 2C: mirror-symmetry matching and 0.30 m 26-connected components.
-    let mut removed = 0u64;
-    for (plane, cmap) in planes.iter().zip(cand_maps.iter()) {
-        if cmap.is_empty() {
-            continue;
+    if any_cand {
+        for k in 0..3 {
+            bbox_min[k] -= VOXEL_M;
+            bbox_max[k] += VOXEL_M;
         }
-        let to_remove = classify_plane_ghosts(plane, &planes, cmap, &kept_voxels);
-        for idx in to_remove {
-            if mask[idx] == 0 {
-                mask[idx] = 1;
-                removed += 1;
+
+        // Stage 2B: mark candidate voxels directly observed without crossing P.
+        mark_direct_views(
+            &planes,
+            &sensors,
+            frame_spans,
+            source,
+            mask_ref,
+            &chunks,
+            bbox_min,
+            bbox_max,
+            &mut cand_maps,
+        );
+
+        // Stage 2C: mirror-symmetry matching and 0.15 m 6-connected components.
+        let mut removed = 0u64;
+        for (plane, cmap) in planes.iter().zip(cand_maps.iter()) {
+            if cmap.is_empty() {
+                continue;
+            }
+            let to_remove = classify_plane_ghosts(plane, &planes, cmap, &kept_voxels);
+            for idx in to_remove {
+                if mask[idx] == 0 {
+                    mask[idx] = 1;
+                    removed += 1;
+                }
             }
         }
+        stats.removed = removed;
     }
-    stats.removed = removed;
+
+    records = build_glass_barrier_records(&planes, &cross_meta, &sensors);
+
+    // Optional Stage 2D: synthesize a 0.08 m obstacle curtain on confirmed glass
+    // columns (also handles sky-facing external RGB-D glass planes with zero behind-hits).
+    if fill_barrier && (any_cand || planes.iter().any(|p| p.external_confirmed)) {
+        barrier_pts = synthesize_glass_barriers(
+            &planes,
+            &cross_meta,
+            &sensors,
+            source,
+            mask,
+            &kept_voxels,
+        );
+        stats.barrier_added = barrier_pts.len() as u64;
+    }
+
     stats.evaluated = true;
-    stats
+    (stats, barrier_pts, records)
 }
 
 fn scan_spec_frames(
@@ -445,12 +624,14 @@ fn scan_spec_frames(
     source: &[LtMapDufoPointXyzi],
     mask: &[u8],
     chunks: &[(usize, usize)],
-) -> (Vec<[f32; AZ_BINS]>, Vec<SpecPt>) {
+) -> (Vec<[f32; AZ_BINS]>, Vec<f64>, Vec<SpecPt>) {
     let run_chunk = |f0: usize, f1: usize| {
         let mut halos = Vec::with_capacity(f1 - f0);
+        let mut z_los = Vec::with_capacity(f1 - f0);
         let mut specs = Vec::new();
         let mut intensities = Vec::with_capacity(512);
         let mut bin_pts: Vec<(usize, f32, f32, SpecPt)> = Vec::with_capacity(512);
+        let mut floor_zs: Vec<f64> = Vec::with_capacity(256);
         for f in f0..f1 {
             let scan = scan_one_frame(
                 f,
@@ -460,11 +641,13 @@ fn scan_spec_frames(
                 mask,
                 &mut intensities,
                 &mut bin_pts,
+                &mut floor_zs,
             );
             halos.push(scan.halo_max);
+            z_los.push(scan.z_lo);
             specs.extend(scan.specs);
         }
-        (halos, specs)
+        (halos, z_los, specs)
     };
 
     let parts: Vec<_> = if chunks.len() <= 1 {
@@ -480,14 +663,57 @@ fn scan_spec_frames(
     };
 
     let mut all_halos = Vec::with_capacity(frame_spans.len());
+    let mut all_z_los = Vec::with_capacity(frame_spans.len());
     let mut all_specs = Vec::new();
-    for (h, s) in parts {
+    for (h, z, s) in parts {
         all_halos.extend(h);
+        all_z_los.extend(z);
         all_specs.extend(s);
     }
-    (all_halos, all_specs)
+    (all_halos, all_z_los, all_specs)
 }
 
+/// Estimates per-frame floor-relative lower Z bound so taller mounts (e.g. 1.5 m carts)
+/// retain lower-half glass/mirror Fresnel peaks while staying 0.18 m above the local floor.
+fn estimate_frame_z_lo(
+    o: [f64; 3],
+    span: (usize, usize),
+    source: &[LtMapDufoPointXyzi],
+    floor_zs: &mut Vec<f64>,
+) -> f64 {
+    const FLOOR_R_MAX2: f64 = 16.0; // 4.0 m
+    const MIN_FLOOR_PTS: usize = 24;
+    const FLOOR_CLEAR_M: f64 = 0.18;
+    const MAX_BELOW_SENSOR_M: f64 = 1.60;
+
+    let default_lo = o[2] - Z_BELOW_M;
+    floor_zs.clear();
+    let spec_min2 = SPEC_MIN_R_M * SPEC_MIN_R_M;
+    for idx in span.0..span.1 {
+        let p = &source[idx];
+        if !finite_pt(p) {
+            continue;
+        }
+        let pz = p.z as f64;
+        if pz >= o[2] - 0.25 || pz <= o[2] - 2.20 {
+            continue;
+        }
+        let dx = p.x as f64 - o[0];
+        let dy = p.y as f64 - o[1];
+        let r2 = dx * dx + dy * dy;
+        if r2 >= spec_min2 && r2 <= FLOOR_R_MAX2 {
+            floor_zs.push(pz);
+        }
+    }
+    if floor_zs.len() < MIN_FLOOR_PTS {
+        return default_lo;
+    }
+    let k = (floor_zs.len() / 20).min(floor_zs.len() - 1);
+    floor_zs.select_nth_unstable_by(k, f64::total_cmp);
+    (floor_zs[k] + FLOOR_CLEAR_M).clamp(o[2] - MAX_BELOW_SENSOR_M, default_lo)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn scan_one_frame(
     frame: usize,
     sensor_opt: Option<[f64; 3]>,
@@ -496,17 +722,19 @@ fn scan_one_frame(
     mask: &[u8],
     intensities: &mut Vec<f32>,
     bin_pts: &mut Vec<(usize, f32, f32, SpecPt)>,
+    floor_zs: &mut Vec<f64>,
 ) -> FrameScan {
     let mut max_r = [0.0_f32; AZ_BINS];
     let mut halo_max = [0.0_f32; AZ_BINS];
     let Some(o) = sensor_opt else {
         return FrameScan {
             halo_max,
+            z_lo: 0.0,
             specs: Vec::new(),
         };
     };
 
-    let z_lo = o[2] - Z_BELOW_M;
+    let z_lo = estimate_frame_z_lo(o, span, source, floor_zs);
     let z_hi = o[2] + Z_ABOVE_M;
     let spec_min2 = SPEC_MIN_R_M * SPEC_MIN_R_M;
     let spec_max2 = SPEC_MAX_R_M * SPEC_MAX_R_M;
@@ -514,15 +742,16 @@ fn scan_one_frame(
 
     intensities.clear();
     bin_pts.clear();
-    let mut bin_max_i = [0.0_f32; AZ_BINS];
     let mut bin_min_i = [f32::INFINITY; AZ_BINS];
 
     for idx in span.0..span.1 {
-        if mask[idx] != 0 {
-            continue;
-        }
         let p = &source[idx];
         if !finite_pt(p) || !p.intensity.is_finite() {
+            continue;
+        }
+        // Allow specular Fresnel returns temporarily masked by DUFO oblique ray-through
+        // to still seed glass plane discovery so they can be restored once confirmed.
+        if mask[idx] != 0 && p.intensity < MIN_PROM_INT {
             continue;
         }
         let pz = p.z as f64;
@@ -545,9 +774,7 @@ fn scan_one_frame(
         }
         if r2 <= spec_max2 {
             intensities.push(p.intensity);
-            if p.intensity > bin_max_i[b] {
-                bin_max_i[b] = p.intensity;
-            }
+            let inv_r = 1.0 / (r as f64).max(1e-6);
             bin_pts.push((
                 b,
                 r,
@@ -556,6 +783,8 @@ fn scan_one_frame(
                     x: p.x as f64,
                     y: p.y as f64,
                     z: pz,
+                    rx: dx * inv_r,
+                    ry: dy * inv_r,
                     frame,
                 },
             ));
@@ -571,6 +800,7 @@ fn scan_one_frame(
     if intensities.len() < MIN_FRAME_PTS {
         return FrameScan {
             halo_max,
+            z_lo,
             specs: Vec::new(),
         };
     }
@@ -580,9 +810,17 @@ fn scan_one_frame(
     let prom_thr = (median + PROM_ADD).max(MIN_PROM_INT);
     let mul_thr = median * PROM_MUL_INT;
 
+    // Gate prominence narrow-run check on behind-plane penetration so opaque diffuse walls
+    // adjacent to glass never widen `prom_active` past MAX_PEAK_BINS and suppress real glass.
+    let mut bin_halo_max_i = [0.0_f32; AZ_BINS];
+    for &(b, r, inten, _) in bin_pts.iter() {
+        if halo_max[b] >= r + BEHIND_GAP_M as f32 && inten > bin_halo_max_i[b] {
+            bin_halo_max_i[b] = inten;
+        }
+    }
     let mut prom_active = [false; AZ_BINS];
     for b in 0..AZ_BINS {
-        let peak = bin_max_i[b];
+        let peak = bin_halo_max_i[b];
         prom_active[b] = peak >= prom_thr && peak >= mul_thr;
     }
     let prom_narrow = mark_narrow_runs(&prom_active, MAX_PEAK_BINS);
@@ -610,7 +848,7 @@ fn scan_one_frame(
             specs.push(sp);
         }
     }
-    FrameScan { halo_max, specs }
+    FrameScan { halo_max, z_lo, specs }
 }
 
 /// Marks active bins belonging to circularly contiguous runs of length `<= max_len`.
@@ -640,79 +878,227 @@ fn mark_narrow_runs(active: &[bool; AZ_BINS], max_len: usize) -> [bool; AZ_BINS]
     keep
 }
 
-fn discover_planes(specs: &[SpecPt]) -> Vec<GlassPlane> {
-    let mut rng = Rng(RANSAC_SEED);
-    let mut remaining: Vec<usize> = (0..specs.len()).collect();
-    let mut planes = Vec::new();
+/// Returns the indices belonging to the largest contiguous run along lateral coordinate `s`
+/// (gap <= `max_gap`) for Fresnel-consistent points within `inlier_m` of `(nx, ny, d)`.
+fn best_contiguous_inliers(
+    remaining: &[usize],
+    specs: &[SpecPt],
+    nx: f64,
+    ny: f64,
+    d: f64,
+    inlier_m: f64,
+    max_gap: f64,
+    scratch: &mut Vec<(f64, usize)>,
+) -> (usize, usize) {
+    scratch.clear();
+    for &idx in remaining {
+        let p = &specs[idx];
+        if (nx * p.x + ny * p.y - d).abs() <= inlier_m
+            && (p.rx * nx + p.ry * ny).abs() >= FRESNEL_INCIDENCE_COS
+        {
+            scratch.push((-ny * p.x + nx * p.y, idx));
+        }
+    }
+    if scratch.is_empty() {
+        return (0, 0);
+    }
+    scratch.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut best_start = 0usize;
+    let mut best_end = 1usize;
+    let mut start = 0usize;
+    while start < scratch.len() {
+        let mut end = start + 1;
+        while end < scratch.len() && scratch[end].0 - scratch[end - 1].0 <= max_gap {
+            end += 1;
+        }
+        if end - start > best_end - best_start {
+            best_start = start;
+            best_end = end;
+        }
+        start = end;
+    }
+    (best_start, best_end)
+}
 
-    while remaining.len() >= SEED_MIN_PTS && planes.len() < MAX_PLANES {
-        let mut best_model: Option<(f64, f64, f64)> = None;
-        let mut best_count = 0usize;
-        let n = remaining.len();
-        for _ in 0..RANSAC_ITERS {
-            let i0 = rng.next_usize(n);
-            let mut i1 = rng.next_usize(n - 1);
-            if i1 >= i0 {
-                i1 += 1;
-            }
-            let a = &specs[remaining[i0]];
-            let b = &specs[remaining[i1]];
-            let dx = b.x - a.x;
-            let dy = b.y - a.y;
-            let len = dx.hypot(dy);
-            if len < MIN_PAIR_DIST_M {
+fn discover_planes(specs: &[SpecPt]) -> Vec<GlassPlane> {
+    // Deterministic Fresnel-gated 2D Radon proposal with an indexed `(theta_bin, d_bin)`
+    // inverted table: each point votes once into 2-deg normal bins within +/-25 deg of
+    // its sensor ray, and candidate evaluation inspects only the 3 adjacent d-buckets
+    // rather than scanning all remaining points (eliminating O(N^2) blowups on dense scans).
+    const THETA_BINS: usize = 90;
+    const HALF_FAN: isize = 13; // +/-26 deg at 2 deg/bin; exact cosine checked per bin
+
+    let mut trig = [(0.0_f64, 0.0_f64); THETA_BINS];
+    for (b, slot) in trig.iter_mut().enumerate() {
+        let theta = (b as f64) * (std::f64::consts::PI / THETA_BINS as f64);
+        let (s, c) = theta.sin_cos();
+        *slot = (c, s);
+    }
+
+    let n = specs.len();
+    let mut buckets: FastHashMap<(usize, i32), Vec<usize>> =
+        fast_map_with_capacity((n * 4).clamp(256, 1 << 18));
+    let mut votes: FastHashMap<(usize, i32), u32> =
+        fast_map_with_capacity((n * 6).clamp(256, 1 << 18));
+
+    fn visit_bins(
+        p: &SpecPt,
+        trig: &[(f64, f64); THETA_BINS],
+        mut f: impl FnMut(usize, i32),
+    ) {
+        let mut phi = p.ry.atan2(p.rx);
+        if phi < 0.0 {
+            phi += std::f64::consts::PI;
+        }
+        let b0 = ((phi / std::f64::consts::PI) * THETA_BINS as f64).round() as isize;
+        for off in -HALF_FAN..=HALF_FAN {
+            let b = (b0 + off).rem_euclid(THETA_BINS as isize) as usize;
+            let (nx, ny) = trig[b];
+            if (p.rx * nx + p.ry * ny).abs() < FRESNEL_INCIDENCE_COS {
                 continue;
             }
-            let nx = -dy / len;
-            let ny = dx / len;
-            let d = nx * a.x + ny * a.y;
-            let mut count = 0usize;
-            for &idx in &remaining {
-                let p = &specs[idx];
-                if (nx * p.x + ny * p.y - d).abs() <= PLANE_INLIER_M {
-                    count += 1;
+            let db = ((nx * p.x + ny * p.y) / SEED_INLIER_M).round() as i32;
+            f(b, db);
+        }
+    }
+
+    for (idx, p) in specs.iter().enumerate() {
+        visit_bins(p, &trig, |b, db| {
+            buckets.entry((b, db)).or_default().push(idx);
+            for dd in -1..=1 {
+                *votes.entry((b, db + dd)).or_insert(0) += 1;
+            }
+        });
+    }
+
+    let mut alive = vec![true; n];
+    let mut alive_left = n;
+    let mut planes = Vec::new();
+    let mut scratch: Vec<(f64, usize)> = Vec::with_capacity(256);
+    let mut cand_pts: Vec<usize> = Vec::with_capacity(256);
+    let mut alive_idx: Vec<usize> = Vec::with_capacity(n);
+
+    while alive_left >= SEED_MIN_PTS && planes.len() < MAX_PLANES {
+        let mut cands: Vec<((usize, i32), u32)> = votes
+            .iter()
+            .filter_map(|(&k, &v)| ((v as usize) >= SEED_MIN_PTS).then_some((k, v)))
+            .collect();
+        if cands.is_empty() {
+            break;
+        }
+        cands.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut best_model: Option<(f64, f64, f64, usize, i32)> = None;
+        let mut best_count = 0usize;
+        for ((b, db), v) in cands {
+            // Every contiguous inlier lies in `(b, db-1..=db+1)`, so `v` upper-bounds `count`.
+            if (v as usize) <= best_count {
+                break;
+            }
+            cand_pts.clear();
+            for dd in -1..=1 {
+                if let Some(list) = buckets.get(&(b, db + dd)) {
+                    for &idx in list {
+                        if alive[idx] {
+                            cand_pts.push(idx);
+                        }
+                    }
                 }
             }
+            if cand_pts.len() <= best_count {
+                continue;
+            }
+            let (nx, ny) = trig[b];
+            let d = db as f64 * SEED_INLIER_M;
+            let (s0, s1) = best_contiguous_inliers(
+                &cand_pts,
+                specs,
+                nx,
+                ny,
+                d,
+                SEED_INLIER_M,
+                SEED_SEG_GAP_M,
+                &mut scratch,
+            );
+            let count = s1 - s0;
             if count > best_count {
                 best_count = count;
-                best_model = Some((nx, ny, d));
+                best_model = Some((nx, ny, d, b, db));
             }
         }
 
-        let Some((mut nx, mut ny, mut d)) = best_model else {
+        let Some((mut nx, mut ny, mut d, best_b, best_db)) = best_model else {
             break;
         };
         if best_count < SEED_MIN_PTS {
             break;
         }
 
-        let mut inliers = Vec::with_capacity(best_count);
-        for _ in 0..3 {
-            inliers.clear();
-            for &idx in &remaining {
-                let p = &specs[idx];
-                if (nx * p.x + ny * p.y - d).abs() <= PLANE_INLIER_M {
-                    inliers.push(idx);
+        cand_pts.clear();
+        for dd in -1..=1 {
+            if let Some(list) = buckets.get(&(best_b, best_db + dd)) {
+                for &idx in list {
+                    if alive[idx] {
+                        cand_pts.push(idx);
+                    }
                 }
             }
-            if inliers.len() < SEED_MIN_PTS {
-                break;
-            }
-            if let Some((rn_x, rn_y, rd)) = fit_line_tls(&inliers, specs) {
-                nx = rn_x;
-                ny = rn_y;
-                d = rd;
-            } else {
-                break;
+        }
+        let (s0, s1) = best_contiguous_inliers(
+            &cand_pts,
+            specs,
+            nx,
+            ny,
+            d,
+            SEED_INLIER_M,
+            SEED_SEG_GAP_M,
+            &mut scratch,
+        );
+        let mut inliers: Vec<usize> = scratch[s0..s1].iter().map(|&(_, idx)| idx).collect();
+        alive_idx.clear();
+        for (i, &ok) in alive.iter().enumerate() {
+            if ok {
+                alive_idx.push(i);
             }
         }
-        if inliers.len() < SEED_MIN_PTS {
-            break;
+        for _ in 0..3 {
+            let Some((rn_x, rn_y, rd)) = fit_line_tls(&inliers, specs) else {
+                break;
+            };
+            let (rs0, rs1) = best_contiguous_inliers(
+                &alive_idx,
+                specs,
+                rn_x,
+                rn_y,
+                rd,
+                SEED_INLIER_M,
+                SEED_SEG_GAP_M,
+                &mut scratch,
+            );
+            if rs1 - rs0 < SEED_MIN_PTS {
+                break;
+            }
+            nx = rn_x;
+            ny = rn_y;
+            d = rd;
+            inliers.clear();
+            inliers.extend(scratch[rs0..rs1].iter().map(|&(_, idx)| idx));
         }
 
-        // Peel all line inliers so rejected clusters do not loop infinitely.
-        let inlier_set: FastHashSet<usize> = inliers.iter().copied().collect();
-        remaining.retain(|idx| !inlier_set.contains(idx));
+        // Peel only this contiguous cluster's inliers and incrementally update `votes`.
+        for &idx in &inliers {
+            if alive[idx] {
+                alive[idx] = false;
+                alive_left -= 1;
+                visit_bins(&specs[idx], &trig, |b, db| {
+                    for dd in -1..=1 {
+                        if let Some(cnt) = votes.get_mut(&(b, db + dd)) {
+                            *cnt = cnt.saturating_sub(1);
+                        }
+                    }
+                });
+            }
+        }
 
         let raw = GlassPlane {
             nx,
@@ -723,6 +1109,9 @@ fn discover_planes(specs: &[SpecPt]) -> Vec<GlassPlane> {
             z_min: 0.0,
             z_max: 0.0,
             support: inliers.len(),
+            from_lidar: true,
+            external_confirmed: false,
+            from_door_hint: false,
         }
         .canon();
         for seg in split_segments(&inliers, specs, &raw, SEED_MIN_PTS) {
@@ -836,6 +1225,9 @@ fn split_segments(
                         z_min,
                         z_max,
                         support: seg.len(),
+                        from_lidar: plane.from_lidar,
+                        external_confirmed: plane.external_confirmed,
+                        from_door_hint: plane.from_door_hint,
                     }
                     .canon(),
                 );
@@ -922,10 +1314,12 @@ fn is_vertical_3d(pts: &[SpecPt]) -> bool {
     v[2][min_k].abs() < MAX_NORMAL_Z
 }
 
+#[allow(clippy::too_many_arguments)]
 fn refine_and_merge(
     seeds: &[GlassPlane],
     sensors: &[Option<[f64; 3]>],
     halos: &[[f32; AZ_BINS]],
+    frame_z_los: &[f64],
     frame_spans: &[(usize, usize)],
     source: &[LtMapDufoPointXyzi],
     mask: &[u8],
@@ -939,16 +1333,16 @@ fn refine_and_merge(
             let Some(o) = sensors[f] else {
                 continue;
             };
-            let z_lo = o[2] - Z_BELOW_M;
+            let z_lo = frame_z_los[f];
             let z_hi = o[2] + Z_ABOVE_M;
             let span = frame_spans[f];
             let halo = &halos[f];
             for idx in span.0..span.1 {
-                if mask[idx] != 0 {
-                    continue;
-                }
                 let p = &source[idx];
                 if !finite_pt(p) {
+                    continue;
+                }
+                if mask[idx] != 0 && (!p.intensity.is_finite() || p.intensity < MIN_PROM_INT) {
                     continue;
                 }
                 let (px, py, pz) = (p.x as f64, p.y as f64, p.z as f64);
@@ -967,13 +1361,15 @@ fn refine_and_merge(
                     continue;
                 }
                 for (k, pl) in seeds.iter().enumerate() {
-                    if pl.sd(px, py).abs() <= PLANE_INLIER_M {
+                    if pl.sd(px, py).abs() <= REFINE_INLIER_M {
                         let s = pl.lat(px, py);
-                        if s >= pl.s_min - SEG_GAP_M && s <= pl.s_max + SEG_GAP_M {
+                        if s >= pl.s_min - REFINE_EXTEND_M && s <= pl.s_max + REFINE_EXTEND_M {
                             per_plane[k].push(SpecPt {
                                 x: px,
                                 y: py,
                                 z: pz,
+                                rx: 0.0,
+                                ry: 0.0,
                                 frame: f,
                             });
                         }
@@ -1013,7 +1409,7 @@ fn refine_and_merge(
         for _ in 0..3 {
             inliers.clear();
             for (i, p) in pts.iter().enumerate() {
-                if (nx * p.x + ny * p.y - d).abs() <= PLANE_INLIER_M {
+                if (nx * p.x + ny * p.y - d).abs() <= REFINE_INLIER_M {
                     inliers.push(i);
                 }
             }
@@ -1021,6 +1417,11 @@ fn refine_and_merge(
                 break;
             }
             if let Some((rn_x, rn_y, rd)) = fit_line_tls(&inliers, pts) {
+                // Keep refined normal anchored within 6 deg of the Fresnel specular seed
+                // so adjacent furniture/whiteboards cannot skew the glass plane angle.
+                if (rn_x * seed.nx + rn_y * seed.ny).abs() < REFINE_MAX_DRIFT_COS {
+                    break;
+                }
                 nx = rn_x;
                 ny = rn_y;
                 d = rd;
@@ -1040,6 +1441,9 @@ fn refine_and_merge(
             z_min: 0.0,
             z_max: 0.0,
             support: inliers.len(),
+            from_lidar: true,
+            external_confirmed: false,
+            from_door_hint: false,
         }
         .canon();
         for seg in split_segments(&inliers, pts, &refined, PLANE_MIN_PTS) {
@@ -1056,7 +1460,107 @@ fn refine_and_merge(
             }
         }
     }
-    merge_planes(confirmed)
+    filter_aligned_planes(merge_planes(confirmed), source, mask)
+}
+
+/// Validates each candidate plane once at the end of Stage 1 by checking that its
+/// local 0.60 m wall-band surface windows (within +/-0.16 m, wide enough to reveal
+/// skewed bridge chords) align within 8 deg of `(pl.nx, pl.ny)`.
+fn filter_aligned_planes(
+    planes: Vec<GlassPlane>,
+    source: &[LtMapDufoPointXyzi],
+    mask: &[u8],
+) -> Vec<GlassPlane> {
+    const WIN_LEN_M: f64 = 0.60;
+    const WIN_SD_M: f64 = 0.16;
+    const WIN_ALIGN_COS: f64 = 0.990_268_068_741_570_4; // cos(8 deg)
+
+    if planes.is_empty() {
+        return planes;
+    }
+
+    #[derive(Clone, Copy, Default)]
+    struct WinCov {
+        sx: f64,
+        sy: f64,
+        sxx: f64,
+        sxy: f64,
+        syy: f64,
+        cnt: u32,
+    }
+
+    let mut all_wins: Vec<Vec<WinCov>> = planes
+        .iter()
+        .map(|pl| {
+            let n = (((pl.s_max - pl.s_min) / WIN_LEN_M).ceil() as usize).clamp(1, 100);
+            vec![WinCov::default(); n]
+        })
+        .collect();
+
+    for (idx, p) in source.iter().enumerate() {
+        if !finite_pt(p) {
+            continue;
+        }
+        if mask[idx] != 0 && (!p.intensity.is_finite() || p.intensity < MIN_PROM_INT) {
+            continue;
+        }
+        let (px, py, pz) = (p.x as f64, p.y as f64, p.z as f64);
+        for (pl, wins) in planes.iter().zip(all_wins.iter_mut()) {
+            if pz < pl.z_min - 0.15 || pz > pl.z_max + 0.15 {
+                continue;
+            }
+            if pl.sd(px, py).abs() > WIN_SD_M {
+                continue;
+            }
+            let s = pl.lat(px, py);
+            if s < pl.s_min - 0.08 || s > pl.s_max + 0.08 {
+                continue;
+            }
+            let w = ((s - pl.s_min) / WIN_LEN_M)
+                .floor()
+                .clamp(0.0, (wins.len() - 1) as f64) as usize;
+            let wc = &mut wins[w];
+            wc.sx += px;
+            wc.sy += py;
+            wc.sxx += px * px;
+            wc.sxy += px * py;
+            wc.syy += py * py;
+            wc.cnt = wc.cnt.saturating_add(1);
+        }
+    }
+
+    planes
+        .into_iter()
+        .zip(all_wins)
+        .filter_map(|(pl, wins)| {
+            let mut pop = 0usize;
+            let mut aligned = 0usize;
+            for wc in &wins {
+                if wc.cnt < 8 {
+                    continue;
+                }
+                pop += 1;
+                let inv = 1.0 / wc.cnt as f64;
+                let mx = wc.sx * inv;
+                let my = wc.sy * inv;
+                let cxx = (wc.sxx - wc.cnt as f64 * mx * mx).max(0.0);
+                let cxy = wc.sxy - wc.cnt as f64 * mx * my;
+                let cyy = (wc.syy - wc.cnt as f64 * my * my).max(0.0);
+                let diff = cxx - cyy;
+                let disc = (diff * diff + 4.0 * cxy * cxy).sqrt();
+                let lam_min = 0.5 * (cxx + cyy - disc).max(0.0);
+                let lam_max = 0.5 * (cxx + cyy + disc);
+                if lam_max >= 9.0 * lam_min.max(1e-6) {
+                    if let Some((lnx, lny)) = min_eigvec_2d(cxx, cxy, cyy) {
+                        if (lnx * pl.nx + lny * pl.ny).abs() >= WIN_ALIGN_COS {
+                            aligned += 1;
+                        }
+                    }
+                }
+            }
+            (pop > 0 && aligned > 0 && aligned * 5 >= pop * 2).then_some(pl)
+        })
+        .collect()
 }
 
 fn plane_endpoints(pl: &GlassPlane) -> ([f64; 2], [f64; 2]) {
@@ -1130,6 +1634,9 @@ fn merge_planes(mut planes: Vec<GlassPlane>) -> Vec<GlassPlane> {
                                 z_min: a.z_min.min(b.z_min),
                                 z_max: a.z_max.max(b.z_max),
                                 support: a.support + b.support,
+                                from_lidar: a.from_lidar || b.from_lidar,
+                                external_confirmed: a.external_confirmed || b.external_confirmed,
+                                from_door_hint: a.from_door_hint || b.from_door_hint,
                             };
                             let mut s_lo = f64::INFINITY;
                             let mut s_hi = f64::NEG_INFINITY;
@@ -1205,6 +1712,13 @@ fn build_kept_voxels(
     merged
 }
 
+const BARRIER_STEP_M: f64 = 0.08;
+
+struct PlaneCrossMeta {
+    sensor_zs: Vec<f64>,
+    hit_cols: FastHashSet<i32>,
+}
+
 fn collect_cands(
     planes: &[GlassPlane],
     sensors: &[Option<[f64; 3]>],
@@ -1212,14 +1726,20 @@ fn collect_cands(
     source: &[LtMapDufoPointXyzi],
     mask: &[u8],
     chunks: &[(usize, usize)],
-) -> Vec<FastHashMap<u64, CandVox>> {
+) -> (Vec<FastHashMap<u64, CandVox>>, Vec<PlaneCrossMeta>) {
     let run_chunk = |f0: usize, f1: usize| {
         let mut hits: Vec<Vec<(u64, u8, [f64; 3], usize)>> =
             (0..planes.len()).map(|_| Vec::new()).collect();
+        let mut cross_zs: Vec<Vec<f64>> = (0..planes.len()).map(|_| Vec::new()).collect();
+        let mut hit_cols: Vec<FastHashSet<i32>> = (0..planes.len())
+            .map(|_| fast_set_with_capacity(32))
+            .collect();
+        let mut frame_hit = vec![false; planes.len()];
         for f in f0..f1 {
             let Some(o) = sensors[f] else {
                 continue;
             };
+            frame_hit.fill(false);
             let span = frame_spans[f];
             for idx in span.0..span.1 {
                 if mask[idx] != 0 {
@@ -1232,7 +1752,7 @@ fn collect_cands(
                 let p = [q.x as f64, q.y as f64, q.z as f64];
                 let mut vk_opt = None;
                 for (k, pl) in planes.iter().enumerate() {
-                    if let Some(pos_side) = pl.ray_crosses(o, p) {
+                    if let Some((pos_side, sh)) = pl.ray_crosses(o, p) {
                         let vk = match vk_opt {
                             Some(v) => v,
                             None => match vox_key(p) {
@@ -1245,11 +1765,18 @@ fn collect_cands(
                         };
                         let side_bit = if pos_side { 2u8 } else { 1u8 };
                         hits[k].push((vk, side_bit, p, idx));
+                        hit_cols[k].insert((sh / BARRIER_STEP_M).round() as i32);
+                        frame_hit[k] = true;
                     }
                 }
             }
+            for (k, &crossed) in frame_hit.iter().enumerate() {
+                if crossed {
+                    cross_zs[k].push(o[2]);
+                }
+            }
         }
-        hits
+        (hits, cross_zs, hit_cols)
     };
 
     let parts: Vec<_> = if chunks.len() <= 1 {
@@ -1267,8 +1794,14 @@ fn collect_cands(
     let mut maps: Vec<FastHashMap<u64, CandVox>> = (0..planes.len())
         .map(|_| fast_map_with_capacity(64))
         .collect();
-    for part in parts {
-        for (k, list) in part.into_iter().enumerate() {
+    let mut metas: Vec<PlaneCrossMeta> = (0..planes.len())
+        .map(|_| PlaneCrossMeta {
+            sensor_zs: Vec::new(),
+            hit_cols: fast_set_with_capacity(32),
+        })
+        .collect();
+    for (part_hits, part_zs, part_cols) in parts {
+        for (k, list) in part_hits.into_iter().enumerate() {
             let cmap = &mut maps[k];
             for (vk, side_bit, p, idx) in list {
                 let entry = cmap.entry(vk).or_insert_with(|| CandVox {
@@ -1290,8 +1823,14 @@ fn collect_cands(
                 entry.pts.push(idx);
             }
         }
+        for (k, zs) in part_zs.into_iter().enumerate() {
+            metas[k].sensor_zs.extend(zs);
+        }
+        for (k, cols) in part_cols.into_iter().enumerate() {
+            metas[k].hit_cols.extend(cols);
+        }
     }
-    maps
+    (maps, metas)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1429,7 +1968,7 @@ fn downsample_specs(specs: &[SpecPt]) -> Vec<SpecPt> {
     if specs.len() <= SPEC_DS_TRIGGER {
         return specs.to_vec();
     }
-    let mut seen: FastHashMap<(u64, usize), ([f64; 3], u32, usize)> =
+    let mut seen: FastHashMap<(u64, usize), ([f64; 3], [f64; 2], u32, usize)> =
         fast_map_with_capacity(specs.len().min(32_768));
     for p in specs {
         let (Some(ix), Some(iy), Some(iz)) = (
@@ -1440,19 +1979,24 @@ fn downsample_specs(specs: &[SpecPt]) -> Vec<SpecPt> {
             continue;
         };
         let key = (pack_voxel(ix, iy, iz), p.frame / 5);
-        let entry = seen.entry(key).or_insert(([0.0; 3], 0, p.frame));
+        let entry = seen.entry(key).or_insert(([0.0; 3], [0.0; 2], 0, p.frame));
         entry.0[0] += p.x;
         entry.0[1] += p.y;
         entry.0[2] += p.z;
-        entry.1 += 1;
+        entry.1[0] += p.rx;
+        entry.1[1] += p.ry;
+        entry.2 += 1;
     }
     let mut out = Vec::with_capacity(seen.len());
-    for (sum, cnt, frame) in seen.into_values() {
+    for (sum, rsum, cnt, frame) in seen.into_values() {
         let inv = 1.0 / cnt as f64;
+        let rnorm = rsum[0].hypot(rsum[1]).max(1e-9);
         out.push(SpecPt {
             x: sum[0] * inv,
             y: sum[1] * inv,
             z: sum[2] * inv,
+            rx: rsum[0] / rnorm,
+            ry: rsum[1] / rnorm,
             frame,
         });
     }
@@ -1481,6 +2025,337 @@ fn on_any_plane(p: [f64; 3], planes: &[GlassPlane]) -> bool {
         }
     }
     false
+}
+
+/// Tight surface tolerance used when restoring DUFO-masked points directly on a glass plane.
+fn on_glass_surface(p: [f64; 3], planes: &[GlassPlane]) -> bool {
+    for pl in planes {
+        if pl.sd(p[0], p[1]).abs() <= PLANE_INLIER_M {
+            let s = pl.lat(p[0], p[1]);
+            if s >= pl.s_min - 0.05
+                && s <= pl.s_max + 0.05
+                && p[2] >= pl.z_min - 0.15
+                && p[2] <= pl.z_max + 0.15
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn build_glass_barrier_records(
+    planes: &[GlassPlane],
+    cross_meta: &[PlaneCrossMeta],
+    sensors: &[Option<[f64; 3]>],
+) -> Vec<GlassBarrierRecord> {
+    const MAX_TRAJ_STEP_XY_M: f64 = 2.50;
+    const DOOR_HALF_WIDTH_M: f64 = 0.65;
+    const MIN_WALL_SLIVER_M: f64 = 0.35;
+    const SINGLE_DOOR_MAX_SPAN_M: f64 = 1.80;
+    let mut out = Vec::with_capacity(planes.len());
+    let mut next_id = 0usize;
+    for (pl, meta) in planes.iter().zip(cross_meta.iter()) {
+        let missing_ray = meta.hit_cols.is_empty() || meta.sensor_zs.is_empty();
+        if (missing_ray && !pl.external_confirmed) || pl.s_max <= pl.s_min {
+            continue;
+        }
+        let (z_lo, z_hi) = if !meta.sensor_zs.is_empty() {
+            let mut zs = meta.sensor_zs.clone();
+            zs.sort_by(|a, b| a.total_cmp(b));
+            let local_sz = zs[zs.len() / 2];
+            (
+                pl.z_min.min(local_sz - 0.35).max(local_sz - 0.55),
+                pl.z_max.max(local_sz + 0.65).min(local_sz + Z_ABOVE_M),
+            )
+        } else {
+            (pl.z_min, pl.z_max)
+        };
+        if z_hi <= z_lo {
+            continue;
+        }
+        // Collect lateral doorway intervals where the mapping trajectory crossed this plane.
+        let mut door_spans: Vec<(f64, f64)> = Vec::new();
+        let mut prev_o: Option<[f64; 3]> = None;
+        for &o_opt in sensors {
+            let Some(o) = o_opt else {
+                prev_o = None;
+                continue;
+            };
+            if let Some(o0) = prev_o {
+                let dxy = (o[0] - o0[0]).hypot(o[1] - o0[1]);
+                let z_overlap = o0[2].min(o[2]) <= z_hi + 0.45 && o0[2].max(o[2]) >= z_lo - 0.45;
+                if dxy <= MAX_TRAJ_STEP_XY_M && z_overlap {
+                    let sd0 = pl.sd(o0[0], o0[1]);
+                    let sd1 = pl.sd(o[0], o[1]);
+                    if sd0 * sd1 <= 0.0 && (sd0 - sd1).abs() > 1e-9 {
+                        let t = sd0 / (sd0 - sd1);
+                        let cx = o0[0] + t * (o[0] - o0[0]);
+                        let cy = o0[1] + t * (o[1] - o0[1]);
+                        let s_hit = pl.lat(cx, cy);
+                        if s_hit >= pl.s_min - 0.35 && s_hit <= pl.s_max + 0.35 {
+                            let lo = (s_hit - DOOR_HALF_WIDTH_M).max(pl.s_min);
+                            let hi = (s_hit + DOOR_HALF_WIDTH_M).min(pl.s_max);
+                            if hi > lo + 0.20 {
+                                door_spans.push((lo, hi));
+                            }
+                        }
+                    }
+                }
+            }
+            prev_o = Some(o);
+        }
+        let tx = -pl.ny;
+        let ty = pl.nx;
+        let source = match (pl.from_lidar, pl.external_confirmed) {
+            (true, true) => "fused",
+            (true, false) => "lidar",
+            (false, true) => "rgbd",
+            (false, false) => "manual",
+        };
+        let mut push_seg = |s0: f64, s1: f64, kind: GlassBarrierKind| {
+            if s1 - s0 < 0.25 {
+                return;
+            }
+            out.push(GlassBarrierRecord {
+                id: format!("glass_{next_id}"),
+                kind,
+                p0: [pl.d * pl.nx + s0 * tx, pl.d * pl.ny + s0 * ty],
+                p1: [pl.d * pl.nx + s1 * tx, pl.d * pl.ny + s1 * ty],
+                z_min: z_lo,
+                z_max: z_hi,
+                source: source.to_owned(),
+            });
+            next_id += 1;
+        };
+        if door_spans.is_empty() {
+            // Vision-tagged closed glass doors (e.g. Trans10K glass_door) persist as openable
+            // doors even when the robot could not traverse them during mapping.
+            let kind = if pl.from_door_hint && (pl.s_max - pl.s_min) <= 2.40 {
+                GlassBarrierKind::Door
+            } else {
+                GlassBarrierKind::Wall
+            };
+            push_seg(pl.s_min, pl.s_max, kind);
+            continue;
+        }
+        if pl.s_max - pl.s_min <= SINGLE_DOOR_MAX_SPAN_M {
+            push_seg(pl.s_min, pl.s_max, GlassBarrierKind::Door);
+            continue;
+        }
+        door_spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut merged: Vec<(f64, f64)> = Vec::new();
+        for (lo, hi) in door_spans {
+            if let Some(last) = merged.last_mut() {
+                if lo <= last.1 + MIN_WALL_SLIVER_M {
+                    last.1 = last.1.max(hi);
+                    continue;
+                }
+            }
+            merged.push((lo, hi));
+        }
+        let mut cur = pl.s_min;
+        for (idx_d, &(mut d0, mut d1)) in merged.iter().enumerate() {
+            if d0 - cur < MIN_WALL_SLIVER_M {
+                d0 = cur;
+            } else {
+                push_seg(cur, d0, GlassBarrierKind::Wall);
+            }
+            if idx_d + 1 == merged.len() && pl.s_max - d1 < MIN_WALL_SLIVER_M {
+                d1 = pl.s_max;
+            }
+            push_seg(d0, d1, GlassBarrierKind::Door);
+            cur = d1;
+        }
+        if pl.s_max - cur >= MIN_WALL_SLIVER_M {
+            push_seg(cur, pl.s_max, GlassBarrierKind::Wall);
+        }
+    }
+    out
+}
+
+fn synthesize_glass_barriers(
+    planes: &[GlassPlane],
+    cross_meta: &[PlaneCrossMeta],
+    sensors: &[Option<[f64; 3]>],
+    source: &[LtMapDufoPointXyzi],
+    mask: &[u8],
+    kept_voxels: &FastHashSet<u64>,
+) -> Vec<LtMapPointXyz> {
+    const SUPPORT_RADIUS_COLS: usize = 2; // +/-0.16 m along s
+    const RAY_RADIUS_COLS: i32 = 5; // +/-0.40 m along s
+    const POSE_OVERLAP_SD_M: f64 = 0.25;
+    const POSE_CLEAR_S_M: f64 = 0.45;
+    const CROSS_CLEAR_S_M: f64 = 0.65;
+    const MAX_TRAJ_STEP_XY_M: f64 = 2.50;
+
+    // Stage 1 already guarantees every plane is a real, Fresnel-verified, aligned vertical
+    // glass/mirror surface; Stage 2 only enforces local floor Z, robot trajectory clearance,
+    // and column-level support + ray-through so open doorways stay open.
+    struct PlaneSpec {
+        active: bool,
+        n_s: usize,
+        z_lo: f64,
+        z_hi: f64,
+        support_cols: Vec<bool>,
+        traj_blocked: Vec<bool>,
+    }
+
+    let mut specs: Vec<PlaneSpec> = Vec::with_capacity(planes.len());
+    for (pl, meta) in planes.iter().zip(cross_meta.iter()) {
+        let missing_ray = meta.hit_cols.is_empty() || meta.sensor_zs.is_empty();
+        if (missing_ray && !pl.external_confirmed) || pl.s_max <= pl.s_min {
+            specs.push(PlaneSpec {
+                active: false,
+                n_s: 0,
+                z_lo: 0.0,
+                z_hi: 0.0,
+                support_cols: Vec::new(),
+                traj_blocked: Vec::new(),
+            });
+            continue;
+        }
+        let (z_lo, z_hi) = if !meta.sensor_zs.is_empty() {
+            let mut zs = meta.sensor_zs.clone();
+            zs.sort_by(|a, b| a.total_cmp(b));
+            let local_sz = zs[zs.len() / 2];
+            (
+                pl.z_min.min(local_sz - 0.35).max(local_sz - 0.55),
+                pl.z_max.max(local_sz + 0.65).min(local_sz + Z_ABOVE_M),
+            )
+        } else {
+            (pl.z_min, pl.z_max)
+        };
+        if z_hi <= z_lo {
+            specs.push(PlaneSpec {
+                active: false,
+                n_s: 0,
+                z_lo,
+                z_hi,
+                support_cols: Vec::new(),
+                traj_blocked: Vec::new(),
+            });
+            continue;
+        }
+        let n_s = (((pl.s_max - pl.s_min) / BARRIER_STEP_M).ceil() as usize).min(500);
+        let mut traj_blocked = vec![false; n_s + 1];
+        let mark_s_range = |blocked: &mut [bool], s_center: f64, half_w: f64| {
+            let lo = ((s_center - half_w - pl.s_min) / BARRIER_STEP_M).floor() as isize;
+            let hi = ((s_center + half_w - pl.s_min) / BARRIER_STEP_M).ceil() as isize;
+            let c0 = lo.max(0) as usize;
+            let c1 = hi.min(n_s as isize) as usize;
+            if c0 <= c1 && hi >= 0 && lo <= n_s as isize {
+                for b in &mut blocked[c0..=c1] {
+                    *b = true;
+                }
+            }
+        };
+
+        let mut prev_o: Option<[f64; 3]> = None;
+        for &o_opt in sensors {
+            let Some(o) = o_opt else {
+                prev_o = None;
+                continue;
+            };
+            if o[2] >= z_lo - 0.45 && o[2] <= z_hi + 0.45 && pl.sd(o[0], o[1]).abs() <= POSE_OVERLAP_SD_M {
+                mark_s_range(&mut traj_blocked, pl.lat(o[0], o[1]), POSE_CLEAR_S_M);
+            }
+            if let Some(o0) = prev_o {
+                let dxy = (o[0] - o0[0]).hypot(o[1] - o0[1]);
+                let z_overlap = o0[2].min(o[2]) <= z_hi + 0.45 && o0[2].max(o[2]) >= z_lo - 0.45;
+                if dxy <= MAX_TRAJ_STEP_XY_M && z_overlap {
+                    let sd0 = pl.sd(o0[0], o0[1]);
+                    let sd1 = pl.sd(o[0], o[1]);
+                    if sd0 * sd1 <= 0.0 && (sd0 - sd1).abs() > 1e-9 {
+                        let t = sd0 / (sd0 - sd1);
+                        let cx = o0[0] + t * (o[0] - o0[0]);
+                        let cy = o0[1] + t * (o[1] - o0[1]);
+                        mark_s_range(&mut traj_blocked, pl.lat(cx, cy), CROSS_CLEAR_S_M);
+                    }
+                }
+            }
+            prev_o = Some(o);
+        }
+
+        specs.push(PlaneSpec {
+            active: true,
+            n_s,
+            z_lo,
+            z_hi,
+            support_cols: vec![pl.external_confirmed; n_s + 1],
+            traj_blocked,
+        });
+    }
+
+    if !specs.iter().any(|s| s.active) {
+        return Vec::new();
+    }
+
+    // Mark lateral columns that carry real on-plane support (frosted header, kickplate,
+    // frame, or Fresnel peak) so open doorway gaps bridged by SEG_GAP_M remain open.
+    for (idx, p) in source.iter().enumerate() {
+        if mask[idx] != 0 || !finite_pt(p) {
+            continue;
+        }
+        let (px, py, pz) = (p.x as f64, p.y as f64, p.z as f64);
+        for (pl, sp) in planes.iter().zip(specs.iter_mut()) {
+            if !sp.active || pz < sp.z_lo || pz > sp.z_hi {
+                continue;
+            }
+            if pl.sd(px, py).abs() > PLANE_INLIER_M {
+                continue;
+            }
+            let s = pl.lat(px, py);
+            if s < pl.s_min - BARRIER_STEP_M || s > pl.s_max + BARRIER_STEP_M {
+                continue;
+            }
+            let col = ((s - pl.s_min) / BARRIER_STEP_M).round().clamp(0.0, sp.n_s as f64) as usize;
+            let c0 = col.saturating_sub(SUPPORT_RADIUS_COLS);
+            let c1 = (col + SUPPORT_RADIUS_COLS).min(sp.n_s);
+            for b in &mut sp.support_cols[c0..=c1] {
+                *b = true;
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for ((pl, meta), sp) in planes.iter().zip(cross_meta.iter()).zip(specs.iter()) {
+        if !sp.active {
+            continue;
+        }
+        let tx = -pl.ny;
+        let ty = pl.nx;
+        let n_z = (((sp.z_hi - sp.z_lo) / BARRIER_STEP_M).ceil() as usize).min(60);
+        for is in 0..=sp.n_s {
+            if sp.traj_blocked[is] || !sp.support_cols[is] {
+                continue;
+            }
+            let s = (pl.s_min + is as f64 * BARRIER_STEP_M).min(pl.s_max);
+            let q_col = (s / BARRIER_STEP_M).round() as i32;
+            let has_ray = pl.external_confirmed
+                || (-RAY_RADIUS_COLS..=RAY_RADIUS_COLS)
+                    .any(|off| meta.hit_cols.contains(&(q_col + off)));
+            if !has_ray {
+                continue;
+            }
+            let wx = pl.d * pl.nx + s * tx;
+            let wy = pl.d * pl.ny + s * ty;
+            for iz in 0..=n_z {
+                let wz = (sp.z_lo + iz as f64 * BARRIER_STEP_M).min(sp.z_hi);
+                if let Some(vk) = vox_key([wx, wy, wz]) {
+                    if kept_voxels.contains(&vk) {
+                        continue;
+                    }
+                }
+                out.push(LtMapPointXyz {
+                    x: wx as f32,
+                    y: wy as f32,
+                    z: wz as f32,
+                });
+            }
+        }
+    }
+    out
 }
 
 fn classify_plane_ghosts(
@@ -1767,5 +2642,410 @@ mod tests {
         assert_eq!(stats.candidates, 0);
         assert_eq!(stats.removed, 0);
         assert!(mask.iter().all(|&m| m == 0));
+    }
+
+    // Test D: DUFO-erased glass surface points are restored and transparent body gap gets barrier.
+    #[test]
+    fn restores_dufo_erased_glass_and_fills_barrier() {
+        let origins = [[0.8, -0.3, 0.5], [1.0, 0.0, 0.5], [1.1, 0.3, 0.5], [0.9, 0.1, 0.5]];
+        let glass_x = 3.0;
+        let (poses, spans, source, tags) = build_bundle(&origins, |_i, o, pts, tg| {
+            let n0 = pts.len();
+            push_room_a(pts, 45.0);
+            tg.resize(tg.len() + (pts.len() - n0), 1);
+
+            // Transparent glass: upper frosted band (z=1.0..2.0) + Fresnel specular peak (z=0.5),
+            // leaving body band z=0.15..0.95 mostly empty except the specular peak.
+            let n1 = pts.len();
+            push_wall_x(pts, glass_x, -1.5, 1.5, 1.0, 2.0, 0.14, 30.0);
+            for iy in -10..=10 {
+                let y = iy as f64 * 0.14;
+                if ((y - o[1]).atan2(glass_x - o[0])).abs() < 8.0_f64.to_radians() {
+                    pts.push(pt(glass_x, y, 0.5, 220.0));
+                    pts.push(pt(glass_x, y, 1.2, 180.0));
+                }
+            }
+            tg.resize(tg.len() + (pts.len() - n1), 2);
+
+            // Real room behind glass (rays pierce through transparent body band).
+            let n2 = pts.len();
+            push_wall_x(pts, 6.5, -2.0, 2.0, 0.2, 2.0, 0.16, 40.0);
+            tg.resize(tg.len() + (pts.len() - n2), 6);
+        });
+
+        // Simulate DUFO erroneously erasing specular glass points due to oblique ray-through.
+        let mut mask = vec![0u8; source.len()];
+        let mut dufo_erased_glass = 0u64;
+        for (i, (&t, p)) in tags.iter().zip(source.iter()).enumerate() {
+            if t == 2 && p.intensity >= 180.0 {
+                mask[i] = 1;
+                dufo_erased_glass += 1;
+            }
+        }
+        assert!(dufo_erased_glass >= 8);
+
+        let (stats, barrier) = mark_vertical_glass_with_barrier(
+            &poses,
+            [0.0; 3],
+            &spans,
+            &source,
+            &mut mask,
+            2,
+            true,
+        );
+        assert!(stats.evaluated, "{}", stats.skip_reason);
+        assert_eq!(stats.planes_found, 1);
+        assert_eq!(stats.restored, dufo_erased_glass, "all DUFO-erased glass points must be restored");
+        assert!(stats.barrier_added > 0 && !barrier.is_empty(), "body-height glass gap must get barrier");
+        assert!(barrier.iter().all(|p| (p.x as f64 - glass_x).abs() < 0.02));
+        // Real room behind glass survives intact.
+        assert!(tags.iter().zip(mask.iter()).all(|(&t, &m)| t != 6 || m == 0));
+    }
+
+    // Test E: barrier synthesis never blocks a robot-traversed doorway or stretches across floors.
+    #[test]
+    fn traversed_doorway_and_multifloor_z_safe() {
+        // Floor 2 glass wall at x=3.0 (z=4.0..5.6) with a doorway at y=0.0 that robot walks through,
+        // plus lower-floor poses at z=0.5 that must NOT drag Floor 2 barrier down to z=0.15.
+        let origins = [
+            [0.8, -1.2, 4.5],
+            [1.0, -0.5, 4.5],
+            [2.4, 0.0, 4.5],
+            [3.6, 0.0, 4.5], // crosses x=3.0 at y=0.0
+            [1.0, 1.0, 4.5],
+            // Lower floor poses on Floor 1
+            [0.5, 0.0, 0.5],
+            [0.8, 0.0, 0.5],
+            [1.1, 0.0, 0.5],
+            [1.4, 0.0, 0.5],
+            [1.7, 0.0, 0.5],
+            [2.0, 0.0, 0.5],
+        ];
+        let glass_x = 3.0;
+        let (poses, spans, source, _tags) = build_bundle(&origins, |i, o, pts, tg| {
+            if i < 5 {
+                push_wall_x(pts, 0.0, -6.0, 6.0, 4.2, 5.8, 0.18, 45.0);
+                // Frosted glass wings bracketing a 0.9m doorway (y in [-0.45, 0.45]) so
+                // refine_and_merge merges them across SEG_GAP_M=1.0m, testing doorway carve-out.
+                push_wall_x(pts, glass_x, -1.8, -0.45, 5.0, 5.8, 0.14, 30.0);
+                push_wall_x(pts, glass_x, 0.45, 1.8, 5.0, 5.8, 0.14, 30.0);
+                for y in [-1.5, -1.2, -0.9, -0.6, 0.6, 0.9, 1.2, 1.5] {
+                    pts.push(pt(glass_x, y, 4.5, 210.0));
+                    pts.push(pt(glass_x, y, 5.1, 190.0));
+                }
+                // Wide room behind glass on Floor 2 so rays from every pose see behind-plane hits.
+                push_wall_x(pts, 5.5, -6.0, 6.0, 4.2, 5.8, 0.18, 40.0);
+            } else {
+                // Floor 1 normal room (no glass)
+                push_wall_x(pts, 0.0, -2.0, 2.0, 0.2, 1.8, 0.16, 45.0);
+                push_wall_x(pts, 5.0, -2.0, 2.0, 0.2, 1.8, 0.16, 45.0);
+            }
+            let _ = o;
+            tg.resize(pts.len(), 1);
+        });
+
+        let mut mask = vec![0u8; source.len()];
+        let (stats, barrier) = mark_vertical_glass_with_barrier(
+            &poses,
+            [0.0; 3],
+            &spans,
+            &source,
+            &mut mask,
+            2,
+            true,
+        );
+        assert!(stats.evaluated);
+        assert!(!barrier.is_empty(), "side glass wings must still receive barrier");
+        // Doorway crossing at y=0.0 (+/-0.65m) must have ZERO barrier points.
+        assert!(
+            barrier.iter().all(|p| p.y.abs() >= 0.55),
+            "robot-traversed doorway must not be blocked"
+        );
+        // Multi-floor guard: all Floor 2 barrier points must stay on Floor 2 (z >= 3.9),
+        // never dragged down toward Floor 1's global median sensor Z (0.5).
+        assert!(
+            barrier.iter().all(|p| p.z >= 3.9),
+            "multi-floor barrier must use local floor sensor_z, got min_z={}",
+            barrier.iter().map(|p| p.z).fold(f32::INFINITY, f32::min)
+        );
+    }
+
+    // Test F: Stage 1 rejects oblique specular clutter (>45 deg incidence) at birth so
+    // non-glass furniture/angled chords never become confirmed planes or trigger restore.
+    #[test]
+    fn rejects_oblique_specular_chord() {
+        // Sensor moves along y=-2.5..-2.0 looking toward x=2.0..4.0 along a 45-deg line
+        // whose normal is (~0.707, -0.707) while rays strike at ~55-70 deg incidence.
+        let origins = [[0.0, -2.5, 0.5], [0.0, -2.3, 0.5], [0.0, -2.1, 0.5], [0.0, -1.9, 0.5]];
+        let (poses, spans, source, _tags) = build_bundle(&origins, |_i, _o, pts, tg| {
+            push_wall_x(pts, -2.0, -3.5, 3.5, 0.2, 1.8, 0.20, 45.0);
+            // Oblique chord along x = 2.0 + t, y = -2.0 + 0.15*t (nearly parallel to rays!).
+            for it in 0..=15 {
+                let t = it as f64 * 0.14;
+                let x = 2.0 + t;
+                let y = -2.0 + 0.15 * t;
+                pts.push(pt(x, y, 0.45, 220.0));
+                pts.push(pt(x, y, 0.75, 220.0));
+            }
+            // Background wall behind the oblique chord so halo_max > r + BEHIND_GAP_M.
+            push_wall_x(pts, 7.0, -4.0, 4.0, 0.2, 1.8, 0.20, 40.0);
+            tg.resize(pts.len(), 1);
+        });
+        let mut mask = vec![0u8; source.len()];
+        let (stats, barrier) = mark_vertical_glass_with_barrier(
+            &poses,
+            [0.0; 3],
+            &spans,
+            &source,
+            &mut mask,
+            2,
+            true,
+        );
+        assert!(stats.evaluated);
+        assert_eq!(stats.planes_found, 0, "oblique chord must be rejected in Stage 1");
+        assert_eq!(stats.restored, 0);
+        assert!(barrier.is_empty());
+    }
+
+    // Test G: deterministic Fresnel Radon discovers a small 14-pt real glass pane even
+    // inside heavy specular clutter (where fixed-iteration global 2-pt RANSAC misses).
+    #[test]
+    fn finds_small_glass_in_clutter() {
+        let mut specs = Vec::new();
+        // 500 scattered clutter points across a 20m x 20m building.
+        for k in 0..500usize {
+            let ang = (k as f64) * 2.399_963;
+            let r = 1.5 + (k as f64) * 0.025;
+            specs.push(SpecPt {
+                x: r * ang.cos(),
+                y: r * ang.sin(),
+                z: 0.4 + ((k % 7) as f64) * 0.1,
+                rx: ang.cos(),
+                ry: ang.sin(),
+                frame: k % 20,
+            });
+        }
+        // One small 14-pt real glass pane at x = 3.0, y in [-0.7, 0.6], normal (1, 0).
+        for k in 0..14usize {
+            let y = -0.7 + (k as f64) * 0.10;
+            specs.push(SpecPt {
+                x: 3.0,
+                y,
+                z: 0.35 + (k % 3) as f64 * 0.12,
+                rx: 0.998,
+                ry: 0.06,
+                frame: 100 + k,
+            });
+        }
+        let planes = discover_planes(&specs);
+        assert!(
+            planes.iter().any(|pl| pl.nx > 0.99 && (pl.d - 3.0).abs() < 0.06),
+            "deterministic Radon must find 14-pt glass inside 500 clutter points, got {planes:?}"
+        );
+    }
+
+    // Test H: tall-mounted LiDAR (o.z=1.5m above z=0 floor) uses floor-relative z_lo to
+    // detect a lower-half vertical glass wall (z=0.35..1.10m) while ignoring floor points.
+    #[test]
+    fn floor_relative_z_for_tall_mount() {
+        let origins = [[0.8, -0.3, 1.5], [1.0, 0.0, 1.5], [1.1, 0.3, 1.5], [0.9, 0.1, 1.5]];
+        let glass_x = 3.0;
+        let (poses, spans, source, _tags) = build_bundle(&origins, |_i, o, pts, tg| {
+            // Flat floor at z=0.0 around sensor (r <= 4m) so floor-relative z_lo activates.
+            for ix in -8..=12 {
+                for iy in -8..=8 {
+                    pts.push(pt(0.5 + ix as f64 * 0.25, iy as f64 * 0.25, 0.0, 45.0));
+                }
+            }
+            // Lower-half glass wall strictly below o.z - 0.15 (= 1.35m): z in [0.35, 1.10].
+            push_wall_x(pts, glass_x, -1.4, 1.4, 0.35, 1.10, 0.14, 30.0);
+            for iy in -8..=8 {
+                let y = iy as f64 * 0.14;
+                if ((y - o[1]).atan2(glass_x - o[0])).abs() < 8.0_f64.to_radians() {
+                    pts.push(pt(glass_x, y, 0.50, 220.0));
+                    pts.push(pt(glass_x, y, 0.90, 200.0));
+                }
+            }
+            // Room behind glass for halo_max > r + BEHIND_GAP_M.
+            push_wall_x(pts, 6.0, -2.5, 2.5, 0.30, 1.50, 0.18, 40.0);
+            tg.resize(pts.len(), 1);
+        });
+        let mut mask = vec![0u8; source.len()];
+        let (stats, barrier) = mark_vertical_glass_with_barrier(
+            &poses,
+            [0.0; 3],
+            &spans,
+            &source,
+            &mut mask,
+            2,
+            true,
+        );
+        assert!(stats.evaluated);
+        assert_eq!(stats.planes_found, 1, "lower-half glass below 1.5m mount must be detected");
+        assert!(!barrier.is_empty());
+        assert!(barrier.iter().all(|p| (p.x as f64 - glass_x).abs() < 0.03));
+    }
+
+    // Test I: an opaque bright diffuse wall (int=145, no behind-plane penetration) spanning
+    // wide azimuth right next to a glass pane must not widen `prom_active` past MAX_PEAK_BINS
+    // and suppress the glass Fresnel prominence peak (int=148, below ABS_INTENSITY=155).
+    #[test]
+    fn opaque_bright_wall_keeps_adjacent_glass_peak() {
+        let origins = [[0.0, -0.3, 0.5], [0.0, 0.0, 0.5], [0.0, 0.3, 0.5], [0.0, 0.1, 0.5]];
+        let glass_x = 3.0;
+        let (poses, spans, source, _tags) = build_bundle(&origins, |_i, o, pts, tg| {
+            // Dim background walls so frame median intensity stays ~30 (prom_thr = 140).
+            push_wall_x(pts, -4.0, -5.0, 5.0, 0.2, 1.5, 0.14, 30.0);
+            // Opaque bright white wall (int=145) spanning y in [0.5, 4.5] with NOTHING behind it.
+            push_wall_x(pts, glass_x, 0.5, 4.5, 0.2, 1.5, 0.15, 145.0);
+            // Adjacent glass pane at y in [-1.4, 0.5]: faint diffuse + prominence peak in
+            // [MIN_PROM_INT=140, ABS_INTENSITY=155) so detection relies on `prom_narrow`.
+            push_wall_x(pts, glass_x, -1.4, 0.5, 0.2, 1.5, 0.14, 30.0);
+            for iy in -10..=3 {
+                let y = iy as f64 * 0.10;
+                if ((y - o[1]).atan2(glass_x - o[0])).abs() < 3.5_f64.to_radians() {
+                    pts.push(pt(glass_x, y, 0.45, 148.0));
+                    pts.push(pt(glass_x, y, 0.70, 148.0));
+                    pts.push(pt(glass_x, y, 0.95, 148.0));
+                }
+            }
+            // Real room visible only behind the glass pane (y in [-2.0, 0.5]), not behind wall.
+            push_wall_x(pts, 6.0, -2.0, 0.5, 0.2, 1.5, 0.18, 35.0);
+            tg.resize(pts.len(), 1);
+        });
+        let mut mask = vec![0u8; source.len()];
+        let (stats, barrier) = mark_vertical_glass_with_barrier(
+            &poses,
+            [0.0; 3],
+            &spans,
+            &source,
+            &mut mask,
+            2,
+            true,
+        );
+        assert!(stats.evaluated);
+        assert_eq!(
+            stats.planes_found, 1,
+            "adjacent opaque bright wall must not suppress glass prominence peak"
+        );
+        assert!(!barrier.is_empty());
+    }
+
+    // Test J: external RGB-D confirmed glass plane fuses into SaveMap even with zero
+    // LiDAR Fresnel peaks (e.g. oblique frameless glass), cleans mirror ghosts behind it,
+    // synthesizes its 0.08 m barrier curtain, and still carves out robot-traversed doorways.
+    #[test]
+    fn external_rgbd_plane_fuses_and_respects_trajectory() {
+        // Robot walks along x = 0.0..1.0 near y = -0.8..0.8, and crosses x = 3.0 at y = 1.6.
+        let origins = [
+            [0.5, -0.5, 0.5],
+            [0.5, 0.0, 0.5],
+            [0.5, 0.5, 0.5],
+            [2.2, 1.6, 0.5],
+            [3.8, 1.6, 0.5],
+        ];
+        let glass_x = 3.0;
+        let (poses, spans, source, _tags) = build_bundle(&origins, |_i, o, pts, tg| {
+            // Pure diffuse low-intensity scene (ZERO Fresnel peaks >= 140).
+            push_wall_x(pts, 1.0, -1.0, 1.0, 0.2, 1.2, 0.16, 40.0);
+            // Mirror ghost of the x = 1.0 wall only appears when viewed from sensor side (x < 3.0).
+            if o[0] < glass_x {
+                push_wall_x(pts, 5.0, -1.0, 1.0, 0.2, 1.2, 0.16, 40.0);
+            }
+            tg.resize(pts.len(), 1);
+        });
+        let ext = [ExternalGlassPlane {
+            p0: [glass_x, -1.2],
+            p1: [glass_x, 2.2],
+            z_min: 0.15,
+            z_max: 1.40,
+            is_door: false,
+        }];
+        let mut mask = vec![0u8; source.len()];
+        let (stats, barrier, records) = mark_vertical_glass_full(
+            &poses,
+            [0.0; 3],
+            &spans,
+            &source,
+            &mut mask,
+            2,
+            false,
+            true,
+            &ext,
+        );
+        assert!(stats.evaluated);
+        assert_eq!(stats.planes_found, 1);
+        // Wide glass partition (3.4 m) crossed at y=1.6 splits into fixed Wall + openable Door.
+        assert_eq!(records.len(), 2);
+        assert!(
+            records.iter().any(|r| r.kind == GlassBarrierKind::Wall && r.source == "rgbd"),
+            "uncrossed side of wide partition must remain a fixed wall"
+        );
+        assert!(
+            records.iter().any(|r| r.kind == GlassBarrierKind::Door && r.source == "rgbd"),
+            "trajectory-crossed doorway must classify as an openable door"
+        );
+        assert!(stats.removed > 0, "mirror ghosts behind external RGB-D plane must be pruned");
+        assert!(!barrier.is_empty(), "external RGB-D plane must synthesize barrier curtain");
+        assert!(
+            barrier.iter().all(|p| (p.x as f64 - glass_x).abs() < 0.03),
+            "barrier points must lie on the external plane"
+        );
+        assert!(
+            barrier.iter().all(|p| (p.y as f64 - 1.6).abs() > 0.55),
+            "trajectory crossing doorway at y=1.6 must remain open"
+        );
+
+        // Also verify sky-facing external glass (0 behind-plane LiDAR hits) still persists barrier.
+        let sky_origins = [[0.0, 0.0, 0.5], [0.0, 0.3, 0.5]];
+        let (sky_poses, sky_spans, sky_src, _) = build_bundle(&sky_origins, |_i, _o, pts, tg| {
+            push_wall_x(pts, -2.0, -1.5, 1.5, 0.2, 1.2, 0.20, 40.0);
+            tg.resize(pts.len(), 1);
+        });
+        let mut sky_mask = vec![0u8; sky_src.len()];
+        let (sky_stats, sky_bar, sky_recs) = mark_vertical_glass_full(
+            &sky_poses,
+            [0.0; 3],
+            &sky_spans,
+            &sky_src,
+            &mut sky_mask,
+            1,
+            false,
+            true,
+            &[ExternalGlassPlane {
+                p0: [3.0, -1.0],
+                p1: [3.0, 1.0],
+                z_min: 0.20,
+                z_max: 1.50,
+                is_door: false,
+            }],
+        );
+        assert!(sky_stats.evaluated);
+        assert_eq!(sky_stats.planes_found, 1);
+        assert_eq!(sky_recs.len(), 1);
+        assert_eq!(sky_recs[0].kind, GlassBarrierKind::Wall, "uncrossed glass must classify as wall");
+        assert!(!sky_bar.is_empty(), "sky-facing RGB-D glass must still synthesize barrier");
+
+        // Vision-tagged closed glass door (uncrossed during mapping) must persist as Door.
+        let mut door_mask = vec![0u8; sky_src.len()];
+        let (_, _, door_recs) = mark_vertical_glass_full(
+            &sky_poses,
+            [0.0; 3],
+            &sky_spans,
+            &sky_src,
+            &mut door_mask,
+            1,
+            false,
+            false,
+            &[ExternalGlassPlane {
+                p0: [3.0, -0.6],
+                p1: [3.0, 0.6],
+                z_min: 0.15,
+                z_max: 1.60,
+                is_door: true,
+            }],
+        );
+        assert_eq!(door_recs.len(), 1);
+        assert_eq!(door_recs[0].kind, GlassBarrierKind::Door, "closed vision-tagged glass door must persist as door");
     }
 }

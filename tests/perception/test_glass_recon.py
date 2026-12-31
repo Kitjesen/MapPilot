@@ -526,3 +526,128 @@ def test_segmenter_multiclass_softmax_sum() -> None:
     assert full_mask is not None and 0.20 < float(np.mean(full_mask)) < 0.45
 
 
+def test_segmenter_trans10k_12class_default_ids(monkeypatch) -> None:
+    from perception.glass_recon import OnnxGlassMaskSegmenter
+
+    monkeypatch.delenv("LINGTU_GLASS_MASK_CLASS_IDS", raising=False)
+
+    class _FakeSess12:
+        def run(self, _out, _feed):
+            logits = np.full((1, 12, 32, 32), -8.0, dtype=np.float32)
+            logits[0, 0, :, :] = 4.0  # background
+            logits[0, 8, 2:10, 2:10] = 6.0  # cup (must NOT trigger)
+            logits[0, 9, 8:28, 6:26] = 6.0  # wall (architectural glass)
+            return [logits]
+
+    seg = OnnxGlassMaskSegmenter("segformer_b0_trans10kv2.onnx")
+    seg._session = _FakeSess12()
+    seg._input_name = "pixel_values"
+    seg._input_hw = (32, 32)
+    seg._multiclass = True
+    img = np.zeros((120, 160, 3), dtype=np.uint8)
+    insts, full_mask = seg.segment(img)
+    assert len(insts) == 1
+    assert full_mask is not None
+    assert not bool(full_mask[15, 15])  # cup region excluded
+    assert bool(full_mask[60, 80])  # glass wall region kept
+
+
+def test_merge_prefers_wider_mask_frame_ring_plane() -> None:
+    from perception.glass_observation import GlassInstance2D
+    from perception.glass_recon import _merge_mask_and_recon
+
+    recon = GlassInstance2D(
+        instance_id=1,
+        label="glass_wall",
+        confidence=0.8,
+        bbox=(100.0, 50.0, 300.0, 350.0),
+        plane_3d={"source": "glass_recon", "p0": [2.0, -0.5], "p1": [2.0, 0.5]},
+    )
+    mask = GlassInstance2D(
+        instance_id=1,
+        label="glass_wall",
+        confidence=0.9,
+        bbox=(80.0, 40.0, 360.0, 380.0),
+        plane_3d={"source": "mask_frame_ring", "p0": [2.0, -0.8], "p1": [2.0, 0.8]},
+    )
+    merged = _merge_mask_and_recon((mask,), (recon,), 8)
+    assert len(merged) == 1
+    assert merged[0].plane_3d is not None
+    assert merged[0].plane_3d["source"] == "mask_frame_ring"
+
+
+def test_segmenter_labels_trans10k_door_and_gates_depth_prior(monkeypatch) -> None:
+    from types import SimpleNamespace
+    from perception.glass_recon import GlassReconExtractor, OnnxGlassMaskSegmenter
+
+    monkeypatch.delenv("LINGTU_GLASS_MASK_CLASS_IDS", raising=False)
+    monkeypatch.delenv("LINGTU_GLASS_USE_DEPTH_PRIOR", raising=False)
+
+    class _FakeDoorSess:
+        def run(self, _out, _feed):
+            logits = np.full((1, 12, 32, 32), -8.0, dtype=np.float32)
+            logits[0, 0, :, :] = 4.0
+            logits[0, 7, 6:26, 8:24] = 6.0  # Trans10K door
+            return [logits]
+
+    seg = OnnxGlassMaskSegmenter("segformer_b0_trans10kv2.onnx")
+    seg._session = _FakeDoorSess()
+    seg._input_name = "pixel_values"
+    seg._input_hw = (32, 32)
+    seg._multiclass = True
+    img = np.zeros((120, 160, 3), dtype=np.uint8)
+    insts, _ = seg.segment(img)
+    assert len(insts) == 1 and insts[0].label == "glass_door"
+
+    dp_calls = 0
+
+    class _CountingDepth:
+        available = True
+
+        def __call__(self, _bgr):
+            nonlocal dp_calls
+            dp_calls += 1
+            return np.ones((120, 160), dtype=np.float32)
+
+    # When mask model is active without LINGTU_GLASS_USE_DEPTH_PRIOR, default DA2 is gated off.
+    ext = GlassReconExtractor(mask_segmenter=seg, min_prior_interval_s=0.0)
+    ext._depth_prior = _CountingDepth()
+    intr = SimpleNamespace(fx=120.0, fy=120.0, cx=80.0, cy=60.0, width=160, height=120)
+    ext.extract(img, np.ones((120, 160), dtype=np.float32) * 2.0, intr, np.eye(4))
+    assert dp_calls == 0
+
+
+def test_trt_engine_session_dispatch(tmp_path, monkeypatch) -> None:
+    import perception.glass_recon as gr
+
+    eng = tmp_path / "segformer_b0_trans10kv2_fp16.engine"
+    lib = tmp_path / "liblingtu_glass_trt.so"
+    eng.write_bytes(b"fake-engine")
+    lib.write_bytes(b"fake-so")
+
+    called: dict[str, object] = {}
+
+    class _FakeSession:
+        def __init__(self, path: str, lib_path) -> None:
+            called["path"] = path
+            called["lib_path"] = lib_path
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(gr, "_TrtEngineSession", _FakeSession)
+    sess = gr._create_ort_session(str(eng))
+    assert isinstance(sess, _FakeSession)
+    assert called["path"] == str(eng)
+    assert called["lib_path"] == lib
+
+    seg = gr.OnnxGlassMaskSegmenter(str(eng))
+    seg._session = sess
+    seg.close()
+    assert sess.closed is True
+
+
+
+
+

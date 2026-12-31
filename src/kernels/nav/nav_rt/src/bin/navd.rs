@@ -787,6 +787,7 @@ struct NavdRuntime {
     static_terrain: Option<Arc<TerrainSemanticsGrid>>,
     static_terrain_map_path: String,
     map_no_go_key: (String, i64, String),
+    map_glass_walls: usize,
     live_terrain: Option<Arc<TerrainSemanticsGrid>>,
     live_terrain_gen: u64,
     combined_terrain: Arc<CombinedTerrainSemantics>,
@@ -1000,6 +1001,7 @@ impl NavdRuntime {
             static_terrain: None,
             static_terrain_map_path: String::new(),
             map_no_go_key: (String::new(), 0, String::new()),
+            map_glass_walls: 0,
             live_terrain: None,
             live_terrain_gen: 0,
             combined_terrain: Arc::new(CombinedTerrainSemantics::default()),
@@ -1052,18 +1054,17 @@ impl NavdRuntime {
         }
         if self.map_path.is_empty() {
             self.geofence.set_map_no_go_zones(Vec::new());
+            self.scene.set_map_glass_doors(Vec::new());
+            self.map_glass_walls = 0;
             self.map_no_go_key = key;
             return;
         }
-        match lingtu_nav_rt::geofence::load_map_no_go_zones(Path::new(&self.map_path), &frame) {
-            Ok(Some(zones)) => {
-                self.geofence.set_map_no_go_zones(zones);
-                self.map_no_go_key = key;
-            }
-            Ok(None) => {
-                self.geofence.set_map_no_go_zones(Vec::new());
-                self.map_no_go_key = key;
-            }
+        let mut zones = match lingtu_nav_rt::geofence::load_map_no_go_zones(
+            Path::new(&self.map_path),
+            &frame,
+        ) {
+            Ok(Some(z)) => z,
+            Ok(None) => Vec::new(),
             Err(err) => {
                 eprintln!(
                     "[navd] error: failed to load map no_go.json for {} (frame={frame}): {err}",
@@ -1072,8 +1073,49 @@ impl NavdRuntime {
                 // Clear key so switching back to a valid map reloads and clears corrupt latch.
                 self.map_no_go_key = (String::new(), 0, String::new());
                 self.geofence.set_map_no_go_corrupt(err);
+                return;
+            }
+        };
+        let mut map_doors = Vec::new();
+        let mut map_glass_walls = 0usize;
+        if let Some(glass_path) = Path::new(&self.map_path)
+            .parent()
+            .map(|p| p.join(lingtu_map_core_rs::glass_barriers::GLASS_BARRIERS_FILENAME))
+        {
+            match lingtu_map_core_rs::glass_barriers::read_glass_barriers_file(&glass_path, &frame) {
+                Ok(Some(barriers)) => {
+                    for b in barriers {
+                        match b.kind {
+                            lingtu_map_core_rs::glass_barriers::GlassBarrierKind::Wall => {
+                                if let Some((min, max, polygon)) = b.footprint_polygon(0.08) {
+                                    zones.push(lingtu_nav_rt::geofence::MapNoGoZone {
+                                        id: format!("glass_wall:{}", b.id),
+                                        min,
+                                        max,
+                                        polygon,
+                                    });
+                                    map_glass_walls += 1;
+                                }
+                            }
+                            lingtu_map_core_rs::glass_barriers::GlassBarrierKind::Door => {
+                                map_doors.push((b.p0, b.p1, b.z_min, b.z_max));
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    eprintln!(
+                        "[navd] warning: failed to load map glass.json for {}: {err}",
+                        self.map_path
+                    );
+                }
             }
         }
+        self.geofence.set_map_no_go_zones(zones);
+        self.scene.set_map_glass_doors(map_doors);
+        self.map_glass_walls = map_glass_walls;
+        self.map_no_go_key = key;
     }
 
     fn refresh_static_terrain(&mut self) {
@@ -3333,6 +3375,10 @@ impl NavdRuntime {
                 "obs_rx": self.counters.glass_obs_rx,
                 "depth_enabled": self.cfg.glass_depth_enabled,
                 "spec_intensity_min": self.cfg.glass_spec_intensity_min,
+                "map_walls": self.map_glass_walls,
+                "map_doors": self.scene.glass_map_door_stats().0,
+                "open_doors": self.scene.glass_map_door_stats().1,
+                "nearest_door_m": self.scene.nearest_glass_door_m(),
                 "sources": {
                     "specular": glass_spec,
                     "camera": glass_cam,
@@ -3800,6 +3846,9 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
         topics::SEMANTIC_VIEW_RESULT.wire_key,
         topics::SEMANTIC_VIEW_RESULT.qos,
     )?;
+    let glass_planes_pub =
+        session.declare_publisher("rt/nav/glass_planes", QosProfile::Default)?;
+    let mut last_glass_planes_pub_rev: u64 = 0;
 
     let mut rt = NavdRuntime::new(cfg);
 
@@ -4110,6 +4159,31 @@ fn run(cfg: NavdConfig) -> Result<(), String> {
         }
         rt.scene.poll_snapshot();
         rt.check_glass_corridor_replan(mono_s);
+        let glass_pub_rev = rt.scene.glass_rev();
+        if glass_pub_rev != last_glass_planes_pub_rev {
+            last_glass_planes_pub_rev = glass_pub_rev;
+            let planes = rt.scene.glass_confirmed_planes();
+            if !planes.is_empty() && glass_planes_pub.has_matching_subscribers() {
+                let items: Vec<serde_json::Value> = planes
+                    .iter()
+                    .map(|&(p0, p1, z_min, z_max, is_door)| {
+                        serde_json::json!({
+                            "p0": p0,
+                            "p1": p1,
+                            "z_min": z_min,
+                            "z_max": z_max,
+                            "kind": if is_door { "door" } else { "wall" },
+                        })
+                    })
+                    .collect();
+                let payload = serde_json::json!({
+                    "schema": "glass_planes_v1",
+                    "planes": items,
+                })
+                .to_string();
+                let _ = glass_planes_pub.publish_bytes(payload.as_bytes());
+            }
+        }
 
         while let Ok(Some((ds, _))) = driver_sub.take() {
             if rt.handle_driver_control_state(
