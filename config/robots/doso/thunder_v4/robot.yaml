@@ -52,8 +52,8 @@ driver:
   tls_cert_file: ""
   tls_key_file: ""
   tls_server_name: ""
-  stairs_up_profile: ""
-  stairs_down_profile: ""
+  stairs_up_profile: "stairs"
+  stairs_down_profile: "stairs"
 
 lidar:
   network_interface: eth1

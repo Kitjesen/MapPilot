@@ -743,6 +743,15 @@ def _process_environment(
     }
     if "maps" in roles:
         environment["LINGTU_MAPD_EAGER_LAYERS"] = "1" if product == "map" else "0"
+    if "traversability" in roles:
+        max_pitch_rad = (
+            getattr(env_spec.robot_config.geometry, "max_climb_pitch_rad", None)
+            if env_spec.robot_config is not None
+            else None
+        )
+        environment["LINGTU_TRAVERSABILITY_TERRAIN_HARD_SLOPE_DEG"] = (
+            _traversability_hard_slope_deg(max_pitch_rad)
+        )
     # Persistent online stacks leave LINGTU_EXPLORE_ROUTE unset so lingtu_traversability_dds
     # tracks /maps/state dynamically across live <-> saved-map explore transitions.
     if "traversability" in roles and lifecycle.get("switch_policy") != "online":
@@ -921,6 +930,14 @@ def _env_parameters(
     if not isinstance(value, Mapping):
         raise ValueError(f"Env {env!r} parameter_overrides must be a mapping")
     return value
+
+
+def _traversability_hard_slope_deg(max_climb_pitch_rad: float | None) -> str:
+    """Derive 0.20 m voxel hard-slope ceiling (deg) from robot climb pitch + nosing margin."""
+    if max_climb_pitch_rad is None or not math.isfinite(float(max_climb_pitch_rad)):
+        return "45"
+    deg = min(45.0, max(25.0, math.degrees(float(max_climb_pitch_rad)) + 8.0))
+    return str(int(round(deg)))
 
 
 def _traversability_publish_hz(

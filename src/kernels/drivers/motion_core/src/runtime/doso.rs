@@ -1300,6 +1300,9 @@ impl Body for DosoBody {
                 if !available.iter().any(|p| p == &cap.id) {
                     available.push(cap.id.clone());
                 }
+                if !cap.profile_id.is_empty() && !available.iter().any(|p| p == &cap.profile_id) {
+                    available.push(cap.profile_id.clone());
+                }
             }
         }
         // Modern Brainstem advertises locomotion `mode_capabilities` and supports standing
@@ -1308,6 +1311,7 @@ impl Body for DosoBody {
         out.requires_disabled = !has_online_mode_caps;
         out.fresh = true;
         out.grounded = kind == CMS_STATE_GROUNDED;
+        out.fsm = cms_kind_fsm_name(kind).to_string();
         out.motors_enabled = Some(control.motor_output_enabled);
         out.control_free = !control.grpc_lease_active && control_owner_name(control.owner) == "none";
         out.critical_fault = self.last_control.critical_fault;

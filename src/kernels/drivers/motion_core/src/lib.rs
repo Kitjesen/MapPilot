@@ -9,6 +9,7 @@ pub mod common;
 pub mod config;
 pub mod core;
 pub mod posture;
+pub mod profile_switch;
 pub mod runtime;
 pub mod status;
 

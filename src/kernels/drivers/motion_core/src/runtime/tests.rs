@@ -34,6 +34,7 @@ use crate::common::{
 use crate::config::DriverConfig;
 use crate::core::Limits;
 use crate::posture::{PostureAck, PostureControl, PostureRequest};
+use crate::profile_switch::{ProfileRequest, ProfileStatus};
 use crate::runtime::body::{
     steady_now_ns, wall_epoch_s, Body, BodyBridge, ExternalFrame, ExternalJointTarget, JointState,
 };
@@ -3346,4 +3347,224 @@ fn go2_rpc_timeout_no_stop_pileup() {
     assert_eq!(sdk.lock().unwrap().calls, vec!["move", "move", "move", "stop"]);
     assert!(bus.published.iter().any(|s| s.control_assured && s.reason == "rpc_timeout"));
     assert!(bus.published.iter().any(|s| !s.control_assured && s.reason == "rpc_timeout:code=3104"));
+}
+
+// End-to-end runner + DosoBody + mock Thunder4 Brainstem: online standing flat -> stairs -> flat
+// switch with zero SitDown/Disable calls, plus safe fallback when stairs is unavailable.
+#[test]
+fn doso_runner_flat_stairs_flat_and_fallback() {
+    use crate::runtime::proto::{
+        ROBOT_MODE_AVAILABILITY_AVAILABLE, ROBOT_MODE_KIND_LOCOMOTION_PROFILE,
+    };
+
+    struct ProfileLoopBus {
+        host: String,
+        running: Arc<AtomicBool>,
+        phase: u8,
+        req_requirement: Option<&'static str>,
+        req_task: &'static str,
+        saw_stairs_ready: bool,
+        saw_flat_restored: bool,
+        saw_unsupported: bool,
+        stairs_ready_at: Option<Instant>,
+        started: Instant,
+    }
+
+    impl DriverBus for ProfileLoopBus {
+        fn host_boot_id(&self) -> &str {
+            &self.host
+        }
+        fn matched_cmd_writers(&self) -> u32 {
+            1
+        }
+        fn take_latest(&mut self) -> ReadResult {
+            let vx = if self.phase == 0 || self.phase == 2 {
+                0.2
+            } else {
+                0.0
+            };
+            ReadResult {
+                latest: Some(make_sample("prof_e2e", &self.host, vx)),
+                valid_samples: 1,
+            }
+        }
+        fn take_profile_request(&mut self, _wall_s: f64) -> Option<ProfileRequest> {
+            self.req_requirement.map(|r| ProfileRequest {
+                task_id: self.req_task.to_string(),
+                requirement: r.to_string(),
+            })
+        }
+        fn take_posture_request(&mut self) -> Option<PostureRequest> {
+            None
+        }
+        fn take_external(&mut self) -> ExternalRead {
+            ExternalRead::default()
+        }
+        fn write_control_state(&mut self, _state: &ControlState, _zero: bool, _stamp: f64) -> bool {
+            if self.started.elapsed() > Duration::from_secs(8) {
+                self.running.store(false, Ordering::SeqCst);
+            }
+            true
+        }
+        fn write_profile_state(&mut self, state: &ProfileStatus, _stamp_s: f64) -> bool {
+            match self.phase {
+                0 if state.phase == "ready"
+                    && state.requirement == "stairs_up"
+                    && state.active_profile == "thunder_stairs_v0_0_13" =>
+                {
+                    self.saw_stairs_ready = true;
+                    self.stairs_ready_at = Some(Instant::now());
+                    self.phase = 1;
+                    // Immediately probe restore -> cancelled back to stairs_up mid-landing.
+                    self.req_requirement = Some("restore");
+                }
+                1 => {
+                    if let Some(t0) = self.stairs_ready_at {
+                        if t0.elapsed() >= Duration::from_millis(250) && self.req_requirement == Some("restore") {
+                            // Mid-landing jitter returns to stairs_up before debounce/dwell completes.
+                            self.req_requirement = Some("stairs_up");
+                        } else if t0.elapsed() >= Duration::from_millis(600) {
+                            // Now enter flat upper landing and sustain restore.
+                            self.phase = 2;
+                            self.req_requirement = Some("restore");
+                        }
+                    }
+                }
+                2 if state.phase == "ready"
+                    && state.requirement == "restore"
+                    && state.active_profile == "thunder_flat_v1_0_0" =>
+                {
+                    self.saw_flat_restored = true;
+                    self.running.store(false, Ordering::SeqCst);
+                }
+                10 if state.phase == "unsupported"
+                    && state.reason == "stair_profile_not_installed" =>
+                {
+                    self.saw_unsupported = true;
+                    self.running.store(false, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+            true
+        }
+        fn write_posture_ack(&mut self, _: &PostureAck, _: f64) -> bool {
+            true
+        }
+        fn write_external_state(&mut self, _: &ExternalState, _: f64) -> bool {
+            true
+        }
+        fn write_joint_state(&mut self, _: &JointState) -> bool {
+            true
+        }
+    }
+
+    // Subcase A: Full online flat -> stairs -> flat on Thunder4-style Brainstem.
+    let srv = TestBrainstemServer::start(MockBrainstemState {
+        telemetry_unimplemented: false,
+        fsm_kind: CMS_STATE_STANDING,
+        motors_enabled: true,
+        query_owner: CONTROL_OWNER_NONE,
+        profile: "thunder_flat_v1_0_0".to_string(),
+        active_mode_id: "flat".to_string(),
+        allow_standing_profile_switch: true,
+        mode_capabilities: vec![
+            RobotModeCapability {
+                id: "flat".to_string(),
+                kind: ROBOT_MODE_KIND_LOCOMOTION_PROFILE,
+                availability: ROBOT_MODE_AVAILABILITY_AVAILABLE,
+                profile_id: "thunder_flat_v1_0_0".to_string(),
+                ..Default::default()
+            },
+            RobotModeCapability {
+                id: "stairs".to_string(),
+                kind: ROBOT_MODE_KIND_LOCOMOTION_PROFILE,
+                availability: ROBOT_MODE_AVAILABILITY_AVAILABLE,
+                profile_id: "thunder_stairs_v0_0_13".to_string(),
+                ..Default::default()
+            },
+        ],
+        ..MockBrainstemState::default()
+    });
+    let mut body = srv.client();
+    let status_file = std::env::temp_dir()
+        .join(format!("lt_prof_e2e_{}.json", steady_now_ns()))
+        .to_string_lossy()
+        .into_owned();
+    let cfg = DriverConfig {
+        robot: "doso".to_string(),
+        poll_hz: 50.0,
+        stairs_up_profile: "stairs".to_string(),
+        stairs_down_profile: "stairs".to_string(),
+        status_file: status_file.clone(),
+        ..DriverConfig::default()
+    };
+    let running = Arc::new(AtomicBool::new(true));
+    let mut bus = ProfileLoopBus {
+        host: "test-host".to_string(),
+        running: Arc::clone(&running),
+        phase: 0,
+        req_requirement: Some("stairs_up"),
+        req_task: "goal-stair-1",
+        saw_stairs_ready: false,
+        saw_flat_restored: false,
+        saw_unsupported: false,
+        stairs_ready_at: None,
+        started: Instant::now(),
+    };
+    assert!(run_driver_loop(&cfg, &mut body, &mut bus, &running).is_ok());
+    let _ = std::fs::remove_file(&status_file);
+    assert!(bus.saw_stairs_ready, "never reached stairs ready");
+    assert!(bus.saw_flat_restored, "never restored back to flat");
+    let st = srv.state.lock().unwrap();
+    assert_eq!(st.switch_calls, 2, "mid-landing jitter must not trigger extra switches");
+    assert_eq!(st.sit_calls, 0, "online Brainstem switch must stay standing");
+    assert_eq!(st.disable_calls, 0, "online Brainstem switch must keep motors enabled");
+    assert_eq!(st.profile, "thunder_flat_v1_0_0");
+    assert_eq!(st.active_mode_id, "flat");
+    drop(st);
+
+    // Subcase B: Brainstem without stairs profile falls back safely to unsupported.
+    let srv_fb = TestBrainstemServer::start(MockBrainstemState {
+        telemetry_unimplemented: false,
+        fsm_kind: CMS_STATE_STANDING,
+        motors_enabled: true,
+        query_owner: CONTROL_OWNER_NONE,
+        profile: "thunder_flat_v1_0_0".to_string(),
+        active_mode_id: "flat".to_string(),
+        allow_standing_profile_switch: true,
+        mode_capabilities: vec![RobotModeCapability {
+            id: "flat".to_string(),
+            kind: ROBOT_MODE_KIND_LOCOMOTION_PROFILE,
+            availability: ROBOT_MODE_AVAILABILITY_AVAILABLE,
+            profile_id: "thunder_flat_v1_0_0".to_string(),
+            ..Default::default()
+        }],
+        ..MockBrainstemState::default()
+    });
+    let mut body_fb = srv_fb.client();
+    let status_fb = std::env::temp_dir()
+        .join(format!("lt_prof_fb_{}.json", steady_now_ns()))
+        .to_string_lossy()
+        .into_owned();
+    let cfg_fb = DriverConfig {
+        status_file: status_fb.clone(),
+        ..cfg
+    };
+    let running_fb = Arc::new(AtomicBool::new(true));
+    let mut bus_fb = ProfileLoopBus {
+        host: "test-host".to_string(),
+        running: Arc::clone(&running_fb),
+        phase: 10,
+        req_requirement: Some("stairs_up"),
+        req_task: "goal-stair-fb",
+        saw_stairs_ready: false,
+        saw_flat_restored: false,
+        saw_unsupported: false,
+        stairs_ready_at: None,
+        started: Instant::now(),
+    };
+    assert!(run_driver_loop(&cfg_fb, &mut body_fb, &mut bus_fb, &running_fb).is_ok());
+    let _ = std::fs::remove_file(&status_fb);
+    assert!(bus_fb.saw_unsupported, "missing stairs profile must report unsupported");
+    assert_eq!(srv_fb.state.lock().unwrap().switch_calls, 0);
 }

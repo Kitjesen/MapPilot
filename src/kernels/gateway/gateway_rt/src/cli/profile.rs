@@ -887,6 +887,17 @@ fn add_camera_env(
     Ok(())
 }
 
+fn trav_hard_slope_deg(robot_yaml: &Value) -> String {
+    let max_pitch = map_at(robot_yaml, "geometry")
+        .and_then(|g| g.get("max_climb_pitch_rad"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0);
+    match max_pitch {
+        Some(rad) => ((rad.to_degrees() + 8.0).clamp(25.0, 45.0).round() as i32).to_string(),
+        None => "45".to_owned(),
+    }
+}
+
 /// Compile the field boot `RunPlan` (`teleop_avoid`) and native session environment.
 pub fn compile_profile(
     repo: &Path,
@@ -946,6 +957,12 @@ pub fn compile_profile(
     add_slam_env(repo, robot_dir, &mut env)?;
     add_maps_env(repo, cyl_r, clear_below, clear_above, &mut env)?;
     add_explore_env(repo, &mut env)?;
+    if roles.iter().any(|r| r == "traversability") {
+        env.insert(
+            "LINGTU_TRAVERSABILITY_TERRAIN_HARD_SLOPE_DEG".into(),
+            trav_hard_slope_deg(&robot_yaml),
+        );
+    }
     let has_camera = roles.iter().any(|r| r == "camera");
     env.insert(
         "LINGTU_NAV_GLASS_DEPTH_ENABLED".into(),
@@ -1142,6 +1159,30 @@ mod tests {
         assert_eq!(env["LINGTU_MAP_SAVE_MAX_XY_M"], "30");
         assert_eq!(env["LINGTU_MAP_SAVE_Z_BELOW_M"], "4");
         assert_eq!(env["LINGTU_MAP_SAVE_Z_ABOVE_M"], "10");
+    }
+
+    // Verify Thunder V4 emits stairs profiles while Go2 stays data-driven (empty) and
+    // traversability hard slope tracks max_climb_pitch_rad without hard-coding one model.
+    #[test]
+    fn stair_profiles_and_trav_slope_data_driven() {
+        let (_, env_t) =
+            compile_profile(&repo(), "doso/thunder_v4", "standard").expect("compile thunder");
+        assert_eq!(env_t["LINGTU_DRIVER_STAIRS_UP_PROFILE"], "stairs");
+        assert_eq!(env_t["LINGTU_DRIVER_STAIRS_DOWN_PROFILE"], "stairs");
+        assert_eq!(env_t["LINGTU_TRAVERSABILITY_TERRAIN_HARD_SLOPE_DEG"], "45");
+
+        let (_, env_g) =
+            compile_profile(&repo(), "unitree/go2", "standard").expect("compile go2");
+        assert_eq!(env_g["LINGTU_DRIVER_STAIRS_UP_PROFILE"], "");
+        assert_eq!(env_g["LINGTU_DRIVER_STAIRS_DOWN_PROFILE"], "");
+        assert_eq!(env_g["LINGTU_TRAVERSABILITY_TERRAIN_HARD_SLOPE_DEG"], "45");
+
+        let flat_robot: Value = serde_yaml::from_str(
+            "geometry:\n  max_climb_pitch_rad: 0.35\n",
+        )
+        .unwrap();
+        assert_eq!(trav_hard_slope_deg(&flat_robot), "28");
+        assert_eq!(trav_hard_slope_deg(&Value::Null), "45");
     }
 
     // Verify custom explore.yaml overrides plus hysteresis and missing-replan validation.

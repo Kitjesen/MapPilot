@@ -36,6 +36,8 @@ pub struct DriverConfig {
     pub host: String,
     pub port: u16,
     pub brainstem_tls: BrainstemTlsConfig,
+    pub stairs_up_profile: String,
+    pub stairs_down_profile: String,
     pub limits: Limits,
     pub tilt_limit_deg: f64,
     pub poll_hz: f64,
@@ -54,6 +56,8 @@ impl Default for DriverConfig {
             host: "127.0.0.1".to_string(),
             port: 13145,
             brainstem_tls: BrainstemTlsConfig::default(),
+            stairs_up_profile: String::new(),
+            stairs_down_profile: String::new(),
             limits: Limits::default(),
             tilt_limit_deg: 0.0,
             poll_hz: 100.0,
@@ -69,6 +73,8 @@ pub const USAGE_TEXT: &str = "\
 usage: lingtu_driver [options]\n\
   --robot NAME          doso or go2\n\
   --network-interface IFACE  Go2 DDS discovery interface\n\
+  --stairs-up-profile NAME    installed stair ascent gait profile\n\
+  --stairs-down-profile NAME  installed stair descent gait profile\n\
   --domain-id N          CycloneDDS domain\n\
   --host HOST            Brainstem gRPC host\n\
   --port PORT            Brainstem gRPC port\n\
@@ -277,6 +283,16 @@ where
                 "LINGTU_BRAINSTEM_TLS_SERVER_NAME",
             ),
         },
+        stairs_up_profile: env_string(&mut env_nonempty, "LINGTU_DRIVER_STAIRS_UP_PROFILE", "")
+            .trim()
+            .to_string(),
+        stairs_down_profile: env_string(
+            &mut env_nonempty,
+            "LINGTU_DRIVER_STAIRS_DOWN_PROFILE",
+            "",
+        )
+        .trim()
+        .to_string(),
         limits: Limits {
             max_linear_mps: compat_env_double(
                 &mut env_nonempty,
@@ -329,10 +345,8 @@ where
             Ok(args[*idx])
         };
         match arg {
-            // Accepted as silent no-ops so existing launch scripts keep working.
-            "--stairs-up-profile" | "--stairs-down-profile" => {
-                let _ = next(&mut i)?;
-            }
+            "--stairs-up-profile" => cfg.stairs_up_profile = next(&mut i)?.trim().to_string(),
+            "--stairs-down-profile" => cfg.stairs_down_profile = next(&mut i)?.trim().to_string(),
             "--robot" => cfg.robot = next(&mut i)?.to_string(),
             "--network-interface" => cfg.network_interface = next(&mut i)?.to_string(),
             "--domain-id" => cfg.domain_id = parse_long(next(&mut i)?, "domain id")? as i32,

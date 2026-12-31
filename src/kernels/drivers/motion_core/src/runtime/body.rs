@@ -7,9 +7,10 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::common::{
     AdapterDiagnostics, BodyAction, BodyResult, BodyState, Capabilities, ExternalState,
-    HealthState, ProfileState, Velocity,
+    HealthState, Posture, ProfileState, Velocity,
 };
 use crate::posture::PostureBody;
+use crate::profile_switch::ProfileBody;
 
 pub const EXTERNAL_JOINT_COUNT: usize = 16;
 
@@ -205,5 +206,43 @@ impl PostureBody for BodyBridge<'_> {
 
     fn now_ns(&self) -> i64 {
         steady_now_ns()
+    }
+}
+
+impl ProfileBody for BodyBridge<'_> {
+    fn read_profile(&mut self) -> ProfileState {
+        self.body.read_profile()
+    }
+
+    fn body_posture(&self) -> Posture {
+        self.body.state().posture
+    }
+
+    fn body_tilt_deg(&self) -> Option<f64> {
+        let tel = self.body.state().telemetry;
+        match (tel.roll_deg, tel.pitch_deg) {
+            (Some(r), Some(p)) if r.is_finite() && p.is_finite() => Some(r.abs().max(p.abs())),
+            _ => None,
+        }
+    }
+
+    fn stop(&mut self) -> BodyResult {
+        self.body.stop()
+    }
+
+    fn act(&mut self, action: BodyAction) -> BodyResult {
+        self.body.act(action)
+    }
+
+    fn motor_power(&mut self, enabled: bool) -> BodyResult {
+        self.body.motor_power(enabled)
+    }
+
+    fn switch_profile(&mut self, profile: &str) -> BodyResult {
+        self.body.switch_profile(profile)
+    }
+
+    fn refresh(&mut self) -> BodyResult {
+        self.body.refresh()
     }
 }
