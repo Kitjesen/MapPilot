@@ -482,6 +482,7 @@ impl GlobalLocalizer for MockGlobalLocalizer {
         });
         GlobalLocalizationResult {
             success: true,
+            timed_out: false,
             pose_col_major: mat,
             score_percentage: 0.95,
             elapsed_ms: 4.2,

@@ -101,7 +101,7 @@
 
 **优先处理超限台阶放行。** 16:23 左右再次独立编译局部探针，32、36 cm 两组的段阻断结果未变。 目前 [nav 产品](../../config/system/products/nav.yaml#L103) 的接口名为 scan，[正常自主执行](../../src/kernels/nav/nav_rt/src/bin/navd/autonomy_step.rs#L305)实际调用 MPPI 3D。按 V4 最新几何设置，局部 8 cm 体素、台阶配置 25 cm、两次命中。用有实心立面的单级台阶、平直参考线、三个位置、12 个高度、四个全局高度偏移跑 144 项。32 cm 在 12/12 项中没有出现在障碍层，3 m 段被放行。距机身原点 0.64 m 时，最终安全判决后的前向分量为 +0.0594 至 +0.084 m/s，部分带侧向分量。36 cm 有 6/12 项放行，同一场景整体抬高 4 cm 能改变判定。40 cm 全部 12 项阻断。
 
-[局部表面分类](../../src/kernels/nav/nav_local/src/surface_classify.rs#L503)将 25 cm 除以 8 cm 向上取整成 4 格。近身种子和[相邻支撑连通](../../src/kernels/nav/nav_local/src/surface_classify.rs#L1457)允许该格差。[车体支撑判断](../../src/kernels/nav/nav_geom/src/scan_grid.rs#L1737)还会按俯仰估算，不能确保孤立台阶真实垂直高差合规。建议在临界格以实测上下踏面高差复核，区分单级立面和连续坡面，保留 24、25 cm 正例与 32、36、40 cm 负例。直接向下取整会损伤合法台阶。只测单拍，未观察实际越障或碰撞。
+[局部表面分类](../../src/kernels/nav/nav_local/src/surface_classify.rs#L503)将 25 cm 除以 8 cm 向上取整成 4 格。近身种子和[相邻支撑连通](../../src/kernels/nav/nav_local/src/surface_classify.rs#L1457)允许该格差。[车体支撑判断](../../src/kernels/nav/nav_geom/src/scan_grid/view.rs#L594)还会按俯仰估算，不能确保孤立台阶真实垂直高差合规。建议在临界格以实测上下踏面高差复核，区分单级立面和连续坡面，保留 24、25 cm 正例与 32、36、40 cm 负例。直接向下取整会损伤合法台阶。只测单拍，未观察实际越障或碰撞。
 
 **再处理没动却反复恢复。** 持续输入合成平地，目标在前方 3 m，定位与测速固定为零位移，控制频率 50 Hz。1,000 拍均有支撑，最终安全未独立刹停。4.00、8.32、12.66、16.98 秒报停滞，0.30–0.32 秒后又恢复。BlockageGate 的 1,000 次结果全是 CONTINUE。正对照从 4 秒强制持续阻断，5.48 秒触发 REPLAN_STUCK。[原始时序](../../build/outdoor-audit/snapshot-1610/local/stall.txt)
 

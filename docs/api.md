@@ -774,6 +774,7 @@ Each source file has one complete table; the rows are the route contract.
 
 | Route | Summary | Response model | Handler |
 | --- | --- | --- | --- |
+| `GET /_AMapService/{path:path}` | Amap JS API 2.0 security proxy | `—` | `proxy_amap_js_service` |
 | `GET /api/v1/agent/bots` | — | `—` | `list_bots` |
 | `DELETE /api/v1/agent/bots/{bot_id}` | — | `—` | `delete_bot` |
 | `PUT /api/v1/agent/bots/{bot_id}` | — | `—` | `save_bot` |
@@ -817,9 +818,17 @@ Each source file has one complete table; the rows are the route contract.
 | `POST /api/v1/follow/{follow_task_id}/cancel` | Cancel one Follow execution | `ControlCommandResponse` | `cancel_follow_task` |
 | `POST /api/v1/follow/{follow_task_id}/confirm` | Confirm the person selected by the operator | `—` | `confirm_follow_target` |
 | `GET /api/v1/follow/{follow_task_id}/selection` | Read the frame and candidates for operator confirmation | `—` | `get_follow_selection` |
+| `GET /api/v1/geography/map-config` | Read browser-safe Amap configuration state | `—` | `get_geography_map_config` |
+| `PUT /api/v1/geography/map-config` | Save local Amap JS and Web Service keys | `—` | `put_geography_map_config` |
+| `POST /api/v1/geography/poi-search` | Search Amap POIs by keyword | `—` | `post_geography_poi_search` |
+| `POST /api/v1/geography/route` | Plan outdoor walking route via Amap | `—` | `post_geography_route` |
+| `POST /api/v1/geography/verify` | Verify Amap Web Service key with a lightweight probe | `—` | `post_geography_verify` |
 | `POST /api/v1/instruction` | Natural language navigation instruction | `ControlCommandResponse` | `post_instruction` |
 | `POST /api/v1/lease` | Acquire/release/renew control lease | `LeaseResponse` | `post_lease` |
 | `POST /api/v1/mode` | Switch operating mode | `ControlCommandResponse` | `post_mode` |
+| `POST /api/v1/openxnav/start` | Start OpenXNav open-world navigation run | `—` | `post_openxnav_start` |
+| `GET /api/v1/openxnav/status` | Inspect active OpenXNav navigation state | `—` | `get_openxnav_status` |
+| `POST /api/v1/openxnav/stop` | Stop active OpenXNav navigation run | `—` | `post_openxnav_stop` |
 | `POST /api/v1/stop` | Emergency stop | `ControlCommandResponse` | `post_stop` |
 | `POST /api/v1/visual_servo` | Set visual servo target | `ControlCommandResponse` | `post_visual_servo` |
 
@@ -871,6 +880,7 @@ Each source file has one complete table; the rows are the route contract.
 
 | Route | Summary | Response model | Handler |
 | --- | --- | --- | --- |
+| `GET /_AMapService/{*path}` | — | `—` | `geography::proxy_amap_js_service` |
 | `ANY /api/v1/agent` | — | `—` | `realtime::proxy_agent_upstream` |
 | `POST /api/v1/agent/connections/test` | — | `—` | `agent::post_agent_connection_test` |
 | `GET /api/v1/agent/options` | — | `—` | `agent::get_agent_options` |
@@ -915,7 +925,12 @@ Each source file has one complete table; the rows are the route contract.
 | `POST /api/v1/follow/{follow_task_id}/confirm` | — | `—` | `follow::post_follow_confirm` |
 | `GET /api/v1/follow/{follow_task_id}/selection` | — | `—` | `follow::get_follow_selection` |
 | `GET /api/v1/geography/location` | — | `—` | `diagnostics::get_geography_location` |
-| `GET /api/v1/geography/map-config` | — | `—` | `diagnostics::get_geography_map_config` |
+| `GET /api/v1/geography/map-config` | — | `—` | `geography::get_geography_map_config` |
+| `PUT /api/v1/geography/map-config` | — | `—` | `geography::put_geography_map_config` |
+| `POST /api/v1/geography/navigate` | — | `—` | `geography::post_geo_navigate` |
+| `POST /api/v1/geography/poi-search` | — | `—` | `geography::post_geography_poi_search` |
+| `POST /api/v1/geography/route` | — | `—` | `geography::post_geography_route` |
+| `POST /api/v1/geography/verify` | — | `—` | `geography::post_geography_verify` |
 | `POST /api/v1/goal` | — | `—` | `navigation::post_nav_goal` |
 | `GET /api/v1/health` | — | `—` | `health::get_health` |
 | `GET /api/v1/inspection/evidence` | — | `—` | `inspection::get_inspection_evidence` |
@@ -977,6 +992,10 @@ Each source file has one complete table; the rows are the route contract.
 | `GET /api/v1/maps/{name}/chunks` | — | `—` | `maps::get_map_chunks` |
 | `POST /api/v1/maps/{name}/crop` | — | `—` | `maps::post_crop_map` |
 | `POST /api/v1/maps/{name}/edit_preview` | — | `—` | `maps::post_edit_preview` |
+| `DELETE /api/v1/maps/{name}/glass` | — | `—` | `maps::delete_map_glass` |
+| `GET /api/v1/maps/{name}/glass` | — | `—` | `maps::get_map_glass` |
+| `PUT /api/v1/maps/{name}/glass` | — | `—` | `maps::put_map_glass` |
+| `DELETE /api/v1/maps/{name}/glass/{barrier_id}` | — | `—` | `maps::delete_map_glass_by_id` |
 | `POST /api/v1/maps/{name}/mark_zone` | — | `—` | `maps::post_mark_zone` |
 | `GET /api/v1/maps/{name}/minimap` | — | `—` | `maps::get_map_minimap` |
 | `DELETE /api/v1/maps/{name}/no_go` | — | `—` | `maps::delete_map_no_go` |
@@ -1046,6 +1065,9 @@ Each source file has one complete table; the rows are the route contract.
 | `POST /api/v1/navigation/waypoints/skip` | — | `—` | `waypoints::post_nav_waypoints_skip` |
 | `ANY /api/v1/observations` | — | `—` | `realtime::proxy_agent_upstream` |
 | `ANY /api/v1/observations/{*path}` | — | `—` | `realtime::proxy_agent_upstream` |
+| `POST /api/v1/openxnav/start` | — | `—` | `geography::post_geo_navigate` |
+| `GET /api/v1/openxnav/status` | — | `—` | `geography::get_geo_status` |
+| `POST /api/v1/openxnav/stop` | — | `—` | `geography::post_geo_stop` |
 | `GET /api/v1/path` | — | `—` | `health::get_path` |
 | `GET /api/v1/readiness` | — | `—` | `health::get_readiness` |
 | `GET /api/v1/realtime/events` | — | `—` | `realtime::sse_events` |
