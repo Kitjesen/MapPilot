@@ -1066,6 +1066,7 @@ fn nan_config_sanitized() {
         loc_uncertainty_m: f64::NAN,
         rect_half_extents: Some([f64::NAN, f64::INFINITY]),
         support_height_m: f64::NAN,
+        cross_traffic_yield: true,
         actuator: ActuatorModel {
             vx_deadband: f64::NAN,
             vy_deadband: f64::NAN,

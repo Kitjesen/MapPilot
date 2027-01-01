@@ -562,13 +562,14 @@ impl MotionLayer {
                               min_cells: usize,
                               candidates: &mut Vec<Candidate>| {
             let member_len = members.len() - member_start;
-            // A partially observed track can retain its identity only with fresh,
-            // strongly free hits. It cannot seed or confirm a new track.
+            // A partially observed confirmed track can retain its identity on sparse scans
+            // (e.g. 4k-pt LiDAR at 1.5-3 m where a moving body spans 4-7 voxels and rear voxels
+            // overlap the prior frame) while still requiring free-space evidence; never seeds a new track.
             if member_len < min_cells
                 && !(tracking
                     && member_len >= min_cells.div_ceil(2)
-                    && strong_free_cells == member_len
-                    && prior_free_cells == member_len)
+                    && strong_free_cells * 2 >= member_len
+                    && prior_free_cells >= 2)
             {
                 members.truncate(member_start);
                 return;
@@ -1145,6 +1146,18 @@ impl MotionLayer {
                     || (previous_speed >= 0.4
                         && raw_speed
                             < self.config.dynamic_min_speed_mps.min(0.25 * previous_speed));
+                // Do not let a severely clipped FoV-edge sliver (< 1/3 previous cells) stall
+                // and de-confirm a moving track right before it leaves the sensor FoV; let it
+                // coast cleanly across the blind spot for `dynamic_track_ttl_s`.
+                if previous.confirmed
+                    && previous_speed >= 0.4
+                    && previous.cells >= 10
+                    && cluster.cells * 3 < previous.cells
+                    && raw_stalled
+                {
+                    matched[best_index] = false;
+                    continue;
+                }
                 if raw_stalled {
                     cluster.vx = raw_vx;
                     cluster.vy = raw_vy;

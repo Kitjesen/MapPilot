@@ -1088,3 +1088,58 @@ fn static_barrel_and_low_curb_rejected_walker_kept() {
         "standing-then-walking pedestrian advancing into free air must confirm"
     );
 }
+
+// Clipped FoV-edge sliver (< 1/3 cells) with stalled centroid must not de-confirm an
+// already-confirmed walking track; the track must coast cleanly over dynamic_track_ttl_s.
+#[test]
+fn fov_sliver_keeps_confirmed_coast() {
+    let cfg = LtMotionLayerConfig {
+        voxel_size_m: 0.10,
+        dynamic_track_ttl_s: 0.60,
+        ..LtMotionLayerConfig::default()
+    };
+    let mut layer = MotionLayer::new(cfg);
+    let origin = LtSensorOrigin { x: 0.0, y: 0.0, z: 0.5, valid: 1 };
+    let mut clear_rays = Vec::new();
+    for iy in -12..=12 {
+        for iz in 0..=10 {
+            let z = 0.2 + iz as f32 * 0.12;
+            clear_rays.extend_from_slice(&[5.0_f32, iy as f32 * 0.10, z, z]);
+        }
+    }
+    for s in [0.1, 0.2, 0.3] {
+        layer.update_from_scan(origin, &clear_rays, s, None);
+    }
+    let make_body = |cx: f32, cy: f32, nz: i32| -> Vec<f32> {
+        let mut pts = Vec::new();
+        for dx in [-0.10_f32, 0.0, 0.10] {
+            for dy in [-0.10_f32, 0.0, 0.10] {
+                for iz in 0..nz {
+                    let z = 0.25 + iz as f32 * 0.10;
+                    pts.extend_from_slice(&[cx + dx, cy + dy, z, z]);
+                }
+            }
+        }
+        pts
+    };
+    for (k, cy) in [-0.60_f32, -0.40, -0.20, 0.00].iter().enumerate() {
+        let t = 1.0 + k as f64 * 0.2;
+        layer.update_from_scan(origin, &make_body(2.0, *cy, 8), t, None);
+        let _ = layer.prepare_dynamic_clusters(8, t);
+    }
+    assert_eq!(layer.observed_dynamic_clusters().len(), 1, "walking actor must confirm");
+
+    // Next frame: FoV edge clips body down to 2 vertical slices pinned at cy = 0.01 (stalled centroid).
+    let sliver = vec![
+        2.0_f32, 0.01, 0.25, 0.25,
+        2.0, 0.01, 0.35, 0.35,
+        2.0, 0.11, 0.25, 0.25,
+        2.0, 0.11, 0.35, 0.35,
+    ];
+    layer.update_from_scan(origin, &sliver, 1.8, None);
+    let n_dyn = layer.prepare_dynamic_clusters(8, 1.8);
+    assert_eq!(
+        n_dyn, 1,
+        "confirmed moving track clipped to tiny FoV-edge sliver must keep coasting"
+    );
+}

@@ -264,6 +264,7 @@ impl RotateRecovery {
         pos: [f64; 3],
         yaw: f64,
         support_height_m: f64,
+        unlock_turn: Option<(i32, f64, f64)>,
     ) -> Option<(f64, f64, f64)> {
         let g = grid?;
         let goal_unit = self.goal_hint.and_then(|gh| {
@@ -292,8 +293,17 @@ impl RotateRecovery {
                 } else {
                     0.0
                 };
-                // Prefer steps that open a clear forward doorway/lane, then goal-aligned sidesteps.
-                let score = opens_fwd + dist + 0.6 * goal_dot + if deg.abs() < 120.0 { 0.15 } else { 0.0 };
+                let unlocks_turn = match unlock_turn {
+                    Some((dir, rad, dur))
+                        if g.turn_clear_horizon(target, yaw, yaw + (dir as f64) * rad, dur) =>
+                    {
+                        0.80
+                    }
+                    _ => 0.0,
+                };
+                // Prefer steps that unblock the desired turn or open a forward lane, then goal-aligned steps.
+                let score =
+                    unlocks_turn + opens_fwd + dist + 0.6 * goal_dot + if deg.abs() < 120.0 { 0.15 } else { 0.0 };
                 if best.is_none_or(|(bs, _, _, _)| score > bs) {
                     best = Some((score, wx, wy, dist));
                 }
@@ -372,7 +382,9 @@ impl RotateRecovery {
 
             // If grazing an obstacle or in-place turn is blocked -> atomic BackUp / sidestep first.
             if linear_enabled && (!pose_ok || (!pref_ok && !opp_ok)) {
-                if let Some((wx, wy, dist)) = self.pick_escape_dir(grid, pos, yaw, support_height_m) {
+                if let Some((wx, wy, dist)) = self.pick_escape_dir(
+                    grid, pos, yaw, support_height_m, Some((pref, step_rad, step_dur)),
+                ) {
                     self.active = true;
                     self.phase = LT_RECOVERY_PHASE_ESCAPE_TRANSLATE;
                     self.escape_start_pos = pos;
@@ -394,7 +406,7 @@ impl RotateRecovery {
                 let fwd_open = Self::forward_open(grid, pos, yaw, support_height_m);
                 if e.abs() <= 0.60 && (fwd_open || self.attempt_count % 3 != 2) {
                     if linear_enabled {
-                        if let Some((wx, wy, dist)) = self.pick_escape_dir(grid, pos, yaw, support_height_m) {
+                        if let Some((wx, wy, dist)) = self.pick_escape_dir(grid, pos, yaw, support_height_m, None) {
                             self.active = true;
                             self.phase = LT_RECOVERY_PHASE_ESCAPE_TRANSLATE;
                             self.escape_start_pos = pos;
@@ -503,6 +515,26 @@ impl RotateRecovery {
             g.turn_clear_horizon(pos, yaw, yaw + (self.dir as f64) * check_rad, check_dur)
         });
         if !next_clear {
+            // If a wall blocks mid-spin on a narrow landing, step clear of the wall to unlock
+            // the turn instead of aborting and oscillating +-8 deg between spin attempts.
+            if linear_enabled {
+                if let Some((wx, wy, dist)) = self.pick_escape_dir(
+                    grid, pos, yaw, support_height_m, Some((self.dir, check_rad, check_dur)),
+                ) {
+                    self.start_time_s = now_s;
+                    self.phase = LT_RECOVERY_PHASE_ESCAPE_TRANSLATE;
+                    self.escape_start_pos = pos;
+                    self.escape_world_dx = wx;
+                    self.escape_world_dy = wy;
+                    self.escape_target_dist_m = dist;
+                    return recovery_step(
+                        LT_RECOVERY_STATUS_RUNNING,
+                        LT_RECOVERY_PHASE_ESCAPE_TRANSLATE,
+                        LT_RECOVERY_REASON_ESCAPE_RUNNING,
+                        self.escape_cmd(yaw, wx, wy),
+                    );
+                }
+            }
             return self.finish(LT_RECOVERY_STATUS_BLOCKED, LT_RECOVERY_REASON_TURN_BLOCKED);
         }
         let wz = self.yaw_cmd(max_yaw_rate, remaining);
@@ -917,5 +949,53 @@ mod tests {
         assert_eq!(st.status, LT_RECOVERY_STATUS_RUNNING);
         assert_eq!(st.phase, LT_RECOVERY_PHASE_ESCAPE_TRANSLATE);
         assert!(st.cmd.vy > 0.05, "expected +y sidestep into open doorway, got {:?}", st.cmd);
+    }
+
+    // Mid-spin wall contact on a narrow landing transitions cleanly into escape translation
+    // to step off the wall and unlock the turn rather than aborting with TURN_BLOCKED.
+    #[test]
+    fn mid_spin_wall_escapes_turn() {
+        use lingtu_nav_geom::scan_grid::BodyProfile3d;
+        let (sx, sy, sz) = (80, 80, 32);
+        let res = 0.05;
+        let bytes = (sx * sy * sz) as usize / 8 + 1;
+        let zeros = vec![0u8; bytes];
+        let mut sup = vec![0u8; bytes];
+        let mut obs = vec![0u8; bytes];
+        let set_bit = |buf: &mut [u8], ix: i32, iy: i32, iz: i32| {
+            let lin = (iz * sy * sx + iy * sx + ix) as usize;
+            buf[lin >> 3] |= 1u8 << (lin & 7);
+        };
+        for iy in 4..76 {
+            for ix in 4..76 {
+                set_bit(&mut sup, ix, iy, 10);
+            }
+        }
+        // Wall at y = +0.525 m (iy = 50): clear at yaw = 0 and initial +0.35 rad CCW check,
+        // then blocks further CCW spin once yaw reaches +0.40 rad (front corner swings to y = 0.50 m).
+        for iz in 14..26 {
+            for ix in 16..64 {
+                set_bit(&mut obs, ix, 50, iz);
+            }
+        }
+        let profile = BodyProfile3d::default();
+        let pos = [0.0, 0.0, 0.025 + profile.support_height_m];
+        let g = make_grid(&zeros, &zeros, sx, sy, sz, res, pos, Vec::new())
+            .with_body_profile(profile);
+        let v = g
+            .view(ScanBitmaps { inflated: &zeros, measured: &zeros })
+            .with_surface_layers(&sup, &obs, &zeros);
+        let mut rec = RotateRecovery::new(LtNavRecoveryConfig::default());
+        rec.set_goal_hint(Some([-2.0, 2.0, pos[2]]));
+        let s0 = rec.step_with_context(Some(&v), pos, 0.0, 1.0, 1.0, 0.25, profile.support_height_m, false);
+        assert_eq!(s0.status, LT_RECOVERY_STATUS_RUNNING);
+        assert_eq!(s0.phase, LT_RECOVERY_PHASE_ROTATE);
+        let s1 = rec.step_with_context(Some(&v), pos, 0.40, 1.0, 1.6, 0.25, profile.support_height_m, false);
+        assert_eq!(s1.status, LT_RECOVERY_STATUS_RUNNING);
+        assert_eq!(
+            s1.phase, LT_RECOVERY_PHASE_ESCAPE_TRANSLATE,
+            "mid-spin wall block must step away from wall to unlock turn, got {s1:?}"
+        );
+        assert!(s1.cmd.vy < -0.02, "expected -y step off +y wall, got {:?}", s1.cmd);
     }
 }

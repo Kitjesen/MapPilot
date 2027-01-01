@@ -104,10 +104,11 @@ fn full_body_step_occ_sc(
 }
 
 /// Exact 3D full-body support + obstacle step verifier shared identically by search & verification.
-/// Returns `(occ, mid_blocked, step_sp, step_unobs)`.
+/// `STRICT_MID = true` checks midpoints at `0.75 * res` (final command verification);
+/// search rollouts skip redundant sub-chassis midpoint re-queries when `step_xy <= 1.5 * res`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn eval_full_body_step(
+fn eval_full_body_step<const STRICT_MID: bool>(
     ctx: &RolloutCtx<'_>,
     t: usize,
     x: f64,
@@ -135,7 +136,11 @@ fn eval_full_body_step(
     let res = ctx.grid.grid.resolution().max(0.01);
     let max_gap_m = (4.0 * res).max(0.32);
     let max_total_gap_m = if ctx.on_slope { 0.60 } else { 0.56 };
-    let mid_step_moved = step_xy > 0.75 * res || abs_wz * DT > 0.08;
+    let mid_step_moved = if STRICT_MID {
+        step_xy > 0.75 * res || abs_wz * DT > 0.08
+    } else {
+        step_xy > (1.5 * res).max(0.14) || abs_wz * DT > 0.16
+    };
     match ctx.grid.query_4wheel_support_fast([x, y], cy, sy, *z, sp_in) {
         SupportQueryFast::Supported(sf) => {
             let sp = sf.pose;
@@ -826,9 +831,31 @@ impl Mppi3dController {
         }
     }
 
+    pub(super) fn eval_feasible_then_range(
+        &mut self,
+        prev_end: usize,
+        new_end: usize,
+        ctx: &RolloutCtx<'_>,
+        has_preds: bool,
+        best: &mut EvalBest,
+    ) {
+        self.eval_batch(0..new_end, prev_end, ctx, has_preds, best);
+    }
+
     pub(super) fn eval_range(
         &mut self,
         range: std::ops::Range<usize>,
+        ctx: &RolloutCtx<'_>,
+        has_preds: bool,
+        best: &mut EvalBest,
+    ) {
+        self.eval_batch(range, 0, ctx, has_preds, best);
+    }
+
+    fn eval_batch(
+        &mut self,
+        range: std::ops::Range<usize>,
+        skip_infeasible_before: usize,
         ctx: &RolloutCtx<'_>,
         has_preds: bool,
         best: &mut EvalBest,
@@ -838,16 +865,84 @@ impl Mppi3dController {
         } else {
             16.0 * ctx.temp + 3.0
         };
-        for idx in range {
+        let start = range.start;
+        let end = range.end;
+        let has_full_body =
+            ctx.grid.has_surface_layers() && ctx.grid.grid.body_profile().is_some();
+        let active_n = if skip_infeasible_before > start {
+            let filt_end = skip_infeasible_before.min(end);
+            (start..filt_end).filter(|&i| self.feasible[i]).count()
+                + end.saturating_sub(filt_end)
+        } else {
+            end.saturating_sub(start)
+        };
+        if has_full_body
+            && active_n >= 48
+            && lingtu_nav_local::worker_pool::is_uncontended()
+            && lingtu_nav_local::worker_pool::worker_threads() > 1
+        {
+            let init_bound = if !ctx.reverse_yield && best.best_k.is_some() {
+                best.min_cost + margin
+            } else {
+                f64::INFINITY
+            };
+            let mut scratch = std::mem::take(&mut self.eval_scratch);
+            if scratch.len() < end {
+                scratch.resize(K_MAX_TOTAL.max(end), RolloutEval::infeasible());
+            }
+            {
+                let ctrl: &Mppi3dController = self;
+                lingtu_nav_local::worker_pool::parallel_for_chunks_mut(
+                    &mut scratch[start..end],
+                    1,
+                    4,
+                    |rel_start, out| {
+                        for (off, slot) in out.iter_mut().enumerate() {
+                            let idx = start + rel_start + off;
+                            if idx < skip_infeasible_before && !ctrl.feasible[idx] {
+                                *slot = RolloutEval::infeasible();
+                                continue;
+                            }
+                            *slot = if has_preds {
+                                ctrl.evaluate_rollout_core::<true, false>(
+                                    &ctrl.candidates[idx],
+                                    ctx,
+                                    init_bound,
+                                )
+                            } else {
+                                ctrl.evaluate_rollout_core::<false, false>(
+                                    &ctrl.candidates[idx],
+                                    ctx,
+                                    init_bound,
+                                )
+                            };
+                        }
+                    },
+                );
+            }
+            self.eval_scratch = scratch;
+            for idx in start..end {
+                if idx < skip_infeasible_before && !self.feasible[idx] {
+                    continue;
+                }
+                let eval = self.eval_scratch[idx];
+                self.record_eval(idx, eval, best);
+            }
+            return;
+        }
+        for idx in start..end {
+            if idx < skip_infeasible_before && !self.feasible[idx] {
+                continue;
+            }
             let cost_bound = if !ctx.reverse_yield && best.best_k.is_some() {
                 best.min_cost + margin
             } else {
                 f64::INFINITY
             };
             let eval = if has_preds {
-                self.evaluate_rollout_impl::<true>(&self.candidates[idx], ctx, cost_bound)
+                self.evaluate_rollout_core::<true, false>(&self.candidates[idx], ctx, cost_bound)
             } else {
-                self.evaluate_rollout_impl::<false>(&self.candidates[idx], ctx, cost_bound)
+                self.evaluate_rollout_core::<false, false>(&self.candidates[idx], ctx, cost_bound)
             };
             self.record_eval(idx, eval, best);
         }
@@ -861,14 +956,25 @@ impl Mppi3dController {
         has_preds: bool,
     ) -> RolloutEval {
         if has_preds {
-            self.evaluate_rollout_impl::<true>(seq, ctx, f64::INFINITY)
+            self.evaluate_rollout_core::<true, true>(seq, ctx, f64::INFINITY)
         } else {
-            self.evaluate_rollout_impl::<false>(seq, ctx, f64::INFINITY)
+            self.evaluate_rollout_core::<false, true>(seq, ctx, f64::INFINITY)
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub(super) fn evaluate_rollout_impl<const HAS_PREDS: bool>(
+        &self,
+        seq: &[[f64; 3]; HORIZON_STEPS],
+        ctx: &RolloutCtx<'_>,
+        cost_bound: f64,
+    ) -> RolloutEval {
+        self.evaluate_rollout_core::<HAS_PREDS, true>(seq, ctx, cost_bound)
+    }
+
+    #[inline]
+    fn evaluate_rollout_core<const HAS_PREDS: bool, const STRICT_MID: bool>(
         &self,
         seq: &[[f64; 3]; HORIZON_STEPS],
         ctx: &RolloutCtx<'_>,
@@ -908,6 +1014,8 @@ impl Mppi3dController {
         let mut gap_steps = 0u8;
         let mut gap_start_t = u8::MAX;
         let mut supported_ahead = 0u8;
+        let mut supported_prefix = 0u8;
+        let mut in_prefix = has_full_body && ctx.start_supported;
         let mut unobs_spd_pen = 0.0_f64;
         let mut max_relaxed_pen = 0.0_f64;
         let mut brake_pos = [[ctx.start_pos[0], ctx.start_pos[1]]; 2];
@@ -1005,17 +1113,10 @@ impl Mppi3dController {
             let (ox, oy) = (ctx.cyl_off * cy, ctx.cyl_off * sy);
             let rx_loc = (x - ctx.start_pos[0]) as f32;
             let ry_loc = (y - ctx.start_pos[1]) as f32;
+            let z_esdf = z;
+            let pitch_esdf = pitch_sin;
             let stay_on_flat = !has_full_body
-                || ((z - ctx.start_pos[2]).abs() <= 0.04 && pitch_sin.abs() <= 0.04);
-            let step_esdf = if let Some(fp) = fp_opt.filter(|_| stay_on_flat) {
-                fp.twin_cylinder_local(rx_loc, ry_loc, ox as f32, oy as f32) as f64
-            } else if let Some(zs) = ctx.flat_z_slice.filter(|_| stay_on_flat) {
-                ctx.esdf.twin_cylinder_distance_flat(x, y, ox, oy, zs) as f64
-            } else if ctx.esdf_valid {
-                ctx.esdf.twin_cylinder_distance_pitched([x, y, z], cy, sy, ctx.cyl_off, ctx.cyl_off * pitch_sin) as f64
-            } else {
-                ctx.esdf.max_dist_m() as f64
-            };
+                || ((z_esdf - ctx.start_pos[2]).abs() <= 0.04 && pitch_esdf.abs() <= 0.04);
 
             let mut step_unobs = false;
             let mut step_sp: Option<SupportPose3d> = None;
@@ -1023,7 +1124,7 @@ impl Mppi3dController {
             let step_xy = (x - prev_pos[0]).hypot(y - prev_pos[1]);
             let (occ, fb_mid_blocked) = if has_full_body {
                 let step_fwd = (x - prev_pos[0]) * cy + (y - prev_pos[1]) * sy;
-                let (o, mblk, sp_opt, unobs) = eval_full_body_step(
+                let (o, mblk, sp_opt, unobs) = eval_full_body_step::<STRICT_MID>(
                     ctx,
                     t,
                     x,
@@ -1079,6 +1180,21 @@ impl Mppi3dController {
                     return RolloutEval::infeasible();
                 }
             }
+            let step_esdf = if let Some(fp) = fp_opt.filter(|_| stay_on_flat) {
+                fp.twin_cylinder_local(rx_loc, ry_loc, ox as f32, oy as f32) as f64
+            } else if let Some(zs) = ctx.flat_z_slice.filter(|_| stay_on_flat) {
+                ctx.esdf.twin_cylinder_distance_flat(x, y, ox, oy, zs) as f64
+            } else if ctx.esdf_valid {
+                ctx.esdf.twin_cylinder_distance_pitched(
+                    [x, y, z_esdf],
+                    cy,
+                    sy,
+                    ctx.cyl_off,
+                    ctx.cyl_off * pitch_esdf,
+                ) as f64
+            } else {
+                ctx.esdf.max_dist_m() as f64
+            };
             let rect_blocked = !has_full_body
                 && (departed_to_free || occ == 0)
                 && rect_guard_blocked(
@@ -1167,8 +1283,12 @@ impl Mppi3dController {
             let tilted_terrain =
                 step_on_slope || ctx.start_roll_abs >= 0.18 || ctx.start_pitch_sin.abs() >= 0.14;
             if step_unobs {
-                let (dist_c, spd_c) =
+                in_prefix = false;
+                let (mut dist_c, spd_c) =
                     unobs_step_parts(step_xy, speed, tilted_terrain, ctx.bypass_active);
+                if supported_prefix >= 3 && gap_dist_m == 0.0 && cross_sq <= 0.16 {
+                    dist_c = dist_c.min(1.5 * step_xy);
+                }
                 cost += dist_c;
                 if tilted_terrain {
                     cost += spd_c;
@@ -1176,6 +1296,9 @@ impl Mppi3dController {
                     unobs_spd_pen += spd_c;
                 }
             } else if let Some(sp) = step_sp {
+                if in_prefix {
+                    supported_prefix = supported_prefix.saturating_add(1);
+                }
                 if t >= 3 {
                     supported_ahead = supported_ahead.saturating_add(1);
                 }
@@ -1206,12 +1329,14 @@ impl Mppi3dController {
         // Only apply flat-floor blind-entry speed throttling when the horizon does NOT re-ground
         // onto confirmed observed floor ahead (preserves full cruise through Mid-360 blind cones
         // and sparse floor rings while keeping 0.24 m/s caution into real unobserved voids).
+        let confirmed_near_floor =
+            has_full_body && !ctx.on_slope && ctx.start_supported && gap_dist_m == 0.0 && supported_prefix >= 3;
         let regrounded_floor = has_full_body
             && !ctx.on_slope
             && gap_dist_m == 0.0
             && ((supported_ahead >= 4 && (last_supported || supported_ahead >= 6))
                 || (ctx.bypass_active && supported_ahead >= 1));
-        if unobs_spd_pen > 0.0 && !regrounded_floor {
+        if unobs_spd_pen > 0.0 && !(regrounded_floor || confirmed_near_floor) {
             cost += unobs_spd_pen;
         }
 
