@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import os
+from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
 
 from runtime.msgs import numpy_compat
+
+SRC_DIR = str(Path(__file__).resolve().parents[2] / "src")
 
 
 def test_numpy_after_timeout():
@@ -30,7 +34,9 @@ frame = sensor.LivoxPointFrame([(1, 2, 3, 4, 5, 6, 7, 8)])
 assert frame.points.dtype == sensor.POINT_DTYPE
 assert frame.points.dtype.itemsize == 24 and frame.points["offset_time_ns"][0] == 5
 """
-    subprocess.run([sys.executable, "-c", code], check=True)
+    env = os.environ.copy()
+    env["PYTHONPATH"] = SRC_DIR + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    subprocess.run([sys.executable, "-c", code], check=True, env=env)
 
 
 def test_lazy_numpy_caches_resolved_attributes(monkeypatch):
