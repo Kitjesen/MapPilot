@@ -770,13 +770,7 @@ fn string_pull_surface(
                 .iter()
                 .copied()
                 .fold(vertex_buf_wall[anchor].min(vertex_buf_wall[j]), f32::min);
-            let hard_floor_w = if min_buf_wall + 1e-4 >= clearance {
-                clearance
-            } else if min_buf_wall + 1e-4 >= 1.0 {
-                1.0
-            } else {
-                -1.0
-            };
+            let hard_floor_w = wall_floor_for(min_buf_wall, clearance);
             let net_dz = (b.z - a.z).abs();
             let base_wasted = (prefix_rise[j] - prefix_rise[anchor] - net_dz).max(0.0);
             surface_chord_cost(index, surface, a, b, hard_floor_w, config, blocked, cost_scale)
@@ -804,6 +798,17 @@ fn string_pull_surface(
         anchor = best;
     }
     Ok(out)
+}
+
+#[inline]
+fn wall_floor_for(raw_min: f32, clearance: f32) -> f32 {
+    if raw_min + 1e-4 >= clearance {
+        clearance
+    } else if raw_min + 1e-4 >= 1.0 {
+        1.0
+    } else {
+        -1.0
+    }
 }
 
 #[inline]
@@ -859,25 +864,16 @@ fn refine_ground_route(
     let chord = |p: LtMlsPoint, q: LtMlsPoint, min_w: f32| {
         surface_chord_cost(index, surface, p, q, min_w, config, blocked, cost_scale)
     };
-    let hard_floor_for = |raw_min: f32| -> f32 {
-        if raw_min + 1e-4 >= clearance {
-            clearance
-        } else if raw_min + 1e-4 >= 1.0 {
-            1.0
-        } else {
-            -1.0
-        }
-    };
     // Evaluate `(a -> b -> c)` returning `(wb, min_w, old_cost, net_dz, old_wasted)`.
     // Uses actual minimum wall distance along both existing chords (not only endpoint `w`)
     // so stair-exempt legs whose endpoints have `w >= clearance` stay relaxable and filletable.
-    let eval_triplet = |a: LtMlsPoint, b: LtMlsPoint, c: LtMlsPoint, allow_sparse_hop: bool| -> Option<(f32, f32, f64, f64, f64)> {
+    let eval_triplet = |a: LtMlsPoint, b: LtMlsPoint, c: LtMlsPoint| -> Option<(f32, f32, f64, f64, f64)> {
         let ((wa, _), (wb, _), (wc, _)) = (allowed_surface(a)?, allowed_surface(b)?, allowed_surface(c)?);
         let seg_eval = |u: LtMlsPoint, v: LtMlsPoint, wu: f32, wv: f32| -> Option<(f64, f64, f32)> {
             if let Some(crw) = chord(u, v, -1.0) {
                 return Some(crw);
             }
-            if !allow_sparse_hop || cost_scale.is_some() {
+            if cost_scale.is_some() {
                 return None;
             }
             let dz = (v.z - u.z).abs();
@@ -885,7 +881,7 @@ fn refine_ground_route(
         };
         let ((c1, r1, mw1), (c2, r2, mw2)) = (seg_eval(a, b, wa, wb)?, seg_eval(b, c, wb, wc)?);
         let net_dz = (c.z - a.z).abs();
-        let min_w = hard_floor_for(wa.min(wb).min(wc).min(mw1).min(mw2));
+        let min_w = wall_floor_for(wa.min(wb).min(wc).min(mw1).min(mw2), clearance);
         Some((wb, min_w, c1 + c2, net_dz, (r1 + r2 - net_dz).max(0.0)))
     };
     let edit_ok = |new_c: f64, new_r: f64, old_c: f64, net_dz: f64, old_w: f64, slack: f64, rise_tol: f64| {
@@ -901,7 +897,7 @@ fn refine_ground_route(
                 i += 1;
                 continue;
             }
-            if let Some((_, min_w, old_cost, net_dz, old_wasted)) = eval_triplet(a, b, c, true) {
+            if let Some((_, min_w, old_cost, net_dz, old_wasted)) = eval_triplet(a, b, c) {
                 if chord(a, c, min_w)
                     .is_some_and(|(cn, rn, _)| edit_ok(cn, rn, old_cost, net_dz, old_wasted, cost_slack, 0.12))
                 {
@@ -924,7 +920,7 @@ fn refine_ground_route(
         let mut moved_any = false;
         for i in 1..(pts.len() - 1) {
             let (a, cur, c) = (pts[i - 1].point, pts[i].point, pts[i + 1].point);
-            let Some((wb, min_w, old_cost, net_dz, old_wasted)) = eval_triplet(a, cur, c, true) else {
+            let Some((wb, min_w, old_cost, net_dz, old_wasted)) = eval_triplet(a, cur, c) else {
                 continue;
             };
             let old_turn = xy_turn_deg(a, cur, c);
@@ -950,7 +946,6 @@ fn refine_ground_route(
                     ty += 0.35 * res * (gy / gn);
                 }
             }
-            let min_cand_w = min_w.max(0.0);
             let (acx, acy) = (c.x - a.x, c.y - a.y);
             let ac_len2 = acx * acx + acy * acy;
             for &scale in &[1.0_f64, 0.5] {
@@ -958,8 +953,6 @@ fn refine_ground_route(
                 if (cx - cur.x).hypot(cy - cur.y) < 0.015 {
                     continue;
                 }
-                // Project `(cx, cy)` onto `a -> c` for an accurate ramp/stair reference Z
-                // instead of fixed `0.5 * (a.z + c.z)`, which misses asymmetric stair legs.
                 let z_ref = if ac_len2 > 1e-6 {
                     let t = (((cx - a.x) * acx + (cy - a.y) * acy) / ac_len2).clamp(0.0, 1.0);
                     a.z + t * (c.z - a.z)
@@ -969,7 +962,7 @@ fn refine_ground_route(
                 let Some((cw, cz)) = allowed_surface(LtMlsPoint { x: cx, y: cy, z: z_ref }) else {
                     continue;
                 };
-                if min_w >= 0.0 && cw + 1e-4 < min_cand_w {
+                if min_w >= 0.0 && cw + 1e-4 < min_w {
                     continue;
                 }
                 let cand = LtMlsPoint { x: cx, y: cy, z: cz };
@@ -1018,24 +1011,14 @@ fn refine_ground_route(
         let (a, cur, c) = (rounded.last().unwrap().point, pts[i].point, pts[i + 1].point);
         let (l1, l2) = (a.dist_xy(cur), cur.dist_xy(c));
         let turn = xy_turn_deg(a, cur, c);
-        // Reserve half of outgoing leg when `c` is itself an interior corner so adjacent
-        // fillets never overlap or fold backward.
-        let l_in_cap = 0.85 * l1;
-        let l_out_cap = if i + 1 < pts.len() - 1 { 0.45 * l2 } else { 0.85 * l2 };
-        let d_max = l_in_cap.min(l_out_cap).min(0.95);
+        let d_max = (0.85 * l1)
+            .min(if i + 1 < pts.len() - 1 { 0.45 * l2 } else { 0.85 * l2 })
+            .min(0.95);
         let mut did_fillet = false;
         if turn > 10.0 && d_max >= 0.12 {
-            if let Some((_, min_w, old_cost, net_dz, old_wasted)) = eval_triplet(a, cur, c, true) {
+            if let Some((_, min_w, old_cost, net_dz, old_wasted)) = eval_triplet(a, cur, c) {
                 let old_len = a.dist_3d(cur) + cur.dist_3d(c);
-                let segs: usize = if turn > 75.0 {
-                    5
-                } else if turn > 40.0 {
-                    4
-                } else if turn > 20.0 {
-                    3
-                } else {
-                    2
-                };
+                let segs = ((turn / 20.0).ceil() as usize).clamp(2, 5);
                 let mut arc_buf: Vec<LtMlsPoint> = Vec::with_capacity(segs + 1);
                 for &frac in &[1.0_f64, 0.70, 0.45, 0.25] {
                     let d = d_max * frac;
@@ -1120,56 +1103,36 @@ fn refine_ground_route(
     } else {
         rounded.push(goal_pose);
     }
-    // Collapse same-voxel endpoint overshoot hooks (exact sub-voxel start/goal behind its
-    // own voxel center creating a > 90 deg micro-reversal) when the direct DDA chord stays
-    // strictly on allowed, unblocked surface cells.
+    // Collapse same-voxel start/goal >90 deg overshoot hooks when direct DDA cells stay allowed.
     if cost_scale.is_none() && rounded.len() >= 3 {
-        let same_xy_cell = |p: LtMlsPoint, q: LtMlsPoint| -> bool {
-            (p.x / res).floor() as i32 == (q.x / res).floor() as i32
-                && (p.y / res).floor() as i32 == (q.y / res).floor() as i32
+        let cell_ok = |cx: i32, cy: i32, z_ref: f64| {
+            column_ground_surface_at_col(index, surface, cx, cy, z_ref, res, dev_tol)
+                .is_some_and(|(_, idx)| surface.allowed(idx))
         };
-        let dda_allowed = |a: LtMlsPoint, b: LtMlsPoint| -> bool {
-            if blocked.blocks(a, b, config.robot_radius, config.body_height) {
-                return false;
-            }
-            let dz = b.z - a.z;
-            walk_dda_2d(
-                a,
-                b,
-                res,
-                |cx, cy, t0, t1, _| {
-                    let z_ref = a.z + 0.5 * (t0 + t1) * dz;
-                    column_ground_surface_at_col(index, surface, cx, cy, z_ref, res, dev_tol)
-                        .is_some_and(|(_, idx)| surface.allowed(idx))
-                },
-                |cx, cy, sx, sy, tn| {
-                    let z_tie = a.z + tn * dz;
-                    column_ground_surface_at_col(index, surface, cx + sx, cy, z_tie, res, dev_tol)
-                        .is_some_and(|(_, idx)| surface.allowed(idx))
-                        && column_ground_surface_at_col(index, surface, cx, cy + sy, z_tie, res, dev_tol)
-                            .is_some_and(|(_, idx)| surface.allowed(idx))
-                },
-            )
+        let dda_allowed = |a: LtMlsPoint, b: LtMlsPoint| {
+            !blocked.blocks(a, b, config.robot_radius, config.body_height)
+                && walk_dda_2d(
+                    a,
+                    b,
+                    res,
+                    |cx, cy, t0, t1, _| cell_ok(cx, cy, a.z + 0.5 * (t0 + t1) * (b.z - a.z)),
+                    |cx, cy, sx, sy, tn| {
+                        let z = a.z + tn * (b.z - a.z);
+                        cell_ok(cx + sx, cy, z) && cell_ok(cx, cy + sy, z)
+                    },
+                )
         };
-        let n = rounded.len();
-        if n >= 3 {
-            let (a, b, c) = (rounded[n - 3].point, rounded[n - 2].point, rounded[n - 1].point);
-            if same_xy_cell(b, c)
-                && b.dist_xy(c) <= 0.75 * res
-                && xy_turn_deg(a, b, c) > 90.0
-                && dda_allowed(a, c)
-            {
-                rounded.remove(n - 2);
+        for at_goal in [true, false] {
+            if rounded.len() < 3 {
+                break;
             }
-        }
-        if rounded.len() >= 3 {
-            let (a, b, c) = (rounded[0].point, rounded[1].point, rounded[2].point);
-            if same_xy_cell(a, b)
-                && a.dist_xy(b) <= 0.75 * res
-                && xy_turn_deg(a, b, c) > 90.0
-                && dda_allowed(a, c)
-            {
-                rounded.remove(1);
+            let mid = if at_goal { rounded.len() - 2 } else { 1 };
+            let (a, b, c) = (rounded[mid - 1].point, rounded[mid].point, rounded[mid + 1].point);
+            let end = if at_goal { c } else { a };
+            let same_cell = (b.x / res).floor() as i32 == (end.x / res).floor() as i32
+                && (b.y / res).floor() as i32 == (end.y / res).floor() as i32;
+            if same_cell && b.dist_xy(end) <= 0.75 * res && xy_turn_deg(a, b, c) > 90.0 && dda_allowed(a, c) {
+                rounded.remove(mid);
             }
         }
     }
