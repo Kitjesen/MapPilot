@@ -2,20 +2,51 @@
 //! chunking, loop/ping-pong/return-home patrol modes, dynamic append/skip/jump,
 //! failure skip/retry handling, and 3D nearest-neighbor + 2-opt order optimization.
 
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use lingtu_nav_client::client::{now_header, optional_yaw_from_quat, quat_from_yaw};
 use lingtu_zenoh_bus::generated::{enums, messages as msg};
 use serde::{Deserialize, Serialize};
 
+#[inline]
+fn optional_yaw_from_quat(q: &msg::Quaternion) -> Option<f64> {
+    let n2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+    if n2.is_finite() && n2 > 1e-6 {
+        let siny = 2.0 * (q.w * q.z + q.x * q.y);
+        let cosy = q.w * q.w + q.x * q.x - q.y * q.y - q.z * q.z;
+        Some(siny.atan2(cosy))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn quat_from_yaw(yaw: f64) -> msg::Quaternion {
+    let half = yaw * 0.5;
+    msg::Quaternion {
+        x: 0.0,
+        y: 0.0,
+        z: half.sin(),
+        w: half.cos(),
+    }
+}
+
+fn now_header(frame_id: &str) -> msg::Header {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    msg::Header {
+        stamp: msg::Time {
+            sec: dur.as_secs() as i32,
+            nanosec: dur.subsec_nanos(),
+        },
+        frame_id: frame_id.to_owned(),
+    }
+}
+
 pub const WAYPOINT_CHECKPOINT_FILENAME: &str = "waypoint_checkpoint.json";
-pub const WAYPOINT_CHECKPOINT_SCHEMA_VERSION: &str = "lingtu.waypoint_checkpoint.v1";
 pub const WAYPOINT_RESUME_META_MARKER: &str = "|cp=";
-static CHECKPOINT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WaypointResumeMeta {
@@ -37,52 +68,8 @@ pub fn parse_resume_checkpoint_reason(reason: &str) -> (String, Option<WaypointR
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct WaypointCheckpointItem {
-    pub id: String,
-    #[serde(default)]
-    pub label: String,
-    pub x: f64,
-    pub y: f64,
-    #[serde(default)]
-    pub z: f64,
-    #[serde(default)]
-    pub yaw: Option<f64>,
-    #[serde(default)]
-    pub acceptance_radius_m: f64,
-    #[serde(default)]
-    pub max_speed_mps: f64,
-    #[serde(default)]
-    pub dwell_s: f64,
-    #[serde(default)]
-    pub pass_through: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WaypointCheckpoint {
-    #[serde(default = "default_checkpoint_schema")]
-    pub schema_version: String,
     pub task_id: String,
-    #[serde(default)]
-    pub map_name: String,
-    pub waypoints: Vec<WaypointCheckpointItem>,
-    #[serde(default)]
-    pub current_index: usize,
-    #[serde(default)]
-    pub current_loop: u32,
-    #[serde(default = "default_loop_mode_once")]
-    pub loop_mode: String,
-    #[serde(default = "default_loop_count_one")]
-    pub loop_count: u32,
-    #[serde(default)]
-    pub loop_interval_s: f64,
-    #[serde(default = "default_failure_policy_stop")]
-    pub failure_policy: String,
-    #[serde(default)]
-    pub max_retries: u32,
-    #[serde(default)]
-    pub default_speed_mps: Option<f64>,
-    #[serde(default)]
-    pub default_radius_m: f64,
     #[serde(default)]
     pub reverse_leg: bool,
     #[serde(default)]
@@ -92,79 +79,11 @@ pub struct WaypointCheckpoint {
     #[serde(default)]
     pub home_yaw: Option<f64>,
     #[serde(default)]
-    pub completed_waypoints: u32,
-    #[serde(default)]
-    pub skipped_waypoints: u32,
-    #[serde(default)]
-    pub state: String,
-    #[serde(default)]
-    pub paused: bool,
-    #[serde(default)]
     pub resumable: bool,
-    #[serde(default = "default_disconnect_policy_continue")]
-    pub disconnect_policy: String,
-    #[serde(default)]
-    pub reason: String,
-    #[serde(default)]
-    pub updated_at: f64,
-}
-
-fn default_checkpoint_schema() -> String {
-    WAYPOINT_CHECKPOINT_SCHEMA_VERSION.to_owned()
-}
-fn default_loop_mode_once() -> String {
-    "once".to_owned()
-}
-fn default_loop_count_one() -> u32 {
-    1
-}
-fn default_failure_policy_stop() -> String {
-    "stop".to_owned()
-}
-fn default_disconnect_policy_continue() -> String {
-    "continue".to_owned()
 }
 
 pub fn waypoint_checkpoint_path(dir: &Path) -> PathBuf {
     dir.join(WAYPOINT_CHECKPOINT_FILENAME)
-}
-
-pub fn save_waypoint_checkpoint_atomic(
-    path: &Path,
-    checkpoint: &WaypointCheckpoint,
-) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create checkpoint dir: {e}"))?;
-    }
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let seq = CHECKPOINT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut tmp_os = path.as_os_str().to_os_string();
-    tmp_os.push(format!(".tmp.{}.{nanos}.{seq}", std::process::id()));
-    let tmp_path = PathBuf::from(tmp_os);
-
-    let payload = serde_json::to_vec_pretty(checkpoint)
-        .map_err(|e| format!("failed to serialize checkpoint: {e}"))?;
-    let mut file = File::create(&tmp_path)
-        .map_err(|e| format!("failed to create temp checkpoint: {e}"))?;
-    if let Err(e) = file
-        .write_all(&payload)
-        .and_then(|_| file.flush())
-        .and_then(|_| file.sync_all())
-    {
-        drop(file);
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("failed to write temp checkpoint: {e}"));
-    }
-    drop(file);
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("failed to publish checkpoint atomically: {e}"));
-    }
-    Ok(())
 }
 
 pub fn load_waypoint_checkpoint(path: &Path) -> Result<Option<WaypointCheckpoint>, String> {
@@ -584,56 +503,17 @@ impl WaypointMission {
 
     pub fn to_checkpoint(
         &self,
-        map_name: &str,
-        disconnect_policy: &str,
-        now_s: f64,
+        _map_name: &str,
+        _disconnect_policy: &str,
+        _now_s: f64,
     ) -> WaypointCheckpoint {
-        let items: Vec<WaypointCheckpointItem> = self
-            .waypoints
-            .iter()
-            .map(|w| WaypointCheckpointItem {
-                id: w.id.clone(),
-                label: w.label.clone(),
-                x: w.xyz[0],
-                y: w.xyz[1],
-                z: w.xyz[2],
-                yaw: w.yaw,
-                acceptance_radius_m: w.acceptance_radius_m,
-                max_speed_mps: w.max_speed_mps.unwrap_or(0.0),
-                dwell_s: w.dwell_s,
-                pass_through: w.pass_through,
-            })
-            .collect();
         WaypointCheckpoint {
-            schema_version: WAYPOINT_CHECKPOINT_SCHEMA_VERSION.to_owned(),
             task_id: self.task_id.clone(),
-            map_name: map_name.to_owned(),
-            waypoints: items,
-            current_index: self.current_index,
-            current_loop: self.current_loop,
-            loop_mode: loop_mode_name(self.loop_mode).to_owned(),
-            loop_count: self.loop_count,
-            loop_interval_s: self.loop_interval_s,
-            failure_policy: failure_policy_name(self.failure_policy).to_owned(),
-            max_retries: self.max_retries,
-            default_speed_mps: self.default_speed_mps,
-            default_radius_m: self.default_radius_m,
             reverse_leg: self.reverse_leg,
             returning_home: self.returning_home,
             home_xyz: self.home_xyz,
             home_yaw: self.home_yaw,
-            completed_waypoints: self.completed_waypoints,
-            skipped_waypoints: self.skipped_waypoints,
-            state: mission_state_name(self.state).to_owned(),
-            paused: self.state == enums::WaypointMissionState::PAUSED,
             resumable: self.is_active(),
-            disconnect_policy: if disconnect_policy.trim().is_empty() {
-                "continue".to_owned()
-            } else {
-                disconnect_policy.trim().to_ascii_lowercase()
-            },
-            reason: self.reason.clone(),
-            updated_at: now_s,
         }
     }
 
@@ -1255,14 +1135,6 @@ pub fn loop_mode_name(mode: i32) -> &'static str {
     }
 }
 
-pub fn failure_policy_name(policy: i32) -> &'static str {
-    match policy {
-        enums::WaypointFailurePolicy::SKIP => "skip",
-        enums::WaypointFailurePolicy::RETRY => "retry",
-        _ => "stop",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1570,12 +1442,16 @@ mod tests {
     }
 
     #[test]
-    fn waypoint_checkpoint_atomic_roundtrip_and_resume_index() {
+    fn waypoint_checkpoint_load_and_resume_index() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "lingtu_wp_cp_test_{}_{}",
+            "lingtu_wp_cp_test_{}_{nanos}",
             std::process::id(),
-            CHECKPOINT_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
+        fs::create_dir_all(&dir).unwrap();
         let cp_path = waypoint_checkpoint_path(&dir);
 
         let req = mk_req(
@@ -1592,24 +1468,20 @@ mod tests {
         m.state = enums::WaypointMissionState::EXECUTING;
         m.current_index = 1;
         m.current_loop = 2;
+        m.reverse_leg = true;
         m.pause("client_disconnect_pause").unwrap();
 
         let cp = m.to_checkpoint("warehouse_1", "pause", 1234.5);
-        save_waypoint_checkpoint_atomic(&cp_path, &cp).unwrap();
+        fs::write(&cp_path, serde_json::to_vec(&cp).unwrap()).unwrap();
 
         let loaded = load_waypoint_checkpoint(&cp_path)
             .unwrap()
             .expect("checkpoint should exist");
         assert_eq!(loaded.task_id, "m1");
-        assert_eq!(loaded.map_name, "warehouse_1");
-        assert_eq!(loaded.waypoints.len(), 3);
-        assert_eq!(loaded.current_index, 1);
-        assert_eq!(loaded.current_loop, 2);
-        assert_eq!(loaded.loop_mode, "ping_pong");
-        assert_eq!(loaded.loop_count, 0);
-        assert!(loaded.paused);
         assert!(loaded.resumable);
-        assert_eq!(loaded.disconnect_policy, "pause");
+        assert!(loaded.reverse_leg);
+        assert_eq!(loaded.home_xyz, [0.0, 0.0, 0.4]);
+        assert_eq!(loaded.home_yaw, Some(0.5));
 
         // Also verify START with target_index > 0 resumes directly at that waypoint index.
         let mut start_at_2 = mk_req(

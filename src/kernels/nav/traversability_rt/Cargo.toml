@@ -1,0 +1,36 @@
+[package]
+name = "lingtu_traversability_rt"
+version.workspace = true
+edition.workspace = true
+description = "Pure-Rust Zenoh 3D rolling traversability & exploration snapshot daemon (lingtu_traversability_dds)"
+license = "Apache-2.0"
+
+[lib]
+name = "lingtu_traversability_rt"
+path = "src/lib.rs"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "lingtu_traversability_dds"
+path = "src/bin/lingtu_traversability_dds.rs"
+
+[dependencies]
+lingtu_explore_core_rs = { path = "../../explore/explore_core" }
+lingtu_map_core_rs = { path = "../../maps/map_core" }
+lingtu_mls_core = { path = "../mls_core" }
+lingtu_nav_sensors = { path = "../nav_sensors" }
+lingtu_zenoh_bus = { path = "../../transport/zenoh_bus" }
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+lingtu_explore_rt = { path = "../../explore/explore_rt" }
+
+[lints.clippy]
+field_reassign_with_default = "allow"
+neg_cmp_op_on_partial_ord = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"

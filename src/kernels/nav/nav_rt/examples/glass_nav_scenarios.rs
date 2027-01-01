@@ -20,11 +20,11 @@ use lingtu_mls_core::{LtMlsPoint, LtMlsPose};
 use lingtu_nav_core::control::{linear_speed, LtNavTwist};
 use lingtu_nav_core::esdf_3d::LocalEsdf3d;
 use lingtu_nav_core::mppi_3d::{Mppi3dController, Mppi3dStepOutcome};
-use lingtu_nav_rt::depth_supplement::DepthIntrinsics;
 use lingtu_nav_rt::geofence::GeofenceStore;
-use lingtu_nav_rt::glass_barrier::GlassBarrierTracker;
 use lingtu_nav_rt::navd::{build_final_eval_input, normalize_angle, NavdConfig, ObstacleScene3D};
-use lingtu_nav_rt::traversability::RigidTransform;
+use lingtu_nav_sensors::depth_supplement::DepthIntrinsics;
+use lingtu_nav_sensors::glass_barrier::GlassBarrierTracker;
+use lingtu_nav_sensors::transform::RigidTransform;
 use lingtu_zenoh_bus::generated::{enums, messages as msg};
 
 use suite::{CamObsSpec, DepthGlassMode, Material, Panel, Scenario};

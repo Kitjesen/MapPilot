@@ -2,7 +2,7 @@
 //! Publishes `/tf`, `/slam/odometry` (`odom -> body`), and `/slam/registered_cloud`
 //! (ground plane + obstacle wall), then verifies receipt of:
 //! - `/nav/traversability` (`map` frame)
-//! - `/nav/exploration_snapshot` (validated through `lingtu_nav_rt::explore::parse_exploration_snapshot`!)
+//! - `/nav/exploration_snapshot` (validated through `lingtu_explore_rt::explore::parse_exploration_snapshot`!)
 //! - `/nav/exploration_execution_snapshot`
 //! - Atomic `--status-file` JSON (`runtime == "rust"`, `raycast_threads == 1`).
 
@@ -11,7 +11,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use lingtu_nav_rt::explore::{parse_exploration_snapshot, InputGateConfig};
+use lingtu_explore_rt::explore::{parse_exploration_snapshot, InputGateConfig};
 use lingtu_zenoh_bus::generated::{messages as msg, topics};
 use lingtu_zenoh_bus::BusSession;
 use serde_json::Value;

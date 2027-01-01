@@ -11,7 +11,6 @@ mod fast_grid;
 mod ground_query;
 mod nodes;
 pub mod offline;
-pub mod online;
 mod pcd;
 pub mod planner;
 mod query;
@@ -25,9 +24,7 @@ mod tests;
 
 pub use cache::CacheMeta;
 pub use ground_query::{GroundQueryFailure, LtMlsGroundConfig};
-pub use pcd::{
-    load_pcd_voxels_from_bytes, load_pcd_voxels_from_path, MetricBounds, PcdError, PcdVoxelMap,
-};
+pub use pcd::{MetricBounds, PcdError, PcdVoxelMap};
 pub use query::{QueryError, QueryStage};
 pub use route_check::{LtMlsMetricRegion, LtMlsPoint, LtMlsPose};
 pub use state::PlannerState;
@@ -43,38 +40,9 @@ pub const LT_MLS_QUERY_EDGE_SEARCH: u32 = 4;
 pub const LT_MLS_QUERY_BUDGET: u32 = 6;
 pub const LT_MLS_QUERY_CANCELLED: u32 = 7;
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct LtMlsCell {
-    pub x: i32,
-    pub y: i32,
-    pub z: i32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct LtMlsConfig {
-    pub clearance_cells: i32,
-    pub closing_passes: u32,
-    pub closing_radius_cells: f32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct LtMlsGraphConfig {
-    pub node_spacing_cells: i32,
-    pub max_link_cells: i32,
-    pub wall_clearance_cells: i32,
-    pub wall_buffer_cells: i32,
-    pub wall_buffer_weight: f32,
-    pub step_penalty_weight: f32,
-    pub max_slope: f32,
-    pub max_step_cells: i32,
-    pub horizontal_hop_cells: i32,
-}
-
 /// An occupied or standable voxel expressed in integer map coordinates.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct SurfaceCell {
     pub x: i32,
     pub y: i32,
@@ -84,6 +52,14 @@ pub struct SurfaceCell {
 impl SurfaceCell {
     pub const fn new(x: i32, y: i32, z: i32) -> Self {
         Self { x, y, z }
+    }
+
+    #[inline(always)]
+    pub(crate) fn dist_sq(self, other: Self) -> i64 {
+        let dx = i64::from(self.x) - i64::from(other.x);
+        let dy = i64::from(self.y) - i64::from(other.y);
+        let dz = i64::from(self.z) - i64::from(other.z);
+        dx * dx + dy * dy + dz * dz
     }
 }
 
@@ -96,6 +72,17 @@ pub struct SurfaceConfig {
     pub closing_passes: u32,
     /// Exact closing radius in map cells. Zero uses `closing_passes`.
     pub closing_radius_cells: f32,
+}
+
+impl SurfaceConfig {
+    #[inline]
+    pub(crate) fn effective_closing_passes(self) -> usize {
+        if self.closing_radius_cells > 0.0 {
+            self.closing_radius_cells.ceil() as usize
+        } else {
+            self.closing_passes as usize
+        }
+    }
 }
 
 impl Default for SurfaceConfig {
@@ -138,6 +125,18 @@ pub struct GraphConfig {
     pub max_step_cells: i32,
     /// Maximum horizontal hop used to represent a slope-limited connection.
     pub horizontal_hop_cells: i32,
+}
+
+impl GraphConfig {
+    #[inline]
+    pub(crate) fn effective_max_step(self) -> i32 {
+        let link = self.max_link_cells.max(1);
+        if self.max_step_cells > 0 {
+            link.min(self.max_step_cells)
+        } else {
+            link
+        }
+    }
 }
 
 impl Default for GraphConfig {
@@ -195,68 +194,4 @@ impl SurfaceGraph {
 pub struct PlannerArtifact {
     pub surface: SurfaceMap,
     pub graph: SurfaceGraph,
-}
-
-/// Inclusive integer-cell bounds for an offline or mapd region update.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct RegionBounds {
-    pub min_x: i32,
-    pub max_x: i32,
-    pub min_y: i32,
-    pub max_y: i32,
-    pub min_z: i32,
-    pub max_z: i32,
-}
-
-impl RegionBounds {
-    pub const fn new(
-        min_x: i32,
-        max_x: i32,
-        min_y: i32,
-        max_y: i32,
-        min_z: i32,
-        max_z: i32,
-    ) -> Self {
-        Self {
-            min_x,
-            max_x,
-            min_y,
-            max_y,
-            min_z,
-            max_z,
-        }
-    }
-
-    pub(crate) fn contains(self, cell: SurfaceCell) -> bool {
-        cell.x >= self.min_x
-            && cell.x <= self.max_x
-            && cell.y >= self.min_y
-            && cell.y <= self.max_y
-            && cell.z >= self.min_z
-            && cell.z <= self.max_z
-    }
-}
-
-/// Evidence returned by a region update.
-///
-/// Surface extraction and graph repair are bounded to the changed region plus
-/// the configured halo. `graph_rebuilt_globally` is true only when the local
-/// graph cannot be repaired while preserving a valid route graph.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct RegionUpdateReport {
-    pub expanded_region: RegionBounds,
-    pub replaced_occupied: usize,
-    pub replaced_known_free: usize,
-    pub surface_cells_rebuilt: usize,
-    pub affected_nodes: usize,
-    pub affected_edges: usize,
-    pub preserved_nodes: usize,
-    pub preserved_edges: usize,
-    pub reused_nodes: usize,
-    pub new_nodes: usize,
-    pub removed_nodes: usize,
-    pub reused_edges: usize,
-    pub rebuilt_edges: usize,
-    pub route_replan_required: bool,
-    pub graph_rebuilt_globally: bool,
 }

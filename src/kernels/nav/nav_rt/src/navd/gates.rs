@@ -44,9 +44,7 @@ impl StopEvidence {
         self.driver_connected = ds.connected;
         self.driver_motors_enabled = ds.motors_enabled;
         if !ds.connected {
-            self.driver_zero_output = false;
-            self.driver_ready = false;
-            self.driver_lease_valid = false;
+            (self.driver_zero_output, self.driver_ready, self.driver_lease_valid) = (false, false, false);
             return;
         }
         self.driver_sample_count = self.driver_sample_count.saturating_add(1);
@@ -59,9 +57,7 @@ impl StopEvidence {
         } else if ds.zero_output
             && self.zero_cmd_published
             && self.driver_sample_count > self.zero_cmd_driver_count
-            && self
-                .last_nonzero_driver_seq
-                .is_none_or(|nz| ds.accepted_sequence > nz)
+            && self.last_nonzero_driver_seq.is_none_or(|nz| ds.accepted_sequence > nz)
         {
             self.last_nonzero_driver_seq = None;
         }
@@ -86,7 +82,6 @@ impl StopEvidence {
         }
     }
 
-    /// Record measured 3D linear and angular body velocity for physical-settling proof.
     pub fn on_odometry_twist(&mut self, linear: [f64; 3], angular: [f64; 3], mono_s: f64) {
         if !linear.iter().all(|v| v.is_finite()) || !angular.iter().all(|v| v.is_finite()) {
             self.quiet_since_s = None;
@@ -94,19 +89,16 @@ impl StopEvidence {
         }
         let prev_odom_at = self.odom_seen.then_some(self.odom_at_s);
         let lin = (linear[0] * linear[0] + linear[1] * linear[1] + linear[2] * linear[2]).sqrt();
-        let ang =
-            (angular[0] * angular[0] + angular[1] * angular[1] + angular[2] * angular[2]).sqrt();
+        let ang = (angular[0] * angular[0] + angular[1] * angular[1] + angular[2] * angular[2]).sqrt();
         self.odom_seen = true;
         self.odom_at_s = mono_s;
         self.measured_linear_mps = lin;
         self.measured_angular_rad_s = ang;
         if lin < SETTLED_LINEAR_SPEED_MPS && ang < SETTLED_ANGULAR_SPEED_RAD_S {
-            let continuous = prev_odom_at
-                .is_some_and(|prev| (0.0..=SETTLED_ODOM_MAX_GAP_S).contains(&(mono_s - prev)));
-            if !continuous {
-                self.quiet_since_s = Some(mono_s);
-            } else {
+            if prev_odom_at.is_some_and(|prev| (0.0..=SETTLED_ODOM_MAX_GAP_S).contains(&(mono_s - prev))) {
                 self.quiet_since_s.get_or_insert(mono_s);
+            } else {
+                self.quiet_since_s = Some(mono_s);
             }
         } else {
             self.quiet_since_s = None;
@@ -117,10 +109,6 @@ impl StopEvidence {
         self.driver_seen && (mono_s - self.driver_state_at_s) <= max_age_s.max(0.05)
     }
 
-    /// Level-2 physical-settling proof: requires Level-1 command-zero confirmation,
-    /// released driver walking lease, plus fresh measured body speed below thresholds
-    /// for `SETTLED_HOLD_DURATION_S`.
-    /// Returns `(physical_settled, reason, settled_duration_s)`.
     pub fn physical_settled(
         &self,
         zero_output: bool,
@@ -131,31 +119,15 @@ impl StopEvidence {
     ) -> (bool, &'static str, f64) {
         let (_, stop_reason, cmd_zero_confirmed) =
             self.evaluate(zero_output, publish_cmd_vel, mono_s, driver_max_age_s);
-        if !cmd_zero_confirmed {
-            return (false, stop_reason, 0.0);
-        }
-        if self.driver_lease_valid {
-            return (false, "driver_lease_active", 0.0);
-        }
-        if !self.odom_seen {
-            return (false, "odometry_missing", 0.0);
-        }
-        if (mono_s - self.odom_at_s) > odom_max_age_s.max(0.1) {
-            return (false, "odometry_stale", 0.0);
-        }
-        let Some(since) = self.quiet_since_s else {
-            return (false, "body_still_moving", 0.0);
-        };
-        // Measure quiet hold span from actual observed odometry timestamps, not wall clock,
-        // so a single quiet sample followed by an odometry drop cannot satisfy the hold window.
+        if !cmd_zero_confirmed { return (false, stop_reason, 0.0); }
+        if self.driver_lease_valid { return (false, "driver_lease_active", 0.0); }
+        if !self.odom_seen { return (false, "odometry_missing", 0.0); }
+        if (mono_s - self.odom_at_s) > odom_max_age_s.max(0.1) { return (false, "odometry_stale", 0.0); }
+        let Some(since) = self.quiet_since_s else { return (false, "body_still_moving", 0.0); };
         let dur = (self.odom_at_s - since).max(0.0);
-        if dur < SETTLED_HOLD_DURATION_S {
-            return (false, "settling_hold_pending", dur);
-        }
-        (true, "physical_settled", dur)
+        if dur < SETTLED_HOLD_DURATION_S { (false, "settling_hold_pending", dur) } else { (true, "physical_settled", dur) }
     }
 
-    /// Returns `(state, reason, confirmed_driver_zero)`.
     pub fn evaluate(
         &self,
         zero_output: bool,
@@ -163,36 +135,18 @@ impl StopEvidence {
         mono_s: f64,
         max_age_s: f64,
     ) -> (&'static str, &'static str, bool) {
-        if !zero_output {
-            return ("NOT_REQUESTED", "nonzero_output_published", false);
-        }
-        if !self.driver_seen {
-            return ("PENDING", "driver_control_missing", false);
-        }
-        if !self.driver_fresh(mono_s, max_age_s) {
-            return ("UNCONFIRMED", "driver_control_stale", false);
-        }
-        if !self.driver_connected {
-            return ("UNCONFIRMED", "driver_disconnected", false);
-        }
-        if !self.driver_zero_output {
-            return ("PENDING", "driver_nonzero_output", false);
-        }
+        if !zero_output { return ("NOT_REQUESTED", "nonzero_output_published", false); }
+        if !self.driver_seen { return ("PENDING", "driver_control_missing", false); }
+        if !self.driver_fresh(mono_s, max_age_s) { return ("UNCONFIRMED", "driver_control_stale", false); }
+        if !self.driver_connected { return ("UNCONFIRMED", "driver_disconnected", false); }
+        if !self.driver_zero_output { return ("PENDING", "driver_nonzero_output", false); }
         if publish_cmd_vel {
-            if !self.zero_cmd_published {
-                return ("PENDING", "awaiting_zero_output_publish", false);
-            }
-            if let Some(nz_seq) = self.last_nonzero_driver_seq {
-                if self.driver_accepted_seq <= nz_seq {
-                    return ("PENDING", "awaiting_driver_sequence_advance", false);
-                }
+            if !self.zero_cmd_published { return ("PENDING", "awaiting_zero_output_publish", false); }
+            if self.last_nonzero_driver_seq.is_some_and(|nz| self.driver_accepted_seq <= nz) {
+                return ("PENDING", "awaiting_driver_sequence_advance", false);
             }
         }
-        // A no-motion run does not publish a command, but still needs a driver
-        // sample after this STOP before its request can be confirmed.
-        if (publish_cmd_vel || !self.request_id.is_empty())
-            && self.driver_sample_count <= self.zero_cmd_driver_count
-        {
+        if (publish_cmd_vel || !self.request_id.is_empty()) && self.driver_sample_count <= self.zero_cmd_driver_count {
             return ("PENDING", "awaiting_driver_zero_confirmation", false);
         }
         ("CONFIRMED", "stop_confirmed", true)
@@ -209,64 +163,38 @@ pub struct RequestIdCache<T> {
 
 impl<T> RequestIdCache<T> {
     pub fn new(max_entries: usize, ttl_s: f64) -> Self {
-        Self {
-            max_entries: max_entries.max(1),
-            ttl_s: ttl_s.max(1.0),
-            order: VecDeque::with_capacity(max_entries.max(1)),
-            entries: HashMap::with_capacity(max_entries.max(1)),
-        }
+        let cap = max_entries.max(1);
+        Self { max_entries: cap, ttl_s: ttl_s.max(1.0), order: VecDeque::with_capacity(cap), entries: HashMap::with_capacity(cap) }
     }
 
     fn prune(&mut self, mono_s: f64) {
-        while let Some(front) = self.order.front() {
-            let expired = self
-                .entries
-                .get(front)
-                .is_none_or(|(ts, _)| mono_s - *ts > self.ttl_s);
-            if expired {
-                if let Some(k) = self.order.pop_front() {
-                    self.entries.remove(&k);
-                }
-            } else {
-                break;
-            }
+        while self.order.front().is_some_and(|f| self.entries.get(f).is_none_or(|(ts, _)| mono_s - *ts > self.ttl_s)) {
+            if let Some(k) = self.order.pop_front() { self.entries.remove(&k); }
         }
     }
 
     pub fn get(&mut self, request_id: &str, mono_s: f64) -> Option<&T> {
-        if request_id.is_empty() {
-            return None;
-        }
+        if request_id.is_empty() { return None; }
         self.prune(mono_s);
-        self.entries
-            .get(request_id)
-            .filter(|(ts, _)| mono_s - *ts <= self.ttl_s)
-            .map(|(_, v)| v)
+        self.entries.get(request_id).filter(|(ts, _)| mono_s - *ts <= self.ttl_s).map(|(_, v)| v)
     }
 
     pub fn insert(&mut self, request_id: String, value: T, mono_s: f64) {
-        if request_id.is_empty() {
-            return;
-        }
+        if request_id.is_empty() { return; }
         self.prune(mono_s);
         if let Some(entry) = self.entries.get_mut(&request_id) {
             *entry = (mono_s, value);
             return;
         }
         while self.entries.len() >= self.max_entries {
-            if let Some(old) = self.order.pop_front() {
-                self.entries.remove(&old);
-            } else {
-                break;
-            }
+            let Some(old) = self.order.pop_front() else { break };
+            self.entries.remove(&old);
         }
         self.order.push_back(request_id.clone());
         self.entries.insert(request_id, (mono_s, value));
     }
 }
 
-/// Tracks `/slam/localization_health` state and gates autonomy/readiness on
-/// fresh `map -> odom` TF and localization health.
 #[derive(Clone, Debug, Default)]
 pub struct LocalizationGate {
     pub seen: bool,
@@ -293,58 +221,23 @@ impl LocalizationGate {
         self.expected_map_id = (!trimmed.is_empty()).then(|| trimmed.to_owned());
     }
 
-    /// Parse one `/slam/localization_health` JSON payload.
-    /// Returns `true` when `source_epoch` or `map_frame_jump_sequence` jumps.
+    /// Parse one `/slam/localization_health` JSON payload. Returns `true` on epoch/jump bump.
     pub fn on_health_json(&mut self, raw: &str, mono_s: f64) -> bool {
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
-            return false;
-        };
-        let state = val
-            .get("state")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_ascii_uppercase();
-        let reason = val
-            .get("reason")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_owned();
-        let mode = val
-            .get("mode")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty());
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else { return false };
+        let str_field = |k: &str| val.get(k).and_then(|v| v.as_str()).map(str::trim);
+        let state = str_field("state").unwrap_or("").to_ascii_uppercase();
+        let reason = str_field("reason").unwrap_or("").to_owned();
+        let mode = str_field("mode").filter(|s| !s.is_empty()).map(str::to_ascii_lowercase);
         let map_loaded = val.get("map_loaded").and_then(|v| v.as_bool());
-        let map_id = val
-            .get("map_id")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let epoch = val
-            .get("source_epoch")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(self.source_epoch);
-        let jump_seq = val
-            .get("map_frame_jump_sequence")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(self.jump_seq);
+        let map_id = str_field("map_id").filter(|s| !s.is_empty()).map(str::to_owned);
+        let epoch = val.get("source_epoch").and_then(|v| v.as_u64()).unwrap_or(self.source_epoch);
+        let jump_seq = val.get("map_frame_jump_sequence").and_then(|v| v.as_u64()).unwrap_or(self.jump_seq);
         let track = val.get("track_against_map");
-        let map_track_present = track.is_some();
-        let map_track_age_s = track
-            .and_then(|t| t.get("last_success_age_s"))
-            .and_then(|v| v.as_f64())
-            .filter(|v| v.is_finite() && *v >= 0.0);
-        let map_track_stale_after_s = track
-            .and_then(|t| t.get("stale_after_s"))
-            .and_then(|v| v.as_f64())
-            .filter(|v| v.is_finite() && *v > 0.0);
+        let map_track_age_s = track.and_then(|t| t.get("last_success_age_s")).and_then(|v| v.as_f64()).filter(|v| v.is_finite() && *v >= 0.0);
+        let map_track_stale_after_s = track.and_then(|t| t.get("stale_after_s")).and_then(|v| v.as_f64()).filter(|v| v.is_finite() && *v > 0.0);
 
         let jumped = self.received_at_s > 0.0
-            && ((epoch != 0 && self.source_epoch != 0 && epoch != self.source_epoch)
-                || jump_seq > self.jump_seq);
+            && ((epoch != 0 && self.source_epoch != 0 && epoch != self.source_epoch) || jump_seq > self.jump_seq);
         if state == "TRACKING" {
             self.last_tracking_at_s = Some(mono_s);
         } else if jumped || matches!(state.as_str(), "LOCALIZING" | "LOST" | "FAILED") {
@@ -359,7 +252,7 @@ impl LocalizationGate {
         self.received_at_s = mono_s;
         self.source_epoch = epoch;
         self.jump_seq = jump_seq;
-        self.map_track_present = map_track_present;
+        self.map_track_present = track.is_some();
         self.map_track_age_s = map_track_age_s;
         self.map_track_stale_after_s = map_track_stale_after_s;
         jumped
@@ -372,64 +265,40 @@ impl LocalizationGate {
         }
     }
 
-    /// Clear cached health sample on mode switch while remembering if a health
-    /// producer has been seen on the bus.
     pub fn on_mode_switch(&mut self) {
-        self.state.clear();
-        self.reason.clear();
-        self.mode = None;
-        self.map_loaded = None;
-        self.map_id = None;
-        self.received_at_s = 0.0;
-        self.quality = None;
-        self.quality_at_s = 0.0;
-        self.map_track_present = false;
-        self.map_track_age_s = None;
-        self.map_track_stale_after_s = None;
-        self.last_tracking_at_s = None;
+        *self = Self {
+            seen: self.seen,
+            expected_map_id: self.expected_map_id.clone(),
+            source_epoch: self.source_epoch,
+            jump_seq: self.jump_seq,
+            ..Self::default()
+        };
     }
 
     pub fn health_fresh(&self, mono_s: f64, max_age_s: f64) -> bool {
         self.seen && self.received_at_s > 0.0 && (mono_s - self.received_at_s) <= max_age_s.max(0.1)
     }
 
-    /// Static-map live clearing requires confirmed TRACKING when SLAM health is present;
-    /// DEGRADED drift windows must never erase real map obstacles.
-    pub fn allow_static_map_mutation(&self) -> bool {
-        !self.seen || self.state == "TRACKING"
-    }
+    pub fn allow_static_map_mutation(&self) -> bool { !self.seen || self.state == "TRACKING" }
 
-    /// Derive conservative horizontal pose uncertainty (m) strictly while SLAM is actively
-    /// `DEGRADED`, IMU-bridging, or severely degenerate (`quality < 0.35`). Normal outdoor
-    /// `TRACKING` / `MAPPING` (`quality >= 0.35`) returns `0.0` (matching DimOS / TGS-Planner).
     pub fn pose_uncertainty_m(&self, mono_s: f64) -> f64 {
-        if !self.seen {
-            return 0.0;
-        }
+        if !self.seen { return 0.0; }
         if self.state == "DEGRADED" {
             let age = self.map_track_age_s.unwrap_or(0.0).clamp(0.0, 35.0);
             return (0.05 + 0.004 * age).clamp(0.05, 0.20);
         }
-        let mut u: f64 = if self.reason == "tracking_imu_bridge" {
-            0.08
-        } else {
-            0.0
-        };
-        if let Some(q) = self.quality {
-            if q.is_finite() && (mono_s - self.quality_at_s) <= 3.0 && q < 0.35 {
-                let q_pen = ((0.35 - q as f64) * 0.35).clamp(0.0, 0.12);
-                u = u.max(q_pen);
-            }
+        let mut u: f64 = if self.reason == "tracking_imu_bridge" { 0.08 } else { 0.0 };
+        if let Some(q) = self.quality.filter(|q| q.is_finite() && (mono_s - self.quality_at_s) <= 3.0 && *q < 0.35) {
+            u = u.max(((0.35 - q as f64) * 0.35).clamp(0.0, 0.12));
         }
         u.clamp(0.0, 0.20)
     }
 
-    /// Evaluate the input gate. Returns `(ready, reason, require_localization_health)`.
     #[allow(clippy::too_many_arguments)]
     pub fn evaluate(
         &self,
         control_mode: i32,
-        check_obstacle: bool,
+        _check_obstacle: bool,
         has_static_map: bool,
         map_tf_required: bool,
         map_tf_present: bool,
@@ -443,82 +312,46 @@ impl LocalizationGate {
         if control_mode == enums::NavigationControlMode::TELEOP {
             return (true, "ready", false);
         }
-        let _ = check_obstacle;
         let require_health = explicit_require_health.unwrap_or(self.seen || has_health_pub);
         if map_tf_required {
-            if !map_tf_present {
-                return (false, "tf_missing", require_health);
-            }
-            if !map_tf_fresh {
-                return (false, "tf_stale", require_health);
-            }
+            if !map_tf_present { return (false, "tf_missing", require_health); }
+            if !map_tf_fresh { return (false, "tf_stale", require_health); }
         }
         if !odom_fresh {
             return (false, "waiting_for_odometry", require_health);
         }
         if require_health {
-            if !self.seen || self.received_at_s <= 0.0 {
-                return (false, "localization_health_missing", true);
-            }
-            if !self.health_fresh(mono_s, health_max_age_s) {
-                return (false, "localization_health_stale", true);
-            }
-            if has_static_map
-                && (self.mode.as_deref().is_some_and(|m| m != "localization")
-                    || self.map_loaded == Some(false))
-            {
+            if !self.seen || self.received_at_s <= 0.0 { return (false, "localization_health_missing", true); }
+            if !self.health_fresh(mono_s, health_max_age_s) { return (false, "localization_health_stale", true); }
+            if has_static_map && (self.mode.as_deref().is_some_and(|m| m != "localization") || self.map_loaded == Some(false)) {
                 return (false, "localization_not_tracking", true);
             }
             if let (Some(expected), Some(actual)) = (
                 self.expected_map_id.as_deref().filter(|s| !s.is_empty()),
                 self.map_id.as_deref().filter(|s| !s.is_empty()),
             ) {
-                if expected != actual {
-                    return (false, "map_id_mismatch", true);
-                }
+                if expected != actual { return (false, "map_id_mismatch", true); }
             }
+            let hard_stale_s = self.map_track_stale_after_s.map_or(30.0, |s| (s * 2.0).min(60.0));
             match self.state.as_str() {
                 "TRACKING" => {}
                 "MAPPING" if !has_static_map => {}
                 "DEGRADED" if self.reason == "map_tracking_initial_alignment_failed" => {
                     return (false, "localization_not_tracking", true);
                 }
-                // Periodic static-map ICP lag after initial alignment stays operable while
-                // LIO odometry and map->odom TF are healthy, up to a hard drift ceiling.
-                "DEGRADED"
-                    if matches!(
-                        self.reason.as_str(),
-                        "map_tracking_stale" | "map_tracking_repeated_failures"
-                    ) =>
-                {
-                    let hard_stale_s = self
-                        .map_track_stale_after_s
-                        .map_or(30.0, |s| (s * 2.0).min(60.0));
+                "DEGRADED" if matches!(self.reason.as_str(), "map_tracking_stale" | "map_tracking_repeated_failures") => {
                     let effective_age_s = if self.map_track_present {
-                        // Missing/negative last_success_age_s inside track_against_map fails closed.
                         self.map_track_age_s
                     } else {
-                        // Legacy payloads without track_against_map still require prior TRACKING
-                        // within the hard drift ceiling.
-                        self.last_tracking_at_s
-                            .map(|t| (mono_s - t).max(0.0))
+                        self.last_tracking_at_s.map(|t| (mono_s - t).max(0.0))
                     };
                     if effective_age_s.is_none_or(|age| age > hard_stale_s) {
                         return (false, "localization_unhealthy", true);
                     }
                 }
-                // Once in TRACKING, tolerate transient DEGRADED (e.g. brief LIO scan rejection)
-                // without slamming an emergency stop mid-stride; fail closed once the grace
-                // window expires or if never tracked.
                 "DEGRADED" => {
-                    let hard_stale_s = self
-                        .map_track_stale_after_s
-                        .map_or(30.0, |s| (s * 2.0).min(60.0));
-                    let map_track_ok = !self.map_track_present
-                        || self.map_track_age_s.is_some_and(|age| age <= hard_stale_s);
-                    let tracking_recent = self
-                        .last_tracking_at_s
-                        .is_some_and(|t| (mono_s - t).max(0.0) <= TRANSIENT_DEGRADED_GRACE_S);
+                    let map_track_ok = !self.map_track_present || self.map_track_age_s.is_some_and(|age| age <= hard_stale_s);
+                    let tracking_recent = self.last_tracking_at_s.is_some_and(|t| (mono_s - t).max(0.0) <= TRANSIENT_DEGRADED_GRACE_S);
                     if !tracking_recent || !map_track_ok {
                         return (false, "localization_unhealthy", true);
                     }

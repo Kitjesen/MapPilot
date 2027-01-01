@@ -8,8 +8,8 @@ use std::env;
 use std::fs;
 use std::time::Instant;
 
-use lingtu_nav_rt::glass_barrier::{GlassBarrierTracker, DEFAULT_SPEC_INTENSITY_MIN};
-use lingtu_nav_rt::traversability::RigidTransform;
+use lingtu_nav_sensors::glass_barrier::{GlassBarrierTracker, DEFAULT_SPEC_INTENSITY_MIN};
+use lingtu_nav_sensors::transform::RigidTransform;
 use serde_json::{json, Value};
 
 fn main() -> Result<(), String> {

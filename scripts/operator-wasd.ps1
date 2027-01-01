@@ -60,7 +60,7 @@ if ($Binary) {
     }
 } elseif ($Build -or (-not (Test-Path -LiteralPath $releaseBin -PathType Leaf) -and -not (Test-Path -LiteralPath $debugBin -PathType Leaf))) {
     Write-Host 'Building lingtu_operator_keyboard (release)...'
-    & cargo build --manifest-path (Join-Path $repositoryPath 'Cargo.toml') --release -p lingtu_nav_rt --bin lingtu_operator_keyboard
+    & cargo build --manifest-path (Join-Path $repositoryPath 'Cargo.toml') --release -p lingtu_operator_keyboard --bin lingtu_operator_keyboard
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $releaseBin -PathType Leaf)) {
         throw 'Failed to build lingtu_operator_keyboard.exe'
     }

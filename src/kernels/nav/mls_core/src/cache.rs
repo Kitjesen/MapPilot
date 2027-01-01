@@ -7,7 +7,7 @@
 
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock};
 
@@ -73,103 +73,214 @@ fn direct_node_cell(nodes: &[Node], id: u32) -> Option<SurfaceCell> {
 }
 
 #[inline]
-fn edge_corridor_encoding(
+fn corridor_stored<'a>(
     nodes: &[Node],
     edge: &Edge,
-    corridor: &[SurfaceCell],
-) -> Option<(bool, usize)> {
+    graph: &'a SurfaceGraph,
+) -> Option<(bool, &'a [SurfaceCell])> {
+    let corridor = graph.edge_corridor(edge);
     let implicit = corridor.len() >= 2
         && direct_node_cell(nodes, edge.a) == Some(corridor[0])
         && direct_node_cell(nodes, edge.b) == Some(corridor[corridor.len() - 1]);
-    let stored_len = if implicit {
-        corridor.len() - 2
-    } else {
-        corridor.len()
+    let stored = if implicit { &corridor[1..corridor.len() - 1] } else { corridor };
+    (stored.len() <= EDGE_CORRIDOR_LEN_MASK as usize).then_some((implicit, stored))
+}
+
+trait LePod: Sized {
+    const SIZE: usize;
+    fn encode(&self, dst: &mut [u8]);
+    fn decode(src: &[u8]) -> Self;
+}
+
+macro_rules! impl_le_num {
+    ($($ty:ty),+ $(,)?) => {$(
+        impl LePod for $ty {
+            const SIZE: usize = std::mem::size_of::<Self>();
+            #[inline(always)]
+            fn encode(&self, dst: &mut [u8]) { dst[..Self::SIZE].copy_from_slice(&self.to_le_bytes()); }
+            #[inline(always)]
+            fn decode(src: &[u8]) -> Self { Self::from_le_bytes(src[..Self::SIZE].try_into().unwrap()) }
+        }
+    )+};
+}
+impl_le_num!(u8, i32, u32, i64, u64, f32, f64);
+
+macro_rules! impl_le_struct {
+    ($ty:ty, $size:expr, { $($field:ident),+ $(,)? }) => {
+        impl LePod for $ty {
+            const SIZE: usize = $size;
+            #[inline(always)]
+            fn encode(&self, dst: &mut [u8]) {
+                let mut o = 0;
+                $({
+                    let s = le_size(&self.$field);
+                    self.$field.encode(&mut dst[o..o + s]);
+                    o += s;
+                })+
+                debug_assert_eq!(o, Self::SIZE);
+            }
+            #[inline(always)]
+            fn decode(src: &[u8]) -> Self {
+                let mut o = 0;
+                let out = Self { $($field: dec_next(src, &mut o)),+ };
+                debug_assert_eq!(o, Self::SIZE);
+                out
+            }
+        }
     };
-    (stored_len <= EDGE_CORRIDOR_LEN_MASK as usize).then_some((implicit, stored_len))
 }
 
-fn write_u8(w: &mut impl Write, v: u8) -> std::io::Result<()> {
-    w.write_all(&[v])
+#[inline(always)]
+const fn le_size<T: LePod>(_: &T) -> usize { T::SIZE }
+
+#[inline(always)]
+fn dec_next<T: LePod>(src: &[u8], off: &mut usize) -> T {
+    let v = T::decode(&src[*off..*off + T::SIZE]);
+    *off += T::SIZE;
+    v
 }
 
-fn write_i32(w: &mut impl Write, v: i32) -> std::io::Result<()> {
-    w.write_all(&v.to_le_bytes())
+impl_le_struct!(SurfaceCell, 12, { x, y, z });
+impl_le_struct!(Node, 16, { id, cell });
+impl_le_struct!(LtMlsPoint, 24, { x, y, z });
+impl_le_struct!(MetricBounds, 48, { min, max });
+impl_le_struct!(SurfaceConfig, 12, { clearance_cells, closing_passes, closing_radius_cells });
+impl_le_struct!(GraphConfig, 36, {
+    node_spacing_cells, max_link_cells, wall_clearance_cells, wall_buffer_cells,
+    wall_buffer_weight, step_penalty_weight, max_slope, max_step_cells, horizontal_hop_cells,
+});
+
+impl<T: LePod + Copy, const N: usize> LePod for [T; N] {
+    const SIZE: usize = T::SIZE * N;
+    #[inline(always)]
+    fn encode(&self, dst: &mut [u8]) {
+        for (i, item) in self.iter().enumerate() {
+            item.encode(&mut dst[i * T::SIZE..(i + 1) * T::SIZE]);
+        }
+    }
+    #[inline(always)]
+    fn decode(src: &[u8]) -> Self {
+        std::array::from_fn(|i| T::decode(&src[i * T::SIZE..(i + 1) * T::SIZE]))
+    }
 }
 
-fn write_u32(w: &mut impl Write, v: u32) -> std::io::Result<()> {
-    w.write_all(&v.to_le_bytes())
+macro_rules! le_pod_struct {
+    ($(#[$meta:meta])* struct $name:ident ($size:expr) { $($field:ident : $ty:ty),+ $(,)? }) => {
+        $(#[$meta])*
+        struct $name { $($field: $ty),+ }
+        impl_le_struct!($name, $size, { $($field),+ });
+    };
 }
 
-fn write_i64(w: &mut impl Write, v: i64) -> std::io::Result<()> {
-    w.write_all(&v.to_le_bytes())
+le_pod_struct! { #[derive(Clone, Copy)] struct RawEdgeV7(16) { a: u32, b: u32, cost: f32, flags_and_len: u32 } }
+le_pod_struct! {
+    #[derive(Clone, Copy, PartialEq)]
+    struct HeaderTail(42) {
+        source_file_size: u64, source_mtime_ns: i64, traj_present_tag: u8,
+        traj_file_size: u64, traj_mtime_ns: i64, traj_prior_enabled: u8,
+        voxel_resolution_override_m: f64,
+    }
+}
+le_pod_struct! {
+    #[derive(Clone, Copy)]
+    struct PayloadScalars(135) {
+        has_resolution: u8, resolution: f64, has_bounds: u8, bounds: MetricBounds,
+        surface_config: SurfaceConfig, graph_config: GraphConfig, revision: u64, reserved: u8,
+        metric_step_limit_m: f32, metric_clearance_m: f32, metric_wall_clearance_cells: f32,
+        support_height_hint_m: f64,
+    }
 }
 
-fn write_u64(w: &mut impl Write, v: u64) -> std::io::Result<()> {
-    w.write_all(&v.to_le_bytes())
+const MAX_POD: usize = 144;
+
+#[inline(always)]
+fn write_pod<T: LePod>(w: &mut impl Write, v: &T) -> std::io::Result<()> {
+    let mut buf = [0u8; MAX_POD];
+    v.encode(&mut buf[..T::SIZE]);
+    w.write_all(&buf[..T::SIZE])
 }
 
-fn write_f32(w: &mut impl Write, v: f32) -> std::io::Result<()> {
-    w.write_all(&v.to_le_bytes())
+fn write_pod_slice<T: LePod>(w: &mut impl Write, vals: &[T]) -> std::io::Result<()> {
+    write_pod(w, &(vals.len() as u64))?;
+    for v in vals {
+        write_pod(w, v)?;
+    }
+    Ok(())
 }
 
-fn write_f64(w: &mut impl Write, v: f64) -> std::io::Result<()> {
-    w.write_all(&v.to_le_bytes())
+fn read_pod<T: LePod>(r: &mut impl Read) -> Result<T, CacheError> {
+    let mut buf = [0u8; MAX_POD];
+    r.read_exact(&mut buf[..T::SIZE])?;
+    Ok(T::decode(&buf[..T::SIZE]))
 }
 
 fn write_str(w: &mut impl Write, s: &str) -> Result<(), CacheError> {
-    let len = u32::try_from(s.len()).map_err(|_| CacheError::Corrupt)?;
-    write_u32(w, len)?;
-    w.write_all(s.as_bytes())?;
+    write_pod(w, &u32::try_from(s.len()).map_err(|_| CacheError::Corrupt)?)?;
+    Ok(w.write_all(s.as_bytes())?)
+}
+
+fn read_str(r: &mut impl Read) -> Result<String, CacheError> {
+    let len = read_pod::<u32>(r)? as usize;
+    if len > MAX_META_STR_LEN {
+        return Err(CacheError::Corrupt);
+    }
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf)?;
+    String::from_utf8(buf).map_err(|_| CacheError::Corrupt)
+}
+
+fn header_tail(m: &CacheMeta<'_>) -> HeaderTail {
+    HeaderTail {
+        source_file_size: m.source_file_size, source_mtime_ns: m.source_mtime_ns,
+        traj_present_tag: m.traj_present_tag, traj_file_size: m.traj_file_size,
+        traj_mtime_ns: m.traj_mtime_ns, traj_prior_enabled: u8::from(m.traj_prior_enabled),
+        voxel_resolution_override_m: m.voxel_resolution_override_m,
+    }
+}
+
+fn write_header(w: &mut impl Write, meta: &CacheMeta<'_>) -> Result<(), CacheError> {
+    w.write_all(MAGIC)?;
+    write_pod(w, &[FORMAT_VERSION, ENDIAN_MARKER, LT_MLS_ABI_VERSION])?;
+    write_str(w, meta.map_id)?;
+    write_pod(w, &meta.content_epoch)?;
+    write_str(w, meta.frame_id)?;
+    write_pod(w, &header_tail(meta))?;
+    write_pod(w, &u32::try_from(meta.profile.len()).map_err(|_| CacheError::Corrupt)?)?;
+    for &v in meta.profile {
+        write_pod(w, &v)?;
+    }
     Ok(())
 }
 
-const WRITE_CHUNK_BYTES: usize = 64 * 1024;
-
-fn write_cells(w: &mut impl Write, cells: &[SurfaceCell], buf: &mut Vec<u8>) -> std::io::Result<()> {
-    write_u64(w, cells.len() as u64)?;
-    buf.clear();
-    for cell in cells {
-        buf.extend_from_slice(&cell.x.to_le_bytes());
-        buf.extend_from_slice(&cell.y.to_le_bytes());
-        buf.extend_from_slice(&cell.z.to_le_bytes());
-        if buf.len() >= WRITE_CHUNK_BYTES {
-            w.write_all(buf)?;
-            buf.clear();
+fn read_header_and_check(r: &mut impl Read, expected: &CacheMeta<'_>) -> Result<(), CacheError> {
+    if &read_pod::<[u8; 5]>(r)? != MAGIC
+        || read_pod::<[u32; 3]>(r)? != [FORMAT_VERSION, ENDIAN_MARKER, LT_MLS_ABI_VERSION]
+    {
+        return Err(CacheError::Mismatch);
+    }
+    let map_id = read_str(r)?;
+    let content_epoch: i64 = read_pod(r)?;
+    let frame_id = read_str(r)?;
+    let mut tail: HeaderTail = read_pod(r)?;
+    tail.traj_prior_enabled = u8::from(tail.traj_prior_enabled != 0);
+    let profile_len = read_pod::<u32>(r)? as usize;
+    if profile_len > MAX_PROFILE_LEN {
+        return Err(CacheError::Corrupt);
+    }
+    if map_id != expected.map_id
+        || content_epoch != expected.content_epoch
+        || frame_id != expected.frame_id
+        || tail != header_tail(expected)
+        || profile_len != expected.profile.len()
+    {
+        return Err(CacheError::Mismatch);
+    }
+    for &exp_val in expected.profile {
+        if read_pod::<f64>(r)? != exp_val {
+            return Err(CacheError::Mismatch);
         }
     }
-    if !buf.is_empty() {
-        w.write_all(buf)?;
-        buf.clear();
-    }
     Ok(())
-}
-
-fn write_f32_slice(w: &mut impl Write, vals: &[f32], buf: &mut Vec<u8>) -> std::io::Result<()> {
-    write_u64(w, vals.len() as u64)?;
-    buf.clear();
-    for &v in vals {
-        buf.extend_from_slice(&v.to_le_bytes());
-        if buf.len() >= WRITE_CHUNK_BYTES {
-            w.write_all(buf)?;
-            buf.clear();
-        }
-    }
-    if !buf.is_empty() {
-        w.write_all(buf)?;
-        buf.clear();
-    }
-    Ok(())
-}
-
-fn temp_sibling_path(target: &Path) -> PathBuf {
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    let stem = target
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("mls_cache");
-    let seq = NEXT_TEMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
-    parent.join(format!(".{stem}.tmp-{}-{seq}", std::process::id()))
 }
 
 fn write_state_payload(
@@ -178,191 +289,59 @@ fn write_state_payload(
     revision: u64,
     meta: &CacheMeta<'_>,
 ) -> Result<(), CacheError> {
-    // Header.
-    w.write_all(MAGIC)?;
-    write_u32(w, FORMAT_VERSION)?;
-    write_u32(w, ENDIAN_MARKER)?;
-    write_u32(w, LT_MLS_ABI_VERSION)?;
-    write_str(w, meta.map_id)?;
-    write_i64(w, meta.content_epoch)?;
-    write_str(w, meta.frame_id)?;
-    write_u64(w, meta.source_file_size)?;
-    write_i64(w, meta.source_mtime_ns)?;
-    write_u8(w, meta.traj_present_tag)?;
-    write_u64(w, meta.traj_file_size)?;
-    write_i64(w, meta.traj_mtime_ns)?;
-    write_u8(w, u8::from(meta.traj_prior_enabled))?;
-    write_f64(w, meta.voxel_resolution_override_m)?;
-    let profile_len = u32::try_from(meta.profile.len()).map_err(|_| CacheError::Corrupt)?;
-    write_u32(w, profile_len)?;
-    for &v in meta.profile {
-        write_f64(w, v)?;
-    }
+    write_header(w, meta)?;
+    write_pod(
+        w,
+        &PayloadScalars {
+            has_resolution: u8::from(state.resolution.is_some()),
+            resolution: state.resolution.unwrap_or(0.0),
+            has_bounds: u8::from(state.bounds.is_some()),
+            bounds: state.bounds.unwrap_or_default(),
+            surface_config: state.surface_config,
+            graph_config: state.graph_config,
+            revision,
+            reserved: 0,
+            metric_step_limit_m: state.metric_step_limit_m,
+            metric_clearance_m: state.metric_clearance_m,
+            metric_wall_clearance_cells: state.metric_wall_clearance_cells,
+            support_height_hint_m: state.support_height_hint_m,
+        },
+    )?;
 
-    // Scalar metadata.
-    match state.resolution {
-        Some(res) => {
-            write_u8(w, 1)?;
-            write_f64(w, res)?;
-        }
-        None => {
-            write_u8(w, 0)?;
-            write_f64(w, 0.0)?;
-        }
-    }
-    match state.bounds {
-        Some(b) => {
-            write_u8(w, 1)?;
-            write_f64(w, b.min.x)?;
-            write_f64(w, b.min.y)?;
-            write_f64(w, b.min.z)?;
-            write_f64(w, b.max.x)?;
-            write_f64(w, b.max.y)?;
-            write_f64(w, b.max.z)?;
-        }
-        None => {
-            write_u8(w, 0)?;
-            for _ in 0..6 {
-                write_f64(w, 0.0)?;
-            }
-        }
-    }
-
-    let sc = state.surface_config;
-    write_i32(w, sc.clearance_cells)?;
-    write_u32(w, sc.closing_passes)?;
-    write_f32(w, sc.closing_radius_cells)?;
-
-    let gc = state.graph_config;
-    write_i32(w, gc.node_spacing_cells)?;
-    write_i32(w, gc.max_link_cells)?;
-    write_i32(w, gc.wall_clearance_cells)?;
-    write_i32(w, gc.wall_buffer_cells)?;
-    write_f32(w, gc.wall_buffer_weight)?;
-    write_f32(w, gc.step_penalty_weight)?;
-    write_f32(w, gc.max_slope)?;
-    write_i32(w, gc.max_step_cells)?;
-    write_i32(w, gc.horizontal_hop_cells)?;
-
-    write_u64(w, revision)?;
-    write_u8(w, u8::from(state.surface_source))?;
-    write_f32(w, state.metric_step_limit_m)?;
-    write_f32(w, state.metric_clearance_m)?;
-    write_f32(w, state.metric_wall_clearance_cells)?;
-    write_f64(w, state.support_height_hint_m)?;
-
-    let surface = &state.artifact.surface;
-    let graph = &state.artifact.graph;
-    let qs = state.query_surface();
-
-    let mut chunk_buf = Vec::with_capacity(WRITE_CHUNK_BYTES + 64);
-    write_cells(w, &state.occupied, &mut chunk_buf)?;
-    write_f32_slice(w, &state.occupied_z, &mut chunk_buf)?;
-    write_f32_slice(w, &state.occupied_min_z, &mut chunk_buf)?;
-    write_f32_slice(w, &state.occupied_max_z, &mut chunk_buf)?;
-    write_cells(w, &surface.observed, &mut chunk_buf)?;
-    write_cells(w, &surface.inferred, &mut chunk_buf)?;
-
-    write_u64(w, graph.nodes.len() as u64)?;
-    chunk_buf.clear();
-    for node in &graph.nodes {
-        chunk_buf.extend_from_slice(&node.id.to_le_bytes());
-        chunk_buf.extend_from_slice(&node.cell.x.to_le_bytes());
-        chunk_buf.extend_from_slice(&node.cell.y.to_le_bytes());
-        chunk_buf.extend_from_slice(&node.cell.z.to_le_bytes());
-        if chunk_buf.len() >= WRITE_CHUNK_BYTES {
-            w.write_all(&chunk_buf)?;
-            chunk_buf.clear();
-        }
-    }
-    if !chunk_buf.is_empty() {
-        w.write_all(&chunk_buf)?;
-        chunk_buf.clear();
-    }
+    let (surface, graph, qs) = (&state.artifact.surface, &state.artifact.graph, state.query_surface());
+    write_pod_slice(w, &state.occupied)?;
+    write_pod_slice(w, &state.occupied_z)?;
+    write_pod_slice(w, &state.occupied_min_z)?;
+    write_pod_slice(w, &state.occupied_max_z)?;
+    write_pod_slice(w, &surface.observed)?;
+    write_pod_slice(w, &surface.inferred)?;
+    write_pod_slice(w, &graph.nodes)?;
 
     // Compact v7 edge table (16 B/edge): (a, b, cost, flags_and_len).
-    write_u64(w, graph.edges.len() as u64)?;
+    write_pod(w, &(graph.edges.len() as u64))?;
     let mut total_corridor: u64 = 0;
     for edge in &graph.edges {
-        let corridor = graph.edge_corridor(edge);
-        let (implicit, stored_len) =
-            edge_corridor_encoding(&graph.nodes, edge, corridor).ok_or(CacheError::Corrupt)?;
-        let flags_and_len =
-            (stored_len as u32) | if implicit { IMPLICIT_ENDPOINTS_BIT } else { 0 };
-        chunk_buf.extend_from_slice(&edge.a.to_le_bytes());
-        chunk_buf.extend_from_slice(&edge.b.to_le_bytes());
-        chunk_buf.extend_from_slice(&edge.cost.to_le_bytes());
-        chunk_buf.extend_from_slice(&flags_and_len.to_le_bytes());
-        if chunk_buf.len() >= WRITE_CHUNK_BYTES {
-            w.write_all(&chunk_buf)?;
-            chunk_buf.clear();
-        }
-        total_corridor = total_corridor
-            .checked_add(stored_len as u64)
-            .ok_or(CacheError::Corrupt)?;
+        let (implicit, stored) = corridor_stored(&graph.nodes, edge, graph).ok_or(CacheError::Corrupt)?;
+        let flags_and_len = (stored.len() as u32) | if implicit { IMPLICIT_ENDPOINTS_BIT } else { 0 };
+        write_pod(w, &RawEdgeV7 { a: edge.a, b: edge.b, cost: edge.cost, flags_and_len })?;
+        total_corridor = total_corridor.checked_add(stored.len() as u64).ok_or(CacheError::Corrupt)?;
     }
-    if !chunk_buf.is_empty() {
-        w.write_all(&chunk_buf)?;
-        chunk_buf.clear();
-    }
-
-    write_u64(w, total_corridor)?;
+    write_pod(w, &total_corridor)?;
     for edge in &graph.edges {
-        let corridor = graph.edge_corridor(edge);
-        let (implicit, _) =
-            edge_corridor_encoding(&graph.nodes, edge, corridor).ok_or(CacheError::Corrupt)?;
-        let stored = if implicit {
-            &corridor[1..corridor.len() - 1]
-        } else {
-            corridor
-        };
+        let (_, stored) = corridor_stored(&graph.nodes, edge, graph).ok_or(CacheError::Corrupt)?;
         for cell in stored {
-            chunk_buf.extend_from_slice(&cell.x.to_le_bytes());
-            chunk_buf.extend_from_slice(&cell.y.to_le_bytes());
-            chunk_buf.extend_from_slice(&cell.z.to_le_bytes());
-            if chunk_buf.len() >= WRITE_CHUNK_BYTES {
-                w.write_all(&chunk_buf)?;
-                chunk_buf.clear();
-            }
+            write_pod(w, cell)?;
         }
-    }
-    if !chunk_buf.is_empty() {
-        w.write_all(&chunk_buf)?;
-        chunk_buf.clear();
     }
 
     debug_assert_eq!(
         qs.cells_slice(),
         crate::state::merge_sorted_dedup(&surface.observed, &surface.inferred).as_slice()
     );
-    write_f32_slice(w, qs.wall_slice(), &mut chunk_buf)?;
-    if let Some(sz) = qs.surface_z() {
-        write_f32_slice(w, sz, &mut chunk_buf)?;
-    } else {
-        write_u64(w, 0)?;
-    }
-
-    // Persist walked trajectory poses so live `ClearObserved` rebuilds after a warm
-    // cache hit retain trajectory-prior stair landings.
-    write_u64(w, state.trajectory.len() as u64)?;
-    chunk_buf.clear();
-    for &[x, y, z] in &state.trajectory {
-        chunk_buf.extend_from_slice(&x.to_le_bytes());
-        chunk_buf.extend_from_slice(&y.to_le_bytes());
-        chunk_buf.extend_from_slice(&z.to_le_bytes());
-        if chunk_buf.len() >= WRITE_CHUNK_BYTES {
-            w.write_all(&chunk_buf)?;
-            chunk_buf.clear();
-        }
-    }
-    if !chunk_buf.is_empty() {
-        w.write_all(&chunk_buf)?;
-        chunk_buf.clear();
-    }
-
-    // Trailing optional-section flag = 0 (no landmark table; preserves framing).
-    write_u8(w, 0)?;
-
+    write_pod_slice(w, qs.wall_slice())?;
+    write_pod_slice(w, qs.surface_z().unwrap_or(&[]))?;
+    write_pod_slice(w, &state.trajectory)?;
+    write_pod(w, &0u8)?;
     Ok(())
 }
 
@@ -381,100 +360,22 @@ pub(crate) fn save_to_file(
     {
         return Err(CacheError::Corrupt);
     }
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
     }
-    let temp = temp_sibling_path(path);
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = path.file_name().and_then(|s| s.to_str()).unwrap_or("mls_cache");
+    let seq = NEXT_TEMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let temp = parent.join(format!(".{stem}.tmp-{}-{seq}", std::process::id()));
     let write_res = (|| -> Result<(), CacheError> {
-        let file = File::create(&temp)?;
-        let mut writer = BufWriter::with_capacity(256 * 1024, file);
+        let mut writer = BufWriter::with_capacity(256 * 1024, File::create(&temp)?);
         write_state_payload(&mut writer, state, revision, meta)?;
         writer.flush()?;
         Ok(())
     })();
-    if let Err(err) = write_res {
+    if let Err(err) = write_res.and_then(|()| fs::rename(&temp, path).map_err(CacheError::from)) {
         let _ = fs::remove_file(&temp);
         return Err(err);
-    }
-    if let Err(err) = fs::rename(&temp, path) {
-        let _ = fs::remove_file(&temp);
-        return Err(err.into());
-    }
-    Ok(())
-}
-
-fn read_exact_array<const N: usize>(r: &mut (impl Read + ?Sized)) -> Result<[u8; N], CacheError> {
-    let mut buf = [0u8; N];
-    r.read_exact(&mut buf)?;
-    Ok(buf)
-}
-
-fn read_header_and_check(
-    r: &mut impl Read,
-    expected: &CacheMeta<'_>,
-) -> Result<(), CacheError> {
-    let magic = read_exact_array::<5>(r)?;
-    if &magic != MAGIC {
-        return Err(CacheError::Mismatch);
-    }
-    let format_version = u32::from_le_bytes(read_exact_array::<4>(r)?);
-    if format_version != FORMAT_VERSION {
-        return Err(CacheError::Mismatch);
-    }
-    let endian = u32::from_le_bytes(read_exact_array::<4>(r)?);
-    if endian != ENDIAN_MARKER {
-        return Err(CacheError::Mismatch);
-    }
-    let abi_version = u32::from_le_bytes(read_exact_array::<4>(r)?);
-    if abi_version != LT_MLS_ABI_VERSION {
-        return Err(CacheError::Mismatch);
-    }
-
-    let read_str_checked = |r: &mut dyn Read| -> Result<String, CacheError> {
-        let len = u32::from_le_bytes(read_exact_array::<4>(&mut *r)?) as usize;
-        if len > MAX_META_STR_LEN {
-            return Err(CacheError::Corrupt);
-        }
-        let mut buf = vec![0u8; len];
-        r.read_exact(&mut buf)?;
-        String::from_utf8(buf).map_err(|_| CacheError::Corrupt)
-    };
-
-    let map_id = read_str_checked(r)?;
-    let content_epoch = i64::from_le_bytes(read_exact_array::<8>(r)?);
-    let frame_id = read_str_checked(r)?;
-    let source_file_size = u64::from_le_bytes(read_exact_array::<8>(r)?);
-    let source_mtime_ns = i64::from_le_bytes(read_exact_array::<8>(r)?);
-    let traj_present_tag = read_exact_array::<1>(r)?[0];
-    let traj_file_size = u64::from_le_bytes(read_exact_array::<8>(r)?);
-    let traj_mtime_ns = i64::from_le_bytes(read_exact_array::<8>(r)?);
-    let traj_prior_enabled = read_exact_array::<1>(r)?[0] != 0;
-    let voxel_resolution_override_m = f64::from_le_bytes(read_exact_array::<8>(r)?);
-    let profile_len = u32::from_le_bytes(read_exact_array::<4>(r)?) as usize;
-    if profile_len > MAX_PROFILE_LEN {
-        return Err(CacheError::Corrupt);
-    }
-    if map_id != expected.map_id
-        || content_epoch != expected.content_epoch
-        || frame_id != expected.frame_id
-        || source_file_size != expected.source_file_size
-        || source_mtime_ns != expected.source_mtime_ns
-        || traj_present_tag != expected.traj_present_tag
-        || traj_file_size != expected.traj_file_size
-        || traj_mtime_ns != expected.traj_mtime_ns
-        || traj_prior_enabled != expected.traj_prior_enabled
-        || voxel_resolution_override_m != expected.voxel_resolution_override_m
-        || profile_len != expected.profile.len()
-    {
-        return Err(CacheError::Mismatch);
-    }
-    for &exp_val in expected.profile {
-        let val = f64::from_le_bytes(read_exact_array::<8>(r)?);
-        if val != exp_val {
-            return Err(CacheError::Mismatch);
-        }
     }
     Ok(())
 }
@@ -485,18 +386,9 @@ struct SliceReader<'a> {
 }
 
 impl<'a> SliceReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
-    }
-
-    #[inline]
-    fn remaining(&self) -> usize {
-        self.data.len() - self.pos
-    }
-
     #[inline]
     fn take(&mut self, n: usize) -> Result<&'a [u8], CacheError> {
-        if n > self.remaining() {
+        if n > self.data.len() - self.pos {
             return Err(CacheError::Corrupt);
         }
         let slice = &self.data[self.pos..self.pos + n];
@@ -504,83 +396,41 @@ impl<'a> SliceReader<'a> {
         Ok(slice)
     }
 
-    fn u8(&mut self) -> Result<u8, CacheError> {
-        Ok(self.take(1)?[0])
+    #[inline]
+    fn read<T: LePod>(&mut self) -> Result<T, CacheError> {
+        Ok(T::decode(self.take(T::SIZE)?))
     }
 
-    fn i32(&mut self) -> Result<i32, CacheError> {
-        Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    fn take_slice<T: LePod>(&mut self) -> Result<&'a [u8], CacheError> {
+        let count = usize::try_from(self.read::<u64>()?).map_err(|_| CacheError::Corrupt)?;
+        self.take(count.checked_mul(T::SIZE).ok_or(CacheError::Corrupt)?)
     }
 
-    fn u32(&mut self) -> Result<u32, CacheError> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
-    }
-
-    fn u64(&mut self) -> Result<u64, CacheError> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
-    }
-
-    fn f32(&mut self) -> Result<f32, CacheError> {
-        Ok(f32::from_le_bytes(self.take(4)?.try_into().unwrap()))
-    }
-
-    fn f64(&mut self) -> Result<f64, CacheError> {
-        Ok(f64::from_le_bytes(self.take(8)?.try_into().unwrap()))
-    }
-
-    fn count(&mut self, elem_bytes: usize) -> Result<usize, CacheError> {
-        let raw = self.u64()?;
-        let count = usize::try_from(raw).map_err(|_| CacheError::Corrupt)?;
-        let need = count.checked_mul(elem_bytes).ok_or(CacheError::Corrupt)?;
-        if need > self.remaining() {
-            return Err(CacheError::Corrupt);
-        }
-        Ok(count)
-    }
-}
-
-fn decode_sorted_cells(bytes: &[u8]) -> Result<Vec<SurfaceCell>, CacheError> {
-    let mut cells = Vec::with_capacity(bytes.len() / 12);
-    let mut prev: Option<SurfaceCell> = None;
-    for chunk in bytes.chunks_exact(12) {
-        let cell = SurfaceCell::new(
-            i32::from_le_bytes(chunk[0..4].try_into().unwrap()),
-            i32::from_le_bytes(chunk[4..8].try_into().unwrap()),
-            i32::from_le_bytes(chunk[8..12].try_into().unwrap()),
-        );
-        if let Some(p) = prev {
-            if cell <= p {
+    fn read_vec<T: LePod>(&mut self, mut ok: impl FnMut(&T) -> bool) -> Result<Vec<T>, CacheError> {
+        let raw = self.take_slice::<T>()?;
+        let mut out = Vec::with_capacity(raw.len() / T::SIZE);
+        for chunk in raw.chunks_exact(T::SIZE) {
+            let val = T::decode(chunk);
+            if !ok(&val) {
                 return Err(CacheError::Corrupt);
             }
+            out.push(val);
         }
-        prev = Some(cell);
-        cells.push(cell);
+        Ok(out)
     }
-    Ok(cells)
-}
 
-fn decode_finite_f32s(bytes: &[u8]) -> Result<Vec<f32>, CacheError> {
-    let mut vals = Vec::with_capacity(bytes.len() / 4);
-    for chunk in bytes.chunks_exact(4) {
-        let v = f32::from_le_bytes(chunk.try_into().unwrap());
-        if !v.is_finite() {
-            return Err(CacheError::Corrupt);
-        }
-        vals.push(v);
+    fn read_sorted_cells(&mut self) -> Result<Vec<SurfaceCell>, CacheError> {
+        let mut prev: Option<SurfaceCell> = None;
+        self.read_vec(|&cell| {
+            let ok = prev.is_none_or(|p| cell > p);
+            prev = Some(cell);
+            ok
+        })
     }
-    Ok(vals)
-}
 
-fn decode_nonneg_f32s(bytes: &[u8]) -> Result<Vec<f32>, CacheError> {
-    let mut vals = Vec::with_capacity(bytes.len() / 4);
-    for chunk in bytes.chunks_exact(4) {
-        let v = f32::from_le_bytes(chunk.try_into().unwrap());
-        if v.is_nan() || v < 0.0 {
-            return Err(CacheError::Corrupt);
-        }
-        vals.push(v);
+    fn read_f32s(&mut self, allow_neg: bool) -> Result<Vec<f32>, CacheError> {
+        self.read_vec(|&v: &f32| if allow_neg { v.is_finite() } else { !v.is_nan() && v >= 0.0 })
     }
-    Ok(vals)
 }
 
 fn decode_graph_v7(
@@ -588,138 +438,58 @@ fn decode_graph_v7(
     edges_raw: &[u8],
     corridor_raw: &[u8],
 ) -> Result<SurfaceGraph, CacheError> {
-    let node_count = nodes_raw.len() / 16;
-    let mut nodes = Vec::with_capacity(node_count);
-    let mut max_node_id = 0u32;
-    for chunk in nodes_raw.chunks_exact(16) {
-        let id = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
-        if id > max_node_id {
-            max_node_id = id;
+    let mut seen_ids = fast_set_with_capacity::<u32>(nodes_raw.len() / Node::SIZE);
+    let mut nodes = Vec::with_capacity(nodes_raw.len() / Node::SIZE);
+    for chunk in nodes_raw.chunks_exact(Node::SIZE) {
+        let node = Node::decode(chunk);
+        if !seen_ids.insert(node.id) {
+            return Err(CacheError::Corrupt);
         }
-        nodes.push(Node {
-            id,
-            cell: SurfaceCell::new(
-                i32::from_le_bytes(chunk[4..8].try_into().unwrap()),
-                i32::from_le_bytes(chunk[8..12].try_into().unwrap()),
-                i32::from_le_bytes(chunk[12..16].try_into().unwrap()),
-            ),
-        });
+        nodes.push(node);
     }
 
-    // Use a dense `Vec<bool>` when node IDs are compact (avoids 3x hashing per edge).
-    let dense_limit = node_count.saturating_mul(2).max(65_536);
-    let dense_ids = if nodes.is_empty() {
-        Some(Vec::new())
-    } else if (max_node_id as usize) < dense_limit {
-        let mut seen = vec![false; (max_node_id as usize) + 1];
-        for node in &nodes {
-            let slot = &mut seen[node.id as usize];
-            if *slot {
-                return Err(CacheError::Corrupt);
-            }
-            *slot = true;
-        }
-        Some(seen)
-    } else {
-        None
-    };
-    let sparse_ids = if dense_ids.is_none() {
-        let mut set = fast_set_with_capacity(node_count);
-        for node in &nodes {
-            if !set.insert(node.id) {
-                return Err(CacheError::Corrupt);
-            }
-        }
-        Some(set)
-    } else {
-        None
-    };
-
-    let edge_count = edges_raw.len() / 16;
-    let stored_corridor_count = corridor_raw.len() / 12;
+    let edge_count = edges_raw.len() / RawEdgeV7::SIZE;
+    let stored_corridor_count = corridor_raw.len() / SurfaceCell::SIZE;
     let mut edges = Vec::with_capacity(edge_count);
-    let mut corridor_pool = Vec::with_capacity(
-        stored_corridor_count.saturating_add(edge_count.saturating_mul(2)),
-    );
-    let mut stored_cursor = 0usize;
-    for chunk in edges_raw.chunks_exact(16) {
-        let a = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
-        let b = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
-        let cost = f32::from_le_bytes(chunk[8..12].try_into().unwrap());
-        let flags_and_len = u32::from_le_bytes(chunk[12..16].try_into().unwrap());
+    let mut corridor_pool =
+        Vec::with_capacity(stored_corridor_count.saturating_add(edge_count.saturating_mul(2)));
+    let mut cursor = 0usize;
+    for chunk in edges_raw.chunks_exact(RawEdgeV7::SIZE) {
+        let RawEdgeV7 { a, b, cost, flags_and_len } = RawEdgeV7::decode(chunk);
         let implicit = (flags_and_len & IMPLICIT_ENDPOINTS_BIT) != 0;
         let stored_len = (flags_and_len & EDGE_CORRIDOR_LEN_MASK) as usize;
-
-        let endpoints_ok = if let Some(ref seen) = dense_ids {
-            seen.get(a as usize).copied().unwrap_or(false)
-                && seen.get(b as usize).copied().unwrap_or(false)
-        } else {
-            let set = sparse_ids.as_ref().unwrap();
-            set.contains(&a) && set.contains(&b)
-        };
-        if a == b || !endpoints_ok || !cost.is_finite() || cost <= 0.0 {
+        let next = cursor.checked_add(stored_len).ok_or(CacheError::Corrupt)?;
+        if a == b
+            || !seen_ids.contains(&a)
+            || !seen_ids.contains(&b)
+            || !cost.is_finite()
+            || cost <= 0.0
+            || next > stored_corridor_count
+            || (!implicit && stored_len == 0)
+        {
             return Err(CacheError::Corrupt);
         }
-        let next_stored = stored_cursor
-            .checked_add(stored_len)
-            .ok_or(CacheError::Corrupt)?;
-        if next_stored > stored_corridor_count {
-            return Err(CacheError::Corrupt);
-        }
-        let full_len = if implicit {
-            stored_len.checked_add(2).ok_or(CacheError::Corrupt)?
-        } else {
-            if stored_len == 0 {
-                return Err(CacheError::Corrupt);
-            }
-            stored_len
-        };
-        let corridor_offset =
-            u32::try_from(corridor_pool.len()).map_err(|_| CacheError::Corrupt)?;
+        let full_len = stored_len.checked_add(if implicit { 2 } else { 0 }).ok_or(CacheError::Corrupt)?;
+        let corridor_offset = u32::try_from(corridor_pool.len()).map_err(|_| CacheError::Corrupt)?;
         let corridor_len = u32::try_from(full_len).map_err(|_| CacheError::Corrupt)?;
-        let _ = corridor_offset
-            .checked_add(corridor_len)
-            .ok_or(CacheError::Corrupt)?;
+        corridor_offset.checked_add(corridor_len).ok_or(CacheError::Corrupt)?;
 
-        let raw_slice = &corridor_raw[stored_cursor * 12..next_stored * 12];
-        if implicit {
-            let ca = direct_node_cell(&nodes, a).ok_or(CacheError::Corrupt)?;
-            let cb = direct_node_cell(&nodes, b).ok_or(CacheError::Corrupt)?;
-            corridor_pool.push(ca);
-            for cbytes in raw_slice.chunks_exact(12) {
-                corridor_pool.push(SurfaceCell::new(
-                    i32::from_le_bytes(cbytes[0..4].try_into().unwrap()),
-                    i32::from_le_bytes(cbytes[4..8].try_into().unwrap()),
-                    i32::from_le_bytes(cbytes[8..12].try_into().unwrap()),
-                ));
-            }
-            corridor_pool.push(cb);
+        let end_cell = if implicit {
+            corridor_pool.push(direct_node_cell(&nodes, a).ok_or(CacheError::Corrupt)?);
+            Some(direct_node_cell(&nodes, b).ok_or(CacheError::Corrupt)?)
         } else {
-            for cbytes in raw_slice.chunks_exact(12) {
-                corridor_pool.push(SurfaceCell::new(
-                    i32::from_le_bytes(cbytes[0..4].try_into().unwrap()),
-                    i32::from_le_bytes(cbytes[4..8].try_into().unwrap()),
-                    i32::from_le_bytes(cbytes[8..12].try_into().unwrap()),
-                ));
-            }
-        }
-        stored_cursor = next_stored;
-        edges.push(Edge {
-            a,
-            b,
-            cost,
-            corridor_offset,
-            corridor_len,
-        });
+            None
+        };
+        let raw_slice = &corridor_raw[cursor * SurfaceCell::SIZE..next * SurfaceCell::SIZE];
+        corridor_pool.extend(raw_slice.chunks_exact(SurfaceCell::SIZE).map(SurfaceCell::decode));
+        corridor_pool.extend(end_cell);
+        cursor = next;
+        edges.push(Edge { a, b, cost, corridor_offset, corridor_len });
     }
-    if stored_cursor != stored_corridor_count {
+    if cursor != stored_corridor_count {
         return Err(CacheError::Corrupt);
     }
-    Ok(SurfaceGraph {
-        nodes,
-        edges,
-        corridor_pool,
-    })
+    Ok(SurfaceGraph { nodes, edges, corridor_pool })
 }
 
 /// Load a cached [`PlannerState`] if the header, ABI version, and `expected`
@@ -731,266 +501,108 @@ pub(crate) fn load_from_file(
     if expected.profile.iter().any(|v| v.is_nan()) {
         return Err(CacheError::Mismatch);
     }
-    let file = File::open(path)?;
-    // Read only the small header first so mismatched slots reject in O(1) I/O.
-    let mut reader = BufReader::with_capacity(4096, file);
+    let mut reader = BufReader::with_capacity(4096, File::open(path)?);
     read_header_and_check(&mut reader, expected)?;
 
     let mut payload = Vec::new();
     reader.read_to_end(&mut payload)?;
-    let mut r = SliceReader::new(&payload);
+    let mut r = SliceReader { data: &payload, pos: 0 };
 
-    let has_resolution = r.u8()?;
-    let raw_resolution = r.f64()?;
-    let resolution = match has_resolution {
-        0 => None,
-        1 => {
-            if !raw_resolution.is_finite() || raw_resolution <= 0.0 {
-                return Err(CacheError::Corrupt);
-            }
-            Some(raw_resolution)
-        }
+    let s: PayloadScalars = r.read()?;
+    let resolution = match (s.has_resolution, s.resolution) {
+        (0, _) => None,
+        (1, v) if v.is_finite() && v > 0.0 => Some(v),
         _ => return Err(CacheError::Corrupt),
     };
-
-    let has_bounds = r.u8()?;
-    let b = [r.f64()?, r.f64()?, r.f64()?, r.f64()?, r.f64()?, r.f64()?];
-    let bounds = match has_bounds {
-        0 => None,
-        1 => {
-            if !b.iter().all(|v| v.is_finite()) || b[0] > b[3] || b[1] > b[4] || b[2] > b[5] {
-                return Err(CacheError::Corrupt);
-            }
-            Some(MetricBounds {
-                min: LtMlsPoint {
-                    x: b[0],
-                    y: b[1],
-                    z: b[2],
-                },
-                max: LtMlsPoint {
-                    x: b[3],
-                    y: b[4],
-                    z: b[5],
-                },
-            })
-        }
+    let bounds = match (s.has_bounds, s.bounds) {
+        (0, _) => None,
+        (1, b) if route_check::LtMlsMetricRegion { min: b.min, max: b.max }.is_valid() => Some(b),
         _ => return Err(CacheError::Corrupt),
     };
-
-    let surface_config = SurfaceConfig {
-        clearance_cells: r.i32()?,
-        closing_passes: r.u32()?,
-        closing_radius_cells: r.f32()?,
-    };
-    if surface_config.clearance_cells < 0
-        || !surface_config.closing_radius_cells.is_finite()
-        || surface_config.closing_radius_cells < 0.0
+    let nonneg_f32 = |v: f32| v.is_finite() && v >= 0.0;
+    if s.surface_config.clearance_cells < 0
+        || !nonneg_f32(s.surface_config.closing_radius_cells)
+        || s.graph_config.node_spacing_cells < 1
+        || s.graph_config.max_link_cells < 1
+        || s.reserved > 1
+        || ![s.metric_step_limit_m, s.metric_clearance_m, s.metric_wall_clearance_cells]
+            .into_iter()
+            .all(nonneg_f32)
+        || !s.support_height_hint_m.is_finite()
+        || s.support_height_hint_m < 0.0
     {
         return Err(CacheError::Corrupt);
     }
 
-    let graph_config = GraphConfig {
-        node_spacing_cells: r.i32()?,
-        max_link_cells: r.i32()?,
-        wall_clearance_cells: r.i32()?,
-        wall_buffer_cells: r.i32()?,
-        wall_buffer_weight: r.f32()?,
-        step_penalty_weight: r.f32()?,
-        max_slope: r.f32()?,
-        max_step_cells: r.i32()?,
-        horizontal_hop_cells: r.i32()?,
-    };
-    if graph_config.node_spacing_cells < 1 || graph_config.max_link_cells < 1 {
+    let occupied = r.read_sorted_cells()?;
+    let [occupied_z, occupied_min_z, occupied_max_z] =
+        [r.read_f32s(true)?, r.read_f32s(true)?, r.read_f32s(true)?];
+    if [&occupied_z, &occupied_min_z, &occupied_max_z]
+        .iter()
+        .any(|v| !v.is_empty() && v.len() != occupied.len())
+    {
         return Err(CacheError::Corrupt);
     }
-
-    let revision = r.u64()?;
-    let surface_source = match r.u8()? {
-        0 => false,
-        1 => true,
-        _ => return Err(CacheError::Corrupt),
-    };
-    let metric_step_limit_m = r.f32()?;
-    if !metric_step_limit_m.is_finite() || metric_step_limit_m < 0.0 {
+    let observed = r.read_sorted_cells()?;
+    let inferred = r.read_sorted_cells()?;
+    let graph = decode_graph_v7(
+        r.take_slice::<Node>()?,
+        r.take_slice::<RawEdgeV7>()?,
+        r.take_slice::<SurfaceCell>()?,
+    )?;
+    let wall = r.read_f32s(false)?;
+    let surface_z = r.read_f32s(true)?;
+    let trajectory = r.read_vec::<[f64; 3]>(|p| p.iter().all(|v| v.is_finite()))?;
+    if r.read::<u8>()? != 0 || r.pos != r.data.len() {
         return Err(CacheError::Corrupt);
     }
-    let metric_clearance_m = r.f32()?;
-    if !metric_clearance_m.is_finite() || metric_clearance_m < 0.0 {
-        return Err(CacheError::Corrupt);
-    }
-    let metric_wall_clearance_cells = r.f32()?;
-    if !metric_wall_clearance_cells.is_finite() || metric_wall_clearance_cells < 0.0 {
-        return Err(CacheError::Corrupt);
-    }
-    let support_height_hint_m = r.f64()?;
-    if !support_height_hint_m.is_finite() || support_height_hint_m < 0.0 {
-        return Err(CacheError::Corrupt);
-    }
-
-    // Frame every independent bulk section in O(1) before parallel decoding.
-    let occupied_count = r.count(12)?;
-    let occupied_raw = r.take(occupied_count * 12)?;
-    let occupied_z_count = r.count(4)?;
-    let occupied_z_raw = r.take(occupied_z_count * 4)?;
-    if occupied_z_count != 0 && occupied_z_count != occupied_count {
-        return Err(CacheError::Corrupt);
-    }
-    let occupied_min_z_count = r.count(4)?;
-    let occupied_min_z_raw = r.take(occupied_min_z_count * 4)?;
-    if occupied_min_z_count != 0 && occupied_min_z_count != occupied_count {
-        return Err(CacheError::Corrupt);
-    }
-    let occupied_max_z_count = r.count(4)?;
-    let occupied_max_z_raw = r.take(occupied_max_z_count * 4)?;
-    if occupied_max_z_count != 0 && occupied_max_z_count != occupied_count {
-        return Err(CacheError::Corrupt);
-    }
-    let observed_count = r.count(12)?;
-    let observed_raw = r.take(observed_count * 12)?;
-    let inferred_count = r.count(12)?;
-    let inferred_raw = r.take(inferred_count * 12)?;
-    let node_count = r.count(16)?;
-    let nodes_raw = r.take(node_count * 16)?;
-    let edge_count = r.count(16)?;
-    let edges_raw = r.take(edge_count * 16)?;
-    let stored_corridor_count = r.count(12)?;
-    let corridor_raw = r.take(stored_corridor_count * 12)?;
-    let wall_count = r.count(4)?;
-    let wall_raw = r.take(wall_count * 4)?;
-    let surface_z_count = r.count(4)?;
-    let surface_z_raw = r.take(surface_z_count * 4)?;
-    let traj_count = r.count(24)?;
-    let traj_raw = r.take(traj_count * 24)?;
-
-    if r.u8()? != 0 || r.remaining() != 0 {
-        return Err(CacheError::Corrupt);
-    }
-
-    let mut trajectory = Vec::with_capacity(traj_count);
-    for chunk in traj_raw.chunks_exact(24) {
-        let x = f64::from_le_bytes(chunk[0..8].try_into().unwrap());
-        let y = f64::from_le_bytes(chunk[8..16].try_into().unwrap());
-        let z = f64::from_le_bytes(chunk[16..24].try_into().unwrap());
-        if !(x.is_finite() && y.is_finite() && z.is_finite()) {
-            return Err(CacheError::Corrupt);
-        }
-        trajectory.push([x, y, z]);
-    }
-
-    // Decode & validate all independent byte spans and build column grids; avoid OS
-    // thread-spawn overhead on smaller caches (< 16 MB).
-    let (occ_res, surf_res, graph_res, f32_res) = {
-        let decode_occ = move || -> Result<_, CacheError> {
-            let occupied = decode_sorted_cells(occupied_raw)?;
-            let occupied_grid = ColumnGrid::from_sorted_z(&occupied);
-            Ok((occupied, occupied_grid))
-        };
-        let decode_surf = move || -> Result<_, CacheError> {
-            let observed = decode_sorted_cells(observed_raw)?;
-            let inferred = decode_sorted_cells(inferred_raw)?;
-            let all_cells = crate::state::merge_sorted_dedup(&observed, &inferred);
-            let columns = Arc::new(ColumnGrid::from_sorted_indexed(&all_cells));
-            Ok((observed, inferred, all_cells, columns))
-        };
-        let decode_graph = move || decode_graph_v7(nodes_raw, edges_raw, corridor_raw);
-        let decode_f32s = move || -> Result<_, CacheError> {
-            let occupied_z = decode_finite_f32s(occupied_z_raw)?;
-            let occupied_min_z = decode_finite_f32s(occupied_min_z_raw)?;
-            let occupied_max_z = decode_finite_f32s(occupied_max_z_raw)?;
-            let wall = decode_nonneg_f32s(wall_raw)?;
-            let surface_z = decode_finite_f32s(surface_z_raw)?;
-            Ok((occupied_z, occupied_min_z, occupied_max_z, wall, surface_z))
-        };
-        if payload.len() >= 16 * 1024 * 1024 {
-            std::thread::scope(|scope| {
-                let occ_h = scope.spawn(decode_occ);
-                let surf_h = scope.spawn(decode_surf);
-                let graph_h = scope.spawn(decode_graph);
-                let f32_h = scope.spawn(decode_f32s);
-                (
-                    occ_h.join().expect("cache occupied decode worker panicked"),
-                    surf_h.join().expect("cache surface decode worker panicked"),
-                    graph_h.join().expect("cache graph decode worker panicked"),
-                    f32_h.join().expect("cache float decode worker panicked"),
-                )
-            })
-        } else {
-            (decode_occ(), decode_surf(), decode_graph(), decode_f32s())
-        }
-    };
-    // Free raw cache payload buffer before constructing Surface/Index structures.
     drop(payload);
 
-    let (occupied, occupied_grid) = occ_res?;
-    let (observed, inferred, all_cells, columns) = surf_res?;
-    let graph = graph_res?;
-    let (occupied_z, occupied_min_z, occupied_max_z, wall, surface_z) = f32_res?;
-
-    if wall.len() != all_cells.len() {
+    let all_cells = crate::state::merge_sorted_dedup(&observed, &inferred);
+    if wall.len() != all_cells.len()
+        || (!surface_z.is_empty() && surface_z.len() != all_cells.len())
+    {
         return Err(CacheError::Corrupt);
     }
-    if !surface_z.is_empty() && surface_z.len() != all_cells.len() {
-        return Err(CacheError::Corrupt);
-    }
-
-    let res_m = resolution.unwrap_or(0.20);
+    let columns = Arc::new(ColumnGrid::from_sorted_indexed(&all_cells));
+    let built_index = route_check::Index::from_grids(
+        ColumnGrid::from_sorted_z(&occupied),
+        Arc::clone(&columns),
+    );
+    let res = resolution.unwrap_or(0.20);
     let check_flat_metric = !surface_z.is_empty()
-        && metric_step_limit_m > 0.0
-        && resolution.is_some_and(|r| r.is_finite() && r > f64::from(metric_step_limit_m) - 1e-6);
-    let cols_for_idx = Arc::clone(&columns);
-    let built_index = route_check::Index::from_grids(occupied_grid, cols_for_idx);
+        && resolution.is_some_and(|rv| crate::adjacency::MetricStep::check_flat_for(s.metric_step_limit_m, rv));
     let built_query = query::Surface::from_built(
         edges::BuiltGraphCache {
-            cells: all_cells,
-            columns,
-            // Adjacency and stair_exempt stay lazy on cache hit; open-floor checks
-            // short-circuit on `wall >= clearance`, avoiding eager recomputation.
-            adjacency: None,
-            wall,
-            stair_exempt: None,
+            cells: all_cells, columns, adjacency: None, wall, stair_exempt: None,
             surface_z: (!surface_z.is_empty()).then_some(surface_z),
-            metric_step_limit_m,
-            metric_wall_clearance_cells,
-            check_flat_metric,
-            resolution: res_m,
+            metric_step_limit_m: s.metric_step_limit_m,
+            metric_wall_clearance_cells: s.metric_wall_clearance_cells,
+            check_flat_metric, resolution: res,
         },
-        &graph,
-        graph_config,
-        !surface_source,
+        &graph, s.graph_config, true,
     );
-    let query_surface = OnceLock::new();
-    let _ = query_surface.set(built_query);
-    let geometry_index = OnceLock::new();
-    let _ = geometry_index.set(built_index);
-
-    let state = PlannerState {
-        occupied,
-        occupied_z,
-        occupied_min_z,
-        occupied_max_z,
-        metric_step_limit_m,
-        metric_clearance_m,
-        metric_wall_clearance_cells,
-        trajectory,
-        support_height_hint_m,
-        surface_config,
-        graph_config,
-        artifact: PlannerArtifact {
-            surface: SurfaceMap { observed, inferred },
-            graph,
+    Ok((
+        PlannerState {
+            occupied, occupied_z, occupied_min_z, occupied_max_z,
+            metric_step_limit_m: s.metric_step_limit_m,
+            metric_clearance_m: s.metric_clearance_m,
+            metric_wall_clearance_cells: s.metric_wall_clearance_cells,
+            trajectory, support_height_hint_m: s.support_height_hint_m,
+            surface_config: s.surface_config, graph_config: s.graph_config,
+            artifact: PlannerArtifact { surface: SurfaceMap { observed, inferred }, graph },
+            bounds, resolution,
+            query_surface: OnceLock::from(built_query),
+            geometry_index: OnceLock::from(built_index),
         },
-        surface_source,
-        bounds,
-        resolution,
-        query_surface,
-        geometry_index,
-    };
-    Ok((state, revision))
+        s.revision,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use crate::{LtMlsGroundConfig, LtMlsPose};
 
     fn test_temp_path(label: &str) -> PathBuf {
@@ -1028,7 +640,7 @@ mod tests {
                 }
             }
         }
-        PlannerState::from_pcd_bytes(
+        PlannerState::from_pcd_bytes_test(
             pcd.as_bytes(),
             0.20,
             SurfaceConfig {
@@ -1086,7 +698,6 @@ mod tests {
         assert_eq!(restored.graph_config, original.graph_config);
         assert_eq!(restored.bounds, original.bounds);
         assert_eq!(restored.resolution, original.resolution);
-        assert_eq!(restored.surface_source, original.surface_source);
 
         // Eagerly initialized OnceLocks prevent first-query cold spikes while
         // keeping full-map CSR adjacency lazy on cache hit.

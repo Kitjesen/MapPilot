@@ -1,13 +1,11 @@
-//! Self-contained read-only `LTCSHM01` POSIX shared-memory reader for depth frames.
+//! Read-only `LTCSHM01` POSIX shared-memory ring reader for camera/depth frames.
 //!
 //! Matches `src/kernels/media/camera_rt/src/shm.rs` and `src/runtime/transport/camera_shm.py`
-//! byte-for-byte without pulling C++ video encoder build dependencies into `lingtu_nav_rt`.
+//! byte-for-byte without pulling C++ video encoder build dependencies into navigation/perception crates.
 
 use std::mem::{offset_of, size_of};
 use std::ptr::{self, addr_of};
 use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
-
-use crate::depth_supplement::{DepthFrame, DepthIntrinsics};
 
 pub const SHM_MAGIC: [u8; 8] = *b"LTCSHM01";
 pub const SHM_SCHEMA_VERSION: u16 = 1;
@@ -93,21 +91,6 @@ pub fn ring_byte_size(slot_count: u32, slot_capacity: u32) -> Option<usize> {
     size_of::<SharedHeader>().checked_add(slots)
 }
 
-fn valid_depth_layout(encoding: &str, slot: &SlotHeader) -> bool {
-    let bpp = match encoding {
-        "16UC1" | "mono16" => 2usize,
-        "32FC1" => 4usize,
-        _ => return false,
-    };
-    let Some(min_stride) = (slot.width as usize).checked_mul(bpp) else {
-        return false;
-    };
-    slot.width >= 3
-        && slot.height >= 3
-        && (slot.stride as usize) >= min_stride
-        && (slot.stride as usize).checked_mul(slot.height as usize) == Some(slot.payload_size as usize)
-}
-
 fn valid_shared_header(header: &SharedHeader) -> bool {
     header.magic == SHM_MAGIC
         && header.schema_version == SHM_SCHEMA_VERSION
@@ -118,6 +101,7 @@ fn valid_shared_header(header: &SharedHeader) -> bool {
         && header.active_slot < header.slot_count as u32
 }
 
+// Slot capacity is an arbitrary byte count, so later slots' atomic fields can be unaligned.
 #[inline]
 unsafe fn atomic_load_u64(ptr: *const u64) -> u64 {
     if (ptr as usize).is_multiple_of(std::mem::align_of::<AtomicU64>()) {
@@ -140,18 +124,26 @@ unsafe fn atomic_load_u32(ptr: *const u32) -> u32 {
     }
 }
 
+pub struct CameraShmFrame {
+    pub sequence: u64,
+    pub source_generation: u64,
+    pub slot: SlotHeader,
+    pub encoding: String,
+    pub payload: Vec<u8>,
+}
+
 #[derive(Default)]
-pub struct RingDepthReaderCore {
+pub struct RingFrameReaderCore {
     last_generation: u64,
     last_sequence: u64,
 }
 
-impl RingDepthReaderCore {
+impl RingFrameReaderCore {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Read the newest unseen depth frame from a mapped `LTCSHM01` region if consistent.
+    /// Read the newest unseen frame of `expected_stream_kind` from a mapped `LTCSHM01` region.
     ///
     /// # Safety
     /// `base` must be readable for `mapping_size` bytes.
@@ -159,10 +151,12 @@ impl RingDepthReaderCore {
         &mut self,
         base: *const u8,
         mapping_size: usize,
+        expected_stream_kind: u16,
         now_ns: u64,
         max_age_ns: u64,
-    ) -> Option<DepthFrame> {
-        if mapping_size < size_of::<SharedHeader>() {
+        accept_layout: impl FnOnce(&str, &SlotHeader) -> bool,
+    ) -> Option<CameraShmFrame> {
+        if base.is_null() || mapping_size < size_of::<SharedHeader>() {
             return None;
         }
         let header_ptr = base as *const SharedHeader;
@@ -174,7 +168,7 @@ impl RingDepthReaderCore {
             return None;
         }
         let expected_size = ring_byte_size(snapshot.slot_count as u32, snapshot.slot_capacity)?;
-        if mapping_size != expected_size
+        if mapping_size < expected_size
             || snapshot.source_generation == 0
             || snapshot.published_sequence == 0
         {
@@ -212,7 +206,7 @@ impl RingDepthReaderCore {
             || slot.sequence != sequence
             || slot.schema_version != SHM_SCHEMA_VERSION
             || slot.header_size != size_of::<SlotHeader>() as u16
-            || slot.stream_kind != STREAM_KIND_DEPTH
+            || slot.stream_kind != expected_stream_kind
             || slot.payload_capacity != snapshot.slot_capacity
             || slot.payload_size > snapshot.slot_capacity
         {
@@ -224,7 +218,7 @@ impl RingDepthReaderCore {
             return None;
         }
         let encoding = std::str::from_utf8(&slot.encoding[..enc_len]).ok()?;
-        if !valid_depth_layout(encoding, &slot) {
+        if !accept_layout(encoding, &slot) {
             return None;
         }
         if slot.timestamp_ns == 0
@@ -257,39 +251,12 @@ impl RingDepthReaderCore {
 
         self.last_generation = snapshot.source_generation;
         self.last_sequence = sequence;
-        let inline_intrinsics = if slot.fx.is_finite()
-            && slot.fy.is_finite()
-            && slot.cx.is_finite()
-            && slot.cy.is_finite()
-            && slot.fx > 1.0
-            && slot.fy > 1.0
-        {
-            Some(DepthIntrinsics {
-                width: slot.width,
-                height: slot.height,
-                fx: slot.fx,
-                fy: slot.fy,
-                cx: slot.cx,
-                cy: slot.cy,
-                depth_scale: if slot.depth_scale.is_finite() && slot.depth_scale > 0.0 {
-                    slot.depth_scale
-                } else {
-                    0.0
-                },
-            })
-        } else {
-            None
-        };
-
-        Some(DepthFrame {
-            stamp_s: (slot.timestamp_ns as f64) * 1e-9,
-            width: slot.width,
-            height: slot.height,
-            step: slot.stride as usize,
+        Some(CameraShmFrame {
+            sequence,
+            source_generation: snapshot.source_generation,
+            slot,
             encoding: encoding.to_owned(),
-            data: payload,
-            source: "shm",
-            inline_intrinsics,
+            payload,
         })
     }
 }
@@ -298,20 +265,21 @@ impl RingDepthReaderCore {
 mod unix_shm {
     use super::*;
     use std::ffi::CString;
-    use std::io;
     use std::mem::MaybeUninit;
 
-    pub struct DepthShmReader {
+    pub struct CameraShmReader {
         name: CString,
         shm_path: CString,
         mapping: *mut libc::c_void,
         mapping_size: usize,
         mapped_dev: libc::dev_t,
         mapped_ino: libc::ino_t,
-        core: RingDepthReaderCore,
+        core: RingFrameReaderCore,
     }
 
-    impl DepthShmReader {
+    unsafe impl Send for CameraShmReader {}
+
+    impl CameraShmReader {
         pub fn new(name: &str) -> Result<Self, String> {
             validate_shm_name(name)?;
             let c_name = CString::new(name).map_err(|_| "invalid depth SHM name".to_owned())?;
@@ -324,37 +292,44 @@ mod unix_shm {
                 mapping_size: 0,
                 mapped_dev: 0,
                 mapped_ino: 0,
-                core: RingDepthReaderCore::new(),
+                core: RingFrameReaderCore::new(),
             })
         }
 
-        pub fn read_latest(&mut self, now_ns: u64, max_age_ns: u64) -> Option<DepthFrame> {
+        pub fn read_latest(
+            &mut self,
+            expected_stream_kind: u16,
+            now_ns: u64,
+            max_age_ns: u64,
+            accept_layout: impl FnOnce(&str, &SlotHeader) -> bool,
+        ) -> Option<CameraShmFrame> {
             if !self.ensure_mapped() {
                 return None;
             }
             unsafe {
-                self.core
-                    .read_latest(self.mapping as *const u8, self.mapping_size, now_ns, max_age_ns)
+                self.core.read_latest(
+                    self.mapping as *const u8,
+                    self.mapping_size,
+                    expected_stream_kind,
+                    now_ns,
+                    max_age_ns,
+                    accept_layout,
+                )
             }
         }
 
         fn ensure_mapped(&mut self) -> bool {
             let mut st = MaybeUninit::<libc::stat>::zeroed();
             if unsafe { libc::stat(self.shm_path.as_ptr(), st.as_mut_ptr()) } != 0 {
-                let err = io::Error::last_os_error();
-                if err.raw_os_error() == Some(libc::ENOENT) {
-                    self.close_mapping();
-                    return false;
-                }
                 self.close_mapping();
                 return false;
             }
             let st = unsafe { st.assume_init() };
+            let file_size = st.st_size as usize;
             if st.st_size < size_of::<SharedHeader>() as libc::off_t {
                 self.close_mapping();
                 return false;
             }
-            let file_size = st.st_size as usize;
             if !self.mapping.is_null()
                 && self.mapped_dev == st.st_dev
                 && self.mapped_ino == st.st_ino
@@ -362,31 +337,20 @@ mod unix_shm {
             {
                 return true;
             }
-
             self.close_mapping();
-            let fd =
-                unsafe { libc::shm_open(self.name.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC, 0) };
-            if fd < 0 {
-                return false;
-            }
+            let fd = unsafe { libc::shm_open(self.name.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC, 0) };
+            if fd < 0 { return false; }
             let mut fd_st = MaybeUninit::<libc::stat>::zeroed();
-            if unsafe { libc::fstat(fd, fd_st.as_mut_ptr()) } != 0 {
-                unsafe { libc::close(fd) };
-                return false;
-            }
+            let ok = unsafe { libc::fstat(fd, fd_st.as_mut_ptr()) } == 0;
             let fd_st = unsafe { fd_st.assume_init() };
-            if fd_st.st_size < size_of::<SharedHeader>() as libc::off_t {
+            if !ok || fd_st.st_size < size_of::<SharedHeader>() as libc::off_t {
                 unsafe { libc::close(fd) };
                 return false;
             }
             let map_size = fd_st.st_size as usize;
-            let mapped = unsafe {
-                libc::mmap(ptr::null_mut(), map_size, libc::PROT_READ, libc::MAP_SHARED, fd, 0)
-            };
+            let mapped = unsafe { libc::mmap(ptr::null_mut(), map_size, libc::PROT_READ, libc::MAP_SHARED, fd, 0) };
             unsafe { libc::close(fd) };
-            if mapped == libc::MAP_FAILED {
-                return false;
-            }
+            if mapped == libc::MAP_FAILED { return false; }
             self.mapping = mapped;
             self.mapping_size = map_size;
             self.mapped_dev = fd_st.st_dev;
@@ -407,7 +371,7 @@ mod unix_shm {
         }
     }
 
-    impl Drop for DepthShmReader {
+    impl Drop for CameraShmReader {
         fn drop(&mut self) {
             self.close_mapping();
         }
@@ -418,118 +382,87 @@ mod unix_shm {
 mod non_unix_shm {
     use super::*;
 
-    pub struct DepthShmReader;
+    pub struct CameraShmReader;
 
-    impl DepthShmReader {
+    impl CameraShmReader {
         pub fn new(name: &str) -> Result<Self, String> {
             validate_shm_name(name)?;
             Ok(Self)
         }
 
-        pub fn read_latest(&mut self, _now_ns: u64, _max_age_ns: u64) -> Option<DepthFrame> {
+        pub fn read_latest(
+            &mut self,
+            _expected_stream_kind: u16,
+            _now_ns: u64,
+            _max_age_ns: u64,
+            _accept_layout: impl FnOnce(&str, &SlotHeader) -> bool,
+        ) -> Option<CameraShmFrame> {
             None
         }
     }
 }
 
-#[cfg(unix)]
-pub use unix_shm::DepthShmReader;
 #[cfg(not(unix))]
-pub use non_unix_shm::DepthShmReader;
+pub use non_unix_shm::CameraShmReader;
+#[cfg(unix)]
+pub use unix_shm::CameraShmReader;
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::CString;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn now_ns() -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0)
-    }
+    #[test]
+    fn ring_reader_roundtrip_and_torn_guard() {
+        assert!(validate_shm_name("/lt_cam_depth").is_ok());
+        assert!(validate_shm_name("no_slash").is_err());
+        assert!(validate_shm_name("/a/b").is_err());
 
-    struct TempShm {
-        name: CString,
-        ptr: *mut u8,
-        len: usize,
-    }
-
-    impl TempShm {
-        fn create(name: &str, slot_count: u32, slot_capacity: u32, gen: u64) -> Self {
-            let len = ring_byte_size(slot_count, slot_capacity).unwrap();
-            let c_name = CString::new(name).unwrap();
-            unsafe {
-                libc::shm_unlink(c_name.as_ptr());
-                let fd = libc::shm_open(
-                    c_name.as_ptr(),
-                    libc::O_CREAT | libc::O_RDWR,
-                    0o600 as libc::mode_t,
-                );
-                assert!(fd >= 0);
-                assert_eq!(libc::ftruncate(fd, len as libc::off_t), 0);
-                let map = libc::mmap(
-                    ptr::null_mut(),
-                    len,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_SHARED,
-                    fd,
-                    0,
-                );
-                libc::close(fd);
-                assert_ne!(map, libc::MAP_FAILED);
-                let base = map as *mut u8;
-                ptr::write_bytes(base, 0, len);
-                let hdr = base as *mut SharedHeader;
-                ptr::write_unaligned(
-                    hdr,
-                    SharedHeader {
-                        magic: SHM_MAGIC,
-                        schema_version: SHM_SCHEMA_VERSION,
-                        header_size: size_of::<SharedHeader>() as u16,
-                        slot_header_size: size_of::<SlotHeader>() as u16,
-                        slot_count: slot_count as u16,
-                        slot_capacity,
-                        active_slot: 0,
-                        flags: 0,
-                        reserved0: 0,
-                        published_sequence: 0,
-                        created_timestamp_ns: now_ns(),
-                        writer_heartbeat_ns: now_ns(),
-                        source_generation: gen,
-                    },
-                );
-                Self {
-                    name: c_name,
-                    ptr: base,
-                    len,
-                }
-            }
+        #[repr(align(64))]
+        struct Buf([u8; 1024]);
+        let mut buf = Buf([0; 1024]);
+        let slot_cap = 32u32;
+        let len = ring_byte_size(2, slot_cap).unwrap();
+        let base = buf.0.as_mut_ptr();
+        let hdr = base as *mut SharedHeader;
+        unsafe {
+            ptr::write_unaligned(
+                hdr,
+                SharedHeader {
+                    magic: SHM_MAGIC,
+                    schema_version: SHM_SCHEMA_VERSION,
+                    header_size: size_of::<SharedHeader>() as u16,
+                    slot_header_size: size_of::<SlotHeader>() as u16,
+                    slot_count: 2,
+                    slot_capacity: slot_cap,
+                    active_slot: 0,
+                    flags: 0,
+                    reserved0: 0,
+                    published_sequence: 0,
+                    created_timestamp_ns: 1,
+                    writer_heartbeat_ns: 1,
+                    source_generation: 7,
+                },
+            );
         }
-
-        fn write_depth(&self, seq: u64, ts_ns: u64, w: u32, h: u32, payload: &[u8], torn: bool) {
-            unsafe {
-                let hdr = self.ptr as *mut SharedHeader;
-                let snap = ptr::read_unaligned(hdr);
-                let slot_size = size_of::<SlotHeader>() + snap.slot_capacity as usize;
-                let idx = ((seq - 1) % snap.slot_count as u64) as usize;
-                let slot_base = self.ptr.add(size_of::<SharedHeader>() + idx * slot_size);
-                let slot_ptr = slot_base as *mut SlotHeader;
-                let mut enc = [0u8; 16];
-                enc[..5].copy_from_slice(b"16UC1");
-                let mut fid = [0u8; 64];
-                fid[..12].copy_from_slice(b"camera_depth");
-                let token = seq * 2;
-                let s = SlotHeader {
-                    guard_begin: if torn { seq * 2 + 1 } else { token },
+        let payload = [0xE8u8, 0x03].repeat(12); // 4x3 uint16
+        let write_slot = |seq: u64, ts_ns: u64, torn: bool| unsafe {
+            let slot_size = size_of::<SlotHeader>() + slot_cap as usize;
+            let idx = ((seq - 1) % 2) as usize;
+            let slot_base = base.add(size_of::<SharedHeader>() + idx * slot_size);
+            let mut enc = [0u8; 16];
+            enc[..5].copy_from_slice(b"16UC1");
+            let token = seq * 2;
+            ptr::write_unaligned(
+                slot_base as *mut SlotHeader,
+                SlotHeader {
+                    guard_begin: if torn { token + 1 } else { token },
                     sequence: seq,
                     timestamp_ns: ts_ns,
-                    width: w,
-                    height: h,
-                    stride: w * 2,
+                    width: 4,
+                    height: 3,
+                    stride: 8,
                     payload_size: payload.len() as u32,
-                    payload_capacity: snap.slot_capacity,
+                    payload_capacity: slot_cap,
                     payload_crc32: 0,
                     flags: 0,
                     reserved0: 0,
@@ -538,7 +471,7 @@ mod tests {
                     schema_version: SHM_SCHEMA_VERSION,
                     header_size: size_of::<SlotHeader>() as u16,
                     encoding: enc,
-                    frame_id: fid,
+                    frame_id: [0u8; 64],
                     fx: 615.0,
                     fy: 615.0,
                     cx: 320.0,
@@ -551,53 +484,21 @@ mod tests {
                     dist_k3: 0.0,
                     reserved1: [0u8; 24],
                     guard_end: if torn { 0 } else { token },
-                };
-                ptr::write_unaligned(slot_ptr, s);
-                ptr::copy_nonoverlapping(
-                    payload.as_ptr(),
-                    slot_base.add(size_of::<SlotHeader>()),
-                    payload.len(),
-                );
-                fence(Ordering::Release);
-                (*(ptr::addr_of!((*hdr).active_slot) as *const AtomicU32))
-                    .store(idx as u32, Ordering::Release);
-                (*(ptr::addr_of!((*hdr).published_sequence) as *const AtomicU64))
-                    .store(seq, Ordering::Release);
-            }
-        }
-    }
+                },
+            );
+            ptr::copy_nonoverlapping(payload.as_ptr(), slot_base.add(size_of::<SlotHeader>()), payload.len());
+            fence(Ordering::Release);
+            (*(addr_of!((*hdr).active_slot) as *const AtomicU32)).store(idx as u32, Ordering::Release);
+            (*(addr_of!((*hdr).published_sequence) as *const AtomicU64)).store(seq, Ordering::Release);
+        };
 
-    impl Drop for TempShm {
-        fn drop(&mut self) {
-            unsafe {
-                libc::munmap(self.ptr as *mut libc::c_void, self.len);
-                libc::shm_unlink(self.name.as_ptr());
-            }
-        }
-    }
-
-    #[test]
-    fn depth_shm_roundtrip() {
-        let shm_name = format!("/lt_depth_test_{}", std::process::id());
-        let writer = TempShm::create(&shm_name, 2, 4096, 11);
-        let mut reader = DepthShmReader::new(&shm_name).unwrap();
-        let ts = now_ns();
-        let payload = vec![0xE8, 0x03].repeat(12); // 4x3 uint16 (1000 mm = 1.0 m)
-        writer.write_depth(1, ts, 4, 3, &payload, true);
-        assert!(reader.read_latest(ts + 1_000_000, 1_000_000_000).is_none());
-
-        writer.write_depth(2, ts + 2_000_000, 4, 3, &payload, false);
-        let frame = reader
-            .read_latest(ts + 5_000_000, 1_000_000_000)
-            .expect("valid depth frame");
-        assert_eq!(frame.width, 4);
-        assert_eq!(frame.height, 3);
-        assert_eq!(frame.encoding, "16UC1");
-        assert_eq!(frame.source, "shm");
-        assert_eq!(frame.data, payload);
-        let intr = frame.inline_intrinsics.expect("inline intrinsics");
-        assert!((intr.fx - 615.0).abs() < 1e-6);
-        assert!((intr.depth_scale - 0.001).abs() < 1e-9);
-        assert!(reader.read_latest(ts + 6_000_000, 1_000_000_000).is_none());
+        let mut reader = RingFrameReaderCore::new();
+        write_slot(1, 10_000_000, true);
+        assert!(unsafe { reader.read_latest(base, len, STREAM_KIND_DEPTH, 11_000_000, 1_000_000_000, |_, _| true) }.is_none());
+        write_slot(2, 12_000_000, false);
+        let f = unsafe { reader.read_latest(base, len, STREAM_KIND_DEPTH, 15_000_000, 1_000_000_000, |_, _| true) }.unwrap();
+        assert_eq!((f.source_generation, f.sequence, f.encoding.as_str()), (7, 2, "16UC1"));
+        assert_eq!(f.payload, payload);
+        assert!(unsafe { reader.read_latest(base, len, STREAM_KIND_DEPTH, 16_000_000, 1_000_000_000, |_, _| true) }.is_none());
     }
 }

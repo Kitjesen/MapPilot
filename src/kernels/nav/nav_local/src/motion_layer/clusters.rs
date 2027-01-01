@@ -3,7 +3,7 @@
 use super::*;
 
 #[inline(always)]
-fn expand_col_seg(mut seg: u64, col: u64) -> u64 {
+fn expand_col_seg(mut seg: u128, col: u128) -> u128 {
     if seg != col {
         loop {
             let exp = (seg | (seg << 1) | (seg << 2) | (seg >> 1) | (seg >> 2)) & col;
@@ -22,41 +22,35 @@ fn has_rigid_shift(
     voxel_size_m: f64,
     leading_free_ratio: f64,
 ) -> bool {
-    let dx = end.cx - start.cx;
-    let dy = end.cy - start.cy;
+    let (dx, dy) = (end.cx - start.cx, end.cy - start.cy);
     let disp = dx.hypot(dy);
     if !disp.is_finite() || disp <= 1e-6 {
         return false;
     }
-    let raw = (dy.atan2(dx) / (PI / 8.0)).round() as i32;
-    let dir = (((raw % 16) + 16) % 16) as usize;
-    let opp = (dir + 8) % 16;
+    let dir = (dy.atan2(dx) / (PI / 8.0)).round().rem_euclid(16.0) as usize & 15;
+    let opp = (dir + 8) & 15;
     let ek_disp = dx * SUPPORT_DIRECTIONS[dir][0] + dy * SUPPORT_DIRECTIONS[dir][1];
     if !ek_disp.is_finite() || ek_disp <= 1e-6 {
         return false;
     }
     let dmax = end.max_proj[dir] - start.max_proj[dir];
     let dmin = start.max_proj[opp] - end.max_proj[opp];
-    let span_delta = (dmax - dmin).abs();
-    const MIN_BOUNDARY_ADVANCE_RATIO: f64 = 0.45;
-    const MAX_SPAN_CHANGE_RATIO: f64 = 0.75;
-    if dmin.min(dmax) >= MIN_BOUNDARY_ADVANCE_RATIO * ek_disp
-        && span_delta <= MAX_SPAN_CHANGE_RATIO * ek_disp + voxel_size_m
-    {
+    if dmin.min(dmax) >= 0.45 * ek_disp && (dmax - dmin).abs() <= 0.75 * ek_disp + voxel_size_m {
         return true;
     }
-    // Blind-corner emergence: trailing edge stays occluded/pinned while the leading
-    // face advances cleanly into previously-observed free air.
-    const BLIND_CORNER_MIN_DISP_M: f64 = 0.14;
-    const BLIND_CORNER_MIN_ADVANCE_RATIO: f64 = 0.65;
-    const BLIND_CORNER_MIN_FREE_RATIO: f64 = 0.25;
-    ek_disp >= BLIND_CORNER_MIN_DISP_M
-        && dmax >= BLIND_CORNER_MIN_ADVANCE_RATIO * ek_disp
-        && dmin >= -voxel_size_m
-        && leading_free_ratio >= BLIND_CORNER_MIN_FREE_RATIO
+    // Blind-corner emergence: trailing edge stays occluded/pinned while leading face advances into free air.
+    ek_disp >= 0.14 && dmax >= 0.65 * ek_disp && dmin >= -voxel_size_m && leading_free_ratio >= 0.25
 }
 
 impl MotionLayer {
+    #[inline]
+    fn apply_cluster_limit(&mut self, max_clusters: usize) -> usize {
+        let cap = |len: usize| if max_clusters == 0 { len } else { max_clusters.min(len) };
+        self.last_clusters_keep = cap(self.last_clusters_scratch.len());
+        self.last_observed_keep = cap(self.last_observed_scratch.len());
+        self.last_clusters_keep
+    }
+
     pub fn prepare_predicted_volumes(&mut self, now_s: f64) -> usize {
         self.prepare_predicted_volumes_with_static(now_s, |_, _, _| false)
     }
@@ -75,11 +69,9 @@ impl MotionLayer {
             is_persistent_static,
         );
         self.last_volumes_scratch.clear();
-        let min_speed = self.config.dynamic_min_speed_mps;
-        let max_speed = self.config.dynamic_max_speed_mps;
+        let (min_speed, max_speed) = (self.config.dynamic_min_speed_mps, self.config.dynamic_max_speed_mps);
         let half_voxel = self.config.voxel_size_m * 0.5;
-        for ci in 0..cluster_count {
-            let cluster = self.last_clusters_scratch[ci];
+        for &cluster in &self.last_clusters_scratch[..cluster_count] {
             let speed = cluster.vx.hypot(cluster.vy);
             if !speed.is_finite() || speed < min_speed || speed > max_speed {
                 continue;
@@ -109,74 +101,49 @@ impl MotionLayer {
         if self.last_sensor_origin.valid == 0 {
             return false;
         }
-        let ox = self.last_sensor_origin.x;
-        let oy = self.last_sensor_origin.y;
-        let oz = self.last_sensor_origin.z;
+        let (ox, oy, oz) = (self.last_sensor_origin.x, self.last_sensor_origin.y, self.last_sensor_origin.z);
         let r_xy = (cluster.x - ox).hypot(cluster.y - oy);
         if !r_xy.is_finite() || r_xy <= 0.25 {
             return false;
         }
         const FOV_EDGE_TOL_RAD: f64 = 3.0 * PI / 180.0;
-
         let elev_c = (cluster.z - oz).atan2(r_xy);
-        let near_lower = (elev_c - self.sensor_min_elev_rad).abs() <= FOV_EDGE_TOL_RAD;
-        let near_upper = (elev_c - self.sensor_max_elev_rad).abs() <= FOV_EDGE_TOL_RAD;
-        if !near_lower && !near_upper {
+        if (elev_c - self.sensor_min_elev_rad).abs() > FOV_EDGE_TOL_RAD
+            && (elev_c - self.sensor_max_elev_rad).abs() > FOV_EDGE_TOL_RAD
+        {
             return false;
         }
 
-        // Near sensor vertical FoV limit: require observed ray-cleared/free trailing
-        // space behind the cluster; FoV-clipped static terrain/ceilings vanish outside
-        // the FoV without any clearing rays passing through the vacated voxels.
-        let inv_voxel = self.inv_voxel_size;
         let min_free_s = (cur_stamp - cluster.age_s)
             .max(cur_stamp - self.config.ray_clearing_interval_s.max(0.25) - 0.1)
             - 1e-6;
         let has_vacated_free_at = |wx: f64, wy: f64, wz: f64| -> bool {
-            let base = make_key_for_inv(wx as f32, wy as f32, wz as f32, inv_voxel);
-            for dx in -1..=1 {
-                for dy in -1..=1 {
-                    let k = VoxelKey {
-                        x: base.x + dx,
-                        y: base.y + dy,
-                        z: base.z,
-                    };
-                    if let Some(c) = self.hit_cells.find(k) {
-                        if c.free_frames > 0 && c.last_free_s > c.last_hit_s {
-                            return true;
-                        }
-                    } else if dx == 0 && dy == 0 {
-                        if let Some(fc) = self.free_cells.find(k) {
-                            if fc.last_free_s >= min_free_s {
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-            false
+            let base = make_key_for_inv(wx as f32, wy as f32, wz as f32, self.inv_voxel_size);
+            self.count_hit_cells_box(base, -1..=1, -1..=1, 0..=0, 1, |c| {
+                c.free_frames > 0 && c.last_free_s > c.last_hit_s
+            }) > 0
+                || (self.hit_cells.find(base).is_none()
+                    && self.free_cells.find(base).is_some_and(|fc| fc.last_free_s >= min_free_s))
         };
 
-        if let Some(s) = start {
-            if has_vacated_free_at(s.cx, s.cy, s.cz) {
-                return false;
-            }
+        if start.is_some_and(|s| has_vacated_free_at(s.cx, s.cy, s.cz)) {
+            return false;
         }
         let speed = cluster.vx.hypot(cluster.vy);
         if speed > 1e-6 {
             let wake_d = cluster.radius_xy + self.config.voxel_size_m;
-            let wx = cluster.x - (cluster.vx / speed) * wake_d;
-            let wy = cluster.y - (cluster.vy / speed) * wake_d;
-            if has_vacated_free_at(wx, wy, cluster.z) {
+            if has_vacated_free_at(
+                cluster.x - (cluster.vx / speed) * wake_d,
+                cluster.y - (cluster.vy / speed) * wake_d,
+                cluster.z,
+            ) {
                 return false;
             }
         }
         true
     }
 
-    // Reject static-structure phantoms across walls, cylinders/barrels, columns, racks, and
-    // corners whose lower band or surface skin gets grazed or ray-cleared while the rigid static
-    // body sits directly above or flush alongside.
+    // Reject static-structure phantoms across walls, cylinders/barrels, columns, racks, and corners.
     fn is_static_structure_phantom(
         &self,
         cluster: &LtDynamicCluster,
@@ -190,167 +157,86 @@ impl MotionLayer {
             return false;
         }
         let voxel = self.config.voxel_size_m;
-        let mut min_width = f64::INFINITY;
-        let mut min_dir = 0usize;
+        let (mut min_width, mut min_dir) = (f64::INFINITY, 0usize);
         for d in 0..8 {
             let w = (support.max_proj[d] + support.max_proj[d + 8]).max(0.0);
             if w < min_width {
-                min_width = w;
-                min_dir = d;
+                (min_width, min_dir) = (w, d);
             }
         }
         let tan_dir = (min_dir + 4) % 8;
         let tan_opp = tan_dir + 8;
         let wall_len = (support.max_proj[tan_dir] + support.max_proj[tan_opp]).max(0.0);
 
-        // A steady walking pedestrian's flank can dwell 3-5 frames in an un-cleared upper ring,
-        // promoting it to CellState::Static at static_min_frames=3. Require >= 6 frames for
-        // overhead superstructure checks so moving actors do not self-cancel on their own top ring.
-        let superstructure_min_frames = self.config.static_min_frames.saturating_mul(2).max(6);
+        let super_min = self.config.static_min_frames.saturating_mul(2).max(6);
+        let is_super = |c: &Cell| !c.had_free_obs && c.state == CellState::Static && c.hit_frames >= super_min;
         let members = &self.cluster_members_scratch[member_start..member_start + member_len];
-        let mut adj_pure_static = 0usize;
-        let mut adj_static_cell = 0usize;
-        let mut col_static_near_above = 0usize;
-        let mut col_static_wall_above = 0usize;
+        let (mut adj_pure_static, mut adj_static_cell, mut col_near_above, mut col_wall_above) = (0, 0, 0, 0);
         for &m_idx in members {
             let k = self.candidate_nodes_scratch[m_idx as usize].key;
-            let mut touches_multi = false;
-            let mut touches_static = false;
-            for dx in -1..=1 {
-                for dy in -1..=1 {
-                    if let Some(c) = self.hit_cells.find(VoxelKey {
-                        x: k.x + dx,
-                        y: k.y + dy,
-                        z: k.z,
-                    }) {
-                        if !c.had_free_obs && is_obstacle(c.state) && c.hit_frames >= 2 {
-                            touches_multi = true;
-                            if c.state == CellState::Static {
-                                touches_static = true;
-                            }
-                        }
+            let (mut touches_multi, mut touches_static) = (false, false);
+            self.count_hit_cells_box(k, -1..=1, -1..=1, 0..=0, 1, |c| {
+                if !c.had_free_obs && is_obstacle(c.state) && c.hit_frames >= 2 {
+                    touches_multi = true;
+                    if c.state == CellState::Static {
+                        touches_static = true;
                     }
                 }
-            }
-            if touches_multi {
-                adj_pure_static += 1;
-            }
-            if touches_static {
-                adj_static_cell += 1;
-            }
-            // Check the same XY column directly above for pure multi-frame Static superstructure:
-            // dz = 1..=3 (8-24 cm) is contiguous with any rigid cylinder/column/barrel/wall,
-            // while dz = 1..=5 covers taller cleared lower wall strips.
-            let mut near_above = false;
-            let mut wall_above = false;
-            'above: for dz in 1..=5 {
-                for dx in -1..=1 {
-                    for dy in -1..=1 {
-                        if let Some(c) = self.hit_cells.find(VoxelKey {
-                            x: k.x + dx,
-                            y: k.y + dy,
-                            z: k.z + dz,
-                        }) {
-                            if !c.had_free_obs
-                                && c.state == CellState::Static
-                                && c.hit_frames >= superstructure_min_frames
-                            {
-                                wall_above = true;
-                                if dz <= 3 {
-                                    near_above = true;
-                                }
-                                break 'above;
-                            }
-                        }
-                    }
-                }
-            }
-            if near_above {
-                col_static_near_above += 1;
-            }
-            if wall_above {
-                col_static_wall_above += 1;
-            }
+                touches_static
+            });
+            adj_pure_static += usize::from(touches_multi);
+            adj_static_cell += usize::from(touches_static);
+            let near_above = self.count_hit_cells_box(k, -1..=1, -1..=1, 1..=3, 1, is_super) > 0;
+            let wall_above = near_above || self.count_hit_cells_box(k, -1..=1, -1..=1, 4..=5, 1, is_super) > 0;
+            col_near_above += usize::from(near_above);
+            col_wall_above += usize::from(wall_above);
         }
-        // Any shape (barrel, pillar, column, rack, wall) standing directly beneath its own
-        // contiguous pure-Static upper body.
-        if col_static_near_above * 5 >= member_len * 3 {
-            return true;
-        }
-        // Curved or corner static surface skin (<= 3.5 voxels thick) flush against pure Static cells.
-        if min_width <= 3.5 * voxel && adj_static_cell * 3 >= member_len * 2 {
-            return true;
-        }
-        // Volumetric 3D actors (> 2.5 voxels thick on every axis) skip thin-wall checks.
-        if min_width > 2.5 * voxel {
-            return false;
-        }
-        // Thin planar skin flush against a pure multi-frame static wall.
-        if adj_pure_static * 2 >= member_len {
-            return true;
-        }
-        // Elongated thin lower-wall strip standing directly beneath solid Static wall voxels.
-        if wall_len >= (4.0 * voxel).max(2.0 * min_width)
-            && col_static_wall_above * 2 >= member_len
+        if col_near_above * 5 >= member_len * 3
+            || (min_width <= 3.5 * voxel && adj_static_cell * 3 >= member_len * 2)
         {
             return true;
         }
-
-        // Elongated paper-thin sheet embedded along a continuous wall plane: probe directly
-        // along the true wall tangent (+/- tan_dir) past both ends of the cluster.
+        if min_width > 2.5 * voxel {
+            return false;
+        }
+        if adj_pure_static * 2 >= member_len
+            || (wall_len >= (4.0 * voxel).max(2.0 * min_width) && col_wall_above * 2 >= member_len)
+        {
+            return true;
+        }
         if min_width > 2.2 * voxel || wall_len < (4.0 * voxel).max(2.5 * min_width) {
             return false;
         }
-        let ux = SUPPORT_DIRECTIONS[tan_dir][0];
-        let uy = SUPPORT_DIRECTIONS[tan_dir][1];
-        let nx = -uy;
-        let ny = ux;
+        let [ux, uy] = SUPPORT_DIRECTIONS[tan_dir];
+        let (nx, ny) = (-uy, ux);
         let c_proj = cluster.x * ux + cluster.y * uy;
-        let min_u = -(support.max_proj[tan_opp] + c_proj);
-        let max_u = support.max_proj[tan_dir] - c_proj;
+        let (min_u, max_u) = (-(support.max_proj[tan_opp] + c_proj), support.max_proj[tan_dir] - c_proj);
         let count_wall_hits = |base_u: f64, sign: f64| -> usize {
             let mut hits = 0usize;
             for step in 2..=4 {
                 let d = base_u + sign * (step as f64) * voxel;
-                let wx = cluster.x + ux * d;
-                let wy = cluster.y + uy * d;
+                let (wx, wy) = (cluster.x + ux * d, cluster.y + uy * d);
                 for off_n in -1..=1 {
-                    let px = wx + nx * (off_n as f64) * voxel;
-                    let py = wy + ny * (off_n as f64) * voxel;
-                    for off_z in -1..=3 {
-                        let pz = cluster.z + (off_z as f64) * voxel;
-                        let key = make_key_for_inv(
-                            px as f32,
-                            py as f32,
-                            pz as f32,
-                            self.inv_voxel_size,
-                        );
-                        if let Some(c) = self.hit_cells.find(key) {
-                            if is_obstacle(c.state)
-                                && (c.state == CellState::Static
-                                    || same_frame(c.last_hit_s, cur_stamp))
-                            {
-                                hits += 1;
-                            }
-                        }
-                    }
+                    let base = make_key_for_inv(
+                        (wx + nx * (off_n as f64) * voxel) as f32,
+                        (wy + ny * (off_n as f64) * voxel) as f32,
+                        cluster.z as f32,
+                        self.inv_voxel_size,
+                    );
+                    hits += self.count_hit_cells_box(base, 0..=0, 0..=0, -1..=3, usize::MAX, |c| {
+                        is_obstacle(c.state)
+                            && (c.state == CellState::Static || same_frame(c.last_hit_s, cur_stamp))
+                    });
                 }
             }
             hits
         };
-        let neg_hits = count_wall_hits(min_u, -1.0);
-        let pos_hits = count_wall_hits(max_u, 1.0);
-        if (neg_hits >= 3 && pos_hits >= 3)
+        let (neg_hits, pos_hits) = (count_wall_hits(min_u, -1.0), count_wall_hits(max_u, 1.0));
+        (neg_hits >= 3 && pos_hits >= 3)
             || ((neg_hits >= 3 || pos_hits >= 3) && adj_pure_static * 5 >= member_len)
-        {
-            return true;
-        }
-        false
     }
 
-    // Cross-check confirmed dynamic clusters against long-horizon persistent static occupancy
-    // (e.g., LocalObstacleMap saturated L_MAX) so static obstacles of any shape or height (walls,
-    // barrels, low curbs, columns, stairs) cannot become dynamic phantoms even after 0.45 s decay.
+    // Cross-check confirmed dynamic clusters against long-horizon persistent static occupancy.
     fn is_persistent_static_phantom<F>(
         &self,
         cluster: &LtDynamicCluster,
@@ -365,46 +251,27 @@ impl MotionLayer {
         if !speed.is_finite() || speed <= 1e-6 || member_len == 0 {
             return false;
         }
-        let ux = cluster.vx / speed;
-        let uy = cluster.vy / speed;
+        let (ux, uy) = (cluster.vx / speed, cluster.vy / speed);
         let members = &self.cluster_members_scratch[member_start..member_start + member_len];
-        let mut sat_cells = 0usize;
-        let mut lead_total = 0usize;
-        let mut lead_sat = 0usize;
-        let mut above_sat = 0usize;
+        let (mut sat_cells, mut lead_total, mut lead_sat, mut above_sat) = (0, 0, 0, 0);
         for &m_idx in members {
             let n = self.candidate_nodes_scratch[m_idx as usize];
-            let mx = n.x as f64;
-            let my = n.y as f64;
-            let mz = n.z as f64;
+            let (mx, my, mz) = (n.x as f64, n.y as f64, n.z as f64);
             let at_sat = is_persistent_static(mx, my, mz);
-            if at_sat {
-                sat_cells += 1;
-            }
+            sat_cells += usize::from(at_sat);
             if (mx - cluster.x) * ux + (my - cluster.y) * uy >= 0.0 {
                 lead_total += 1;
-                if at_sat {
-                    lead_sat += 1;
-                }
+                lead_sat += usize::from(at_sat);
             }
-            if is_persistent_static(mx, my, mz + 0.12)
-                || is_persistent_static(mx, my, mz + 0.22)
-                || is_persistent_static(mx, my, mz + 0.32)
-            {
+            if [0.12, 0.22, 0.32].into_iter().any(|dz| is_persistent_static(mx, my, mz + dz)) {
                 above_sat += 1;
             }
         }
-        // Require BOTH body and leading face to sit on persistent static occupancy so a real
-        // moving or standing-then-walking actor advancing into free air is never rejected.
         (sat_cells * 2 >= member_len && lead_sat * 2 >= lead_total.max(1))
             || above_sat * 3 >= member_len * 2
     }
 
-    pub fn prepare_dynamic_clusters(&mut self, max_clusters: usize, now_s: f64) -> usize {
-        self.prepare_dynamic_clusters_with_static(max_clusters, now_s, |_, _, _| false)
-    }
-
-    pub fn prepare_dynamic_clusters_with_static<F>(
+    pub(super) fn prepare_dynamic_clusters_with_static<F>(
         &mut self,
         max_clusters: usize,
         now_s: f64,
@@ -414,130 +281,64 @@ impl MotionLayer {
         F: Fn(f64, f64, f64) -> bool,
     {
         self.prune(now_s);
-        self.last_clusters_scratch.clear();
-        self.last_observed_scratch.clear();
         if self.current_stamp_s >= 0.0
             && now_s >= self.current_stamp_s
             && now_s - self.current_stamp_s > self.config.dynamic_track_ttl_s
         {
             self.current_dynamic_keys.clear();
             self.cluster_tracks.clear();
-            self.last_dynamic_clusters.clear();
-            self.last_observed_clusters.clear();
-            return 0;
+            self.last_clusters_scratch.clear();
+            self.last_observed_scratch.clear();
+            return self.apply_cluster_limit(max_clusters);
         }
         if same_frame(self.last_cluster_update_s, self.current_stamp_s) {
-            let keep = if max_clusters == 0 {
-                self.last_dynamic_clusters.len()
-            } else {
-                max_clusters.min(self.last_dynamic_clusters.len())
-            };
-            self.last_clusters_scratch
-                .extend_from_slice(&self.last_dynamic_clusters[..keep]);
-            let obs_keep = if max_clusters == 0 {
-                self.last_observed_clusters.len()
-            } else {
-                max_clusters.min(self.last_observed_clusters.len())
-            };
-            self.last_observed_scratch
-                .extend_from_slice(&self.last_observed_clusters[..obs_keep]);
-            return keep;
+            return self.apply_cluster_limit(max_clusters);
         }
 
         self.last_cluster_update_s = self.current_stamp_s;
         self.current_dynamic_keys.clear();
-        self.last_dynamic_clusters.clear();
-        self.last_observed_clusters.clear();
-
-        let cur_hit_count = self.current_hit_packed.len() + self.current_hit_overflow.len();
+        self.last_clusters_scratch.clear();
+        self.last_observed_scratch.clear();
         self.candidate_nodes_scratch.clear();
-        self.candidate_nodes_scratch.reserve(cur_hit_count / 2);
+        self.candidate_nodes_scratch.reserve(self.current_hit_packed.len() / 2);
         self.cluster_members_scratch.clear();
 
         let cur_stamp = self.current_stamp_s;
-        let dyn_min_h = self.config.dynamic_min_height_m;
-        let dyn_max_h = self.config.dynamic_max_height_m;
+        let (dyn_min_h, dyn_max_h) = (self.config.dynamic_min_height_m, self.config.dynamic_max_height_m);
 
-        // Dynablox ever-free clustering: restrict dynamic candidates to voxels with prior
-        // verified free-space evidence (`cell.had_free_obs`) so moving actors never bridge
-        // into sloped terrain, curbs, or newly-revealed static walls during 5x5x5 BFS.
+        // Dynablox ever-free clustering: restrict dynamic candidates to voxels with prior free evidence.
+        let mut push_cand = |packed: u64, cell: &Cell| {
+            let h = cell.height as f64;
+            if is_obstacle(cell.state)
+                && cell.had_free_obs
+                && same_frame(cell.last_hit_s, cur_stamp)
+                && h >= dyn_min_h
+                && h <= dyn_max_h
+            {
+                self.candidate_nodes_scratch.push(CandidateNode {
+                    key: unpack_key(packed),
+                    x: cell.x,
+                    y: cell.y,
+                    z: cell.z,
+                    height: cell.height,
+                    next_in_col: u32::MAX,
+                    strong_free: cell.strong_free_obs,
+                    entered_free_this_frame: cell.entered_free_on_last_hit,
+                });
+            }
+        };
         if !self.current_stamp_repeated
             && self.current_hit_packed.len() * 4 >= self.hit_cells.packed_len()
         {
             for shard in &self.hit_cells.shards {
-                for entry in &shard.map.entries {
-                    let cell = &entry.value;
-                    if !same_frame(cell.last_hit_s, cur_stamp)
-                        || !is_obstacle(cell.state)
-                        || !cell.had_free_obs
-                    {
-                        continue;
-                    }
-                    let dh = cell.dynamic_height as f64;
-                    if dh < dyn_min_h || dh > dyn_max_h {
-                        continue;
-                    }
-                    self.candidate_nodes_scratch.push(CandidateNode {
-                        key: unpack_key(entry.packed),
-                        x: cell.x,
-                        y: cell.y,
-                        z: cell.z,
-                        dynamic_height: cell.dynamic_height,
-                        next_in_col: u32::MAX,
-                        strong_free: cell.strong_free_obs,
-                        entered_free_this_frame: cell.entered_free_on_last_hit,
-                        visited: false,
-                        in_grid: false,
-                    });
+                for entry in &shard.entries {
+                    push_cand(entry.packed, &entry.value);
                 }
             }
         } else {
             for &packed in &self.current_hit_packed {
                 if let Some(cell) = self.hit_cells.find_packed(packed) {
-                    let dh = cell.dynamic_height as f64;
-                    if is_obstacle(cell.state)
-                        && cell.had_free_obs
-                        && same_frame(cell.last_hit_s, cur_stamp)
-                        && dh >= dyn_min_h
-                        && dh <= dyn_max_h
-                    {
-                        self.candidate_nodes_scratch.push(CandidateNode {
-                            key: unpack_key(packed),
-                            x: cell.x,
-                            y: cell.y,
-                            z: cell.z,
-                            dynamic_height: cell.dynamic_height,
-                            next_in_col: u32::MAX,
-                            strong_free: cell.strong_free_obs,
-                            entered_free_this_frame: cell.entered_free_on_last_hit,
-                            visited: false,
-                            in_grid: false,
-                        });
-                    }
-                }
-            }
-        }
-        for &key in &self.current_hit_overflow {
-            if let Some(cell) = self.hit_cells.find(key) {
-                let dh = cell.dynamic_height as f64;
-                if is_obstacle(cell.state)
-                    && cell.had_free_obs
-                    && same_frame(cell.last_hit_s, cur_stamp)
-                    && dh >= dyn_min_h
-                    && dh <= dyn_max_h
-                {
-                    self.candidate_nodes_scratch.push(CandidateNode {
-                        key,
-                        x: cell.x,
-                        y: cell.y,
-                        z: cell.z,
-                        dynamic_height: cell.dynamic_height,
-                        next_in_col: u32::MAX,
-                        strong_free: cell.strong_free_obs,
-                        entered_free_this_frame: cell.entered_free_on_last_hit,
-                        visited: false,
-                        in_grid: false,
-                    });
+                    push_cand(packed, cell);
                 }
             }
         }
@@ -550,7 +351,9 @@ impl MotionLayer {
             strong_free_cells: usize,
             support: SupportProfile,
         }
-        let tracking = self.cluster_tracks.iter().any(|track| track.confirmed);
+        let raw_min_cells = self.config.dynamic_min_cells;
+        let has_confirmed = self.cluster_tracks.iter().any(|t| t.confirmed);
+        let min_cells = if has_confirmed { raw_min_cells.min(3) } else { raw_min_cells };
         let finish_cluster = |nodes: &[CandidateNode],
                               members: &mut Vec<u32>,
                               member_start: usize,
@@ -559,15 +362,11 @@ impl MotionLayer {
                               sz: f64,
                               prior_free_cells: usize,
                               strong_free_cells: usize,
-                              min_cells: usize,
                               candidates: &mut Vec<Candidate>| {
             let member_len = members.len() - member_start;
-            // A partially observed confirmed track can retain its identity on sparse scans
-            // (e.g. 4k-pt LiDAR at 1.5-3 m where a moving body spans 4-7 voxels and rear voxels
-            // overlap the prior frame) while still requiring free-space evidence; never seeds a new track.
             if member_len < min_cells
-                && !(tracking
-                    && member_len >= min_cells.div_ceil(2)
+                && !(has_confirmed
+                    && member_len >= 2
                     && strong_free_cells * 2 >= member_len
                     && prior_free_cells >= 2)
             {
@@ -575,51 +374,25 @@ impl MotionLayer {
                 return;
             }
             let inv_m = 1.0 / (member_len as f64);
-            let cx = sx * inv_m;
-            let cy = sy * inv_m;
-            let cz = sz * inv_m;
-            let mut max_p = [f64::NEG_INFINITY; 8];
-            let mut min_p = [f64::INFINITY; 8];
-            let mut radius_xy_sq = 0.0f64;
-            let mut height = 0.0f32;
-            let mut c_min_z = f64::INFINITY;
-            let mut c_max_z = f64::NEG_INFINITY;
-            const C22: f64 = SUPPORT_DIRECTIONS[1][0];
-            const S22: f64 = SUPPORT_DIRECTIONS[1][1];
-            const C45: f64 = SUPPORT_DIRECTIONS[2][0];
+            let (cx, cy, cz) = (sx * inv_m, sy * inv_m, sz * inv_m);
+            let (mut max_p, mut min_p) = ([f64::NEG_INFINITY; 8], [f64::INFINITY; 8]);
+            let (mut radius_xy_sq, mut height) = (0.0f64, 0.0f32);
+            let (mut c_min_z, mut c_max_z) = (f64::INFINITY, f64::NEG_INFINITY);
             for &m_idx in &members[member_start..member_start + member_len] {
                 let mnode = nodes[m_idx as usize];
-                let mx = mnode.x as f64;
-                let my = mnode.y as f64;
-                let mz = mnode.z as f64;
-                // 8 half-circle projections computed with 5 muls instead of 16.
-                let mx_c22 = mx * C22;
-                let my_s22 = my * S22;
-                let mx_s22 = mx * S22;
-                let my_c22 = my * C22;
+                let (mx, my, mz) = (mnode.x as f64, mnode.y as f64, mnode.z as f64);
+                let (mx_c22, my_s22, mx_s22, my_c22) = (mx * C22, my * S22, mx * S22, my * C22);
                 let projs = [
-                    mx,
-                    mx_c22 + my_s22,
-                    (mx + my) * C45,
-                    mx_s22 + my_c22,
-                    my,
-                    my_c22 - mx_s22,
-                    (my - mx) * C45,
-                    my_s22 - mx_c22,
+                    mx, mx_c22 + my_s22, (mx + my) * FRAC_1_SQRT_2, mx_s22 + my_c22,
+                    my, my_c22 - mx_s22, (my - mx) * FRAC_1_SQRT_2, my_s22 - mx_c22,
                 ];
                 for d in 0..8 {
-                    let proj = projs[d];
-                    if proj > max_p[d] {
-                        max_p[d] = proj;
-                    }
-                    if proj < min_p[d] {
-                        min_p[d] = proj;
-                    }
+                    max_p[d] = max_p[d].max(projs[d]);
+                    min_p[d] = min_p[d].min(projs[d]);
                 }
-                let ddx = mx - cx;
-                let ddy = my - cy;
+                let (ddx, ddy) = (mx - cx, my - cy);
                 radius_xy_sq = radius_xy_sq.max(ddx * ddx + ddy * ddy);
-                height = height.max(mnode.dynamic_height);
+                height = height.max(mnode.height);
                 c_min_z = c_min_z.min(mz);
                 c_max_z = c_max_z.max(mz);
             }
@@ -628,104 +401,57 @@ impl MotionLayer {
                 max_proj[d] = max_p[d];
                 max_proj[d + 8] = -min_p[d];
             }
-            let support = SupportProfile { max_proj, cx, cy, cz };
             candidates.push(Candidate {
                 cluster: LtDynamicCluster {
-                    id: 0,
-                    cells: member_len,
-                    x: cx,
-                    y: cy,
-                    z: cz,
-                    vx: 0.0,
-                    vy: 0.0,
-                    vz: 0.0,
-                    age_s: 0.0,
-                    confidence: 0.0,
-                    radius_xy: radius_xy_sq.sqrt(),
-                    min_z: c_min_z,
-                    max_z: c_max_z,
-                    height,
+                    id: 0, cells: member_len, x: cx, y: cy, z: cz,
+                    vx: 0.0, vy: 0.0, vz: 0.0, age_s: 0.0, confidence: 0.0,
+                    radius_xy: radius_xy_sq.sqrt(), min_z: c_min_z, max_z: c_max_z, height,
                 },
-                member_start,
-                member_len,
-                prior_free_cells,
-                strong_free_cells,
-                support,
+                member_start, member_len, prior_free_cells, strong_free_cells,
+                support: SupportProfile { max_proj, cx, cy, cz },
             });
         };
 
         let mut candidates: Vec<Candidate> = Vec::new();
-        let raw_min_cells = self.config.dynamic_min_cells;
-        // Allow smaller ever-free cores (>= 3 voxels) exclusively to keep already-confirmed
-        // moving tracks alive when entering narrow near-sensor clearing cones; new tracks still
-        // require the full `raw_min_cells` threshold.
-        let has_confirmed_tracks = self.cluster_tracks.iter().any(|t| t.confirmed);
-        let min_cells = if has_confirmed_tracks {
-            raw_min_cells.min(3)
-        } else {
-            raw_min_cells
-        };
-
         if !self.candidate_nodes_scratch.is_empty() {
-            let first_key = self.candidate_nodes_scratch[0].key;
-            let mut min_x = first_key.x;
-            let mut max_x = first_key.x;
-            let mut min_y = first_key.y;
-            let mut max_y = first_key.y;
-            let mut min_z = first_key.z;
-            let mut max_z = first_key.z;
+            let fk = self.candidate_nodes_scratch[0].key;
+            let (mut min_x, mut max_x, mut min_y, mut max_y, mut min_z, mut max_z) =
+                (fk.x, fk.x, fk.y, fk.y, fk.z, fk.z);
             for node in &self.candidate_nodes_scratch {
-                min_x = min_x.min(node.key.x);
-                max_x = max_x.max(node.key.x);
-                min_y = min_y.min(node.key.y);
-                max_y = max_y.max(node.key.y);
-                min_z = min_z.min(node.key.z);
-                max_z = max_z.max(node.key.z);
+                min_x = min_x.min(node.key.x); max_x = max_x.max(node.key.x);
+                min_y = min_y.min(node.key.y); max_y = max_y.max(node.key.y);
+                min_z = min_z.min(node.key.z); max_z = max_z.max(node.key.z);
             }
-            let span_x = (max_x as i64) - (min_x as i64) + 1;
-            let span_y = (max_y as i64) - (min_y as i64) + 1;
-            let span_z = (max_z as i64) - (min_z as i64) + 1;
-            let coords_safe = min_x.abs() <= SAFE_WINDOW_COORD_LIMIT
-                && max_x.abs() <= SAFE_WINDOW_COORD_LIMIT
-                && min_y.abs() <= SAFE_WINDOW_COORD_LIMIT
-                && max_y.abs() <= SAFE_WINDOW_COORD_LIMIT
-                && min_z.abs() <= SAFE_WINDOW_COORD_LIMIT
-                && max_z.abs() <= SAFE_WINDOW_COORD_LIMIT;
+            let (span_x, span_y, span_z) = (
+                (max_x as i64) - (min_x as i64) + 1,
+                (max_y as i64) - (min_y as i64) + 1,
+                (max_z as i64) - (min_z as i64) + 1,
+            );
+            let coords_safe = [min_x, max_x, min_y, max_y, min_z, max_z]
+                .into_iter()
+                .all(|v| v.abs() <= SAFE_WINDOW_COORD_LIMIT);
 
-            // Fast vertical-segment BFS: when all candidates fit in a <=384x384x64 box
-            // (<=160k columns), pack each (x,y) column's Z profile into one u64 bitmask.
-            // Eliminates hash-table construction/probes and checks 5x5x5 neighborhoods
-            // per vertical column segment instead of per voxel.
             const MAX_COL_SPAN_XY: i64 = 512;
             const MAX_COL_CELLS: i64 = 262_144;
-            let use_col_fast = coords_safe
-                && span_x <= MAX_COL_SPAN_XY
-                && span_y <= MAX_COL_SPAN_XY
-                && span_z <= 64
-                && span_x * span_y <= MAX_COL_CELLS;
-
-            let node_count = self.candidate_nodes_scratch.len();
-            if use_col_fast {
-                let sx_u = span_x as usize;
-                let sy_u = span_y as usize;
+            if coords_safe && span_x <= MAX_COL_SPAN_XY && span_y <= MAX_COL_SPAN_XY && span_z <= 128 && span_x * span_y <= MAX_COL_CELLS {
+                let (sx_u, sy_u) = (span_x as usize, span_y as usize);
                 let cells = sx_u * sy_u;
                 if self.col_z_mask.len() < cells {
                     self.col_z_mask.resize(cells, 0);
                     self.col_head.resize(cells, u32::MAX);
                 }
                 self.col_touched.clear();
-                for i in 0..node_count {
+                for i in 0..self.candidate_nodes_scratch.len() {
                     let k = self.candidate_nodes_scratch[i].key;
                     let xy = ((k.y - min_y) as usize) * sx_u + ((k.x - min_x) as usize);
-                    let bit = 1u64 << ((k.z - min_z) as u32);
+                    let bit = 1u128 << ((k.z - min_z) as u32);
                     let prev_m = self.col_z_mask[xy];
                     if prev_m == 0 {
                         self.col_touched.push(xy as u32);
                     }
                     if (prev_m & bit) == 0 {
                         self.col_z_mask[xy] = prev_m | bit;
-                        let head = self.col_head[xy];
-                        self.candidate_nodes_scratch[i].next_in_col = head;
+                        self.candidate_nodes_scratch[i].next_in_col = self.col_head[xy];
                         self.col_head[xy] = i as u32;
                     }
                 }
@@ -733,10 +459,8 @@ impl MotionLayer {
                 let col_z = &mut self.col_z_mask[..cells];
                 let col_head = &self.col_head[..cells];
                 let nodes = &self.candidate_nodes_scratch;
-                let gx_max = sx_u - 1;
-                let gy_max = sy_u - 1;
+                let (gx_max, gy_max) = (sx_u - 1, sy_u - 1);
 
-                // Seed BFS directly from touched columns (~4x fewer checks than scanning all nodes).
                 for &s_xy_u32 in &self.col_touched {
                     let s_xy = s_xy_u32 as usize;
                     while col_z[s_xy] != 0 {
@@ -744,36 +468,23 @@ impl MotionLayer {
                         let seg0 = expand_col_seg(col0 & col0.wrapping_neg(), col0);
                         col_z[s_xy] = col0 & !seg0;
                         let s_ry = s_xy / sx_u;
-                        let s_rx = s_xy - s_ry * sx_u;
                         self.seg_queue_scratch.clear();
-                        self.seg_queue_scratch.push((s_rx as u16, s_ry as u16, seg0));
-                        let mut q_head = 0usize;
-                        let mut sx = 0.0f64;
-                        let mut sy = 0.0f64;
-                        let mut sz = 0.0f64;
+                        self.seg_queue_scratch.push(((s_xy - s_ry * sx_u) as u16, s_ry as u16, seg0));
+                        let (mut q_head, mut sx, mut sy, mut sz) = (0usize, 0.0f64, 0.0f64, 0.0f64);
                         let member_start = self.cluster_members_scratch.len();
-                        let mut prior_free_cells = 0usize;
-                        let mut strong_free_cells = 0usize;
+                        let (mut prior_free_cells, mut strong_free_cells) = (0usize, 0usize);
 
-                        // Always test `(seg & bit) != 0`: `col_head[xy]` retains earlier segments
-                        // even after `col_z[xy]` clears them, so `seg == col_z[xy]` does NOT mean
-                        // the whole column belongs to this segment.
-                        let mut emit_col_seg = |xy: usize, seg: u64, members: &mut Vec<u32>| {
+                        let mut emit_col_seg = |xy: usize, seg: u128, members: &mut Vec<u32>| {
                             let mut idx = col_head[xy];
                             while idx != u32::MAX {
                                 let n = &nodes[idx as usize];
-                                let bit = 1u64 << ((n.key.z - min_z) as u32);
-                                if (seg & bit) != 0 {
+                                if (seg & (1u128 << ((n.key.z - min_z) as u32))) != 0 {
                                     sx += n.x as f64;
                                     sy += n.y as f64;
                                     sz += n.z as f64;
                                     members.push(idx);
-                                    if n.entered_free_this_frame {
-                                        prior_free_cells += 1;
-                                    }
-                                    if n.strong_free {
-                                        strong_free_cells += 1;
-                                    }
+                                    prior_free_cells += usize::from(n.entered_free_this_frame);
+                                    strong_free_cells += usize::from(n.strong_free);
                                 }
                                 idx = n.next_in_col;
                             }
@@ -783,19 +494,12 @@ impl MotionLayer {
                         while q_head < self.seg_queue_scratch.len() {
                             let (ux_u16, uy_u16, seg) = self.seg_queue_scratch[q_head];
                             q_head += 1;
-                            let ux = ux_u16 as usize;
-                            let uy = uy_u16 as usize;
+                            let (ux, uy) = (ux_u16 as usize, uy_u16 as usize);
                             let q_z = seg | (seg << 1) | (seg << 2) | (seg >> 1) | (seg >> 2);
-                            let nx0 = ux.saturating_sub(2);
-                            let nx1 = (ux + 2).min(gx_max);
-                            let ny0 = uy.saturating_sub(2);
-                            let ny1 = (uy + 2).min(gy_max);
-                            for ny in ny0..=ny1 {
+                            let (nx0, nx1) = (ux.saturating_sub(2), (ux + 2).min(gx_max));
+                            for ny in uy.saturating_sub(2)..=(uy + 2).min(gy_max) {
                                 let row = ny * sx_u;
-                                let mut row_or = 0u64;
-                                for &c in &col_z[row + nx0..=row + nx1] {
-                                    row_or |= c;
-                                }
+                                let row_or = col_z[row + nx0..=row + nx1].iter().fold(0u128, |a, &c| a | c);
                                 if (row_or & q_z) == 0 {
                                     continue;
                                 }
@@ -803,254 +507,33 @@ impl MotionLayer {
                                     let nxy = row + nx;
                                     let col = col_z[nxy];
                                     let hit = col & q_z;
-                                    if hit == 0 {
-                                        continue;
+                                    if hit != 0 {
+                                        let nseg = expand_col_seg(hit, col);
+                                        col_z[nxy] = col & !nseg;
+                                        emit_col_seg(nxy, nseg, &mut self.cluster_members_scratch);
+                                        self.seg_queue_scratch.push((nx as u16, ny as u16, nseg));
                                     }
-                                    let nseg = expand_col_seg(hit, col);
-                                    col_z[nxy] = col & !nseg;
-                                    emit_col_seg(nxy, nseg, &mut self.cluster_members_scratch);
-                                    self.seg_queue_scratch.push((nx as u16, ny as u16, nseg));
                                 }
                             }
                         }
 
                         finish_cluster(
-                            nodes,
-                            &mut self.cluster_members_scratch,
-                            member_start,
-                            sx,
-                            sy,
-                            sz,
-                            prior_free_cells,
-                            strong_free_cells,
-                            min_cells,
-                            &mut candidates,
+                            nodes, &mut self.cluster_members_scratch, member_start,
+                            sx, sy, sz, prior_free_cells, strong_free_cells, &mut candidates,
                         );
                     }
                 }
 
-                // BFS clears every touched col_z_mask bit to 0; reset col_head in O(touched_cols).
                 for &xy in &self.col_touched {
                     debug_assert_eq!(self.col_z_mask[xy as usize], 0);
                     self.col_head[xy as usize] = u32::MAX;
                 }
                 self.col_touched.clear();
-            } else {
-                // Fallback for oversized spans (>384xy or >64z) or extreme coordinates.
-                self.candidate_index_scratch.clear();
-                self.candidate_index_scratch.reserve(node_count.max(256));
-                for i in 0..node_count {
-                    let key = self.candidate_nodes_scratch[i].key;
-                    let _ = self.candidate_index_scratch.emplace(key, i as u32);
-                }
-                let mut gx0 = min_x;
-                let mut gx1 = max_x;
-                let mut gy0 = min_y;
-                let mut gy1 = max_y;
-                let mut gz0 = min_z;
-                let mut gz1 = max_z;
-                let use_grid = coords_safe;
-                let mut all_in_grid = coords_safe;
-                const MAX_CAND_GRID_BITS: i64 = 3_200_000;
-                const MAX_CAND_GRID_SPAN_XY: i64 = 384;
-                let padded_span_x = (span_x + 63) & !63;
-                let total_grid_bits = padded_span_x
-                    .saturating_mul(span_y)
-                    .saturating_mul(span_z);
-                if use_grid
-                    && (span_x > MAX_CAND_GRID_SPAN_XY
-                        || span_y > MAX_CAND_GRID_SPAN_XY
-                        || span_z > (MAX_CAND_GRID_Z as i64)
-                        || total_grid_bits > MAX_CAND_GRID_BITS)
-                {
-                    all_in_grid = false;
-                    let anchor = if self.last_sensor_origin.valid != 0 {
-                        self.make_key(
-                            self.last_sensor_origin.x as f32,
-                            self.last_sensor_origin.y as f32,
-                            self.last_sensor_origin.z as f32,
-                        )
-                    } else {
-                        first_key
-                    };
-                    let cx = anchor.x.clamp(min_x, max_x);
-                    let cy = anchor.y.clamp(min_y, max_y);
-                    let cz = anchor.z.clamp(min_z, max_z);
-                    let cap_z = MAX_CAND_GRID_Z.min(span_z as i32).max(1);
-                    let cap_xy = (((MAX_CAND_GRID_BITS / (cap_z as i64)) as f64).sqrt() as i32)
-                        .clamp(MAX_CAND_GRID_XY, MAX_CAND_GRID_SPAN_XY as i32);
-                    gx0 = min_x.max(cx - cap_xy / 2);
-                    gx1 = max_x.min(gx0 + cap_xy - 1);
-                    gy0 = min_y.max(cy - cap_xy / 2);
-                    gy1 = max_y.min(gy0 + cap_xy - 1);
-                    gz0 = min_z.max(cz - cap_z / 2);
-                    gz1 = max_z.min(gz0 + cap_z - 1);
-                }
-                if use_grid {
-                    self.candidate_grid.reset(gx0, gx1, gy0, gy1, gz0, gz1);
-                    for node in &mut self.candidate_nodes_scratch {
-                        if self.candidate_grid.contains(node.key.x, node.key.y, node.key.z) {
-                            let bit = self
-                                .candidate_grid
-                                .bit_index(node.key.x, node.key.y, node.key.z);
-                            self.candidate_grid.set(bit);
-                            node.in_grid = true;
-                        }
-                    }
-                }
-
-                for start_i in 0..node_count {
-                    if self.candidate_nodes_scratch[start_i].visited {
-                        continue;
-                    }
-                    self.candidate_nodes_scratch[start_i].visited = true;
-                    if self.candidate_nodes_scratch[start_i].in_grid {
-                        let sk = self.candidate_nodes_scratch[start_i].key;
-                        let bit = self.candidate_grid.bit_index(sk.x, sk.y, sk.z);
-                        self.candidate_grid.clear_bit(bit);
-                    }
-                    self.cluster_queue_scratch.clear();
-                    self.cluster_queue_scratch.push(start_i as u32);
-                    let mut q_head = 0usize;
-                    let mut sx = 0.0f64;
-                    let mut sy = 0.0f64;
-                    let mut sz = 0.0f64;
-                    let member_start = self.cluster_members_scratch.len();
-                    let mut prior_free_cells = 0usize;
-                    let mut strong_free_cells = 0usize;
-
-                    while q_head < self.cluster_queue_scratch.len() {
-                        let u = self.cluster_queue_scratch[q_head] as usize;
-                        q_head += 1;
-                        let unode = self.candidate_nodes_scratch[u];
-                        let key = unode.key;
-                        sx += unode.x as f64;
-                        sy += unode.y as f64;
-                        sz += unode.z as f64;
-                        self.cluster_members_scratch.push(u as u32);
-                        if unode.entered_free_this_frame {
-                            prior_free_cells += 1;
-                        }
-                        if unode.strong_free {
-                            strong_free_cells += 1;
-                        }
-                        if use_grid {
-                            let nx0_i = (gx0 as i64).max((key.x as i64) - 2);
-                            let nx1_i = (gx1 as i64).min((key.x as i64) + 2);
-                            let ny0_i = (gy0 as i64).max((key.y as i64) - 2);
-                            let ny1_i = (gy1 as i64).min((key.y as i64) + 2);
-                            let nz0_i = (gz0 as i64).max((key.z as i64) - 2);
-                            let nz1_i = (gz1 as i64).min((key.z as i64) + 2);
-                            if nx0_i <= nx1_i && ny0_i <= ny1_i && nz0_i <= nz1_i {
-                                let nx0 = nx0_i as i32;
-                                let x_count = (nx1_i - nx0_i + 1) as u32;
-                                let rel_x0 = (nx0 - gx0) as usize;
-                                let word_x = rel_x0 >> 6;
-                                let shift = (rel_x0 & 63) as u32;
-                                let x_mask = (1u64 << x_count) - 1;
-                                let crosses = shift + x_count > 64;
-                                let row_words = self.candidate_grid.row_words;
-                                let plane_words = row_words * (self.candidate_grid.sy as usize);
-                                let ux0 = (nx0 as i64 + PACKED_BIAS) as u64;
-                                for nz in (nz0_i as i32)..=(nz1_i as i32) {
-                                    let z_w = ((nz - gz0) as usize) * plane_words + word_x;
-                                    let uz = (nz as i64 + PACKED_BIAS) as u64;
-                                    for ny in (ny0_i as i32)..=(ny1_i as i32) {
-                                        let w_idx = z_w + ((ny - gy0) as usize) * row_words;
-                                        let mut raw = self.candidate_grid.words[w_idx] >> shift;
-                                        if crosses {
-                                            raw |= self.candidate_grid.words[w_idx + 1]
-                                                << (64 - shift);
-                                        }
-                                        let mut mask = (raw & x_mask) as u32;
-                                        if mask == 0 {
-                                            continue;
-                                        }
-                                        self.candidate_grid.words[w_idx] &=
-                                            !((mask as u64) << shift);
-                                        if crosses {
-                                            self.candidate_grid.words[w_idx + 1] &=
-                                                !((mask as u64) >> (64 - shift));
-                                        }
-                                        let yz_packed =
-                                            (((ny as i64 + PACKED_BIAS) as u64) << 21) | uz;
-                                        while mask != 0 {
-                                            let bit = mask.trailing_zeros();
-                                            mask &= mask - 1;
-                                            let packed = ((ux0 + bit as u64) << 42) | yz_packed;
-                                            if let Some(&v_u32) =
-                                                self.candidate_index_scratch.find_packed(packed)
-                                            {
-                                                let v = v_u32 as usize;
-                                                if !self.candidate_nodes_scratch[v].visited {
-                                                    self.candidate_nodes_scratch[v].visited = true;
-                                                    self.cluster_queue_scratch.push(v_u32);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        let fully_in_grid = use_grid
-                            && key.x >= gx0 + 2
-                            && key.x <= gx1 - 2
-                            && key.y >= gy0 + 2
-                            && key.y <= gy1 - 2
-                            && key.z >= gz0 + 2
-                            && key.z <= gz1 - 2;
-                        if !all_in_grid && !fully_in_grid {
-                            for dx in -2..=2 {
-                                for dy in -2..=2 {
-                                    for dz in -2..=2 {
-                                        if dx == 0 && dy == 0 && dz == 0 {
-                                            continue;
-                                        }
-                                        let next = VoxelKey {
-                                            x: key.x + dx,
-                                            y: key.y + dy,
-                                            z: key.z + dz,
-                                        };
-                                        if use_grid
-                                            && self.candidate_grid.contains(next.x, next.y, next.z)
-                                        {
-                                            continue;
-                                        }
-                                        if let Some(&v_u32) =
-                                            self.candidate_index_scratch.find(next)
-                                        {
-                                            let v = v_u32 as usize;
-                                            if !self.candidate_nodes_scratch[v].visited {
-                                                self.candidate_nodes_scratch[v].visited = true;
-                                                self.cluster_queue_scratch.push(v_u32);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    finish_cluster(
-                        &self.candidate_nodes_scratch,
-                        &mut self.cluster_members_scratch,
-                        member_start,
-                        sx,
-                        sy,
-                        sz,
-                        prior_free_cells,
-                        strong_free_cells,
-                        min_cells,
-                        &mut candidates,
-                    );
-                }
             }
         }
 
         candidates.sort_by(|a, b| {
-            b.cluster
-                .cells
-                .cmp(&a.cluster.cells)
+            b.cluster.cells.cmp(&a.cluster.cells)
                 .then_with(|| a.cluster.x.total_cmp(&b.cluster.x))
                 .then_with(|| a.cluster.y.total_cmp(&b.cluster.y))
                 .then_with(|| a.cluster.z.total_cmp(&b.cluster.z))
@@ -1064,11 +547,9 @@ impl MotionLayer {
             let cluster = &mut candidate.cluster;
             let min_free_req = ((0.05 * (cluster.cells as f64)).ceil() as usize).max(2);
             let has_free_evidence_single = candidate.prior_free_cells >= min_free_req;
-            let curr_free_ratio =
-                (candidate.prior_free_cells as f64) / (cluster.cells.max(1) as f64);
+            let curr_free_ratio = (candidate.prior_free_cells as f64) / (cluster.cells.max(1) as f64);
 
-            let mut best_distance = f64::INFINITY;
-            let mut best_index = self.cluster_tracks.len();
+            let (mut best_distance, mut best_index) = (f64::INFINITY, self.cluster_tracks.len());
             for (i, trk) in self.cluster_tracks.iter().enumerate() {
                 if matched[i] || (below_min_cells && !trk.confirmed) {
                     continue;
@@ -1078,77 +559,52 @@ impl MotionLayer {
                 let dy = cluster.y - (trk.y + trk.vy * predict_dt);
                 let dz = cluster.z - (trk.z + trk.vz * predict_dt);
                 let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-                // Confirmed moving tracks tolerate modest curvature/occlusion drift during
-                // association while unconfirmed candidates keep the strict match gate.
                 let gate = if trk.confirmed {
-                    let trk_speed = trk.vx.hypot(trk.vy);
-                    let curve_slack = (predict_dt * trk_speed * 0.25)
+                    let slack = (predict_dt * trk.vx.hypot(trk.vy) * 0.25)
                         .min(0.35 * self.config.dynamic_match_distance_m);
-                    self.config.dynamic_match_distance_m + curve_slack
+                    self.config.dynamic_match_distance_m + slack
                 } else {
                     self.config.dynamic_match_distance_m
                 };
                 if dist <= gate && dist < best_distance {
-                    best_distance = dist;
-                    best_index = i;
+                    (best_distance, best_index) = (dist, i);
                 }
             }
 
+            let cur_hist = FreeHistSample {
+                free: candidate.prior_free_cells,
+                strong: candidate.strong_free_cells,
+                total: cluster.cells,
+            };
             let mut track = ClusterTrack::default();
             if best_index < self.cluster_tracks.len() {
                 let previous = &self.cluster_tracks[best_index];
                 matched[best_index] = true;
                 let dt = (cur_stamp - previous.last_seen_s).max(1e-3);
-                let raw_vx = (cluster.x - previous.x) / dt;
-                let raw_vy = (cluster.y - previous.y) / dt;
-                let raw_vz = (cluster.z - previous.z) / dt;
-                let raw_speed = raw_vx.hypot(raw_vy);
-                let previous_speed = previous.vx.hypot(previous.vy);
-                cluster.vx = if previous.observations > 1 {
-                    0.5 * previous.vx + 0.5 * raw_vx
-                } else {
-                    raw_vx
-                };
-                cluster.vy = if previous.observations > 1 {
-                    0.5 * previous.vy + 0.5 * raw_vy
-                } else {
-                    raw_vy
-                };
-                cluster.vz = if previous.observations > 1 {
-                    0.5 * previous.vz + 0.5 * raw_vz
-                } else {
-                    raw_vz
-                };
+                let (raw_vx, raw_vy, raw_vz) = (
+                    (cluster.x - previous.x) / dt,
+                    (cluster.y - previous.y) / dt,
+                    (cluster.z - previous.z) / dt,
+                );
+                let (raw_speed, previous_speed) = (raw_vx.hypot(raw_vy), previous.vx.hypot(previous.vy));
+                let ema = |prev: f64, raw: f64| if previous.observations > 1 { 0.5 * (prev + raw) } else { raw };
+                (cluster.vx, cluster.vy, cluster.vz) =
+                    (ema(previous.vx, raw_vx), ema(previous.vy, raw_vy), ema(previous.vz, raw_vz));
                 let direction_cos = if previous_speed > 1e-6 && raw_speed > 1e-6 {
                     (previous.vx * raw_vx + previous.vy * raw_vy) / (previous_speed * raw_speed)
                 } else {
                     1.0
                 };
-                // An already-confirmed actor making a sharp turn (up to ~120 deg juke) keeps its
-                // track and snaps velocity instead of dropping out, while rejecting 180 deg wall
-                // glint ping-pong reversals and back-to-back unrefilled turns.
                 let confirmed_turn = previous.confirmed
-                    && previous.support_history.len()
-                        >= (self.config.dynamic_confirm_frames as usize)
+                    && previous.support_history.len() >= (self.config.dynamic_confirm_frames as usize)
                     && raw_speed >= self.config.dynamic_min_speed_mps
                     && raw_speed <= self.config.dynamic_max_speed_mps
                     && raw_vz.abs() <= self.config.dynamic_max_z_speed_mps
                     && direction_cos < self.config.dynamic_min_dir_cos
                     && direction_cos >= -0.50;
-                if confirmed_turn {
-                    cluster.vx = raw_vx;
-                    cluster.vy = raw_vy;
-                    cluster.vz = raw_vz;
-                }
-                // De-confirm immediately when an actor stops abruptly instead of coasting on EMA.
-                let min_raw_speed = 0.45 * self.config.dynamic_min_speed_mps;
-                let raw_stalled = raw_speed < min_raw_speed
+                let raw_stalled = raw_speed < 0.45 * self.config.dynamic_min_speed_mps
                     || (previous_speed >= 0.4
-                        && raw_speed
-                            < self.config.dynamic_min_speed_mps.min(0.25 * previous_speed));
-                // Do not let a severely clipped FoV-edge sliver (< 1/3 previous cells) stall
-                // and de-confirm a moving track right before it leaves the sensor FoV; let it
-                // coast cleanly across the blind spot for `dynamic_track_ttl_s`.
+                        && raw_speed < self.config.dynamic_min_speed_mps.min(0.25 * previous_speed));
                 if previous.confirmed
                     && previous_speed >= 0.4
                     && previous.cells >= 10
@@ -1158,17 +614,14 @@ impl MotionLayer {
                     matched[best_index] = false;
                     continue;
                 }
-                if raw_stalled {
-                    cluster.vx = raw_vx;
-                    cluster.vy = raw_vy;
-                    cluster.vz = raw_vz;
+                if confirmed_turn || raw_stalled {
+                    (cluster.vx, cluster.vy, cluster.vz) = (raw_vx, raw_vy, raw_vz);
                 }
                 let plausible_xy = confirmed_turn
                     || (!raw_stalled
                         && cluster.vx.hypot(cluster.vy) >= self.config.dynamic_min_speed_mps
                         && raw_speed <= self.config.dynamic_max_speed_mps
-                        && (previous.moving_frames == 0
-                            || direction_cos >= self.config.dynamic_min_dir_cos));
+                        && (previous.moving_frames == 0 || direction_cos >= self.config.dynamic_min_dir_cos));
                 if previous.confirmed
                     && plausible_xy
                     && raw_speed >= self.config.dynamic_min_speed_mps
@@ -1177,82 +630,39 @@ impl MotionLayer {
                     matched[best_index] = false;
                     continue;
                 }
-                let plausible_motion =
-                    plausible_xy && raw_vz.abs() <= self.config.dynamic_max_z_speed_mps;
-                // 3-frame rolling free-evidence window keeps slow walkers (0.30-0.45 m/s)
-                // stable across single quantized frames with <5% newly entered voxels.
-                let (hist_cells, hist_strong, hist_total, hist_len) = if plausible_motion {
+                let plausible_motion = plausible_xy && raw_vz.abs() <= self.config.dynamic_max_z_speed_mps;
+                if plausible_motion {
                     let prev_len = (previous.free_hist_len as usize).min(3);
-                    let mut hc = [0usize; 3];
-                    let mut hs = [0usize; 3];
-                    let mut ht = [0usize; 3];
                     if prev_len < 3 {
-                        hc[..prev_len].copy_from_slice(&previous.free_hist_cells[..prev_len]);
-                        hs[..prev_len].copy_from_slice(&previous.free_hist_strong[..prev_len]);
-                        ht[..prev_len].copy_from_slice(&previous.free_hist_total[..prev_len]);
-                        hc[prev_len] = candidate.prior_free_cells;
-                        hs[prev_len] = candidate.strong_free_cells;
-                        ht[prev_len] = cluster.cells;
-                        (hc, hs, ht, (prev_len + 1) as u8)
+                        track.free_hist[..prev_len].copy_from_slice(&previous.free_hist[..prev_len]);
+                        track.free_hist[prev_len] = cur_hist;
+                        track.free_hist_len = (prev_len + 1) as u8;
                     } else {
-                        hc[0] = previous.free_hist_cells[1];
-                        hc[1] = previous.free_hist_cells[2];
-                        hc[2] = candidate.prior_free_cells;
-                        hs[0] = previous.free_hist_strong[1];
-                        hs[1] = previous.free_hist_strong[2];
-                        hs[2] = candidate.strong_free_cells;
-                        ht[0] = previous.free_hist_total[1];
-                        ht[1] = previous.free_hist_total[2];
-                        ht[2] = cluster.cells;
-                        (hc, hs, ht, 3u8)
+                        track.free_hist = [previous.free_hist[1], previous.free_hist[2], cur_hist];
+                        track.free_hist_len = 3;
                     }
                 } else {
-                    (
-                        [candidate.prior_free_cells, 0, 0],
-                        [candidate.strong_free_cells, 0, 0],
-                        [cluster.cells, 0, 0],
-                        1u8,
-                    )
-                };
-                track.free_hist_cells = hist_cells;
-                track.free_hist_strong = hist_strong;
-                track.free_hist_total = hist_total;
-                track.free_hist_len = hist_len;
-                let win_len = hist_len as usize;
-                let win_free: usize = hist_cells[..win_len].iter().sum();
-                let win_strong: usize = hist_strong[..win_len].iter().sum();
-                let win_total: usize = hist_total[..win_len].iter().sum();
-                let avg_cells = (win_total as f64) / (win_len.max(1) as f64);
-                let win_min_free_req = ((0.05 * avg_cells).ceil() as usize).max(2);
-                let has_free_evidence =
-                    has_free_evidence_single || (plausible_motion && win_free >= win_min_free_req);
-                // `win_strong` sums strong-free voxels across all `win_len` frames, so scale its
-                // confirmation density threshold against `win_total` (not single-frame `avg_cells`).
+                    track.free_hist[0] = cur_hist;
+                    track.free_hist_len = 1;
+                }
+                let win_len = track.free_hist_len as usize;
+                let (win_free, win_strong, win_total) = track.free_hist[..win_len]
+                    .iter()
+                    .fold((0, 0, 0), |(f, s, t), h| (f + h.free, s + h.strong, t + h.total));
+                let win_min_free_req = ((0.05 * (win_total as f64) / (win_len.max(1) as f64)).ceil() as usize).max(2);
+                let has_free_evidence = has_free_evidence_single || (plausible_motion && win_free >= win_min_free_req);
                 let win_min_strong_req = ((0.05 * (win_total as f64)).ceil() as usize).max(4);
-                let strong_void_ok = self.config.free_min_frames < 2
-                    || previous.confirmed
-                    || win_strong >= win_min_strong_req;
+                let strong_void_ok = self.config.free_min_frames < 2 || previous.confirmed || win_strong >= win_min_strong_req;
                 let leading_free_ratio = if candidate.prior_free_cells > 0 {
-                    let win_ratio = (win_free as f64) / (win_total.max(1) as f64);
-                    curr_free_ratio.max(win_ratio)
+                    curr_free_ratio.max((win_free as f64) / (win_total.max(1) as f64))
                 } else {
                     0.0
                 };
-                cluster.id = previous.id;
-                cluster.age_s = previous.age_s + dt;
-                track.id = previous.id;
-                track.age_s = cluster.age_s;
-                track.observations = previous.observations + 1;
-                track.moving_frames = if plausible_motion {
-                    previous.moving_frames + 1
-                } else {
-                    0
-                };
-                track.free_evidence_frames = (if plausible_motion {
-                    previous.free_evidence_frames
-                } else {
-                    0
-                }) + u32::from(has_free_evidence);
+                (cluster.id, cluster.age_s) = (previous.id, previous.age_s + dt);
+                (track.id, track.age_s, track.observations) = (previous.id, cluster.age_s, previous.observations + 1);
+                track.moving_frames = if plausible_motion { previous.moving_frames + 1 } else { 0 };
+                track.free_evidence_frames =
+                    (if plausible_motion { previous.free_evidence_frames } else { 0 }) + u32::from(has_free_evidence);
                 if confirmed_turn {
                     if let Some(&prev_sup) = previous.support_history.back() {
                         track.support_history.push_back(prev_sup);
@@ -1261,140 +671,66 @@ impl MotionLayer {
                 } else if plausible_motion {
                     track.support_history = previous.support_history.clone();
                     track.support_history.push_back(candidate.support);
-                    while track.support_history.len() > (self.config.dynamic_confirm_frames as usize)
-                    {
+                    while track.support_history.len() > (self.config.dynamic_confirm_frames as usize) {
                         track.support_history.pop_front();
                     }
                 } else {
                     track.support_history.push_back(candidate.support);
                 }
-                let required_motion_frames = self.config.dynamic_confirm_frames - 1;
-                let support_translated = if previous.confirmed
+                let support_translated = (previous.confirmed
                     && plausible_motion
-                    && track.support_history.len() < (self.config.dynamic_confirm_frames as usize)
-                {
-                    // Preserve continuity for 1-2 frames while support history refills after a turn.
-                    true
-                } else {
-                    track.support_history.len() >= (self.config.dynamic_confirm_frames as usize)
+                    && track.support_history.len() < (self.config.dynamic_confirm_frames as usize))
+                    || (track.support_history.len() >= (self.config.dynamic_confirm_frames as usize)
                         && has_rigid_shift(
                             track.support_history.front().unwrap(),
                             track.support_history.back().unwrap(),
                             self.config.voxel_size_m,
                             leading_free_ratio,
-                        )
-                };
+                        ));
                 let mut confirmed = track.observations >= self.config.dynamic_confirm_frames
-                    && track.moving_frames >= required_motion_frames
+                    && track.moving_frames >= self.config.dynamic_confirm_frames - 1
                     && track.free_evidence_frames >= self.config.dynamic_free_min_frames
                     && strong_void_ok
-                    && support_translated;
-                if confirmed
-                    && self.is_fov_edge_phantom(cluster, track.support_history.front(), cur_stamp)
-                {
-                    confirmed = false;
-                }
-                if confirmed
-                    && self.is_static_structure_phantom(
-                        cluster,
-                        &candidate.support,
-                        candidate.member_start,
-                        candidate.member_len,
-                        cur_stamp,
+                    && support_translated
+                    && !self.is_fov_edge_phantom(cluster, track.support_history.front(), cur_stamp)
+                    && !self.is_static_structure_phantom(
+                        cluster, &candidate.support, candidate.member_start, candidate.member_len, cur_stamp,
                     )
-                {
-                    confirmed = false;
-                }
-                if confirmed
-                    && self.is_persistent_static_phantom(
-                        cluster,
-                        candidate.member_start,
-                        candidate.member_len,
-                        &is_persistent_static,
-                    )
-                {
-                    confirmed = false;
-                }
-                // Static-wall / hedge sliding guard: once a cluster's centroid has displaced
-                // completely clear of its confirmation start position (accounting for single-sided
-                // LiDAR crescent under-reporting of ~0.25 m human radius), that vacated start
-                // footprint must not still be solidly hit in the current scan.
+                    && !self.is_persistent_static_phantom(
+                        cluster, candidate.member_start, candidate.member_len, &is_persistent_static,
+                    );
                 if confirmed {
                     if let Some(s) = track.support_history.front() {
                         let disp = (cluster.x - s.cx).hypot(cluster.y - s.cy);
-                        let vacate_dist =
-                            cluster.radius_xy.max(0.25) + 2.0 * self.config.voxel_size_m;
+                        let vacate_dist = cluster.radius_xy.max(0.25) + 2.0 * self.config.voxel_size_m;
                         if disp > vacate_dist {
-                            let base = make_key_for_inv(
-                                s.cx as f32,
-                                s.cy as f32,
-                                s.cz as f32,
-                                self.inv_voxel_size,
-                            );
-                            let mut start_hits = 0usize;
-                            for dx in -1..=1 {
-                                for dy in -1..=1 {
-                                    if let Some(c) = self.hit_cells.find(VoxelKey {
-                                        x: base.x + dx,
-                                        y: base.y + dy,
-                                        z: base.z,
-                                    }) {
-                                        if same_frame(c.last_hit_s, cur_stamp) {
-                                            start_hits += 1;
-                                        }
-                                    }
-                                }
-                            }
-                            if start_hits >= 2 {
+                            let base = make_key_for_inv(s.cx as f32, s.cy as f32, s.cz as f32, self.inv_voxel_size);
+                            if self.count_hit_cells_box(base, -1..=1, -1..=1, 0..=0, 2, |c| same_frame(c.last_hit_s, cur_stamp)) >= 2 {
                                 confirmed = false;
                             }
                         } else if !previous.confirmed
                             && disp >= 2.0 * self.config.voxel_size_m
                             && candidate.strong_free_cells * 4 < cluster.cells
                         {
-                            // Reject weak-void glints sliding across a static parked car or wall
-                            // when the trailing surface directly behind the cluster is solidly Static.
-                            let inv_d = 1.0 / disp;
                             let wake_d = cluster.radius_xy + 1.5 * self.config.voxel_size_m;
-                            let wx = cluster.x - (cluster.x - s.cx) * inv_d * wake_d;
-                            let wy = cluster.y - (cluster.y - s.cy) * inv_d * wake_d;
+                            let inv_d = 1.0 / disp;
                             let base = make_key_for_inv(
-                                wx as f32,
-                                wy as f32,
+                                (cluster.x - (cluster.x - s.cx) * inv_d * wake_d) as f32,
+                                (cluster.y - (cluster.y - s.cy) * inv_d * wake_d) as f32,
                                 cluster.z as f32,
                                 self.inv_voxel_size,
                             );
-                            let mut static_wake = 0usize;
-                            for dx in -1..=1 {
-                                for dy in -1..=1 {
-                                    for dz in -1..=1 {
-                                        if let Some(c) = self.hit_cells.find(VoxelKey {
-                                            x: base.x + dx,
-                                            y: base.y + dy,
-                                            z: base.z + dz,
-                                        }) {
-                                            if c.state == CellState::Static
-                                                && same_frame(c.last_hit_s, cur_stamp)
-                                            {
-                                                static_wake += 1;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if static_wake >= 4 {
+                            if self.count_hit_cells_box(base, -1..=1, -1..=1, -1..=1, 4, |c| {
+                                c.state == CellState::Static && same_frame(c.last_hit_s, cur_stamp)
+                            }) >= 4 {
                                 confirmed = false;
                             }
                         }
                     }
                 }
-                // Flat grazing-ground wafer guard (3D multi-beam LiDAR only): a wide, 1-voxel-tall
-                // horizontal stripe below the sensor is an inter-ring road/sidewalk artifact, not
-                // a volumetric moving actor.
                 if confirmed
                     && self.last_sensor_origin.valid != 0
-                    && (self.observed_max_elev_rad - self.observed_min_elev_rad)
-                        >= 10.0 * PI / 180.0
+                    && (self.observed_max_elev_rad - self.observed_min_elev_rad) >= 10.0 * PI / 180.0
                     && cluster.z < self.last_sensor_origin.z - 0.50
                 {
                     let z_span = (cluster.max_z - cluster.min_z).max(0.0);
@@ -1413,81 +749,51 @@ impl MotionLayer {
                 cluster.id = self.next_cluster_id;
                 self.next_cluster_id = self.next_cluster_id.wrapping_add(1);
                 cluster.age_s = 0.0;
-                track.id = cluster.id;
-                track.age_s = 0.0;
-                track.observations = 1;
-                track.moving_frames = 0;
+                (track.id, track.observations) = (cluster.id, 1);
                 track.free_evidence_frames = u32::from(has_free_evidence_single);
-                track.free_hist_cells = [candidate.prior_free_cells, 0, 0];
-                track.free_hist_strong = [candidate.strong_free_cells, 0, 0];
-                track.free_hist_total = [cluster.cells, 0, 0];
+                track.free_hist[0] = cur_hist;
                 track.free_hist_len = 1;
-                track.confirmed = false;
                 track.support_history.push_back(candidate.support);
             }
-            track.x = cluster.x;
-            track.y = cluster.y;
-            track.z = cluster.z;
-            track.vx = cluster.vx;
-            track.vy = cluster.vy;
-            track.vz = cluster.vz;
-            track.last_seen_s = cur_stamp;
+            (track.x, track.y, track.z) = (cluster.x, cluster.y, cluster.z);
+            (track.vx, track.vy, track.vz, track.last_seen_s) = (cluster.vx, cluster.vy, cluster.vz, cur_stamp);
             let mut emitted = *cluster;
             if track.confirmed {
-                emitted.confidence = (0.5 * (emitted.cells as f64)
-                    / (self.config.dynamic_min_cells as f64)
-                    + 0.5 * (track.observations as f64)
-                        / (self.config.dynamic_confirm_frames as f64))
+                emitted.confidence = (0.5 * (emitted.cells as f64) / (self.config.dynamic_min_cells as f64)
+                    + 0.5 * (track.observations as f64) / (self.config.dynamic_confirm_frames as f64))
                     .min(1.0);
                 track.confidence = emitted.confidence;
 
-                // Post-confirmation bounded non-Static rim recovery: recover trailing/crescent
-                // Occupied voxels (never Static walls, never below core min_z) so physical body
-                // radius and point coverage match the true actor without ever bridging to static
-                // terrain during candidate clustering.
+                // Post-confirmation bounded non-Static rim recovery (reusing persistent buffers).
                 let mem_slice = &self.cluster_members_scratch
                     [candidate.member_start..candidate.member_start + candidate.member_len];
-                let mut core_min_zk = i32::MAX;
-                let mut min_fx = f64::INFINITY;
-                let mut max_fx = f64::NEG_INFINITY;
-                let mut min_fy = f64::INFINITY;
-                let mut max_fy = f64::NEG_INFINITY;
-                let mut rim_queue: Vec<(VoxelKey, u8, u8)> = Vec::with_capacity(mem_slice.len() * 2);
+                let (mut core_min_zk, mut min_fx, mut max_fx, mut min_fy, mut max_fy) =
+                    (i32::MAX, f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+                self.rim_queue_scratch.clear();
+                self.rim_pts_scratch.clear();
                 for &m_idx in mem_slice {
                     let n = self.candidate_nodes_scratch[m_idx as usize];
                     core_min_zk = core_min_zk.min(n.key.z);
-                    min_fx = min_fx.min(n.x as f64);
-                    max_fx = max_fx.max(n.x as f64);
-                    min_fy = min_fy.min(n.y as f64);
-                    max_fy = max_fy.max(n.y as f64);
+                    min_fx = min_fx.min(n.x as f64); max_fx = max_fx.max(n.x as f64);
+                    min_fy = min_fy.min(n.y as f64); max_fy = max_fy.max(n.y as f64);
                     self.current_dynamic_keys.insert(n.key);
-                    rim_queue.push((n.key, 0, 0));
+                    self.rim_queue_scratch.push((n.key, 0, 0));
                 }
-                rim_queue.sort_unstable_by(|a, b| {
-                    a.0.z
-                        .cmp(&b.0.z)
-                        .then_with(|| a.0.y.cmp(&b.0.y))
-                        .then_with(|| a.0.x.cmp(&b.0.x))
+                self.rim_queue_scratch.sort_unstable_by(|a, b| {
+                    a.0.z.cmp(&b.0.z).then_with(|| a.0.y.cmp(&b.0.y)).then_with(|| a.0.x.cmp(&b.0.x))
                 });
                 let max_rim_r = (emitted.radius_xy + 0.55).min(emitted.radius_xy * 2.5 + 0.35);
                 let max_rim_r2 = max_rim_r * max_rim_r;
-                // Keep horizontal rim expansion strictly bounded (<= 5 hops, <= max_rim_r) while
-                // allowing vertical climb along an open-sky pedestrian's own non-Static torso.
                 let max_z_hops = (2.0 * self.inv_voxel_size).ceil().clamp(6.0, 28.0) as u8;
                 let max_rim_cells = (candidate.member_len * 6).max(160);
-                let mut rim_added = 0usize;
-                let mut rim_pts: Vec<(f64, f64)> = Vec::new();
-                let mut rq_head = 0usize;
-                while rq_head < rim_queue.len() && rim_added < max_rim_cells {
-                    let (uk, xy_depth, z_depth) = rim_queue[rq_head];
+                let (mut rim_added, mut rq_head) = (0usize, 0usize);
+                while rq_head < self.rim_queue_scratch.len() && rim_added < max_rim_cells {
+                    let (uk, xy_depth, z_depth) = self.rim_queue_scratch[rq_head];
                     rq_head += 1;
                     if xy_depth >= 5 && z_depth >= max_z_hops {
                         continue;
                     }
-                    // Keep horizontal expansion tight (`-1..=1`) while using `dz in -2..=2`
-                    // (matching main 5x5x5 clustering) so 1-voxel vertical LiDAR ring gaps
-                    // never slice off an open-sky pedestrian's upper torso.
-                    for dx in -1..=1 {
+                    'rim: for dx in -1..=1 {
                         for dy in -1i32..=1 {
                             for dz in -2i32..=2 {
                                 if dx == 0 && dy == 0 && dz == 0 {
@@ -1495,94 +801,63 @@ impl MotionLayer {
                                 }
                                 let next_xy = xy_depth + u8::from(dx != 0 || dy != 0);
                                 let next_z = z_depth + (dz.unsigned_abs() as u8);
-                                if next_xy > 5 || next_z > max_z_hops {
-                                    continue;
-                                }
-                                let nk = VoxelKey {
-                                    x: uk.x + dx,
-                                    y: uk.y + dy,
-                                    z: uk.z + dz,
-                                };
-                                if nk.z < core_min_zk {
+                                let nk = VoxelKey { x: uk.x + dx, y: uk.y + dy, z: uk.z + dz };
+                                if next_xy > 5 || next_z > max_z_hops || nk.z < core_min_zk {
                                     continue;
                                 }
                                 let Some(nc) = self.hit_cells.find(nk) else {
                                     continue;
                                 };
+                                let dh = nc.height as f64;
                                 if nc.state != CellState::Occupied
                                     || !same_frame(nc.last_hit_s, cur_stamp)
+                                    || dh < dyn_min_h
+                                    || dh > dyn_max_h
                                 {
                                     continue;
                                 }
-                                let dh = nc.dynamic_height as f64;
-                                if dh < dyn_min_h || dh > dyn_max_h {
+                                let (nx, ny, nz) = (nc.x as f64, nc.y as f64, nc.z as f64);
+                                if (nx - cluster.x).powi(2) + (ny - cluster.y).powi(2) > max_rim_r2
+                                    || !self.current_dynamic_keys.insert(nk)
+                                {
                                     continue;
                                 }
-                                let nx = nc.x as f64;
-                                let ny = nc.y as f64;
-                                let nz = nc.z as f64;
-                                let rx = nx - cluster.x;
-                                let ry = ny - cluster.y;
-                                if rx * rx + ry * ry > max_rim_r2 {
-                                    continue;
-                                }
-                                if !self.current_dynamic_keys.insert(nk) {
-                                    continue;
-                                }
-                                min_fx = min_fx.min(nx);
-                                max_fx = max_fx.max(nx);
-                                min_fy = min_fy.min(ny);
-                                max_fy = max_fy.max(ny);
+                                min_fx = min_fx.min(nx); max_fx = max_fx.max(nx);
+                                min_fy = min_fy.min(ny); max_fy = max_fy.max(ny);
                                 emitted.min_z = emitted.min_z.min(nz);
                                 emitted.max_z = emitted.max_z.max(nz);
-                                emitted.height = emitted.height.max(nc.dynamic_height);
-                                rim_pts.push((nx, ny));
+                                emitted.height = emitted.height.max(nc.height);
+                                self.rim_pts_scratch.push((nx, ny));
                                 rim_added += 1;
-                                if (next_xy < 5 || next_z < max_z_hops) && rim_added < max_rim_cells
-                                {
-                                    rim_queue.push((nk, next_xy, next_z));
-                                }
                                 if rim_added >= max_rim_cells {
-                                    break;
+                                    break 'rim;
+                                }
+                                if next_xy < 5 || next_z < max_z_hops {
+                                    self.rim_queue_scratch.push((nk, next_xy, next_z));
                                 }
                             }
-                            if rim_added >= max_rim_cells {
-                                break;
-                            }
-                        }
-                        if rim_added >= max_rim_cells {
-                            break;
                         }
                     }
                 }
                 if rim_added > 0 {
-                    let mid_x = 0.5 * (min_fx + max_fx);
-                    let mid_y = 0.5 * (min_fy + max_fy);
+                    let (mid_x, mid_y) = (0.5 * (min_fx + max_fx), 0.5 * (min_fy + max_fy));
                     let mut r2 = 0.0f64;
                     for &m_idx in mem_slice {
                         let n = self.candidate_nodes_scratch[m_idx as usize];
-                        let ddx = (n.x as f64) - mid_x;
-                        let ddy = (n.y as f64) - mid_y;
-                        r2 = r2.max(ddx * ddx + ddy * ddy);
+                        r2 = r2.max((n.x as f64 - mid_x).powi(2) + (n.y as f64 - mid_y).powi(2));
                     }
-                    for &(nx, ny) in &rim_pts {
-                        let ddx = nx - mid_x;
-                        let ddy = ny - mid_y;
-                        r2 = r2.max(ddx * ddx + ddy * ddy);
+                    for &(nx, ny) in &self.rim_pts_scratch {
+                        r2 = r2.max((nx - mid_x).powi(2) + (ny - mid_y).powi(2));
                     }
-                    emitted.x = mid_x;
-                    emitted.y = mid_y;
+                    (emitted.x, emitted.y) = (mid_x, mid_y);
                     emitted.radius_xy = r2.sqrt().max(cluster.radius_xy);
                     emitted.cells += rim_added;
                 }
-                self.last_dynamic_clusters.push(emitted);
-                self.last_observed_clusters.push(emitted);
+                self.last_clusters_scratch.push(emitted);
+                self.last_observed_scratch.push(emitted);
             }
-            track.cells = emitted.cells;
-            track.radius_xy = emitted.radius_xy;
-            track.height = emitted.height;
-            track.min_z = emitted.min_z;
-            track.max_z = emitted.max_z;
+            (track.cells, track.radius_xy, track.height, track.min_z, track.max_z) =
+                (emitted.cells, emitted.radius_xy, emitted.height, emitted.min_z, emitted.max_z);
             next_tracks.push(track);
         }
 
@@ -1594,22 +869,14 @@ impl MotionLayer {
             if unseen_s <= self.config.dynamic_track_ttl_s + 1e-9 {
                 next_tracks.push(trk.clone());
                 if trk.confirmed {
-                    let ttl = self.config.dynamic_track_ttl_s.max(1e-6);
-                    let confidence_scale = (1.0 - unseen_s / ttl).clamp(0.0, 1.0);
-                    self.last_dynamic_clusters.push(LtDynamicCluster {
-                        id: trk.id,
-                        cells: trk.cells,
-                        x: trk.x + trk.vx * unseen_s,
-                        y: trk.y + trk.vy * unseen_s,
-                        z: trk.z + trk.vz * unseen_s,
-                        vx: trk.vx,
-                        vy: trk.vy,
-                        vz: trk.vz,
-                        age_s: trk.age_s + unseen_s,
-                        confidence: trk.confidence * confidence_scale,
+                    let confidence_scale = (1.0 - unseen_s / self.config.dynamic_track_ttl_s.max(1e-6)).clamp(0.0, 1.0);
+                    self.last_clusters_scratch.push(LtDynamicCluster {
+                        id: trk.id, cells: trk.cells,
+                        x: trk.x + trk.vx * unseen_s, y: trk.y + trk.vy * unseen_s, z: trk.z + trk.vz * unseen_s,
+                        vx: trk.vx, vy: trk.vy, vz: trk.vz,
+                        age_s: trk.age_s + unseen_s, confidence: trk.confidence * confidence_scale,
                         radius_xy: trk.radius_xy,
-                        min_z: trk.min_z + trk.vz * unseen_s,
-                        max_z: trk.max_z + trk.vz * unseen_s,
+                        min_z: trk.min_z + trk.vz * unseen_s, max_z: trk.max_z + trk.vz * unseen_s,
                         height: trk.height,
                     });
                 }
@@ -1617,26 +884,8 @@ impl MotionLayer {
         }
 
         self.cluster_tracks = next_tracks;
-        self.last_dynamic_clusters
-            .sort_by(|a, b| b.cells.cmp(&a.cells));
-        self.last_observed_clusters
-            .sort_by(|a, b| b.cells.cmp(&a.cells));
-
-        let keep = if max_clusters == 0 {
-            self.last_dynamic_clusters.len()
-        } else {
-            max_clusters.min(self.last_dynamic_clusters.len())
-        };
-        self.last_clusters_scratch
-            .extend_from_slice(&self.last_dynamic_clusters[..keep]);
-        let obs_keep = if max_clusters == 0 {
-            self.last_observed_clusters.len()
-        } else {
-            max_clusters.min(self.last_observed_clusters.len())
-        };
-        self.last_observed_scratch
-            .extend_from_slice(&self.last_observed_clusters[..obs_keep]);
-        keep
+        self.last_clusters_scratch.sort_by(|a, b| b.cells.cmp(&a.cells));
+        self.last_observed_scratch.sort_by(|a, b| b.cells.cmp(&a.cells));
+        self.apply_cluster_limit(max_clusters)
     }
-
 }

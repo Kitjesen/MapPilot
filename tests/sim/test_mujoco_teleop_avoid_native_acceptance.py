@@ -257,8 +257,7 @@ def test_binary_provenance_uses_current_native_source_tree(tmp_path: Path) -> No
     retired_endpoint_root = "src/nav/services/" + "endpoint/cpp"
     assert all(retired_endpoint_root not in spec for spec in normalized_specs)
     assert all("src/nav/cpp/endpoint" not in spec for spec in normalized_specs)
-    excluded_specs = [Path(spec).as_posix() for spec in item["excluded_source_specs"]]
-    assert any(spec.endswith("src/kernels/nav/nav_rt/src/bin/lingtu_nav_control.rs") for spec in excluded_specs)
+    assert "excluded_source_specs" not in item
     assert "missing_source_specs" not in item
     assert not any(blocker.startswith("native_source_spec_missing:navigation:") for blocker in blockers)
 
@@ -348,8 +347,9 @@ def test_binary_provenance_covers_transitive_native_build_contracts(
             "src/kernels/transport/zenoh_bus/Cargo.toml",
         ),
         "traversability": (
-            "src/kernels/nav/nav_rt/src/bin/lingtu_traversability_dds.rs",
-            "src/kernels/nav/nav_core/Cargo.toml",
+            "src/kernels/nav/traversability_rt/Cargo.toml",
+            "src/kernels/nav/traversability_rt/src",
+            "src/kernels/nav/mls_core/Cargo.toml",
             "src/kernels/transport/zenoh_bus/Cargo.toml",
         ),
         "navigation_control": (
@@ -475,7 +475,6 @@ def test_binary_provenance_tracks_c_abi_header_changes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fake_root = tmp_path / "source-root"
-    nav_rt = fake_root / "src" / "kernels" / "nav" / "nav_rt"
     nav_client = fake_root / "src" / "kernels" / "nav" / "nav_client"
     zenoh_bus = fake_root / "src" / "kernels" / "transport" / "zenoh_bus"
     common_files = (
@@ -483,9 +482,8 @@ def test_binary_provenance_tracks_c_abi_header_changes(
         fake_root / "src" / "message" / "topics" / "core.yaml",
     )
     sources = (
-        nav_rt / "Cargo.toml",
-        nav_rt / "src" / "bin" / "lingtu_nav_control.rs",
         nav_client / "Cargo.toml",
+        nav_client / "src" / "bin" / "lingtu_nav_control.rs",
         nav_client / "src" / "client.rs",
         zenoh_bus / "Cargo.toml",
         zenoh_bus / "src" / "lib.rs",
@@ -925,20 +923,19 @@ def test_preflight_rejects_mixed_native_boot_clock_platforms(
 
 
 def test_typed_operator_motion_cli_owns_fail_closed_lifecycle() -> None:
-    cli_source = Path("src/kernels/nav/nav_rt/src/bin/lingtu_nav_control.rs").read_text(encoding="utf-8")
+    cli_source = Path("src/kernels/nav/nav_client/src/bin/lingtu_nav_control.rs").read_text(encoding="utf-8")
     client_source = Path("src/kernels/nav/nav_client/src/client.rs").read_text(encoding="utf-8")
     start = client_source.index("pub fn send_operator_motion(")
     implementation = client_source[start:]
 
     assert '"operator-motion" | "teleop"' in cli_source
-    assert "run_operator_motion(" in cli_source
-    for source in (cli_source, implementation):
-        assert "topics::OPERATOR_MOTION_CONTROL" in source
-        assert "topics::OPERATOR_MOTION_SAMPLE" in source
-        assert "topics::OPERATOR_MOTION_ACK" in source
-        assert "enums::OperatorMotionAction::CLAIM" in source
-        assert "enums::OperatorMotionAction::RELEASE" in source
-        assert "deadman: true" in source
+    assert "send_operator_motion_with_hook(" in cli_source
+    assert "topics::OPERATOR_MOTION_CONTROL" in implementation
+    assert "topics::OPERATOR_MOTION_SAMPLE" in implementation
+    assert "topics::OPERATOR_MOTION_ACK" in implementation
+    assert "enums::OperatorMotionAction::CLAIM" in implementation
+    assert "enums::OperatorMotionAction::RELEASE" in implementation
+    assert "deadman: true" in implementation
     assert "sendTeleop" not in cli_source
     assert "sendTeleop" not in implementation
 

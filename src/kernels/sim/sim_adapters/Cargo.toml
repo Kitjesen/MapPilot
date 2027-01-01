@@ -37,12 +37,14 @@ path = "src/bin/lingtu_mujoco_cmd_vel_tap.rs"
 name = "sensor_topic_rate_probe"
 path = "src/bin/sensor_topic_rate_probe.rs"
 
+[[bin]]
+name = "lingtu_motion_mock_dds"
+path = "src/bin/lingtu_motion_mock_dds.rs"
+
 [dependencies]
 lingtu_motion_core_rs = { path = "../../drivers/motion_core" }
 lingtu_zenoh_bus = { path = "../../transport/zenoh_bus" }
+serde_json.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
-
-[dev-dependencies]
-serde_json.workspace = true

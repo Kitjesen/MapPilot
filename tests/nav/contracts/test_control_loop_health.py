@@ -12,7 +12,13 @@ GATEWAY_STATUS_ROUTES = ROOT / "src/gateway/routes/health.py"
 
 def _read(path: Path) -> str:
     assert path.exists(), f"expected file to exist: {path.relative_to(ROOT)}"
-    return path.read_text(encoding="utf-8", errors="ignore")
+    parts = [path.read_text(encoding="utf-8", errors="ignore")]
+    sub = path.with_suffix("")
+    if path.suffix == ".rs" and sub.is_dir():
+        for child in sorted(sub.rglob("*.rs")):
+            if child != path and child.name != "tests.rs":
+                parts.append(child.read_text(encoding="utf-8", errors="ignore"))
+    return "\n".join(parts)
 
 
 def _block_after(source: str, start: str, end: str) -> str:
@@ -29,11 +35,11 @@ def test_declares_transport_free_control_loop_health_core_and_behavior_test() ->
     for marker in (
         "loop_overrun_history: VecDeque<f64>",
         "loop_history_first_seq: u64",
-        "let overrun_ms = elapsed",
-        "rt.loop_overrun_history.push_back(overrun_ms);",
-        '"control_loop_health": control_loop_health',
+        "elapsed.checked_sub(tick_period)",
+        "self.loop_overrun_history.push_back(overrun_ms);",
+        '"control_loop_health": {',
         '"total_samples": self.counters.ticks',
-        '"first_sequence": self.loop_history_first_seq',
+        '"first_sequence": self.meta.loop_history_first_seq',
         '"overruns_ms": overruns_slice',
     ):
         assert marker in navd_bin
@@ -51,17 +57,15 @@ def test_navd_observes_each_completed_tick() -> None:
 
     control_idx = loop.index("let final_cmd = rt.compute_control(")
     elapsed_idx = loop.index("let elapsed = loop_start.elapsed();")
-    overrun_idx = loop.index("let overrun_ms = elapsed")
-    push_idx = loop.index("rt.loop_overrun_history.push_back(overrun_ms);")
-    assert control_idx < elapsed_idx < overrun_idx < push_idx
+    record_idx = loop.index("rt.meta.record_loop_sample(")
+    assert control_idx < elapsed_idx < record_idx
 
 
 def test_status_publisher_samples_health_and_writer_emits_full_public_json() -> None:
     navd_bin = _read(NAVD_BIN)
-    status_fn = _block_after(navd_bin, "fn write_status_file(&self, path: &Path)", "fn sample_straight_line(")
+    status_fn = _block_after(navd_bin, "fn build_status_json(&self) -> Value", "pub(super) struct Counters")
 
-    assert "let overruns_slice: Vec<f64> = self.loop_overrun_history.iter().copied().collect();" in status_fn
-    assert "let control_loop_health = json!({" in status_fn
+    assert "let overruns_slice: Vec<f64> = self.meta.loop_overrun_history.iter().copied().collect();" in status_fn
     for json_key in (
         "control_loop_health",
         "total_samples",
@@ -71,8 +75,8 @@ def test_status_publisher_samples_health_and_writer_emits_full_public_json() -> 
         "overruns",
     ):
         assert f'"{json_key}":' in status_fn
-    assert 'path.with_extension("json.tmp")' in status_fn
-    assert "fs::rename(&tmp, path)" in status_fn
+    assert 'path.with_extension("json.tmp")' in navd_bin
+    assert "fs::rename(&tmp, path)" in navd_bin
 
 
 def test_both_cmake_surfaces_build_core_and_register_focused_test() -> None:

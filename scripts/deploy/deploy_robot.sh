@@ -174,8 +174,8 @@ if [ "${LINGTU_DEPLOY_BUILD_NATIVE:-1}" = "1" ]; then
                     rust_pkgs+=(-p lingtu_map_opt_core)
                     ;;
                 scripts/build/build_nav_endpoint.sh)
-                    rust_pkgs+=(-p lingtu_nav_rt -p lingtu_nav_client -p lingtu_inspection_core_rs)
-                    rust_bins+=(--bin navd)
+                    rust_pkgs+=(-p lingtu_nav_rt -p lingtu_nav_client -p lingtu_inspection_core_rs -p lingtu_traversability_rt -p lingtu_explore_rt)
+                    rust_bins+=(--bin navd --bin lingtu_traversability_dds --bin lingtu_explore_dds --bin lingtu_nav_control)
                     ;;
                 scripts/build/build_dds_probe.sh)
                     rust_pkgs+=(-p lingtu_zenoh_bus)

@@ -47,18 +47,25 @@ def test_navigation_runtime_install_does_not_publish_internal_headers() -> None:
 
     nav_rt_toml = _read("src/kernels/nav/nav_rt/Cargo.toml")
     nav_client_toml = _read("src/kernels/nav/nav_client/Cargo.toml")
+    traversability_rt_toml = _read("src/kernels/nav/traversability_rt/Cargo.toml")
+    explore_rt_toml = _read("src/kernels/explore/explore_rt/Cargo.toml")
+    sim_adapters_toml = _read("src/kernels/sim/sim_adapters/Cargo.toml")
     inspection_toml = _read("src/kernels/nav/inspection_core/Cargo.toml")
     assert 'crate-type = ["rlib"]' in nav_rt_toml
     assert 'crate-type = ["rlib", "cdylib"]' in nav_client_toml
     assert "cdylib" in inspection_toml
-    for runtime_target in (
-        "navd",
+    assert 'name = "navd"' in nav_rt_toml
+    for decoupled_target in (
         "lingtu_traversability_dds",
         "lingtu_explore_dds",
         "lingtu_nav_control",
         "lingtu_motion_mock_dds",
     ):
-        assert f'name = "{runtime_target}"' in nav_rt_toml
+        assert f'name = "{decoupled_target}"' not in nav_rt_toml
+    assert 'name = "lingtu_traversability_dds"' in traversability_rt_toml
+    assert 'name = "lingtu_explore_dds"' in explore_rt_toml
+    assert 'name = "lingtu_nav_control"' in nav_client_toml
+    assert 'name = "lingtu_motion_mock_dds"' in sim_adapters_toml
 
     maps_rt_toml = _read("src/kernels/maps/maps_rt/Cargo.toml")
     assert 'name = "mapd"' in maps_rt_toml
@@ -100,6 +107,8 @@ def test_endpoint_links_navigation_targets_instead_of_recompiling_sources() -> N
         "lingtu_zenoh_bus",
     ):
         assert dep in nav_rt_toml
+    for decoupled_dep in ("lingtu_explore_rt", "lingtu_traversability_rt"):
+        assert decoupled_dep not in nav_rt_toml
     for crate in (
         "src/kernels/nav/nav_core/Cargo.toml",
         "src/kernels/nav/mls_core/Cargo.toml",
@@ -111,8 +120,9 @@ def test_endpoint_links_navigation_targets_instead_of_recompiling_sources() -> N
 def test_navigation_algorithms_follow_domain_boundaries() -> None:
     assert not (ROOT / "src/nav/cpp").exists()
     assert (ROOT / "src/kernels/nav/mls_core/src/session.rs").is_file()
-    assert (ROOT / "src/kernels/nav/nav_local/src/local_map.rs").is_file()
+    assert (ROOT / "src/kernels/nav/nav_local/src/local_map/mod.rs").is_file()
     assert (ROOT / "src/kernels/nav/nav_ctrl/src/mppi_3d/mod.rs").is_file()
+    assert (ROOT / "src/kernels/nav/nav_ctrl/src/teleop_avoid.rs").is_file()
     assert (ROOT / "src/kernels/nav/nav_ctrl/src/control.rs").is_file()
     assert (ROOT / "src/kernels/nav/nav_ctrl/src/nav_fsm.rs").is_file()
     assert (ROOT / "src/kernels/nav/nav_rt/src/bin/navd.rs").is_file()
@@ -137,13 +147,26 @@ def test_endpoint_cmake_uses_portable_threads_and_compiler_options() -> None:
 
     assert not (ROOT / "src/nav/cpp").exists()
     assert "cargo build -p lingtu_nav_rt -p lingtu_nav_client -p lingtu_inspection_core_rs" in sh_builder
-    assert "--bin navd --lib" in sh_builder
+    assert "-p lingtu_traversability_rt -p lingtu_explore_rt -p lingtu_sim_adapters" in sh_builder
+    for bin_flag in (
+        "--bin navd",
+        "--bin lingtu_traversability_dds",
+        "--bin lingtu_explore_dds",
+        "--bin lingtu_nav_control",
+        "--bin lingtu_motion_mock_dds",
+    ):
+        assert bin_flag in sh_builder
+    assert "--lib" in sh_builder
+    assert 'ln -f "$BUILD_DIR/navd"' not in sh_builder
     assert "cmake -S" not in sh_builder
     assert "cmake --build" not in sh_builder
     assert "cmake_fast.sh" not in sh_builder
     assert "ctest" not in sh_builder
     assert "lingtu_nav_rt" in ps_builder
     assert "lingtu_inspection_core_rs" in ps_builder
+    assert "lingtu_traversability_rt" in ps_builder
+    assert "lingtu_explore_rt" in ps_builder
+    assert "lingtu_sim_adapters" in ps_builder
     assert "cmake" not in ps_builder.lower()
 
 
@@ -263,8 +286,19 @@ def test_build_and_ci_use_the_canonical_navigation_cpp_root() -> None:
     portable_ci = _read(".github/workflows/nav-core-tests.yml")
 
     assert "cargo build -p lingtu_nav_rt -p lingtu_nav_client -p lingtu_inspection_core_rs" in endpoint_builder
-    assert "--bin navd --lib" in endpoint_builder
+    assert "-p lingtu_traversability_rt -p lingtu_explore_rt -p lingtu_sim_adapters" in endpoint_builder
+    for bin_flag in (
+        "--bin navd",
+        "--bin lingtu_traversability_dds",
+        "--bin lingtu_explore_dds",
+        "--bin lingtu_nav_control",
+        "--bin lingtu_motion_mock_dds",
+    ):
+        assert bin_flag in endpoint_builder
+    assert "--lib" in endpoint_builder
+    assert 'ln -f "$BUILD_DIR/navd"' not in endpoint_builder
     assert "cargo test -p lingtu_nav_client -p lingtu_nav_rt -p lingtu_inspection_core_rs" in endpoint_builder
+    assert "-p lingtu_traversability_rt -p lingtu_explore_rt -p lingtu_nav_sensors" in endpoint_builder
     assert "LINGTU_NAV_PURE_RUST" not in endpoint_builder
     assert "LEGACY_NAV_ENDPOINT_DIR" not in endpoint_builder
     assert "src/nav/services/" + "endpoint/cpp" not in endpoint_builder

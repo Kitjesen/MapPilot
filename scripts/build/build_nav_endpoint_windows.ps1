@@ -54,7 +54,14 @@ try {
         "-p", "lingtu_nav_rt",
         "-p", "lingtu_nav_client",
         "-p", "lingtu_inspection_core_rs",
-        "--bins",
+        "-p", "lingtu_traversability_rt",
+        "-p", "lingtu_explore_rt",
+        "-p", "lingtu_sim_adapters",
+        "--bin", "navd",
+        "--bin", "lingtu_traversability_dds",
+        "--bin", "lingtu_explore_dds",
+        "--bin", "lingtu_nav_control",
+        "--bin", "lingtu_motion_mock_dds",
         "--lib"
     ) + $CargoProfileArgs
     & $CargoCommand.Source @BuildArgs
@@ -102,7 +109,11 @@ try {
             "test",
             "-p", "lingtu_nav_client",
             "-p", "lingtu_nav_rt",
-            "-p", "lingtu_inspection_core_rs"
+            "-p", "lingtu_inspection_core_rs",
+            "-p", "lingtu_traversability_rt",
+            "-p", "lingtu_explore_rt",
+            "-p", "lingtu_nav_sensors",
+            "-p", "lingtu_nav_mission"
         ) + $CargoProfileArgs
         & $CargoCommand.Source @TestArgs
         if ($LASTEXITCODE -ne 0) {

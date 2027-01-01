@@ -7,57 +7,59 @@ pub const MAX_DWELL_S: f64 = 3600.0;
 pub const MAX_DEFAULT_SPEED_MPS: f64 = 5.0;
 
 pub fn normalize_loop_mode(value: &[u8]) -> Option<&'static [u8]> {
-    if value.is_empty() || value.eq_ignore_ascii_case(b"once") {
-        Some(b"once")
-    } else if value.eq_ignore_ascii_case(b"loop")
-        || value.eq_ignore_ascii_case(b"repeat")
-        || value.eq_ignore_ascii_case(b"patrol")
-    {
-        Some(b"loop")
-    } else if value.eq_ignore_ascii_case(b"ping_pong")
-        || value.eq_ignore_ascii_case(b"pingpong")
-        || value.eq_ignore_ascii_case(b"shuttle")
-        || value.eq_ignore_ascii_case(b"round_trip")
-    {
-        Some(b"ping_pong")
-    } else if value.eq_ignore_ascii_case(b"return_home")
-        || value.eq_ignore_ascii_case(b"return")
-        || value.eq_ignore_ascii_case(b"home")
-    {
-        Some(b"return_home")
-    } else {
-        None
-    }
+    const GROUPS: &[(&[u8], &[&[u8]])] = &[
+        (b"once", &[b"", b"once"]),
+        (b"loop", &[b"loop", b"repeat", b"patrol"]),
+        (b"ping_pong", &[b"ping_pong", b"pingpong", b"shuttle", b"round_trip"]),
+        (b"return_home", &[b"return_home", b"return", b"home"]),
+    ];
+    GROUPS
+        .iter()
+        .find(|(_, aliases)| aliases.iter().any(|a| value.eq_ignore_ascii_case(a)))
+        .map(|(canonical, _)| *canonical)
 }
 
-#[repr(i32)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CommandKind {
-    Start = 1,
-    Pause = 2,
-    Resume = 3,
-    Cancel = 4,
+macro_rules! c_enum {
+    (
+        $(#[$meta:meta])*
+        $vis:vis enum $name:ident : $repr:ty, $from_fn:ident, $name_from_fn:ident {
+            $( $(#[$vmeta:meta])* $var:ident = $val:literal => $label:literal ),+ $(,)?
+        }
+    ) => {
+        #[repr($repr)]
+        $(#[$meta])*
+        $vis enum $name {
+            $( $(#[$vmeta])* $var = $val ),+
+        }
+
+        impl $name {
+            pub fn $from_fn(value: $repr) -> Option<Self> {
+                match value {
+                    $( $val => Some(Self::$var), )+
+                    _ => None,
+                }
+            }
+
+            pub fn name(self) -> &'static str {
+                match self {
+                    $( Self::$var => $label, )+
+                }
+            }
+
+            pub fn $name_from_fn(value: $repr) -> &'static str {
+                Self::$from_fn(value).map_or("unknown", Self::name)
+            }
+        }
+    };
 }
 
-impl CommandKind {
-    pub fn from_i32(value: i32) -> Option<Self> {
-        match value {
-            1 => Some(Self::Start),
-            2 => Some(Self::Pause),
-            3 => Some(Self::Resume),
-            4 => Some(Self::Cancel),
-            _ => None,
-        }
-    }
-
-    pub fn name_from_i32(value: i32) -> &'static str {
-        match Self::from_i32(value) {
-            Some(Self::Start) => "start",
-            Some(Self::Pause) => "pause",
-            Some(Self::Resume) => "resume",
-            Some(Self::Cancel) => "cancel",
-            None => "unknown",
-        }
+c_enum! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum CommandKind : i32, from_i32, name_from_i32 {
+        Start = 1 => "start",
+        Pause = 2 => "pause",
+        Resume = 3 => "resume",
+        Cancel = 4 => "cancel",
     }
 }
 
@@ -65,25 +67,17 @@ pub fn is_known_command_kind(value: i32) -> bool {
     CommandKind::from_i32(value).is_some()
 }
 
-#[repr(i32)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum FailurePolicy {
-    #[default]
-    Stop = 0,
-    Retry = 1,
-    Skip = 2,
+c_enum! {
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub enum FailurePolicy : i32, from_i32, name_from_i32 {
+        #[default]
+        Stop = 0 => "stop",
+        Retry = 1 => "retry",
+        Skip = 2 => "skip",
+    }
 }
 
 impl FailurePolicy {
-    pub fn from_i32(value: i32) -> Option<Self> {
-        match value {
-            0 => Some(Self::Stop),
-            1 => Some(Self::Retry),
-            2 => Some(Self::Skip),
-            _ => None,
-        }
-    }
-
     pub fn parse_name(value: &[u8]) -> Self {
         match value {
             b"retry" => Self::Retry,
@@ -91,108 +85,33 @@ impl FailurePolicy {
             _ => Self::Stop,
         }
     }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Stop => "stop",
-            Self::Retry => "retry",
-            Self::Skip => "skip",
-        }
-    }
-
-    pub fn name_from_i32(value: i32) -> &'static str {
-        match Self::from_i32(value) {
-            Some(p) => p.name(),
-            None => "unknown",
-        }
-    }
 }
 
-#[repr(i32)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum RunState {
-    #[default]
-    Idle = 0,
-    Validating = 1,
-    Planning = 2,
-    Navigating = 3,
-    Dwelling = 4,
-    Paused = 5,
-    Recovering = 6,
-    Succeeded = 7,
-    Failed = 8,
-    Cancelled = 9,
-    Settling = 10,
-    ActionPending = 11,
-    Pausing = 12,
-    Cancelling = 13,
-    WaitingNextLoop = 14,
+c_enum! {
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub enum RunState : i32, from_i32, name_from_i32 {
+        #[default]
+        Idle = 0 => "idle",
+        Validating = 1 => "validating",
+        Planning = 2 => "planning",
+        Navigating = 3 => "navigating",
+        Dwelling = 4 => "dwelling",
+        Paused = 5 => "paused",
+        Recovering = 6 => "recovering",
+        Succeeded = 7 => "succeeded",
+        Failed = 8 => "failed",
+        Cancelled = 9 => "cancelled",
+        Settling = 10 => "settling",
+        ActionPending = 11 => "action_pending",
+        Pausing = 12 => "pausing",
+        Cancelling = 13 => "cancelling",
+        WaitingNextLoop = 14 => "waiting_next_loop",
+    }
 }
 
 impl RunState {
-    pub fn from_i32(value: i32) -> Option<Self> {
-        match value {
-            0 => Some(Self::Idle),
-            1 => Some(Self::Validating),
-            2 => Some(Self::Planning),
-            3 => Some(Self::Navigating),
-            4 => Some(Self::Dwelling),
-            5 => Some(Self::Paused),
-            6 => Some(Self::Recovering),
-            7 => Some(Self::Succeeded),
-            8 => Some(Self::Failed),
-            9 => Some(Self::Cancelled),
-            10 => Some(Self::Settling),
-            11 => Some(Self::ActionPending),
-            12 => Some(Self::Pausing),
-            13 => Some(Self::Cancelling),
-            14 => Some(Self::WaitingNextLoop),
-            _ => None,
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Idle => "idle",
-            Self::Validating => "validating",
-            Self::Planning => "planning",
-            Self::Navigating => "navigating",
-            Self::Dwelling => "dwelling",
-            Self::Paused => "paused",
-            Self::Recovering => "recovering",
-            Self::Succeeded => "succeeded",
-            Self::Failed => "failed",
-            Self::Cancelled => "cancelled",
-            Self::Settling => "settling",
-            Self::ActionPending => "action_pending",
-            Self::Pausing => "pausing",
-            Self::Cancelling => "cancelling",
-            Self::WaitingNextLoop => "waiting_next_loop",
-        }
-    }
-
-    pub fn name_from_i32(value: i32) -> &'static str {
-        match Self::from_i32(value) {
-            Some(s) => s.name(),
-            None => "unknown",
-        }
-    }
-
     pub fn is_active(self) -> bool {
-        matches!(
-            self,
-            Self::Validating
-                | Self::Planning
-                | Self::Navigating
-                | Self::Dwelling
-                | Self::Paused
-                | Self::Recovering
-                | Self::Settling
-                | Self::ActionPending
-                | Self::Pausing
-                | Self::Cancelling
-                | Self::WaitingNextLoop
-        )
+        self != Self::Idle && !self.is_terminal()
     }
 
     pub fn is_terminal(self) -> bool {
@@ -208,65 +127,25 @@ pub fn is_terminal_run_state(value: i32) -> bool {
     RunState::from_i32(value).is_some_and(RunState::is_terminal)
 }
 
-#[repr(i32)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum TaskEventKind {
-    #[default]
-    TaskAccepted = 1,
-    StateChanged = 2,
-    Milestone = 3,
-    StopConfirmationFailed = 4,
-    EvidenceRecorded = 5,
-}
-
-impl TaskEventKind {
-    pub fn from_i32(value: i32) -> Option<Self> {
-        match value {
-            1 => Some(Self::TaskAccepted),
-            2 => Some(Self::StateChanged),
-            3 => Some(Self::Milestone),
-            4 => Some(Self::StopConfirmationFailed),
-            5 => Some(Self::EvidenceRecorded),
-            _ => None,
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::TaskAccepted => "task_accepted",
-            Self::StateChanged => "state_changed",
-            Self::Milestone => "milestone",
-            Self::StopConfirmationFailed => "stop_confirmation_failed",
-            Self::EvidenceRecorded => "evidence_recorded",
-        }
-    }
-
-    pub fn name_from_i32(value: i32) -> &'static str {
-        match Self::from_i32(value) {
-            Some(k) => k.name(),
-            None => "unknown",
-        }
+c_enum! {
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub enum TaskEventKind : i32, from_i32, name_from_i32 {
+        #[default]
+        TaskAccepted = 1 => "task_accepted",
+        StateChanged = 2 => "state_changed",
+        Milestone = 3 => "milestone",
+        StopConfirmationFailed = 4 => "stop_confirmation_failed",
+        EvidenceRecorded = 5 => "evidence_recorded",
     }
 }
 
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OutboxRecordResult {
-    Accepted = 0,
-    Invalid = 1,
-    OutOfOrder = 2,
-    Backpressure = 3,
-}
-
-impl OutboxRecordResult {
-    pub fn name_from_u8(value: u8) -> &'static str {
-        match value {
-            0 => "accepted",
-            1 => "invalid",
-            2 => "out_of_order",
-            3 => "backpressure",
-            _ => "unknown",
-        }
+c_enum! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum OutboxRecordResult : u8, from_u8, name_from_u8 {
+        Accepted = 0 => "accepted",
+        Invalid = 1 => "invalid",
+        OutOfOrder = 2 => "out_of_order",
+        Backpressure = 3 => "backpressure",
     }
 }
 
@@ -366,7 +245,7 @@ pub struct ActionRequest {
     pub action: Vec<u8>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct RunStatus {
     pub state: i32,
     pub task_id: Vec<u8>,
@@ -388,50 +267,13 @@ pub struct RunStatus {
     pub reason: Vec<u8>,
 }
 
-impl Default for RunStatus {
-    fn default() -> Self {
-        Self {
-            state: RunState::Idle as i32,
-            task_id: Vec::new(),
-            request_id: Vec::new(),
-            map_id: Vec::new(),
-            map_content_epoch: 0,
-            route_id: Vec::new(),
-            route_revision: 0,
-            point_index: 0,
-            point_count: 0,
-            loop_index: 0,
-            retry_count: 0,
-            action: Vec::new(),
-            action_request_id: Vec::new(),
-            evidence_id: Vec::new(),
-            phase_started_at_s: 0.0,
-            stable_since_s: 0.0,
-            deadline_s: 0.0,
-            reason: Vec::new(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TaskEvent {
     pub sequence: u64,
     pub timestamp_s: f64,
     pub kind: i32,
     pub request_id: Vec<u8>,
     pub status: RunStatus,
-}
-
-impl Default for TaskEvent {
-    fn default() -> Self {
-        Self {
-            sequence: 0,
-            timestamp_s: 0.0,
-            kind: TaskEventKind::TaskAccepted as i32,
-            request_id: Vec::new(),
-            status: RunStatus::default(),
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -477,44 +319,28 @@ pub struct RouteSummary {
     pub point_count: usize,
 }
 
-fn contains_double_dot(bytes: &[u8]) -> bool {
-    bytes.windows(2).any(|w| w == b"..")
+fn valid_token(value: &[u8], allow_colon: bool) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && !matches!(value[0], b'.' | b'-')
+        && !value.windows(2).any(|w| w == b"..")
+        && value.iter().all(|&b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'-' | b'_' | b'.')
+                || (allow_colon && b == b':')
+        })
 }
 
 pub fn safe_id(value: &[u8]) -> bool {
-    if value.is_empty() || value.len() > 128 {
-        return false;
-    }
-    if value[0] == b'.' || value[0] == b'-' || contains_double_dot(value) {
-        return false;
-    }
-    value
-        .iter()
-        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    valid_token(value, false)
 }
 
 pub fn safe_task_id(value: &[u8]) -> bool {
-    if value.is_empty() || value.len() > 128 {
-        return false;
-    }
-    if value[0] == b'.' || value[0] == b'-' || contains_double_dot(value) {
-        return false;
-    }
-    value
-        .iter()
-        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    valid_token(value, true)
 }
 
 pub fn safe_action_token(value: &[u8]) -> bool {
-    if value.is_empty() {
-        return true;
-    }
-    if value.len() > 128 || value[0] == b'.' || value[0] == b'-' || contains_double_dot(value) {
-        return false;
-    }
-    value
-        .iter()
-        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    value.is_empty() || valid_token(value, true)
 }
 
 pub fn safe_text(value: &[u8], max_size: usize) -> bool {
@@ -525,6 +351,14 @@ pub fn safe_field(value: &[u8]) -> bool {
     !value
         .iter()
         .any(|&b| matches!(b, b'\t' | b'\r' | b'\n' | 0u8))
+}
+
+fn finite_non_neg(v: f64) -> bool {
+    v.is_finite() && v >= 0.0
+}
+
+fn finite_in_pos(v: f64, max: f64) -> bool {
+    v.is_finite() && v > 0.0 && v <= max
 }
 
 pub fn validate_route(route: &Route) -> ValidationResult {
@@ -552,13 +386,10 @@ pub fn validate_route(route: &Route) -> ValidationResult {
     if normalize_loop_mode(&route.loop_mode).is_none() {
         return fail("invalid_loop_mode", 0);
     }
-    if !route.loop_interval_s.is_finite() || route.loop_interval_s < 0.0 {
+    if !finite_non_neg(route.loop_interval_s) {
         return fail("invalid_loop_interval", 0);
     }
-    if !route.default_speed_mps.is_finite()
-        || route.default_speed_mps < 0.0
-        || route.default_speed_mps > MAX_DEFAULT_SPEED_MPS
-    {
+    if !finite_non_neg(route.default_speed_mps) || route.default_speed_mps > MAX_DEFAULT_SPEED_MPS {
         return fail("invalid_default_speed", 0);
     }
 
@@ -574,26 +405,19 @@ pub fn validate_route(route: &Route) -> ValidationResult {
         if point.frame_id != b"map" {
             return fail("point_frame_must_be_map", enabled);
         }
-        if !point.x_m.is_finite()
-            || !point.y_m.is_finite()
-            || !point.z_m.is_finite()
-            || !point.yaw_rad.is_finite()
+        if ![point.x_m, point.y_m, point.z_m, point.yaw_rad]
+            .iter()
+            .all(|v| v.is_finite())
         {
             return fail("point_pose_not_finite", enabled);
         }
-        if !point.position_tolerance_m.is_finite()
-            || point.position_tolerance_m <= 0.0
-            || point.position_tolerance_m > MAX_POSITION_TOLERANCE_M
-        {
+        if !finite_in_pos(point.position_tolerance_m, MAX_POSITION_TOLERANCE_M) {
             return fail("invalid_position_tolerance", enabled);
         }
-        if !point.yaw_tolerance_rad.is_finite()
-            || point.yaw_tolerance_rad <= 0.0
-            || point.yaw_tolerance_rad > MAX_YAW_TOLERANCE_RAD
-        {
+        if !finite_in_pos(point.yaw_tolerance_rad, MAX_YAW_TOLERANCE_RAD) {
             return fail("invalid_yaw_tolerance", enabled);
         }
-        if !point.dwell_s.is_finite() || point.dwell_s < 0.0 || point.dwell_s > MAX_DWELL_S {
+        if !finite_non_neg(point.dwell_s) || point.dwell_s > MAX_DWELL_S {
             return fail("invalid_dwell_time", enabled);
         }
         if !safe_action_token(&point.action) {
@@ -620,7 +444,7 @@ pub fn validate_task_event(event: &TaskEvent) -> TaskEventValidationResult {
     if event.sequence == 0 {
         return fail("event_sequence_zero");
     }
-    if !event.timestamp_s.is_finite() || event.timestamp_s < 0.0 {
+    if !finite_non_neg(event.timestamp_s) {
         return fail("event_timestamp_invalid");
     }
     let Some(kind) = TaskEventKind::from_i32(event.kind) else {
@@ -664,12 +488,9 @@ pub fn validate_task_event(event: &TaskEvent) -> TaskEventValidationResult {
     if !status.evidence_id.is_empty() && !safe_id(&status.evidence_id) {
         return fail("event_evidence_id_invalid");
     }
-    if !status.phase_started_at_s.is_finite()
-        || status.phase_started_at_s < 0.0
-        || !status.stable_since_s.is_finite()
-        || status.stable_since_s < 0.0
-        || !status.deadline_s.is_finite()
-        || status.deadline_s < 0.0
+    if ![status.phase_started_at_s, status.stable_since_s, status.deadline_s]
+        .iter()
+        .all(|&v| finite_non_neg(v))
     {
         return fail("event_status_time_invalid");
     }

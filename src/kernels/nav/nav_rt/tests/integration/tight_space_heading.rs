@@ -100,8 +100,9 @@ fn recovery_finishes_goal_cone_cleanly() {
     let mut scene = ObstacleScene3D::new(&cfg);
     let geofence = GeofenceStore::new(None);
     let mut pts = Vec::new();
-    add_box_pts(&mut pts, -0.50, 0.95, 0.54, 0.95);
-    add_box_pts(&mut pts, -0.50, 0.95, -0.95, -0.54);
+    // Sidewalls leave ~6 cm clearance outside the unified 3D OBB diagonal sweep (hypot(0.48, 0.31) = 0.571 m).
+    add_box_pts(&mut pts, -0.50, 0.95, 0.64, 0.95);
+    add_box_pts(&mut pts, -0.50, 0.95, -0.95, -0.64);
     add_box_pts(&mut pts, 0.62, 0.95, -0.95, 0.95);
     scene.ingest_cloud([0.0, 0.0, 0.55], &make_cloud(&pts, 1.0), 1.0, 1.0);
 

@@ -12,12 +12,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use lingtu_nav_rt::navd::is_tf_jump_at_body;
-use lingtu_nav_rt::transform::{RigidTransform, TransformBuffer};
-use lingtu_nav_rt::traversability::{
+use crate::traversability::{
     cloud_to_map_xyz, encode_trinary_exploration, make_header, to_map_meta, to_occupancy_msg,
     RollingExplorationMap,
 };
+use lingtu_nav_sensors::transform::{is_tf_jump_at_body, RigidTransform, TransformBuffer};
 use lingtu_zenoh_bus::generated::{enums, messages as msg, topics};
 use lingtu_zenoh_bus::BusSession;
 use serde_json::json;
@@ -88,6 +87,11 @@ struct CliConfig {
     stop_file: Option<PathBuf>,
 }
 
+fn env_nonempty(name: &str) -> Option<String> {
+    let s = env_str(name);
+    (!s.is_empty()).then_some(s)
+}
+
 fn parse_args(args: &[String]) -> Result<Option<CliConfig>, String> {
     let mut cfg = CliConfig {
         domain_id: env_str("LINGTU_DDS_DOMAIN_ID")
@@ -117,8 +121,7 @@ fn parse_args(args: &[String]) -> Result<Option<CliConfig>, String> {
         terrain_soft_height_m: 0.14,
         terrain_hard_height_m: 0.25,
         terrain_soft_slope_deg: 20.0,
-        // 45 deg accommodates real 36-38 deg stairs (whose 0.20 m voxel plane fits read
-        // 36-43.5 deg at step nosings) while still hard-blocking >=45 deg cliffs and walls.
+        // 45 deg accommodates real 36-38 deg stairs while hard-blocking >=45 deg cliffs/walls.
         terrain_hard_slope_deg: env_str("LINGTU_TRAVERSABILITY_TERRAIN_HARD_SLOPE_DEG")
             .parse::<f64>()
             .ok()
@@ -131,27 +134,11 @@ fn parse_args(args: &[String]) -> Result<Option<CliConfig>, String> {
             .map(|n| n.clamp(1, 2))
             .unwrap_or(1),
         product: env_str("LINGTU_PRODUCT"),
-        product_session_id: {
-            let s = env_str("LINGTU_PRODUCT_SESSION_ID");
-            if s.is_empty() { "persistent".into() } else { s }
-        },
-        status_file: {
-            let s = env_str("LINGTU_TRAVERSABILITY_STATUS_FILE");
-            if !s.is_empty() {
-                Some(PathBuf::from(s))
-            } else {
-                let r = env_str("LINGTU_SESSION_ROOT");
-                if r.is_empty() {
-                    None
-                } else {
-                    Some(PathBuf::from(r).join("traversability.status.json"))
-                }
-            }
-        },
-        stop_file: {
-            let s = env_str("LINGTU_TRAVERSABILITY_STOP_FILE");
-            if s.is_empty() { None } else { Some(PathBuf::from(s)) }
-        },
+        product_session_id: env_nonempty("LINGTU_PRODUCT_SESSION_ID").unwrap_or_else(|| "persistent".into()),
+        status_file: env_nonempty("LINGTU_TRAVERSABILITY_STATUS_FILE")
+            .map(PathBuf::from)
+            .or_else(|| env_nonempty("LINGTU_SESSION_ROOT").map(|r| PathBuf::from(r).join("traversability.status.json"))),
+        stop_file: env_nonempty("LINGTU_TRAVERSABILITY_STOP_FILE").map(PathBuf::from),
     };
 
     let mut i = 0usize;
@@ -163,6 +150,11 @@ fn parse_args(args: &[String]) -> Result<Option<CliConfig>, String> {
                 .cloned()
                 .ok_or_else(|| format!("missing value for {a}"))
         };
+        macro_rules! parse_opt {
+            ($dst:expr) => {
+                $dst = next(&mut i)?.parse().map_err(|_| format!("invalid {a}"))?
+            };
+        }
         match a {
             "-h" | "--help" => {
                 println!(
@@ -171,34 +163,43 @@ fn parse_args(args: &[String]) -> Result<Option<CliConfig>, String> {
                 );
                 return Ok(None);
             }
-            "--domain-id" | "--domain" => cfg.domain_id = next(&mut i)?.parse().map_err(|_| "invalid --domain-id")?,
-            "--publish-hz" => cfg.publish_hz = next(&mut i)?.parse().map_err(|_| "invalid --publish-hz")?,
-            "--tick-hz" => cfg.tick_hz = next(&mut i)?.parse().map_err(|_| "invalid --tick-hz")?,
-            "--tf-max-age-s" => cfg.tf_max_age_s = next(&mut i)?.parse().map_err(|_| "invalid --tf-max-age-s")?,
-            "--cloud-pose-max-gap-s" => cfg.cloud_pose_max_gap_s = next(&mut i)?.parse().map_err(|_| "invalid --cloud-pose-max-gap-s")?,
-            "--resolution" => cfg.resolution = next(&mut i)?.parse().map_err(|_| "invalid --resolution")?,
-            "--radius" => cfg.radius = next(&mut i)?.parse().map_err(|_| "invalid --radius")?,
-            "--max-points" => cfg.max_points = next(&mut i)?.parse().map_err(|_| "invalid --max-points")?,
-            "--robot-radius" => cfg.exploration_inflation_radius_m = next(&mut i)?.parse().map_err(|_| "invalid --robot-radius")?,
-            "--self-filter-length-m" => cfg.self_filter_length_m = next(&mut i)?.parse().map_err(|_| "invalid --self-filter-length-m")?,
-            "--self-filter-width-m" => cfg.self_filter_width_m = next(&mut i)?.parse().map_err(|_| "invalid --self-filter-width-m")?,
-            "--self-filter-padding-m" => cfg.self_filter_padding_m = next(&mut i)?.parse().map_err(|_| "invalid --self-filter-padding-m")?,
-            "--terrain-soft-height-m" => cfg.terrain_soft_height_m = next(&mut i)?.parse().map_err(|_| "invalid --terrain-soft-height-m")?,
-            "--terrain-hard-height-m" => cfg.terrain_hard_height_m = next(&mut i)?.parse().map_err(|_| "invalid --terrain-hard-height-m")?,
-            "--terrain-soft-slope-deg" => cfg.terrain_soft_slope_deg = next(&mut i)?.parse().map_err(|_| "invalid --terrain-soft-slope-deg")?,
-            "--terrain-hard-slope-deg" => cfg.terrain_hard_slope_deg = next(&mut i)?.parse().map_err(|_| "invalid --terrain-hard-slope-deg")?,
-            "--sensor-offset-x-m" => cfg.sensor_offset[0] = next(&mut i)?.parse().map_err(|_| "invalid --sensor-offset-x-m")?,
-            "--sensor-offset-y-m" => cfg.sensor_offset[1] = next(&mut i)?.parse().map_err(|_| "invalid --sensor-offset-y-m")?,
-            "--sensor-offset-z-m" => cfg.sensor_offset[2] = next(&mut i)?.parse().map_err(|_| "invalid --sensor-offset-z-m")?,
-            "--support-height-m" => cfg.support_height_m = next(&mut i)?.parse().map_err(|_| "invalid --support-height-m")?,
-            "--raycast-threads" => cfg.raycast_threads = next(&mut i)?.parse().map_err(|_| "invalid --raycast-threads")?,
+            "--domain-id" | "--domain" => parse_opt!(cfg.domain_id),
+            "--publish-hz" => parse_opt!(cfg.publish_hz),
+            "--tick-hz" => parse_opt!(cfg.tick_hz),
+            "--tf-max-age-s" => parse_opt!(cfg.tf_max_age_s),
+            "--cloud-pose-max-gap-s" => parse_opt!(cfg.cloud_pose_max_gap_s),
+            "--resolution" => parse_opt!(cfg.resolution),
+            "--radius" => parse_opt!(cfg.radius),
+            "--max-points" => parse_opt!(cfg.max_points),
+            "--robot-radius" => parse_opt!(cfg.exploration_inflation_radius_m),
+            "--self-filter-length-m" => parse_opt!(cfg.self_filter_length_m),
+            "--self-filter-width-m" => parse_opt!(cfg.self_filter_width_m),
+            "--self-filter-padding-m" => parse_opt!(cfg.self_filter_padding_m),
+            "--terrain-soft-height-m" => parse_opt!(cfg.terrain_soft_height_m),
+            "--terrain-hard-height-m" => parse_opt!(cfg.terrain_hard_height_m),
+            "--terrain-soft-slope-deg" => parse_opt!(cfg.terrain_soft_slope_deg),
+            "--terrain-hard-slope-deg" => parse_opt!(cfg.terrain_hard_slope_deg),
+            "--sensor-offset-x-m" => parse_opt!(cfg.sensor_offset[0]),
+            "--sensor-offset-y-m" => parse_opt!(cfg.sensor_offset[1]),
+            "--sensor-offset-z-m" => parse_opt!(cfg.sensor_offset[2]),
+            "--support-height-m" => parse_opt!(cfg.support_height_m),
+            "--raycast-threads" => parse_opt!(cfg.raycast_threads),
             "--terrain-no-data-obstacle" => {
                 let _ = parse_bool(&next(&mut i)?)?;
             }
             "--status-file" => cfg.status_file = Some(PathBuf::from(next(&mut i)?)),
             "--stop-file" => cfg.stop_file = Some(PathBuf::from(next(&mut i)?)),
-            // Accept legacy slow-terrain / dynamic-clear flags gracefully for CLI parity.
-            flag if flag.starts_with("--") => {
+            // Explicit allowlist of legacy lt-terrain.service / sim.yaml compat flags.
+            "--slow-hz" | "--observed-free-ttl-s" | "--observed-free-inflation-radius-m"
+            | "--terrain-decay-s" | "--terrain-min-block-points" | "--terrain-cache-max-points"
+            | "--terrain-clear-dy-obs" | "--terrain-min-dy-obs-dis" | "--terrain-min-dy-obs-angle"
+            | "--terrain-min-dy-obs-rel-z" | "--terrain-abs-dy-obs-rel-z-thre"
+            | "--terrain-min-dy-obs-vfov" | "--terrain-max-dy-obs-vfov"
+            | "--terrain-min-dy-obs-point-num" | "--terrain-no-data-block-skip-num"
+            | "--dynamic-clear" | "--dynamic-clear-voxel-size" | "--dynamic-clear-weak-ttl-s"
+            | "--dynamic-clear-static-ttl-s" | "--dynamic-clear-static-min-hits"
+            | "--dynamic-clear-static-min-frames" | "--dynamic-clear-raycast"
+            | "--dynamic-clear-raycast-min-frames" | "--dynamic-clear-raycast-max-range" => {
                 let _ = next(&mut i)?;
             }
             other => return Err(format!("unknown argument: {other}")),
@@ -296,20 +297,21 @@ fn write_status_atomic(path: &Path, body: &serde_json::Value) {
 
 fn run(cfg: CliConfig) -> Result<(), String> {
     let session = BusSession::open(cfg.domain_id, None)?;
-    let odom_sub = session.declare_typed_subscriber::<msg::Odometry>(topics::ODOMETRY.wire_key, topics::ODOMETRY.qos)?;
-    let tf_sub = session.declare_typed_subscriber::<msg::TFMessage>(topics::TF.wire_key, topics::TF.qos)?;
-    let cloud_sub = session.declare_typed_subscriber::<msg::PointCloud2>(topics::REGISTERED_CLOUD.wire_key, topics::REGISTERED_CLOUD.qos)?;
-    let map_clear_sub = session.declare_typed_subscriber::<msg::Bool>(topics::MAP_CLEARING.wire_key, topics::MAP_CLEARING.qos)?;
-    let cloud_clear_sub = session.declare_typed_subscriber::<msg::Bool>(topics::CLOUD_CLEARING.wire_key, topics::CLOUD_CLEARING.qos)?;
-    let map_state_sub = session.declare_typed_subscriber::<msg::MapRuntimeState>(topics::MAPS_STATE.wire_key, topics::MAPS_STATE.qos)?;
-    let nav_state_sub = session.declare_typed_subscriber::<msg::NavigationState>(topics::NAV_STATE.wire_key, topics::NAV_STATE.qos)?;
-    let exp_cmd_sub = session.declare_typed_subscriber::<msg::ExplorationCommandRequest>(topics::EXPLORATION_COMMAND.wire_key, topics::EXPLORATION_COMMAND.qos)?;
-    let exp_event_sub = session.declare_typed_subscriber::<msg::ExplorationRunEvent>(topics::EXPLORATION_RUN_EVENT.wire_key, topics::EXPLORATION_RUN_EVENT.qos)?;
-
-    let trav_pub = session.declare_typed_publisher::<msg::OccupancyGrid>(topics::TRAVERSABILITY.wire_key, topics::TRAVERSABILITY.qos)?;
-    let exp_grid_pub = session.declare_typed_publisher::<msg::OccupancyGrid>(topics::EXPLORATION_GRID.wire_key, topics::EXPLORATION_GRID.qos)?;
-    let exp_snap_pub = session.declare_typed_publisher::<msg::ExplorationGrid>(topics::EXPLORATION_SNAPSHOT.wire_key, topics::EXPLORATION_SNAPSHOT.qos)?;
-    let exp_exec_pub = session.declare_typed_publisher::<msg::ExplorationExecutionGrid>(topics::EXPLORATION_EXECUTION_SNAPSHOT.wire_key, topics::EXPLORATION_EXECUTION_SNAPSHOT.qos)?;
+    macro_rules! sub { ($t:expr, $m:ty) => { session.declare_typed_subscriber::<$m>($t.wire_key, $t.qos)? }; }
+    macro_rules! pub_ { ($t:expr, $m:ty) => { session.declare_typed_publisher::<$m>($t.wire_key, $t.qos)? }; }
+    let odom_sub = sub!(topics::ODOMETRY, msg::Odometry);
+    let tf_sub = sub!(topics::TF, msg::TFMessage);
+    let cloud_sub = sub!(topics::REGISTERED_CLOUD, msg::PointCloud2);
+    let map_clear_sub = sub!(topics::MAP_CLEARING, msg::Bool);
+    let cloud_clear_sub = sub!(topics::CLOUD_CLEARING, msg::Bool);
+    let map_state_sub = sub!(topics::MAPS_STATE, msg::MapRuntimeState);
+    let nav_state_sub = sub!(topics::NAV_STATE, msg::NavigationState);
+    let exp_cmd_sub = sub!(topics::EXPLORATION_COMMAND, msg::ExplorationCommandRequest);
+    let exp_event_sub = sub!(topics::EXPLORATION_RUN_EVENT, msg::ExplorationRunEvent);
+    let trav_pub = pub_!(topics::TRAVERSABILITY, msg::OccupancyGrid);
+    let exp_grid_pub = pub_!(topics::EXPLORATION_GRID, msg::OccupancyGrid);
+    let exp_snap_pub = pub_!(topics::EXPLORATION_SNAPSHOT, msg::ExplorationGrid);
+    let exp_exec_pub = pub_!(topics::EXPLORATION_EXECUTION_SNAPSHOT, msg::ExplorationExecutionGrid);
 
     let exp_size_xy = ((2.0 * cfg.radius) / cfg.resolution).round().max(16.0) as i32;
     let exp_size_z = ((6.4 / cfg.resolution).round() as i32).clamp(32, 96);
@@ -385,6 +387,58 @@ fn run(cfg: CliConfig) -> Result<(), String> {
         *e_epoch += 1;
     };
 
+    let mut last_active = false;
+    macro_rules! emit_status {
+        ($idle:expr) => {
+            if let Some(ref path) = cfg.status_file {
+                let shm = lingtu_zenoh_bus::sum_publisher_stats(&[
+                    trav_pub.stats(), exp_grid_pub.stats(), exp_snap_pub.stats(), exp_exec_pub.stats(),
+                ]);
+                write_status_atomic(path, &json!({
+                    "schema_version": "lingtu.traversability.status.v2",
+                    "endpoint": "lingtu_traversability_dds", "runtime": "rust",
+                    "native_product": { "product": cfg.product, "product_session_id": cfg.product_session_id },
+                    "stamp_s": now_unix_s(), "domain_id": cfg.domain_id,
+                    "resolution": cfg.resolution, "radius": cfg.radius, "raycast_threads": cfg.raycast_threads,
+                    "idle": $idle, "has_odom": odom_body.is_some(), "has_map_odom_tf": map_odom.is_some(),
+                    "frame_contract": {
+                        "geometry_frame": "map", "header_frame": "map",
+                        "odom_input_frame": odom_frame, "cloud_input_frame": cloud_input_frame,
+                        "last_error": frame_last_error,
+                    },
+                    "safety_grid": { "observed_before_overlays_cells": last_observed_cells },
+                    "last_points": last_points,
+                    "exploration_map": {
+                        "enabled": true, "session_id": cfg.product_session_id,
+                        "reset_epoch": exp_reset_epoch, "snapshots": exp_snap_count,
+                        "free_cells": last_exp_free, "occupied_cells": last_exp_occ, "unknown_cells": last_exp_unk,
+                    },
+                    "counters": {
+                        "odom": odom_count, "tf": tf_count,
+                        "registered_clouds": cloud_count, "published": publish_count,
+                    },
+                    "rss_bytes": lingtu_zenoh_bus::process_rss_bytes(),
+                    "shm": {
+                        "published": shm.shm_published,
+                        "heap_fallback": shm.heap_fallback,
+                        "alloc_failed": shm.shm_alloc_failed,
+                    },
+                }));
+            }
+        };
+    }
+
+    macro_rules! sample_map_odom {
+        ($stamp:expr, $gap:expr) => {{
+            let tf_rx_fresh = map_odom_rx_at.is_some_and(|t| t.elapsed().as_secs_f64() <= cfg.tf_max_age_s);
+            map_odom_buf.sample($stamp, $gap).map(|(t, _)| t).or_else(|| {
+                tf_rx_fresh.then_some(()).and_then(|()| {
+                    map_odom.filter(|tf| tf.stamp_s <= 0.0 || ($stamp - tf.stamp_s).abs() <= cfg.tf_max_age_s)
+                })
+            })
+        }};
+    }
+
     while !STOP_REQUESTED.load(Ordering::Relaxed) {
         if let Some(ref sp) = cfg.stop_file {
             if sp.exists() {
@@ -413,24 +467,10 @@ fn run(cfg: CliConfig) -> Result<(), String> {
             if let Some(ob) = RigidTransform::from_odometry(&odom) {
                 odom_frame = odom.header.frame_id.clone();
                 odom_body = Some(ob);
-                let tf_rx_fresh = map_odom_rx_at
-                    .is_some_and(|t| t.elapsed().as_secs_f64() <= cfg.tf_max_age_s);
                 let mb = if odom_frame == "map" {
                     Some(ob)
                 } else if odom_frame == "odom" {
-                    let mo = map_odom_buf
-                        .sample(ob.stamp_s, 0.50)
-                        .map(|(t, _)| t)
-                        .or_else(|| {
-                            if !tf_rx_fresh {
-                                return None;
-                            }
-                            map_odom.filter(|tf| {
-                                tf.stamp_s <= 0.0
-                                    || (ob.stamp_s - tf.stamp_s).abs() <= cfg.tf_max_age_s
-                            })
-                        });
-                    mo.map(|m| m.compose(&ob))
+                    sample_map_odom!(ob.stamp_s, 0.50).map(|m| m.compose(&ob))
                 } else {
                     None
                 };
@@ -439,14 +479,11 @@ fn run(cfg: CliConfig) -> Result<(), String> {
                 }
             }
         }
-        while let Ok(Some((b, _))) = map_clear_sub.take() {
-            if b.data {
-                clear_maps(&mut rolling_exp, &mut exp_reset_epoch);
-            }
-        }
-        while let Ok(Some((b, _))) = cloud_clear_sub.take() {
-            if b.data {
-                clear_maps(&mut rolling_exp, &mut exp_reset_epoch);
+        for clear_sub in [&map_clear_sub, &cloud_clear_sub] {
+            while let Ok(Some((b, _))) = clear_sub.take() {
+                if b.data {
+                    clear_maps(&mut rolling_exp, &mut exp_reset_epoch);
+                }
             }
         }
         let mut identity_changed = false;
@@ -563,19 +600,7 @@ fn run(cfg: CliConfig) -> Result<(), String> {
                 };
                 let c_stamp = (cloud_msg.header.stamp.sec as f64) + (cloud_msg.header.stamp.nanosec as f64) * 1e-9;
                 if let Some((mb, _)) = map_body_buf.sample(c_stamp, cfg.cloud_pose_max_gap_s) {
-                    let tf_rx_fresh = map_odom_rx_at
-                        .is_some_and(|t| t.elapsed().as_secs_f64() <= cfg.tf_max_age_s);
-                    let mo = map_odom_buf
-                        .sample(c_stamp, cfg.tf_max_age_s.min(cfg.cloud_pose_max_gap_s))
-                        .map(|(t, _)| t)
-                        .or_else(|| {
-                            if !tf_rx_fresh {
-                                return None;
-                            }
-                            map_odom.filter(|tf| {
-                                tf.stamp_s <= 0.0 || (c_stamp - tf.stamp_s).abs() <= cfg.tf_max_age_s
-                            })
-                        });
+                    let mo = sample_map_odom!(c_stamp, cfg.tf_max_age_s.min(cfg.cloud_pose_max_gap_s));
                     match cloud_to_map_xyz(
                         &cloud_msg,
                         Some(&mb),
@@ -677,66 +702,10 @@ fn run(cfg: CliConfig) -> Result<(), String> {
             }
         }
 
+        last_active = active;
         if Instant::now() >= next_status_inst {
             next_status_inst = Instant::now() + Duration::from_millis(500);
-            if let Some(ref path) = cfg.status_file {
-                let shm = lingtu_zenoh_bus::sum_publisher_stats(&[
-                    trav_pub.stats(),
-                    exp_grid_pub.stats(),
-                    exp_snap_pub.stats(),
-                    exp_exec_pub.stats(),
-                ]);
-                let body = json!({
-                    "schema_version": "lingtu.traversability.status.v2",
-                    "endpoint": "lingtu_traversability_dds",
-                    "runtime": "rust",
-                    "native_product": {
-                        "product": cfg.product,
-                        "product_session_id": cfg.product_session_id,
-                    },
-                    "stamp_s": now_unix_s(),
-                    "domain_id": cfg.domain_id,
-                    "resolution": cfg.resolution,
-                    "radius": cfg.radius,
-                    "raycast_threads": cfg.raycast_threads,
-                    "idle": !active,
-                    "has_odom": odom_body.is_some(),
-                    "has_map_odom_tf": map_odom.is_some(),
-                    "frame_contract": {
-                        "geometry_frame": "map",
-                        "header_frame": "map",
-                        "odom_input_frame": odom_frame,
-                        "cloud_input_frame": cloud_input_frame,
-                        "last_error": frame_last_error,
-                    },
-                    "safety_grid": {
-                        "observed_before_overlays_cells": last_observed_cells,
-                    },
-                    "last_points": last_points,
-                    "exploration_map": {
-                        "enabled": true,
-                        "session_id": cfg.product_session_id,
-                        "reset_epoch": exp_reset_epoch,
-                        "snapshots": exp_snap_count,
-                        "free_cells": last_exp_free,
-                        "occupied_cells": last_exp_occ,
-                        "unknown_cells": last_exp_unk,
-                    },
-                    "counters": {
-                        "odom": odom_count,
-                        "tf": tf_count,
-                        "registered_clouds": cloud_count,
-                        "published": publish_count,
-                    },
-                    "rss_bytes": lingtu_zenoh_bus::process_rss_bytes(),
-                    "shm": {
-                        "published": shm.shm_published,
-                        "heap_fallback": shm.heap_fallback,
-                        "alloc_failed": shm.shm_alloc_failed,
-                    },
-                });
-                write_status_atomic(path, &body);
-            }
+            emit_status!(!active);
         }
 
         let target_sleep = if active {
@@ -750,23 +719,7 @@ fn run(cfg: CliConfig) -> Result<(), String> {
         }
     }
 
-    if let Some(ref path) = cfg.status_file {
-        let body = json!({
-            "schema_version": "lingtu.traversability.status.v2",
-            "endpoint": "lingtu_traversability_dds",
-            "runtime": "rust",
-            "stamp_s": now_unix_s(),
-            "domain_id": cfg.domain_id,
-            "raycast_threads": cfg.raycast_threads,
-            "counters": {
-                "odom": odom_count,
-                "tf": tf_count,
-                "registered_clouds": cloud_count,
-                "published": publish_count,
-            },
-        });
-        write_status_atomic(path, &body);
-    }
+    emit_status!(!last_active);
     Ok(())
 }
 
@@ -787,11 +740,6 @@ pub fn run_cli() -> ExitCode {
         return ExitCode::from(1);
     }
     ExitCode::SUCCESS
-}
-
-#[allow(dead_code)]
-fn main() -> ExitCode {
-    run_cli()
 }
 
 #[cfg(test)]
@@ -931,6 +879,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!((fallback.support_height_m - 0.39).abs() < 1e-9);
+        assert!(parse_args(&["--slow-hz".into(), "10".into()]).unwrap().is_some());
+        assert!(parse_args(&["--unknown-flag".into(), "1".into()]).is_err());
     }
 
     #[test]

@@ -6,99 +6,27 @@
 
 use std::fmt;
 use std::path::Path;
-use std::time::UNIX_EPOCH;
 
 use lingtu_map_io::common::LtMapPointXyz;
-use lingtu_map_io::pcd::{load_pcd_file, parse_pcd_bytes};
+use lingtu_map_io::pcd::load_pcd_file;
 
-use crate::fast_grid::{fast_map_with_capacity, fast_set_with_capacity, FastHashMap, FastHashSet};
+use crate::fast_grid::{
+    fast_map_with_capacity, fast_set_with_capacity, ColumnGrid, FastHashMap, FastHashSet,
+};
 use crate::{LtMlsPoint, SurfaceCell};
 
 const MAX_COORD_ABS: f64 = 100_000.0;
-// 21-bit signed coordinate range [-1_048_576, 1_048_575] fits in 63 bits with
-// exact lexicographic `(x, y, z)` sort order and leaves `u64::MAX` as sentinel.
 const PACK_BIAS: i64 = 1 << 20;
-const PACK_MASK: u64 = (1 << 21) - 1;
-const PARALLEL_POINT_THRESHOLD: usize = 100_000;
-const SHARD_SAMPLE_TARGET: usize = 2048;
-const MAX_PCD_THREADS: usize = 8;
+const SIBLING_TRAJ_FILES: [(u8, &str); 2] = [(1, "poses.txt"), (2, "trajectory.txt")];
 
 #[inline]
-fn pack_coord_limit(resolution: f64) -> f64 {
-    (((PACK_BIAS - 4) as f64) * resolution).min(MAX_COORD_ABS)
-}
-
-#[inline]
-fn pack_cell(cx: i32, cy: i32, cz: i32) -> u64 {
-    let ux = (i64::from(cx) + PACK_BIAS) as u64;
-    let uy = (i64::from(cy) + PACK_BIAS) as u64;
-    let uz = (i64::from(cz) + PACK_BIAS) as u64;
-    (ux << 42) | (uy << 21) | uz
-}
-
-#[inline]
-fn unpack_cell(key: u64) -> SurfaceCell {
-    let cx = (((key >> 42) & PACK_MASK) as i64 - PACK_BIAS) as i32;
-    let cy = (((key >> 21) & PACK_MASK) as i64 - PACK_BIAS) as i32;
-    let cz = ((key & PACK_MASK) as i64 - PACK_BIAS) as i32;
-    SurfaceCell::new(cx, cy, cz)
-}
-
-#[inline]
-fn pack_xy_hi(
-    x: f64,
-    y: f64,
-    z: f64,
-    resolution: f64,
-    pack_limit: f64,
-    overflowed: &mut bool,
-) -> Option<u64> {
-    if !(x.is_finite()
+fn coord_in_range(x: f64, y: f64, z: f64) -> bool {
+    x.is_finite()
         && y.is_finite()
         && z.is_finite()
-        && x.abs() < pack_limit
-        && y.abs() < pack_limit
-        && z.abs() < pack_limit)
-    {
-        if x.is_finite()
-            && y.is_finite()
-            && z.is_finite()
-            && x.abs() < MAX_COORD_ABS
-            && y.abs() < MAX_COORD_ABS
-            && z.abs() < MAX_COORD_ABS
-        {
-            *overflowed = true;
-        }
-        return None;
-    }
-    let cx = (x / resolution).floor() as i32;
-    let cy = (y / resolution).floor() as i32;
-    let ux = (i64::from(cx) + PACK_BIAS) as u64;
-    let uy = (i64::from(cy) + PACK_BIAS) as u64;
-    Some((ux << 42) | (uy << 21))
-}
-
-fn select_xy_pivots(mut samples: Vec<u64>, num_shards: usize) -> Vec<u64> {
-    if num_shards <= 1 || samples.len() < 2 {
-        return Vec::new();
-    }
-    samples.sort_unstable();
-    let m = samples.len();
-    let mut pivots = Vec::with_capacity(num_shards - 1);
-    for s in 1..num_shards {
-        pivots.push(samples[s * m / num_shards]);
-    }
-    pivots.dedup();
-    pivots
-}
-
-#[inline]
-fn shard_index(xy_hi: u64, pivots: &[u64]) -> usize {
-    let mut idx = 0usize;
-    for &p in pivots {
-        idx += usize::from(xy_hi >= p);
-    }
-    idx
+        && x.abs() < MAX_COORD_ABS
+        && y.abs() < MAX_COORD_ABS
+        && z.abs() < MAX_COORD_ABS
 }
 
 fn metric_bounds(point_count: usize, min: [f64; 3], max: [f64; 3]) -> MetricBounds {
@@ -165,24 +93,16 @@ impl VoxelStats {
     #[inline]
     fn add_point(&mut self, z: f32) {
         self.count = self.count.saturating_add(1);
-        if z < self.min_z {
-            self.min_z = z;
-        }
-        if z > self.max_z {
-            self.max_z = z;
-        }
+        self.min_z = self.min_z.min(z);
+        self.max_z = self.max_z.max(z);
         self.sum_z += f64::from(z);
     }
 
     #[inline]
     fn merge(&mut self, other: Self) {
         self.count = self.count.saturating_add(other.count);
-        if other.min_z < self.min_z {
-            self.min_z = other.min_z;
-        }
-        if other.max_z > self.max_z {
-            self.max_z = other.max_z;
-        }
+        self.min_z = self.min_z.min(other.min_z);
+        self.max_z = self.max_z.max(other.max_z);
         self.sum_z += other.sum_z;
     }
 
@@ -201,40 +121,16 @@ impl VoxelStats {
     }
 }
 
-trait VoxelKey: Copy {
-    fn same_col_dz(self, lower: Self) -> Option<i64>;
-    fn to_cell(self) -> SurfaceCell;
-}
-
-impl VoxelKey for u64 {
-    #[inline(always)]
-    fn same_col_dz(self, lower: Self) -> Option<i64> {
-        ((self >> 21) == (lower >> 21)).then(|| (self - lower) as i64)
-    }
-
-    #[inline(always)]
-    fn to_cell(self) -> SurfaceCell {
-        unpack_cell(self)
-    }
-}
-
-impl VoxelKey for SurfaceCell {
-    #[inline(always)]
-    fn same_col_dz(self, lower: Self) -> Option<i64> {
-        (self.x == lower.x && self.y == lower.y).then(|| i64::from(self.z) - i64::from(lower.z))
-    }
-
-    #[inline(always)]
-    fn to_cell(self) -> SurfaceCell {
-        self
-    }
+#[inline(always)]
+fn same_col_dz(upper: SurfaceCell, lower: SurfaceCell) -> Option<i64> {
+    (upper.x == lower.x && upper.y == lower.y).then(|| i64::from(upper.z) - i64::from(lower.z))
 }
 
 /// Filter Gaussian-tail cap voxels and isolated 1-2pt floating speckles from sorted voxel runs.
 /// Preserves >=3pt open-riser stair treads, walls, curbs, and sparse clouds (and >=2pt cells
 /// at fine resolutions < 0.18 m where voxel area is 4x smaller).
-fn filter_voxel_runs<K: VoxelKey>(
-    runs: &[(K, VoxelStats)],
+fn filter_voxel_runs(
+    runs: &[(SurfaceCell, VoxelStats)],
     resolution: f64,
 ) -> (Vec<SurfaceCell>, Vec<f32>, Vec<f32>, Vec<f32>) {
     let mut occupied = Vec::with_capacity(runs.len());
@@ -247,11 +143,11 @@ fn filter_voxel_runs<K: VoxelKey>(
     } else {
         5
     };
-    let has_dense_floor = |key: K, mut j: usize, min_floor: u32, scaled_pts: u64| -> bool {
+    let has_dense_floor = |cell: SurfaceCell, mut j: usize, min_floor: u32, scaled_pts: u64| -> bool {
         while j > 0 {
             j -= 1;
-            let (pk, ps) = runs[j];
-            if key.same_col_dz(pk).is_none_or(|dz| dz > floor_dz_cap) {
+            let (pc, ps) = runs[j];
+            if same_col_dz(cell, pc).is_none_or(|dz| dz > floor_dz_cap) {
                 break;
             }
             if ps.count >= min_floor && scaled_pts <= u64::from(ps.count) {
@@ -261,10 +157,10 @@ fn filter_voxel_runs<K: VoxelKey>(
         false
     };
     for i in 0..runs.len() {
-        let (key, stats) = runs[i];
+        let (cell, stats) = runs[i];
         let count = stats.count;
-        let has_below = i > 0 && key.same_col_dz(runs[i - 1].0) == Some(1);
-        let has_above = i + 1 < runs.len() && runs[i + 1].0.same_col_dz(key) == Some(1);
+        let has_below = i > 0 && same_col_dz(cell, runs[i - 1].0) == Some(1);
+        let has_above = i + 1 < runs.len() && same_col_dz(runs[i + 1].0, cell) == Some(1);
         let has_dense_below = has_below
             && if fine_grid {
                 count == 1 && runs[i - 1].1.count >= 12
@@ -277,20 +173,17 @@ fn filter_voxel_runs<K: VoxelKey>(
         if has_dense_below && !has_above {
             continue;
         }
-        let max_speckle = 2;
-        // Drop isolated 1-2pt floating speckles or 1+1pt vertical streaks above a dense floor,
-        // keeping >=3pt open-riser stair treads and real overhangs intact.
-        let sparse_noise = if count <= max_speckle && !has_below && !has_above {
-            has_dense_floor(key, i, if fine_grid { 12 } else { 10 }, u64::from(count) * 8)
+        let sparse_noise = if count <= 2 && !has_below && !has_above {
+            has_dense_floor(cell, i, if fine_grid { 12 } else { 10 }, u64::from(count) * 8)
         } else if count == 1 {
             if !has_below && has_above && runs[i + 1].1.count == 1 {
                 let has_above2 =
-                    i + 2 < runs.len() && runs[i + 2].0.same_col_dz(key) == Some(2);
-                !has_above2 && has_dense_floor(key, i, 15, 20)
+                    i + 2 < runs.len() && same_col_dz(runs[i + 2].0, cell) == Some(2);
+                !has_above2 && has_dense_floor(cell, i, 15, 20)
             } else if has_below && !has_above && runs[i - 1].1.count == 1 {
                 let has_below2 =
-                    i >= 2 && runs[i - 1].0.same_col_dz(runs[i - 2].0) == Some(1);
-                !has_below2 && has_dense_floor(key, i - 1, 15, 20)
+                    i >= 2 && same_col_dz(runs[i - 1].0, runs[i - 2].0) == Some(1);
+                !has_below2 && has_dense_floor(cell, i - 1, 15, 20)
             } else {
                 false
             }
@@ -300,7 +193,7 @@ fn filter_voxel_runs<K: VoxelKey>(
         if sparse_noise {
             continue;
         }
-        occupied.push(key.to_cell());
+        occupied.push(cell);
         occupied_z.push(stats.surface_z());
         occupied_min_z.push(stats.min_z);
         occupied_max_z.push(stats.max_z);
@@ -308,321 +201,65 @@ fn filter_voxel_runs<K: VoxelKey>(
     (occupied, occupied_z, occupied_min_z, occupied_max_z)
 }
 
-struct ShardedPackedAccumulator<'a> {
-    resolution: f64,
-    pack_limit: f64,
-    overflowed: bool,
-    pivots: &'a [u64],
-    shards: Vec<FastHashMap<u64, VoxelStats>>,
-    shard_cap_hint: usize,
-    last_key: u64,
-    last_stats: VoxelStats,
-    min: [f64; 3],
-    max: [f64; 3],
-    point_count: usize,
-}
-
-impl<'a> ShardedPackedAccumulator<'a> {
-    fn new(resolution: f64, pivots: &'a [u64], chunk_hint: usize) -> Self {
-        let num_shards = pivots.len() + 1;
-        let max_cap = (4_000_000 / num_shards).max(64);
-        let shard_cap_hint = (chunk_hint / (8 * num_shards)).clamp(64, max_cap);
-        Self {
-            resolution,
-            pack_limit: pack_coord_limit(resolution),
-            overflowed: false,
-            pivots,
-            shards: (0..num_shards).map(|_| FastHashMap::default()).collect(),
-            shard_cap_hint,
-            last_key: u64::MAX,
-            last_stats: VoxelStats {
-                count: 0,
-                min_z: f32::INFINITY,
-                max_z: f32::NEG_INFINITY,
-                sum_z: 0.0,
-            },
-            min: [f64::INFINITY; 3],
-            max: [f64::NEG_INFINITY; 3],
-            point_count: 0,
-        }
-    }
-
-    #[inline]
-    fn insert_run(&mut self, key: u64, stats: VoxelStats) {
-        let s = shard_index(key & !PACK_MASK, self.pivots);
-        let map = &mut self.shards[s];
-        if map.is_empty() {
-            map.reserve(self.shard_cap_hint);
-        }
-        map.entry(key)
-            .and_modify(|e| e.merge(stats))
-            .or_insert(stats);
-    }
-
-    #[inline]
-    fn push(&mut self, x: f64, y: f64, z: f64) -> bool {
-        if !(x.is_finite()
-            && y.is_finite()
-            && z.is_finite()
-            && x.abs() < self.pack_limit
-            && y.abs() < self.pack_limit
-            && z.abs() < self.pack_limit)
-        {
-            if x.is_finite()
-                && y.is_finite()
-                && z.is_finite()
-                && x.abs() < MAX_COORD_ABS
-                && y.abs() < MAX_COORD_ABS
-                && z.abs() < MAX_COORD_ABS
-            {
-                self.overflowed = true;
-                return false;
-            }
-            return true;
-        }
-        self.point_count += 1;
-        self.min[0] = self.min[0].min(x);
-        self.min[1] = self.min[1].min(y);
-        self.min[2] = self.min[2].min(z);
-        self.max[0] = self.max[0].max(x);
-        self.max[1] = self.max[1].max(y);
-        self.max[2] = self.max[2].max(z);
-        // Preserve exact IEEE-754 division indexing.
-        let cx = (x / self.resolution).floor() as i32;
-        let cy = (y / self.resolution).floor() as i32;
-        let cz = (z / self.resolution - 0.5).floor() as i32;
-        let key = pack_cell(cx, cy, cz);
-        let zf = z as f32;
-        if key == self.last_key {
-            self.last_stats.add_point(zf);
-        } else {
-            if self.last_key != u64::MAX {
-                self.insert_run(self.last_key, self.last_stats);
-            }
-            self.last_key = key;
-            self.last_stats = VoxelStats {
-                count: 1,
-                min_z: zf,
-                max_z: zf,
-                sum_z: f64::from(zf),
-            };
-        }
-        true
-    }
-
-    fn flush(&mut self) {
-        if self.last_key != u64::MAX {
-            let key = self.last_key;
-            let stats = self.last_stats;
-            self.last_key = u64::MAX;
-            self.last_stats = VoxelStats {
-                count: 0,
-                min_z: f32::INFINITY,
-                max_z: f32::NEG_INFINITY,
-                sum_z: 0.0,
-            };
-            self.insert_run(key, stats);
-        }
-    }
-}
-
-fn finish_shard_maps(
-    mut maps: Vec<FastHashMap<u64, VoxelStats>>,
-    resolution: f64,
-) -> (Vec<SurfaceCell>, Vec<f32>, Vec<f32>, Vec<f32>) {
-    if maps.is_empty() {
-        return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    }
-    let best = maps
-        .iter()
-        .enumerate()
-        .max_by_key(|(_, m)| m.len())
-        .map_or(0, |(i, _)| i);
-    let mut merged = maps.swap_remove(best);
-    for other in maps {
-        for (key, stats) in other {
-            merged
-                .entry(key)
-                .and_modify(|e| e.merge(stats))
-                .or_insert(stats);
-        }
-    }
-    let mut runs: Vec<(u64, VoxelStats)> = merged.into_iter().collect();
-    runs.sort_unstable_by_key(|&(key, _)| key);
-    filter_voxel_runs(&runs, resolution)
-}
-
-fn finish_sharded_accumulators(
-    partials: Vec<ShardedPackedAccumulator<'_>>,
-    resolution: f64,
-) -> PcdVoxelMap {
-    let num_shards = partials.first().map_or(0, |p| p.shards.len());
-    let mut by_shard: Vec<Vec<FastHashMap<u64, VoxelStats>>> = (0..num_shards)
-        .map(|_| Vec::with_capacity(partials.len()))
-        .collect();
-    let mut point_count = 0usize;
-    let mut min = [f64::INFINITY; 3];
-    let mut max = [f64::NEG_INFINITY; 3];
-    for mut part in partials {
-        part.flush();
-        if part.point_count == 0 {
-            continue;
-        }
-        point_count += part.point_count;
-        for axis in 0..3 {
-            min[axis] = min[axis].min(part.min[axis]);
-            max[axis] = max[axis].max(part.max[axis]);
-        }
-        for (s, map) in part.shards.into_iter().enumerate() {
-            if !map.is_empty() {
-                by_shard[s].push(map);
-            }
-        }
-    }
-    let bounds = metric_bounds(point_count, min, max);
-    if point_count == 0 {
+fn voxelize_points(points: &[LtMapPointXyz], resolution: f64) -> PcdVoxelMap {
+    if points.is_empty() {
         return PcdVoxelMap {
             occupied: Vec::new(),
             occupied_z: Vec::new(),
             occupied_min_z: Vec::new(),
             occupied_max_z: Vec::new(),
-            bounds,
+            bounds: MetricBounds::default(),
             point_count: 0,
         };
     }
-
-    let non_empty_count = by_shard.iter().filter(|v| !v.is_empty()).count();
-    let shard_outputs: Vec<(Vec<SurfaceCell>, Vec<f32>, Vec<f32>, Vec<f32>)> =
-        if non_empty_count <= 1 {
-            by_shard
-                .into_iter()
-                .filter(|v| !v.is_empty())
-                .map(|m| finish_shard_maps(m, resolution))
-                .collect()
-        } else {
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(non_empty_count);
-                for shard_maps in by_shard {
-                    if shard_maps.is_empty() {
-                        continue;
-                    }
-                    handles.push(scope.spawn(move || finish_shard_maps(shard_maps, resolution)));
-                }
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("PCD shard worker panicked"))
-                    .collect()
-            })
-        };
-
-    let (occupied, occupied_z, occupied_min_z, occupied_max_z) = if shard_outputs.len() == 1 {
-        shard_outputs.into_iter().next().unwrap()
-    } else {
-        let total_cells: usize = shard_outputs.iter().map(|(o, _, _, _)| o.len()).sum();
-        let mut occupied = Vec::with_capacity(total_cells);
-        let mut occupied_z = Vec::with_capacity(total_cells);
-        let mut occupied_min_z = Vec::with_capacity(total_cells);
-        let mut occupied_max_z = Vec::with_capacity(total_cells);
-        for (occ, occ_z, occ_min_z, occ_max_z) in shard_outputs {
-            occupied.extend_from_slice(&occ);
-            occupied_z.extend_from_slice(&occ_z);
-            occupied_min_z.extend_from_slice(&occ_min_z);
-            occupied_max_z.extend_from_slice(&occ_max_z);
-        }
-        (occupied, occupied_z, occupied_min_z, occupied_max_z)
+    let mut counts: FastHashMap<SurfaceCell, VoxelStats> =
+        fast_map_with_capacity((points.len() / 8).clamp(64, 4_000_000));
+    let (mut min, mut max, mut point_count) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3], 0usize);
+    let mut last: Option<(SurfaceCell, VoxelStats)> = None;
+    let flush = |counts: &mut FastHashMap<SurfaceCell, VoxelStats>, (lc, ls): (SurfaceCell, VoxelStats)| {
+        counts.entry(lc).and_modify(|e| e.merge(ls)).or_insert(ls);
     };
+
+    for p in points {
+        let coords = [f64::from(p.x), f64::from(p.y), f64::from(p.z)];
+        if !coord_in_range(coords[0], coords[1], coords[2]) {
+            continue;
+        }
+        point_count += 1;
+        for k in 0..3 {
+            min[k] = min[k].min(coords[k]);
+            max[k] = max[k].max(coords[k]);
+        }
+        // Center each voxel's top surface `(cz + 1) * resolution` on sampled floor height.
+        let cell = SurfaceCell::new(
+            (coords[0] / resolution).floor() as i32,
+            (coords[1] / resolution).floor() as i32,
+            (coords[2] / resolution - 0.5).floor() as i32,
+        );
+        match last.as_mut() {
+            Some((lc, ls)) if *lc == cell => ls.add_point(p.z),
+            _ => {
+                let fresh = VoxelStats { count: 1, min_z: p.z, max_z: p.z, sum_z: f64::from(p.z) };
+                if let Some(prev) = last.replace((cell, fresh)) {
+                    flush(&mut counts, prev);
+                }
+            }
+        }
+    }
+    if let Some(prev) = last {
+        flush(&mut counts, prev);
+    }
+    let mut runs: Vec<(SurfaceCell, VoxelStats)> = counts.into_iter().collect();
+    runs.sort_unstable_by_key(|&(cell, _)| cell);
+    let (occupied, occupied_z, occupied_min_z, occupied_max_z) =
+        filter_voxel_runs(&runs, resolution);
     PcdVoxelMap {
         occupied,
         occupied_z,
         occupied_min_z,
         occupied_max_z,
-        bounds,
+        bounds: metric_bounds(point_count, min, max),
         point_count,
-    }
-}
-
-struct VoxelAccumulator {
-    resolution: f64,
-    counts: FastHashMap<SurfaceCell, VoxelStats>,
-    min: [f64; 3],
-    max: [f64; 3],
-    point_count: usize,
-}
-
-impl VoxelAccumulator {
-    fn new(resolution: f64, capacity_hint: usize) -> Self {
-        Self {
-            resolution,
-            counts: fast_map_with_capacity((capacity_hint / 8).clamp(64, 4_000_000)),
-            min: [f64::INFINITY; 3],
-            max: [f64::NEG_INFINITY; 3],
-            point_count: 0,
-        }
-    }
-
-    #[inline]
-    fn push(&mut self, x: f64, y: f64, z: f64) {
-        if !(x.is_finite()
-            && y.is_finite()
-            && z.is_finite()
-            && x.abs() < MAX_COORD_ABS
-            && y.abs() < MAX_COORD_ABS
-            && z.abs() < MAX_COORD_ABS)
-        {
-            return;
-        }
-        self.point_count += 1;
-        self.min[0] = self.min[0].min(x);
-        self.min[1] = self.min[1].min(y);
-        self.min[2] = self.min[2].min(z);
-        self.max[0] = self.max[0].max(x);
-        self.max[1] = self.max[1].max(y);
-        self.max[2] = self.max[2].max(z);
-        // Center each voxel's top surface `(cz + 1) * resolution` on sampled floor height.
-        let cell = SurfaceCell::new(
-            (x / self.resolution).floor() as i32,
-            (y / self.resolution).floor() as i32,
-            (z / self.resolution - 0.5).floor() as i32,
-        );
-        let zf = z as f32;
-        self.counts
-            .entry(cell)
-            .and_modify(|e| e.add_point(zf))
-            .or_insert(VoxelStats {
-                count: 1,
-                min_z: zf,
-                max_z: zf,
-                sum_z: f64::from(zf),
-            });
-    }
-
-    fn finish(self) -> PcdVoxelMap {
-        let mut runs: Vec<(SurfaceCell, VoxelStats)> = self.counts.into_iter().collect();
-        runs.sort_unstable_by_key(|&(cell, _)| cell);
-        let (occupied, occupied_z, occupied_min_z, occupied_max_z) =
-            filter_voxel_runs(&runs, self.resolution);
-        let bounds = metric_bounds(self.point_count, self.min, self.max);
-        PcdVoxelMap {
-            occupied,
-            occupied_z,
-            occupied_min_z,
-            occupied_max_z,
-            bounds,
-            point_count: self.point_count,
-        }
-    }
-}
-
-#[inline]
-fn try_pack_cell(cx: i32, cy: i32, cz: i32) -> Option<u64> {
-    let bx = i64::from(cx).wrapping_add(PACK_BIAS);
-    let by = i64::from(cy).wrapping_add(PACK_BIAS);
-    let bz = i64::from(cz).wrapping_add(PACK_BIAS);
-    let limit = 1_i64 << 21;
-    if (bx | by | bz) >= 0 && bx < limit && by < limit && bz < limit {
-        Some(((bx as u64) << 42) | ((by as u64) << 21) | (bz as u64))
-    } else {
-        None
     }
 }
 
@@ -639,12 +276,22 @@ fn trajectory_probe_radius(resolution: f64) -> i32 {
 }
 
 #[inline]
-fn has_close_lower_voxel(occupied_z: &[f32], col_start: usize, k: usize) -> bool {
-    let zk = occupied_z[k];
-    (col_start..k).rev().any(|p| {
-        let dz = zk - occupied_z[p];
-        (0.05..=0.45).contains(&dz)
-    })
+fn col_range(grid: &ColumnGrid<(i32, u32)>, cx: i32, cy: i32) -> Option<(usize, usize)> {
+    let lvls = grid.get(cx, cy)?;
+    let cs = lvls[0].1 as usize;
+    Some((cs, cs + lvls.len()))
+}
+
+#[inline]
+fn for_each_floor_voxel(occupied_z: &[f32], cs: usize, ce: usize, mut f: impl FnMut(f32)) {
+    for k in cs..ce {
+        let zk = occupied_z[k];
+        // Skip stacked wall/leg/body voxels sitting 0.05..0.45 m above a floor.
+        let has_close_lower = (cs..k).rev().any(|p| (0.05..=0.45).contains(&(zk - occupied_z[p])));
+        if !has_close_lower {
+            f(zk);
+        }
+    }
 }
 
 /// Estimate median sensor height above measured ground returns beneath `trajectory`.
@@ -708,28 +355,7 @@ pub(crate) fn carve_trajectory_corridor_ghosts(
         return;
     }
 
-    let mut vox_map: FastHashMap<u64, u32> = fast_map_with_capacity(n);
-    let mut cols: Vec<(i32, i32, u32, u32)> = Vec::with_capacity(n / 3 + 1);
-    let mut col_map: FastHashMap<u64, u32> = fast_map_with_capacity(n / 3 + 1);
-    let mut i = 0usize;
-    while i < n {
-        let cx = map.occupied[i].x;
-        let cy = map.occupied[i].y;
-        let mut j = i + 1;
-        while j < n && map.occupied[j].x == cx && map.occupied[j].y == cy {
-            j += 1;
-        }
-        for k in i..j {
-            let Some(key) = try_pack_cell(cx, cy, map.occupied[k].z) else {
-                return;
-            };
-            vox_map.insert(key, k as u32);
-        }
-        let col_idx = cols.len() as u32;
-        cols.push((cx, cy, i as u32, j as u32));
-        col_map.insert(pack_xy(cx, cy), col_idx);
-        i = j;
-    }
+    let grid = ColumnGrid::from_sorted_indexed(&map.occupied);
 
     // Estimate sensor height above ground from measured floor returns under trajectory poses.
     let Some(sensor_h) = estimate_trajectory_sensor_height(
@@ -737,72 +363,48 @@ pub(crate) fn carve_trajectory_corridor_ghosts(
         resolution,
         support_height_hint_m,
         |cx, cy, visit| {
-            if let Some(&cidx) = col_map.get(&pack_xy(cx, cy)) {
-                let (_, _, cs, ce) = cols[cidx as usize];
-                let col_start = cs as usize;
-                for k in col_start..ce as usize {
-                    // Skip stacked wall/leg/body voxels sitting 0.05..0.45 m above a floor.
-                    if !has_close_lower_voxel(&map.occupied_z, col_start, k) {
-                        visit(map.occupied_z[k]);
-                    }
-                }
+            if let Some((cs, ce)) = col_range(&grid, cx, cy) {
+                for_each_floor_voxel(&map.occupied_z, cs, ce, visit);
             }
         },
     ) else {
         return;
     };
 
-    // Dense-sample continuous trajectory segments (step <= 0.10 m).
-    let mut samples: Vec<[f64; 3]> = Vec::with_capacity(trajectory.len() * 4);
-    for idx in 0..trajectory.len() {
-        let a = trajectory[idx];
+    let (mut samples, mut probe_gz) = (Vec::with_capacity(trajectory.len() * 4), Vec::with_capacity(32));
+    for (idx, &a) in trajectory.iter().enumerate() {
         samples.push(a);
-        if idx + 1 < trajectory.len() {
-            let b = trajectory[idx + 1];
+        if let Some(&b) = trajectory.get(idx + 1) {
             let d3 = (b[0] - a[0]).hypot(b[1] - a[1]).hypot(b[2] - a[2]);
             if d3 > 0.10 && d3 <= 1.80 {
                 let steps = (d3 / 0.10).ceil() as usize;
                 for s in 1..steps {
                     let t = s as f64 / steps as f64;
-                    samples.push([
-                        a[0] + (b[0] - a[0]) * t,
-                        a[1] + (b[1] - a[1]) * t,
-                        a[2] + (b[2] - a[2]) * t,
-                    ]);
+                    samples.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]);
                 }
             }
         }
     }
 
-    // Project walked trajectory proximity onto existing occupied columns only.
+    // Project walked trajectory proximity onto existing occupied columns keyed by `cs`.
     const CORRIDOR_OUTER_R: f32 = 1.15;
     let r_cells = (f64::from(CORRIDOR_OUTER_R) / resolution).ceil() as i32;
     let r_probe = trajectory_probe_radius(resolution);
-    let mut probe_gz: Vec<f32> = Vec::with_capacity(32);
-    let mut col_traj: FastHashMap<u32, Vec<(f32, f32, f32, f32)>> =
-        fast_map_with_capacity((samples.len() * 8).min(cols.len()));
+    let mut col_traj: FastHashMap<u32, (u32, Vec<(f32, f32, f32, f32)>)> =
+        fast_map_with_capacity((samples.len() * 8).min(n / 3 + 1));
     for &[sx, sy, sz] in &samples {
-        let mut fz = sz as f32 - sensor_h;
-        let pz = sz as f32;
-        let cx0 = (sx / resolution).floor() as i32;
-        let cy0 = (sy / resolution).floor() as i32;
+        let (mut fz, pz) = (sz as f32 - sensor_h, sz as f32);
+        let (cx0, cy0) = ((sx / resolution).floor() as i32, (sy / resolution).floor() as i32);
         // Probe observed ground under the sample so crouched/lying poses never carve floor.
         probe_gz.clear();
         for dx in -r_probe..=r_probe {
             for dy in -r_probe..=r_probe {
-                let Some(&cidx) = col_map.get(&pack_xy(cx0 + dx, cy0 + dy)) else {
-                    continue;
-                };
-                let (_, _, cs, ce) = cols[cidx as usize];
-                let col_start = cs as usize;
-                for k in col_start..ce as usize {
-                    let gz = map.occupied_z[k];
-                    if gz < fz - 0.50 || gz > pz + 0.10 {
-                        continue;
-                    }
-                    if !has_close_lower_voxel(&map.occupied_z, col_start, k) {
-                        probe_gz.push(gz);
-                    }
+                if let Some((cs, ce)) = col_range(&grid, cx0 + dx, cy0 + dy) {
+                    for_each_floor_voxel(&map.occupied_z, cs, ce, |gz| {
+                        if gz >= fz - 0.50 && gz <= pz + 0.10 {
+                            probe_gz.push(gz);
+                        }
+                    });
                 }
             }
         }
@@ -821,24 +423,20 @@ pub(crate) fn carve_trajectory_corridor_ghosts(
         };
         for dx in -r_cells..=r_cells {
             for dy in -r_cells..=r_cells {
-                let cx = cx0 + dx;
-                let cy = cy0 + dy;
-                let Some(&cidx) = col_map.get(&pack_xy(cx, cy)) else {
+                let (cx, cy) = (cx0 + dx, cy0 + dy);
+                let Some((cs, ce)) = col_range(&grid, cx, cy) else {
                     continue;
                 };
-                let wx = (cx as f64 + 0.5) * resolution;
-                let wy = (cy as f64 + 0.5) * resolution;
-                let dxy = (wx - sx).hypot(wy - sy) as f32;
+                let dxy = ((cx as f64 + 0.5) * resolution - sx)
+                    .hypot((cy as f64 + 0.5) * resolution - sy) as f32;
                 if dxy > CORRIDOR_OUTER_R {
                     continue;
                 }
-                let list = col_traj.entry(cidx).or_default();
-                if let Some(entry) = list.iter_mut().find(|e| (e.1 - fz).abs() < 1.50) {
-                    if dxy < entry.0 {
-                        *entry = (dxy, fz, pz, gz_ref);
-                    }
-                } else {
-                    list.push((dxy, fz, pz, gz_ref));
+                let (_, list) = col_traj.entry(cs as u32).or_insert_with(|| (ce as u32, Vec::new()));
+                match list.iter_mut().find(|e| (e.1 - fz).abs() < 1.50) {
+                    Some(entry) if dxy < entry.0 => *entry = (dxy, fz, pz, gz_ref),
+                    Some(_) => {}
+                    None => list.push((dxy, fz, pz, gz_ref)),
                 }
             }
         }
@@ -851,40 +449,23 @@ pub(crate) fn carve_trajectory_corridor_ghosts(
     let mut cand_dxy = vec![f32::INFINITY; n];
     let mut cand_fz = vec![0.0_f32; n];
 
-    // Check whether voxel `k` in sorted column `cidx` is vertically contiguous (<= 2-voxel
-    // gap, tolerating a 1-voxel scanline miss) with floor-level structure (`fz + 0.12..0.35`)
-    // or overhead ceiling/lintel structure (`fz + 1.80..2.00`). Per-voxel contiguity prevents
-    // a normal 1.85-2.10 m doorway transom from protecting a floating post-DUFO ghost speck
-    // 80+ cm below it while keeping real low lintels, table legs, and grounded walls intact.
-    let voxel_attached = |cidx: u32, k: usize, fz: f32| -> bool {
-        let (_, _, cs, ce) = cols[cidx as usize];
-        let cs = cs as usize;
-        let ce = ce as usize;
-        debug_assert!(k >= cs && k < ce);
-        let is_low = |j: usize| {
-            map.occupied_max_z[j] > fz + 0.12 && map.occupied_min_z[j] < fz + 0.35
-        };
-        let is_hi = |j: usize| {
-            map.occupied_max_z[j] > fz + 1.80 && map.occupied_min_z[j] < fz + 2.00
-        };
+    // Check whether voxel `k` in sorted column `cs..ce` is vertically contiguous (<= 2-voxel
+    // gap) with floor-level structure (`fz + 0.12..0.35`) or overhead ceiling (`fz + 1.80..2.00`).
+    let voxel_attached = |cs: usize, ce: usize, k: usize, fz: f32| -> bool {
+        let is_low = |j: usize| map.occupied_max_z[j] > fz + 0.12 && map.occupied_min_z[j] < fz + 0.35;
+        let is_hi = |j: usize| map.occupied_max_z[j] > fz + 1.80 && map.occupied_min_z[j] < fz + 2.00;
         if is_low(k) || is_hi(k) {
             return true;
         }
         let mut j = k;
-        while j > cs {
-            if map.occupied[j].z - map.occupied[j - 1].z > 2 {
-                break;
-            }
+        while j > cs && map.occupied[j].z - map.occupied[j - 1].z <= 2 {
             j -= 1;
             if is_low(j) {
                 return true;
             }
         }
         let mut j = k;
-        while j + 1 < ce {
-            if map.occupied[j + 1].z - map.occupied[j].z > 2 {
-                break;
-            }
+        while j + 1 < ce && map.occupied[j + 1].z - map.occupied[j].z <= 2 {
             j += 1;
             if is_hi(j) {
                 return true;
@@ -894,26 +475,22 @@ pub(crate) fn carve_trajectory_corridor_ghosts(
     };
 
     // Zone 1 (TGS filterExecutedBody) + Zone 2 floating operator-trail candidate marking.
-    for (&cidx, entries) in &col_traj {
-        let (_, _, cs, ce) = cols[cidx as usize];
-        let col_start = cs as usize;
+    for (&cs_u32, &(ce_u32, ref entries)) in &col_traj {
+        let (cs, ce) = (cs_u32 as usize, ce_u32 as usize);
         for &(dxy, fz, pz, gz_ref) in entries {
             let zone1_hi = (pz + 0.12).min(fz + 0.55);
-            for k in col_start..ce as usize {
-                let zmin = map.occupied_min_z[k];
-                let zmax = map.occupied_max_z[k];
+            for k in cs..ce {
+                let (zmin, zmax) = (map.occupied_min_z[k], map.occupied_max_z[k]);
                 if dxy <= 0.25 && zmin >= fz + 0.12 && zmax <= zone1_hi {
-                    if k == col_start && zmax <= gz_ref + 0.08 {
+                    if k == cs && zmax <= gz_ref + 0.08 {
                         continue;
                     }
                     removed[k] = true;
-                    continue;
-                }
-                if !removed[k]
+                } else if !removed[k]
                     && zmin >= fz + 0.30
                     && zmax <= fz + 1.85
                     && dxy < cand_dxy[k]
-                    && !voxel_attached(cidx, k, fz)
+                    && !voxel_attached(cs, ce, k, fz)
                 {
                     cand_dxy[k] = dxy;
                     cand_fz[k] = fz;
@@ -938,44 +515,42 @@ pub(crate) fn carve_trajectory_corridor_ghosts(
         seen[seed] = true;
         queue.push(seed);
         let mut q_head = 0usize;
-        let mut min_dxy = f32::INFINITY;
-        let mut rel_lo = f32::INFINITY;
-        let mut rel_hi = f32::NEG_INFINITY;
-        let mut outer_contacts = 0usize;
-        let mut touches_ceil_above = 0usize;
-        let mut touches_floor_below = 0usize;
-        let mut touches_solid_wall6 = 0usize;
+        let (mut min_dxy, mut rel_lo, mut rel_hi) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY);
+        let (mut outer_contacts, mut touches_ceil_above, mut touches_floor_below, mut touches_solid_wall6) =
+            (0usize, 0usize, 0usize, 0usize);
         let mut too_large = false;
 
         while q_head < queue.len() {
             let u = queue[q_head];
             q_head += 1;
-            members.push(u);
-            if members.len() > 4000 {
-                too_large = true;
-                break;
+            if !too_large {
+                members.push(u);
+                if members.len() > 4000 {
+                    too_large = true;
+                }
             }
             let c = map.occupied[u];
             let fz = cand_fz[u];
-            xy_seen.insert(pack_xy(c.x, c.y));
-            min_dxy = min_dxy.min(cand_dxy[u]);
-            rel_lo = rel_lo.min(map.occupied_min_z[u] - fz);
-            rel_hi = rel_hi.max(map.occupied_max_z[u] - fz);
-
+            if !too_large {
+                xy_seen.insert(pack_xy(c.x, c.y));
+                min_dxy = min_dxy.min(cand_dxy[u]);
+                rel_lo = rel_lo.min(map.occupied_min_z[u] - fz);
+                rel_hi = rel_hi.max(map.occupied_max_z[u] - fz);
+            }
             let mut u_touch_wall6 = false;
             for dx in -1..=1 {
                 for dy in -1..=1 {
+                    let Some((nb_cs, nb_ce)) = col_range(&grid, c.x + dx, c.y + dy) else {
+                        continue;
+                    };
                     for dz in -1..=1 {
                         if dx == 0 && dy == 0 && dz == 0 {
                             continue;
                         }
-                        let Some(key) = try_pack_cell(c.x + dx, c.y + dy, c.z + dz) else {
+                        let Some(nb) = grid.find_index(SurfaceCell::new(c.x + dx, c.y + dy, c.z + dz))
+                        else {
                             continue;
                         };
-                        let Some(&nb_u32) = vox_map.get(&key) else {
-                            continue;
-                        };
-                        let nb = nb_u32 as usize;
                         if removed[nb] {
                             continue;
                         }
@@ -984,100 +559,52 @@ pub(crate) fn carve_trajectory_corridor_ghosts(
                                 seen[nb] = true;
                                 queue.push(nb);
                             }
-                        } else {
-                            let nb_min = map.occupied_min_z[nb];
-                            let nb_max = map.occupied_max_z[nb];
-                            // Any 26-connected contact above 1.80 m (including sloped 30-45 deg
-                            // open-atrium stairs climbing to 2F) vetoes ghost carving; floor
-                            // support stays column-vertical so adjacent stair risers do not
-                            // protect a walking operator on stairs.
+                        } else if !too_large {
+                            let (nb_min, nb_max) = (map.occupied_min_z[nb], map.occupied_max_z[nb]);
                             if nb_max > fz + 1.80 {
                                 touches_ceil_above += 1;
                             }
-                            if dx == 0
-                                && dy == 0
-                                && dz < 0
-                                && nb_max > fz + 0.08
-                                && nb_max < fz + 0.35
-                            {
+                            if dx == 0 && dy == 0 && dz < 0 && nb_max > fz + 0.08 && nb_max < fz + 0.35 {
                                 touches_floor_below += 1;
                             }
-                            let nb_col = col_map.get(&pack_xy(c.x + dx, c.y + dy)).copied();
-                            let in_corridor = nb_col.is_some_and(|ci| {
-                                col_traj.get(&ci).is_some_and(|lst| {
-                                    lst.iter().any(|e| (e.1 - fz).abs() < 1.50)
-                                })
-                            });
+                            let in_corridor = col_traj
+                                .get(&(nb_cs as u32))
+                                .is_some_and(|(_, lst)| lst.iter().any(|e| (e.1 - fz).abs() < 1.50));
                             if !in_corridor && nb_min >= fz + 0.30 && nb_max <= fz + 1.85 {
                                 outer_contacts += 1;
                             }
-                            if dx.abs() + dy.abs() + dz.abs() == 1 {
-                                if let Some(ci) = nb_col {
-                                    if voxel_attached(ci, nb, fz) {
-                                        u_touch_wall6 = true;
-                                    }
-                                }
+                            if dx.abs() + dy.abs() + dz.abs() == 1
+                                && voxel_attached(nb_cs, nb_ce, nb, fz)
+                            {
+                                u_touch_wall6 = true;
                             }
                         }
                     }
                 }
             }
-            if u_touch_wall6 {
+            if !too_large && u_touch_wall6 {
                 touches_solid_wall6 += 1;
             }
         }
         if too_large {
-            // Drain remaining connected candidates so we don't re-seed the same large structure.
-            while q_head < queue.len() {
-                let u = queue[q_head];
-                q_head += 1;
-                let c = map.occupied[u];
-                for dx in -1..=1 {
-                    for dy in -1..=1 {
-                        for dz in -1..=1 {
-                            if dx == 0 && dy == 0 && dz == 0 {
-                                continue;
-                            }
-                            if let Some(key) = try_pack_cell(c.x + dx, c.y + dy, c.z + dz) {
-                                if let Some(&nb_u32) = vox_map.get(&key) {
-                                    let nb = nb_u32 as usize;
-                                    if cand_dxy[nb].is_finite() && !seen[nb] {
-                                        seen[nb] = true;
-                                        queue.push(nb);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
             continue;
         }
         let sz = members.len();
-        let vox_per_col = sz as f32 / xy_seen.len().max(1) as f32;
-        let wall_ratio = touches_solid_wall6 as f32 / sz.max(1) as f32;
-        let outer_ratio = outer_contacts as f32 / sz.max(1) as f32;
-        let ceil_ratio = touches_ceil_above as f32 / sz.max(1) as f32;
-        let floor_ratio = touches_floor_below as f32 / sz.max(1) as f32;
-        // Tolerate bounded peripheral grazing (e.g. a walking operator's head grazing a
-        // doorway transom by a few voxels) while requiring small clusters (< 50 voxels)
-        // to remain strictly unattached to ceilings and floors.
+        let sz_f = sz.max(1) as f32;
         let is_operator_torso = sz >= 10
             && min_dxy <= 0.65
             && outer_contacts <= 10
-            && outer_ratio <= 0.08
+            && (outer_contacts as f32 / sz_f) <= 0.08
             && touches_ceil_above <= 8
-            && ceil_ratio <= 0.02
+            && (touches_ceil_above as f32 / sz_f) <= 0.02
             && touches_floor_below <= 2
-            && floor_ratio <= 0.01
+            && (touches_floor_below as f32 / sz_f) <= 0.01
             && rel_lo >= 0.30
             && rel_hi <= 1.85
             && rel_hi >= 1.28
             && rel_hi - rel_lo >= 0.45
-            && vox_per_col >= 1.5
-            && wall_ratio <= 0.25;
-        // Post-DUFO isolated mid-air ghost fragment suspended directly above a walked
-        // corridor (zero floor/ceiling/wall/outer-corridor attachment, <= 8 voxels / <= 4 cols).
+            && (sz as f32 / xy_seen.len().max(1) as f32) >= 1.5
+            && (touches_solid_wall6 as f32 / sz_f) <= 0.25;
         let is_floating_dufo_speck = sz > 0
             && sz <= 8
             && xy_seen.len() <= 4
@@ -1096,128 +623,13 @@ pub(crate) fn carve_trajectory_corridor_ghosts(
     }
 
     if removed.iter().any(|&r| r) {
-        let mut w = 0usize;
-        for r in 0..n {
-            if !removed[r] {
-                map.occupied[w] = map.occupied[r];
-                map.occupied_z[w] = map.occupied_z[r];
-                map.occupied_min_z[w] = map.occupied_min_z[r];
-                map.occupied_max_z[w] = map.occupied_max_z[r];
-                w += 1;
-            }
-        }
-        map.occupied.truncate(w);
-        map.occupied_z.truncate(w);
-        map.occupied_min_z.truncate(w);
-        map.occupied_max_z.truncate(w);
+        let rm_indices: Vec<usize> = (0..n).filter(|&i| removed[i]).collect();
+        crate::state::compact_without_indices(
+            &mut map.occupied,
+            [&mut map.occupied_z, &mut map.occupied_min_z, &mut map.occupied_max_z],
+            &rm_indices,
+        );
     }
-}
-
-fn pcd_worker_count(point_count: usize) -> usize {
-    if point_count < PARALLEL_POINT_THRESHOLD {
-        return 1;
-    }
-    std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(MAX_PCD_THREADS)
-        .min(point_count / 50_000)
-        .max(1)
-}
-
-fn voxelize_points(points: &[LtMapPointXyz], resolution: f64) -> PcdVoxelMap {
-    if points.is_empty() {
-        return PcdVoxelMap {
-            occupied: Vec::new(),
-            occupied_z: Vec::new(),
-            occupied_min_z: Vec::new(),
-            occupied_max_z: Vec::new(),
-            bounds: MetricBounds::default(),
-            point_count: 0,
-        };
-    }
-    let mut map = None;
-    let threads = pcd_worker_count(points.len());
-    if threads <= 1 {
-        let mut acc = ShardedPackedAccumulator::new(resolution, &[], points.len());
-        for p in points {
-            if !acc.push(f64::from(p.x), f64::from(p.y), f64::from(p.z)) {
-                break;
-            }
-        }
-        if !acc.overflowed {
-            map = Some(finish_sharded_accumulators(vec![acc], resolution));
-        }
-    } else {
-        let pack_limit = pack_coord_limit(resolution);
-        let sample_step = (points.len() / SHARD_SAMPLE_TARGET).max(1);
-        let mut samples = Vec::with_capacity(SHARD_SAMPLE_TARGET + 1);
-        let mut overflowed = false;
-        let mut i = 0usize;
-        while i < points.len() {
-            let p = points[i];
-            if let Some(xy_hi) = pack_xy_hi(
-                f64::from(p.x),
-                f64::from(p.y),
-                f64::from(p.z),
-                resolution,
-                pack_limit,
-                &mut overflowed,
-            ) {
-                samples.push(xy_hi);
-            }
-            if overflowed {
-                break;
-            }
-            i += sample_step;
-        }
-        if !overflowed {
-            let pivots = select_xy_pivots(samples, threads);
-            let pivots_ref = pivots.as_slice();
-            let chunk_pts = points.len().div_ceil(threads).max(1);
-            let partials: Vec<ShardedPackedAccumulator<'_>> = std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(threads);
-                for chunk in points.chunks(chunk_pts) {
-                    handles.push(scope.spawn(move || {
-                        let mut acc =
-                            ShardedPackedAccumulator::new(resolution, pivots_ref, chunk.len());
-                        for p in chunk {
-                            if !acc.push(f64::from(p.x), f64::from(p.y), f64::from(p.z)) {
-                                break;
-                            }
-                        }
-                        acc
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("PCD worker panicked"))
-                    .collect()
-            });
-            if !partials.iter().any(|p| p.overflowed) {
-                map = Some(finish_sharded_accumulators(partials, resolution));
-            }
-        }
-    }
-
-    map.unwrap_or_else(|| {
-        let mut acc = VoxelAccumulator::new(resolution, points.len());
-        for p in points {
-            acc.push(f64::from(p.x), f64::from(p.y), f64::from(p.z));
-        }
-        acc.finish()
-    })
-}
-
-/// Parse a PCD buffer via `lingtu_map_io::pcd` and voxelize all finite points
-/// into sorted, deduplicated integer cells at `resolution` meters.
-pub fn load_pcd_voxels_from_bytes(bytes: &[u8], resolution: f64) -> Result<PcdVoxelMap, PcdError> {
-    if !resolution.is_finite() || resolution <= 0.0 {
-        return Err(PcdError(
-            "PCD voxelization resolution must be positive and finite".to_string(),
-        ));
-    }
-    let points = parse_pcd_bytes(bytes).map_err(|e| PcdError(e.message))?;
-    Ok(voxelize_points(&points, resolution))
 }
 
 /// Read raw finite/all XYZ points from a PCD file once (for adaptive resolution + voxelization).
@@ -1313,17 +725,7 @@ fn parse_pose_line(line: &str) -> Option<[f64; 3]> {
     let (Ok(x), Ok(y), Ok(z)) = (xs.parse::<f64>(), ys.parse::<f64>(), zs.parse::<f64>()) else {
         return None;
     };
-    if x.is_finite()
-        && y.is_finite()
-        && z.is_finite()
-        && x.abs() < MAX_COORD_ABS
-        && y.abs() < MAX_COORD_ABS
-        && z.abs() < MAX_COORD_ABS
-    {
-        Some([x, y, z])
-    } else {
-        None
-    }
+    coord_in_range(x, y, z).then_some([x, y, z])
 }
 
 /// Strip leading/trailing stationary crouch/stand-up posture transitions
@@ -1380,33 +782,23 @@ fn has_parseable_pose_line(path: &Path) -> bool {
 /// O(1) cache stamp `(present_tag, file_size, mtime_ns, enabled)` for sibling trajectory.
 /// `present_tag`: `0` = none/disabled, `1` = `poses.txt`, `2` = `trajectory.txt`.
 pub(crate) fn sibling_trajectory_stamp(map_path: &Path) -> (u8, u64, i64, bool) {
-    let enabled = traj_prior_enabled();
-    if !enabled {
+    if !traj_prior_enabled() {
         return (0, 0, 0, false);
     }
     let Some(dir) = map_path.parent() else {
         return (0, 0, 0, true);
     };
-    for (tag, name) in [(1u8, "poses.txt"), (2u8, "trajectory.txt")] {
+    for (tag, name) in SIBLING_TRAJ_FILES {
         let p = dir.join(name);
         if !p.is_file() {
             continue;
         }
-        let Ok(meta) = std::fs::metadata(&p) else {
+        let Some((len, mtime_ns)) = crate::offline::file_cache_stamp(&p) else {
             continue;
         };
-        if meta.len() == 0 || !has_parseable_pose_line(&p) {
-            continue;
+        if len > 0 && has_parseable_pose_line(&p) {
+            return (tag, len, mtime_ns, true);
         }
-        let mtime_ns = meta
-            .modified()
-            .ok()
-            .map(|m| match m.duration_since(UNIX_EPOCH) {
-                Ok(d) => i64::try_from(d.as_nanos()).unwrap_or(i64::MAX),
-                Err(e) => -(i64::try_from(e.duration().as_nanos()).unwrap_or(i64::MAX)),
-            })
-            .unwrap_or(0);
-        return (tag, meta.len(), mtime_ns, true);
     }
     (0, 0, 0, true)
 }
@@ -1420,38 +812,37 @@ pub(crate) fn load_sibling_trajectory(map_path: &Path) -> Vec<[f64; 3]> {
     let Some(dir) = map_path.parent() else {
         return Vec::new();
     };
-    for name in ["poses.txt", "trajectory.txt"] {
+    for (_, name) in SIBLING_TRAJ_FILES {
         let path = dir.join(name);
-        if !path.is_file() {
-            continue;
-        }
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            let poses = parse_trajectory_poses(&text);
-            if !poses.is_empty() {
-                return poses;
+        if path.is_file() {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                let poses = parse_trajectory_poses(&text);
+                if !poses.is_empty() {
+                    return poses;
+                }
             }
         }
     }
     Vec::new()
 }
 
-/// Read a PCD file via `lingtu_map_io::pcd` and voxelize it into integer cells.
-pub fn load_pcd_voxels_from_path(
-    path: impl AsRef<Path>,
-    resolution: f64,
-) -> Result<PcdVoxelMap, PcdError> {
-    if !resolution.is_finite() || resolution <= 0.0 {
-        return Err(PcdError(
-            "PCD voxelization resolution must be positive and finite".to_string(),
-        ));
-    }
-    let points = load_pcd_file(path.as_ref()).map_err(|e| PcdError(e.message))?;
-    Ok(voxelize_points(&points, resolution))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lingtu_map_io::pcd::parse_pcd_bytes;
+
+    pub(crate) fn load_pcd_voxels_from_bytes(
+        bytes: &[u8],
+        resolution: f64,
+    ) -> Result<PcdVoxelMap, PcdError> {
+        if !resolution.is_finite() || resolution <= 0.0 {
+            return Err(PcdError(
+                "PCD voxelization resolution must be positive and finite".to_string(),
+            ));
+        }
+        let points = parse_pcd_bytes(bytes).map_err(|e| PcdError(e.message))?;
+        Ok(voxelize_points(&points, resolution))
+    }
 
     #[test]
     fn ascii_pcd_parses_filters_and_voxelizes() {
@@ -1649,13 +1040,12 @@ DATA binary_compressed\n"
     }
 
     #[test]
-    fn sharded_parallel_and_utm_fallback_match_scalar() {
+    fn large_binary_and_fine_coord_voxelize() {
         let n = 120_000usize;
         let mut pcd = format!(
             "VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nWIDTH {n}\nHEIGHT 1\nPOINTS {n}\nDATA binary\n"
         )
         .into_bytes();
-        let mut scalar = VoxelAccumulator::new(0.20, n);
         for i in 0..n {
             let group = i / 6;
             let x = ((group % 80) as f32) * 0.20 + 0.05;
@@ -1664,32 +1054,19 @@ DATA binary_compressed\n"
             pcd.extend_from_slice(&x.to_le_bytes());
             pcd.extend_from_slice(&y.to_le_bytes());
             pcd.extend_from_slice(&z.to_le_bytes());
-            scalar.push(f64::from(x), f64::from(y), f64::from(z));
         }
-        let expected = scalar.finish();
-        let got = load_pcd_voxels_from_bytes(&pcd, 0.20).expect("parallel packed binary");
-        assert_eq!(got.point_count, expected.point_count);
-        assert_eq!(got.bounds, expected.bounds);
-        assert_eq!(got.occupied, expected.occupied);
-        assert!(got
-            .occupied_z
-            .iter()
-            .map(|z| z.to_bits())
-            .eq(expected.occupied_z.iter().map(|z| z.to_bits())));
-        assert!(got
-            .occupied_min_z
-            .iter()
-            .map(|z| z.to_bits())
-            .eq(expected.occupied_min_z.iter().map(|z| z.to_bits())));
+        let got = load_pcd_voxels_from_bytes(&pcd, 0.20).expect("large binary");
+        assert_eq!(got.point_count, n);
+        assert!(got.occupied.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(got.occupied.len(), got.occupied_z.len());
 
-        // Coordinates exceeding the 21-bit packed limit at 0.001 m fall back cleanly.
-        let tiny_pcd = b"VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nWIDTH 2\nHEIGHT 1\nPOINTS 2\nDATA ascii\n\
+        // Fine-resolution large coordinates work directly without 21-bit pack overflow.
+        let fine_pcd = b"VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nWIDTH 2\nHEIGHT 1\nPOINTS 2\nDATA ascii\n\
 1500.0 0.0 0.0\n\
 -1500.0 0.0 0.0\n";
-        assert!(pack_coord_limit(0.001) < 1500.0);
-        let fallback = load_pcd_voxels_from_bytes(tiny_pcd, 0.001).expect("unpacked fallback");
-        assert_eq!(fallback.point_count, 2);
-        assert_eq!(fallback.occupied.len(), 2);
+        let fine = load_pcd_voxels_from_bytes(fine_pcd, 0.001).expect("fine coord");
+        assert_eq!(fine.point_count, 2);
+        assert_eq!(fine.occupied.len(), 2);
     }
 
     #[test]
@@ -2112,3 +1489,6 @@ DATA binary_compressed\n"
         );
     }
 }
+
+#[cfg(test)]
+pub(crate) use tests::load_pcd_voxels_from_bytes;

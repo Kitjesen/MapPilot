@@ -84,7 +84,7 @@ def test_architecture_layer_manifest_uses_most_specific_path_owner() -> None:
     assert architecture_layer_for_path("src/nav/skills/skills_module.py")["id"] == "L4_capability_modules"
     assert architecture_layer_for_path("src/kernels/nav/nav_core/src/mppi_3d/mod.rs")["id"] == "L5_algorithm_kernels"
     assert architecture_layer_for_path("src/kernels/explore/explore_core/src/tare_policy.rs")["id"] == "L5_algorithm_kernels"
-    assert architecture_layer_for_path("src/kernels/nav/nav_rt/src/bin/lingtu_explore_dds.rs")["id"] == "L5_algorithm_kernels"
+    assert architecture_layer_for_path("src/kernels/explore/explore_rt/src/bin/lingtu_explore_dds.rs")["id"] == "L5_algorithm_kernels"
     assert architecture_layer_for_path("src/kernels/drivers/motion_core/src/lib.rs")["id"] == "L5_algorithm_kernels"
     assert architecture_layer_for_path("src/runtime/adapters/dds/reader.py")["id"] == "L3_adapter_layer"
     assert architecture_layer_for_path("src/kernels/nav/mls_core/src/lib.rs")["id"] == "L5_algorithm_kernels"

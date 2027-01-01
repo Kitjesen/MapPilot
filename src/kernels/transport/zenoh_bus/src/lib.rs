@@ -5,6 +5,7 @@
 //! - Generated OMG XCDR1 message codecs (`generated::messages`, `generated::topics`, `generated::enums`)
 //! - Zero-external-dependency C ABI (`ffi`, `cdylib`) for Python `src/transport/zenoh_client.py`.
 
+pub mod camera_shm;
 pub mod cdr;
 pub mod cloud;
 pub mod ffi;

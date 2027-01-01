@@ -1,7 +1,8 @@
 //! Fast zero-dependency integer hashing and flat 2D column grids for `mls_core`.
 
-use std::collections::{HashMap, HashSet};
-use std::hash::{BuildHasherDefault, Hasher};
+pub(crate) use lingtu_map_io::common::{
+    fast_map_with_capacity, fast_set_with_capacity, FastHashMap, FastHashSet,
+};
 
 use crate::SurfaceCell;
 
@@ -25,81 +26,30 @@ impl PartialOrd for OrderedF32 {
     }
 }
 
-/// Non-cryptographic multiplicative hasher (FxHash) for internal integer keys.
-#[derive(Default)]
-pub(crate) struct FxHasher {
-    hash: u64,
-}
-
-impl FxHasher {
-    const K: u64 = 0x517cc1b727220a95;
-
-    #[inline]
-    fn add_word(&mut self, word: u64) {
-        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::K);
+/// Fan out `workers` scoped threads calling `f(worker_id, workers)` and concatenate results.
+pub(crate) fn parallel_collect<T: Send>(
+    workers: usize,
+    f: impl Fn(usize, usize) -> Vec<T> + Sync,
+) -> Vec<T> {
+    if workers <= 1 {
+        return f(0, 1);
     }
-}
-
-impl Hasher for FxHasher {
-    #[inline]
-    fn write(&mut self, mut bytes: &[u8]) {
-        while bytes.len() >= 8 {
-            let word = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
-            self.add_word(word);
-            bytes = &bytes[8..];
-        }
-        if bytes.len() >= 4 {
-            let word = u32::from_ne_bytes(bytes[..4].try_into().unwrap());
-            self.add_word(u64::from(word));
-            bytes = &bytes[4..];
-        }
-        for &b in bytes {
-            self.add_word(u64::from(b));
-        }
+    let f_ref = &f;
+    let parts: Vec<Vec<T>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|tid| scope.spawn(move || f_ref(tid, workers)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("parallel worker panicked"))
+            .collect()
+    });
+    let total: usize = parts.iter().map(Vec::len).sum();
+    let mut merged = Vec::with_capacity(total);
+    for mut part in parts {
+        merged.append(&mut part);
     }
-
-    #[inline]
-    fn write_u32(&mut self, i: u32) {
-        self.add_word(u64::from(i));
-    }
-
-    #[inline]
-    fn write_i32(&mut self, i: i32) {
-        self.add_word(i as u32 as u64);
-    }
-
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.add_word(i);
-    }
-
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        self.add_word(i as u64);
-    }
-
-    #[inline]
-    fn finish(&self) -> u64 {
-        // Avalanche high bits into low bucket-index bits so single-word packed
-        // keys (e.g. `(ux << 42) | (uy << 21) | uz` on flat z-layers) do not
-        // collide into a single hash bucket.
-        let h = self.hash ^ (self.hash >> 27);
-        h.wrapping_mul(0x94d049bb133111eb) ^ (h >> 31)
-    }
-}
-
-pub(crate) type FxBuildHasher = BuildHasherDefault<FxHasher>;
-pub(crate) type FastHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
-pub(crate) type FastHashSet<K> = HashSet<K, FxBuildHasher>;
-
-#[inline]
-pub(crate) fn fast_map_with_capacity<K, V>(cap: usize) -> FastHashMap<K, V> {
-    HashMap::with_capacity_and_hasher(cap, FxBuildHasher::default())
-}
-
-#[inline]
-pub(crate) fn fast_set_with_capacity<K>(cap: usize) -> FastHashSet<K> {
-    HashSet::with_capacity_and_hasher(cap, FxBuildHasher::default())
+    merged
 }
 
 const MAX_DENSE_GRID_AREA: i64 = 16_000_000;
@@ -263,30 +213,6 @@ impl ColumnGrid<i32> {
     }
 
     #[inline]
-    pub(crate) fn as_dense_z(&self) -> Option<DenseZCols<'_>> {
-        match self {
-            Self::Dense {
-                min_x,
-                min_y,
-                width,
-                height,
-                starts,
-                lens,
-                values,
-            } => Some(DenseZCols {
-                min_x: *min_x,
-                min_y: *min_y,
-                width: *width,
-                height: *height,
-                starts,
-                lens,
-                values,
-            }),
-            _ => None,
-        }
-    }
-
-    #[inline]
     pub(crate) fn contains_z(&self, x: i32, y: i32, z: i32) -> bool {
         let Some(levels) = self.get(x, y) else {
             return false;
@@ -299,95 +225,7 @@ impl ColumnGrid<i32> {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct DenseZCols<'a> {
-    pub(crate) min_x: i32,
-    pub(crate) min_y: i32,
-    pub(crate) width: usize,
-    pub(crate) height: usize,
-    pub(crate) starts: &'a [u32],
-    pub(crate) lens: &'a [u16],
-    pub(crate) values: &'a [i32],
-}
-
-impl<'a> DenseZCols<'a> {
-    #[inline(always)]
-    pub(crate) fn has_in_band(&self, x: i32, y: i32, z_excl_lo: i32, z_incl_hi: i32) -> bool {
-        let dx = x.wrapping_sub(self.min_x) as u32 as usize;
-        let dy = y.wrapping_sub(self.min_y) as u32 as usize;
-        if dx >= self.width || dy >= self.height {
-            return false;
-        }
-        let slot = dy * self.width + dx;
-        let len = self.lens[slot] as usize;
-        if len == 0 {
-            return false;
-        }
-        let start = self.starts[slot] as usize;
-        let zs = &self.values[start..start + len];
-        if len <= 8 {
-            zs.iter().any(|&oz| oz > z_excl_lo && oz <= z_incl_hi)
-        } else {
-            let pos = zs.partition_point(|&oz| oz <= z_excl_lo);
-            pos < len && zs[pos] <= z_incl_hi
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct DenseCols<'a> {
-    pub(crate) min_x: i32,
-    pub(crate) min_y: i32,
-    pub(crate) width: usize,
-    pub(crate) height: usize,
-    pub(crate) starts: &'a [u32],
-    pub(crate) lens: &'a [u16],
-    pub(crate) values: &'a [(i32, u32)],
-}
-
-impl<'a> DenseCols<'a> {
-    #[inline(always)]
-    pub(crate) fn get_levels(&self, x: i32, y: i32) -> Option<&'a [(i32, u32)]> {
-        let dx = x.wrapping_sub(self.min_x) as u32 as usize;
-        let dy = y.wrapping_sub(self.min_y) as u32 as usize;
-        if dx >= self.width || dy >= self.height {
-            return None;
-        }
-        let slot = dy * self.width + dx;
-        let len = self.lens[slot] as usize;
-        if len == 0 {
-            return None;
-        }
-        let start = self.starts[slot] as usize;
-        Some(&self.values[start..start + len])
-    }
-}
-
 impl ColumnGrid<(i32, u32)> {
-    #[inline]
-    pub(crate) fn as_dense(&self) -> Option<DenseCols<'_>> {
-        match self {
-            Self::Dense {
-                min_x,
-                min_y,
-                width,
-                height,
-                starts,
-                lens,
-                values,
-            } => Some(DenseCols {
-                min_x: *min_x,
-                min_y: *min_y,
-                width: *width,
-                height: *height,
-                starts,
-                lens,
-                values,
-            }),
-            _ => None,
-        }
-    }
-
     pub(crate) fn from_sorted_indexed(cells: &[SurfaceCell]) -> Self {
         debug_assert!(cells.len() <= u32::MAX as usize);
         Self::from_sorted_cells_mapped(cells, |idx, c| (c.z, idx as u32))
@@ -426,7 +264,7 @@ mod tests {
         cells.sort_unstable();
         let grid = ColumnGrid::from_sorted_indexed(&cells);
         assert!(
-            grid.as_dense().is_none(),
+            matches!(grid, ColumnGrid::Sparse { .. }),
             "sparse outlier span (2001x1901 > 262k and > 32*4) must use flat CSR Sparse"
         );
         assert_eq!(grid.get(-500, -400), Some(&[(-2, 0), (5, 1)][..]));

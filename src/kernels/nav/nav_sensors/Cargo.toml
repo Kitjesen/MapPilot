@@ -1,0 +1,21 @@
+[package]
+name = "lingtu_nav_sensors"
+version.workspace = true
+edition.workspace = true
+description = "Pure-Rust 3D transform, near-field depth supplement/SHM, and multimodal glass barrier perception for navigation"
+license = "Apache-2.0"
+
+[lib]
+name = "lingtu_nav_sensors"
+path = "src/lib.rs"
+crate-type = ["rlib"]
+
+[dependencies]
+lingtu_zenoh_bus = { path = "../../transport/zenoh_bus" }
+serde_json.workspace = true
+
+[lints.clippy]
+field_reassign_with_default = "allow"
+neg_cmp_op_on_partial_ord = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"

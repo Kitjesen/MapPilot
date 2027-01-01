@@ -15,6 +15,16 @@ impl LtMlsPoint {
     pub(crate) fn finite(self) -> bool {
         self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
     }
+
+    #[inline]
+    pub(crate) fn dist_xy(self, other: Self) -> f64 {
+        (other.x - self.x).hypot(other.y - self.y)
+    }
+
+    #[inline]
+    pub(crate) fn dist_3d(self, other: Self) -> f64 {
+        (other.x - self.x).hypot(other.y - self.y).hypot(other.z - self.z)
+    }
 }
 
 #[repr(C)]
@@ -22,6 +32,17 @@ impl LtMlsPoint {
 pub struct LtMlsMetricRegion {
     pub min: LtMlsPoint,
     pub max: LtMlsPoint,
+}
+
+impl LtMlsMetricRegion {
+    #[inline]
+    pub(crate) fn is_valid(self) -> bool {
+        self.min.finite()
+            && self.max.finite()
+            && self.min.x <= self.max.x
+            && self.min.y <= self.max.y
+            && self.min.z <= self.max.z
+    }
 }
 
 #[repr(C)]

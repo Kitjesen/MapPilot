@@ -4,6 +4,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 NAV_CLIENT_RS = ROOT / "src" / "kernels" / "nav" / "nav_client" / "src" / "nav_client_c_api.rs"
+NAV_CLIENT_DEMUX_RS = ROOT / "src" / "kernels" / "nav" / "nav_client" / "src" / "nav_client_c_api" / "demux.rs"
 NAVD_LIB_RS = ROOT / "src" / "kernels" / "nav" / "nav_rt" / "src" / "navd.rs"
 
 
@@ -17,33 +18,37 @@ def test_rust_operator_motion_client_declares_typed_topics_and_c_abi() -> None:
     source = _read(NAV_CLIENT_RS)
 
     for token in (
-        "topics::OPERATOR_MOTION_CONTROL.wire_key",
-        "topics::OPERATOR_MOTION_SAMPLE.wire_key",
-        "topics::OPERATOR_MOTION_ACK.wire_key",
-        "topics::OPERATOR_MOTION_STATUS.wire_key",
-        "pub unsafe extern \"C\" fn lingtu_nav_client_operator_motion_claim(",
+        "$t.wire_key",
+        "topics::OPERATOR_MOTION_CONTROL",
+        "topics::OPERATOR_MOTION_SAMPLE",
+        "topics::OPERATOR_MOTION_ACK",
+        "topics::OPERATOR_MOTION_STATUS",
+        "lingtu_nav_client_operator_motion_claim(",
         "pub unsafe extern \"C\" fn lingtu_nav_client_operator_motion_sample(",
-        "pub unsafe extern \"C\" fn lingtu_nav_client_operator_motion_hold(",
-        "pub unsafe extern \"C\" fn lingtu_nav_client_operator_motion_release(",
+        "lingtu_nav_client_operator_motion_hold",
+        "lingtu_nav_client_operator_motion_release",
         "pub unsafe extern \"C\" fn lingtu_nav_client_read_operator_motion_status(",
     ):
         assert token in source
 
     sample_fn = source.split("fn lingtu_nav_client_operator_motion_sample(", 1)[1].split(
-        "unsafe fn op_reason_ctrl(", 1
+        "pub unsafe extern \"C\" fn lingtu_nav_client_external_status(", 1
     )[0]
     assert "freshness_budget_ms," in sample_fn
     assert "source_stamp_ns: now_unix_ns()," in sample_fn
-    assert "c.op_sample_pub.publish(&sample)?;" in sample_fn
+    assert "c.op_sample_pub.publish(&msg::OperatorMotionSample" in sample_fn
 
 
 def test_rust_operator_motion_control_waits_for_matching_request_ack() -> None:
     source = _read(NAV_CLIENT_RS)
-    send_ctrl = source.split("fn send_op_ctrl(", 1)[1].split("fn drain_goal_statuses(", 1)[0]
+    demux = _read(NAV_CLIENT_DEMUX_RS)
 
-    assert "self.op_ctrl_pub.publish(&req)?;" in send_ctrl
-    assert "self.op_ack_sub.wait_take(" in send_ctrl
-    assert "if ack.request_id == req.request_id" in send_ctrl
+    assert "op_rpc: rpc!(topics::OPERATOR_MOTION_CONTROL, topics::OPERATOR_MOTION_ACK," in source
+    assert "msg::OperatorMotionAck," in demux
+    assert "pub(super) fn exchange<" in demux
+    assert "publish()?;" in demux
+    assert "wait_take(slice)?" in demux
+    assert "rid == req_id" in demux
 
 
 def test_rust_operator_motion_authority_enforces_lease_freshness_and_deadman() -> None:

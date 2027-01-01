@@ -16,7 +16,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use lingtu_nav_rt::client::{make_request_id, now_header, now_unix_ns};
+use lingtu_nav_client::client::{make_request_id, now_header, now_unix_ns};
 use lingtu_zenoh_bus::generated::{enums, messages as msg, topics};
 use lingtu_zenoh_bus::{BusSession, TypedPublisher, TypedSubscriber};
 
@@ -49,11 +49,7 @@ struct TwistCmd {
 }
 
 impl TwistCmd {
-    const ZERO: Self = Self {
-        vx: 0.0,
-        vy: 0.0,
-        wz: 0.0,
-    };
+    const ZERO: Self = Self { vx: 0.0, vy: 0.0, wz: 0.0 };
 
     #[inline]
     fn is_zero(self) -> bool {
@@ -108,12 +104,7 @@ struct KeyboardState {
 
 impl KeyboardState {
     fn new(speed: f64, turn_rate: f64) -> Self {
-        Self {
-            speed,
-            turn_rate,
-            armed: false,
-            gear: 3,
-        }
+        Self { speed, turn_rate, armed: false, gear: 3 }
     }
 
     fn disarm(&mut self) {
@@ -121,11 +112,7 @@ impl KeyboardState {
     }
 
     fn gear_scale(&self, shift: bool) -> f64 {
-        let base = match self.gear {
-            1 => 0.4,
-            2 => 0.7,
-            _ => 1.0,
-        };
+        let base = match self.gear { 1 => 0.4, 2 => 0.7, _ => 1.0 };
         if shift { base * 0.5 } else { base }
     }
 
@@ -135,12 +122,11 @@ impl KeyboardState {
 
     fn command(&mut self, focused: bool, keys: KeyBits) -> TwistCmd {
         if focused {
-            if keys.has(KeyBits::GEAR1) {
-                self.gear = 1;
-            } else if keys.has(KeyBits::GEAR2) {
-                self.gear = 2;
-            } else if keys.has(KeyBits::GEAR3) {
-                self.gear = 3;
+            for &(bit, g) in &[(KeyBits::GEAR1, 1), (KeyBits::GEAR2, 2), (KeyBits::GEAR3, 3)] {
+                if keys.has(bit) {
+                    self.gear = g;
+                    break;
+                }
             }
         }
         if !focused || keys.has_stop() {
@@ -148,16 +134,14 @@ impl KeyboardState {
             return TwistCmd::ZERO;
         }
         if !self.armed {
-            if !keys.has_motion() {
-                self.armed = true;
-            }
+            self.armed = !keys.has_motion();
             return TwistCmd::ZERO;
         }
         let x = i32::from(keys.has(KeyBits::W)) - i32::from(keys.has(KeyBits::S));
         let y = i32::from(keys.has(KeyBits::A)) - i32::from(keys.has(KeyBits::D));
         let yaw = i32::from(keys.has(KeyBits::Q)) - i32::from(keys.has(KeyBits::E));
         let gain = self.gear_scale(keys.has(KeyBits::SHIFT));
-        let scale = (self.speed * gain) / (f64::from(x).hypot(f64::from(y))).max(1.0);
+        let scale = (self.speed * gain) / f64::from(x).hypot(f64::from(y)).max(1.0);
         TwistCmd {
             vx: f64::from(x) * scale,
             vy: f64::from(y) * scale,
@@ -238,6 +222,34 @@ fn parse_positive_f64(raw: &str, flag: &str) -> Result<f64, String> {
     Ok(v)
 }
 
+fn parse_int_range<T: std::str::FromStr + PartialOrd + std::fmt::Display>(
+    raw: &str, flag: &str, lo: T, hi: T,
+) -> Result<T, String> {
+    let v: T = raw.parse().map_err(|_| format!("{flag} must be an integer"))?;
+    if v < lo || v > hi {
+        return Err(format!("{flag} must be within {lo}..{hi}"));
+    }
+    Ok(v)
+}
+
+fn parse_int_clamped<T: std::str::FromStr + Ord>(raw: &str, flag: &str, lo: T, hi: T) -> Result<T, String> {
+    raw.parse::<T>().map(|v| v.clamp(lo, hi)).map_err(|_| format!("{flag} must be an integer"))
+}
+
+macro_rules! parse_cli_flags {
+    ($args:expr, $i:expr, $flag:expr; $($($pat:literal)|+ => |$v:ident| $body:expr),* $(,)?) => {
+        match $flag {
+            $($($pat)|+ => {
+                $i += 1;
+                let $v = $args.get($i).map(String::as_str)
+                    .ok_or_else(|| format!("{} requires a value", $flag))?;
+                $body
+            })*
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    };
+}
+
 fn parse_cli(args: &[String]) -> Result<Option<CliConfig>, String> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         return Ok(None);
@@ -245,124 +257,65 @@ fn parse_cli(args: &[String]) -> Result<Option<CliConfig>, String> {
     let mut domain_id: Option<i32> = None;
     let mut robot: Option<String> = None;
     let mut transport = "udp".to_owned();
-    let mut port: u16 = DEFAULT_UDP_PORT;
-    let mut connect: Vec<String> = Vec::new();
-    let mut speed = DEFAULT_SPEED_MPS;
-    let mut turn_rate = DEFAULT_TURN_RATE_RPS;
-    let mut rate_hz = DEFAULT_RATE_HZ;
-    let mut poll_hz = DEFAULT_POLL_HZ;
-    let mut input_timeout_ms = DEFAULT_INPUT_TIMEOUT_MS;
-    let mut lease_ttl_ms = DEFAULT_LEASE_TTL_MS;
-    let mut ack_timeout_ms = DEFAULT_ACK_TIMEOUT_MS;
-    let mut status_timeout_ms = DEFAULT_STATUS_TIMEOUT_MS;
-    let mut source_id = DEFAULT_SOURCE_ID.to_owned();
+    let mut port = DEFAULT_UDP_PORT;
+    let mut cfg = CliConfig {
+        domain_id: 0,
+        connect: Vec::new(),
+        speed: DEFAULT_SPEED_MPS,
+        turn_rate: DEFAULT_TURN_RATE_RPS,
+        rate_hz: DEFAULT_RATE_HZ,
+        poll_hz: DEFAULT_POLL_HZ,
+        input_timeout_ms: DEFAULT_INPUT_TIMEOUT_MS,
+        lease_ttl_ms: DEFAULT_LEASE_TTL_MS,
+        ack_timeout_ms: DEFAULT_ACK_TIMEOUT_MS,
+        status_timeout_ms: DEFAULT_STATUS_TIMEOUT_MS,
+        source_id: DEFAULT_SOURCE_ID.to_owned(),
+    };
 
     let mut i = 0usize;
     while i < args.len() {
         let flag = args[i].as_str();
-        let next = |idx: &mut usize| -> Result<String, String> {
-            *idx += 1;
-            args.get(*idx)
-                .cloned()
-                .ok_or_else(|| format!("{flag} requires a value"))
-        };
-        match flag {
-            "--domain-id" | "--domain" => {
-                let raw = next(&mut i)?;
-                let v: i32 = raw
-                    .parse()
-                    .map_err(|_| "--domain-id must be an integer within 0..232".to_owned())?;
-                if !(0..=232).contains(&v) {
-                    return Err("--domain-id must be within 0..232".to_owned());
-                }
-                domain_id = Some(v);
-            }
-            "--robot" => {
-                let raw = next(&mut i)?.trim().to_owned();
-                if raw.is_empty() || raw.chars().any(char::is_whitespace) {
+        parse_cli_flags!(args, i, flag;
+            "--domain-id" | "--domain" => |v| domain_id = Some(parse_int_range(v, "--domain-id", 0, 232)?),
+            "--robot" => |v| {
+                let s = v.trim();
+                if s.is_empty() || s.chars().any(char::is_whitespace) {
                     return Err("--robot must be a non-empty host or IP without spaces".to_owned());
                 }
-                robot = Some(raw);
-            }
-            "--transport" => {
-                let raw = next(&mut i)?.trim().to_ascii_lowercase();
-                if raw != "udp" && raw != "tcp" {
+                robot = Some(s.to_owned());
+            },
+            "--transport" => |v| {
+                let s = v.trim().to_ascii_lowercase();
+                if s != "udp" && s != "tcp" {
                     return Err("--transport must be udp or tcp".to_owned());
                 }
-                transport = raw;
-            }
-            "--port" => {
-                let raw = next(&mut i)?;
-                port = raw
-                    .parse::<u16>()
-                    .map_err(|_| "--port must be a valid TCP/UDP port (1..65535)".to_owned())?;
-                if port == 0 {
-                    return Err("--port must be non-zero".to_owned());
-                }
-            }
-            "--connect" => {
-                let raw = next(&mut i)?;
-                for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                    connect.push(item.to_owned());
-                }
-            }
-            "--speed" => speed = parse_positive_f64(&next(&mut i)?, "--speed")?,
-            "--turn-rate" => turn_rate = parse_positive_f64(&next(&mut i)?, "--turn-rate")?,
-            "--rate-hz" => {
-                rate_hz = parse_positive_f64(&next(&mut i)?, "--rate-hz")?.clamp(5.0, 100.0);
-            }
-            "--poll-hz" => {
-                poll_hz = parse_positive_f64(&next(&mut i)?, "--poll-hz")?.clamp(20.0, 250.0);
-            }
-            "--input-timeout-ms" => {
-                let raw = next(&mut i)?;
-                let v: u32 = raw
-                    .parse()
-                    .map_err(|_| "--input-timeout-ms must be an integer".to_owned())?;
-                if !(100..=2000).contains(&v) {
-                    return Err("--input-timeout-ms must be within 100..2000".to_owned());
-                }
-                input_timeout_ms = v;
-            }
-            "--lease-ttl-ms" => {
-                let raw = next(&mut i)?;
-                let v: u32 = raw
-                    .parse()
-                    .map_err(|_| "--lease-ttl-ms must be an integer".to_owned())?;
-                if !(300..=30_000).contains(&v) {
-                    return Err("--lease-ttl-ms must be within 300..30000".to_owned());
-                }
-                lease_ttl_ms = v;
-            }
-            "--timeout-ms" => {
-                let raw = next(&mut i)?;
-                let v: u64 = raw
-                    .parse()
-                    .map_err(|_| "--timeout-ms must be an integer".to_owned())?;
-                ack_timeout_ms = v.clamp(200, 30_000);
-            }
-            "--status-timeout-ms" => {
-                let raw = next(&mut i)?;
-                let v: u64 = raw
-                    .parse()
-                    .map_err(|_| "--status-timeout-ms must be an integer".to_owned())?;
-                status_timeout_ms = v.clamp(300, 10_000);
-            }
-            "--source-id" => {
-                let raw = next(&mut i)?.trim().to_owned();
-                if raw.is_empty() {
+                transport = s;
+            },
+            "--port" => |v| port = parse_int_range(v, "--port", 1u16, u16::MAX)?,
+            "--connect" => |v| cfg.connect.extend(
+                v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
+            ),
+            "--speed" => |v| cfg.speed = parse_positive_f64(v, "--speed")?,
+            "--turn-rate" => |v| cfg.turn_rate = parse_positive_f64(v, "--turn-rate")?,
+            "--rate-hz" => |v| cfg.rate_hz = parse_positive_f64(v, "--rate-hz")?.clamp(5.0, 100.0),
+            "--poll-hz" => |v| cfg.poll_hz = parse_positive_f64(v, "--poll-hz")?.clamp(20.0, 250.0),
+            "--input-timeout-ms" => |v| cfg.input_timeout_ms = parse_int_range(v, "--input-timeout-ms", 100, 2000)?,
+            "--lease-ttl-ms" => |v| cfg.lease_ttl_ms = parse_int_range(v, "--lease-ttl-ms", 300, 30_000)?,
+            "--timeout-ms" => |v| cfg.ack_timeout_ms = parse_int_clamped(v, "--timeout-ms", 200, 30_000)?,
+            "--status-timeout-ms" => |v| cfg.status_timeout_ms = parse_int_clamped(v, "--status-timeout-ms", 300, 10_000)?,
+            "--source-id" => |v| {
+                let s = v.trim();
+                if s.is_empty() {
                     return Err("--source-id must not be empty".to_owned());
                 }
-                source_id = raw;
-            }
-            other => return Err(format!("unknown argument: {other}")),
-        }
+                cfg.source_id = s.to_owned();
+            },
+        );
         i += 1;
     }
 
-    let Some(domain_id) = domain_id else {
-        return Err("--domain-id is required (pass the active RunPlan DDS domain)".to_owned());
-    };
+    cfg.domain_id = domain_id
+        .ok_or_else(|| "--domain-id is required (pass the active RunPlan DDS domain)".to_owned())?;
     if let Some(host) = robot {
         let locator = if host.contains('/') {
             host
@@ -371,27 +324,14 @@ fn parse_cli(args: &[String]) -> Result<Option<CliConfig>, String> {
         } else {
             format!("{transport}/{host}:{port}")
         };
-        if !connect.contains(&locator) {
-            connect.push(locator);
+        if !cfg.connect.contains(&locator) {
+            cfg.connect.push(locator);
         }
     }
-
-    Ok(Some(CliConfig {
-        domain_id,
-        connect,
-        speed,
-        turn_rate,
-        rate_hz,
-        poll_hz,
-        input_timeout_ms,
-        lease_ttl_ms,
-        ack_timeout_ms,
-        status_timeout_ms,
-        source_id,
-    }))
+    Ok(Some(cfg))
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct LatestSampleSlot {
     cmd: TwistCmd,
     deadman: bool,
@@ -399,20 +339,13 @@ struct LatestSampleSlot {
     shutdown: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct WorkerStats {
     samples_published: AtomicU64,
     max_publish_us: AtomicU64,
 }
 
 impl WorkerStats {
-    fn new() -> Self {
-        Self {
-            samples_published: AtomicU64::new(0),
-            max_publish_us: AtomicU64::new(0),
-        }
-    }
-
     fn record_publish(&self, elapsed: Duration) {
         self.samples_published.fetch_add(1, Ordering::Relaxed);
         let us = elapsed.as_micros().min(u128::from(u64::MAX)) as u64;
@@ -431,6 +364,10 @@ enum AuthorityEvent {
 fn is_physical_rc_source(source_id: &str) -> bool {
     let lower = source_id.trim().to_ascii_lowercase();
     lower.starts_with("yunzhuo:") || lower == "yunzhuo"
+}
+
+fn next_seq(counter: &AtomicU64) -> u64 {
+    counter.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 struct NativeOperatorStream {
@@ -462,44 +399,31 @@ impl NativeOperatorStream {
         } else {
             BusSession::open_remote(cfg.domain_id, &cfg.connect)?
         };
-        let ctrl_pub = session.declare_typed_publisher::<msg::OperatorMotionControl>(
-            topics::OPERATOR_MOTION_CONTROL.wire_key,
-            topics::OPERATOR_MOTION_CONTROL.qos,
+        let ctrl_pub = session.declare_typed_publisher(
+            topics::OPERATOR_MOTION_CONTROL.wire_key, topics::OPERATOR_MOTION_CONTROL.qos,
         )?;
-        let sample_pub = session.declare_typed_publisher::<msg::OperatorMotionSample>(
-            topics::OPERATOR_MOTION_SAMPLE.wire_key,
-            topics::OPERATOR_MOTION_SAMPLE.qos,
+        let sample_pub = session.declare_typed_publisher(
+            topics::OPERATOR_MOTION_SAMPLE.wire_key, topics::OPERATOR_MOTION_SAMPLE.qos,
         )?;
-        let ack_sub = session.declare_typed_subscriber::<msg::OperatorMotionAck>(
-            topics::OPERATOR_MOTION_ACK.wire_key,
-            topics::OPERATOR_MOTION_ACK.qos,
+        let ack_sub = session.declare_typed_subscriber(
+            topics::OPERATOR_MOTION_ACK.wire_key, topics::OPERATOR_MOTION_ACK.qos,
         )?;
-        let status_sub = session.declare_typed_subscriber::<msg::OperatorMotionStatus>(
-            topics::OPERATOR_MOTION_STATUS.wire_key,
-            topics::OPERATOR_MOTION_STATUS.qos,
+        let status_sub = session.declare_typed_subscriber(
+            topics::OPERATOR_MOTION_STATUS.wire_key, topics::OPERATOR_MOTION_STATUS.qos,
         )?;
 
         let source_epoch = Arc::new(AtomicU64::new(now_unix_ns().max(1)));
         let ctrl_seq = Arc::new(AtomicU64::new(1));
         let slot = Arc::new((
-            Mutex::new(LatestSampleSlot {
-                cmd: TwistCmd::ZERO,
-                deadman: true,
-                generation: 0,
-                shutdown: false,
-            }),
+            Mutex::new(LatestSampleSlot { deadman: true, ..Default::default() }),
             Condvar::new(),
         ));
-        let worker_stats = Arc::new(WorkerStats::new());
+        let worker_stats = Arc::new(WorkerStats::default());
 
-        // Dedicated non-blocking publisher worker: the keyboard poll loop never
-        // blocks on Zenoh serialization or socket I/O.
-        let w_slot = Arc::clone(&slot);
-        let w_stats = Arc::clone(&worker_stats);
-        let w_seq = Arc::clone(&ctrl_seq);
-        let w_epoch = Arc::clone(&source_epoch);
-        let w_source_id = cfg.source_id.clone();
-        let w_budget_ms = cfg.input_timeout_ms;
+        // Dedicated non-blocking publisher worker keeps Zenoh serialization off the poll loop.
+        let (w_slot, w_stats) = (Arc::clone(&slot), Arc::clone(&worker_stats));
+        let (w_seq, w_epoch) = (Arc::clone(&ctrl_seq), Arc::clone(&source_epoch));
+        let (w_source_id, w_budget_ms) = (cfg.source_id.clone(), cfg.input_timeout_ms);
         let worker = thread::Builder::new()
             .name("keyboard-zenoh-tx".into())
             .spawn(move || {
@@ -507,15 +431,10 @@ impl NativeOperatorStream {
                 loop {
                     let (cmd, deadman) = {
                         let (lock, cvar) = &*w_slot;
-                        let mut guard = match lock.lock() {
-                            Ok(g) => g,
-                            Err(_) => return,
-                        };
+                        let Ok(mut guard) = lock.lock() else { return };
                         while !guard.shutdown && guard.generation == last_gen {
-                            guard = match cvar.wait(guard) {
-                                Ok(g) => g,
-                                Err(_) => return,
-                            };
+                            let Ok(g) = cvar.wait(guard) else { return };
+                            guard = g;
                         }
                         if guard.shutdown {
                             return;
@@ -523,28 +442,19 @@ impl NativeOperatorStream {
                         last_gen = guard.generation;
                         (guard.cmd, guard.deadman)
                     };
-                    let seq = w_seq.fetch_add(1, Ordering::Relaxed) + 1;
-                    let epoch = w_epoch.load(Ordering::Acquire);
+                    let seq = next_seq(&w_seq);
                     let sample = msg::OperatorMotionSample {
                         header: now_header("base_link"),
                         source_id: w_source_id.clone(),
-                        source_epoch: epoch,
+                        source_epoch: w_epoch.load(Ordering::Acquire),
                         source_sequence: seq,
                         request_id: format!("kb-sample-{seq}"),
                         deadman,
                         // Fixed assisted mode: keyboard never bypasses navd obstacle avoidance.
                         manual_mode: false,
                         velocity: msg::Twist {
-                            linear: msg::Vector3 {
-                                x: cmd.vx,
-                                y: cmd.vy,
-                                z: 0.0,
-                            },
-                            angular: msg::Vector3 {
-                                x: 0.0,
-                                y: 0.0,
-                                z: cmd.wz,
-                            },
+                            linear: msg::Vector3 { x: cmd.vx, y: cmd.vy, z: 0.0 },
+                            angular: msg::Vector3 { z: cmd.wz, ..Default::default() },
                         },
                         freshness_budget_ms: w_budget_ms,
                         source_stamp_ns: now_unix_ns(),
@@ -581,6 +491,14 @@ impl NativeOperatorStream {
         Ok(stream)
     }
 
+    fn update_slot(&self, f: impl FnOnce(&mut LatestSampleSlot)) {
+        let (lock, cvar) = &*self.slot;
+        if let Ok(mut guard) = lock.lock() {
+            f(&mut guard);
+            cvar.notify_one();
+        }
+    }
+
     fn send_control_and_wait(
         &self,
         action: i32,
@@ -588,14 +506,12 @@ impl NativeOperatorStream {
         timeout: Duration,
         abort_on_stop: bool,
     ) -> Result<msg::OperatorMotionAck, String> {
-        let seq = self.ctrl_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let epoch = self.source_epoch.load(Ordering::Acquire);
         let req_id = make_request_id("kb-ctrl");
         let req = msg::OperatorMotionControl {
             header: now_header("base_link"),
             source_id: self.source_id.clone(),
-            source_epoch: epoch,
-            source_sequence: seq,
+            source_epoch: self.source_epoch.load(Ordering::Acquire),
+            source_sequence: next_seq(&self.ctrl_seq),
             request_id: req_id.clone(),
             action,
             lease_ttl_ms: if action == enums::OperatorMotionAction::CLAIM {
@@ -617,39 +533,25 @@ impl NativeOperatorStream {
             }
             if let Some((ack, _)) = self.ack_sub.wait_take(Duration::from_millis(20))? {
                 if ack.request_id == req_id {
-                    if !ack.accepted {
-                        return Err(format!(
-                            "operator control action={action} rejected: {}",
-                            ack.reason
-                        ));
-                    }
-                    return Ok(ack);
+                    return if ack.accepted {
+                        Ok(ack)
+                    } else {
+                        Err(format!("operator control action={action} rejected: {}", ack.reason))
+                    };
                 }
             }
         }
         Err(format!("operator control action={action} ACK timed out"))
     }
 
-    fn claim_with_timeout(
-        &mut self,
-        reason: &str,
-        timeout: Duration,
-        bump_epoch: bool,
-    ) -> Result<(), String> {
+    fn claim_with_timeout(&mut self, reason: &str, timeout: Duration, bump_epoch: bool) -> Result<(), String> {
         if bump_epoch {
-            // Advancing epoch ensures navd treats reclaim as a clean session and
-            // discards any delayed pre-disconnect UDP samples.
-            let prev = self.source_epoch.load(Ordering::Acquire);
-            let next = prev.saturating_add(1).max(now_unix_ns().max(1));
+            // Advancing epoch ensures navd discards any delayed pre-disconnect UDP samples.
+            let next = self.source_epoch.load(Ordering::Acquire).saturating_add(1).max(now_unix_ns().max(1));
             self.source_epoch.store(next, Ordering::Release);
         }
         while let Ok(Some(_)) = self.status_sub.take() {}
-        let ack = self.send_control_and_wait(
-            enums::OperatorMotionAction::CLAIM,
-            reason,
-            timeout,
-            true,
-        )?;
+        let ack = self.send_control_and_wait(enums::OperatorMotionAction::CLAIM, reason, timeout, true)?;
         self.claimed = true;
         self.claim_output_seq = ack.final_output_sequence;
         self.saw_own_status = false;
@@ -658,13 +560,11 @@ impl NativeOperatorStream {
     }
 
     fn submit(&self, cmd: TwistCmd, deadman: bool) {
-        let (lock, cvar) = &*self.slot;
-        if let Ok(mut guard) = lock.lock() {
-            guard.cmd = cmd;
-            guard.deadman = deadman;
-            guard.generation = guard.generation.wrapping_add(1);
-            cvar.notify_one();
-        }
+        self.update_slot(|g| {
+            g.cmd = cmd;
+            g.deadman = deadman;
+            g.generation = g.generation.wrapping_add(1);
+        });
     }
 
     fn check_link_timeout(&mut self) -> AuthorityEvent {
@@ -680,10 +580,9 @@ impl NativeOperatorStream {
         let Ok(Some((status, _, _))) = self.status_sub.take_latest() else {
             return self.check_link_timeout();
         };
-        let epoch = self.source_epoch.load(Ordering::Acquire);
         let is_ours = status.has_active_authority
             && status.active_source_id == self.source_id
-            && status.active_source_epoch == epoch;
+            && status.active_source_epoch == self.source_epoch.load(Ordering::Acquire);
 
         // OperatorMotionStatus is TRANSIENT_LOCAL and navd publishes ACK before
         // updating status at tick end; ignore cached pre-CLAIM frames.
@@ -697,17 +596,18 @@ impl NativeOperatorStream {
 
         let now = Instant::now();
         self.last_status_rx = now;
+        let gate_reason = if status.input_gate_reason.is_empty() {
+            status.authority_reason.clone()
+        } else {
+            status.input_gate_reason.clone()
+        };
         self.status_snapshot = StatusSnapshot {
             final_cmd: TwistCmd {
                 vx: status.final_cmd_vel.linear.x,
                 vy: status.final_cmd_vel.linear.y,
                 wz: status.final_cmd_vel.angular.z,
             },
-            gate_reason: if status.input_gate_reason.is_empty() {
-                status.authority_reason.clone()
-            } else {
-                status.input_gate_reason.clone()
-            },
+            gate_reason,
             last_rx: Some(now),
         };
 
@@ -726,9 +626,10 @@ impl NativeOperatorStream {
     }
 
     fn worker_metrics(&self) -> (u64, f64) {
-        let count = self.worker_stats.samples_published.load(Ordering::Relaxed);
-        let max_ms = self.worker_stats.max_publish_us.load(Ordering::Relaxed) as f64 / 1000.0;
-        (count, max_ms)
+        (
+            self.worker_stats.samples_published.load(Ordering::Relaxed),
+            self.worker_stats.max_publish_us.load(Ordering::Relaxed) as f64 / 1000.0,
+        )
     }
 
     fn mark_preempted(&mut self) {
@@ -742,42 +643,24 @@ impl NativeOperatorStream {
         self.closed = true;
 
         if self.claimed {
-            // Double-tap zero/deadman-off before shutting down TX so a single UDP
-            // drop cannot delay the stop ahead of the reliable HOLD/RELEASE handshake.
-            self.submit(TwistCmd::ZERO, false);
-            thread::sleep(STOP_BURST_DELAY);
-            self.submit(TwistCmd::ZERO, false);
-            thread::sleep(STOP_BURST_DELAY);
-        }
-        {
-            let (lock, cvar) = &*self.slot;
-            if let Ok(mut guard) = lock.lock() {
-                guard.shutdown = true;
-                cvar.notify_one();
+            // Double-tap zero/deadman-off ahead of reliable HOLD/RELEASE so one UDP drop cannot stall stop.
+            for _ in 0..2 {
+                self.submit(TwistCmd::ZERO, false);
+                thread::sleep(STOP_BURST_DELAY);
             }
         }
+        self.update_slot(|g| g.shutdown = true);
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
-
         if !self.claimed {
             return Ok(());
         }
-        let hold_res = self.send_control_and_wait(
-            enums::OperatorMotionAction::HOLD,
-            reason,
-            self.ack_timeout,
-            false,
-        );
-        let rel_res = self.send_control_and_wait(
-            enums::OperatorMotionAction::RELEASE,
-            reason,
-            self.ack_timeout,
-            false,
-        );
+        let hold = self.send_control_and_wait(enums::OperatorMotionAction::HOLD, reason, self.ack_timeout, false);
+        let rel = self.send_control_and_wait(enums::OperatorMotionAction::RELEASE, reason, self.ack_timeout, false);
         self.claimed = false;
-        hold_res?;
-        rel_res?;
+        hold?;
+        rel?;
         Ok(())
     }
 }
@@ -825,12 +708,11 @@ enum LoopOutcome {
 
 fn short_gate_label(raw: &str) -> String {
     match raw {
-        "" => "wait".to_owned(),
+        "" | "waiting_sample" => "wait".to_owned(),
         "active" => "ok".to_owned(),
         "sample_stale" => "stale".to_owned(),
         "link_timeout" => "offline".to_owned(),
         "lease_expired" => "expired".to_owned(),
-        "waiting_sample" => "wait".to_owned(),
         "deadman_released" => "deadman".to_owned(),
         "estop_active" => "ESTOP".to_owned(),
         other => other.chars().take(7).collect(),
@@ -849,11 +731,7 @@ fn format_hud_line(
     now: Instant,
 ) -> String {
     let tag = if needs_reclaim {
-        if lost_reason.starts_with("yield:") {
-            "YIELDED"
-        } else {
-            "RECONN"
-        }
+        if lost_reason.starts_with("yield:") { "YIELDED" } else { "RECONN" }
     } else if !focused {
         "NO-FOC"
     } else if armed {
@@ -863,47 +741,27 @@ fn format_hud_line(
     };
     let shift_mark = if shift { "*" } else { "" };
     let cap = state.effective_speed(shift);
-    let gate = if needs_reclaim && !lost_reason.is_empty() {
-        short_gate_label(lost_reason.strip_prefix("yield:").unwrap_or(lost_reason))
+    let gate_src = if needs_reclaim && !lost_reason.is_empty() {
+        lost_reason.strip_prefix("yield:").unwrap_or(lost_reason)
     } else {
-        short_gate_label(&status.gate_reason)
+        &status.gate_reason
     };
-    let rx_str = match status.last_rx {
-        Some(t) => {
-            let ms = now.saturating_duration_since(t).as_millis().min(9999);
-            format!("{ms}ms")
-        }
-        None => "--".to_owned(),
-    };
+    let gate = short_gate_label(gate_src);
+    let rx_str = status.last_rx.map_or_else(
+        || "--".to_owned(),
+        |t| format!("{}ms", now.saturating_duration_since(t).as_millis().min(9999)),
+    );
     format!(
         "[{tag:<7}] G{}{shift_mark}({cap:.2}) in({:+.2},{:+.2},{:+.2}) out({:+.2},{:+.2},{:+.2}) {gate} {rx_str}",
         state.gear,
-        cmd.vx,
-        cmd.vy,
-        cmd.wz,
-        status.final_cmd.vx,
-        status.final_cmd.vy,
-        status.final_cmd.wz,
+        cmd.vx, cmd.vy, cmd.wz,
+        status.final_cmd.vx, status.final_cmd.vy, status.final_cmd.wz,
     )
 }
 
 fn parse_authority_owner_from_err(err: &str) -> Option<String> {
-    let (_, rest) = err.split_once("authority_held_by:")?;
-    let owner = rest.trim();
-    if owner.is_empty() {
-        None
-    } else {
-        Some(owner.to_owned())
-    }
-}
-
-fn parse_preempted_rc_from_err(err: &str) -> Option<String> {
-    let owner = parse_authority_owner_from_err(err)?;
-    if is_physical_rc_source(&owner) {
-        Some(owner)
-    } else {
-        None
-    }
+    let owner = err.split_once("authority_held_by:")?.1.trim();
+    (!owner.is_empty()).then(|| owner.to_owned())
 }
 
 fn run_keyboard_loop<K: KeySource, S: MotionSink>(
@@ -919,11 +777,22 @@ fn run_keyboard_loop<K: KeySource, S: MotionSink>(
     let keepalive_period = Duration::from_secs_f64(1.0 / cfg.rate_hz.max(5.0));
     let timeout_budget = Duration::from_millis(u64::from(cfg.input_timeout_ms));
 
-    // Always start with an explicit zero sample before reading keys.
-    sink.submit(TwistCmd::ZERO, true);
-    let mut last_send_at = Instant::now();
     let mut last_cmd = TwistCmd::ZERO;
-    timing.send_calls += 1;
+    let mut last_send_at = Instant::now();
+    let mut stop_burst_due: Option<Instant> = None;
+    let reset_to_zero = |state: &mut KeyboardState, sink: &mut S, timing: &mut KeyboardTiming,
+                         last_cmd: &mut TwistCmd, last_send_at: &mut Instant,
+                         stop_burst_due: &mut Option<Instant>| {
+        state.disarm();
+        sink.submit(TwistCmd::ZERO, true);
+        *last_cmd = TwistCmd::ZERO;
+        *last_send_at = Instant::now();
+        *stop_burst_due = None;
+        timing.send_calls += 1;
+    };
+
+    // Always start with an explicit zero sample before reading keys.
+    reset_to_zero(state, sink, timing, &mut last_cmd, &mut last_send_at, &mut stop_burst_due);
 
     let mut next_poll = Instant::now();
     let mut needs_reclaim = false;
@@ -931,7 +800,6 @@ fn run_keyboard_loop<K: KeySource, S: MotionSink>(
     let mut was_focused = false;
     let mut lost_reason = String::new();
     let mut next_reclaim_at = Instant::now();
-    let mut stop_burst_due: Option<Instant> = None;
     let mut last_hud_at = Instant::now() - HUD_REFRESH_PERIOD;
     let mut last_hud_line = String::new();
 
@@ -944,22 +812,15 @@ fn run_keyboard_loop<K: KeySource, S: MotionSink>(
         match sink.poll_authority() {
             AuthorityEvent::Ok => {}
             AuthorityEvent::Stale => {
-                // Keep authority alive by continuing zero samples while requiring
-                // the operator to release movement keys before resuming.
-                state.disarm();
-                sink.submit(TwistCmd::ZERO, true);
-                last_cmd = TwistCmd::ZERO;
-                last_send_at = Instant::now();
-                stop_burst_due = None;
-                timing.send_calls += 1;
+                // Keep authority alive with zero samples; operator must release keys to resume.
+                reset_to_zero(state, sink, timing, &mut last_cmd, &mut last_send_at, &mut stop_burst_due);
             }
             AuthorityEvent::Preempted(owner) => {
                 state.disarm();
                 if is_physical_rc_source(&owner) {
                     return Ok(LoopOutcome::Preempted(owner));
                 }
-                // Peer software controller (Web/App) took over: stop transmitting and wait
-                // quietly until the operator returns focus or presses a key here.
+                // Peer software controller took over: stop transmitting until operator returns here.
                 last_cmd = TwistCmd::ZERO;
                 stop_burst_due = None;
                 needs_reclaim = true;
@@ -968,11 +829,7 @@ fn run_keyboard_loop<K: KeySource, S: MotionSink>(
                 next_reclaim_at = Instant::now();
             }
             AuthorityEvent::Lost(reason) => {
-                state.disarm();
-                sink.submit(TwistCmd::ZERO, true);
-                last_cmd = TwistCmd::ZERO;
-                last_send_at = Instant::now();
-                stop_burst_due = None;
+                reset_to_zero(state, sink, timing, &mut last_cmd, &mut last_send_at, &mut stop_burst_due);
                 lost_reason = reason;
                 if !needs_reclaim {
                     needs_reclaim = true;
@@ -988,10 +845,7 @@ fn run_keyboard_loop<K: KeySource, S: MotionSink>(
         was_focused = focused;
         let snap_end = Instant::now();
         timing.poll_ticks += 1;
-        let snap_ms = snap_end.duration_since(snap_start).as_secs_f64() * 1000.0;
-        if snap_ms > timing.max_snapshot_ms {
-            timing.max_snapshot_ms = snap_ms;
-        }
+        timing.max_snapshot_ms = timing.max_snapshot_ms.max(snap_end.duration_since(snap_start).as_secs_f64() * 1000.0);
 
         if focused && pressed.has(KeyBits::ESC) {
             state.disarm();
@@ -1003,44 +857,34 @@ fn run_keyboard_loop<K: KeySource, S: MotionSink>(
         }
 
         if needs_reclaim {
-            let should_reclaim = if yielded {
-                let focus_regained = focused && !prev_focused && !pressed.has_motion();
-                let intent_pressed = focused && (pressed.has(KeyBits::SPACE) || pressed.has_motion());
-                (focus_regained || intent_pressed) && snap_end >= next_reclaim_at
-            } else {
-                // Re-claim only after all movement keys are observed released.
-                !pressed.has_motion() && snap_end >= next_reclaim_at
-            };
+            let should_reclaim = snap_end >= next_reclaim_at
+                && if yielded {
+                    (focused && !prev_focused && !pressed.has_motion())
+                        || (focused && (pressed.has(KeyBits::SPACE) || pressed.has_motion()))
+                } else {
+                    !pressed.has_motion()
+                };
             if should_reclaim {
                 match sink.reclaim("keyboard_reclaim") {
                     Ok(()) => {
                         needs_reclaim = false;
                         yielded = false;
                         lost_reason.clear();
-                        state.disarm();
-                        sink.submit(TwistCmd::ZERO, true);
-                        last_cmd = TwistCmd::ZERO;
-                        last_send_at = Instant::now();
-                        stop_burst_due = None;
-                        timing.send_calls += 1;
+                        reset_to_zero(state, sink, timing, &mut last_cmd, &mut last_send_at, &mut stop_burst_due);
                     }
                     Err(e) => {
                         if stop_flag.load(Ordering::Relaxed) {
                             return Ok(LoopOutcome::UserExit);
                         }
-                        if let Some(owner) = parse_preempted_rc_from_err(&e) {
-                            state.disarm();
-                            return Ok(LoopOutcome::Preempted(owner));
-                        }
                         if let Some(owner) = parse_authority_owner_from_err(&e) {
+                            if is_physical_rc_source(&owner) {
+                                state.disarm();
+                                return Ok(LoopOutcome::Preempted(owner));
+                            }
                             yielded = true;
                             lost_reason = format!("yield:{owner}");
                         } else {
-                            lost_reason = if e.contains("estop") {
-                                "estop_active".to_owned()
-                            } else {
-                                "offline".to_owned()
-                            };
+                            lost_reason = if e.contains("estop") { "estop_active" } else { "offline" }.to_owned();
                         }
                         next_reclaim_at = Instant::now() + RECLAIM_BACKOFF;
                     }
@@ -1056,16 +900,10 @@ fn run_keyboard_loop<K: KeySource, S: MotionSink>(
                 state.command(focused, pressed)
             };
 
-            let changed = cmd != last_cmd;
             let stop_edge = !last_cmd.is_zero() && cmd.is_zero();
             let burst_due = cmd.is_zero() && stop_burst_due.is_some_and(|t| snap_end >= t);
-            let keepalive_due = since_last_send >= keepalive_period;
-
-            if changed || burst_due || keepalive_due {
-                let gap_ms = since_last_send.as_secs_f64() * 1000.0;
-                if gap_ms > timing.max_send_gap_ms {
-                    timing.max_send_gap_ms = gap_ms;
-                }
+            if cmd != last_cmd || burst_due || since_last_send >= keepalive_period {
+                timing.max_send_gap_ms = timing.max_send_gap_ms.max(since_last_send.as_secs_f64() * 1000.0);
                 if since_last_send >= timeout_budget {
                     timing.gaps_ge_timeout += 1;
                 }
@@ -1084,15 +922,8 @@ fn run_keyboard_loop<K: KeySource, S: MotionSink>(
         if hud_enabled && snap_end.saturating_duration_since(last_hud_at) >= HUD_REFRESH_PERIOD {
             let status = sink.status_snapshot();
             let line = format_hud_line(
-                focused,
-                state.armed,
-                needs_reclaim,
-                focused && pressed.has(KeyBits::SHIFT),
-                state,
-                last_cmd,
-                &status,
-                &lost_reason,
-                snap_end,
+                focused, state.armed, needs_reclaim, focused && pressed.has(KeyBits::SHIFT),
+                state, last_cmd, &status, &lost_reason, snap_end,
             );
             if line != last_hud_line {
                 let _ = write!(io::stdout(), "\r{line:<78}");
@@ -1104,21 +935,12 @@ fn run_keyboard_loop<K: KeySource, S: MotionSink>(
 
         next_poll += poll_period;
         let now = Instant::now();
+        let wake_at = if next_poll <= now { now } else { thread::sleep(next_poll - now); Instant::now() };
+        timing.max_wake_lateness_ms = timing
+            .max_wake_lateness_ms
+            .max(wake_at.saturating_duration_since(next_poll).as_secs_f64() * 1000.0);
         if next_poll <= now {
-            let lateness_ms = now.duration_since(next_poll).as_secs_f64() * 1000.0;
-            if lateness_ms > timing.max_wake_lateness_ms {
-                timing.max_wake_lateness_ms = lateness_ms;
-            }
             next_poll = now + poll_period;
-        } else {
-            thread::sleep(next_poll - now);
-            let woke = Instant::now();
-            if woke > next_poll {
-                let lateness_ms = woke.duration_since(next_poll).as_secs_f64() * 1000.0;
-                if lateness_ms > timing.max_wake_lateness_ms {
-                    timing.max_wake_lateness_ms = lateness_ms;
-                }
-            }
         }
     }
 }
@@ -1184,23 +1006,18 @@ mod platform {
         1
     }
 
-    pub struct HighResTimerGuard {
-        active: bool,
-    }
+    pub struct HighResTimerGuard(bool);
 
     impl HighResTimerGuard {
         pub fn enable_1ms() -> Self {
-            let ok = unsafe { timeBeginPeriod(1) == 0 };
-            Self { active: ok }
+            Self(unsafe { timeBeginPeriod(1) == 0 })
         }
     }
 
     impl Drop for HighResTimerGuard {
         fn drop(&mut self) {
-            if self.active {
-                unsafe {
-                    let _ = timeEndPeriod(1);
-                }
+            if self.0 {
+                unsafe { let _ = timeEndPeriod(1); }
             }
         }
     }
@@ -1257,48 +1074,18 @@ mod platform {
 
     impl KeySource for ConsoleKeys {
         fn snapshot(&mut self) -> (bool, KeyBits) {
-            let focused = unsafe { GetForegroundWindow() == self.hwnd };
-            if !focused {
+            const KEY_MAP: &[(i32, u16)] = &[
+                (b'W' as i32, KeyBits::W), (b'S' as i32, KeyBits::S), (b'A' as i32, KeyBits::A),
+                (b'D' as i32, KeyBits::D), (b'Q' as i32, KeyBits::Q), (b'E' as i32, KeyBits::E),
+                (0x20, KeyBits::SPACE), (0x1B, KeyBits::ESC), (VK_SHIFT, KeyBits::SHIFT),
+                (b'1' as i32, KeyBits::GEAR1), (b'2' as i32, KeyBits::GEAR2), (b'3' as i32, KeyBits::GEAR3),
+            ];
+            if unsafe { GetForegroundWindow() != self.hwnd } {
                 return (false, KeyBits::default());
             }
-            let down = |vk: i32| -> bool { (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0 };
-            let mut bits = 0u16;
-            if down(b'W' as i32) {
-                bits |= KeyBits::W;
-            }
-            if down(b'S' as i32) {
-                bits |= KeyBits::S;
-            }
-            if down(b'A' as i32) {
-                bits |= KeyBits::A;
-            }
-            if down(b'D' as i32) {
-                bits |= KeyBits::D;
-            }
-            if down(b'Q' as i32) {
-                bits |= KeyBits::Q;
-            }
-            if down(b'E' as i32) {
-                bits |= KeyBits::E;
-            }
-            if down(0x20) {
-                bits |= KeyBits::SPACE;
-            }
-            if down(0x1B) {
-                bits |= KeyBits::ESC;
-            }
-            if down(VK_SHIFT) {
-                bits |= KeyBits::SHIFT;
-            }
-            if down(b'1' as i32) {
-                bits |= KeyBits::GEAR1;
-            }
-            if down(b'2' as i32) {
-                bits |= KeyBits::GEAR2;
-            }
-            if down(b'3' as i32) {
-                bits |= KeyBits::GEAR3;
-            }
+            let bits = KEY_MAP.iter().fold(0u16, |acc, &(vk, bit)| {
+                if (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0 { acc | bit } else { acc }
+            });
             (true, KeyBits(bits))
         }
     }
@@ -1380,20 +1167,10 @@ fn main() -> ExitCode {
 
     let mut state = KeyboardState::new(cfg.speed, cfg.turn_rate);
     let mut timing = KeyboardTiming::default();
-    let loop_res = run_keyboard_loop(
-        &mut keys,
-        &mut stream,
-        &mut state,
-        &cfg,
-        &STOP_REQUESTED,
-        &mut timing,
-        true,
-    );
+    let loop_res = run_keyboard_loop(&mut keys, &mut stream, &mut state, &cfg, &STOP_REQUESTED, &mut timing, true);
     println!();
 
-    let (published, max_pub_ms) = stream.worker_metrics();
-    timing.samples_published = published;
-    timing.max_publish_ms = max_pub_ms;
+    (timing.samples_published, timing.max_publish_ms) = stream.worker_metrics();
 
     let mut exit_code = ExitCode::SUCCESS;
     let mut preempted_by: Option<String> = None;
@@ -1430,15 +1207,9 @@ fn main() -> ExitCode {
         "Keyboard timing: poll_ticks={} send_calls={} samples_published={} \
          max_send_gap_ms={:.1} max_publish_ms={:.2} gaps_ge_{}ms={} \
          max_snapshot_ms={:.2} max_wake_lateness_ms={:.2}",
-        timing.poll_ticks,
-        timing.send_calls,
-        timing.samples_published,
-        timing.max_send_gap_ms,
-        timing.max_publish_ms,
-        cfg.input_timeout_ms,
-        timing.gaps_ge_timeout,
-        timing.max_snapshot_ms,
-        timing.max_wake_lateness_ms,
+        timing.poll_ticks, timing.send_calls, timing.samples_published,
+        timing.max_send_gap_ms, timing.max_publish_ms, cfg.input_timeout_ms,
+        timing.gaps_ge_timeout, timing.max_snapshot_ms, timing.max_wake_lateness_ms,
     );
 
     exit_code

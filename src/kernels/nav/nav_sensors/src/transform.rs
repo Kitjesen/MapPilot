@@ -30,21 +30,11 @@ pub struct Pose6D {
 
 impl RigidTransform {
     pub fn from_pose_stamp(pos: &msg::Point, q: &msg::Quaternion, stamp_s: f64) -> Option<Self> {
-        if !pos.x.is_finite()
-            || !pos.y.is_finite()
-            || !pos.z.is_finite()
-            || !q.x.is_finite()
-            || !q.y.is_finite()
-            || !q.z.is_finite()
-            || !q.w.is_finite()
-        {
+        if ![pos.x, pos.y, pos.z, q.x, q.y, q.z, q.w].iter().all(|v| v.is_finite()) {
             return None;
         }
         let norm = (q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w).sqrt();
-        if !(norm > 1e-9) {
-            return None;
-        }
-        Some(Self {
+        (norm > 1e-9).then_some(Self {
             tx: pos.x,
             ty: pos.y,
             tz: pos.z,
@@ -80,37 +70,27 @@ impl RigidTransform {
         Self::from_tf_frames(tf, "map", "odom")
     }
 
-    /// Interpolate translation (LERP) and orientation (shortest-arc SLERP).
-    pub fn interpolate(&self, other: &Self, alpha: f64, stamp_s: f64) -> Self {
-        let t = alpha.clamp(0.0, 1.0);
-        let (mut bx, mut by, mut bz, mut bw) = (other.qx, other.qy, other.qz, other.qw);
-        let mut dot = self.qx * bx + self.qy * by + self.qz * bz + self.qw * bw;
-        if dot < 0.0 {
+    fn slerp_lerp(&self, other: &Self, t: f64, stamp_s: f64) -> Self {
+        let mut dot =
+            self.qx * other.qx + self.qy * other.qy + self.qz * other.qz + self.qw * other.qw;
+        let sign = if dot < 0.0 {
             dot = -dot;
-            bx = -bx;
-            by = -by;
-            bz = -bz;
-            bw = -bw;
-        }
-        let (qx, qy, qz, qw) = if dot > 0.9995 {
-            (
-                self.qx + t * (bx - self.qx),
-                self.qy + t * (by - self.qy),
-                self.qz + t * (bz - self.qz),
-                self.qw + t * (bw - self.qw),
-            )
+            -1.0
+        } else {
+            1.0
+        };
+        let (w0, w1) = if dot > 0.999_999 {
+            (1.0 - t, t)
         } else {
             let theta = dot.clamp(-1.0, 1.0).acos();
             let sin_t = theta.sin().max(1e-12);
-            let w0 = ((1.0 - t) * theta).sin() / sin_t;
-            let w1 = (t * theta).sin() / sin_t;
-            (
-                w0 * self.qx + w1 * bx,
-                w0 * self.qy + w1 * by,
-                w0 * self.qz + w1 * bz,
-                w0 * self.qw + w1 * bw,
-            )
+            (((1.0 - t) * theta).sin() / sin_t, (t * theta).sin() / sin_t)
         };
+        let w1 = w1 * sign;
+        let qx = w0 * self.qx + w1 * other.qx;
+        let qy = w0 * self.qy + w1 * other.qy;
+        let qz = w0 * self.qz + w1 * other.qz;
+        let qw = w0 * self.qw + w1 * other.qw;
         let norm = (qx * qx + qy * qy + qz * qz + qw * qw).sqrt().max(1e-12);
         Self {
             tx: self.tx + t * (other.tx - self.tx),
@@ -124,66 +104,33 @@ impl RigidTransform {
         }
     }
 
+    /// Interpolate translation (LERP) and orientation (shortest-arc SLERP).
+    pub fn interpolate(&self, other: &Self, alpha: f64, stamp_s: f64) -> Self {
+        self.slerp_lerp(other, alpha.clamp(0.0, 1.0), stamp_s)
+    }
+
     /// Short-horizon constant-velocity LERP + SLERP extrapolation ahead of `other`.
     /// Returns `None` if implied linear (>5 m/s) or angular (>4 rad/s) speed is implausible.
     pub fn extrapolate_from(&self, other: &Self, span_s: f64, ahead_s: f64, stamp_s: f64) -> Option<Self> {
-        if !(span_s >= 2e-3 && span_s <= 0.15 && ahead_s > 0.0 && ahead_s <= 0.15) {
+        if !(2e-3..=0.15).contains(&span_s) || !(ahead_s > 0.0 && ahead_s <= 0.15) {
             return None;
         }
-        let dx = other.tx - self.tx;
-        let dy = other.ty - self.ty;
-        let dz = other.tz - self.tz;
-        let lin_speed = (dx * dx + dy * dy + dz * dz).sqrt() / span_s;
-        if !lin_speed.is_finite() || lin_speed > 5.0 {
+        let lin_speed = ((other.tx - self.tx).powi(2)
+            + (other.ty - self.ty).powi(2)
+            + (other.tz - self.tz).powi(2))
+        .sqrt()
+            / span_s;
+        let dot = (self.qx * other.qx
+            + self.qy * other.qy
+            + self.qz * other.qz
+            + self.qw * other.qw)
+            .abs()
+            .clamp(0.0, 1.0);
+        let omega = 2.0 * dot.acos() / span_s;
+        if !lin_speed.is_finite() || lin_speed > 5.0 || !omega.is_finite() || omega > 4.0 {
             return None;
         }
-        let (mut bx, mut by, mut bz, mut bw) = (other.qx, other.qy, other.qz, other.qw);
-        let mut dot = self.qx * bx + self.qy * by + self.qz * bz + self.qw * bw;
-        if dot < 0.0 {
-            dot = -dot;
-            bx = -bx;
-            by = -by;
-            bz = -bz;
-            bw = -bw;
-        }
-        let half_theta = dot.clamp(-1.0, 1.0).acos();
-        let omega = (2.0 * half_theta) / span_s;
-        if !omega.is_finite() || omega > 4.0 {
-            return None;
-        }
-        let t = 1.0 + ahead_s / span_s;
-        let (qx, qy, qz, qw) = if dot > 0.999_999 {
-            (
-                self.qx + t * (bx - self.qx),
-                self.qy + t * (by - self.qy),
-                self.qz + t * (bz - self.qz),
-                self.qw + t * (bw - self.qw),
-            )
-        } else {
-            let sin_t = half_theta.sin().max(1e-12);
-            let w0 = ((1.0 - t) * half_theta).sin() / sin_t;
-            let w1 = (t * half_theta).sin() / sin_t;
-            (
-                w0 * self.qx + w1 * bx,
-                w0 * self.qy + w1 * by,
-                w0 * self.qz + w1 * bz,
-                w0 * self.qw + w1 * bw,
-            )
-        };
-        let norm = (qx * qx + qy * qy + qz * qz + qw * qw).sqrt();
-        if !norm.is_finite() || norm <= 1e-12 {
-            return None;
-        }
-        Some(Self {
-            tx: self.tx + t * dx,
-            ty: self.ty + t * dy,
-            tz: self.tz + t * dz,
-            qx: qx / norm,
-            qy: qy / norm,
-            qz: qz / norm,
-            qw: qw / norm,
-            stamp_s,
-        })
+        Some(self.slerp_lerp(other, 1.0 + ahead_s / span_s, stamp_s))
     }
 
     pub fn rot_matrix(&self) -> [[f64; 3]; 3] {
@@ -231,24 +178,9 @@ impl RigidTransform {
     }
 
     pub fn inverse(&self) -> Self {
-        let inv_q = (-self.qx, -self.qy, -self.qz, self.qw);
-        let q_only = Self {
-            tx: 0.0,
-            ty: 0.0,
-            tz: 0.0,
-            qx: inv_q.0,
-            qy: inv_q.1,
-            qz: inv_q.2,
-            qw: inv_q.3,
-            stamp_s: self.stamp_s,
-        };
-        let t = q_only.rotate([-self.tx, -self.ty, -self.tz]);
-        Self {
-            tx: t[0],
-            ty: t[1],
-            tz: t[2],
-            ..q_only
-        }
+        let q = Self { tx: 0.0, ty: 0.0, tz: 0.0, qx: -self.qx, qy: -self.qy, qz: -self.qz, ..*self };
+        let [tx, ty, tz] = q.rotate([-self.tx, -self.ty, -self.tz]);
+        Self { tx, ty, tz, ..q }
     }
 
     pub fn to_pose6d(&self) -> Pose6D {
@@ -326,22 +258,32 @@ impl TransformBuffer {
     }
 
     pub fn sample(&self, stamp_s: f64, max_gap_s: f64) -> Option<(RigidTransform, f64)> {
-        if self.entries.is_empty() {
+        if self.entries.is_empty() || !stamp_s.is_finite() {
             return None;
         }
-        // Bracketed LERP + SLERP when two samples surround `stamp_s`.
         let mut before: Option<(f64, RigidTransform)> = None;
+        let mut prev_before: Option<(f64, RigidTransform)> = None;
         let mut after: Option<(f64, RigidTransform)> = None;
         for &(ts, tf) in &self.entries {
             if ts <= stamp_s {
-                if before.is_none_or(|(b_ts, _)| ts >= b_ts) {
-                    before = Some((ts, tf));
+                match before {
+                    Some((b_ts, _)) if ts >= b_ts => {
+                        if b_ts < ts - 1e-6 {
+                            prev_before = before;
+                        }
+                        before = Some((ts, tf));
+                    }
+                    Some((b_ts, _))
+                        if ts < b_ts - 1e-6 && prev_before.is_none_or(|(p, _)| ts > p) =>
+                    {
+                        prev_before = Some((ts, tf));
+                    }
+                    None => before = Some((ts, tf)),
+                    _ => {}
                 }
             }
-            if ts >= stamp_s {
-                if after.is_none_or(|(a_ts, _)| ts <= a_ts) {
-                    after = Some((ts, tf));
-                }
+            if ts >= stamp_s && after.is_none_or(|(a_ts, _)| ts <= a_ts) {
+                after = Some((ts, tf));
             }
         }
         if let (Some((t0, tf0)), Some((t1, tf1))) = (before, after) {
@@ -349,46 +291,63 @@ impl TransformBuffer {
             if span <= 1e-9 {
                 return Some((tf0, (stamp_s - t0).abs()));
             }
-            let max_span = if max_gap_s > 0.0 {
-                (max_gap_s * 2.0).max(0.5)
-            } else {
-                f64::INFINITY
-            };
-            if span <= max_span {
-                let alpha = (stamp_s - t0) / span;
-                let gap = (stamp_s - t0).min(t1 - stamp_s);
-                if max_gap_s <= 0.0 || gap <= max_gap_s {
-                    return Some((tf0.interpolate(&tf1, alpha, stamp_s), gap));
-                }
+            let max_span = if max_gap_s > 0.0 { (max_gap_s * 2.0).max(0.5) } else { f64::INFINITY };
+            let gap = (stamp_s - t0).min(t1 - stamp_s);
+            if span <= max_span && (max_gap_s <= 0.0 || gap <= max_gap_s) {
+                return Some((tf0.interpolate(&tf1, (stamp_s - t0) / span, stamp_s), gap));
             }
-        }
-        // When a body-frame cloud slightly leads the latest pose (e.g. during brisk turns),
-        // extrapolate over a bounded short window instead of clamping to stale yaw.
-        if let (Some((t1, tf1)), None) = (before, after) {
+        } else if let (Some((t1, tf1)), Some((t0, tf0))) = (before, prev_before) {
+            // Extrapolate short lead ahead of latest pose during brisk turns.
             let ahead = stamp_s - t1;
             if ahead > 1e-6 && ahead <= 0.15 && (max_gap_s <= 0.0 || ahead <= max_gap_s) {
-                let mut prev: Option<(f64, RigidTransform)> = None;
-                for &(ts, tf) in &self.entries {
-                    if ts < t1 - 1e-6 && prev.is_none_or(|(p_ts, _)| ts > p_ts) {
-                        prev = Some((ts, tf));
-                    }
-                }
-                if let Some((t0, tf0)) = prev {
-                    if let Some(ext) = tf0.extrapolate_from(&tf1, t1 - t0, ahead, stamp_s) {
-                        return Some((ext, ahead));
-                    }
+                if let Some(ext) = tf0.extrapolate_from(&tf1, t1 - t0, ahead, stamp_s) {
+                    return Some((ext, ahead));
                 }
             }
         }
-        let mut best: Option<(RigidTransform, f64)> = None;
-        for &(ts, tf) in &self.entries {
-            let gap = (ts - stamp_s).abs();
-            if best.is_none_or(|(_, g)| gap < g) {
-                best = Some((tf, gap));
+        let nearest = match (before, after) {
+            (Some((t0, tf0)), Some((t1, tf1))) => {
+                if stamp_s - t0 <= t1 - stamp_s { (tf0, stamp_s - t0) } else { (tf1, t1 - stamp_s) }
             }
-        }
-        best.filter(|(_, gap)| max_gap_s <= 0.0 || *gap <= max_gap_s)
+            (Some((t0, tf0)), None) => (tf0, stamp_s - t0),
+            (None, Some((t1, tf1))) => (tf1, t1 - stamp_s),
+            (None, None) => return None,
+        };
+        (max_gap_s <= 0.0 || nearest.1 <= max_gap_s).then_some(nearest)
     }
+}
+
+/// Same jump check evaluated at the robot body pose (`odom -> body`) when known,
+/// eliminating false lever-arm triggers (`R * d_yaw`) far from the `odom` origin.
+pub fn is_tf_jump_at_body(
+    prev: &RigidTransform,
+    next: &RigidTransform,
+    odom_body: Option<&RigidTransform>,
+) -> bool {
+    is_tf_jump_thresh(prev, next, odom_body, 0.25, 0.15)
+}
+
+/// Body-frame TF discontinuity check with explicit translation (m) and rotation (rad) limits.
+pub fn is_tf_jump_thresh(
+    prev: &RigidTransform,
+    next: &RigidTransform,
+    odom_body: Option<&RigidTransform>,
+    trans_thresh_m: f64,
+    rot_thresh_rad: f64,
+) -> bool {
+    let (dx, dy, dz) = if let Some(ob) = odom_body {
+        let p0 = prev.compose(ob);
+        let p1 = next.compose(ob);
+        (p1.tx - p0.tx, p1.ty - p0.ty, p1.tz - p0.tz)
+    } else {
+        (next.tx - prev.tx, next.ty - prev.ty, next.tz - prev.tz)
+    };
+    let trans = (dx * dx + dy * dy + dz * dz).sqrt();
+    let dot = (prev.qx * next.qx + prev.qy * next.qy + prev.qz * next.qz + prev.qw * next.qw)
+        .abs()
+        .clamp(0.0, 1.0);
+    let rot = 2.0 * dot.acos();
+    !trans.is_finite() || !rot.is_finite() || trans >= trans_thresh_m || rot >= rot_thresh_rad
 }
 
 #[cfg(test)]

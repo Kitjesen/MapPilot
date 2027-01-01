@@ -6,12 +6,14 @@
 //!    -> NavigationCommandAck + NavigationGoalStatus(REACHED) -> STOP.
 
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lingtu_map_core_rs::grids::{encode_occupancy_npz, LtMapGridMeta};
-use lingtu_nav_rt::explore::{
+use lingtu_explore_rt::explore::{
     SEGMENT_CMD_CANCEL, SEGMENT_CMD_EXECUTE, SEGMENT_STATE_CANCELLED, SEGMENT_STATE_FAILED,
     SEGMENT_STATE_REACHED,
 };
@@ -19,6 +21,61 @@ use lingtu_nav_rt::navd::{plan_execution_segment_3d, NavdConfig};
 use lingtu_zenoh_bus::generated::{enums, messages as msg, topics};
 use lingtu_zenoh_bus::BusSession;
 use serde_json::Value;
+
+// Locate or build sibling `lingtu_traversability_dds` in the active Cargo profile dir.
+fn traversability_bin() -> &'static Path {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let exe = std::env::current_exe().expect("current test exe");
+        let profile_dir = exe
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("target/<profile> dir");
+        let path = profile_dir.join(format!(
+            "lingtu_traversability_dds{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        if path.is_file() {
+            return path;
+        }
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let mut cmd = Command::new(cargo);
+        cmd.args([
+            "build",
+            "-p",
+            "lingtu_traversability_rt",
+            "--bin",
+            "lingtu_traversability_dds",
+        ]);
+        if std::env::var_os("CARGO_TARGET_DIR").is_none() {
+            if let Some(target_dir) = profile_dir.parent() {
+                if target_dir.join("CACHEDIR.TAG").is_file() {
+                    cmd.arg("--target-dir").arg(target_dir);
+                }
+            }
+        }
+        if let Some(profile) = profile_dir.file_name().and_then(|n| n.to_str()) {
+            if profile == "release" {
+                cmd.arg("--release");
+            } else if profile != "debug" {
+                cmd.args(["--profile", profile]);
+            }
+        }
+        let status = cmd
+            .status()
+            .expect("invoke cargo build for lingtu_traversability_dds");
+        assert!(
+            status.success(),
+            "cargo build -p lingtu_traversability_rt --bin lingtu_traversability_dds failed: {status}"
+        );
+        assert!(
+            path.is_file(),
+            "expected built lingtu_traversability_dds at {}",
+            path.display()
+        );
+        path
+    })
+}
 
 struct ChildGuard(Child);
 impl Drop for ChildGuard {
@@ -728,7 +785,7 @@ fn closed_loop_ramp_explore() {
     let exp_stop = tmp.join("explore.stop");
 
     let mut trav_child = ChildGuard(
-        Command::new(env!("CARGO_BIN_EXE_lingtu_traversability_dds"))
+        Command::new(traversability_bin())
             .args([
                 "--domain-id",
                 "214",
@@ -1001,7 +1058,7 @@ fn closed_loop_uturn_stairs() {
     let exp_stop = tmp.join("exp_stop");
 
     let mut trav_child = ChildGuard(
-        Command::new(env!("CARGO_BIN_EXE_lingtu_traversability_dds"))
+        Command::new(traversability_bin())
             .args([
                 "--domain-id",
                 "215",

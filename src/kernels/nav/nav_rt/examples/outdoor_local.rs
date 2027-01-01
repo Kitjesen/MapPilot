@@ -5,7 +5,7 @@ use lingtu_nav_core::mppi_3d::{Mppi3dController, Mppi3dStepOutcome};
 use lingtu_nav_core::scan_grid::{ScanGridView, SupportQuery};
 use lingtu_nav_rt::geofence::GeofenceStore;
 use lingtu_nav_rt::navd::{build_final_eval_input, NavdConfig, ObstacleScene3D};
-use lingtu_nav_rt::transform::RigidTransform;
+use lingtu_nav_sensors::transform::RigidTransform;
 use lingtu_zenoh_bus::generated::{enums, messages as msg};
 use serde_json::json;
 use std::fs;
@@ -154,7 +154,6 @@ fn probe(
     };
     let fwd = |d: f64| [pos[0] + d * yaw.cos(), pos[1] + d * yaw.sin(), pos[2]];
     let path = [pos, fwd(3.0)];
-    scene.set_stair_route(Some(&path));
     for n in 0..repeats {
         let ts = t - 0.1 * (repeats - 1 - n) as f64;
         scene.ingest_cloud_transformed(sensor, &scan(&frame.pts, ts), Some(&tf), None, ts, ts);

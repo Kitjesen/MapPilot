@@ -149,6 +149,7 @@ fn quat_from_yaw(yaw: f64) -> msg::Quaternion {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_status_atomic(
     path: &Path,
     cfg: &CliConfig,

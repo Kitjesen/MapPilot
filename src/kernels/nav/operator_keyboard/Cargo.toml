@@ -1,0 +1,21 @@
+[package]
+name = "lingtu_operator_keyboard"
+version.workspace = true
+edition.workspace = true
+description = "Low-latency native Rust WASD keyboard teleop over direct Zenoh bus"
+license = "Apache-2.0"
+
+[[bin]]
+name = "lingtu_operator_keyboard"
+path = "src/main.rs"
+
+[dependencies]
+lingtu_nav_client = { path = "../nav_client" }
+lingtu_zenoh_bus = { path = "../../transport/zenoh_bus" }
+
+[dev-dependencies]
+lingtu_nav_rt = { path = "../nav_rt" }
+
+[lints.clippy]
+field_reassign_with_default = "allow"
+too_many_arguments = "allow"

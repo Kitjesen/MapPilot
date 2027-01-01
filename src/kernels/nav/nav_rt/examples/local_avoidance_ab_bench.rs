@@ -245,8 +245,8 @@ fn make_cloud_from_xyzh(xyzh: &[f32], stamp_s: f64) -> msg::PointCloud2 {
 
 fn make_scan_grid_cfg(
     meta: &lingtu_nav_core::local_map::LocalMapMeta,
-    robot_pos: [f64; 3],
-    robot_yaw: f64,
+    _robot_pos: [f64; 3],
+    _robot_yaw: f64,
     pred_age: f64,
     pred_horizon: f64,
 ) -> LtScanGridConfig {
@@ -255,16 +255,10 @@ fn make_scan_grid_cfg(
         check_obstacle: 1,
         collision_valid: 1,
         allow_boundary_departure: 1,
-        configured_resolution: meta.resolution_m,
         cylinder_offset: CYL_OFF,
         cylinder_radius: CYL_RAD,
         clearance_below: 0.20,
         clearance_above: 0.65,
-        heading_align_threshold_rad: 0.9,
-        max_departure_yaw_rate_rad_s: 1.2,
-        heading_sweep_padding: 0.0,
-        robot_yaw,
-        robot_pos,
         prediction_age_s: pred_age,
         prediction_horizon_s: pred_horizon,
         size_x: meta.size_x as i32,
@@ -273,20 +267,6 @@ fn make_scan_grid_cfg(
         resolution: meta.resolution_m,
         aabb_min: meta.min_xyz,
         aabb_max: meta.max_xyz,
-        grid_from_planning_translation: [0.0; 3],
-        grid_from_planning_yaw: 0.0,
-        grid_from_planning_cos: 1.0,
-        grid_from_planning_sin: 0.0,
-        inflated_bits: std::ptr::null(),
-        inflated_bytes: 0,
-        measured_bits: std::ptr::null(),
-        measured_bytes: 0,
-        body_headings: std::ptr::null(),
-        body_headings_count: 0,
-        no_go_boxes: std::ptr::null(),
-        no_go_count: 0,
-        predictions: std::ptr::null(),
-        prediction_count: 0,
     }
 }
 

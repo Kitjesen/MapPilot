@@ -9,7 +9,7 @@ use lingtu_map_core_rs::rolling_occupancy::{
 use lingtu_mls_core::{extract_surfaces_with_free, SurfaceCell, SurfaceConfig};
 use lingtu_zenoh_bus::generated::messages as msg;
 
-pub use crate::transform::{Pose6D, RigidTransform, TransformBuffer};
+pub use lingtu_nav_sensors::transform::{Pose6D, RigidTransform, TransformBuffer};
 pub use lingtu_explore_core_rs::{SURFACE_FLAG_FRONTIER, SURFACE_FLAG_STAIR};
 
 // ============================================================================
@@ -38,6 +38,7 @@ impl SafetyGrid2D {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn world_to_cell(&self, x: f64, y: f64) -> Option<(usize, usize)> {
         let col = ((x - self.origin_x) / self.resolution).floor() as isize;
@@ -49,6 +50,7 @@ impl SafetyGrid2D {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn index(&self, row: usize, col: usize) -> usize {
         row * self.cols + col

@@ -14,8 +14,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use lingtu_nav_rt::glass_barrier::{GlassBarrierTracker, DEFAULT_SPEC_INTENSITY_MIN};
-use lingtu_nav_rt::traversability::RigidTransform;
+use lingtu_nav_sensors::glass_barrier::{GlassBarrierTracker, DEFAULT_SPEC_INTENSITY_MIN};
+use lingtu_nav_sensors::transform::RigidTransform;
 
 struct PoseRow {
     stamp_s: f64,

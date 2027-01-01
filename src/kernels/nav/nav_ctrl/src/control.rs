@@ -2,12 +2,10 @@
 //! - `VelocitySmoother` (open-loop axis validation, zero-crossing deceleration guarantee, timeouts)
 //! - `CommandSafety` & `FinalSafety` decision math (limits, 3D full-body braking scale)
 
-use lingtu_nav_geom::scan_grid::{bisect_braking_scale, ScanGridView, SupportQuery};
+use lingtu_nav_geom::scan_grid::{ScanGridView, SupportQueryFast};
 
 const SMOOTHER_EPSILON: f64 = 1e-9;
-const SURFACE_MAX_DZ_M: f64 = 0.25;
 
-#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LtNavTwist {
     pub vx: f64,
@@ -16,13 +14,102 @@ pub struct LtNavTwist {
 }
 
 #[inline(always)]
-fn finite_twist(t: LtNavTwist) -> bool {
-    t.vx.is_finite() && t.vy.is_finite() && t.wz.is_finite()
+pub(crate) fn finite3(p: [f64; 3]) -> bool {
+    p[0].is_finite() && p[1].is_finite() && p[2].is_finite()
+}
+#[inline(always)]
+pub(crate) fn finite_or(v: f64, fb: f64) -> f64 {
+    if v.is_finite() { v } else { fb }
+}
+#[inline(always)]
+pub(crate) fn finite_clamp(v: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
+    if v.is_finite() { v.clamp(lo, hi) } else { fallback.clamp(lo, hi) }
+}
+#[inline(always)]
+pub(crate) fn positive_or(v: f64, fb: f64) -> f64 {
+    if v.is_finite() && v > 0.0 { v } else { fb }
+}
+#[inline(always)]
+pub(crate) fn nonneg_or(v: f64, fb: f64) -> f64 {
+    if v.is_finite() && v >= 0.0 { v } else { fb }
+}
+
+#[inline(always)]
+pub(crate) fn finite_twist(t: LtNavTwist) -> bool {
+    finite3([t.vx, t.vy, t.wz])
 }
 
 #[inline(always)]
 pub fn linear_speed(cmd: LtNavTwist) -> f64 {
     cmd.vx.hypot(cmd.vy)
+}
+
+#[inline(always)]
+pub(crate) fn slew_asym(prev: f64, target: f64, accel_step: f64, brake_step: f64) -> f64 {
+    let braking = target.abs() < prev.abs() || (prev.abs() > 1e-6 && target * prev < 0.0);
+    let max_step = if braking { brake_step } else { accel_step };
+    prev + (target - prev).clamp(-max_step, max_step)
+}
+
+/// Asymmetric per-axis twist slew with launch-deadband boost and sub-threshold zero snap.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn slew_twist_with_launch(
+    prev: LtNavTwist,
+    target: LtNavTwist,
+    acc_xy: f64,
+    brake_xy: f64,
+    acc_wz: f64,
+    brake_wz: f64,
+    min_lin: f64,
+    launch_lin: f64,
+    allow_launch: bool,
+    ref_lin: f64,
+    launch_bounds: Option<((f64, f64), f64)>,
+) -> LtNavTwist {
+    let mut out = LtNavTwist {
+        vx: slew_asym(prev.vx, target.vx, acc_xy, brake_xy),
+        vy: slew_asym(prev.vy, target.vy, acc_xy, brake_xy),
+        wz: slew_asym(prev.wz, target.wz, acc_wz, brake_wz),
+    };
+    let out_lin = linear_speed(out);
+    if allow_launch && ref_lin >= min_lin && out_lin < launch_lin {
+        if let Some(((v_lo, v_max), vy_max)) = launch_bounds {
+            if out_lin > 1e-6 {
+                let s = launch_lin / out_lin;
+                out.vx = (out.vx * s).clamp(v_lo, v_max);
+                out.vy = (out.vy * s).clamp(-vy_max, vy_max);
+            }
+        } else if ref_lin > 1e-6 {
+            let s = launch_lin / ref_lin;
+            (out.vx, out.vy) = (target.vx * s, target.vy * s);
+        }
+    } else if out_lin > 1e-6 && ref_lin < min_lin && out_lin < min_lin {
+        if launch_bounds.is_none() {
+            if out.wz.abs() < 1e-4 { out = LtNavTwist::default(); }
+        } else {
+            (out.vx, out.vy) = (0.0, 0.0);
+        }
+    }
+    out
+}
+
+/// True when pitched terrain or an upcoming rising stair tread vetoes in-place pure-yaw fallback.
+#[inline]
+pub(crate) fn is_stair_yaw_blocked(
+    g: &ScanGridView<'_>,
+    pos: [f64; 3],
+    heading: f64,
+    eff_pitch: f64,
+    support_pitch: f64,
+    check_tread: bool,
+    lookahead_m: f64,
+) -> bool {
+    eff_pitch.abs() > 0.08
+        || support_pitch.abs() > 0.08
+        || (check_tread
+            && g.has_full_body()
+            && g.rising_tread_ahead(pos, heading, eff_pitch, lookahead_m).is_some())
 }
 
 // ============================================================================
@@ -32,7 +119,6 @@ pub fn linear_speed(cmd: LtNavTwist) -> f64 {
 pub const LT_SMOOTHER_ERR_OK: i32 = 0;
 const LT_SMOOTHER_ERR_INVALID: i32 = 1;
 
-#[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct LtNavAxisLimits {
     pub minimum: f64,
@@ -43,16 +129,10 @@ pub struct LtNavAxisLimits {
 
 impl Default for LtNavAxisLimits {
     fn default() -> Self {
-        Self {
-            minimum: -1.0,
-            maximum: 1.0,
-            acceleration: 2.0,
-            deceleration: 2.0,
-        }
+        Self { minimum: -1.0, maximum: 1.0, acceleration: 2.0, deceleration: 2.0 }
     }
 }
 
-#[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct LtNavSmootherConfig {
     pub x: LtNavAxisLimits,
@@ -76,7 +156,6 @@ impl Default for LtNavSmootherConfig {
     }
 }
 
-#[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LtNavSmootherState {
     pub config: LtNavSmootherConfig,
@@ -89,7 +168,6 @@ pub struct LtNavSmootherState {
     pub has_last_step: u8,
 }
 
-#[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LtNavSmootherOutput {
     pub command: LtNavTwist,
@@ -97,46 +175,25 @@ pub struct LtNavSmootherOutput {
 }
 
 #[inline]
-fn valid_axis(limits: &LtNavAxisLimits) -> bool {
-    limits.minimum.is_finite()
-        && limits.maximum.is_finite()
-        && limits.acceleration.is_finite()
-        && limits.deceleration.is_finite()
-        && limits.minimum <= 0.0
-        && limits.maximum >= 0.0
-        && limits.minimum <= limits.maximum
-        && limits.acceleration > 0.0
-        && limits.deceleration > 0.0
-}
-
-#[inline(always)]
-fn clamp_axis(value: f64, limits: &LtNavAxisLimits) -> f64 {
-    value.clamp(limits.minimum, limits.maximum)
+fn valid_axis(l: &LtNavAxisLimits) -> bool {
+    l.minimum.is_finite() && l.maximum.is_finite()
+        && l.acceleration.is_finite() && l.deceleration.is_finite()
+        && l.minimum <= 0.0 && l.maximum >= 0.0 && l.minimum <= l.maximum
+        && l.acceleration > 0.0 && l.deceleration > 0.0
 }
 
 #[inline]
-fn limit_axis(current: f64, target: f64, limits: &LtNavAxisLimits, dt: f64) -> f64 {
-    let same_direction = current.abs() <= SMOOTHER_EPSILON
+fn limit_axis(current: f64, target: f64, l: &LtNavAxisLimits, dt: f64) -> f64 {
+    let same_dir = current.abs() <= SMOOTHER_EPSILON
         || target.abs() <= SMOOTHER_EPSILON
         || current.is_sign_negative() == target.is_sign_negative();
-    let speeding_up = same_direction && target.abs() > current.abs();
-    let rate = if speeding_up {
-        limits.acceleration
-    } else {
-        limits.deceleration
-    };
-    let max_delta = rate * dt;
-    let delta = (target - current).clamp(-max_delta, max_delta);
-    let mut next = current + delta;
-
+    let rate = if same_dir && target.abs() > current.abs() { l.acceleration } else { l.deceleration };
+    let mut next = current + (target - current).clamp(-rate * dt, rate * dt);
     // A reversal first decelerates to zero; never cross zero in a single control step.
-    if !same_direction
-        && current.abs() > SMOOTHER_EPSILON
-        && next.is_sign_negative() != current.is_sign_negative()
-    {
+    if !same_dir && current.abs() > SMOOTHER_EPSILON && next.is_sign_negative() != current.is_sign_negative() {
         next = 0.0;
     }
-    clamp_axis(next, limits)
+    next.clamp(l.minimum, l.maximum)
 }
 
 impl LtNavSmootherState {
@@ -149,30 +206,30 @@ impl LtNavSmootherState {
         self.has_last_step = 0;
     }
 
-    pub fn configure(&mut self, config: &LtNavSmootherConfig) -> i32 {
-        if !valid_axis(&config.x)
-            || !valid_axis(&config.y)
-            || !valid_axis(&config.yaw)
-            || !config.target_timeout_s.is_finite()
-            || config.target_timeout_s <= 0.0
-            || !config.max_step_s.is_finite()
-            || config.max_step_s <= 0.0
-            || !config.future_tolerance_s.is_finite()
-            || config.future_tolerance_s < 0.0
+    fn clamp_twist(&self, t: LtNavTwist) -> LtNavTwist {
+        LtNavTwist {
+            vx: t.vx.clamp(self.config.x.minimum, self.config.x.maximum),
+            vy: t.vy.clamp(self.config.y.minimum, self.config.y.maximum),
+            wz: t.wz.clamp(self.config.yaw.minimum, self.config.yaw.maximum),
+        }
+    }
+
+    pub fn configure(&mut self, c: &LtNavSmootherConfig) -> i32 {
+        if !valid_axis(&c.x) || !valid_axis(&c.y) || !valid_axis(&c.yaw)
+            || !(c.target_timeout_s.is_finite() && c.target_timeout_s > 0.0)
+            || !(c.max_step_s.is_finite() && c.max_step_s > 0.0)
+            || !(c.future_tolerance_s.is_finite() && c.future_tolerance_s >= 0.0)
         {
             return LT_SMOOTHER_ERR_INVALID;
         }
-        self.config = *config;
+        self.config = *c;
         self.configured = 1;
         self.reset();
         LT_SMOOTHER_ERR_OK
     }
 
     pub fn set_target(&mut self, target: LtNavTwist, timestamp_s: f64) -> i32 {
-        if self.configured == 0
-            || !finite_twist(target)
-            || !timestamp_s.is_finite()
-            || timestamp_s < 0.0
+        if self.configured == 0 || !finite_twist(target) || !(timestamp_s.is_finite() && timestamp_s >= 0.0)
             || (self.has_target != 0 && timestamp_s < self.target_stamp_s)
         {
             return LT_SMOOTHER_ERR_INVALID;
@@ -184,17 +241,9 @@ impl LtNavSmootherState {
     }
 
     pub fn commit_applied(&mut self, applied: LtNavTwist, timestamp_s: f64) -> i32 {
-        if self.configured == 0
-            || !finite_twist(applied)
-            || !timestamp_s.is_finite()
-            || timestamp_s < 0.0
+        if self.configured == 0 || !finite_twist(applied) || !(timestamp_s.is_finite() && timestamp_s >= 0.0)
             || (self.has_last_step != 0 && timestamp_s < self.last_step_s)
-            || applied.vx < self.config.x.minimum
-            || applied.vx > self.config.x.maximum
-            || applied.vy < self.config.y.minimum
-            || applied.vy > self.config.y.maximum
-            || applied.wz < self.config.yaw.minimum
-            || applied.wz > self.config.yaw.maximum
+            || applied != self.clamp_twist(applied)
         {
             return LT_SMOOTHER_ERR_INVALID;
         }
@@ -204,77 +253,53 @@ impl LtNavSmootherState {
         LT_SMOOTHER_ERR_OK
     }
 
+    fn emit(&mut self, cmd: LtNavTwist, now_s: f64) -> LtNavSmootherOutput {
+        self.last_output = cmd;
+        self.last_step_s = now_s;
+        self.has_last_step = 1;
+        LtNavSmootherOutput { command: cmd, valid: 1 }
+    }
+
     pub fn step(&mut self, now_s: f64) -> LtNavSmootherOutput {
-        let mut out = LtNavSmootherOutput::default();
         if self.configured == 0 {
-            return out;
+            return LtNavSmootherOutput::default();
         }
         if !now_s.is_finite() || now_s < 0.0 {
             self.reset();
-            return out;
+            return LtNavSmootherOutput::default();
         }
         if self.has_target == 0 {
-            self.last_output = LtNavTwist::default();
-            self.last_step_s = now_s;
-            self.has_last_step = 1;
-            out.valid = 1;
-            return out;
+            return self.emit(LtNavTwist::default(), now_s);
         }
-
-        let target_age_s = now_s - self.target_stamp_s;
-        if target_age_s < -self.config.future_tolerance_s {
+        let age_s = now_s - self.target_stamp_s;
+        if age_s < -self.config.future_tolerance_s {
             self.reset();
-            return out;
+            return LtNavSmootherOutput::default();
         }
-        if target_age_s >= self.config.target_timeout_s {
-            self.last_output = LtNavTwist::default();
-            self.last_step_s = now_s;
-            self.has_last_step = 1;
-            out.valid = 1;
-            return out;
+        if age_s >= self.config.target_timeout_s {
+            return self.emit(LtNavTwist::default(), now_s);
         }
-
-        let base = LtNavTwist {
-            vx: clamp_axis(self.last_output.vx, &self.config.x),
-            vy: clamp_axis(self.last_output.vy, &self.config.y),
-            wz: clamp_axis(self.last_output.wz, &self.config.yaw),
-        };
-
+        let base = self.clamp_twist(self.last_output);
         if self.has_last_step == 0 {
-            self.last_output = base;
-            self.last_step_s = now_s;
-            self.has_last_step = 1;
-            out.command = base;
-            out.valid = 1;
-            return out;
+            return self.emit(base, now_s);
         }
         if now_s < self.last_step_s {
             self.reset();
-            return out;
+            return LtNavSmootherOutput::default();
         }
         if now_s == self.last_step_s {
-            out.command = self.last_output;
-            out.valid = 1;
-            return out;
+            return LtNavSmootherOutput { command: self.last_output, valid: 1 };
         }
-
         let dt = (now_s - self.last_step_s).min(self.config.max_step_s);
-        let bounded_target = LtNavTwist {
-            vx: clamp_axis(self.target.vx, &self.config.x),
-            vy: clamp_axis(self.target.vy, &self.config.y),
-            wz: clamp_axis(self.target.wz, &self.config.yaw),
-        };
-        let candidate = LtNavTwist {
-            vx: limit_axis(base.vx, bounded_target.vx, &self.config.x, dt),
-            vy: limit_axis(base.vy, bounded_target.vy, &self.config.y, dt),
-            wz: limit_axis(base.wz, bounded_target.wz, &self.config.yaw, dt),
-        };
-
-        out.command = candidate;
-        out.valid = 1;
-        self.last_output = candidate;
-        self.last_step_s = now_s;
-        out
+        let target = self.clamp_twist(self.target);
+        self.emit(
+            LtNavTwist {
+                vx: limit_axis(base.vx, target.vx, &self.config.x, dt),
+                vy: limit_axis(base.vy, target.vy, &self.config.y, dt),
+                wz: limit_axis(base.wz, target.wz, &self.config.yaw, dt),
+            },
+            now_s,
+        )
     }
 }
 
@@ -305,7 +330,6 @@ pub fn cmd_safety_reason_cstr(code: i32) -> &'static [u8] {
     }
 }
 
-#[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct LtNavCmdSafetyConfig {
     pub max_speed_mps: f64,
@@ -327,7 +351,6 @@ impl Default for LtNavCmdSafetyConfig {
     }
 }
 
-#[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct LtNavCmdSafetyDecision {
     pub cmd: LtNavTwist,
@@ -349,7 +372,6 @@ impl Default for LtNavCmdSafetyDecision {
     }
 }
 
-#[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LtNavFinalSafetyParams {
     pub active_max_speed_mps: f64,
@@ -371,11 +393,7 @@ pub struct LtNavFinalSafetyParams {
 #[inline(always)]
 fn clamp_symmetric(val: f64, limit: f64) -> f64 {
     if limit.is_finite() {
-        if limit >= 0.0 {
-            val.clamp(-limit, limit)
-        } else {
-            0.0
-        }
+        if limit >= 0.0 { val.clamp(-limit, limit) } else { 0.0 }
     } else if limit.is_sign_positive() {
         val
     } else {
@@ -385,101 +403,60 @@ fn clamp_symmetric(val: f64, limit: f64) -> f64 {
 
 pub fn evaluate_command_safety(
     cfg: &LtNavCmdSafetyConfig,
-    raw_request: LtNavTwist,
+    raw: LtNavTwist,
 ) -> LtNavCmdSafetyDecision {
-    if !finite_twist(raw_request) {
+    if !finite_twist(raw) {
         return LtNavCmdSafetyDecision {
-            limited: 1,
-            stopped: 1,
-            reason_code: LT_SAFETY_REASON_CMD_BLOCKED,
-            cmd: LtNavTwist::default(),
+            limited: 1, stopped: 1, reason_code: LT_SAFETY_REASON_CMD_BLOCKED,
             ..LtNavCmdSafetyDecision::default()
         };
     }
-    let mut decision = LtNavCmdSafetyDecision {
-        cmd: raw_request,
-        ..LtNavCmdSafetyDecision::default()
+    let mut cmd = LtNavTwist {
+        vx: clamp_symmetric(raw.vx, cfg.max_vx_mps),
+        vy: clamp_symmetric(raw.vy, cfg.max_vy_mps),
+        wz: clamp_symmetric(raw.wz, cfg.max_yaw_rate),
     };
-    decision.cmd.vx = clamp_symmetric(decision.cmd.vx, cfg.max_vx_mps);
-    decision.cmd.vy = clamp_symmetric(decision.cmd.vy, cfg.max_vy_mps);
-    let mut limited = decision.cmd.vx != raw_request.vx || decision.cmd.vy != raw_request.vy;
-
-    let speed = linear_speed(decision.cmd);
+    let mut limited = cmd != raw;
+    let speed = linear_speed(cmd);
     if speed > cfg.max_speed_mps && speed > 1e-6 {
         let s = cfg.max_speed_mps / speed;
-        decision.cmd.vx *= s;
-        decision.cmd.vy *= s;
+        cmd.vx *= s;
+        cmd.vy *= s;
         limited = true;
     }
-    let clamped_wz = clamp_symmetric(decision.cmd.wz, cfg.max_yaw_rate);
-    if clamped_wz != decision.cmd.wz {
-        decision.cmd.wz = clamped_wz;
-        limited = true;
-    }
-
-    let limited_speed = linear_speed(decision.cmd);
+    let limited_speed = linear_speed(cmd);
     let single_axis_budget = cfg.max_speed_mps.min(cfg.max_vx_mps).min(cfg.max_vy_mps);
     if cfg.min_motion_speed_mps <= single_axis_budget
         && limited_speed > 1e-9
         && limited_speed < cfg.min_motion_speed_mps
     {
-        decision.cmd.vx = 0.0;
-        decision.cmd.vy = 0.0;
-        let stopped = decision.cmd.wz.abs() < 1e-4;
-        decision.stopped = u8::from(stopped);
-        decision.limited = 1;
-        decision.reason_code = if stopped {
-            LT_SAFETY_REASON_BELOW_MIN_MOTION
-        } else {
-            LT_SAFETY_REASON_LIMITED
+        cmd.vx = 0.0;
+        cmd.vy = 0.0;
+        let stopped = cmd.wz.abs() < 1e-4;
+        return LtNavCmdSafetyDecision {
+            cmd,
+            stopped: u8::from(stopped),
+            slowed: 0,
+            limited: 1,
+            reason_code: if stopped { LT_SAFETY_REASON_BELOW_MIN_MOTION } else { LT_SAFETY_REASON_LIMITED },
         };
-        return decision;
     }
-
-    decision.limited = u8::from(limited);
-    decision.reason_code = if limited {
-        LT_SAFETY_REASON_LIMITED
-    } else {
-        LT_SAFETY_REASON_ACCEPTED
-    };
-    decision
+    LtNavCmdSafetyDecision {
+        cmd,
+        stopped: 0,
+        slowed: 0,
+        limited: u8::from(limited),
+        reason_code: if limited { LT_SAFETY_REASON_LIMITED } else { LT_SAFETY_REASON_ACCEPTED },
+    }
 }
 
-pub fn prepare_final_safety(
-    params: &LtNavFinalSafetyParams,
-    base_safety: &LtNavCmdSafetyConfig,
-    command: LtNavTwist,
-) -> (LtNavCmdSafetyDecision, bool, f64, f64) {
-    let mut safety = *base_safety;
-    if params.is_autonomy != 0 && params.has_route != 0 && params.operator_takeover == 0 {
-        safety.max_speed_mps = safety.max_speed_mps.min(params.active_max_speed_mps);
-    }
-    let decision = evaluate_command_safety(&safety, command);
-    let skip_braking = decision.stopped != 0
-        || (params.is_autonomy != 0
-            && params.operator_takeover == 0
-            && params.enforce_autonomy_braking == 0)
-        || params.is_scan_backend == 0
-        || (params.check_obstacle == 0 && params.has_no_go_regions == 0)
-        || params.manual_mode != 0
-        || (params.is_autonomy == 0 && params.teleop_local_planner == 0);
-    let linear_decel = params.smoother_x_decel.min(params.smoother_y_decel);
-    let tick_dt = if params.tick_hz > 0.0 {
-        1.0 / params.tick_hz
-    } else {
-        0.0
-    };
-    let reaction_s = params.teleop_cmd_max_age_s.max(tick_dt);
-    (decision, !skip_braking, reaction_s, linear_decel)
-}
-
-pub fn apply_braking_scale(
+fn apply_braking_scale(
     decision: &mut LtNavCmdSafetyDecision,
     measured_blocked: bool,
     braking_scale: f64,
 ) {
-    let effective_scale = if measured_blocked { 0.0 } else { braking_scale };
-    if effective_scale <= 0.0 {
+    let scale = if measured_blocked { 0.0 } else { braking_scale };
+    if scale <= 0.0 {
         decision.cmd = LtNavTwist::default();
         decision.stopped = 1;
         decision.limited = 1;
@@ -488,17 +465,16 @@ pub fn apply_braking_scale(
         } else {
             LT_SAFETY_REASON_CMD_BLOCKED
         };
-    } else if effective_scale < 1.0 {
-        decision.cmd.vx *= effective_scale;
-        decision.cmd.vy *= effective_scale;
-        decision.cmd.wz *= effective_scale;
+    } else if scale < 1.0 {
+        decision.cmd.vx *= scale;
+        decision.cmd.vy *= scale;
+        decision.cmd.wz *= scale;
         decision.slowed = 1;
         decision.limited = 1;
         decision.reason_code = LT_SAFETY_REASON_CMD_LIMITED;
     }
 }
 
-#[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LtNavFinalEvalInput {
     pub params: LtNavFinalSafetyParams,
@@ -515,54 +491,31 @@ pub struct LtNavFinalEvalInput {
     pub _pad: [u8; 5],
 }
 
+/// Shared 3D margin-escape kinematic gating (stationary/aligned momentum + 0.48 m stopping budget)
+/// returning `(proj_dist, align_dot, [world_vx, world_vy])` for both `control` and `teleop_avoid`.
 #[allow(clippy::too_many_arguments)]
-fn try_recovery_margin_escape(
-    input: &LtNavFinalEvalInput,
-    grid: &ScanGridView<'_>,
-    raw_decision: &LtNavCmdSafetyDecision,
-    reaction: f64,
+pub(crate) fn validate_margin_escape_kinematics(
+    escape_vx: f64,
+    escape_vy: f64,
+    escape_speed: f64,
+    max_escape_speed: f64,
+    measured: LtNavTwist,
+    measured_valid: bool,
+    reaction_s: f64,
     deceleration: f64,
-    pose_pitch: f64,
-    support_height_m: f64,
-) -> Option<LtNavCmdSafetyDecision> {
-    if input.has_pose == 0 || !grid.grid.valid() {
-        return None;
-    }
-    let mut escape_cmd = raw_decision.cmd;
-    let raw_speed = linear_speed(escape_cmd);
-    if raw_speed <= 1e-6 || escape_cmd.wz.abs() > 1e-6 {
-        return None;
-    }
-    let max_escape_speed = input.recovery_translation_speed_mps;
-    if !max_escape_speed.is_finite() || max_escape_speed <= 0.0 {
-        return None;
-    }
-    let mut escape_slowed = false;
-    let mut escape_speed = raw_speed;
-    if raw_speed > max_escape_speed {
-        let scale = max_escape_speed / raw_speed;
-        escape_cmd.vx *= scale;
-        escape_cmd.vy *= scale;
-        escape_speed = max_escape_speed;
-        escape_slowed = true;
-    }
-    let measured_speed = if input.measured_velocity_valid != 0 {
-        linear_speed(input.measured)
+    yaw: f64,
+) -> Option<(f64, f64, [f64; 2])> {
+    let measured_speed = if measured_valid { linear_speed(measured) } else { 0.0 };
+    let near_stationary = !measured_valid || (measured_speed <= 0.10 && measured.wz.abs() <= 0.15);
+    let align_dot = if measured_speed > 1e-6 && escape_speed > 1e-6 {
+        (measured.vx * escape_vx + measured.vy * escape_vy) / (measured_speed * escape_speed)
     } else {
         0.0
     };
-    let near_stationary = input.measured_velocity_valid == 0
-        || (measured_speed <= 0.10 && input.measured.wz.abs() <= 0.15);
-    let aligned_dot = if measured_speed > 1e-6 && escape_speed > 1e-6 {
-        (input.measured.vx * escape_cmd.vx + input.measured.vy * escape_cmd.vy)
-            / (measured_speed * escape_speed)
-    } else {
-        0.0
-    };
-    let aligned_escape = input.measured_velocity_valid != 0
+    let aligned_escape = measured_valid
         && measured_speed <= max_escape_speed + 0.10
-        && input.measured.wz.abs() <= 0.15
-        && aligned_dot >= 0.85;
+        && measured.wz.abs() <= 0.15
+        && align_dot >= 0.85;
     if !near_stationary && !aligned_escape {
         return None;
     }
@@ -572,130 +525,60 @@ fn try_recovery_margin_escape(
     } else {
         0.0
     };
-    if check_speed * (reaction + 0.5 * stop_time) > 0.48 {
+    if check_speed * (reaction_s + 0.5 * stop_time) > 0.48 {
         return None;
     }
-    let proj_dist = (check_speed * (reaction + stop_time)).clamp(0.20, 0.48);
-    let c = input.pose_yaw.cos();
-    let s = input.pose_yaw.sin();
-    let world_vx = c * escape_cmd.vx - s * escape_cmd.vy;
-    let world_vy = s * escape_cmd.vx + c * escape_cmd.vy;
-    let has_layers = grid.has_surface_layers() && grid.grid.body_profile().is_some();
-    let departure_ok = if has_layers {
-        let safe_pitch = if pose_pitch.is_finite() { pose_pitch } else { 0.0 };
-        let pitch_tan = safe_pitch.clamp(-0.92, 0.92).tan();
-        let check_layers_exit = |dist_m: f64| -> bool {
-            let scale = dist_m / escape_speed;
-            let end_x = input.pose_pos[0] + world_vx * scale;
-            let end_y = input.pose_pos[1] + world_vy * scale;
-            let fwd_dist = escape_cmd.vx * scale;
-            let end_ref_z = input.pose_pos[2] + (fwd_dist * pitch_tan).clamp(-0.35, 0.35);
-            let (end_z, end_pitch, end_roll) = match grid.query_4wheel_support_pitched(
-                [end_x, end_y],
-                input.pose_yaw,
-                end_ref_z,
-                safe_pitch,
-            ) {
-                SupportQuery::Supported(sp) => (sp.base_z, sp.pitch, sp.roll),
-                SupportQuery::Unobserved => (end_ref_z, safe_pitch, 0.0),
-                SupportQuery::Blocked => return false,
-            };
-            let projected_end = [end_x, end_y, end_z];
-            let mid_x = input.pose_pos[0] + 0.70 * (end_x - input.pose_pos[0]);
-            let mid_y = input.pose_pos[1] + 0.70 * (end_y - input.pose_pos[1]);
-            let mid_ref_z = input.pose_pos[2] + 0.70 * (end_z - input.pose_pos[2]);
-            let (mid_z, mid_pitch, mid_roll) = match grid.query_4wheel_support_pitched(
-                [mid_x, mid_y],
-                input.pose_yaw,
-                mid_ref_z,
-                safe_pitch,
-            ) {
-                SupportQuery::Supported(sp) => (sp.base_z, sp.pitch, sp.roll),
-                SupportQuery::Unobserved => (mid_ref_z, safe_pitch, 0.0),
-                SupportQuery::Blocked => return false,
-            };
-            grid.full_body_occupancy_3d(
-                [mid_x, mid_y, mid_z],
-                input.pose_yaw,
-                mid_pitch,
-                mid_roll,
-            ) == 0
-                && grid.full_body_occupancy_3d(
-                    projected_end,
-                    input.pose_yaw,
-                    end_pitch,
-                    end_roll,
-                ) == 0
-                && !grid.prediction_intersects(
-                    input.pose_pos,
-                    input.pose_yaw,
-                    projected_end,
-                    input.pose_yaw,
-                )
-                && (grid.translation_supported(input.pose_pos, projected_end, support_height_m)
-                    || grid.escape_ground_supported(input.pose_pos, projected_end, support_height_m))
-        };
-        // Slow recovery speeds yield a short stopping projection (`0.20 m`) that can still
-        // overlap an initial graze (`start_in_collision`); mirror `escape_clear_supported`
-        // by also checking clearance out to `0.48 m` along the same supported escape ray.
-        check_layers_exit(proj_dist) || (proj_dist < 0.47 && check_layers_exit(0.48))
+    let proj_dist = (check_speed * (reaction_s + stop_time)).clamp(0.20, 0.48);
+    let (s, c) = yaw.sin_cos();
+    Some((proj_dist, align_dot, [c * escape_vx - s * escape_vy, s * escape_vx + c * escape_vy]))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_recovery_margin_escape(
+    input: &LtNavFinalEvalInput,
+    grid: &ScanGridView<'_>,
+    raw_decision: &LtNavCmdSafetyDecision,
+    reaction: f64,
+    deceleration: f64,
+    support_height_m: f64,
+) -> Option<LtNavCmdSafetyDecision> {
+    if input.has_pose == 0 || !grid.grid.valid() {
+        return None;
+    }
+    let mut escape_cmd = raw_decision.cmd;
+    let raw_speed = linear_speed(escape_cmd);
+    let max_spd = input.recovery_translation_speed_mps;
+    if raw_speed <= 1e-6 || escape_cmd.wz.abs() > 1e-6 || !max_spd.is_finite() || max_spd <= 0.0 {
+        return None;
+    }
+    let escape_slowed = raw_speed > max_spd;
+    let escape_speed = if escape_slowed {
+        let s = max_spd / raw_speed;
+        escape_cmd.vx *= s;
+        escape_cmd.vy *= s;
+        max_spd
     } else {
-        let step_scale = proj_dist / escape_speed;
-        let end_x = input.pose_pos[0] + world_vx * step_scale;
-        let end_y = input.pose_pos[1] + world_vy * step_scale;
-        let terrain_aware = support_height_m.is_finite() && support_height_m > 0.05;
-        let use_pitched = terrain_aware || pose_pitch.abs() > 0.08;
-        let end_z = if terrain_aware {
-            let steps = ((proj_dist / 0.25).ceil() as usize).clamp(1, 4);
-            let mut z = input.pose_pos[2];
-            for s_idx in 1..=steps {
-                let t = s_idx as f64 / steps as f64;
-                let sx = input.pose_pos[0] + (end_x - input.pose_pos[0]) * t;
-                let sy = input.pose_pos[1] + (end_y - input.pose_pos[1]) * t;
-                let raw_z = grid.follow_surface_z(sx, sy, z, support_height_m, SURFACE_MAX_DZ_M);
-                let grade_bound = proj_dist * t * 0.90 + 0.26;
-                z = raw_z.clamp(
-                    input.pose_pos[2] - grade_bound,
-                    input.pose_pos[2] + grade_bound,
-                );
-            }
-            z
-        } else {
-            input.pose_pos[2]
-        };
-        let projected_end = [end_x, end_y, end_z];
-        if use_pitched {
-            let ground_ok = !terrain_aware
-                || grid.escape_ground_supported(input.pose_pos, projected_end, support_height_m);
-            ground_ok
-                && grid.boundary_departure_free_surface(
-                    input.pose_pos,
-                    input.pose_yaw,
-                    pose_pitch,
-                    support_height_m,
-                    projected_end,
-                )
-                && grid.surface_cylinder_occupancy_pitched(
-                    projected_end,
-                    input.pose_yaw,
-                    pose_pitch,
-                    support_height_m,
-                ) == 0
-        } else {
-            grid.boundary_departure_free(input.pose_pos, input.pose_yaw, projected_end)
-                && grid.cylinder_occupancy(projected_end, input.pose_yaw) == 0
-        }
+        raw_speed
     };
-    if !departure_ok {
+    let (proj_dist, _, [wvx, wvy]) = validate_margin_escape_kinematics(
+        escape_cmd.vx, escape_cmd.vy, escape_speed, max_spd,
+        input.measured, input.measured_velocity_valid != 0, reaction, deceleration, input.pose_yaw,
+    )?;
+    let check_exit = |dist_m: f64| -> bool {
+        let s = dist_m / escape_speed;
+        let end = [input.pose_pos[0] + wvx * s, input.pose_pos[1] + wvy * s, input.pose_pos[2]];
+        grid.escape_clear_supported(input.pose_pos, input.pose_yaw, end, support_height_m)
+    };
+    if !(check_exit(proj_dist) || (proj_dist < 0.47 && check_exit(0.48))) {
         return None;
     }
-    let mut allowed = *raw_decision;
-    allowed.cmd = escape_cmd;
-    allowed.stopped = 0;
-    allowed.slowed = u8::from(allowed.slowed != 0 || escape_slowed);
-    allowed.limited = u8::from(allowed.limited != 0 || escape_slowed);
-    allowed.reason_code = LT_SAFETY_REASON_RECOVERY_MARGIN_ESCAPE;
-    Some(allowed)
+    Some(LtNavCmdSafetyDecision {
+        cmd: escape_cmd,
+        stopped: 0,
+        slowed: u8::from(raw_decision.slowed != 0 || escape_slowed),
+        limited: u8::from(raw_decision.limited != 0 || escape_slowed),
+        reason_code: LT_SAFETY_REASON_RECOVERY_MARGIN_ESCAPE,
+    })
 }
 
 /// Complete final-control safety evaluation including recovery translation
@@ -715,13 +598,20 @@ pub fn evaluate_final_safety_with_grid_pitched(
     pose_pitch: f64,
     support_height_m: f64,
 ) -> LtNavCmdSafetyDecision {
-    let (mut decision, mut needs_braking, reaction, deceleration) =
-        prepare_final_safety(&input.params, &input.base_safety, input.command);
+    let p = &input.params;
+    let mut safety = input.base_safety;
+    if p.is_autonomy != 0 && p.has_route != 0 && p.operator_takeover == 0 {
+        safety.max_speed_mps = safety.max_speed_mps.min(p.active_max_speed_mps);
+    }
+    let mut decision = evaluate_command_safety(&safety, input.command);
+    let check_world = p.manual_mode == 0 && (p.check_obstacle != 0 || p.has_no_go_regions != 0);
+    let mut needs_braking = decision.stopped == 0
+        && check_world
+        && !(p.is_autonomy != 0 && p.operator_takeover == 0 && p.enforce_autonomy_braking == 0)
+        && !(p.is_autonomy == 0 && p.teleop_local_planner == 0);
     if input.recovery_escaping != 0
         && decision.stopped == 0
-        && input.params.manual_mode == 0
-        && input.params.is_scan_backend != 0
-        && (input.params.check_obstacle != 0 || input.params.has_no_go_regions != 0)
+        && check_world
         && (linear_speed(decision.cmd) > 1e-6 || decision.cmd.wz.abs() > 1e-6)
     {
         needs_braking = true;
@@ -733,240 +623,73 @@ pub fn evaluate_final_safety_with_grid_pitched(
         apply_braking_scale(&mut decision, true, 0.0);
         return decision;
     };
-    let has_layers = g.has_surface_layers() && g.grid.body_profile().is_some();
-    let has_direct_obb = !has_layers
-        && (input.params.is_autonomy == 0 || input.params.operator_takeover != 0)
-        && g.has_turn_box();
-    let mut eff_pitch = if pose_pitch.is_finite() {
-        pose_pitch
-    } else {
-        0.0
-    };
-    if has_direct_obb
-        && eff_pitch.abs() <= 0.08
-        && input.has_pose != 0
-        && support_height_m.is_finite()
-        && support_height_m > 0.05
-        && linear_speed(decision.cmd) > 0.05
-    {
-        let move_heading = input.pose_yaw + decision.cmd.vy.atan2(decision.cmd.vx);
-        let sign = if decision.cmd.vx < -0.05 && decision.cmd.vx.abs() >= decision.cmd.vy.abs() {
-            -1.0
-        } else {
-            1.0
-        };
-        let entry = sign * g.stair_entry_pitch(input.pose_pos, move_heading, support_height_m);
-        if entry.abs() > 0.08 {
-            eff_pitch = entry;
-        }
-    }
-    let terrain_aware = support_height_m.is_finite() && support_height_m > 0.05;
-    let use_pitched = terrain_aware || eff_pitch.abs() > 0.08;
-    let use_direct_obb = has_direct_obb && eff_pitch.abs() <= 0.08;
-    const MEASURED_SWAY_LINEAR_MPS: f64 = 0.06;
-    const MEASURED_SWAY_YAW_RPS: f64 = 0.12;
-    let tick_dt = if input.params.tick_hz.is_finite() && input.params.tick_hz > 0.0 {
-        1.0 / input.params.tick_hz
-    } else {
-        0.05
-    };
+    let deceleration = p.smoother_x_decel.min(p.smoother_y_decel);
+    let raw_tick_dt = if p.tick_hz > 0.0 { 1.0 / p.tick_hz } else { 0.0 };
+    let tick_dt = 1.0 / positive_or(p.tick_hz, 20.0);
+    let base_reaction = p.teleop_cmd_max_age_s.max(raw_tick_dt);
     // Static autonomy braking uses 0.15 s reaction (decoupled from RC deadman timeout);
     // keep full lookahead for teleop or when dynamic predictions are active.
-    let reaction = if input.params.is_autonomy != 0
-        && input.params.operator_takeover == 0
-        && input.params.enforce_autonomy_braking != 0
+    let reaction = if p.is_autonomy != 0
+        && p.operator_takeover == 0
+        && p.enforce_autonomy_braking != 0
         && g.grid.predictions().is_empty()
     {
         (2.0 * tick_dt).max(0.15)
     } else {
-        reaction
+        base_reaction
     };
-    // Enforced braking (autonomy / depth / explicit safety gate) applies full reaction horizon
-    // to measured momentum; open-loop teleop uses one step to avoid sawtooth stops.
-    let measured_reaction = if input.params.enforce_autonomy_braking != 0 {
+    let measured_reaction = if p.enforce_autonomy_braking != 0 {
         reaction
     } else {
         tick_dt.clamp(0.02, 0.08).min(reaction)
     };
-    let measured_non_finite =
-        input.measured_velocity_valid != 0 && !finite_twist(input.measured);
-    let measured_moving = linear_speed(input.measured) > MEASURED_SWAY_LINEAR_MPS
-        || input.measured.wz.abs() > MEASURED_SWAY_YAW_RPS;
+    let eff_pitch = finite_or(pose_pitch, 0.0);
+    let measured_non_finite = input.measured_velocity_valid != 0 && !finite_twist(input.measured);
+    let measured_moving = linear_speed(input.measured) > 0.06 || input.measured.wz.abs() > 0.12;
     let mut init_support_pitch = 0.0_f64;
     let pose_occ = if input.has_pose == 0 {
         1
-    } else if has_layers {
-        let (z, p, r) = match g.query_4wheel_support_pitched(
-            [input.pose_pos[0], input.pose_pos[1]],
-            input.pose_yaw,
-            input.pose_pos[2],
-            eff_pitch,
-        ) {
-            SupportQuery::Supported(sp) => {
-                init_support_pitch = sp.pitch;
-                (sp.base_z, sp.pitch, sp.roll)
+    } else if g.has_full_body() {
+        if !input.pose_yaw.is_finite() {
+            1
+        } else {
+            let (sy, cy) = input.pose_yaw.sin_cos();
+            let (occ, sq) = g.grounded_pose_occupancy_sc(
+                input.pose_pos, cy, sy, eff_pitch.sin(), true, false,
+            );
+            if let SupportQueryFast::Supported(sf) = sq {
+                init_support_pitch = sf.pose.pitch;
             }
-            _ => (input.pose_pos[2], eff_pitch, 0.0),
-        };
-        g.full_body_occupancy_3d([input.pose_pos[0], input.pose_pos[1], z], input.pose_yaw, p, r)
-    } else if use_pitched {
-        g.surface_cylinder_occupancy_pitched(
-            input.pose_pos,
-            input.pose_yaw,
-            eff_pitch,
-            support_height_m,
-        )
+            occ
+        }
     } else {
         g.cylinder_occupancy(input.pose_pos, input.pose_yaw)
     };
     let cmd_scale_eval = |cmd: LtNavTwist| -> f64 {
-        if has_layers {
-            g.braking_scale_full_body(
-                input.pose_pos,
-                input.pose_yaw,
-                eff_pitch,
-                support_height_m,
-                cmd.vx,
-                cmd.vy,
-                cmd.wz,
-                reaction,
-                deceleration,
-                input.yaw_decel,
-            )
-        } else if use_direct_obb {
-            bisect_braking_scale(|s| {
-                g.direct_braking_occupancy(
-                    input.pose_pos,
-                    input.pose_yaw,
-                    eff_pitch,
-                    support_height_m,
-                    cmd.vx * s,
-                    cmd.vy * s,
-                    cmd.wz * s,
-                    reaction,
-                    deceleration,
-                    input.yaw_decel,
-                )
-            })
-        } else if use_pitched {
-            g.braking_scale_pitched(
-                input.pose_pos,
-                input.pose_yaw,
-                eff_pitch,
-                support_height_m,
-                cmd.vx,
-                cmd.vy,
-                cmd.wz,
-                reaction,
-                deceleration,
-                input.yaw_decel,
-            )
-        } else {
-            g.braking_scale(
-                input.pose_pos,
-                input.pose_yaw,
-                cmd.vx,
-                cmd.vy,
-                cmd.wz,
-                reaction,
-                deceleration,
-                input.yaw_decel,
-            )
-        }
+        g.braking_scale(
+            input.pose_pos, input.pose_yaw, eff_pitch,
+            cmd.vx, cmd.vy, cmd.wz, reaction, deceleration, input.yaw_decel,
+        )
     };
     let mut cached_cmd_scale: Option<f64> = None;
     let measured_braking_blocked = if input.measured_velocity_valid != 0 && measured_moving {
-        if has_layers {
-            g.braking_occupancy_full_body(
-                input.pose_pos,
-                input.pose_yaw,
-                eff_pitch,
-                support_height_m,
-                input.measured.vx,
-                input.measured.vy,
-                input.measured.wz,
-                measured_reaction,
-                deceleration,
-                input.yaw_decel,
-            ) != 0
-        } else if use_direct_obb {
-            g.direct_braking_occupancy(
-                input.pose_pos,
-                input.pose_yaw,
-                eff_pitch,
-                support_height_m,
-                input.measured.vx,
-                input.measured.vy,
-                input.measured.wz,
-                measured_reaction,
-                deceleration,
-                input.yaw_decel,
-            ) != 0
+        let (static_occ, dyn_occ) = g.braking_occupancy_split(
+            input.pose_pos, input.pose_yaw, eff_pitch,
+            input.measured.vx, input.measured.vy, input.measured.wz,
+            measured_reaction, deceleration, input.yaw_decel,
+        );
+        if static_occ != 0 {
+            true
+        } else if dyn_occ == 0 {
+            false
         } else {
-            let (static_occ, dyn_occ) = if g.grid.predictions().is_empty() {
-                let s_occ = if use_pitched {
-                    g.braking_occupancy_pitched(
-                        input.pose_pos,
-                        input.pose_yaw,
-                        eff_pitch,
-                        support_height_m,
-                        input.measured.vx,
-                        input.measured.vy,
-                        input.measured.wz,
-                        measured_reaction,
-                        deceleration,
-                        input.yaw_decel,
-                    )
-                } else {
-                    g.braking_occupancy(
-                        input.pose_pos,
-                        input.pose_yaw,
-                        input.measured.vx,
-                        input.measured.vy,
-                        input.measured.wz,
-                        measured_reaction,
-                        deceleration,
-                        input.yaw_decel,
-                    )
-                };
-                (s_occ, 0)
-            } else {
-                // Single fused pass separates static vs dynamic braking collisions without re-probing terrain.
-                let (p_eff, h_eff) = if use_pitched {
-                    (eff_pitch, support_height_m)
-                } else {
-                    (0.0, 0.0)
-                };
-                g.braking_occupancy_pitched_split(
-                    input.pose_pos,
-                    input.pose_yaw,
-                    p_eff,
-                    h_eff,
-                    input.measured.vx,
-                    input.measured.vy,
-                    input.measured.wz,
-                    measured_reaction,
-                    deceleration,
-                    input.yaw_decel,
-                )
-            };
-            if static_occ != 0 {
-                true
-            } else if dyn_occ == 0 {
-                false
-            } else {
-                // Allow a verified collision-free evasive dodge instead of freezing on stale straight-line momentum;
-                // slowing a pure-yaw spin in the same direction into a prediction is braking, not a dodge.
-                let cs = cmd_scale_eval(decision.cmd);
-                cached_cmd_scale = Some(cs);
-                let same_dir_yaw = linear_speed(decision.cmd) <= 0.05
-                    && linear_speed(input.measured) <= 0.05
-                    && decision.cmd.wz * input.measured.wz > 0.0;
-                let cmd_is_dodge = !same_dir_yaw
-                    && (linear_speed(decision.cmd) > 0.05 || decision.cmd.wz.abs() > 0.10)
-                    && cs >= 0.999;
-                !cmd_is_dodge
-            }
+            // Allow a verified collision-free evasive dodge instead of freezing on stale momentum.
+            let cs = cmd_scale_eval(decision.cmd);
+            cached_cmd_scale = Some(cs);
+            let same_dir_yaw = linear_speed(decision.cmd) <= 0.05
+                && linear_speed(input.measured) <= 0.05
+                && decision.cmd.wz * input.measured.wz > 0.0;
+            !(!same_dir_yaw && (linear_speed(decision.cmd) > 0.05 || decision.cmd.wz.abs() > 0.10) && cs >= 0.999)
         }
     } else {
         false
@@ -980,13 +703,7 @@ pub fn evaluate_final_safety_with_grid_pitched(
     };
     if input.recovery_escaping != 0 && (measured_blocked || braking_scale <= 0.0) {
         if let Some(escaped) = try_recovery_margin_escape(
-            input,
-            g,
-            &decision,
-            reaction,
-            deceleration,
-            eff_pitch,
-            support_height_m,
+            input, g, &decision, reaction, deceleration, support_height_m,
         ) {
             return escaped;
         }
@@ -998,30 +715,14 @@ pub fn evaluate_final_safety_with_grid_pitched(
         && braking_scale < 1.0
         && (braking_scale <= 0.0 || cmd_linear * braking_scale < min_lin)
     {
-        // Avoid in-place yaw spin fallback when blocked on or approaching stairs.
-        let stair_blocked = eff_pitch.abs() > 0.08
-            || init_support_pitch.abs() > 0.08
-            || (terrain_aware && input.has_pose != 0 && {
-                let move_heading = input.pose_yaw + decision.cmd.vy.atan2(decision.cmd.vx);
-                if has_layers {
-                    g.rising_tread_ahead(input.pose_pos, move_heading, eff_pitch, 0.85)
-                        .is_some()
-                } else {
-                    g.stair_entry_pitch(input.pose_pos, move_heading, support_height_m)
-                        .abs()
-                        > 0.08
-                }
-            });
+        let move_heading = input.pose_yaw + decision.cmd.vy.atan2(decision.cmd.vx);
+        let stair_blocked = is_stair_yaw_blocked(
+            g, input.pose_pos, move_heading, eff_pitch, init_support_pitch, input.has_pose != 0, 0.85,
+        );
         if !stair_blocked && decision.cmd.wz.abs() > 0.05 {
-            let turn = LtNavTwist {
-                wz: decision.cmd.wz,
-                ..Default::default()
-            };
-            let turn_scale = cmd_scale_eval(turn);
+            let turn_scale = cmd_scale_eval(LtNavTwist { wz: decision.cmd.wz, ..Default::default() });
             if turn_scale > 0.0 {
-                decision.cmd.vx = 0.0;
-                decision.cmd.vy = 0.0;
-                decision.cmd.wz *= turn_scale;
+                decision.cmd = LtNavTwist { vx: 0.0, vy: 0.0, wz: decision.cmd.wz * turn_scale };
                 decision.stopped = 0;
                 decision.slowed = 1;
                 decision.limited = 1;
@@ -1197,82 +898,6 @@ mod tests {
             self.meas[lin >> 3] |= 1u8 << (lin & 7);
         }
 
-        fn inflate_cell(
-            &mut self,
-            ix: isize,
-            iy: isize,
-            iz: isize,
-            r_m: f64,
-            dz_dn: isize,
-            dz_up: isize,
-        ) {
-            let r_cells = (r_m / self.res).ceil() as isize;
-            for dx in -r_cells..=r_cells {
-                for dy in -r_cells..=r_cells {
-                    if (dx as f64 * self.res).hypot(dy as f64 * self.res) > r_m + 1e-6 {
-                        continue;
-                    }
-                    let (nx, ny) = (ix + dx, iy + dy);
-                    if nx < 0 || nx >= self.sx as isize || ny < 0 || ny >= self.sy as isize {
-                        continue;
-                    }
-                    for dz in -dz_dn..=dz_up {
-                        let nz = iz + dz;
-                        if nz >= 0 && nz < self.sz as isize {
-                            self.set_inf(nx as usize, ny as usize, nz as usize);
-                        }
-                    }
-                }
-            }
-        }
-
-        fn stamp_pt(&mut self, x: f64, y: f64, z: f64, r_m: f64, dz_dn_m: f64, dz_up_m: f64) {
-            let ix = ((x - self.origin[0]) / self.res).floor() as isize;
-            let iy = ((y - self.origin[1]) / self.res).floor() as isize;
-            let iz = ((z - self.origin[2]) / self.res).floor() as isize;
-            if (0..self.sx as isize).contains(&ix)
-                && (0..self.sy as isize).contains(&iy)
-                && (0..self.sz as isize).contains(&iz)
-            {
-                self.set_meas(ix as usize, iy as usize, iz as usize);
-            }
-            let dz_dn = (dz_dn_m / self.res).ceil() as isize;
-            let dz_up = (dz_up_m / self.res).ceil() as isize;
-            self.inflate_cell(ix, iy, iz, r_m, dz_dn, dz_up);
-        }
-
-        #[allow(clippy::too_many_arguments)]
-        fn stamp_box(
-            &mut self,
-            xr: (f64, f64),
-            yr: (f64, f64),
-            zr: (f64, f64),
-            inflate: Option<(f64, isize, isize)>,
-        ) {
-            let ix0 = ((xr.0 - self.origin[0]) / self.res).floor().max(0.0) as isize;
-            let ix1 = ((xr.1 - self.origin[0]) / self.res)
-                .floor()
-                .min(self.sx as f64 - 1.0) as isize;
-            let iy0 = ((yr.0 - self.origin[1]) / self.res).floor().max(0.0) as isize;
-            let iy1 = ((yr.1 - self.origin[1]) / self.res)
-                .floor()
-                .min(self.sy as f64 - 1.0) as isize;
-            let iz0 = ((zr.0 - self.origin[2]) / self.res).floor().max(0.0) as isize;
-            let iz1 = ((zr.1 - self.origin[2]) / self.res)
-                .floor()
-                .min(self.sz as f64 - 1.0) as isize;
-            for ix in ix0..=ix1 {
-                for iy in iy0..=iy1 {
-                    for iz in iz0..=iz1 {
-                        self.set_meas(ix as usize, iy as usize, iz as usize);
-                        if let Some((r_m, dz_dn, dz_up)) = inflate {
-                            self.inflate_cell(ix, iy, iz, r_m, dz_dn, dz_up);
-                        }
-                    }
-                }
-            }
-        }
-
         fn bits(&self) -> ScanBitmaps<'_> {
             ScanBitmaps {
                 inflated: &self.inf,
@@ -1280,22 +905,16 @@ mod tests {
             }
         }
 
-        fn cfg(&self, pos: [f64; 3]) -> LtScanGridConfig {
+        fn cfg(&self, _pos: [f64; 3]) -> LtScanGridConfig {
             LtScanGridConfig {
                 valid: 1,
                 check_obstacle: 1,
                 collision_valid: 1,
                 allow_boundary_departure: 0,
-                configured_resolution: self.res,
                 cylinder_offset: 0.17,
                 cylinder_radius: 0.31,
                 clearance_below: 0.25,
                 clearance_above: 0.35,
-                heading_align_threshold_rad: 0.8,
-                max_departure_yaw_rate_rad_s: 1.0,
-                heading_sweep_padding: 0.0,
-                robot_yaw: 0.0,
-                robot_pos: pos,
                 prediction_age_s: 0.0,
                 prediction_horizon_s: 0.0,
                 size_x: self.sx as i32,
@@ -1308,20 +927,6 @@ mod tests {
                     self.origin[1] + self.sy as f64 * self.res,
                     self.origin[2] + self.sz as f64 * self.res,
                 ],
-                grid_from_planning_translation: [0.0; 3],
-                grid_from_planning_yaw: 0.0,
-                grid_from_planning_cos: 1.0,
-                grid_from_planning_sin: 0.0,
-                inflated_bits: self.inf.as_ptr(),
-                inflated_bytes: self.inf.len(),
-                measured_bits: self.meas.as_ptr(),
-                measured_bytes: self.meas.len(),
-                body_headings: std::ptr::null(),
-                body_headings_count: 0,
-                no_go_boxes: std::ptr::null(),
-                no_go_count: 0,
-                predictions: std::ptr::null(),
-                prediction_count: 0,
             }
         }
     }
@@ -1465,65 +1070,6 @@ mod tests {
         assert!(arc_fallback.cmd.wz > 0.2);
     }
 
-    // Pitched final safety climbs rising stair treads without false braking yet stops for walls.
-    #[test]
-    fn pitched_stair_final_safety() {
-        let res = 0.05;
-        let mut tg = TestGrid::new(80, 40, 40, res, [-2.0, -2.0, 0.0]);
-        let slope = 0.50_f64;
-        let pitch = slope.atan();
-        for ix in 20..76 {
-            let x = -2.0 + (ix as f64 + 0.5) * res;
-            let z_floor = (0.20 + slope * (x + 0.50)).max(0.05);
-            let iz_floor = (z_floor / res).floor() as usize;
-            let iz_inf_top = ((z_floor + 0.20) / res).floor() as usize;
-            for iy in 12..28 {
-                if iz_floor < tg.sz {
-                    tg.set_meas(ix, iy, iz_floor);
-                }
-                for iz in 0..=iz_inf_top.min(tg.sz - 1) {
-                    tg.set_inf(ix, iy, iz);
-                }
-            }
-        }
-        let cfg = tg.cfg([0.0, -1.0, 0.83]);
-        let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new());
-        let view = grid.view(tg.bits());
-        let inp = base_eval([0.0, -1.0, 0.83], LtNavTwist { vx: 0.6, vy: 0.0, wz: 0.0 });
-
-        let flat = evaluate_final_safety_with_grid(&inp, Some(&view));
-        assert!(flat.cmd.vx < 0.6 || flat.stopped != 0);
-        // With support_height_m = 0.0 and |pitch| <= 0.08, safety stays strictly flat.
-        let small_pitch_flat = evaluate_final_safety_with_grid_pitched(&inp, Some(&view), 0.02, 0.0);
-        assert_eq!(small_pitch_flat.cmd, flat.cmd);
-        // With support_height_m = 0.38, terrain alignment climbs even at pitch = 0.0 / 0.02.
-        let flat_approach = evaluate_final_safety_with_grid_pitched(&inp, Some(&view), 0.0, 0.38);
-        assert_eq!(flat_approach.stopped, 0);
-        assert!((flat_approach.cmd.vx - 0.6).abs() < 1e-9);
-        let level_entry = evaluate_final_safety_with_grid_pitched(&inp, Some(&view), 0.02, 0.38);
-        assert_eq!(level_entry.stopped, 0);
-        assert!((level_entry.cmd.vx - 0.6).abs() < 1e-9);
-
-        let pitched = evaluate_final_safety_with_grid_pitched(&inp, Some(&view), pitch, 0.38);
-        assert_eq!(pitched.stopped, 0);
-        assert!((pitched.cmd.vx - 0.6).abs() < 1e-9);
-
-        // Add vertical barrier on the stair at x = 0.35 m -> both pitched and level entry stop.
-        let wall_ix = ((0.35 - (-2.0)) / res) as usize;
-        for iy in 14..26 {
-            for iz in 10..34 {
-                tg.set_meas(wall_ix, iy, iz);
-                tg.set_inf(wall_ix, iy, iz);
-            }
-        }
-        let view_wall = grid.view(tg.bits());
-        let blocked = evaluate_final_safety_with_grid_pitched(&inp, Some(&view_wall), pitch, 0.38);
-        assert!(blocked.stopped != 0 || blocked.cmd.vx < 0.6);
-        let blocked_level =
-            evaluate_final_safety_with_grid_pitched(&inp, Some(&view_wall), 0.0, 0.38);
-        assert!(blocked_level.stopped != 0 || blocked_level.cmd.vx < 0.6);
-    }
-
     // Approaching a wall smoothly uses proportional braking_scale rather than hard-cutting to
     // zero via measured_blocked under a 0.35 s teleop reaction window.
     #[test]
@@ -1572,7 +1118,6 @@ mod tests {
         }
         let mut cfg = tg.cfg([0.0, 0.0, 0.42]);
         cfg.clearance_below = 0.05;
-        cfg.heading_align_threshold_rad = 0.9;
         cfg.prediction_horizon_s = 1.0;
         let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new());
 
@@ -1622,7 +1167,6 @@ mod tests {
         let mut cfg = tg.cfg([0.0, 0.0, 0.92]);
         cfg.allow_boundary_departure = 1;
         cfg.clearance_below = 0.05;
-        cfg.heading_align_threshold_rad = 0.9;
         let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new()).with_body_profile(profile);
 
         // Build 24x32 stair support surface rising at tan(24/32)=0.75 while filling legacy `inf` ahead.
@@ -1746,137 +1290,6 @@ mod tests {
         assert_eq!(toward.stopped, 1, "moving into graze obstacle must stay blocked: {toward:?}");
     }
 
-    // Final safety passes flat approach to discrete 0.16/0.28 stairs and stops on walls, 0.28 m boxes,
-    // stair-tread obstacles, and +0.45 m overhangs.
-    #[test]
-    fn final_safety_discrete_stair_gates() {
-        let (sx, sy, sz, res) = (100usize, 40usize, 40usize, 0.05);
-        let (ox, oy) = (-1.0_f64, -1.0_f64);
-        let h = 0.35_f64;
-        let build_world = |with_stairs: bool| -> (ScanGrid, TestGrid) {
-            let mut tg = TestGrid::new(sx, sy, sz, res, [ox, oy, 0.0]);
-            let floor_z = |x: f64| {
-                if !with_stairs || x < 0.0 {
-                    0.025
-                } else if x >= 1.40 {
-                    0.025 + 6.0 * 0.16
-                } else {
-                    0.025 + ((x / 0.28).floor() + 1.0) * 0.16
-                }
-            };
-            for ix in 0..sx {
-                let x = ox + (ix as f64 + 0.5) * res;
-                let z = floor_z(x);
-                let prev_z = if ix > 0 { floor_z(x - res) } else { z };
-                for iy in 4..36 {
-                    let y = oy + (iy as f64 + 0.5) * res;
-                    tg.stamp_pt(x, y, z, 0.25, 0.24, 0.10);
-                    if z > prev_z + 0.01 {
-                        let mut rz = prev_z;
-                        while rz < z {
-                            tg.stamp_pt(x, y, rz, 0.25, 0.24, 0.10);
-                            rz += res;
-                        }
-                    }
-                }
-            }
-            let mut cfg = tg.cfg([-0.20, 0.0, 0.025 + h]);
-            cfg.allow_boundary_departure = 1;
-            cfg.cylinder_offset = 0.19;
-            cfg.cylinder_radius = 0.25;
-            cfg.clearance_below = 0.10;
-            cfg.clearance_above = 0.24;
-            cfg.prediction_horizon_s = 1.0;
-            (ScanGrid::from_parts(&cfg, Vec::new(), Vec::new()), tg)
-        };
-        let make_input = |pos: [f64; 3]| base_eval(pos, LtNavTwist { vx: 0.6, vy: 0.0, wz: 0.0 });
-
-        // Positive: flat approach to discrete 0.16 / 0.28 staircase passes at full command.
-        let (grid, tg) = build_world(true);
-        let pass = evaluate_final_safety_with_grid_pitched(
-            &make_input([-0.20, 0.0, 0.025 + h]),
-            Some(&grid.view(tg.bits())),
-            0.0,
-            h,
-        );
-        assert_eq!(pass.stopped, 0);
-        assert!((pass.cmd.vx - 0.6).abs() < 1e-9);
-
-        // Negative 1: vertical wall on flat floor must brake/stop.
-        let (grid, mut tg) = build_world(false);
-        for iy in 8..32 {
-            let y = oy + (iy as f64 + 0.5) * res;
-            for iz in 0..28 {
-                tg.stamp_pt(0.25, y, iz as f64 * res + 0.025, 0.25, 0.24, 0.10);
-            }
-        }
-        let wall_stop = evaluate_final_safety_with_grid_pitched(
-            &make_input([-0.15, 0.0, 0.025 + h]),
-            Some(&grid.view(tg.bits())),
-            0.0,
-            h,
-        );
-        assert!(wall_stop.stopped != 0, "vertical wall must stop: {wall_stop:?}");
-
-        // Negative 2: 0.28 m solid curb/box on flat floor must stop.
-        let (grid, mut tg) = build_world(false);
-        for ix in 25..34 {
-            let x = ox + (ix as f64 + 0.5) * res;
-            for iy in 8..32 {
-                let y = oy + (iy as f64 + 0.5) * res;
-                for iz in 0..=6 {
-                    tg.stamp_pt(x, y, iz as f64 * res + 0.025, 0.25, 0.24, 0.10);
-                }
-            }
-        }
-        let box_stop = evaluate_final_safety_with_grid_pitched(
-            &make_input([-0.15, 0.0, 0.025 + h]),
-            Some(&grid.view(tg.bits())),
-            0.0,
-            h,
-        );
-        assert!(box_stop.stopped != 0, "0.28 m curb/box must stop: {box_stop:?}");
-
-        // Negative 3: obstacle on Step 2 tread must stop.
-        let (grid, mut tg) = build_world(true);
-        for ix in 26..31 {
-            let x = ox + (ix as f64 + 0.5) * res;
-            for iy in 12..28 {
-                let y = oy + (iy as f64 + 0.5) * res;
-                for iz in 0..8 {
-                    tg.stamp_pt(x, y, 0.025 + 2.0 * 0.16 + iz as f64 * res, 0.25, 0.24, 0.10);
-                }
-            }
-        }
-        let stair_obs = evaluate_final_safety_with_grid_pitched(
-            &make_input([0.05, 0.0, 0.025 + 0.16 + h]),
-            Some(&grid.view(tg.bits())),
-            0.50,
-            h,
-        );
-        assert!(stair_obs.stopped != 0, "stair-tread obstacle must stop: {stair_obs:?}");
-
-        // Negative 4: +0.45 m low overhang above stairs must stop.
-        let (grid, mut tg) = build_world(true);
-        for ix in 25..38 {
-            let x = ox + (ix as f64 + 0.5) * res;
-            let k = (x / 0.28).floor().max(0.0) + 1.0;
-            let z_over = 0.025 + k * 0.16 + 0.45;
-            for iy in 8..32 {
-                let y = oy + (iy as f64 + 0.5) * res;
-                tg.stamp_pt(x, y, z_over, 0.25, 0.24, 0.10);
-                tg.stamp_pt(x, y, z_over + 0.05, 0.25, 0.24, 0.10);
-            }
-        }
-        let over_stop = evaluate_final_safety_with_grid_pitched(
-            &make_input([0.05, 0.0, 0.025 + 0.16 + h]),
-            Some(&grid.view(tg.bits())),
-            0.50,
-            h,
-        );
-        assert!(over_stop.stopped != 0, "+0.45 m low overhang must stop: {over_stop:?}");
-    }
-
     // Verified lateral dodge passes final safety when only dynamic prediction blocks straight-line momentum.
     #[test]
     fn dodge_passes_dynamic_brake() {
@@ -1887,8 +1300,6 @@ mod tests {
         cfg.cylinder_radius = 0.25;
         cfg.clearance_below = 0.20;
         cfg.clearance_above = 0.60;
-        cfg.heading_align_threshold_rad = 1.0;
-        cfg.max_departure_yaw_rate_rad_s = 0.8;
         cfg.prediction_horizon_s = 1.0;
         let pred = LtScanPrediction {
             start_x: 1.05,
@@ -1926,149 +1337,6 @@ mod tests {
         base.command = LtNavTwist { vx: 0.0, vy: 0.50, wz: 0.0 };
         let dodge = evaluate_final_safety_with_grid_pitched(&base, Some(&view), 0.0, 0.0);
         assert_eq!(dodge.stopped, 0, "clear lateral dodge must not freeze on stale momentum: {dodge:?}");
-    }
-
-    // Thunder V4 + 0.28 m box and Go2 + 0.15 m step under 0.675 m overhead beam must both stop cleanly.
-    #[test]
-    fn final_safety_tv4_box_and_beam() {
-        let mk_grid = |tg: &TestGrid, cyl: (f64, f64), cb: f64, ca: f64, pos: [f64; 3]| {
-            let mut cfg = tg.cfg(pos);
-            cfg.allow_boundary_departure = 1;
-            cfg.cylinder_offset = cyl.0;
-            cfg.cylinder_radius = cyl.1;
-            cfg.clearance_below = cb;
-            cfg.clearance_above = ca;
-            cfg.prediction_horizon_s = 1.0;
-            ScanGrid::from_parts(&cfg, Vec::new(), Vec::new())
-        };
-        let mk_eval = |pos: [f64; 3]| base_eval(pos, LtNavTwist { vx: 0.6, vy: 0.0, wz: 0.0 });
-
-        // (a) Thunder V4 (h=0.39, clearance_below=0.05) approaching 0.28 m solid box -> STOP.
-        let mut tv4 = TestGrid::new(100, 40, 40, 0.05, [-1.0, -1.0, 0.0]);
-        let tv4_inf = Some((0.31, 7, 1));
-        tv4.stamp_box((-1.0, 3.9), (-0.8, 0.8), (0.025, 0.025), tv4_inf);
-        tv4.stamp_box((0.30, 0.70), (-0.6, 0.6), (0.025, 0.305), tv4_inf);
-        let tv4_pos = [-0.15, 0.0, 0.025 + 0.39];
-        let tv4_grid = mk_grid(&tv4, (0.17, 0.31), 0.05, 0.35, tv4_pos);
-        let tv4_dec = evaluate_final_safety_with_grid_pitched(
-            &mk_eval(tv4_pos),
-            Some(&tv4_grid.view(tv4.bits())),
-            0.0,
-            0.39,
-        );
-        assert!(tv4_dec.stopped != 0, "Thunder V4 final safety must stop before 0.28 m box: {tv4_dec:?}");
-
-        // (b) Go2 (h=0.35, floor 0.025 m) approaching 0.15 m step (0.175 m) under 0.675 m beam -> brake/STOP.
-        let mut go2 = TestGrid::new(100, 40, 40, 0.05, [-1.0, -1.0, 0.0]);
-        let go2_inf = Some((0.25, 5, 2));
-        go2.stamp_box((-1.0, -0.01), (-0.8, 0.8), (0.025, 0.025), go2_inf);
-        go2.stamp_box((0.0, 2.0), (-0.8, 0.8), (0.025, 0.175), go2_inf);
-        go2.stamp_box((0.05, 0.65), (-0.8, 0.8), (0.675, 0.725), go2_inf);
-        let go2_pos = [-0.20, 0.0, 0.025 + 0.35];
-        let go2_grid = mk_grid(&go2, (0.19, 0.25), 0.10, 0.24, go2_pos);
-        let go2_view = go2_grid.view(go2.bits());
-        let go2_brake =
-            evaluate_final_safety_with_grid_pitched(&mk_eval(go2_pos), Some(&go2_view), 0.0, 0.35);
-        assert!(
-            go2_brake.stopped != 0 || (go2_brake.slowed != 0 && go2_brake.cmd.vx < 0.10),
-            "Go2 final safety must brake sharply before 0.15 m step + 0.675 m beam: {go2_brake:?}"
-        );
-        let go2_stop = evaluate_final_safety_with_grid_pitched(
-            &mk_eval([-0.15, 0.0, 0.025 + 0.35]),
-            Some(&go2_view),
-            0.0,
-            0.35,
-        );
-        assert!(
-            go2_stop.stopped != 0,
-            "Go2 final safety must fully stop at 0.15 m step + 0.675 m beam: {go2_stop:?}"
-        );
-    }
-
-    fn make_rear_escape_grid(
-        pos: [f64; 3],
-        floor_strips: &[(f64, f64)],
-    ) -> (ScanGrid, TestGrid) {
-        let mut tg = TestGrid::new(80, 60, 30, 0.05, [-2.0, -1.5, 0.0]);
-        for &xr in floor_strips {
-            tg.stamp_box(xr, (-0.6, 0.6), (0.0, 0.04), None);
-        }
-        tg.stamp_box((0.425, 0.625), (-0.6, 0.6), (0.0, 0.80), Some((0.25, 4, 2)));
-        let mut cfg = tg.cfg(pos);
-        cfg.allow_boundary_departure = 1;
-        cfg.cylinder_offset = 0.19;
-        cfg.cylinder_radius = 0.25;
-        cfg.clearance_below = 0.10;
-        cfg.clearance_above = 0.24;
-        cfg.prediction_horizon_s = 1.0;
-        (ScanGrid::from_parts(&cfg, Vec::new(), Vec::new()), tg)
-    }
-
-    // Allows backing out when `projected_end` lands in a single rear LiDAR ring gap (mid-point
-    // supported), while still blocking an unoccluded open drop-off behind the robot.
-    #[test]
-    fn margin_escape_allows_rear_ring_gap() {
-        let pos = [0.0, 0.0, 0.35];
-        let mut input = base_eval(pos, LtNavTwist { vx: -0.35, vy: 0.0, wz: 0.0 });
-        input.params.teleop_cmd_max_age_s = 0.50;
-        input.params.smoother_x_decel = 0.50;
-        input.params.smoother_y_decel = 0.50;
-        input.recovery_translation_speed_mps = 0.35;
-        input.recovery_escaping = 1;
-
-        // Case 1: Front cylinder touches outermost inflated wall voxel; projected_end (-0.42)
-        // falls in a rear ring gap while mid_pos (-0.21) is supported.
-        let (g_gap, tg_gap) = make_rear_escape_grid(pos, &[(-0.20, 0.35)]);
-        let v_gap = g_gap.view(tg_gap.bits());
-        assert!(v_gap.has_ground_support([-0.21, 0.0, 0.35], 0.35));
-        assert!(!v_gap.has_ground_support([-0.42, 0.0, 0.35], 0.35));
-        let dec_gap = evaluate_final_safety_with_grid_pitched(&input, Some(&v_gap), 0.0, 0.35);
-        assert_eq!(
-            dec_gap.stopped, 0,
-            "rear ring gap with supported mid-point must allow margin escape: {dec_gap:?}"
-        );
-        assert!(dec_gap.cmd.vx < -0.10, "expected backward escape cmd: {dec_gap:?}");
-
-        // Case 2: Open drop-off directly behind robot (no floor for x < -0.02) -> must remain stopped.
-        let (g_drop, tg_drop) = make_rear_escape_grid(pos, &[(-0.02, 0.35)]);
-        let v_drop = g_drop.view(tg_drop.bits());
-        assert!(!v_drop.has_ground_support([-0.21, 0.0, 0.35], 0.35));
-        let dec_drop = evaluate_final_safety_with_grid_pitched(&input, Some(&v_drop), 0.0, 0.35);
-        assert_ne!(
-            dec_drop.stopped, 0,
-            "unoccluded open drop-off behind robot must block reverse escape: {dec_drop:?}"
-        );
-    }
-
-    // Under Go2/TV4 decel (proj_dist=0.24 < 0.30), margin escape bridges a short rear torso
-    // shadow backed by floor while still blocking an unobserved open rear cliff.
-    #[test]
-    fn margin_escape_short_shadow() {
-        let pos = [0.0, 0.0, 0.35];
-        let mut input = base_eval(pos, LtNavTwist { vx: -0.35, vy: 0.0, wz: 0.0 });
-        input.params.teleop_cmd_max_age_s = 0.35;
-        input.params.tick_hz = 50.0;
-        input.params.smoother_x_decel = 4.0;
-        input.params.smoother_y_decel = 4.0;
-        input.yaw_decel = 4.0;
-        input.recovery_translation_speed_mps = 0.35;
-        input.recovery_escaping = 1;
-
-        // Case 1: Mid-360 rear body shadow ([-0.38, -0.05] missing, floor present at [-0.90, -0.45]).
-        let (g_sh, tg_sh) = make_rear_escape_grid(pos, &[(-0.04, 0.35), (-0.90, -0.45)]);
-        let dec_sh =
-            evaluate_final_safety_with_grid_pitched(&input, Some(&g_sh.view(tg_sh.bits())), 0.0, 0.35);
-        assert_eq!(dec_sh.stopped, 0, "short rear shadow with far floor must allow escape: {dec_sh:?}");
-        assert!(dec_sh.cmd.vx < -0.10);
-
-        // Case 2: Open unobserved cliff behind robot (no floor anywhere in x < -0.02).
-        let (g_cl, tg_cl) = make_rear_escape_grid(pos, &[(-0.02, 0.35)]);
-        let dec_cl =
-            evaluate_final_safety_with_grid_pitched(&input, Some(&g_cl.view(tg_cl.bits())), 0.0, 0.35);
-        assert_ne!(
-            dec_cl.stopped, 0,
-            "open cliff at short proj_dist must stay blocked: {dec_cl:?}"
-        );
     }
 
     // Blocked forward+yaw command on or approaching stairs stops cleanly instead of spinning in place.

@@ -473,12 +473,12 @@ def test_native_navigation_has_one_canonical_runtime_location() -> None:
     assert not (ROOT / "src/nav/cpp").exists()
     nav_root = ROOT / "src/kernels/nav"
     assert (nav_root / "nav_core/src/lib.rs").is_file()
-    assert (nav_root / "nav_local/src/local_map.rs").is_file()
+    assert (nav_root / "nav_local/src/local_map/mod.rs").is_file()
     assert (nav_root / "nav_ctrl/src/mppi_3d/mod.rs").is_file()
     assert (nav_root / "nav_ctrl/src/control.rs").is_file()
     assert (nav_root / "nav_ctrl/src/recovery.rs").is_file()
     assert (nav_root / "nav_ctrl/src/nav_fsm.rs").is_file()
-    assert (nav_root / "nav_geom/src/scan_grid.rs").is_file()
+    assert (nav_root / "nav_geom/src/scan_grid/mod.rs").is_file()
     assert (nav_root / "nav_rt/src/bin/navd.rs").is_file()
     assert (nav_root / "mls_core/src/bin/headless.rs").is_file()
 

@@ -196,7 +196,9 @@ def test_driver_service_consumes_the_product_session_without_user_identity() -> 
 
 
 def test_driver_readiness_contract_is_backend_neutral() -> None:
-    navd_bin = _read("src/kernels/nav/nav_rt/src/bin/navd.rs")
+    navd_bin = _read("src/kernels/nav/nav_rt/src/bin/navd.rs") + "\n" + _read(
+        "src/kernels/nav/nav_rt/src/bin/navd/loop_run.rs"
+    )
     navd_lib = _read("src/kernels/nav/nav_rt/src/navd.rs")
     switch = _read("src/lingtu/real/switch.py")
 

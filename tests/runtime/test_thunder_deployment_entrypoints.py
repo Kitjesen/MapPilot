@@ -488,8 +488,8 @@ def test_native_mapd_service_is_packaged_as_a_strict_cpp_boundary() -> None:
 
 def test_thunder_traversability_dds_service_runs_cpp_runtime() -> None:
     text = _read("scripts/deploy/thunder/lt-terrain.service")
-    source = _read("src/kernels/nav/nav_rt/src/bin/lingtu_traversability_dds.rs")
-    cargo = _read("src/kernels/nav/nav_rt/Cargo.toml")
+    source = _read("src/kernels/nav/traversability_rt/src/daemon.rs")
+    cargo = _read("src/kernels/nav/traversability_rt/Cargo.toml")
     topics = _read("src/kernels/transport/zenoh_bus/src/generated/topics.rs")
     idl = _read("src/message/idl/common.idl")
 
@@ -583,15 +583,17 @@ def test_thunder_traversability_dds_service_runs_cpp_runtime() -> None:
     assert "rolling_exp.update(&xyz, sensor_origin, floor_z, stamp_ns)" in source
     assert 'name = "lingtu_traversability_dds"' in cargo
     assert 'path = "src/bin/lingtu_traversability_dds.rs"' in cargo
-    assert "lingtu_nav_core" in cargo
+    assert "lingtu_mls_core" in cargo
+    assert "lingtu_nav_sensors" in cargo
     assert "lingtu_map_core_rs" in cargo
     assert "lingtu_zenoh_bus" in cargo
-    assert "topics::TRAVERSABILITY.wire_key" in source
-    assert "topics::EXPLORATION_GRID.wire_key" in source
-    assert "topics::EXPLORATION_SNAPSHOT.wire_key" in source
-    assert "topics::EXPLORATION_EXECUTION_SNAPSHOT.wire_key" in source
-    assert "topics::MAP_CLEARING.wire_key" in source
-    assert "topics::CLOUD_CLEARING.wire_key" in source
+    assert "$t.wire_key" in source
+    assert "pub_!(topics::TRAVERSABILITY," in source
+    assert "pub_!(topics::EXPLORATION_GRID," in source
+    assert "pub_!(topics::EXPLORATION_SNAPSHOT," in source
+    assert "pub_!(topics::EXPLORATION_EXECUTION_SNAPSHOT," in source
+    assert "sub!(topics::MAP_CLEARING," in source
+    assert "sub!(topics::CLOUD_CLEARING," in source
     assert "use lingtu_zenoh_bus::BusSession;" in source
     assert "dds_qset_reliability" not in source
     assert "RigidTransform::from_odometry(&odom)" in source
@@ -768,7 +770,7 @@ def test_thunder_camera_dds_service_is_optional_and_fails_without_native_publish
 
 def test_thunder_nav_dds_service_enables_bounded_local_planner_diagnostics() -> None:
     text = _read("scripts/deploy/thunder/lt-nav.service")
-    config = _read("src/kernels/nav/nav_rt/src/navd.rs")
+    config = _read("src/kernels/nav/nav_rt/src/navd.rs") + "\n" + _read("src/kernels/nav/nav_rt/src/navd/config.rs")
     navd_scene = _read_dir_rs("src/kernels/nav/nav_rt/src/navd/scene")
     navd_status = _read("src/kernels/nav/nav_rt/src/bin/navd/status.rs")
 
@@ -777,7 +779,7 @@ def test_thunder_nav_dds_service_enables_bounded_local_planner_diagnostics() -> 
     assert "EnvironmentFile=-/run/lingtu/session.env" in text
     assert "LINGTU_NAV_LOCAL_PLANNER_DEBUG_CANDIDATES" not in text
     assert "LINGTU_NAV_LOCAL_MAP_DEBUG_POINTS=" not in text
-    assert 'env_f64("LINGTU_NAV_STATUS_S")' in config
+    assert 'env(f64 "LINGTU_NAV_STATUS_S")' in config
     assert '"--local-map-debug-points"' in config
     assert "worker_scene.sample_debug_obstacle_points(" in navd_scene
     assert "self.scene.debug_obstacle_points()" in navd_status
@@ -895,7 +897,7 @@ def test_real_nav_preflight_and_runner_support_pcd_only_maps_without_octomap(tmp
 def test_thunder_nav_dds_service_diagnoses_missing_endpoint_binary() -> None:
     text = _read("scripts/deploy/thunder/lt-nav.service")
     runner = _read("scripts/deploy/thunder/run_nav_dds.sh")
-    config_source = _read("src/kernels/nav/nav_rt/src/navd.rs")
+    config_source = _read("src/kernels/nav/nav_rt/src/navd.rs") + "\n" + _read("src/kernels/nav/nav_rt/src/navd/config.rs")
     status = _read("src/kernels/nav/nav_rt/src/bin/navd.rs") + "\n" + _read("src/kernels/nav/nav_rt/src/bin/navd/status.rs")
 
     assert "Description=LingTu native navigation DDS endpoint" in text
@@ -947,9 +949,9 @@ def test_thunder_nav_dds_service_diagnoses_missing_endpoint_binary() -> None:
     assert "LINGTU_NAV_VEHICLE_WIDTH_M" in config_source
     assert "LINGTU_NAV_SENSOR_OFFSET_Z_M" in config_source
     assert 'env_opt("LINGTU_DDS_DOMAIN_ID")' in config_source
-    assert 'env_f64("LINGTU_NAV_DDS_TICK_HZ")' in config_source
-    assert 'env_f64("LINGTU_NAV_STATUS_S")' in config_source
-    assert 'parse_bool(&v, "LINGTU_NAV_CHECK_OBSTACLE")' in config_source
+    assert 'env(f64 "LINGTU_NAV_DDS_TICK_HZ")' in config_source
+    assert 'env(f64 "LINGTU_NAV_STATUS_S")' in config_source
+    assert 'env(bool "LINGTU_NAV_CHECK_OBSTACLE")' in config_source
     assert "motion_layer" in config_source
     assert "last_sensor_origin" in status
     assert "dynamic_clusters" in status
@@ -1007,7 +1009,7 @@ def test_nav_endpoint_uses_relative_height_when_cloud_has_no_height_field() -> N
     assert '"endpoint": "navd"' in navd_bin
     assert '"local_path_role": "dds_telemetry_and_preview"' in navd_bin
     assert '"path_follower_role": "embedded_before_cmd_vel_gate"' in navd_bin
-    assert '"command_boundary": command_boundary' in navd_bin
+    assert '"command_boundary": {' in navd_bin
     assert '"final_cmd_vel":' in navd_bin
 
 
@@ -1076,18 +1078,17 @@ def test_retired_localization_units_are_stop_only_field_tombstones() -> None:
 def test_native_nav_endpoint_has_a_release_install_manifest() -> None:
     nav_rt_cargo = _read("src/kernels/nav/nav_rt/Cargo.toml")
     nav_client_cargo = _read("src/kernels/nav/nav_client/Cargo.toml")
+    trav_rt_cargo = _read("src/kernels/nav/traversability_rt/Cargo.toml")
+    explore_rt_cargo = _read("src/kernels/explore/explore_rt/Cargo.toml")
     inspection_cargo = _read("src/kernels/nav/inspection_core/Cargo.toml")
     builder = _read("scripts/build/build_nav_endpoint.sh")
     packager = _read("scripts/deploy/package_native_release.sh")
     service = _read("scripts/deploy/thunder/lt-nav.service")
 
-    for target in (
-        "navd",
-        "lingtu_traversability_dds",
-        "lingtu_explore_dds",
-        "lingtu_nav_control",
-    ):
-        assert f'name = "{target}"' in nav_rt_cargo
+    assert 'name = "navd"' in nav_rt_cargo
+    assert 'name = "lingtu_traversability_dds"' in trav_rt_cargo
+    assert 'name = "lingtu_explore_dds"' in explore_rt_cargo
+    assert 'name = "lingtu_nav_control"' in nav_client_cargo
     assert 'crate-type = ["rlib"]' in nav_rt_cargo
     assert 'crate-type = ["rlib", "cdylib"]' in nav_client_cargo
     assert "cdylib" in inspection_cargo
@@ -1126,8 +1127,16 @@ def test_native_dds_build_scripts_check_service_binaries() -> None:
     assert "LINGTU_NAV_CPP_BUILD_TESTS:-ON" in nav
     assert "LINGTU_NAV_ENDPOINT_RUN_TESTS:-" in nav
     assert "cargo build -p lingtu_nav_rt -p lingtu_nav_client -p lingtu_inspection_core_rs" in nav
-    assert "--bin navd --lib" in nav
+    assert "-p lingtu_traversability_rt -p lingtu_explore_rt -p lingtu_sim_adapters" in nav
+    assert "--bin navd" in nav
+    assert "--bin lingtu_traversability_dds" in nav
+    assert "--bin lingtu_explore_dds" in nav
+    assert "--bin lingtu_nav_control" in nav
+    assert "--bin lingtu_motion_mock_dds" in nav
+    assert "--lib" in nav
+    assert 'ln -f "$BUILD_DIR/navd"' not in nav
     assert "cargo test -p lingtu_nav_client -p lingtu_nav_rt -p lingtu_inspection_core_rs" in nav
+    assert "-p lingtu_traversability_rt -p lingtu_explore_rt -p lingtu_nav_sensors" in nav
     assert "libddsc|libpcl_|libvtk" in nav
     assert not (ROOT / "src/nav/cpp").exists()
     assert not (ROOT / "tests/nav/cpp").exists()
@@ -1136,8 +1145,8 @@ def test_native_dds_build_scripts_check_service_binaries() -> None:
 
 
 def test_motion_mock_dds_closes_cmd_vel_to_odom_loop_without_hardware() -> None:
-    cargo = _read("src/kernels/nav/nav_rt/Cargo.toml")
-    source = _read("src/kernels/nav/nav_rt/src/bin/lingtu_motion_mock_dds.rs")
+    cargo = _read("src/kernels/sim/sim_adapters/Cargo.toml")
+    source = _read("src/kernels/sim/sim_adapters/src/bin/lingtu_motion_mock_dds.rs")
 
     assert 'name = "lingtu_motion_mock_dds"' in cargo
     assert 'path = "src/bin/lingtu_motion_mock_dds.rs"' in cargo
@@ -1155,14 +1164,15 @@ def test_motion_mock_dds_closes_cmd_vel_to_odom_loop_without_hardware() -> None:
 
 
 def test_nav_control_external_path_is_explicit_legacy_smoke_only() -> None:
-    text = _read("src/kernels/nav/nav_rt/src/bin/lingtu_nav_control.rs")
+    text = _read("src/kernels/nav/nav_client/src/bin/lingtu_nav_control.rs")
     client = _read("src/kernels/nav/nav_client/src/client.rs")
 
     assert "clear <map|cloud|all>" in text
     assert "instruction TEXT" in text
-    assert "topics::MAP_CLEARING.wire_key" in client
-    assert "topics::CLOUD_CLEARING.wire_key" in client
-    assert "topics::SEMANTIC_INSTRUCTION.wire_key" in client
+    assert "topics::MAP_CLEARING" in client
+    assert "topics::CLOUD_CLEARING" in client
+    assert "topics::SEMANTIC_INSTRUCTION" in client
+    assert "t.wire_key, t.qos" in client
     assert "use lingtu_zenoh_bus::{BusSession," in client
     assert "dds_qset_reliability" not in text
     assert "dds_qset_reliability" not in client
@@ -1171,7 +1181,7 @@ def test_nav_control_external_path_is_explicit_legacy_smoke_only() -> None:
 
 
 def test_nav_control_exposes_typed_exploration_lifecycle() -> None:
-    text = _read("src/kernels/nav/nav_rt/src/bin/lingtu_nav_control.rs")
+    text = _read("src/kernels/nav/nav_client/src/bin/lingtu_nav_control.rs")
     client = _read("src/kernels/nav/nav_client/src/client.rs")
 
     assert "explore <start|pause|resume|stop> RUN_ID SESSION_ID [REASON]" in text
@@ -1181,17 +1191,20 @@ def test_nav_control_exposes_typed_exploration_lifecycle() -> None:
     assert "enums::ExplorationCommandKind::RESUME" in text
     assert "enums::ExplorationCommandKind::STOP" in text
     assert "client.send_explore_command(req, timeout)" in text
-    assert "topics::EXPLORATION_COMMAND.wire_key" in client
-    assert "topics::EXPLORATION_ACK.wire_key" in client
+    assert "topics::EXPLORATION_COMMAND" in client
+    assert "topics::EXPLORATION_ACK" in client
+    assert "req.wire_key, req.qos, ack.wire_key, ack.qos" in client
     assert "kNavExplorationCommand" not in text
 
 
 def test_typed_navigation_client_uses_application_ack_as_authority() -> None:
     c_api = _read("src/kernels/nav/nav_client/src/nav_client_c_api.rs")
+    demux = _read("src/kernels/nav/nav_client/src/nav_client_c_api/demux.rs")
     client = _read("src/kernels/nav/nav_client/src/client.rs")
 
-    assert "if ack.request_id == req.request_id" in c_api
-    assert "topics::NAV_COMMAND_ACK.wire_key" in c_api
+    assert "rid == req_id" in demux
+    assert "RpcChannel::open(" in c_api
+    assert "topics::NAV_COMMAND_ACK" in c_api
     assert "|a: &msg::NavigationCommandAck| a.request_id.as_str()" in client
     assert "topics::NAV_COMMAND_ACK.wire_key" in client
     assert "dds_wait_for_acks" not in c_api
@@ -1204,7 +1217,7 @@ def test_native_nav_endpoint_uses_shared_dds_qos_catalog() -> None:
 
     assert "use lingtu_zenoh_bus::{BusSession, QosProfile};" in navd_bin
     assert "topics::CMD_VEL.wire_key" in navd_bin
-    assert "topics::CMD_VEL.qos" in navd_bin
+    assert "topics::$t.qos" in navd_bin
     assert "dds_qset_reliability" not in navd_bin
     assert 'name = "navd"' in cargo
     assert "lingtu_zenoh_bus" in cargo
@@ -1216,7 +1229,7 @@ def test_native_nav_endpoint_uses_shared_dds_qos_catalog() -> None:
 def test_native_motion_publishers_use_canonical_body_frame() -> None:
     navd_bin = _read("src/kernels/nav/nav_rt/src/bin/navd.rs")
     navd_goal_flow = _read("src/kernels/nav/nav_rt/src/bin/navd/goal_flow.rs")
-    mock_bin = _read("src/kernels/nav/nav_rt/src/bin/lingtu_motion_mock_dds.rs")
+    mock_bin = _read("src/kernels/sim/sim_adapters/src/bin/lingtu_motion_mock_dds.rs")
 
     assert 'now_header("base_link")' not in navd_bin
     assert 'now_header("base_link")' not in navd_goal_flow
@@ -1280,7 +1293,7 @@ def test_robot_ops_is_a_thin_product_control_adapter() -> None:
 
 
 def test_native_endpoint_uses_and_reports_compiled_product_motion_parameters() -> None:
-    config = _read("src/kernels/nav/nav_rt/src/navd.rs")
+    config = _read("src/kernels/nav/nav_rt/src/navd/config.rs")
     status = _read("src/kernels/nav/nav_rt/src/bin/navd/status.rs")
 
     for key in (

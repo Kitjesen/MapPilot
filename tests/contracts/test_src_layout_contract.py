@@ -73,8 +73,9 @@ def test_src_readme_assigns_every_root_to_one_category_without_wrappers() -> Non
 
 def test_exploration_endpoint_is_owned_by_exploration_domain() -> None:
     nav_rt = ROOT / "src/kernels/nav/nav_rt"
+    explore_rt = ROOT / "src/kernels/explore/explore_rt"
     explore_core = ROOT / "src/kernels/explore/explore_core"
-    cargo_toml = (nav_rt / "Cargo.toml").read_text(encoding="utf-8")
+    cargo_toml = (explore_rt / "Cargo.toml").read_text(encoding="utf-8")
 
     assert not (ROOT / "src/explore").exists()
     assert not (ROOT / "tests/explore").exists()
@@ -86,7 +87,8 @@ def test_exploration_endpoint_is_owned_by_exploration_domain() -> None:
     assert not (ROOT / "src/kernels/nav/nav_core_ffi").exists()
     assert not (ROOT / "src/localization/leg_odometry").exists()
     assert (ROOT / "src/kernels/nav/nav_client/src/nav_client_c_api.rs").is_file()
-    assert (nav_rt / "src/bin/lingtu_explore_dds.rs").is_file()
+    assert not (nav_rt / "src/bin/lingtu_explore_dds.rs").exists()
+    assert (explore_rt / "src/bin/lingtu_explore_dds.rs").is_file()
     assert (explore_core / "Cargo.toml").is_file()
     assert 'name = "lingtu_explore_dds"' in cargo_toml
     assert "lingtu_explore_core_rs" in cargo_toml

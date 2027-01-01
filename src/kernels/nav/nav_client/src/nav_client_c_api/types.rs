@@ -346,37 +346,8 @@ pub struct CMapSceneHealth {
 
 impl Default for CMapSceneHealth {
     fn default() -> Self {
-        Self {
-            received_samples: 0,
-            valid_samples: 0,
-            stale_samples: 0,
-            invalid_samples: 0,
-            capacity_rejections: 0,
-            replaced_samples: 0,
-            consumer_buffer_retries: 0,
-            last_receive_sequence: 0,
-            last_generation: 0,
-            last_sample_timestamp_s: 0.0,
-            pending: 0,
-            last_error: [0; 256],
-            state_received_samples: 0,
-            state_valid_samples: 0,
-            state_stale_samples: 0,
-            state_invalid_samples: 0,
-            state_timestamp_s: 0.0,
-            state_producer_boot_id: [0; 128],
-            state_received: 0,
-            state_running: 0,
-            state_live: 0,
-            state_required_publications_ready: 0,
-            state_current_generation_published: 0,
-            state_capacity_limited: 0,
-            state_reset_epoch: 0,
-            state_observation_sequence: 0,
-            state_generation: 0,
-            state_scene_published_generation: 0,
-            state_error: [0; 256],
-        }
+        // SAFETY: all fields are primitive integers, f64, or byte arrays.
+        unsafe { std::mem::zeroed() }
     }
 }
 

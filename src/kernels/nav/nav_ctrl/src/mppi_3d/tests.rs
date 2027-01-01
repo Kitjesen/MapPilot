@@ -2,7 +2,7 @@ use super::*;
 use lingtu_nav_local::esdf_3d::LocalEsdf3dConfig;
 use lingtu_nav_local::local_map::{LocalMapConfig, LocalObstacleMap};
 use lingtu_nav_geom::scan_grid::{
-    LtScanGridConfig, LtScanNoGoBox, LtScanPrediction, ScanBitmaps, ScanGrid,
+    BodyProfile3d, LtScanGridConfig, LtScanNoGoBox, LtScanPrediction, ScanBitmaps, ScanGrid,
 };
 
 struct SceneSpec {
@@ -41,8 +41,8 @@ impl Default for SceneSpec {
 fn build_scan_cfg(
     spec: &SceneSpec,
     meta: &lingtu_nav_local::local_map::LocalMapMeta,
-    robot_pos: [f64; 3],
-    robot_yaw: f64,
+    _robot_pos: [f64; 3],
+    _robot_yaw: f64,
     pred_horizon: f64,
 ) -> LtScanGridConfig {
     LtScanGridConfig {
@@ -50,16 +50,10 @@ fn build_scan_cfg(
         check_obstacle: 1,
         collision_valid: 1,
         allow_boundary_departure: 1,
-        configured_resolution: meta.resolution_m,
         cylinder_offset: spec.cyl_off,
         cylinder_radius: spec.cyl_rad,
         clearance_below: spec.clr_below,
         clearance_above: spec.clr_above,
-        heading_align_threshold_rad: 0.9,
-        max_departure_yaw_rate_rad_s: 1.2,
-        heading_sweep_padding: 0.0,
-        robot_yaw,
-        robot_pos,
         prediction_age_s: 0.0,
         prediction_horizon_s: pred_horizon,
         size_x: meta.size_x as i32,
@@ -68,20 +62,6 @@ fn build_scan_cfg(
         resolution: meta.resolution_m,
         aabb_min: meta.min_xyz,
         aabb_max: meta.max_xyz,
-        grid_from_planning_translation: [0.0; 3],
-        grid_from_planning_yaw: 0.0,
-        grid_from_planning_cos: 1.0,
-        grid_from_planning_sin: 0.0,
-        inflated_bits: std::ptr::null(),
-        inflated_bytes: 0,
-        measured_bits: std::ptr::null(),
-        measured_bytes: 0,
-        body_headings: std::ptr::null(),
-        body_headings_count: 0,
-        no_go_boxes: std::ptr::null(),
-        no_go_count: 0,
-        predictions: std::ptr::null(),
-        prediction_count: 0,
     }
 }
 
@@ -162,6 +142,8 @@ fn make_rollout_ctx<'a>(
         start_pitch_sin: 0.0,
         start_roll_abs: 0.0,
         start_supported: false,
+        enforce_unobs_cliff: view.has_surface_layers()
+            && view.grid.body_profile().is_some_and(|bp| view.has_ground_or_void(start_pos[2], bp.support_height_m)),
         z_ref_offset: 0.0,
         step_z_bias: 0.0,
         target_s,
@@ -192,6 +174,7 @@ fn make_rollout_ctx<'a>(
         flat_plane: None,
         flat_z_slice: None,
         flat_occ_z: None,
+        has_full_body: view.has_full_body(),
         lat_slip_vy: 0.0,
         vy_gain: act.vy_gain,
         lag_alpha: act.lag_alpha(HORIZON_DT_S),
@@ -324,7 +307,7 @@ fn narrow_box_keeps_cylinders() {
     let mut vel = LtNavTwist::default();
     let dt = 0.02;
     for tick in 1..=160 {
-        grid.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+        grid.update_dynamic_state(true, 0.0, 0.0, &[]);
         let v = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
         esdf.update_if_needed(&v, pos, 1, 0);
         let t = tick as f64 * dt;
@@ -374,7 +357,7 @@ fn narrow_l_corridor_reaches_smoothly() {
     let dt = 0.02;
 
     for tick in 1..=600 {
-        grid.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+        grid.update_dynamic_state(true, 0.0, 0.0, &[]);
         let view = grid.view(ScanBitmaps {
             inflated: &inf,
             measured: &meas,
@@ -448,7 +431,7 @@ fn sudden_centered_pillar_dodged_without_replan() {
     let dt = 0.02;
 
     for tick in 1..=500 {
-        grid.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+        grid.update_dynamic_state(true, 0.0, 0.0, &[]);
         let view = grid.view(ScanBitmaps {
             inflated: &inf,
             measured: &meas,
@@ -509,7 +492,7 @@ fn dynamic_pedestrian_crossing_avoided() {
         let ped_x = 1.4;
         let ped_y = -1.2 + 0.75 * t;
         let pred = make_pred(ped_x, ped_y, ped_x, ped_y + 0.75 * 1.5, 0.25 + 0.31);
-        grid.update_dynamic_state(pos, yaw, true, 0.0, 1.5, &[pred]);
+        grid.update_dynamic_state(true, 0.0, 1.5, &[pred]);
         let view = grid.view(ScanBitmaps {
             inflated: &inf,
             measured: &meas,
@@ -620,7 +603,7 @@ fn overhang_avoided_and_high_lintel_passed() {
     let dt = 0.02;
 
     for tick in 1..=500 {
-        grid.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+        grid.update_dynamic_state(true, 0.0, 0.0, &[]);
         let view = grid.view(ScanBitmaps {
             inflated: &inf,
             measured: &meas,
@@ -679,7 +662,7 @@ fn margin_departure_glides_out() {
     let dt = 0.02;
 
     for tick in 1..=250 {
-        grid.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+        grid.update_dynamic_state(true, 0.0, 0.0, &[]);
         let view = grid.view(ScanBitmaps {
             inflated: &inf,
             measured: &meas,
@@ -747,7 +730,7 @@ fn headon_pedestrian_passes() {
         let py = 0.05;
         min_sep = min_sep.min((pos[0] - px).hypot(pos[1] - py));
         let pred = make_pred(px, py, px - 0.85 * 1.5, py, 0.22 + 0.31);
-        grid.update_dynamic_state(pos, yaw, true, 0.0, 1.5, &[pred]);
+        grid.update_dynamic_state(true, 0.0, 1.5, &[pred]);
         let view = grid.view(ScanBitmaps {
             inflated: &inf,
             measured: &meas,
@@ -794,7 +777,7 @@ fn utrap_escalates_blocked() {
 
     for tick in 1..=450 {
         let t = tick as f64 * dt;
-        grid.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+        grid.update_dynamic_state(true, 0.0, 0.0, &[]);
         let view = grid.view(ScanBitmaps {
             inflated: &inf,
             measured: &meas,
@@ -910,7 +893,7 @@ fn upstairs_obstacle_avoidance() {
 
     for tick in 1..=500 {
         let t = tick as f64 * dt;
-        grid.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+        grid.update_dynamic_state(true, 0.0, 0.0, &[]);
         let view = grid.view(ScanBitmaps {
             inflated: &inf,
             measured: &meas,
@@ -972,7 +955,7 @@ fn downstairs_obstacle_avoidance() {
 
     for tick in 1..=500 {
         let t = tick as f64 * dt;
-        grid.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+        grid.update_dynamic_state(true, 0.0, 0.0, &[]);
         let view = grid.view(ScanBitmaps {
             inflated: &inf,
             measured: &meas,
@@ -1124,7 +1107,7 @@ fn slam_jump_recovers_cleanly() {
             pos[0] += 0.90;
             pos[1] -= 0.15;
         }
-        grid.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+        grid.update_dynamic_state(true, 0.0, 0.0, &[]);
         let view = grid.view(ScanBitmaps {
             inflated: &inf,
             measured: &meas,
@@ -1213,7 +1196,7 @@ fn run_dynamic_case(
             let evy = p.vy + u1 * vel_noise;
             preds.push(make_pred(sx, sy, sx + evx * 1.5, sy + evy * 1.5, 0.22 + 0.31));
         }
-        grid.update_dynamic_state(pos, yaw, true, pred_age_s, 1.5, &preds);
+        grid.update_dynamic_state(true, pred_age_s, 1.5, &preds);
         let view = grid.view(ScanBitmaps {
             inflated: &inf,
             measured: &meas,
@@ -1391,7 +1374,7 @@ fn narrow_bottleneck_reverse_yield_and_rear_wall_stop() {
         } else {
             Vec::new()
         };
-        grid.update_dynamic_state(pos, yaw, true, 0.06, 1.5, &preds);
+        grid.update_dynamic_state(true, 0.06, 1.5, &preds);
         let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
         let (z_lo, z_hi) = Mppi3dController::local_z_bounds(pos, &ref_path, 0.17);
         esdf.update_if_needed_for_z_range(&view, pos, z_lo, z_hi, 1, 0);
@@ -1682,7 +1665,7 @@ fn wide_overhang_detour_and_lintel_pass() {
 
     for tick in 1..=600 {
         let t = tick as f64 * dt;
-        grid.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+        grid.update_dynamic_state(true, 0.0, 0.0, &[]);
         let view = grid.view(ScanBitmaps {
             inflated: &inf,
             measured: &meas,
@@ -1747,7 +1730,7 @@ fn utrap_creeping_stall_escalates_blocked() {
 
     for tick in 1..=350 {
         let t = tick as f64 * dt;
-        grid.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+        grid.update_dynamic_state(true, 0.0, 0.0, &[]);
         let view = grid.view(ScanBitmaps {
             inflated: &inf,
             measured: &meas,
@@ -1837,7 +1820,7 @@ fn lateral_offset_docking_reaches_goal() {
 
     for tick in 1..=250 {
         let t = tick as f64 * dt;
-        grid.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+        grid.update_dynamic_state(true, 0.0, 0.0, &[]);
         let view = grid.view(ScanBitmaps {
             inflated: &inf,
             measured: &meas,
@@ -2010,8 +1993,18 @@ fn terminal_yaw_flips_around_wall() {
     let mut cfg = Mppi3dConfig::default();
     cfg.acceptance_radius_m = 0.30;
 
-    // Symmetric 3D turn box (0.54 m half-length x 0.10 m half-width); `with_obb_box` was removed
-    // as dead API, so verify the CW flip across the open quadrant and bilateral fail-fast.
+    // Symmetric 3D full-body profile (0.54 m half-length x 0.10 m half-width) with surface layers:
+    // verify the CW flip across the open quadrant and bilateral fail-fast.
+    let profile = BodyProfile3d {
+        support_height_m: 0.35,
+        upper_half_length_m: 0.54,
+        upper_half_width_m: 0.10,
+        upper_clearance_below_m: 0.20,
+        upper_clearance_above_m: 0.35,
+        lower_half_length_m: 0.54,
+        lower_half_width_m: 0.10,
+        ..BodyProfile3d::default()
+    };
     let build_body_scene = |pts: &[f32]| {
         let mut spec = SceneSpec::default();
         spec.lm.inflation_radius_m = 0.14;
@@ -2019,22 +2012,27 @@ fn terminal_yaw_flips_around_wall() {
         spec.cyl_rad = 0.14;
         let (grid, inf, meas, _) =
             build_scene_spec(&spec, pts, pos, pos, 0.0, Vec::new(), Vec::new(), 0.0);
-        let grid = grid.with_turn_box(Some([0.54, 0.10]));
+        let grid = grid.with_body_profile(profile);
+        let zero = vec![0u8; meas.len()];
         let mut esdf = LocalEsdf3d::default();
-        let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
+        let view = grid
+            .view(ScanBitmaps { inflated: &inf, measured: &meas })
+            .with_surface_layers(&zero, &meas, &zero);
         esdf.rebuild(&view, pos, 1, 0);
-        (grid, inf, meas, esdf)
+        (grid, inf, meas, zero, esdf)
     };
 
     // Pillar on front-left at (0.38, 0.22): yaw=0 is clear, CCW +0.25 clips the front corner,
     // while rotating CW swings away into the open quadrant.
     let mut pts = Vec::new();
     push_wall(&mut pts, 0.36, 0.22, 0.44, 0.22);
-    let (grid, inf, meas, esdf) = build_body_scene(&pts);
-    let view = grid.view(ScanBitmaps {
-        inflated: &inf,
-        measured: &meas,
-    });
+    let (grid, inf, meas, zero, esdf) = build_body_scene(&pts);
+    let view = grid
+        .view(ScanBitmaps {
+            inflated: &inf,
+            measured: &meas,
+        })
+        .with_surface_layers(&zero, &meas, &zero);
     assert!(view.turn_clear(pos, 0.0, 0.0), "start pose must be clear");
     assert!(
         !view.turn_clear(pos, 0.0, 0.25),
@@ -2080,11 +2078,13 @@ fn terminal_yaw_flips_around_wall() {
 
     // Bilateral pillars blocking both CCW and CW sweeps must fail fast to RotateRecovery.
     push_wall(&mut pts, 0.36, -0.22, 0.44, -0.22);
-    let (sgrid, sinf, smeas, sesdf) = build_body_scene(&pts);
-    let sview = sgrid.view(ScanBitmaps {
-        inflated: &sinf,
-        measured: &smeas,
-    });
+    let (sgrid, sinf, smeas, szero, sesdf) = build_body_scene(&pts);
+    let sview = sgrid
+        .view(ScanBitmaps {
+            inflated: &sinf,
+            measured: &smeas,
+        })
+        .with_surface_layers(&szero, &smeas, &szero);
     let mut sctrl = Mppi3dController::new();
     let out = sctrl.step(
         pos,
@@ -2203,7 +2203,7 @@ fn rear_pedestrian_does_not_block_barricade_stall() {
         let ped_x = pos[0] - 3.5;
         let ped_y = 1.55 + 0.35 * (t * 1.4).sin();
         let rear_pred = make_pred(ped_x, ped_y, ped_x - 0.5, ped_y + 0.4 * (t * 1.4).cos(), 0.53);
-        grid.update_dynamic_state(pos, yaw, true, 0.0, 1.5, &[rear_pred]);
+        grid.update_dynamic_state(true, 0.0, 1.5, &[rear_pred]);
         let view = grid.view(ScanBitmaps {
             inflated: &inf,
             measured: &meas,
@@ -2321,7 +2321,7 @@ fn flat_landing_before_stairs_turns_without_flicker() {
 
     for tick in 1..=350 {
         let t = tick as f64 * dt;
-        grid.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+        grid.update_dynamic_state(true, 0.0, 0.0, &[]);
         let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
         esdf.update_if_needed(&view, pos, 1, 0);
         match ctrl.step(pos, yaw, vel, &down_ref, goal, None, false, t, &cfg, &view, &esdf) {
@@ -2405,7 +2405,7 @@ fn wide_aisle_corner_passes_without_false_reverse() {
         } else {
             Vec::new()
         };
-        grid.update_dynamic_state(pos, yaw, true, 0.04, 1.5, &preds);
+        grid.update_dynamic_state(true, 0.04, 1.5, &preds);
         let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
         esdf.update_if_needed(&view, pos, 1, 0);
         match ctrl.step(pos, yaw, vel, &ref_path, goal, Some(0.0), false, t, &cfg, &view, &esdf) {
@@ -2465,7 +2465,7 @@ fn wide_aisle_corner_passes_without_false_reverse() {
         } else {
             Vec::new()
         };
-        g2.update_dynamic_state(pos2, yaw2, true, 0.04, 1.5, &preds);
+        g2.update_dynamic_state(true, 0.04, 1.5, &preds);
         let v2 = g2.view(ScanBitmaps { inflated: &i2, measured: &m2 });
         e2.update_if_needed(&v2, pos2, 1, 0);
         match ctrl2.step(pos2, yaw2, vel2, &ref2, goal2, Some(0.0), false, t, &cfg, &v2, &e2) {
@@ -2604,7 +2604,7 @@ fn corridor_165cm_headon_yields_no_charge() {
         let px = 2.60 - 0.60 * t;
         let py = 0.0;
         let pred = make_pred(px, py, px - 0.60 * 1.5, py, 0.22 + 0.31);
-        grid.update_dynamic_state(pos, yaw, true, 0.04, 1.5, &[pred]);
+        grid.update_dynamic_state(true, 0.04, 1.5, &[pred]);
         let view = grid.view(ScanBitmaps {
             inflated: &inf,
             measured: &meas,
@@ -2694,7 +2694,7 @@ fn stair_descending_ped_retreats_axially_to_landing() {
             min_z: -0.2,
             max_z: 2.6,
         };
-        grid.update_dynamic_state(pos, yaw, true, 0.0, 1.5, &[pred]);
+        grid.update_dynamic_state(true, 0.0, 1.5, &[pred]);
         let view = grid.view(ScanBitmaps {
             inflated: &inf,
             measured: &meas,
@@ -2793,7 +2793,6 @@ fn backout_at_wall_end() {
             goal,
         ];
         let (grid, inf, meas, esdf) = build_scene(&pts, pos, yaw, Vec::new(), 0.0);
-        let grid = grid.with_turn_box(cfg.rect_half_extents);
         let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
         let mut ctrl = Mppi3dController::new();
         let mut step = |t| {
@@ -2868,7 +2867,7 @@ fn static_tight_bay_backs_out_cleanly() {
 
     for tick in 1..=550 {
         let t = tick as f64 * dt;
-        grid.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+        grid.update_dynamic_state(true, 0.0, 0.0, &[]);
         let view = grid.view(ScanBitmaps {
             inflated: &inf,
             measured: &meas,
@@ -3162,7 +3161,7 @@ fn dynamic_evasion_parity_50hz_and_100hz() {
                 min_z: 0.0,
                 max_z: 1.7,
             };
-            grid.update_dynamic_state(pos, yaw, true, 0.0, 1.0, &[pred]);
+            grid.update_dynamic_state(true, 0.0, 1.0, &[pred]);
             let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
             esdf.update_if_needed(&view, pos, 1, 0);
             match ctrl.step(pos, yaw, vel, &ref_path, goal, None, false, t, &cfg, &view, &esdf) {
@@ -3337,7 +3336,7 @@ fn narrow_doorway_margin_escape_passes() {
 
     for tick in 1..=260 {
         let t = tick as f64 * dt;
-        grid.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+        grid.update_dynamic_state(true, 0.0, 0.0, &[]);
         let view = grid.view(ScanBitmaps {
             inflated: &inf,
             measured: &meas,
@@ -3351,7 +3350,7 @@ fn narrow_doorway_margin_escape_passes() {
                     saw_margin_escape = true;
                 }
                 advance_pose(&mut pos, &mut yaw, &mut vel, twist, dt, 0.12, 0.45);
-                let occ = view.inflated_occupancy(pos, yaw);
+                let occ = view.cylinder_occupancy(pos, yaw);
                 if occ == 0 {
                     cleared_margin = true;
                 } else if cleared_margin {
@@ -3497,7 +3496,7 @@ fn near_z_anchor_blocks_ledge_jump() {
 
     for tick in 1..=500 {
         let t = tick as f64 * dt;
-        grid.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+        grid.update_dynamic_state(true, 0.0, 0.0, &[]);
         let view = grid.view(ScanBitmaps {
             inflated: &inf,
             measured: &meas,
@@ -3604,7 +3603,7 @@ fn fast_headon_no_oscillation() {
             min_z: -0.5,
             max_z: 1.8,
         };
-        grid.update_dynamic_state(pos, yaw, true, 0.05, 1.0, &[pred]);
+        grid.update_dynamic_state(true, 0.05, 1.0, &[pred]);
         let view = grid.view(ScanBitmaps {
             inflated: &inf,
             measured: &meas,
@@ -3778,16 +3777,10 @@ fn tight_headon_240cm_clean_pass() {
             check_obstacle: 1,
             collision_valid: 1,
             allow_boundary_departure: 1,
-            configured_resolution: meta.resolution_m,
             cylinder_offset: 0.25,
             cylinder_radius: 0.40,
             clearance_below: 0.25,
             clearance_above: 0.35,
-            heading_align_threshold_rad: 1.0,
-            max_departure_yaw_rate_rad_s: 0.8,
-            heading_sweep_padding: 0.0,
-            robot_yaw: yaw,
-            robot_pos: pos,
             prediction_age_s: pred_age,
             prediction_horizon_s: 1.0,
             size_x: meta.size_x as i32,
@@ -3796,20 +3789,6 @@ fn tight_headon_240cm_clean_pass() {
             resolution: meta.resolution_m,
             aabb_min: meta.min_xyz,
             aabb_max: meta.max_xyz,
-            grid_from_planning_translation: [0.0; 3],
-            grid_from_planning_yaw: 0.0,
-            grid_from_planning_cos: 1.0,
-            grid_from_planning_sin: 0.0,
-            inflated_bits: std::ptr::null(),
-            inflated_bytes: 0,
-            measured_bits: std::ptr::null(),
-            measured_bytes: 0,
-            body_headings: std::ptr::null(),
-            body_headings_count: 0,
-            no_go_boxes: std::ptr::null(),
-            no_go_count: 0,
-            predictions: std::ptr::null(),
-            prediction_count: 0,
         };
         let grid = ScanGrid::from_parts(&gcfg, Vec::new(), preds);
         let view = grid.view(ScanBitmaps {
@@ -3907,16 +3886,10 @@ fn relaxed_dyn_keeps_retreat_velocity() {
         check_obstacle: 1,
         collision_valid: 1,
         allow_boundary_departure: 1,
-        configured_resolution: meta.resolution_m,
         cylinder_offset: 0.25,
         cylinder_radius: 0.40,
         clearance_below: 0.25,
         clearance_above: 0.35,
-        heading_align_threshold_rad: 1.0,
-        max_departure_yaw_rate_rad_s: 0.8,
-        heading_sweep_padding: 0.0,
-        robot_yaw: yaw,
-        robot_pos: pos,
         prediction_age_s: 0.15,
         prediction_horizon_s: 1.0,
         size_x: meta.size_x as i32,
@@ -3925,20 +3898,6 @@ fn relaxed_dyn_keeps_retreat_velocity() {
         resolution: meta.resolution_m,
         aabb_min: meta.min_xyz,
         aabb_max: meta.max_xyz,
-        grid_from_planning_translation: [0.0; 3],
-        grid_from_planning_yaw: 0.0,
-        grid_from_planning_cos: 1.0,
-        grid_from_planning_sin: 0.0,
-        inflated_bits: std::ptr::null(),
-        inflated_bytes: 0,
-        measured_bits: std::ptr::null(),
-        measured_bytes: 0,
-        body_headings: std::ptr::null(),
-        body_headings_count: 0,
-        no_go_boxes: std::ptr::null(),
-        no_go_count: 0,
-        predictions: std::ptr::null(),
-        prediction_count: 0,
     };
     let grid = ScanGrid::from_parts(&gcfg, Vec::new(), preds);
     let view = grid.view(ScanBitmaps {
@@ -4027,16 +3986,10 @@ fn backout_exit_turns_shortest_way() {
         check_obstacle: 1,
         collision_valid: 1,
         allow_boundary_departure: 1,
-        configured_resolution: meta.resolution_m,
         cylinder_offset: 0.25,
         cylinder_radius: 0.40,
         clearance_below: 0.25,
         clearance_above: 0.35,
-        heading_align_threshold_rad: 0.9,
-        max_departure_yaw_rate_rad_s: 0.8,
-        heading_sweep_padding: 0.0,
-        robot_yaw: yaw,
-        robot_pos: pos,
         prediction_age_s: 0.0,
         prediction_horizon_s: 1.0,
         size_x: meta.size_x as i32,
@@ -4045,20 +3998,6 @@ fn backout_exit_turns_shortest_way() {
         resolution: meta.resolution_m,
         aabb_min: meta.min_xyz,
         aabb_max: meta.max_xyz,
-        grid_from_planning_translation: [0.0; 3],
-        grid_from_planning_yaw: 0.0,
-        grid_from_planning_cos: 1.0,
-        grid_from_planning_sin: 0.0,
-        inflated_bits: std::ptr::null(),
-        inflated_bytes: 0,
-        measured_bits: std::ptr::null(),
-        measured_bytes: 0,
-        body_headings: std::ptr::null(),
-        body_headings_count: 0,
-        no_go_boxes: std::ptr::null(),
-        no_go_count: 0,
-        predictions: std::ptr::null(),
-        prediction_count: 0,
     };
     let grid = ScanGrid::from_parts(&gcfg, Vec::new(), Vec::new());
     let view = grid.view(ScanBitmaps {
@@ -4165,16 +4104,10 @@ fn wide_corridor_single_ped_keeps_forward() {
         check_obstacle: 1,
         collision_valid: 1,
         allow_boundary_departure: 1,
-        configured_resolution: meta.resolution_m,
         cylinder_offset: 0.25,
         cylinder_radius: 0.40,
         clearance_below: 0.25,
         clearance_above: 0.35,
-        heading_align_threshold_rad: 1.0,
-        max_departure_yaw_rate_rad_s: 0.8,
-        heading_sweep_padding: 0.0,
-        robot_yaw: yaw,
-        robot_pos: pos,
         prediction_age_s: 0.10,
         prediction_horizon_s: 1.0,
         size_x: meta.size_x as i32,
@@ -4183,20 +4116,6 @@ fn wide_corridor_single_ped_keeps_forward() {
         resolution: meta.resolution_m,
         aabb_min: meta.min_xyz,
         aabb_max: meta.max_xyz,
-        grid_from_planning_translation: [0.0; 3],
-        grid_from_planning_yaw: 0.0,
-        grid_from_planning_cos: 1.0,
-        grid_from_planning_sin: 0.0,
-        inflated_bits: std::ptr::null(),
-        inflated_bytes: 0,
-        measured_bits: std::ptr::null(),
-        measured_bytes: 0,
-        body_headings: std::ptr::null(),
-        body_headings_count: 0,
-        no_go_boxes: std::ptr::null(),
-        no_go_count: 0,
-        predictions: std::ptr::null(),
-        prediction_count: 0,
     };
     let grid = ScanGrid::from_parts(&gcfg, Vec::new(), preds);
     let view = grid.view(ScanBitmaps {
@@ -4247,7 +4166,7 @@ fn wide_corridor_single_ped_keeps_forward() {
 fn build_go2_stair_scene(
     obs_points: &[f32],
     center_pos: [f64; 3],
-    robot_yaw: f64,
+    _robot_yaw: f64,
 ) -> (ScanGrid, Vec<u8>, Vec<u8>, LocalEsdf3d) {
     // Real Go2 robot.yaml vertical band: support_height=0.35, clearance=[-0.10, +0.24].
     let lm_cfg = LocalMapConfig {
@@ -4275,16 +4194,10 @@ fn build_go2_stair_scene(
         check_obstacle: 1,
         collision_valid: 1,
         allow_boundary_departure: 1,
-        configured_resolution: meta.resolution_m,
         cylinder_offset: 0.19,
         cylinder_radius: 0.25,
         clearance_below: 0.10,
         clearance_above: 0.24,
-        heading_align_threshold_rad: 0.9,
-        max_departure_yaw_rate_rad_s: 1.2,
-        heading_sweep_padding: 0.0,
-        robot_yaw,
-        robot_pos: center_pos,
         prediction_age_s: 0.0,
         prediction_horizon_s: 0.0,
         size_x: meta.size_x as i32,
@@ -4293,20 +4206,6 @@ fn build_go2_stair_scene(
         resolution: meta.resolution_m,
         aabb_min: meta.min_xyz,
         aabb_max: meta.max_xyz,
-        grid_from_planning_translation: [0.0; 3],
-        grid_from_planning_yaw: 0.0,
-        grid_from_planning_cos: 1.0,
-        grid_from_planning_sin: 0.0,
-        inflated_bits: std::ptr::null(),
-        inflated_bytes: 0,
-        measured_bits: std::ptr::null(),
-        measured_bytes: 0,
-        body_headings: std::ptr::null(),
-        body_headings_count: 0,
-        no_go_boxes: std::ptr::null(),
-        no_go_count: 0,
-        predictions: std::ptr::null(),
-        prediction_count: 0,
     };
     let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new());
     let mut esdf = LocalEsdf3d::default();
@@ -4724,16 +4623,10 @@ fn utrap_mouth_backs_clear_before_turn() {
         check_obstacle: 1,
         collision_valid: 1,
         allow_boundary_departure: 1,
-        configured_resolution: meta.resolution_m,
         cylinder_offset: 0.25,
         cylinder_radius: 0.40,
         clearance_below: 0.25,
         clearance_above: 0.35,
-        heading_align_threshold_rad: 0.9,
-        max_departure_yaw_rate_rad_s: 0.8,
-        heading_sweep_padding: 0.0,
-        robot_yaw: yaw,
-        robot_pos: pos,
         prediction_age_s: 0.0,
         prediction_horizon_s: 1.0,
         size_x: meta.size_x as i32,
@@ -4742,20 +4635,6 @@ fn utrap_mouth_backs_clear_before_turn() {
         resolution: meta.resolution_m,
         aabb_min: meta.min_xyz,
         aabb_max: meta.max_xyz,
-        grid_from_planning_translation: [0.0; 3],
-        grid_from_planning_yaw: 0.0,
-        grid_from_planning_cos: 1.0,
-        grid_from_planning_sin: 0.0,
-        inflated_bits: std::ptr::null(),
-        inflated_bytes: 0,
-        measured_bits: std::ptr::null(),
-        measured_bytes: 0,
-        body_headings: std::ptr::null(),
-        body_headings_count: 0,
-        no_go_boxes: std::ptr::null(),
-        no_go_count: 0,
-        predictions: std::ptr::null(),
-        prediction_count: 0,
     };
     let mut grid = ScanGrid::from_parts(&gcfg, Vec::new(), Vec::new());
     let init_view = grid.view(ScanBitmaps {
@@ -4788,7 +4667,7 @@ fn utrap_mouth_backs_clear_before_turn() {
     let mut reached = false;
     for tick in 1..=220 {
         let t = tick as f64 * dt;
-        grid.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+        grid.update_dynamic_state(true, 0.0, 0.0, &[]);
         let view = grid.view(ScanBitmaps {
             inflated: &inf,
             measured: &meas,
@@ -4911,16 +4790,10 @@ fn corridor_far_ped_keeps_forward() {
         check_obstacle: 1,
         collision_valid: 1,
         allow_boundary_departure: 1,
-        configured_resolution: meta.resolution_m,
         cylinder_offset: 0.25,
         cylinder_radius: 0.40,
         clearance_below: 0.25,
         clearance_above: 0.35,
-        heading_align_threshold_rad: 1.0,
-        max_departure_yaw_rate_rad_s: 0.8,
-        heading_sweep_padding: 0.0,
-        robot_yaw: 0.0,
-        robot_pos: pos,
         prediction_age_s: 0.0,
         prediction_horizon_s: 1.0,
         size_x: meta.size_x as i32,
@@ -4929,20 +4802,6 @@ fn corridor_far_ped_keeps_forward() {
         resolution: meta.resolution_m,
         aabb_min: meta.min_xyz,
         aabb_max: meta.max_xyz,
-        grid_from_planning_translation: [0.0; 3],
-        grid_from_planning_yaw: 0.0,
-        grid_from_planning_cos: 1.0,
-        grid_from_planning_sin: 0.0,
-        inflated_bits: std::ptr::null(),
-        inflated_bytes: 0,
-        measured_bits: std::ptr::null(),
-        measured_bytes: 0,
-        body_headings: std::ptr::null(),
-        body_headings_count: 0,
-        no_go_boxes: std::ptr::null(),
-        no_go_count: 0,
-        predictions: std::ptr::null(),
-        prediction_count: 0,
     };
     let grid = ScanGrid::from_parts(&gcfg, Vec::new(), preds);
     let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
@@ -5513,7 +5372,7 @@ fn terminal_yaw_approach_no_stall() {
     let mut outside_blocks = Vec::new();
     for tick in 0..3000 {
         let t = 1.0 + tick as f64 * dt;
-        grid.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+        grid.update_dynamic_state(true, 0.0, 0.0, &[]);
         let view = grid.view(ScanBitmaps {
             inflated: &inf,
             measured: &meas,
@@ -5600,7 +5459,7 @@ fn narrow_gap_governor_keeps_arc() {
     let mut reached = false;
     for tick in 1..=160 {
         let t = tick as f64 * dt;
-        grid.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+        grid.update_dynamic_state(true, 0.0, 0.0, &[]);
         let view = grid.view(ScanBitmaps {
             inflated: &inf,
             measured: &meas,
@@ -6097,7 +5956,7 @@ fn mppi_unobs_void_caution() {
         ctrl.sync_last_cmd(vel);
         let dt = 0.02;
         for tick in 1..=70 {
-            g.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+            g.update_dynamic_state(true, 0.0, 0.0, &[]);
             let view = g
                 .view(ScanBitmaps { inflated: &inf, measured: &meas })
                 .with_surface_layers(&sup, &obs, &kf)
@@ -6205,7 +6064,7 @@ fn mppi_unobs_void_caution() {
     let mut bctrl = Mppi3dController::new();
     let mut besdf = oesdf;
     for tick in 1..=20 {
-        bg.update_dynamic_state(bpos, byaw, true, 0.0, 0.0, &[]);
+        bg.update_dynamic_state(true, 0.0, 0.0, &[]);
         let view = bg
             .view(ScanBitmaps { inflated: &oinf, measured: &omeas })
             .with_surface_layers(&sup_bl, &obs_bl, &kf_bl)
@@ -6424,7 +6283,7 @@ fn mppi_moving_blocks_unobs_cliff() {
     let dt = 0.02;
     let mut blocked_or_stopped = false;
     for tick in 1..=160 {
-        g.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+        g.update_dynamic_state(true, 0.0, 0.0, &[]);
         let view = g
             .view(ScanBitmaps { inflated: &inf, measured: &meas })
             .with_surface_layers(&sup, &obs, &kf)
@@ -6462,7 +6321,7 @@ fn mppi_moving_blocks_unobs_cliff() {
     let mut vel_b = LtNavTwist { vx: 0.40, vy: 0.0, wz: 0.0 };
     ctrl_b.sync_last_cmd(vel_b);
     for tick in 1..=100 {
-        gb.update_dynamic_state(pos_b, yaw_b, true, 0.0, 0.0, &[]);
+        gb.update_dynamic_state(true, 0.0, 0.0, &[]);
         let view = gb
             .view(ScanBitmaps { inflated: &inf_b, measured: &meas_b })
             .with_surface_layers(&sup_b, &obs_b, &kf_b)
@@ -6505,8 +6364,11 @@ fn dyn_cost_monotonic() {
     let eval_at = |dist: f64| -> f64 {
         let x = -dist;
         let mut mrp = 0.0;
+        let pose = rollout::StepCylPose {
+            xy: [x, 0.0], front: [x, 0.0], rear: [x, 0.0], mid_front: [x, 0.0], mid_rear: [x, 0.0],
+        };
         rollout::eval_cached_pred(
-            p, 11, x, 0.0, x, 0.0, x, 0.0, x, 0.0, x, 0.0, true, true, true, true, false, 0.0,
+            p, 11, &pose, [true; 4], false, 0.0,
             &[[0.0; 2]; 2], &[[1.0, 0.0]; 2], None, &mut mrp,
         )
         .expect("t=11 must evaluate soft cost")
@@ -6622,7 +6484,7 @@ fn mppi_zero_sup_blocks_forward() {
     ctrl.sync_last_cmd(vel);
     let dt = 0.02;
     for tick in 1..=80 {
-        g.update_dynamic_state(cur_pos, cur_yaw, true, 0.0, 0.0, &[]);
+        g.update_dynamic_state(true, 0.0, 0.0, &[]);
         let step_view = g
             .view(ScanBitmaps { inflated: &inf, measured: &meas })
             .with_surface_layers(&sup, &obs, &kf_void)
@@ -7211,22 +7073,14 @@ mod ab_bench_regressions {
         out
     }
 
-    fn grid_cfg(meta: &lingtu_nav_local::local_map::LocalMapMeta, pos: [f64; 3], yaw: f64, age: f64, hor: f64) -> LtScanGridConfig {
+    fn grid_cfg(meta: &lingtu_nav_local::local_map::LocalMapMeta, _pos: [f64; 3], _yaw: f64, age: f64, hor: f64) -> LtScanGridConfig {
         LtScanGridConfig {
             valid: 1, check_obstacle: 1, collision_valid: 1, allow_boundary_departure: 1,
-            configured_resolution: meta.resolution_m, cylinder_offset: CYL_OFF, cylinder_radius: CYL_RAD,
-            clearance_below: 0.20, clearance_above: 0.65, heading_align_threshold_rad: 0.9,
-            max_departure_yaw_rate_rad_s: 1.2, heading_sweep_padding: 0.0, robot_yaw: yaw, robot_pos: pos,
+            cylinder_offset: CYL_OFF, cylinder_radius: CYL_RAD,
+            clearance_below: 0.20, clearance_above: 0.65,
             prediction_age_s: age, prediction_horizon_s: hor,
             size_x: meta.size_x as i32, size_y: meta.size_y as i32, size_z: meta.size_z as i32,
             resolution: meta.resolution_m, aabb_min: meta.min_xyz, aabb_max: meta.max_xyz,
-            grid_from_planning_translation: [0.0; 3], grid_from_planning_yaw: 0.0,
-            grid_from_planning_cos: 1.0, grid_from_planning_sin: 0.0,
-            inflated_bits: std::ptr::null(), inflated_bytes: 0,
-            measured_bits: std::ptr::null(), measured_bytes: 0,
-            body_headings: std::ptr::null(), body_headings_count: 0,
-            no_go_boxes: std::ptr::null(), no_go_count: 0,
-            predictions: std::ptr::null(), prediction_count: 0,
         }
     }
 
@@ -8086,7 +7940,7 @@ fn bounded_reverse_and_margin_escape() {
     let mut vel = LtNavTwist::default();
     let (mut saw_rev, mut saw_margin_esc, mut cleared) = (false, false, false);
     for tick in 1..=120 {
-        grid.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+        grid.update_dynamic_state(true, 0.0, 0.0, &[]);
         let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
         esdf.update_if_needed(&view, pos, 1, 0);
         if tick == 1 {
@@ -8258,7 +8112,7 @@ fn lag_braking_narrow_obstacle_safe() {
 
         let (mut pos, mut yaw, mut vel) = (pos0, 0.0_f64, vel0);
         for tick in 0..10 {
-            grid.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+            grid.update_dynamic_state(true, 0.0, 0.0, &[]);
             let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
             esdf.update_if_needed(&view, pos, 1, 0);
             let cmd = match ctrl.step(pos, yaw, vel, &ref_path, goal, None, false, 1.0 + tick as f64 * 0.05, &cfg, &view, &esdf) {
@@ -8354,7 +8208,7 @@ fn tight_doorway_micro_backout() {
     let mut vel = LtNavTwist::default();
     let (mut saw_rev, mut backed_out, mut blocked_ticks) = (false, false, 0usize);
     for tick in 1..=250 {
-        grid.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+        grid.update_dynamic_state(true, 0.0, 0.0, &[]);
         let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
         esdf.update_if_needed(&view, pos, 1, 0);
         if tick == 1 {
@@ -8410,7 +8264,7 @@ fn forward_pref_and_rear_cliff() {
     let mut vel = LtNavTwist::default();
     let mut reached = false;
     for tick in 1..=260 {
-        grid.update_dynamic_state(pos, yaw, true, 0.0, 0.0, &[]);
+        grid.update_dynamic_state(true, 0.0, 0.0, &[]);
         let view = grid.view(ScanBitmaps { inflated: &inf, measured: &meas });
         esdf.update_if_needed(&view, pos, 1, 0);
         match ctrl.step(pos, yaw, vel, &ref_path, goal, None, false, tick as f64 * 0.02, &cfg, &view, &esdf) {

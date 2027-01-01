@@ -41,7 +41,17 @@ def test_inspection_task_events_are_ordered_native_facts() -> None:
 
     idl = Path("src/message/idl/inspection.idl").read_text(encoding="utf-8")
     executor = Path("src/kernels/nav/inspection_core/src/executor.rs").read_text(encoding="utf-8")
-    navd_bin = Path("src/kernels/nav/nav_rt/src/bin/navd.rs").read_text(encoding="utf-8")
+    navd_root = Path("src/kernels/nav/nav_rt/src/bin")
+    navd_bin = "\n".join(
+        [
+            (navd_root / "navd.rs").read_text(encoding="utf-8"),
+            *(
+                p.read_text(encoding="utf-8")
+                for p in sorted((navd_root / "navd").rglob("*.rs"))
+                if p.name != "tests.rs"
+            ),
+        ]
+    )
     assert "struct InspectionTaskEvent" in idl
     assert "pub struct TaskEventOutbox" in executor
     assert "event.sequence != self.next_sequence" in executor

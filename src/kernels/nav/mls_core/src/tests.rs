@@ -167,51 +167,6 @@ fn graph_route_returns_endpoint_cells() {
 }
 
 #[test]
-fn column_queries_preserve_layers_after_update() {
-    let occupied = vec![
-        SurfaceCell::new(0, 0, 0),
-        SurfaceCell::new(0, 0, 10),
-        SurfaceCell::new(0, 0, 30),
-        SurfaceCell::new(1, 0, 50),
-    ];
-    let mut state = PlannerState::new(
-        occupied,
-        Vec::new(),
-        SurfaceConfig::default(),
-        GraphConfig::default(),
-    );
-    for pass in 0..2 {
-        let index = route_check::Index::new(&state);
-        for x in -1..=2 {
-            for z in -1..=52 {
-                let surface = &state.artifact.surface;
-                let expected = surface
-                    .observed
-                    .iter()
-                    .chain(&surface.inferred)
-                    .filter(|cell| cell.x == x && cell.y == 0 && cell.z <= z)
-                    .map(|cell| cell.z)
-                    .max();
-                let found = index.surface_entries(x, 0).and_then(|entries| {
-                    let end = entries.partition_point(|&(sz, _)| sz <= z);
-                    end.checked_sub(1).map(|pos| entries[pos].0)
-                });
-                assert_eq!(found, expected);
-            }
-        }
-        if pass == 0 {
-            state
-                .update_region(
-                    RegionBounds::new(0, 0, 0, 0, 8, 14),
-                    &[SurfaceCell::new(0, 0, 12)],
-                    &[],
-                )
-                .unwrap();
-        }
-    }
-}
-
-#[test]
 fn endpoint_attachment_adds_a_surface_lead_in() {
     let graph = SurfaceGraph {
         nodes: vec![
@@ -468,7 +423,7 @@ fn leaves_open_holes_unknown() {
 }
 
 #[test]
-fn closing_respects_known_free_and_headroom() {
+fn closing_respects_headroom() {
     let mut occupied = Vec::new();
     for y in 0..3 {
         for x in 0..3 {
@@ -477,19 +432,6 @@ fn closing_respects_known_free_and_headroom() {
             }
         }
     }
-    let known_free = [SurfaceCell::new(1, 1, 0)];
-    let map = extract_surfaces_with_free(
-        &occupied,
-        &known_free,
-        SurfaceConfig {
-            clearance_cells: 1,
-            closing_passes: 1,
-            ..SurfaceConfig::default()
-        },
-    );
-    assert!(map.inferred.is_empty());
-    assert_eq!(map.observed.len(), occupied.len());
-
     occupied.push(SurfaceCell::new(1, 1, 1));
     let map = extract_surfaces(
         &occupied,
@@ -585,75 +527,12 @@ fn graph_does_not_bridge_separate_surface_components() {
 }
 
 #[test]
-fn planner_state_owns_source_and_artifact_together() {
-    let occupied = (0..4)
-        .flat_map(|x| (0..3).map(move |y| SurfaceCell::new(x, y, 0)))
-        .collect::<Vec<_>>();
-    let mut state = PlannerState::new(
-        occupied,
-        Vec::new(),
-        SurfaceConfig::default(),
-        GraphConfig {
-            node_spacing_cells: 2,
-            max_link_cells: 1,
-            ..GraphConfig::default()
-        },
-    );
-    let report = state
-        .update_region(RegionBounds::new(1, 1, 1, 1, 0, 0), &[], &[])
-        .unwrap();
-    let expected = PlannerState::new(
-        state.occupied().to_vec(),
-        Vec::new(),
-        state.surface_config,
-        state.graph_config,
-    );
-    assert!(report.graph_rebuilt_globally);
-    assert!(report.route_replan_required);
-    assert_eq!(state.artifact, expected.artifact);
-    let start = SurfaceCell::new(0, 0, 0);
-    let goal = SurfaceCell::new(3, 2, 0);
-    let route = graph_route(&state.artifact.graph, start, goal).unwrap();
-    assert_eq!(
-        route,
-        graph_route(&expected.artifact.graph, start, goal).unwrap()
-    );
-    assert!(state
-        .occupied()
-        .iter()
-        .all(|cell| *cell != SurfaceCell::new(1, 1, 0)));
-    assert!(state
-        .artifact()
-        .surface
-        .observed
-        .contains(&SurfaceCell::new(0, 0, 0)));
-}
-
-#[test]
-fn surface_and_cached_graph_artifacts_reject_source_updates() {
-    let observed = vec![SurfaceCell::new(0, 0, 0), SurfaceCell::new(2, 0, 0)];
-    let inferred = vec![SurfaceCell::new(1, 0, 0)];
-    let config = GraphConfig::default();
-    let surface = PlannerState::from_surface(observed.clone(), inferred.clone(), config);
-    let restored =
-        PlannerState::from_graph(observed, inferred, surface.artifact.graph.clone(), config);
-    for mut state in [surface, restored] {
-        let before = state.artifact.clone();
-        assert!(state
-            .update_region(RegionBounds::new(0, 0, 0, 0, 0, 0), &[], &[])
-            .is_err());
-        assert_eq!(state.artifact, before);
-    }
-}
-
-#[test]
 fn planner_state_builds_graph_from_surface_config() {
     let occupied = (0..12)
         .map(|x| SurfaceCell::new(x, 0, 0))
         .collect::<Vec<_>>();
-    let state = PlannerState::new(
+    let state = PlannerState::from_occupied_test(
         occupied,
-        Vec::new(),
         SurfaceConfig {
             clearance_cells: 1,
             closing_passes: 1,
@@ -667,97 +546,6 @@ fn planner_state_builds_graph_from_surface_config() {
     );
     assert!(state.artifact().graph.nodes.len() >= 3);
     assert!(!state.artifact().graph.edges.is_empty());
-}
-
-#[test]
-fn update_tall_columns() {
-    let mut occupied = (0..24)
-        .flat_map(|x| (0..5).map(move |y| SurfaceCell::new(x, y, 0)))
-        .collect::<Vec<_>>();
-    occupied.extend((1..=100).map(|z| SurfaceCell::new(12, 2, z)));
-    let surface_config = SurfaceConfig {
-        clearance_cells: 8,
-        ..SurfaceConfig::default()
-    };
-    for z in [1, 40, 99] {
-        let mut state = PlannerState::new(
-            occupied.clone(),
-            Vec::new(),
-            surface_config,
-            GraphConfig::default(),
-        );
-        state.update_region(RegionBounds::new(12, 12, 2, 2, z, z), &[], &[]).unwrap();
-        let full = PlannerState::new(
-            state.occupied().to_vec(),
-            Vec::new(),
-            surface_config,
-            GraphConfig::default(),
-        );
-        assert_eq!(
-            state.artifact().surface,
-            full.artifact().surface,
-            "truncated wall at edit height {z}"
-        );
-    }
-}
-
-#[test]
-fn update_closing_context() {
-    let surface_config = SurfaceConfig {
-        clearance_cells: 3,
-        closing_passes: 2,
-        ..SurfaceConfig::default()
-    };
-    let occupied = (0..24)
-        .flat_map(|x| {
-            (0..12).flat_map(move |y| {
-                [0, 12].into_iter().filter_map(move |z| {
-                    let hole = (10..=11).contains(&x) && (5..=6).contains(&y);
-                    (!hole).then_some(SurfaceCell::new(x, y, z))
-                })
-            })
-        })
-        .collect::<Vec<_>>();
-    let mut state =
-        PlannerState::new(occupied, Vec::new(), surface_config, GraphConfig::default());
-    for cell in [SurfaceCell::new(8, 4, 0), SurfaceCell::new(14, 7, 12)] {
-        state.update_region(
-            RegionBounds::new(cell.x, cell.x, cell.y, cell.y, cell.z, cell.z),
-            &[],
-            &[],
-        ).unwrap();
-        let full =
-            extract_surfaces(state.occupied(), surface_config);
-        assert_eq!(state.artifact().surface, full);
-    }
-}
-
-#[test]
-fn update_source_states() {
-    let hole = SurfaceCell::new(4, 4, 0);
-    let occupied = (0..9)
-        .flat_map(|x| (0..9).map(move |y| SurfaceCell::new(x, y, 0)))
-        .filter(|cell| *cell != hole)
-        .collect::<Vec<_>>();
-    let surface_config = SurfaceConfig {
-        closing_passes: 1,
-        ..SurfaceConfig::default()
-    };
-    let mut state =
-        PlannerState::new(occupied, Vec::new(), surface_config, GraphConfig::default());
-    let region = RegionBounds::new(4, 4, 4, 4, 0, 0);
-    for (occupied, free) in [
-        (vec![], vec![hole]),
-        (vec![], vec![]),
-        (vec![hole], vec![]),
-        (vec![], vec![]),
-    ] {
-        state.update_region(region, &occupied, &free).unwrap();
-        assert_eq!(state.occupied().contains(&hole), occupied.contains(&hole));
-        let full =
-            extract_surfaces(state.occupied(), surface_config);
-        assert_eq!(state.artifact().surface, full);
-    }
 }
 
 // Clearing confirmed static door obstacles with live floor support unlocks a
@@ -792,7 +580,7 @@ fn clear_observed_unlocks_door() {
         max_step_cells: 1,
         horizontal_hop_cells: 1,
     };
-    let mut state = PlannerState::new(occupied, Vec::new(), surface_cfg, graph_cfg);
+    let mut state = PlannerState::from_occupied_test(occupied, surface_cfg, graph_cfg);
 
     // Before clearing: corridor is sealed, no route crosses x = 10.
     let q_cfg = LtMlsGroundConfig {
@@ -820,20 +608,17 @@ fn clear_observed_unlocks_door() {
 
     // Already-open floor and empty pit/void columns produce a zero-change fast no-op
     // (live clearing must never fabricate floor over pits or cliffs).
-    let (noop_changed, noop_rep) = state
-        .clear_observed_columns(&[(3, 5, 0, 1, 5), (4, 5, 0, 1, 5), (3, 15, 0, 1, 5)])
-        .expect("noop clear");
+    let (noop_changed, noop_rebuilt) = state
+        .clear_observed_columns_test(&[(3, 5, 0, 1, 5), (4, 5, 0, 1, 5), (3, 15, 0, 1, 5)]);
     assert_eq!(noop_changed, 0);
-    assert!(noop_rep.is_none());
+    assert!(!noop_rebuilt);
 
     // Clear a 5-cell wide doorway at x = 10, y = 3..=7 even when live floor is not
     // directly hit (ring-gap i32::MIN sentinel), because static floor exists under door.
     let door_cols: Vec<_> = (3..=7).map(|y| (10, y, i32::MIN, 1, 5)).collect();
-    let (cleared, report) = state
-        .clear_observed_columns(&door_cols)
-        .expect("door clear");
+    let (cleared, rebuilt) = state.clear_observed_columns_test(&door_cols);
     assert!(cleared >= 25);
-    assert!(report.is_some());
+    assert!(rebuilt);
 
     // After clearing: global ground query succeeds straight through the doorway.
     let route = state
@@ -868,16 +653,14 @@ fn clear_observed_preserves_floor_voxel() {
         max_step_cells: 1,
         horizontal_hop_cells: 1,
     };
-    let mut state = PlannerState::new(occupied, Vec::new(), surface_cfg, graph_cfg);
+    let mut state = PlannerState::from_occupied_test(occupied, surface_cfg, graph_cfg);
 
     let cols: Vec<_> = (2..=6)
         .flat_map(|x| (2..=6).map(move |y| (x, y, i32::MIN, -3, 1)))
         .collect();
-    let (cleared, report) = state
-        .clear_observed_columns(&cols)
-        .expect("floor-level clear");
+    let (cleared, rebuilt) = state.clear_observed_columns_test(&cols);
     assert_eq!(cleared, 0, "static floor voxel must not be cleared");
-    assert!(report.is_none());
+    assert!(!rebuilt);
 
     let q_cfg = LtMlsGroundConfig {
         resolution: 0.20,
@@ -957,7 +740,7 @@ fn clear_observed_preserves_multifloor_and_stairs() {
         max_step_cells: 1,
         horizontal_hop_cells: 1,
     };
-    let mut state = PlannerState::new(occupied, Vec::new(), surface_cfg, graph_cfg);
+    let mut state = PlannerState::from_occupied_test(occupied, surface_cfg, graph_cfg);
 
     // Clear 1F rays z = 1..=6 across the closed door, under the entire staircase, and under 2F.
     let mut cols = Vec::new();
@@ -966,9 +749,9 @@ fn clear_observed_preserves_multifloor_and_stairs() {
             cols.push((x, y, 0, 1, 6));
         }
     }
-    let (cleared, report) = state.clear_observed_columns(&cols).expect("clear multifloor");
+    let (cleared, rebuilt) = state.clear_observed_columns_test(&cols);
     assert!(cleared >= 25, "closed 1F door must still clear, cleared={cleared}");
-    assert!(report.is_some());
+    assert!(rebuilt);
 
     let q_cfg = LtMlsGroundConfig {
         resolution: 0.20,
@@ -1003,34 +786,67 @@ fn clear_observed_preserves_multifloor_and_stairs() {
 // --- Regression suites migrated from retired C++ test_mls_backend,
 //     test_grid_and_geometry, and test_route_smoothing ---
 
+fn test_plan_route(
+    state: &PlannerState,
+    cfg: &planner::LtMlsPlannerConfig,
+    resolution: f64,
+    bounds: Option<LtMlsMetricRegion>,
+    start: LtMlsPose,
+    goal: LtMlsPose,
+    no_go_regions: &[LtMlsMetricRegion],
+    ext_regions: &[planner::LtMlsExternalBlockedRegion],
+) -> Result<(Vec<LtMlsPose>, planner::LtMlsPlanMeta), i32> {
+    planner::plan_route_with_live_and_cost(
+        state,
+        cfg,
+        resolution,
+        bounds,
+        start,
+        goal,
+        no_go_regions,
+        &[],
+        ext_regions,
+        None,
+        || false,
+    )
+}
+
 fn planner_state_from_cells(
     occupied: Vec<SurfaceCell>,
-    known_free: Vec<SurfaceCell>,
     cfg: &planner::LtMlsPlannerConfig,
     resolution: f64,
 ) -> (PlannerState, Option<LtMlsMetricRegion>) {
     let (sc, gc) = planner::derive_surface_and_graph_config(cfg, resolution).unwrap();
-    let state = PlannerState::new(
-        occupied,
-        known_free,
-        SurfaceConfig {
-            clearance_cells: sc.clearance_cells,
-            closing_passes: sc.closing_passes,
-            closing_radius_cells: sc.closing_radius_cells,
-        },
-        GraphConfig {
-            node_spacing_cells: gc.node_spacing_cells,
-            max_link_cells: gc.max_link_cells,
-            wall_clearance_cells: gc.wall_clearance_cells,
-            wall_buffer_cells: gc.wall_buffer_cells,
-            wall_buffer_weight: gc.wall_buffer_weight,
-            step_penalty_weight: gc.step_penalty_weight,
-            max_slope: gc.max_slope,
-            max_step_cells: gc.max_step_cells,
-            horizontal_hop_cells: gc.horizontal_hop_cells,
-        },
-    );
-    let bounds = planner::compute_metric_bounds(&state, cfg, resolution);
+    let state = PlannerState::from_occupied_test(occupied, sc, gc);
+    let bounds = (!state.occupied().is_empty()).then(|| {
+        let mut min_x = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut min_y = i32::MAX;
+        let mut max_y = i32::MIN;
+        let mut min_z = i32::MAX;
+        let mut max_z = i32::MIN;
+        for &c in state.occupied() {
+            min_x = min_x.min(c.x);
+            max_x = max_x.max(c.x);
+            min_y = min_y.min(c.y);
+            max_y = max_y.max(c.y);
+            min_z = min_z.min(c.z);
+            max_z = max_z.max(c.z);
+        }
+        let bh = planner::body_height(cfg, resolution);
+        LtMlsMetricRegion {
+            min: LtMlsPoint {
+                x: f64::from(min_x) * resolution,
+                y: f64::from(min_y) * resolution,
+                z: f64::from(min_z) * resolution,
+            },
+            max: LtMlsPoint {
+                x: f64::from(max_x + 1) * resolution,
+                y: f64::from(max_y + 1) * resolution,
+                z: f64::from(max_z + 1) * resolution + bh,
+            },
+        }
+    });
     (state, bounds)
 }
 
@@ -1066,9 +882,9 @@ fn smoothing_keeps_wide_door() {
                 }
             }
         }
-        let (state, bounds) = planner_state_from_cells(cells, Vec::new(), &cfg, 0.10);
+        let (state, bounds) = planner_state_from_cells(cells, &cfg, 0.10);
         let (route, _) =
-            planner::plan_route(&state, &cfg, 0.10, bounds, start, goal, &[], &[], || false).unwrap();
+            test_plan_route(&state, &cfg, 0.10, bounds, start, goal, &[], &[]).unwrap();
         let crossing = route.windows(2).find_map(|pair| {
             let (a, b) = (pair[0].point, pair[1].point);
             (a.x <= 3.0 && b.x > 3.0).then(|| a.y + (b.y - a.y) * (3.0 - a.x) / (b.x - a.x))
@@ -1103,7 +919,6 @@ fn surface_repair_and_headroom() {
             }
         }
     }
-    let base_free = vec![SurfaceCell::new(-40, -40, -20), SurfaceCell::new(40, 40, 60)];
     let mut scfg = session::default_planner_config();
     scfg.body_collision = 1;
     scfg.robot_radius = 0.10;
@@ -1114,12 +929,12 @@ fn surface_repair_and_headroom() {
     scfg.direct_support_only = 0;
     scfg.surface_closing_radius_m = 0.0;
 
-    let (raw, raw_b) = planner_state_from_cells(occupied.clone(), base_free.clone(), &scfg, 0.05);
+    let (raw, raw_b) = planner_state_from_cells(occupied.clone(), &scfg, 0.05);
     assert!(!raw.artifact().surface.inferred.contains(&SurfaceCell::new(0, 0, -1)));
     assert!(!planner::has_surface_support(&raw, &scfg, 0.05, raw_b, LtMlsPoint { x: 0.025, y: 0.025, z: 0.35 }));
 
     scfg.surface_closing_radius_m = 0.20;
-    let (rep, rep_b) = planner_state_from_cells(occupied.clone(), base_free.clone(), &scfg, 0.05);
+    let (rep, rep_b) = planner_state_from_cells(occupied.clone(), &scfg, 0.05);
     assert!(rep.artifact().surface.inferred.contains(&SurfaceCell::new(0, 0, -1)));
     assert!(rep.artifact().surface.inferred.contains(&SurfaceCell::new(0, 0, 39)));
     assert!(!rep.artifact().surface.inferred.contains(&SurfaceCell::new(22, 0, -1)));
@@ -1127,17 +942,10 @@ fn surface_repair_and_headroom() {
     assert!(planner::has_surface_support(&rep, &scfg, 0.05, rep_b, LtMlsPoint { x: 0.025, y: 0.025, z: 2.35 }));
     assert!(!planner::has_surface_support(&rep, &scfg, 0.05, rep_b, LtMlsPoint { x: 0.025, y: 0.025, z: 1.35 }));
 
-    // Grazing known_free ray in the hole must not block morphological closing.
-    let mut grazing = base_free.clone();
-    grazing.push(SurfaceCell::new(0, 0, -1));
-    let (gr, gr_b) = planner_state_from_cells(occupied.clone(), grazing, &scfg, 0.05);
-    assert!(gr.artifact().surface.inferred.contains(&SurfaceCell::new(0, 0, -1)));
-    assert!(planner::has_surface_support(&gr, &scfg, 0.05, gr_b, LtMlsPoint { x: 0.025, y: 0.025, z: 0.35 }));
-
     // Headroom obstacle at z=6 blocks inferred surface repair.
     let mut obstructed = occupied.clone();
     obstructed.push(SurfaceCell::new(0, 0, 6));
-    let (obs_st, _) = planner_state_from_cells(obstructed, base_free.clone(), &scfg, 0.05);
+    let (obs_st, _) = planner_state_from_cells(obstructed, &scfg, 0.05);
     assert!(!obs_st.artifact().surface.inferred.contains(&SurfaceCell::new(0, 0, -1)));
 
     // Exact multiple body_h = 0.55 at res = 0.05 -> 11 clearance cells: z=11 clear, z=10 blocked.
@@ -1151,18 +959,18 @@ fn surface_repair_and_headroom() {
         .collect();
     let mut clear_ceil = base_floor.clone();
     clear_ceil.push(SurfaceCell::new(0, 0, 11));
-    let (cs, cb) = planner_state_from_cells(clear_ceil, base_free.clone(), &exact, 0.05);
+    let (cs, cb) = planner_state_from_cells(clear_ceil, &exact, 0.05);
     assert!(planner::has_surface_support(&cs, &exact, 0.05, cb, LtMlsPoint { x: 0.025, y: 0.025, z: 0.35 }));
     let mut low_ceil = base_floor;
     low_ceil.push(SurfaceCell::new(0, 0, 10));
-    let (ls, lb) = planner_state_from_cells(low_ceil, base_free, &exact, 0.05);
+    let (ls, lb) = planner_state_from_cells(low_ceil, &exact, 0.05);
     assert!(!planner::has_surface_support(&ls, &exact, 0.05, lb, LtMlsPoint { x: 0.025, y: 0.025, z: 0.35 }));
 
     // 20 cm closing radius must not bridge an 85 cm gap.
     let gap: Vec<_> = (-20_i32..=20)
         .flat_map(|x| (-20_i32..=20).filter(move |_| x.abs() > 8).map(move |y| SurfaceCell::new(x, y, -1)))
         .collect();
-    let (gs, _) = planner_state_from_cells(gap, Vec::new(), &scfg, 0.05);
+    let (gs, _) = planner_state_from_cells(gap, &scfg, 0.05);
     assert!(!gs.artifact().surface.inferred.contains(&SurfaceCell::new(0, 0, -1)));
 }
 
@@ -1200,8 +1008,8 @@ fn surface_routes_and_doorways() {
     cfg.surface_closing_radius_m = 0.0;
 
     let plan_scene = |occ: Vec<SurfaceCell>, a: LtMlsPose, b: LtMlsPose, nogo: &[LtMlsMetricRegion]| {
-        let (st, bounds) = planner_state_from_cells(occ, Vec::new(), &cfg, 0.10);
-        let (poses, _) = planner::plan_route(&st, &cfg, 0.10, bounds, a, b, nogo, &[], || false).unwrap();
+        let (st, bounds) = planner_state_from_cells(occ, &cfg, 0.10);
+        let (poses, _) = test_plan_route(&st, &cfg, 0.10, bounds, a, b, nogo, &[]).unwrap();
         assert!(poses.iter().all(|p| planner::has_surface_support(&st, &cfg, 0.10, bounds, p.point)));
         poses
     };
@@ -1259,8 +1067,8 @@ fn surface_routes_and_doorways() {
     ccfg.snap_search_radius_cells = 4;
 
     let plan_open = |world: Vec<SurfaceCell>, s: LtMlsPose, g: LtMlsPose| {
-        let (st, bounds) = planner_state_from_cells(world, Vec::new(), &ccfg, 0.20);
-        planner::plan_route(&st, &ccfg, 0.20, bounds, s, g, &[], &[], || false).unwrap().0
+        let (st, bounds) = planner_state_from_cells(world, &ccfg, 0.20);
+        test_plan_route(&st, &ccfg, 0.20, bounds, s, g, &[], &[]).unwrap().0
     };
     assert!(plan_open(opening(4, 5), pt_pose(0.5, 0.9, 0.35), pt_pose(2.5, 0.9, 0.35)).is_empty());
     assert!(!plan_open(opening(4, 6), pt_pose(0.5, 0.9, 0.35), pt_pose(2.5, 0.9, 0.35)).is_empty());
@@ -1295,12 +1103,12 @@ fn grid_geometry_and_steps() {
                 }
             }
         }
-        let (st, bounds) = planner_state_from_cells(cells, Vec::new(), &cfg, 0.10);
+        let (st, bounds) = planner_state_from_cells(cells, &cfg, 0.10);
         let start = pt_pose(0.05, 0.05, 0.535);
         let goal = pt_pose(2.25, 0.05, 0.535);
         assert!(planner::has_surface_support(&st, &cfg, 0.10, bounds, start.point));
         assert!(planner::has_surface_support(&st, &cfg, 0.10, bounds, goal.point));
-        let (poses, _) = planner::plan_route(&st, &cfg, 0.10, bounds, start, goal, &[], &[], || false).unwrap();
+        let (poses, _) = test_plan_route(&st, &cfg, 0.10, bounds, start, goal, &[], &[]).unwrap();
         assert_eq!(poses.is_empty(), gap);
     }
 
@@ -1320,9 +1128,9 @@ fn grid_geometry_and_steps() {
     l_cfg.support_height_m = 0.40;
     l_cfg.support_height_tolerance_m = 0.05;
     l_cfg.snap_search_radius_cells = 0;
-    let (l_st, l_b) = planner_state_from_cells(l_cells, Vec::new(), &l_cfg, 0.10);
-    let (l_path, _) = planner::plan_route(
-        &l_st, &l_cfg, 0.10, l_b, pt_pose(0.45, -0.25, 0.50), pt_pose(-0.55, 0.65, 0.50), &[], &[], || false,
+    let (l_st, l_b) = planner_state_from_cells(l_cells, &l_cfg, 0.10);
+    let (l_path, _) = test_plan_route(
+        &l_st, &l_cfg, 0.10, l_b, pt_pose(0.45, -0.25, 0.50), pt_pose(-0.55, 0.65, 0.50), &[], &[],
     ).unwrap();
     assert!(!l_path.is_empty());
     assert!(l_path.iter().all(|p| planner::has_surface_support(&l_st, &l_cfg, 0.10, l_b, p.point)));
@@ -1387,21 +1195,21 @@ fn grid_geometry_and_steps() {
     step_cfg.max_slope = 0.0;
     step_cfg.snap_search_radius_cells = 0;
     step_cfg.max_iterations = 5000;
-    let (st, bounds) = planner_state_from_cells(step_map(false, false, false), Vec::new(), &step_cfg, 0.05);
+    let (st, bounds) = planner_state_from_cells(step_map(false, false, false), &step_cfg, 0.05);
     let lower = pt_pose(-0.225, 0.025, 0.05);
     let upper = pt_pose(0.225, 0.025, 0.25);
     for (s, g) in [(lower, upper), (upper, lower)] {
-        let (path, meta) = planner::plan_route(&st, &step_cfg, 0.05, bounds, s, g, &[], &[], || false).unwrap();
+        let (path, meta) = test_plan_route(&st, &step_cfg, 0.05, bounds, s, g, &[], &[]).unwrap();
         assert!(!path.is_empty() && meta.used_surface_graph != 0);
         assert!(path.windows(2).all(|w| planner::metric_connection_within_limits(&st, &step_cfg, 0.05, w[0].point, w[1].point)));
     }
     for blocked in [step_map(true, false, false), step_map(false, true, false), step_map(false, false, true)] {
-        let (bs, bb) = planner_state_from_cells(blocked, Vec::new(), &step_cfg, 0.05);
-        assert!(planner::plan_route(&bs, &step_cfg, 0.05, bb, lower, upper, &[], &[], || false).unwrap().0.is_empty());
+        let (bs, bb) = planner_state_from_cells(blocked, &step_cfg, 0.05);
+        assert!(test_plan_route(&bs, &step_cfg, 0.05, bb, lower, upper, &[], &[]).unwrap().0.is_empty());
     }
     step_cfg.max_step_height = 0.15;
-    let (ls, lb) = planner_state_from_cells(step_map(false, false, false), Vec::new(), &step_cfg, 0.05);
-    assert!(planner::plan_route(&ls, &step_cfg, 0.05, lb, lower, upper, &[], &[], || false).unwrap().0.is_empty());
+    let (ls, lb) = planner_state_from_cells(step_map(false, false, false), &step_cfg, 0.05);
+    assert!(test_plan_route(&ls, &step_cfg, 0.05, lb, lower, upper, &[], &[]).unwrap().0.is_empty());
 }
 
 // Migrated from test_grid_and_geometry (PCD snapped bounds, IEEE high_z/low_z/negative bounds slice).
@@ -1422,9 +1230,8 @@ fn solid_pillar_wall_clearance() {
             }
         }
     }
-    let state = PlannerState::new(
+    let state = PlannerState::from_occupied_test(
         occupied,
-        Vec::new(),
         SurfaceConfig {
             clearance_cells: 3,
             ..SurfaceConfig::default()
@@ -1475,9 +1282,8 @@ fn snap_blocks_diagonal_wall_tunnel() {
             }
         }
     }
-    let state = PlannerState::new(
+    let state = PlannerState::from_occupied_test(
         occupied,
-        Vec::new(),
         SurfaceConfig {
             clearance_cells: 3,
             closing_passes: 0,
@@ -1527,9 +1333,8 @@ fn snap_blocks_diagonal_wall_tunnel() {
             }
         }
     }
-    let flat_state = PlannerState::new(
+    let flat_state = PlannerState::from_occupied_test(
         flat_wall,
-        Vec::new(),
         SurfaceConfig {
             clearance_cells: 3,
             closing_passes: 0,
@@ -1577,14 +1382,14 @@ fn thunder_doorway_plan_route() {
     cfg.body_clearance_above_m = 0.35;
     cfg.body_clearance_below_m = 0.05;
 
-    let (state, bounds) = planner_state_from_cells(occupied, Vec::new(), &cfg, 0.20);
+    let (state, bounds) = planner_state_from_cells(occupied, &cfg, 0.20);
     let ext = [planner::LtMlsExternalBlockedRegion {
         center: LtMlsPoint { x: 0.10, y: 0.55, z: 0.45 },
         radius_xy_m: 0.10,
         min_z: 0.25,
         max_z: 0.85,
     }];
-    let (route, meta) = planner::plan_route(
+    let (route, meta) = test_plan_route(
         &state,
         &cfg,
         0.20,
@@ -1593,676 +1398,10 @@ fn thunder_doorway_plan_route() {
         pt_pose(0.90, 0.10, 0.55),
         &[],
         &ext,
-        || false,
     )
     .expect("plan_route succeeds");
     assert_eq!(meta.outcome, planner::LT_MLS_OUTCOME_FOUND, "doorway route must succeed");
     assert!(route.len() >= 2);
-}
-
-// Verifies incremental wall patching on a large floor matches a full rebuild within the
-// clearance+buffer band across both obstacle insertion and removal while keeping adjacency lazy.
-#[test]
-fn wall_patch_matches_full_rebuild() {
-    let mut occupied = Vec::new();
-    for x in 0..80 {
-        for y in 0..80 {
-            occupied.push(SurfaceCell::new(x, y, 0));
-        }
-    }
-    let scfg = SurfaceConfig {
-        clearance_cells: 3,
-        ..SurfaceConfig::default()
-    };
-    let gcfg = GraphConfig {
-        node_spacing_cells: 2,
-        max_link_cells: 2,
-        wall_clearance_cells: 2,
-        wall_buffer_cells: 2,
-        wall_buffer_weight: 0.5,
-        max_step_cells: 2,
-        horizontal_hop_cells: 2,
-        ..GraphConfig::default()
-    };
-    let mut state = PlannerState::new(occupied, Vec::new(), scfg, gcfg);
-    // Insert a 2x2 pillar in the center, then remove part of it via two consecutive updates.
-    let reg = RegionBounds::new(40, 41, 40, 41, 0, 3);
-    let mut pillar = Vec::new();
-    for x in 40..=41 {
-        for y in 40..=41 {
-            for z in 0..=3 {
-                pillar.push(SurfaceCell::new(x, y, z));
-            }
-        }
-    }
-    state.update_region(reg, &pillar, &[]).expect("insert pillar");
-    let qcfg = LtMlsGroundConfig {
-        resolution: 0.20,
-        robot_radius: 0.25,
-        body_height: 0.60,
-        ..LtMlsGroundConfig::default()
-    };
-    let _ = state
-        .query_ground(
-            pt_pose(2.0, 2.0, 0.20),
-            pt_pose(14.0, 14.0, 0.20),
-            qcfg,
-            &[],
-            || false,
-        )
-        .expect("route around inserted pillar");
-    let qs_after_add = state.query_surface.get().expect("rebuilt surface");
-    let full_after_add = PlannerState::new(state.occupied().to_vec(), Vec::new(), scfg, gcfg);
-    let qs_full_add = full_after_add.query_surface.get().unwrap();
-    let band = (gcfg.wall_clearance_cells + gcfg.wall_buffer_cells) as f32;
-    for x in 0..80 {
-        for y in 0..80 {
-            let c = SurfaceCell::new(x, y, 0);
-            let got = qs_after_add.wall_dist(c);
-            let exp = qs_full_add.wall_dist(c);
-            assert_eq!(got.is_some(), exp.is_some(), "surface presence mismatch at {c:?}");
-            if let (Some(g), Some(e)) = (got, exp) {
-                if e <= band + 1e-3 || g <= band + 1e-3 {
-                    assert!(
-                        (g - e).abs() < 1e-4,
-                        "wall distance mismatch at {c:?}: patched={g}, full={e}"
-                    );
-                }
-            }
-        }
-    }
-    // Remove pillar and verify wall distances clear back to match a fresh rebuild.
-    let floor_only = vec![
-        SurfaceCell::new(40, 40, 0),
-        SurfaceCell::new(40, 41, 0),
-        SurfaceCell::new(41, 40, 0),
-        SurfaceCell::new(41, 41, 0),
-    ];
-    state
-        .update_region(reg, &floor_only, &[])
-        .expect("remove pillar");
-    let _ = state
-        .query_ground(
-            pt_pose(2.0, 2.0, 0.20),
-            pt_pose(14.0, 14.0, 0.20),
-            qcfg,
-            &[],
-            || false,
-        )
-        .expect("route after removing pillar");
-    let qs_after_rm = state.query_surface.get().expect("rebuilt surface");
-    let full_after_rm = PlannerState::new(state.occupied().to_vec(), Vec::new(), scfg, gcfg);
-    let qs_full_rm = full_after_rm.query_surface.get().unwrap();
-    for x in 0..80 {
-        for y in 0..80 {
-            let c = SurfaceCell::new(x, y, 0);
-            if let (Some(g), Some(e)) = (qs_after_rm.wall_dist(c), qs_full_rm.wall_dist(c)) {
-                if e <= band + 1e-3 || g <= band + 1e-3 {
-                    assert!(
-                        (g - e).abs() < 1e-4,
-                        "wall distance mismatch after removal at {c:?}: patched={g}, full={e}"
-                    );
-                }
-            }
-        }
-    }
-}
-
-// Verifies overlapping XY updates on two separate floors keep 1F dirty/overlay wall distances exact.
-#[test]
-fn wall_patch_multistory_xy_overlap() {
-    let mut occupied = Vec::new();
-    for x in 0..80 {
-        for y in 0..80 {
-            occupied.push(SurfaceCell::new(x, y, 0));
-            occupied.push(SurfaceCell::new(x, y, 15));
-        }
-    }
-    // Initial 2x2 pillar on 1F plus a permanent wall nearby so wall distances are finite.
-    for x in 40..=41 {
-        for y in 40..=41 {
-            for z in 1..=3 {
-                occupied.push(SurfaceCell::new(x, y, z));
-            }
-        }
-    }
-    for y in 36..=45 {
-        for z in 1..=3 {
-            occupied.push(SurfaceCell::new(43, y, z));
-        }
-    }
-    let scfg = SurfaceConfig {
-        clearance_cells: 3,
-        ..SurfaceConfig::default()
-    };
-    let gcfg = GraphConfig {
-        node_spacing_cells: 1,
-        max_link_cells: 2,
-        wall_clearance_cells: 1,
-        wall_buffer_cells: 2,
-        wall_buffer_weight: 0.5,
-        max_slope: 0.7,
-        max_step_cells: 2,
-        horizontal_hop_cells: 2,
-        ..GraphConfig::default()
-    };
-    let mut state = PlannerState::new(occupied, Vec::new(), scfg, gcfg);
-    let qcfg = LtMlsGroundConfig {
-        resolution: 0.20,
-        robot_radius: 0.31,
-        body_height: 0.60,
-        ..LtMlsGroundConfig::default()
-    };
-    let _ = state
-        .query_ground(
-            pt_pose(2.0, 2.0, 0.20),
-            pt_pose(14.0, 14.0, 0.20),
-            qcfg,
-            &[],
-            || false,
-        )
-        .expect("initial 1F route");
-
-    // 1) Clear the 1F pillar (adds new 1F floor cells into overlay and marks 1F dirty).
-    let reg_1f = RegionBounds::new(40, 41, 40, 41, 0, 3);
-    let floor_1f = vec![
-        SurfaceCell::new(40, 40, 0),
-        SurfaceCell::new(40, 41, 0),
-        SurfaceCell::new(41, 40, 0),
-        SurfaceCell::new(41, 41, 0),
-    ];
-    state.update_region(reg_1f, &floor_1f, &[]).expect("clear 1F pillar");
-
-    // 2) Add a wider obstacle directly above on 2F whose XY graph_window encloses 1F's wall_pad.
-    let reg_2f = RegionBounds::new(38, 43, 38, 43, 15, 18);
-    let mut block_2f = Vec::new();
-    for x in 38..=43 {
-        for y in 38..=43 {
-            for z in 15..=18 {
-                block_2f.push(SurfaceCell::new(x, y, z));
-            }
-        }
-    }
-    state.update_region(reg_2f, &block_2f, &[]).expect("add 2F block");
-
-    let _ = state
-        .query_ground(
-            pt_pose(2.0, 2.0, 0.20),
-            pt_pose(14.0, 14.0, 0.20),
-            qcfg,
-            &[],
-            || false,
-        )
-        .expect("post-update 1F route");
-    let qs_patched = state.query_surface.get().expect("rebuilt query surface");
-    let full = PlannerState::new(state.occupied().to_vec(), Vec::new(), scfg, gcfg);
-    let qs_full = full.query_surface.get().expect("full query surface");
-    let band = (gcfg.wall_clearance_cells + gcfg.wall_buffer_cells) as f32;
-    for z in [0, 15] {
-        for x in 30..=52 {
-            for y in 30..=52 {
-                let c = SurfaceCell::new(x, y, z);
-                let got = qs_patched.wall_dist(c);
-                let exp = qs_full.wall_dist(c);
-                assert_eq!(got.is_some(), exp.is_some(), "presence mismatch at {c:?}");
-                if let (Some(g), Some(e)) = (got, exp) {
-                    if e <= band + 1e-3 || g <= band + 1e-3 || !g.is_finite() {
-                        assert!(
-                            (g - e).abs() < 1e-4,
-                            "wall distance mismatch at {c:?}: patched={g}, full={e}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-}
-
-// Verifies clearing an obstacle on a staircase updates adjacent lower/upper treads identically to a full rebuild.
-#[test]
-fn wall_patch_stairs_clear_parity() {
-    let mut occupied = Vec::new();
-    // Large flat surrounding deck so incremental patch stays well below the 50% full-rebuild cutoff.
-    for x in 0..80 {
-        for y in 0..80 {
-            if !(20..=35).contains(&x) || !(35..=44).contains(&y) {
-                occupied.push(SurfaceCell::new(x, y, 0));
-            }
-        }
-    }
-    // 16-step staircase rising +1 cell Z per +1 cell X across x=20..=35, y=35..=44.
-    for x in 20..=35 {
-        let z = x - 20;
-        for y in 35..=44 {
-            occupied.push(SurfaceCell::new(x, y, z));
-        }
-    }
-    // Initial obstacle sitting across mid-stair tread x=28 (z=8, obstacle voxels z=9..=11).
-    for y in 38..=41 {
-        for z in 9..=11 {
-            occupied.push(SurfaceCell::new(28, y, z));
-        }
-    }
-    let scfg = SurfaceConfig {
-        clearance_cells: 3,
-        ..SurfaceConfig::default()
-    };
-    let gcfg = GraphConfig {
-        node_spacing_cells: 1,
-        max_link_cells: 2,
-        wall_clearance_cells: 1,
-        wall_buffer_cells: 2,
-        wall_buffer_weight: 0.5,
-        max_slope: 1.1,
-        max_step_cells: 2,
-        horizontal_hop_cells: 2,
-        ..GraphConfig::default()
-    };
-    let mut state = PlannerState::new(occupied, Vec::new(), scfg, gcfg);
-    let qcfg = LtMlsGroundConfig {
-        resolution: 0.20,
-        robot_radius: 0.31,
-        body_height: 0.60,
-        max_slope: 1.1,
-        max_step: 0.40,
-        ..LtMlsGroundConfig::default()
-    };
-    let _ = state
-        .query_ground(
-            pt_pose(2.0, 2.0, 0.20),
-            pt_pose(14.0, 14.0, 0.20),
-            qcfg,
-            &[],
-            || false,
-        )
-        .expect("initial query");
-
-    // Clear obstacle voxels above tread x=28 (z=8).
-    let clear_reg = RegionBounds::new(28, 28, 38, 41, 8, 11);
-    let tread_only: Vec<SurfaceCell> = (38..=41).map(|y| SurfaceCell::new(28, y, 8)).collect();
-    state
-        .update_region(clear_reg, &tread_only, &[])
-        .expect("clear stair obstacle");
-
-    let _ = state
-        .query_ground(
-            pt_pose(2.0, 2.0, 0.20),
-            pt_pose(14.0, 14.0, 0.20),
-            qcfg,
-            &[],
-            || false,
-        )
-        .expect("post-clear query");
-    let qs_patched = state.query_surface.get().expect("rebuilt surface");
-    let full = PlannerState::new(state.occupied().to_vec(), Vec::new(), scfg, gcfg);
-    let qs_full = full.query_surface.get().expect("full surface");
-    let band = (gcfg.wall_clearance_cells + gcfg.wall_buffer_cells) as f32;
-    for x in 20..=35 {
-        let z = x - 20;
-        for y in 35..=44 {
-            let c = SurfaceCell::new(x, y, z);
-            let got = qs_patched.wall_dist(c);
-            let exp = qs_full.wall_dist(c);
-            assert_eq!(got.is_some(), exp.is_some(), "presence mismatch at {c:?}");
-            if let (Some(g), Some(e)) = (got, exp) {
-                if e <= band + 1e-3 || g <= band + 1e-3 || !g.is_finite() {
-                    assert!(
-                        (g - e).abs() < 1e-4,
-                        "stair wall distance mismatch at {c:?}: patched={g}, full={e}"
-                    );
-                }
-            }
-        }
-    }
-}
-
-// Bounded interior `update_region` patches both `query_surface` and `geometry_index`
-// in-place so the immediate post-update query runs with zero cold cache rebuild.
-#[test]
-fn update_region_keeps_caches_hot() {
-    let scfg = SurfaceConfig {
-        clearance_cells: 3,
-        closing_passes: 0,
-        closing_radius_cells: 0.0,
-    };
-    let gcfg = GraphConfig {
-        node_spacing_cells: 2,
-        max_link_cells: 3,
-        wall_clearance_cells: 0,
-        wall_buffer_cells: 2,
-        wall_buffer_weight: 0.5,
-        step_penalty_weight: 0.0,
-        max_slope: 0.0,
-        max_step_cells: 2,
-        horizontal_hop_cells: 1,
-    };
-    let mut occ = Vec::new();
-    for x in 0..60 {
-        for y in 0..60 {
-            occ.push(SurfaceCell::new(x, y, 0));
-        }
-    }
-    let mut state = PlannerState::new(occ, Vec::new(), scfg, gcfg);
-    assert!(state.query_surface.get().is_some());
-    assert!(state.geometry_index.get().is_some());
-
-    let reg = RegionBounds::new(28, 30, 28, 30, 0, 4);
-    let mut pillar = Vec::new();
-    for x in 28..=30 {
-        for y in 28..=30 {
-            for z in 0..=4 {
-                pillar.push(SurfaceCell::new(x, y, z));
-            }
-        }
-    }
-    let rep = state.update_region(reg, &pillar, &[]).expect("add pillar");
-    assert!(rep.graph_rebuilt_globally);
-    assert!(
-        state.query_surface.get().is_some(),
-        "query_surface must remain eagerly populated after update_region"
-    );
-    assert!(
-        state.geometry_index.get().is_some(),
-        "geometry_index must remain eagerly populated after update_region"
-    );
-    let idx = state.geometry_index.get().unwrap();
-    assert_eq!(idx.occupied_levels(29, 29), Some(&[0, 1, 2, 3, 4][..]));
-
-    // Clear pillar back to floor and confirm occupied & surface caches stay hot and exact.
-    let mut floor = Vec::new();
-    for x in 28..=30 {
-        for y in 28..=30 {
-            floor.push(SurfaceCell::new(x, y, 0));
-        }
-    }
-    let rep2 = state.update_region(reg, &floor, &[]).expect("clear pillar");
-    assert!(rep2.graph_rebuilt_globally);
-    assert!(state.query_surface.get().is_some());
-    assert!(state.geometry_index.get().is_some());
-    assert_eq!(
-        state.geometry_index.get().unwrap().occupied_levels(29, 29),
-        Some(&[0][..])
-    );
-}
-
-// Sealing a narrow corridor splits one connected component into two, and clearing it
-// re-merges both components; incremental `CsrNodeLinks` + perimeter-BFS must match exact reachability.
-#[test]
-fn incremental_patch_handles_split_and_remerge() {
-    let scfg = SurfaceConfig {
-        clearance_cells: 3,
-        closing_passes: 0,
-        closing_radius_cells: 0.0,
-    };
-    let gcfg = GraphConfig {
-        node_spacing_cells: 2,
-        max_link_cells: 2,
-        wall_clearance_cells: 0,
-        wall_buffer_cells: 1,
-        wall_buffer_weight: 0.5,
-        step_penalty_weight: 0.0,
-        max_slope: 0.0,
-        max_step_cells: 2,
-        horizontal_hop_cells: 1,
-    };
-    // Build a 40x8 corridor framed by solid side walls so blocking x=19..21 splits it completely.
-    let mut occ = Vec::new();
-    for x in 0..40 {
-        for y in 0..8 {
-            occ.push(SurfaceCell::new(x, y, 0));
-            if y == 0 || y == 7 {
-                for z in 1..=4 {
-                    occ.push(SurfaceCell::new(x, y, z));
-                }
-            }
-        }
-    }
-    let mut state = PlannerState::new(occ, Vec::new(), scfg, gcfg);
-    let qcfg = LtMlsGroundConfig {
-        resolution: 0.20,
-        robot_radius: 0.15,
-        body_height: 0.60,
-        max_step: 0.40,
-        max_slope: 0.70,
-        z_tolerance: 0.40,
-        max_snap_cells: 3,
-        max_iterations: 100_000,
-        smooth: 0,
-    };
-    let mk_pose = |x: f64, y: f64| LtMlsPose {
-        point: LtMlsPoint { x, y, z: 0.20 },
-        yaw: 0.0,
-        has_yaw: 0,
-    };
-    let start = mk_pose(0.7, 0.8);
-    let goal = mk_pose(7.3, 0.8);
-    assert!(state.query_ground(start, goal, qcfg, &[], || false).is_ok());
-
-    // Seal the corridor across x=19..=21, y=1..=6 -> must split components and fail reachability.
-    let reg = RegionBounds::new(19, 21, 1, 6, 0, 4);
-    let mut seal = Vec::new();
-    for x in 19..=21 {
-        for y in 1..=6 {
-            for z in 0..=4 {
-                seal.push(SurfaceCell::new(x, y, z));
-            }
-        }
-    }
-    let _ = state.update_region(reg, &seal, &[]).expect("seal corridor");
-    assert!(
-        state.query_ground(start, goal, qcfg, &[], || false).is_err(),
-        "sealed corridor must be unreachable after incremental component split"
-    );
-
-    // Clear the wall back to floor -> must re-merge components and restore reachability.
-    let mut open = Vec::new();
-    for x in 19..=21 {
-        for y in 1..=6 {
-            open.push(SurfaceCell::new(x, y, 0));
-        }
-    }
-    let _ = state.update_region(reg, &open, &[]).expect("reopen corridor");
-    assert!(
-        state.query_ground(start, goal, qcfg, &[], || false).is_ok(),
-        "reopened corridor must restore reachability after incremental component merge"
-    );
-}
-
-// Sparse ColumnGrid (>4M bbox area, e.g. large mines/caves) must keep query_surface
-// and geometry_index hot across local update_region edits without cold rebuilds.
-#[test]
-fn sparse_grid_patch_keeps_cache() {
-    let scfg = SurfaceConfig {
-        clearance_cells: 3,
-        closing_passes: 0,
-        closing_radius_cells: 0.0,
-    };
-    let gcfg = GraphConfig {
-        node_spacing_cells: 2,
-        max_link_cells: 3,
-        wall_clearance_cells: 0,
-        wall_buffer_cells: 2,
-        wall_buffer_weight: 0.5,
-        step_penalty_weight: 0.0,
-        max_slope: 0.70,
-        max_step_cells: 2,
-        horizontal_hop_cells: 2,
-    };
-    let mut occ = Vec::new();
-    for x in 0..30 {
-        for y in 0..8 {
-            occ.push(SurfaceCell::new(x, y, 0));
-            if y == 0 || y == 7 {
-                for z in 1..=4 {
-                    occ.push(SurfaceCell::new(x, y, z));
-                }
-            }
-        }
-    }
-    // Distant anchor forces XY bbox area (5000 x 5000 = 25M) > MAX_DENSE_GRID_AREA (16M).
-    occ.push(SurfaceCell::new(5000, 5000, 0));
-    let mut state = PlannerState::new(occ, Vec::new(), scfg, gcfg);
-    assert!(state.query_surface.get().is_some());
-    assert!(state.geometry_index.get().is_some());
-
-    let qcfg = LtMlsGroundConfig {
-        resolution: 0.20,
-        robot_radius: 0.15,
-        body_height: 0.60,
-        max_step: 0.40,
-        max_slope: 0.70,
-        z_tolerance: 0.40,
-        max_snap_cells: 3,
-        max_iterations: 100_000,
-        smooth: 0,
-    };
-    let mk = |x: f64, y: f64| LtMlsPose {
-        point: LtMlsPoint { x, y, z: 0.20 },
-        yaw: 0.0,
-        has_yaw: 0,
-    };
-    let start = mk(0.7, 0.8);
-    let goal = mk(5.3, 0.8);
-    assert!(state.query_ground(start, goal, qcfg, &[], || false).is_ok());
-
-    // Seal mid-corridor and verify caches stay warm in-place (no cold rebuild needed).
-    let reg = RegionBounds::new(14, 16, 1, 6, 0, 4);
-    let mut seal = Vec::new();
-    for x in 14..=16 {
-        for y in 1..=6 {
-            for z in 0..=4 {
-                seal.push(SurfaceCell::new(x, y, z));
-            }
-        }
-    }
-    let _ = state.update_region(reg, &seal, &[]).expect("seal sparse");
-    assert!(state.query_surface.get().is_some(), "sparse query_surface must stay patched");
-    assert!(state.geometry_index.get().is_some(), "sparse geometry_index must stay patched");
-    assert!(state.query_ground(start, goal, qcfg, &[], || false).is_err());
-
-    let mut open = Vec::new();
-    for x in 14..=16 {
-        for y in 1..=6 {
-            open.push(SurfaceCell::new(x, y, 0));
-        }
-    }
-    let _ = state.update_region(reg, &open, &[]).expect("reopen sparse");
-    assert!(state.query_surface.get().is_some());
-    assert!(state.query_ground(start, goal, qcfg, &[], || false).is_ok());
-}
-
-// Slack-bounded incremental ALT patching must preserve shortest-path optimality when a
-// blocked doorway forces a detour and then reopens a shorter shortcut.
-#[test]
-fn slack_alt_matches_fresh_build() {
-    let scfg = SurfaceConfig {
-        clearance_cells: 3,
-        closing_passes: 0,
-        closing_radius_cells: 0.0,
-    };
-    let gcfg = GraphConfig {
-        node_spacing_cells: 2,
-        max_link_cells: 3,
-        wall_clearance_cells: 0,
-        wall_buffer_cells: 1,
-        wall_buffer_weight: 0.25,
-        step_penalty_weight: 0.0,
-        max_slope: 0.70,
-        max_step_cells: 2,
-        horizontal_hop_cells: 2,
-    };
-    let build_occ = |door_closed: bool| -> Vec<SurfaceCell> {
-        let mut occ = Vec::new();
-        for x in 0..60 {
-            for y in 0..24 {
-                occ.push(SurfaceCell::new(x, y, 0));
-                let border = x == 0 || x == 59 || y == 0 || y == 23;
-                let divider = x == 30 && y >= 7 && y <= 18;
-                let door = door_closed && x == 30 && y >= 1 && y <= 6;
-                if border || divider || door {
-                    for z in 1..=4 {
-                        occ.push(SurfaceCell::new(x, y, z));
-                    }
-                }
-            }
-        }
-        occ
-    };
-    let route_len = |route: &[LtMlsPose]| -> f64 {
-        route
-            .windows(2)
-            .map(|w| {
-                let (a, b) = (w[0].point, w[1].point);
-                (b.x - a.x).hypot(b.y - a.y).hypot(b.z - a.z)
-            })
-            .sum()
-    };
-    let qcfg = LtMlsGroundConfig {
-        resolution: 0.20,
-        robot_radius: 0.15,
-        body_height: 0.60,
-        max_step: 0.40,
-        max_slope: 0.70,
-        z_tolerance: 0.40,
-        max_snap_cells: 3,
-        max_iterations: 200_000,
-        smooth: 0,
-    };
-    let mk = |x: f64, y: f64| LtMlsPose {
-        point: LtMlsPoint { x, y, z: 0.20 },
-        yaw: 0.0,
-        has_yaw: 0,
-    };
-    let start = mk(1.0, 0.7);
-    let goal = mk(10.8, 0.7);
-
-    // Warm ALT on the initially open doorway.
-    let mut state = PlannerState::new(build_occ(false), Vec::new(), scfg, gcfg);
-    let init_route = state.query_ground(start, goal, qcfg, &[], || false).expect("open");
-    let init_len = route_len(&init_route);
-
-    // Close the doorway incrementally and compare against a fresh build.
-    let reg = RegionBounds::new(29, 31, 1, 6, 0, 4);
-    let mut wall = Vec::new();
-    for x in 29..=31 {
-        for y in 1..=6 {
-            wall.push(SurfaceCell::new(x, y, 0));
-            if x == 30 {
-                for z in 1..=4 {
-                    wall.push(SurfaceCell::new(x, y, z));
-                }
-            }
-        }
-    }
-    let _ = state.update_region(reg, &wall, &[]).expect("close door");
-    let detour_route = state.query_ground(start, goal, qcfg, &[], || false).expect("detour");
-    let fresh_closed = PlannerState::new(build_occ(true), Vec::new(), scfg, gcfg);
-    let fresh_detour = fresh_closed
-        .query_ground(start, goal, qcfg, &[], || false)
-        .expect("fresh detour");
-    assert!(route_len(&detour_route) > init_len + 1.0, "closed door must force detour");
-    assert!(
-        (route_len(&detour_route) - route_len(&fresh_detour)).abs() <= 0.45,
-        "patched detour len {:.3} diverged from fresh {:.3}",
-        route_len(&detour_route),
-        route_len(&fresh_detour)
-    );
-
-    // Reopen the doorway (creates a shorter shortcut across existing ALT potentials -> slack path).
-    let mut floor = Vec::new();
-    for x in 29..=31 {
-        for y in 1..=6 {
-            floor.push(SurfaceCell::new(x, y, 0));
-        }
-    }
-    let _ = state.update_region(reg, &floor, &[]).expect("reopen door");
-    let reopened = state.query_ground(start, goal, qcfg, &[], || false).expect("reopen");
-    assert!(
-        (route_len(&reopened) - init_len).abs() <= 0.45,
-        "slack-patched ALT shortcut len {:.3} diverged from fresh open len {:.3}",
-        route_len(&reopened),
-        init_len
-    );
 }
 
 // Multi-tread stairs inside robot_radius must pass smoothing chords and off-center snaps.
@@ -2304,7 +1443,7 @@ fn stair_smoothing_clears_treads() {
             }
         }
     }
-    let state = PlannerState::new(occ, Vec::new(), scfg, gcfg);
+    let state = PlannerState::from_occupied_test(occ, scfg, gcfg);
     let base_cfg = LtMlsGroundConfig {
         resolution: 0.20,
         robot_radius: 0.31,
@@ -2385,7 +1524,7 @@ fn box_blocks_two_hop_disk() {
             }
         }
     }
-    let state = PlannerState::new(occ, Vec::new(), scfg, gcfg);
+    let state = PlannerState::from_occupied_test(occ, scfg, gcfg);
     let qcfg = LtMlsGroundConfig {
         resolution: 0.20,
         robot_radius: 0.31,
@@ -2447,25 +1586,11 @@ fn prod_planner_cfg(thunder_v4: bool) -> crate::planner::LtMlsPlannerConfig {
 fn build_pcd_state(pcd: &str, cfg: &crate::planner::LtMlsPlannerConfig, res: f64) -> PlannerState {
     let (sc, gc, step_limit_m, clearance_m, _wall_clearance_cells) =
         crate::planner::derive_pcd_surface_and_graph_config(cfg, res).expect("pcd config");
-    PlannerState::from_pcd_bytes_with_metric(
+    PlannerState::from_pcd_bytes_with_metric_test(
         pcd.as_bytes(),
         res,
-        SurfaceConfig {
-            clearance_cells: sc.clearance_cells,
-            closing_passes: sc.closing_passes,
-            closing_radius_cells: sc.closing_radius_cells,
-        },
-        GraphConfig {
-            node_spacing_cells: gc.node_spacing_cells,
-            max_link_cells: gc.max_link_cells,
-            wall_clearance_cells: gc.wall_clearance_cells,
-            wall_buffer_cells: gc.wall_buffer_cells,
-            wall_buffer_weight: gc.wall_buffer_weight,
-            step_penalty_weight: gc.step_penalty_weight,
-            max_slope: gc.max_slope,
-            max_step_cells: gc.max_step_cells,
-            horizontal_hop_cells: gc.horizontal_hop_cells,
-        },
+        sc,
+        gc,
         step_limit_m,
         clearance_m,
     )
@@ -2582,7 +1707,7 @@ fn pcd_stair_z_phase_sweep() {
                 has_yaw: 0,
             };
             let (path, meta) =
-                crate::planner::plan_route(&state, &cfg, res, bounds, start, goal, &[], &[], || false)
+                test_plan_route(&state, &cfg, res, bounds, start, goal, &[], &[])
                     .expect("plan_route");
             assert_eq!(
                 meta.outcome,
@@ -2619,7 +1744,7 @@ fn pcd_rotated_noisy_stair_plans() {
                 has_yaw: 0,
             };
             let (path, meta) =
-                crate::planner::plan_route(&state, &cfg, res, bounds, start, goal, &[], &[], || false)
+                test_plan_route(&state, &cfg, res, bounds, start, goal, &[], &[])
                     .expect("plan_route");
             assert_eq!(
                 meta.outcome,
@@ -2656,7 +1781,7 @@ fn endpoint_z_snap_and_cross_floor() {
     for (label, gp) in ok_goals {
         let goal = LtMlsPose { point: gp, yaw: 0.0, has_yaw: 0 };
         let (path, meta) =
-            crate::planner::plan_route(&state, &cfg, res, bounds, start, goal, &[], &[], || false)
+            test_plan_route(&state, &cfg, res, bounds, start, goal, &[], &[])
                 .expect("plan_route");
         assert_eq!(
             meta.outcome,
@@ -2674,7 +1799,7 @@ fn endpoint_z_snap_and_cross_floor() {
             has_yaw: 0,
         };
         let (_, meta) =
-            crate::planner::plan_route(&state, &cfg, res, bounds, start, bad_goal, &[], &[], || false)
+            test_plan_route(&state, &cfg, res, bounds, start, bad_goal, &[], &[])
                 .expect("plan_route");
         assert_eq!(
             meta.outcome,
@@ -2714,7 +1839,7 @@ fn pcd_high_box_rejected_and_cached() {
         let start = LtMlsPose { point: LtMlsPoint { x: 0.8, y: 1.0, z: sh }, yaw: 0.0, has_yaw: 0 };
         let goal = LtMlsPose { point: LtMlsPoint { x: 3.2, y: 1.0, z: sh }, yaw: 0.0, has_yaw: 0 };
         let (_, meta) =
-            crate::planner::plan_route(&state, &cfg, res, bounds, start, goal, &[], &[], || false)
+            test_plan_route(&state, &cfg, res, bounds, start, goal, &[], &[])
                 .expect("plan_route");
         assert_eq!(
             meta.outcome,
@@ -2742,7 +1867,7 @@ fn pcd_high_box_rejected_and_cached() {
     let start = LtMlsPose { point: LtMlsPoint { x: 0.8, y: 1.3, z: sh }, yaw: 0.0, has_yaw: 0 };
     let goal = LtMlsPose { point: LtMlsPoint { x: 3.4, y: 1.3, z: sh }, yaw: 0.0, has_yaw: 0 };
     let (route, meta) =
-        crate::planner::plan_route(&state, &cfg, res, bounds, start, goal, &[], &[], || false)
+        test_plan_route(&state, &cfg, res, bounds, start, goal, &[], &[])
             .expect("detour plan");
     assert_eq!(meta.outcome, crate::planner::LT_MLS_OUTCOME_FOUND);
     for p in &route {
@@ -2764,7 +1889,7 @@ fn pcd_high_box_rejected_and_cached() {
     let top_goal =
         LtMlsPose { point: LtMlsPoint { x: 2.10, y: 1.30, z: 0.40 + sh }, yaw: 0.0, has_yaw: 0 };
     let (_, top_meta) =
-        crate::planner::plan_route(&state, &cfg, res, bounds, start, top_goal, &[], &[], || false)
+        test_plan_route(&state, &cfg, res, bounds, start, top_goal, &[], &[])
             .expect("box top plan");
     assert_eq!(
         top_meta.outcome,
@@ -2799,12 +1924,12 @@ fn pcd_high_box_rejected_and_cached() {
     assert_eq!(restored.metric_step_limit_m, state.metric_step_limit_m);
     assert!(!restored.query_surface.get().unwrap().has_materialized_adjacency());
     let (r_route, r_meta) =
-        crate::planner::plan_route(&restored, &cfg, res, bounds, start, goal, &[], &[], || false)
+        test_plan_route(&restored, &cfg, res, bounds, start, goal, &[], &[])
             .expect("cached detour");
     assert_eq!(r_meta.outcome, crate::planner::LT_MLS_OUTCOME_FOUND);
     assert_eq!(r_route.len(), route.len());
     let (_, r_top_meta) =
-        crate::planner::plan_route(&restored, &cfg, res, bounds, start, top_goal, &[], &[], || false)
+        test_plan_route(&restored, &cfg, res, bounds, start, top_goal, &[], &[])
             .expect("cached box top");
     assert_eq!(r_top_meta.outcome, crate::planner::LT_MLS_OUTCOME_EXHAUSTED);
 }
@@ -2830,71 +1955,10 @@ fn flat_jitter_with_slope_limit() {
     let start = LtMlsPose { point: LtMlsPoint { x: 0.45, y: 0.95, z: 0.0 }, yaw: 0.0, has_yaw: 0 };
     let goal = LtMlsPose { point: LtMlsPoint { x: 3.65, y: 0.95, z: 0.0 }, yaw: 0.0, has_yaw: 0 };
     let (route, meta) =
-        crate::planner::plan_route(&state, &cfg, res, bounds, start, goal, &[], &[], || false)
+        test_plan_route(&state, &cfg, res, bounds, start, goal, &[], &[])
             .expect("plan flat jitter");
     assert_eq!(meta.outcome, crate::planner::LT_MLS_OUTCOME_FOUND);
     assert!(route.len() >= 2);
-}
-
-// Incremental patch updates sparse_alt, interpolates inferred surface_z, and round-trips cache.
-#[test]
-fn patch_invalidates_and_saves() {
-    let res = 0.20;
-    let cfg = prod_planner_cfg(false);
-    let mut pts = Vec::new();
-    for ix in 0..=20 {
-        for iy in 0..=10 {
-            pts.push((ix as f64 * 0.20 + 0.10, iy as f64 * 0.20 + 0.10, -0.02));
-        }
-    }
-    let mut state = build_pcd_state(&ascii_pcd_from_points(&pts), &cfg, res);
-    let bounds = crate::planner::compute_metric_bounds(&state, &cfg, res);
-    let start = LtMlsPose { point: LtMlsPoint { x: 0.45, y: 1.05, z: 0.0 }, yaw: 0.0, has_yaw: 0 };
-    let goal = LtMlsPose { point: LtMlsPoint { x: 3.65, y: 1.05, z: 0.0 }, yaw: 0.0, has_yaw: 0 };
-    let (_, m0) =
-        crate::planner::plan_route(&state, &cfg, res, bounds, start, goal, &[], &[], || false)
-            .expect("initial plan");
-    assert_eq!(m0.outcome, crate::planner::LT_MLS_OUTCOME_FOUND);
-
-    // Punch a 1-cell hole that closing fills as inferred, forcing a rebuild.
-    let region = RegionBounds::new(10, 10, 5, 5, -2, 2);
-    let rep = state.update_region(region, &[], &[]).expect("patch hole");
-    assert!(rep.route_replan_required);
-    let (route_p, mp) =
-        crate::planner::plan_route(&state, &cfg, res, bounds, start, goal, &[], &[], || false)
-            .expect("patched plan");
-    assert_eq!(mp.outcome, crate::planner::LT_MLS_OUTCOME_FOUND);
-
-    let qs = state.query_surface.get().expect("query surface");
-    let hole_cell = SurfaceCell::new(10, 5, -1);
-    if let Some(hz) = qs.surface_z_for_cell(hole_cell) {
-        assert!((hz - (-0.02)).abs() < 0.03, "expected interpolated surface_z near -0.02, got {hz}");
-    }
-
-    let cache_path = std::env::temp_dir().join(format!("lingtu_mls_patch_{}.bin", std::process::id()));
-    let profile = crate::session::preparation_profile(&cfg);
-    let cmeta = crate::CacheMeta {
-        map_id: "patch_rt",
-        content_epoch: 2,
-        frame_id: "map",
-        source_file_size: 11,
-        source_mtime_ns: 22,
-        profile: &profile,
-        traj_present_tag: 0,
-        traj_file_size: 0,
-        traj_mtime_ns: 0,
-        traj_prior_enabled: true,
-        voxel_resolution_override_m: 0.0,
-    };
-    crate::cache::save_to_file(&state, 4, &cache_path, &cmeta).expect("save patched cache");
-    let (restored, rev) = crate::cache::load_from_file(&cache_path, &cmeta).expect("load patched cache");
-    let _ = std::fs::remove_file(&cache_path);
-    assert_eq!(rev, 4);
-    let (r_route, rm) =
-        crate::planner::plan_route(&restored, &cfg, res, bounds, start, goal, &[], &[], || false)
-            .expect("reloaded plan");
-    assert_eq!(rm.outcome, crate::planner::LT_MLS_OUTCOME_FOUND);
-    assert_eq!(r_route.len(), route_p.len());
 }
 
 // P1-5: 0.09 m -> 0.31 m (0.22 m real step across cz=-1 -> cz=+1) must output real metric Z,
@@ -2948,7 +2012,7 @@ fn metric_waypoint_z_no_phantom_jump() {
     let start = LtMlsPose { point: LtMlsPoint { x: 0.6, y: 1.0, z: 0.09 + sh }, yaw: 0.0, has_yaw: 0 };
     let goal = LtMlsPose { point: LtMlsPoint { x: 3.4, y: 1.0, z: 0.31 + sh }, yaw: 0.0, has_yaw: 0 };
     let (route, meta) =
-        crate::planner::plan_route(&state, &cfg, res, bounds, start, goal, &[], &[], || false)
+        test_plan_route(&state, &cfg, res, bounds, start, goal, &[], &[])
             .expect("plan_route");
     assert_eq!(meta.outcome, crate::planner::LT_MLS_OUTCOME_FOUND);
     assert!((route.first().unwrap().point.z - (0.09 + sh)).abs() < 0.02);
@@ -3026,35 +2090,6 @@ fn clear_observed_keeps_metric_floor_z() {
     let cleared_ok = session.run(&pcd_path, &id, &req, &[], || false).expect("cleared floor plan");
     assert!(cleared_ok.ok, "cleared floor must be reachable");
     let _ = std::fs::remove_file(&pcd_path);
-
-    // Part B: existing inferred surface cell transitioning to observed updates surface_z in-place.
-    let mut hole_pts = Vec::new();
-    for ix in 0..=20 {
-        for iy in 0..=10 {
-            if ix == 10 && iy == 5 {
-                continue;
-            }
-            hole_pts.push((ix as f64 * res + 0.10, iy as f64 * res + 0.10, 0.18));
-        }
-    }
-    let mut state = build_pcd_state(&ascii_pcd_from_points(&hole_pts), &prod_planner_cfg(false), res);
-    let hole = SurfaceCell::new(10, 5, 0);
-    let before_z = state.query_surface.get().unwrap().surface_z_for_cell(hole).expect("inferred cell");
-    assert!((before_z - 0.18).abs() < 0.02);
-    let rep = state
-        .update_region_with_z(
-            RegionBounds::new(10, 10, 5, 5, 0, 0),
-            &[hole],
-            Some(&[0.115_f32]),
-            &[],
-        )
-        .expect("refresh inferred cell");
-    assert!(rep.route_replan_required);
-    let after_z = state
-        .query_surface()
-        .surface_z_for_cell(hole)
-        .expect("observed cell");
-    assert!((after_z - 0.115).abs() < 1e-4, "expected refreshed observed z=0.115, got {after_z}");
 }
 
 // P1-3: unsupported lower-floor clicks must never snap upward +0.40 m onto a raised platform,
@@ -3079,14 +2114,14 @@ fn off_surface_rejects_upward_platform() {
     let plat_pose = LtMlsPose { point: LtMlsPoint { x: 3.0, y: 1.0, z: 0.40 + sh }, yaw: 0.0, has_yaw: 0 };
     let void_low = LtMlsPose { point: LtMlsPoint { x: 1.85, y: 1.0, z: 0.00 + sh }, yaw: 0.0, has_yaw: 0 };
     let (_, g_meta) =
-        crate::planner::plan_route(&state, &cfg, res, bounds, plat_pose, void_low, &[], &[], || false)
+        test_plan_route(&state, &cfg, res, bounds, plat_pose, void_low, &[], &[])
             .expect("void goal plan");
     assert_eq!(g_meta.outcome, crate::planner::LT_MLS_OUTCOME_EXHAUSTED);
     assert_eq!(g_meta.endpoint_failure, crate::planner::LT_MLS_ENDPOINT_FAIL_GOAL_SNAP);
 
     // Symmetric unsupported start 0.40 m below the platform edge -> rejected.
     let (_, s_meta) =
-        crate::planner::plan_route(&state, &cfg, res, bounds, void_low, plat_pose, &[], &[], || false)
+        test_plan_route(&state, &cfg, res, bounds, void_low, plat_pose, &[], &[])
             .expect("void start plan");
     assert_eq!(s_meta.outcome, crate::planner::LT_MLS_OUTCOME_EXHAUSTED);
     assert_eq!(s_meta.endpoint_failure, crate::planner::LT_MLS_ENDPOINT_FAIL_START_SNAP);
@@ -3157,7 +2192,7 @@ fn coarse_res_rejects_same_layer_curb() {
     let start = LtMlsPose { point: LtMlsPoint { x: 0.8, y: 1.2, z: 0.21 + sh }, yaw: 0.0, has_yaw: 0 };
     let goal = LtMlsPose { point: LtMlsPoint { x: 4.0, y: 1.2, z: 0.56 + sh }, yaw: 0.0, has_yaw: 0 };
     let (_, meta) =
-        crate::planner::plan_route(&state, &cfg, res, bounds, start, goal, &[], &[], || false)
+        test_plan_route(&state, &cfg, res, bounds, start, goal, &[], &[])
             .expect("coarse curb plan");
     assert_eq!(
         meta.outcome,
@@ -3179,7 +2214,7 @@ fn coarse_res_rejects_same_layer_curb() {
     let box_bounds = crate::planner::compute_metric_bounds(&box_state, &cfg, res);
     let b_start = LtMlsPose { point: LtMlsPoint { x: 0.8, y: 2.4, z: 0.21 + sh }, yaw: 0.0, has_yaw: 0 };
     let b_goal = LtMlsPose { point: LtMlsPoint { x: 5.6, y: 2.4, z: 0.21 + sh }, yaw: 0.0, has_yaw: 0 };
-    let (detour, d_meta) = crate::planner::plan_route(
+    let (detour, d_meta) = test_plan_route(
         &box_state,
         &cfg,
         res,
@@ -3188,7 +2223,6 @@ fn coarse_res_rejects_same_layer_curb() {
         b_goal,
         &[],
         &[],
-        || false,
     )
     .expect("coarse island detour");
     assert_eq!(d_meta.outcome, crate::planner::LT_MLS_OUTCOME_FOUND);
@@ -3217,7 +2251,7 @@ fn nogo_respects_body_offset() {
     cfg.support_height_m = 0.35;
     cfg.body_clearance_below_m = 0.10;
     cfg.body_clearance_above_m = 0.24;
-    let (state, bounds) = planner_state_from_cells(occupied, Vec::new(), &cfg, res);
+    let (state, bounds) = planner_state_from_cells(occupied, &cfg, res);
     let no_go = [LtMlsMetricRegion {
         min: LtMlsPoint { x: -0.20, y: -0.20, z: 0.0 },
         max: LtMlsPoint { x: 0.20, y: 0.20, z: 1.0 },
@@ -3225,7 +2259,7 @@ fn nogo_respects_body_offset() {
     let reach = cfg.robot_radius + cfg.body_offset_m;
 
     // Planned route around the centered no-go box must stay clear by full robot_radius + body_offset_m.
-    let (route, meta) = planner::plan_route(
+    let (route, meta) = test_plan_route(
         &state,
         &cfg,
         res,
@@ -3234,7 +2268,6 @@ fn nogo_respects_body_offset() {
         pt_pose(1.40, 0.0, 0.20 + cfg.support_height_m),
         &no_go,
         &[],
-        || false,
     )
     .expect("plan_route succeeds");
     assert_eq!(meta.outcome, planner::LT_MLS_OUTCOME_FOUND);
@@ -3249,7 +2282,7 @@ fn nogo_respects_body_offset() {
     }
 
     // Start pose at 0.35 m from no-go box (> robot_radius 0.25, < reach 0.44) must fail start attach.
-    let (blocked_route, blocked_meta) = planner::plan_route(
+    let (blocked_route, blocked_meta) = test_plan_route(
         &state,
         &cfg,
         res,
@@ -3258,7 +2291,6 @@ fn nogo_respects_body_offset() {
         pt_pose(1.40, 0.0, 0.20 + cfg.support_height_m),
         &no_go,
         &[],
-        || false,
     )
     .expect("plan_route returns blocked meta");
     assert!(blocked_route.is_empty());
@@ -3307,7 +2339,7 @@ fn bench_lane2_mls() {
             }
         }
     }
-    let mut state = PlannerState::new(occ.clone(), Vec::new(), scfg, gcfg);
+    let state = PlannerState::from_occupied_test(occ.clone(), scfg, gcfg);
     let qcfg = LtMlsGroundConfig {
         resolution: 0.20,
         robot_radius: 0.31,
@@ -3331,29 +2363,7 @@ fn bench_lane2_mls() {
     };
     let _ = state.query_ground(start, goal, qcfg, &[], || false).expect("warmup");
 
-    // 1. Incremental update_region (10 small 5x5 dynamic-obstacle patches with active geometry_index).
-    let t0 = Instant::now();
-    for iter in 0..10 {
-        let bx = 30 + (iter % 5) * 6;
-        let by = 40 + (iter / 5) * 6;
-        let region = RegionBounds::new(bx, bx + 4, by, by + 4, 0, 8);
-        let mut repl = Vec::new();
-        for x in bx..=bx + 4 {
-            for y in by..=by + 4 {
-                repl.push(SurfaceCell::new(x, y, 0));
-                if iter % 2 == 0 && x == bx + 2 && y == by + 2 {
-                    for z in 1..=4 {
-                        repl.push(SurfaceCell::new(x, y, z));
-                    }
-                }
-            }
-        }
-        let rep = state.update_region(region, &repl, &[]).expect("update_region");
-        black_box(rep.surface_cells_rebuilt);
-    }
-    let update_ms = t0.elapsed().as_secs_f64() * 1e3 / 10.0;
-
-    // 2. Cache save + load round-trip on 160x160 state.
+    // 1. Cache save + load round-trip on 160x160 state.
     let cache_path = std::env::temp_dir().join(format!("lingtu_bench_mls_{}.bin", std::process::id()));
     let profile = [0.20_f64, 0.31, 0.74, 0.23];
     let cmeta = CacheMeta {
@@ -3399,7 +2409,7 @@ fn bench_lane2_mls() {
             }
         }
     }
-    let corr_state = PlannerState::new(corr, Vec::new(), scfg, gcfg_dense);
+    let corr_state = PlannerState::from_occupied_test(corr, scfg, gcfg_dense);
     let cs = LtMlsPose { point: LtMlsPoint { x: 0.7, y: 0.7, z: 0.2 }, yaw: 0.0, has_yaw: 0 };
     let cg = LtMlsPose { point: LtMlsPoint { x: 119.1, y: 0.7, z: 0.2 }, yaw: 0.0, has_yaw: 0 };
     let _ = corr_state.query_ground(cs, cg, qcfg, &[], || false).expect("corr warmup");
@@ -3411,7 +2421,7 @@ fn bench_lane2_mls() {
     let corr_smooth_ms = t_corr.elapsed().as_secs_f64() * 1e3 / 10.0;
 
     println!(
-        "[LANE2_BENCH mls_core] update_region_5x5={update_ms:.3}ms | cache_save={cache_save_ms:.3}ms | cache_load={cache_load_ms:.3}ms | corr_smooth_600={corr_smooth_ms:.3}ms"
+        "[LANE2_BENCH mls_core] cache_save={cache_save_ms:.3}ms | cache_load={cache_load_ms:.3}ms | corr_smooth_600={corr_smooth_ms:.3}ms"
     );
 }
 
@@ -3553,9 +2563,8 @@ fn narrow_walled_stair_soft_clearance() {
             }
         }
     }
-    let state = PlannerState::new(
+    let state = PlannerState::from_occupied_test(
         occupied,
-        Vec::new(),
         SurfaceConfig {
             clearance_cells: 6,
             ..SurfaceConfig::default()
@@ -3617,9 +2626,8 @@ fn narrow_walled_stair_soft_clearance() {
             }
         }
     }
-    let flat_state = PlannerState::new(
+    let flat_state = PlannerState::from_occupied_test(
         flat,
-        Vec::new(),
         SurfaceConfig {
             clearance_cells: 3,
             ..SurfaceConfig::default()
@@ -3679,9 +2687,8 @@ fn cross_z_stair_gap_bridge() {
                 occupied.push(SurfaceCell::new(x, y, after_z));
             }
         }
-        PlannerState::new(
+        PlannerState::from_occupied_test(
             occupied,
-            Vec::new(),
             SurfaceConfig {
                 clearance_cells: 3,
                 closing_passes: 1,
@@ -3787,9 +2794,8 @@ fn prunes_tiny_isolated_specks() {
         occupied.push(SurfaceCell::new(31 + k * 4, 10, 16));
         occupied.push(SurfaceCell::new(32 + k * 4, 10, 16));
     }
-    let state = PlannerState::new(
+    let state = PlannerState::from_occupied_test(
         occupied,
-        Vec::new(),
         SurfaceConfig {
             clearance_cells: 3,
             ..SurfaceConfig::default()
@@ -3872,9 +2878,8 @@ fn stride2_keeps_narrow_stair() {
         smooth: 1,
     };
     for stride in [1, 2] {
-        let state = PlannerState::new(
+        let state = PlannerState::from_occupied_test(
             occupied.clone(),
-            Vec::new(),
             SurfaceConfig {
                 clearance_cells: 3,
                 ..SurfaceConfig::default()
@@ -3918,7 +2923,7 @@ fn prewarm_alt_cold_and_cache() {
             pcd.push_str(&format!("{:.2} {:.2} 0.00\n", ix as f64 * 0.2 + 0.1, iy as f64 * 0.2 + 0.1));
         }
     }
-    let state = PlannerState::from_pcd_bytes(
+    let state = PlannerState::from_pcd_bytes_test(
         pcd.as_bytes(),
         0.20,
         SurfaceConfig {
@@ -4028,7 +3033,7 @@ fn ramp_pinch_stair_exempt() {
     for p in &pts {
         pcd.push_str(&format!("{:.4} {:.4} {:.4}\n", p[0], p[1], p[2]));
     }
-    let state = PlannerState::from_pcd_bytes_with_step_limit(
+    let state = PlannerState::from_pcd_bytes_with_metric_test(
         pcd.as_bytes(),
         0.20,
         SurfaceConfig {
@@ -4047,6 +3052,7 @@ fn ramp_pinch_stair_exempt() {
             ..GraphConfig::default()
         },
         0.28,
+        0.0,
     )
     .expect("build ramp pinch state");
 
@@ -4106,9 +3112,8 @@ fn stride2_no_hop_deg0_orphans() {
             occupied.push(SurfaceCell::new(x, y, 0));
         }
     }
-    let state = PlannerState::new(
+    let state = PlannerState::from_occupied_test(
         occupied,
-        Vec::new(),
         SurfaceConfig {
             clearance_cells: 3,
             closing_passes: 0,
@@ -4190,7 +3195,7 @@ fn metric_headroom_z_phase_invariant() {
                     has_yaw: 0,
                 };
                 let (_, meta) =
-                    crate::planner::plan_route(&state, cfg, res, bounds, start, goal, &[], &[], || false)
+                    test_plan_route(&state, cfg, res, bounds, start, goal, &[], &[])
                         .expect("plan_route");
                 let ok = meta.outcome == crate::planner::LT_MLS_OUTCOME_FOUND;
                 assert_eq!(
@@ -4230,7 +3235,7 @@ fn metric_headroom_z_phase_invariant() {
             has_yaw: 0,
         };
         let (_, meta) =
-            crate::planner::plan_route(&state, &go2, res, bounds, start, goal, &[], &[], || false)
+            test_plan_route(&state, &go2, res, bounds, start, goal, &[], &[])
                 .expect("plan_route");
         assert_eq!(
             meta.outcome,
@@ -4291,22 +3296,8 @@ fn ghost_cleared_lintel_table_blocked() {
         let state = PlannerState::from_voxel_map_with_metric_and_traj(
             vmap,
             res,
-            SurfaceConfig {
-                clearance_cells: sc.clearance_cells,
-                closing_passes: sc.closing_passes,
-                closing_radius_cells: sc.closing_radius_cells,
-            },
-            GraphConfig {
-                node_spacing_cells: gc.node_spacing_cells,
-                max_link_cells: gc.max_link_cells,
-                wall_clearance_cells: gc.wall_clearance_cells,
-                wall_buffer_cells: gc.wall_buffer_cells,
-                wall_buffer_weight: gc.wall_buffer_weight,
-                step_penalty_weight: gc.step_penalty_weight,
-                max_slope: gc.max_slope,
-                max_step_cells: gc.max_step_cells,
-                horizontal_hop_cells: gc.horizontal_hop_cells,
-            },
+            sc,
+            gc,
             step_limit_m,
             clearance_m,
             wall_clearance_cells,
@@ -4317,7 +3308,7 @@ fn ghost_cleared_lintel_table_blocked() {
         let start = pt_pose(0.60, 1.00, cfg.support_height_m);
         let goal = pt_pose(3.40, 1.00, cfg.support_height_m);
         let (_, meta) =
-            crate::planner::plan_route(&state, &cfg, res, bounds, start, goal, &[], &[], || false)
+            test_plan_route(&state, &cfg, res, bounds, start, goal, &[], &[])
                 .expect("plan_route");
         meta.outcome == crate::planner::LT_MLS_OUTCOME_FOUND
     };
@@ -4469,8 +3460,8 @@ fn offline_prebuild_and_stacked_stair_poses() {
     }
     std::fs::write(tmp.join("poses.txt"), poses).unwrap();
 
-    let id = crate::online::MapIdentity::new("stair_site", 1, "map");
-    let mut cfg = crate::online::default_planner_config();
+    let id = crate::session::MapIdentity::new("stair_site", 1, "map");
+    let mut cfg = crate::session::default_planner_config();
     cfg.support_height_m = 0.45;
     cfg.robot_radius = 0.25;
     cfg.max_step_height = 0.25;
@@ -4485,12 +3476,12 @@ fn offline_prebuild_and_stacked_stair_poses() {
 
     // Online session must hit the prebuilt cache without rebuilding from PCD and route
     // Floor 1 (0.6, 0.0, 0.45) -> stacked Floor 2 directly overhead (0.6, 0.0, 2.05).
-    let session = crate::online::PlannerSession::new(Some(tmp.join(".nav")));
-    let req = crate::online::PlanRequest {
+    let session = crate::session::PlannerSession::new(Some(tmp.join(".nav")));
+    let req = crate::session::PlanRequest {
         start: pt_pose(0.6, 0.0, 0.45),
         goal: pt_pose(0.6, 0.0, 2.05),
         options: cfg,
-        temporary_overlay: crate::online::TemporaryOverlay::default(),
+        temporary_overlay: crate::session::TemporaryOverlay::default(),
     };
     let res = session
         .run(&map_path, &id, &req, &[], || false)

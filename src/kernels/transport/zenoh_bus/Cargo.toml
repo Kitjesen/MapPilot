@@ -25,3 +25,6 @@ futures-channel = "0.3"
 serde_core = "1"
 smallvec = { version = "1", features = ["const_generics", "const_new"] }
 tokio-util = { version = "0.7", features = ["codec", "io", "rt"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

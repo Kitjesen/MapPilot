@@ -92,6 +92,31 @@ impl DepthIntrinsics {
             && self.fx > 1.0
             && self.fy > 1.0
     }
+
+    pub(crate) fn scaled_to(&self, w: u32, h: u32) -> Self {
+        if (self.width == w && self.height == h) || w == 0 || h == 0 {
+            return *self;
+        }
+        let sx = w as f64 / self.width.max(1) as f64;
+        let sy = h as f64 / self.height.max(1) as f64;
+        Self {
+            width: w,
+            height: h,
+            fx: self.fx * sx,
+            fy: self.fy * sy,
+            cx: self.cx * sx,
+            cy: self.cy * sy,
+            depth_scale: self.depth_scale,
+        }
+    }
+}
+
+pub(crate) fn depth_encoding_bpp(enc: &str) -> Option<usize> {
+    match enc {
+        "16UC1" | "mono16" => Some(2),
+        "32FC1" => Some(4),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -122,6 +147,27 @@ impl DepthFrame {
             source: "zenoh",
             inline_intrinsics: None,
         })
+    }
+
+    #[inline]
+    pub(crate) fn read_depth_m(&self, u: usize, v: usize, scale: f64) -> f64 {
+        let Some(bpp) = depth_encoding_bpp(&self.encoding) else {
+            return 0.0;
+        };
+        if u >= self.width as usize || v >= self.height as usize {
+            return 0.0;
+        }
+        let off = v * self.step + u * bpp;
+        if off + bpp > self.data.len() {
+            return 0.0;
+        }
+        if bpp == 2 {
+            let raw = read_u16_le(&self.data, off);
+            if raw == 0 { 0.0 } else { raw as f64 * scale }
+        } else {
+            let val = read_f32_le(&self.data, off);
+            if val.is_finite() && val > 0.0 { val } else { 0.0 }
+        }
     }
 }
 
@@ -260,6 +306,9 @@ pub struct DepthSupplementFilter {
 
 impl DepthSupplementFilter {
     pub fn new(mut cfg: DepthConfig, voxel_size_m: f64) -> Self {
+        let clamp_pos = |v: f64, lo: f64, hi: f64, def: f64| {
+            if v.is_finite() && v > 0.0 { v.clamp(lo, hi) } else { def }
+        };
         cfg.min_range_m = cfg.min_range_m.clamp(0.10, 2.0);
         cfg.max_range_m = cfg.max_range_m.clamp(cfg.min_range_m + 0.10, 5.0);
         cfg.max_hz = cfg.max_hz.clamp(1.0, 30.0);
@@ -267,33 +316,15 @@ impl DepthSupplementFilter {
         cfg.min_frame_hits = cfg.min_frame_hits.max(1);
         cfg.confirm_frames = cfg.confirm_frames.clamp(1, 5);
         cfg.ttl_s = cfg.ttl_s.clamp(0.10, 2.0);
-        cfg.self_filter_half_length_m = if cfg.self_filter_half_length_m.is_finite()
-            && cfg.self_filter_half_length_m > 0.0
-        {
-            cfg.self_filter_half_length_m.clamp(0.10, 1.00)
-        } else {
-            0.28
-        };
-        cfg.self_filter_half_width_m = if cfg.self_filter_half_width_m.is_finite()
-            && cfg.self_filter_half_width_m > 0.0
-        {
-            cfg.self_filter_half_width_m.clamp(0.10, 0.80)
-        } else {
-            0.20
-        };
+        cfg.self_filter_half_length_m = clamp_pos(cfg.self_filter_half_length_m, 0.10, 1.00, 0.28);
+        cfg.self_filter_half_width_m = clamp_pos(cfg.self_filter_half_width_m, 0.10, 0.80, 0.20);
         let enabled = cfg.enabled;
         let cam_to_body = transform_from_xyz_rpy(cfg.camera_to_body);
-        let cam_to_body_r = cam_to_body.rot_matrix();
-        let cam_to_body_t = [cam_to_body.tx, cam_to_body.ty, cam_to_body.tz];
-        let res = if voxel_size_m.is_finite() {
-            voxel_size_m.clamp(0.04, 0.20)
-        } else {
-            0.05
-        };
+        let res = if voxel_size_m.is_finite() { voxel_size_m.clamp(0.04, 0.20) } else { 0.05 };
         Self {
             cfg,
-            cam_to_body_r,
-            cam_to_body_t,
+            cam_to_body_r: cam_to_body.rot_matrix(),
+            cam_to_body_t: [cam_to_body.tx, cam_to_body.ty, cam_to_body.tz],
             voxel_size_m: res,
             voxels: HashMap::with_capacity(512),
             confirmed_points: Vec::new(),
@@ -348,45 +379,34 @@ impl DepthSupplementFilter {
         } else {
             self.cfg.depth_scale
         };
-        let min_r = self.cfg.min_range_m;
-        let max_r = self.cfg.max_range_m;
-        let (enc, bpp) = match frame.encoding.as_str() {
-            "16UC1" | "mono16" => {
-                if !eff_scale.is_finite() || eff_scale <= 0.0 {
-                    return false;
-                }
-                let min_raw = ((min_r / eff_scale).floor().clamp(1.0, u16::MAX as f64)) as u16;
-                let max_raw = ((max_r / eff_scale).ceil().clamp(0.0, u16::MAX as f64)) as u16;
-                (DepthEncoding::U16Le { scale: eff_scale, min_raw, max_raw }, 2usize)
+        let (min_r, max_r) = (self.cfg.min_range_m, self.cfg.max_range_m);
+        let Some(bpp) = depth_encoding_bpp(&frame.encoding) else {
+            return false;
+        };
+        let enc = if bpp == 2 {
+            if !eff_scale.is_finite() || eff_scale <= 0.0 {
+                return false;
             }
-            "32FC1" => (DepthEncoding::F32Le, 4usize),
-            _ => return false,
+            DepthEncoding::U16Le {
+                scale: eff_scale,
+                min_raw: (min_r / eff_scale).floor().clamp(1.0, u16::MAX as f64) as u16,
+                max_raw: (max_r / eff_scale).ceil().clamp(0.0, u16::MAX as f64) as u16,
+            }
+        } else {
+            DepthEncoding::F32Le
         };
 
-        let w = frame.width as usize;
-        let h = frame.height as usize;
-        if w < 3 || h < 3 {
-            return false;
-        }
-        let Some(min_row_bytes) = w.checked_mul(bpp) else {
-            return false;
-        };
-        if frame.step < min_row_bytes {
-            return false;
-        }
-        let Some(min_bytes) = frame.step.checked_mul(h) else {
-            return false;
-        };
-        if frame.data.len() < min_bytes {
+        let (w, h) = (frame.width as usize, frame.height as usize);
+        if w < 3
+            || h < 3
+            || w.checked_mul(bpp).is_none_or(|min_row| frame.step < min_row)
+            || frame.step.checked_mul(h).is_none_or(|min_b| frame.data.len() < min_b)
+        {
             return false;
         }
 
-        let sx = w as f64 / intr.width as f64;
-        let sy = h as f64 / intr.height as f64;
-        let inv_fx = 1.0 / (intr.fx * sx);
-        let inv_fy = 1.0 / (intr.fy * sy);
-        let cx = intr.cx * sx;
-        let cy = intr.cy * sy;
+        let intr = intr.scaled_to(frame.width, frame.height);
+        let (inv_fx, inv_fy, cx, cy) = (1.0 / intr.fx, 1.0 / intr.fy, intr.cx, intr.cy);
         let stride = self.cfg.pixel_stride;
         let inv_res = 1.0 / self.voxel_size_m;
 
@@ -397,7 +417,16 @@ impl DepthSupplementFilter {
         let r_mb = map_body.rot_matrix();
         let t_mb = [map_body.tx, map_body.ty, map_body.tz];
 
-        self.frame_counts.clear();
+        let counts = &mut self.frame_counts;
+        counts.clear();
+        let mut flush = |k, n: u16| {
+            if n != 0 {
+                counts
+                    .entry(k)
+                    .and_modify(|c| *c = c.saturating_add(n))
+                    .or_insert(n);
+            }
+        };
         let mut prev_key = (i32::MIN, i32::MIN, i32::MIN);
         let mut prev_run: u16 = 0;
         let data = frame.data.as_slice();
@@ -437,22 +466,12 @@ impl DepthSupplementFilter {
                     prev_run = prev_run.saturating_add(1);
                     continue;
                 }
-                if prev_run != 0 {
-                    self.frame_counts
-                        .entry(prev_key)
-                        .and_modify(|c| *c = c.saturating_add(prev_run))
-                        .or_insert(prev_run);
-                }
+                flush(prev_key, prev_run);
                 prev_key = key;
                 prev_run = 1;
             }
         }
-        if prev_run != 0 {
-            self.frame_counts
-                .entry(prev_key)
-                .and_modify(|c| *c = c.saturating_add(prev_run))
-                .or_insert(prev_run);
-        }
+        flush(prev_key, prev_run);
 
         let ttl_s = self.cfg.ttl_s;
         let confirm = self.cfg.confirm_frames;

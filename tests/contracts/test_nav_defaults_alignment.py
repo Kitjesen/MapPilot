@@ -10,7 +10,7 @@ from lingtu.assembly.compile_plan import compile_run_plan
 REPO_ROOT = Path(__file__).resolve().parents[2]
 NAV_SERVICE = REPO_ROOT / "scripts" / "deploy" / "thunder" / "lt-nav.service"
 NAV_RUNNER = REPO_ROOT / "scripts" / "deploy" / "thunder" / "run_nav_dds.sh"
-NAV_ENDPOINT_CONFIG = REPO_ROOT / "src" / "kernels" / "nav" / "nav_rt" / "src" / "navd.rs"
+NAV_ENDPOINT_CONFIG = REPO_ROOT / "src" / "kernels" / "nav" / "nav_rt" / "src" / "navd" / "config.rs"
 
 _CORE_OCTO_ENV_VARS = frozenset(
     {

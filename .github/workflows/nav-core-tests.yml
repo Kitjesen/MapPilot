@@ -9,9 +9,14 @@ on:
       - 'src/kernels/nav/nav_geom/**'
       - 'src/kernels/nav/nav_local/**'
       - 'src/kernels/nav/nav_ctrl/**'
+      - 'src/kernels/nav/nav_mission/**'
+      - 'src/kernels/nav/nav_sensors/**'
       - 'src/kernels/nav/nav_rt/**'
+      - 'src/kernels/nav/traversability_rt/**'
+      - 'src/kernels/nav/operator_keyboard/**'
       - 'src/kernels/nav/inspection_core/**'
       - 'src/kernels/explore/explore_core/**'
+      - 'src/kernels/explore/explore_rt/**'
       - 'src/kernels/maps/map_core/**'
       - 'src/kernels/maps/map_io/**'
       - 'src/kernels/maps/map_dufo/**'
@@ -31,9 +36,14 @@ on:
       - 'src/kernels/nav/nav_geom/**'
       - 'src/kernels/nav/nav_local/**'
       - 'src/kernels/nav/nav_ctrl/**'
+      - 'src/kernels/nav/nav_mission/**'
+      - 'src/kernels/nav/nav_sensors/**'
       - 'src/kernels/nav/nav_rt/**'
+      - 'src/kernels/nav/traversability_rt/**'
+      - 'src/kernels/nav/operator_keyboard/**'
       - 'src/kernels/nav/inspection_core/**'
       - 'src/kernels/explore/explore_core/**'
+      - 'src/kernels/explore/explore_rt/**'
       - 'src/kernels/maps/map_core/**'
       - 'src/kernels/maps/map_io/**'
       - 'src/kernels/maps/map_dufo/**'
@@ -71,7 +81,7 @@ jobs:
           shared-key: nav-core-tests
 
       - name: Test Rust navigation and exploration crates
-        run: cargo test -p lingtu_nav_rt -p lingtu_nav_geom -p lingtu_nav_local -p lingtu_nav_ctrl -p lingtu_nav_core -p lingtu_inspection_core_rs -p lingtu_explore_core_rs -p lingtu_nav_client -p lingtu_maps_rt -p lingtu_map_io -p lingtu_map_dufo -p lingtu_map_occ -p lingtu_map_core_rs
+        run: cargo test -p lingtu_nav_rt -p lingtu_nav_geom -p lingtu_nav_local -p lingtu_nav_ctrl -p lingtu_nav_core -p lingtu_inspection_core_rs -p lingtu_explore_core_rs -p lingtu_nav_client -p lingtu_nav_mission -p lingtu_nav_sensors -p lingtu_explore_rt -p lingtu_traversability_rt -p lingtu_operator_keyboard -p lingtu_maps_rt -p lingtu_map_io -p lingtu_map_dufo -p lingtu_map_occ -p lingtu_map_core_rs
 
   global:
     runs-on: ubuntu-22.04

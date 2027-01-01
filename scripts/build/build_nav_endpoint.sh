@@ -60,50 +60,38 @@ if [[ -f "$ROOT/scripts/build/rust_env.sh" ]]; then
   source "$ROOT/scripts/build/rust_env.sh"
 fi
 
-if [[ -z "$BIN_EXT" ]]; then
-  if ! lingtu_cargo_can_skip "$CARGO_TARGET_DIR" "$CARGO_OUT_SUBDIR"; then
-    (
-      cd "$ROOT"
-      CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
-        cargo build -p lingtu_nav_rt -p lingtu_nav_client -p lingtu_inspection_core_rs \
-          "${CARGO_PROFILE_ARGS[@]}" "${LINGTU_CARGO_COMMON_ARGS[@]}" --bin navd --lib
-    )
-  fi
-  SRC_NAVD="$OUT_DIR/navd"
-  if [[ ! -f "$SRC_NAVD" ]]; then
-    echo "ERROR: pure-Rust navigation binary missing: $SRC_NAVD" >&2
+SKIPPED_CARGO_BUILD=0
+if lingtu_cargo_can_skip "$CARGO_TARGET_DIR" "$CARGO_OUT_SUBDIR"; then
+  SKIPPED_CARGO_BUILD=1
+else
+  (
+    cd "$ROOT"
+    CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
+      cargo build -p lingtu_nav_rt -p lingtu_nav_client -p lingtu_inspection_core_rs \
+        -p lingtu_traversability_rt -p lingtu_explore_rt -p lingtu_sim_adapters \
+        "${CARGO_PROFILE_ARGS[@]}" "${LINGTU_CARGO_COMMON_ARGS[@]}" \
+        --bin navd --bin lingtu_traversability_dds --bin lingtu_explore_dds \
+        --bin lingtu_nav_control --bin lingtu_motion_mock_dds --lib
+  )
+fi
+for bin_name in \
+  navd \
+  lingtu_traversability_dds \
+  lingtu_explore_dds \
+  lingtu_nav_control; do
+  SRC_BIN="$OUT_DIR/${bin_name}${BIN_EXT}"
+  if [[ ! -f "$SRC_BIN" ]]; then
+    echo "ERROR: pure-Rust navigation binary missing: $SRC_BIN" >&2
     exit 1
   fi
-  install -m 0755 "$SRC_NAVD" "$BUILD_DIR/navd"
-  for bin_name in \
-    lingtu_traversability_dds \
-    lingtu_explore_dds \
-    lingtu_nav_control \
-    lingtu_motion_mock_dds; do
-    ln -f "$BUILD_DIR/navd" "$BUILD_DIR/${bin_name}"
-  done
-else
-  if ! lingtu_cargo_can_skip "$CARGO_TARGET_DIR" "$CARGO_OUT_SUBDIR" 1; then
-    (
-      cd "$ROOT"
-      CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
-        cargo build -p lingtu_nav_rt -p lingtu_nav_client -p lingtu_inspection_core_rs \
-          "${CARGO_PROFILE_ARGS[@]}" "${LINGTU_CARGO_COMMON_ARGS[@]}" --bins --lib
-    )
-  fi
-  for bin_name in \
-    navd \
-    lingtu_traversability_dds \
-    lingtu_explore_dds \
-    lingtu_nav_control \
-    lingtu_motion_mock_dds; do
-    SRC_BIN="$OUT_DIR/${bin_name}${BIN_EXT}"
-    if [[ ! -f "$SRC_BIN" ]]; then
-      echo "ERROR: pure-Rust navigation binary missing: $SRC_BIN" >&2
-      exit 1
-    fi
-    install -m 0755 "$SRC_BIN" "$BUILD_DIR/${bin_name}${BIN_EXT}"
-  done
+  install -m 0755 "$SRC_BIN" "$BUILD_DIR/${bin_name}${BIN_EXT}"
+done
+MOCK_BIN="$OUT_DIR/lingtu_motion_mock_dds${BIN_EXT}"
+if [[ -f "$MOCK_BIN" ]]; then
+  install -m 0755 "$MOCK_BIN" "$BUILD_DIR/lingtu_motion_mock_dds${BIN_EXT}"
+elif [[ "$SKIPPED_CARGO_BUILD" == "0" ]]; then
+  echo "ERROR: pure-Rust navigation binary missing: $MOCK_BIN" >&2
+  exit 1
 fi
 
 NAV_CLIENT_LIB="$OUT_DIR/${LIB_PREFIX}lingtu_nav_client${LIB_EXT}"
@@ -126,11 +114,18 @@ fi
 install -m "$LIB_MODE" "$INSP_LIB" "$BUILD_DIR/inspection/${LIB_PREFIX}lingtu_inspection${LIB_EXT}"
 
 if [[ -z "$BIN_EXT" ]] && command -v ldd >/dev/null 2>&1; then
-  # Hardlink aliases (lingtu_*, liblingtu_inspection_evidence_bridge.so) share these verified inodes.
+  # Hardlink alias liblingtu_inspection_evidence_bridge.so shares liblingtu_nav_client.so's verified inode.
   for artifact in \
     "$BUILD_DIR/navd" \
+    "$BUILD_DIR/lingtu_traversability_dds" \
+    "$BUILD_DIR/lingtu_explore_dds" \
+    "$BUILD_DIR/lingtu_nav_control" \
+    "$BUILD_DIR/lingtu_motion_mock_dds" \
     "$BUILD_DIR/liblingtu_nav_client.so" \
     "$BUILD_DIR/inspection/liblingtu_inspection.so"; do
+    if [[ ! -f "$artifact" ]]; then
+      continue
+    fi
     if ldd "$artifact" | grep -Eq 'libddsc|libpcl_|libvtk'; then
       echo "ERROR: pure-Rust navigation artifact must not link CycloneDDS/PCL/VTK: $artifact" >&2
       exit 1
@@ -143,7 +138,9 @@ case "${RUN_TESTS,,}" in
     (
       cd "$ROOT"
       CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
-        cargo test -p lingtu_nav_client -p lingtu_nav_rt -p lingtu_inspection_core_rs "${CARGO_PROFILE_ARGS[@]}"
+        cargo test -p lingtu_nav_client -p lingtu_nav_rt -p lingtu_inspection_core_rs \
+          -p lingtu_traversability_rt -p lingtu_explore_rt -p lingtu_nav_sensors \
+          -p lingtu_nav_mission "${CARGO_PROFILE_ARGS[@]}"
     )
     ;;
 esac

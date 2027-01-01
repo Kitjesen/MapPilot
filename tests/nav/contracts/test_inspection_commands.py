@@ -19,7 +19,13 @@ INSPECTION_README = ROOT / "src" / "nav" / "inspection" / "README.md"
 
 def _read(path: Path) -> str:
     assert path.is_file(), f"expected file to exist: {path.relative_to(ROOT)}"
-    return path.read_text(encoding="utf-8")
+    parts = [path.read_text(encoding="utf-8")]
+    sub = path.with_suffix("")
+    if path.suffix == ".rs" and sub.is_dir():
+        for child in sorted(sub.rglob("*.rs")):
+            if child != path and child.name != "tests.rs":
+                parts.append(child.read_text(encoding="utf-8"))
+    return "\n".join(parts)
 
 
 def _block_after(source: str, start: str, end: str) -> str:
@@ -57,7 +63,7 @@ def test_navd_publishes_inspection_task_ack_events_and_status() -> None:
     assert "topics::INSPECTION_EVIDENCE_RESULT.wire_key" in navd
 
     handler = _block_after(navd, "fn handle_inspection_request(", "fn tick_inspection(")
-    assert "ack_pub.publish(&msg::InspectionTaskAck" in handler
+    assert "pubs.insp_ack.publish(&msg::InspectionTaskAck" in handler
 
 
 def test_nav_rt_cargo_builds_inspection_core_into_navd() -> None:
@@ -85,23 +91,20 @@ def test_navd_delegates_inspection_lifecycle_to_inspection_executor() -> None:
     assert "enums::InspectionCommandKind::RESUME" in handler
     assert "enums::InspectionCommandKind::CANCEL" in handler
 
-    pause_block = _block_after(
+    stop_block = _block_after(
         handler,
-        "enums::InspectionCommandKind::PAUSE",
-        "enums::InspectionCommandKind::RESUME",
+        "enums::InspectionCommandKind::PAUSE | enums::InspectionCommandKind::CANCEL =>",
+        "enums::InspectionCommandKind::RESUME =>",
     )
-    assert "self.inspection_exec.request_pause(" in pause_block
-    assert 'self.cancel_active_goal("inspection_paused", goal_pub, seg_status_pub);' in pause_block
-    assert "self.inspection_exec.commit_pause(now_s);" in pause_block
-    assert pause_block.index("request_pause") < pause_block.index("cancel_active_goal")
-    assert pause_block.index("cancel_active_goal") < pause_block.index("commit_pause")
-
-    cancel_block = handler.split("enums::InspectionCommandKind::CANCEL", 1)[1]
-    assert "self.inspection_exec.request_cancel(" in cancel_block
-    assert 'self.cancel_active_goal("inspection_cancelled", goal_pub, seg_status_pub);' in cancel_block
-    assert "self.inspection_exec.commit_cancel(now_s);" in cancel_block
-    assert cancel_block.index("request_cancel") < cancel_block.index("cancel_active_goal")
-    assert cancel_block.index("cancel_active_goal") < cancel_block.index("commit_cancel")
+    assert "self.inspection_exec.request_pause(" in stop_block
+    assert "self.inspection_exec.request_cancel(" in stop_block
+    assert 'self.cancel_active_goal(if is_pause { "inspection_paused" } else { "inspection_cancelled" }, pubs);' in stop_block
+    assert "self.inspection_exec.commit_pause(now_s);" in stop_block
+    assert "self.inspection_exec.commit_cancel(now_s);" in stop_block
+    assert stop_block.index("request_pause") < stop_block.index("cancel_active_goal")
+    assert stop_block.index("request_cancel") < stop_block.index("cancel_active_goal")
+    assert stop_block.index("cancel_active_goal") < stop_block.index("commit_pause")
+    assert stop_block.index("cancel_active_goal") < stop_block.index("commit_cancel")
 
 
 def test_inspection_core_stays_transport_free() -> None:
@@ -139,10 +142,10 @@ def test_taskless_inspection_client_and_endpoint_wire_are_removed() -> None:
         assert token not in combined
 
     for symbol in (
-        "lingtu_nav_client_start_inspection_task(",
-        "lingtu_nav_client_pause_inspection_task(",
-        "lingtu_nav_client_resume_inspection_task(",
-        "lingtu_nav_client_cancel_inspection_task(",
+        "lingtu_nav_client_start_inspection_task",
+        "lingtu_nav_client_pause_inspection_task",
+        "lingtu_nav_client_resume_inspection_task",
+        "lingtu_nav_client_cancel_inspection_task",
     ):
         assert symbol in c_api
 

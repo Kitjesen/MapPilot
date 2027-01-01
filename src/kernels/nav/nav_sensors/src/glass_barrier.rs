@@ -22,8 +22,10 @@ use std::f64::consts::PI;
 
 use serde_json::Value;
 
-use crate::depth_supplement::{transform_from_xyz_rpy, DepthFrame, DepthIntrinsics};
-use crate::traversability::RigidTransform;
+use crate::depth_supplement::{
+    depth_encoding_bpp, transform_from_xyz_rpy, DepthFrame, DepthIntrinsics,
+};
+use crate::transform::RigidTransform;
 
 pub const DEFAULT_SPEC_INTENSITY_MIN: f32 = 155.0;
 
@@ -64,10 +66,6 @@ const SRC_DEPTH: u8 = 4;
 const OCC_COLS: usize = 16;
 const OCC_ROWS: usize = 12;
 
-const FLOOR_GRID_DIM: usize = 64;
-const FLOOR_CELL_M: f64 = 0.20;
-const FLOOR_EVIDENCE_TTL_S: f64 = 15.0;
-
 const MV_MIN_MOVE_M: f64 = 0.20;
 const MV_MIN_YAW_RAD: f64 = 0.14;
 const MV_GOOD_RATIO: f64 = 0.35;
@@ -87,6 +85,202 @@ struct EvictSuppress {
     until_s: f64,
 }
 
+#[derive(Clone, Debug, Default)]
+struct MultiviewState {
+    pose: Option<([f64; 2], f64)>,
+    good_views: u8,
+    bad_views: u8,
+    consec_bad: u8,
+    base_len: u8,
+    base_spill: f32,
+    last_eff: f32,
+    tug: u8,
+}
+
+#[derive(Clone, Copy)]
+struct SegmentInput {
+    p0: [f64; 2],
+    p1: [f64; 2],
+    ground_z: f64,
+    z_min: f64,
+    z_max: f64,
+    mono_s: f64,
+    src: u8,
+    mv_pose: Option<([f64; 2], f64)>,
+    door_hint: bool,
+    confirmed_immediately: bool,
+}
+
+impl SegmentInput {
+    fn band(p0: [f64; 2], p1: [f64; 2], ground_z: f64, mono_s: f64, src: u8) -> Self {
+        Self {
+            p0,
+            p1,
+            ground_z,
+            z_min: ground_z + 0.18,
+            z_max: ground_z + 1.18,
+            mono_s,
+            src,
+            mv_pose: None,
+            door_hint: false,
+            confirmed_immediately: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PlaneFrame2D {
+    p0: [f64; 2],
+    p1: [f64; 2],
+    mid: [f64; 2],
+    t: [f64; 2],
+    n: [f64; 2],
+    span: f64,
+}
+
+impl PlaneFrame2D {
+    fn from_span(p0: [f64; 2], p1: [f64; 2]) -> Option<Self> {
+        let (dx, dy) = (p1[0] - p0[0], p1[1] - p0[1]);
+        let span = dx.hypot(dy);
+        if !(span >= 1e-6) {
+            return None;
+        }
+        let t = [dx / span, dy / span];
+        Some(Self {
+            p0,
+            p1,
+            mid: [0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])],
+            t,
+            n: [-t[1], t[0]],
+            span,
+        })
+    }
+
+    fn oriented_away(p0: [f64; 2], p1: [f64; 2], observer: [f64; 2]) -> Option<Self> {
+        let mut f = Self::from_span(p0, p1)?;
+        if (f.mid[0] - observer[0]) * f.n[0] + (f.mid[1] - observer[1]) * f.n[1] < 0.0 {
+            f.n = [-f.n[0], -f.n[1]];
+        }
+        Some(f)
+    }
+
+    #[inline]
+    fn along(&self, p: [f64; 2]) -> f64 {
+        (p[0] - self.p0[0]) * self.t[0] + (p[1] - self.p0[1]) * self.t[1]
+    }
+
+    #[inline]
+    fn signed_dist(&self, p: [f64; 2]) -> f64 {
+        (p[0] - self.mid[0]) * self.n[0] + (p[1] - self.mid[1]) * self.n[1]
+    }
+
+    #[inline]
+    fn plane_dist(&self, observer: [f64; 2]) -> f64 {
+        -self.signed_dist(observer)
+    }
+
+    #[inline]
+    fn incidence(&self, observer: [f64; 2]) -> f64 {
+        let (vx, vy) = (self.mid[0] - observer[0], self.mid[1] - observer[1]);
+        ((vx * self.n[0] + vy * self.n[1]) / vx.hypot(vy).max(1e-6)).abs()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CamView {
+    map_from_cam: RigidTransform,
+    cam_from_map: RigidTransform,
+    intr: DepthIntrinsics,
+    yaw: f64,
+}
+
+impl CamView {
+    fn new(map_body: &RigidTransform, body_from_cam: &RigidTransform, intr: DepthIntrinsics) -> Self {
+        let map_from_cam = map_body.compose(body_from_cam);
+        let cam_from_map = map_from_cam.inverse();
+        let fwd = map_from_cam.rotate([0.0, 0.0, 1.0]);
+        Self { map_from_cam, cam_from_map, intr, yaw: fwd[1].atan2(fwd[0]) }
+    }
+
+    #[inline]
+    fn pos(&self) -> [f64; 3] { [self.map_from_cam.tx, self.map_from_cam.ty, self.map_from_cam.tz] }
+    #[inline]
+    fn xy(&self) -> [f64; 2] { [self.map_from_cam.tx, self.map_from_cam.ty] }
+    #[inline]
+    fn iw(&self) -> f64 { self.intr.width.max(1) as f64 }
+    #[inline]
+    fn ih(&self) -> f64 { self.intr.height.max(1) as f64 }
+
+    #[inline]
+    fn project_world(&self, p: [f64; 3]) -> Option<(f64, f64, f64)> {
+        let cp = self.cam_from_map.transform_point(p);
+        (cp[2] > 1e-6).then(|| (
+            self.intr.fx * (cp[0] / cp[2]) + self.intr.cx,
+            self.intr.fy * (cp[1] / cp[2]) + self.intr.cy,
+            cp[2],
+        ))
+    }
+
+    #[inline]
+    fn unproject_world(&self, u: f64, v: f64, depth: f64) -> [f64; 3] {
+        self.map_from_cam.transform_point([
+            (u - self.intr.cx) * depth / self.intr.fx,
+            (v - self.intr.cy) * depth / self.intr.fy,
+            depth,
+        ])
+    }
+
+    #[inline]
+    fn occ_cell(&self, u: f64, v: f64) -> usize {
+        let oc = ((u / self.iw()) * OCC_COLS as f64) as usize;
+        let or = ((v / self.ih()) * OCC_ROWS as f64) as usize;
+        or.min(OCC_ROWS - 1) * OCC_COLS + oc.min(OCC_COLS - 1)
+    }
+
+    fn vertical_line(&self, xy: [f64; 2]) -> ([f64; 3], [f64; 3]) {
+        (
+            self.cam_from_map.transform_point([xy[0], xy[1], 0.0]),
+            self.cam_from_map.rotate([0.0, 0.0, 1.0]),
+        )
+    }
+
+    fn vertical_z_at_v(&self, xy: [f64; 2], v_px: f64) -> Option<f64> {
+        let (p0, d) = self.vertical_line(xy);
+        let vn = (v_px - self.intr.cy) / self.intr.fy.max(1.0);
+        let a = d[1] - vn * d[2];
+        if a.abs() < 1e-6 {
+            return None;
+        }
+        let z = -(p0[1] - vn * p0[2]) / a;
+        (z.is_finite() && p0[2] + d[2] * z > 0.30).then_some(z)
+    }
+
+    fn visible_z_bounds(&self, xy: [f64; 2], z_lo: f64, z_hi: f64, v_margin: f64) -> Option<(f64, f64)> {
+        let (p0, d) = self.vertical_line(xy);
+        let (mut lo, mut hi) = (z_lo, z_hi);
+        let fy = self.intr.fy.max(1.0);
+        let (v_min_n, v_max_n) = (
+            (v_margin - self.intr.cy) / fy,
+            (self.intr.height as f64 - v_margin - self.intr.cy) / fy,
+        );
+        // Enforce: cz >= 0.30, cy - v_min_n * cz >= 0, cy - v_max_n * cz <= 0.
+        for (a, b) in [
+            (d[2], p0[2] - 0.30),
+            (d[1] - v_min_n * d[2], p0[1] - v_min_n * p0[2]),
+            (-(d[1] - v_max_n * d[2]), -(p0[1] - v_max_n * p0[2])),
+        ] {
+            if a.abs() < 1e-9 {
+                if b < 0.0 { return None; }
+            } else if a > 0.0 {
+                lo = lo.max(-b / a);
+            } else {
+                hi = hi.min(-b / a);
+            }
+        }
+        (hi - lo >= 0.08).then_some((lo, hi))
+    }
+}
+
 #[derive(Clone, Debug)]
 struct GlassSegment {
     p0: [f64; 2],
@@ -98,17 +292,7 @@ struct GlassSegment {
     last_confirm_s: f64,
     expires_s: f64,
     source_mask: u8,
-    last_mv_cam_xy: [f64; 2],
-    last_mv_yaw: f64,
-    mv_has_pose: bool,
-    mv_good_views: u8,
-    mv_bad_views: u8,
-    mv_consec_bad: u8,
-    mv_base_samples: [f32; 2],
-    mv_base_len: u8,
-    mv_base_spill: f32,
-    mv_last_eff: f32,
-    mv_tug: u8,
+    mv: MultiviewState,
     map_door: bool,
     door_hint: bool,
     open_until_s: f64,
@@ -116,36 +300,50 @@ struct GlassSegment {
 }
 
 impl GlassSegment {
-    fn confirmed(&self) -> bool {
-        self.hits >= CONFIRM_HITS
+    fn new(inp: &SegmentInput, hits: u8, expires_s: f64, map_door: bool) -> Self {
+        Self {
+            p0: inp.p0,
+            p1: inp.p1,
+            ground_z: inp.ground_z,
+            z_min: inp.z_min,
+            z_max: inp.z_max,
+            hits,
+            last_confirm_s: inp.mono_s,
+            expires_s,
+            source_mask: inp.src,
+            mv: MultiviewState { pose: inp.mv_pose, ..MultiviewState::default() },
+            map_door,
+            door_hint: inp.door_hint,
+            open_until_s: f64::NEG_INFINITY,
+            last_door_check_s: f64::NEG_INFINITY,
+        }
     }
 
-    fn is_open_at(&self, mono_s: f64) -> bool {
-        self.map_door && mono_s <= self.open_until_s
+    fn confirmed(&self) -> bool { self.hits >= CONFIRM_HITS }
+    fn is_open_at(&self, mono_s: f64) -> bool { self.map_door && mono_s <= self.open_until_s }
+    fn confirmed_blocking(&self, mono_s: f64) -> bool { self.hits >= CONFIRM_HITS && !self.is_open_at(mono_s) }
+    fn is_camera_sourced(&self) -> bool { (self.source_mask & SRC_CAM) != 0 }
+    fn len(&self) -> f64 { (self.p1[0] - self.p0[0]).hypot(self.p1[1] - self.p0[1]) }
+    fn point_at(&self, t: f64) -> [f64; 2] {
+        [self.p0[0] + t * (self.p1[0] - self.p0[0]), self.p0[1] + t * (self.p1[1] - self.p0[1])]
     }
 
-    fn confirmed_blocking(&self, mono_s: f64) -> bool {
-        self.hits >= CONFIRM_HITS && !self.is_open_at(mono_s)
-    }
-
-    fn is_camera_sourced(&self) -> bool {
-        (self.source_mask & SRC_CAM) != 0
-    }
-
-    fn walked_through(&self, robot_xy: [f64; 2]) -> bool {
-        let (dx, dy) = (self.p1[0] - self.p0[0], self.p1[1] - self.p0[1]);
+    fn span_walked_through(p0: [f64; 2], p1: [f64; 2], robot_xy: [f64; 2]) -> bool {
+        let (dx, dy) = (p1[0] - p0[0], p1[1] - p0[1]);
         let len2 = dx * dx + dy * dy;
         if len2 < 1e-6 {
-            return dist2(self.p0, robot_xy) <= 0.28 * 0.28;
+            return dist2(p0, robot_xy) <= 0.28 * 0.28;
         }
-        let t = ((robot_xy[0] - self.p0[0]) * dx + (robot_xy[1] - self.p0[1]) * dy) / len2;
+        let t = ((robot_xy[0] - p0[0]) * dx + (robot_xy[1] - p0[1]) * dy) / len2;
         if !(0.10..=0.90).contains(&t) {
             return false;
         }
-        let px = self.p0[0] + t * dx;
-        let py = self.p0[1] + t * dy;
         let clear_r = if len2 <= 0.60 * 0.60 { 0.28 } else { 0.22 };
-        dist2([px, py], robot_xy) <= clear_r * clear_r
+        dist2([p0[0] + t * dx, p0[1] + t * dy], robot_xy) <= clear_r * clear_r
+    }
+
+    fn walked_through(&self, robot_xy: [f64; 2]) -> bool {
+        Self::span_walked_through(self.p0, self.p1, robot_xy)
     }
 }
 
@@ -172,7 +370,6 @@ struct AzBin {
     spec_min_z: f32,
     spec_max_z: f32,
     behind_cnt: u16,
-    same_z_max_r: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -217,15 +414,6 @@ struct CameraObs {
     is_door: bool,
 }
 
-#[derive(Clone, Copy, Default)]
-struct FloorCell {
-    ix: i32,
-    iy: i32,
-    ground_z: f64,
-    last_s: f64,
-    traversed: bool,
-}
-
 /// Synchronous, zero-thread online glass barrier tracker.
 pub struct GlassBarrierTracker {
     body_from_cam: RigidTransform,
@@ -239,7 +427,6 @@ pub struct GlassBarrierTracker {
     proj_buf: Vec<ProjPt>,
     min_lidar_z: [f32; OCC_COLS * OCC_ROWS],
     trail: VecDeque<([f64; 3], f64)>,
-    floor_grid: Box<[FloorCell; FLOOR_GRID_DIM * FLOOR_GRID_DIM]>,
     cached_ground_z: f64,
     cached_scan_s: f64,
     last_mono_s: f64,
@@ -263,11 +450,6 @@ impl GlassBarrierTracker {
             proj_buf: Vec::new(),
             min_lidar_z: [f32::INFINITY; OCC_COLS * OCC_ROWS],
             trail: VecDeque::new(),
-            floor_grid: vec![FloorCell::default(); FLOOR_GRID_DIM * FLOOR_GRID_DIM]
-                .into_boxed_slice()
-                .try_into()
-                .ok()
-                .expect("floor grid len"),
             cached_ground_z: 0.0,
             cached_scan_s: f64::NEG_INFINITY,
             last_mono_s: 0.0,
@@ -283,14 +465,9 @@ impl GlassBarrierTracker {
         let mut had_open_door = false;
         self.segments.retain_mut(|s| {
             if s.map_door {
-                if s.open_until_s.is_finite() {
-                    had_open_door = true;
-                }
+                had_open_door |= s.open_until_s.is_finite();
                 s.open_until_s = f64::NEG_INFINITY;
-                s.mv_consec_bad = 0;
-                s.mv_bad_views = 0;
-                s.mv_good_views = 0;
-                s.mv_has_pose = false;
+                s.mv = MultiviewState::default();
                 true
             } else {
                 false
@@ -307,11 +484,16 @@ impl GlassBarrierTracker {
         self.proj_buf.clear();
         self.min_lidar_z.fill(f32::INFINITY);
         self.trail.clear();
-        self.floor_grid.fill(FloorCell::default());
         self.cached_scan_s = f64::NEG_INFINITY;
         self.overlay_pts.clear();
         self.overlay_dirty = !self.segments.is_empty();
         self.evict_suppress.clear();
+    }
+
+    #[inline]
+    fn mark_dirty(&mut self) {
+        self.overlay_dirty = true;
+        self.rev = self.rev.wrapping_add(1);
     }
 
     /// Replace map-seeded openable glass doors loaded from `glass.json` (`kind == "door"`).
@@ -323,35 +505,16 @@ impl GlassBarrierTracker {
             if !len.is_finite() || len < 0.25 || !z_min.is_finite() || !z_max.is_finite() || z_max <= z_min {
                 continue;
             }
-            self.segments.push(GlassSegment {
-                p0,
-                p1,
-                ground_z: (z_min - 0.18).max(z_min - 0.25),
+            let inp = SegmentInput {
                 z_min,
                 z_max,
-                hits: CONFIRM_HITS,
-                last_confirm_s: 0.0,
-                expires_s: f64::INFINITY,
-                source_mask: SRC_CAM,
-                last_mv_cam_xy: [0.0; 2],
-                last_mv_yaw: 0.0,
-                mv_has_pose: false,
-                mv_good_views: 0,
-                mv_bad_views: 0,
-                mv_consec_bad: 0,
-                mv_base_samples: [0.0; 2],
-                mv_base_len: 0,
-                mv_base_spill: 0.0,
-                mv_last_eff: 0.0,
-                mv_tug: 0,
-                map_door: true,
                 door_hint: true,
-                open_until_s: f64::NEG_INFINITY,
-                last_door_check_s: f64::NEG_INFINITY,
-            });
+                ..SegmentInput::band(p0, p1, z_min - 0.18, 0.0, SRC_CAM)
+            };
+            self.segments
+                .push(GlassSegment::new(&inp, CONFIRM_HITS, f64::INFINITY, true));
         }
-        self.overlay_dirty = true;
-        self.rev = self.rev.wrapping_add(1);
+        self.mark_dirty();
     }
 
     pub fn revision(&self) -> u64 {
@@ -367,24 +530,16 @@ impl GlassBarrierTracker {
 
     /// Return confirmed barrier counts grouped by modality `(specular, camera, depth)`.
     pub fn confirmed_source_counts(&self) -> (usize, usize, usize) {
-        let mut spec = 0usize;
-        let mut cam = 0usize;
-        let mut depth = 0usize;
-        for s in &self.segments {
-            if !s.confirmed_blocking(self.last_mono_s) {
-                continue;
-            }
-            if (s.source_mask & SRC_SPEC) != 0 {
-                spec += 1;
-            }
-            if (s.source_mask & SRC_CAM) != 0 {
-                cam += 1;
-            }
-            if (s.source_mask & SRC_DEPTH) != 0 {
-                depth += 1;
-            }
-        }
-        (spec, cam, depth)
+        self.segments
+            .iter()
+            .filter(|s| s.confirmed_blocking(self.last_mono_s))
+            .fold((0, 0, 0), |acc, s| {
+                (
+                    acc.0 + usize::from((s.source_mask & SRC_SPEC) != 0),
+                    acc.1 + usize::from((s.source_mask & SRC_CAM) != 0),
+                    acc.2 + usize::from((s.source_mask & SRC_DEPTH) != 0),
+                )
+            })
     }
 
     pub fn confirmed_segment_spans(&self) -> Vec<([f64; 2], [f64; 2], f64)> {
@@ -418,47 +573,20 @@ impl GlassBarrierTracker {
 
     /// Return `(total_map_doors, open_map_doors)` for `glass.json` openable doors.
     pub fn map_door_stats(&self) -> (usize, usize) {
-        let mut total = 0usize;
-        let mut open = 0usize;
-        for s in &self.segments {
-            if s.map_door {
-                total += 1;
-                if s.is_open_at(self.last_mono_s) {
-                    open += 1;
-                }
-            }
-        }
-        (total, open)
+        self.segments.iter().filter(|s| s.map_door).fold((0, 0), |(tot, open), s| {
+            (tot + 1, open + usize::from(s.is_open_at(self.last_mono_s)))
+        })
     }
 
     /// Distance in meters from `robot_xy` to the nearest `glass.json` openable door, if any.
     pub fn nearest_map_door_dist(&self, robot_xy: [f64; 2]) -> Option<f64> {
-        let mut best_d2 = f64::INFINITY;
-        for s in &self.segments {
-            if !s.map_door {
-                continue;
-            }
-            let d2 = dist2_pt_seg(robot_xy, s.p0, s.p1);
-            if d2 < best_d2 {
-                best_d2 = d2;
-            }
-        }
-        best_d2.is_finite().then(|| best_d2.sqrt())
-    }
-
-    /// Return true when `(x, y, z)` lies within `margin_m` of a confirmed glass
-    /// segment on the same floor band.
-    pub fn overlaps_confirmed_xy(&self, x: f64, y: f64, z: f64, margin_m: f64) -> bool {
-        let m2 = margin_m * margin_m;
-        for seg in &self.segments {
-            if !seg.confirmed_blocking(self.last_mono_s) || (z - seg.ground_z).abs() > 0.35 {
-                continue;
-            }
-            if dist2_pt_seg([x, y], seg.p0, seg.p1) <= m2 {
-                return true;
-            }
-        }
-        false
+        self.segments
+            .iter()
+            .filter(|s| s.map_door)
+            .map(|s| dist2_pt_seg(robot_xy, s.p0, s.p1))
+            .reduce(f64::min)
+            .filter(|d2| d2.is_finite())
+            .map(f64::sqrt)
     }
 
     /// Return true when `(x, y, z)` lies within `margin_m` of ANY active glass
@@ -466,15 +594,11 @@ impl GlassBarrierTracker {
     /// frame-1 penetrating LiDAR rays from clearing sparse static frame voxels.
     pub fn overlaps_active_xy(&self, x: f64, y: f64, z: f64, margin_m: f64) -> bool {
         let m2 = margin_m * margin_m;
-        for seg in &self.segments {
-            if seg.is_open_at(self.last_mono_s) || (z - seg.ground_z).abs() > 0.35 {
-                continue;
-            }
-            if dist2_pt_seg([x, y], seg.p0, seg.p1) <= m2 {
-                return true;
-            }
-        }
-        false
+        self.segments.iter().any(|s| {
+            !s.is_open_at(self.last_mono_s)
+                && (z - s.ground_z).abs() <= 0.35
+                && dist2_pt_seg([x, y], s.p0, s.p1) <= m2
+        })
     }
 
     /// Cache frame/pillar LiDAR points, floor evidence, and sub-ground drops;
@@ -498,12 +622,9 @@ impl GlassBarrierTracker {
 
         // Widen cached_scan to capture floor tracks/sills and door headers for
         // GlassGuard pillars, while keeping torso_pts unchanged for specular logic.
-        let scan_z_lo = (ground_z + 0.12) as f32;
-        let scan_z_hi = (ground_z + 2.10) as f32;
-        let spec_z_lo = (ground_z + 0.18) as f32;
-        let spec_z_hi = (ground_z + 1.60) as f32;
-        let floor_lo = (ground_z - 0.12) as f32;
-        let floor_hi = (ground_z + 0.12) as f32;
+        let (scan_z_lo, scan_z_hi) = ((ground_z + 0.12) as f32, (ground_z + 2.10) as f32);
+        let (spec_z_lo, spec_z_hi) = ((ground_z + 0.18) as f32, (ground_z + 1.60) as f32);
+        let (floor_lo, floor_hi) = ((ground_z - 0.12) as f32, (ground_z + 0.12) as f32);
         let sub_hi = (ground_z - 0.16) as f32;
         let floor_stride = (n_pts / MAX_FLOOR_PTS).max(1);
         let sub_stride = (n_pts / MAX_SUBGROUND_PTS).max(1);
@@ -516,12 +637,9 @@ impl GlassBarrierTracker {
             ..AzBin::default()
         }; N_BINS];
 
-        for i in 0..n_pts {
-            let wx = xyzh[i * 4];
-            let wy = xyzh[i * 4 + 1];
-            let wz = xyzh[i * 4 + 2];
-            let dx = wx as f64 - sensor_origin[0];
-            let dy = wy as f64 - sensor_origin[1];
+        for (i, pt) in xyzh.chunks_exact(4).enumerate() {
+            let (wx, wy, wz) = (pt[0], pt[1], pt[2]);
+            let (dx, dy) = (wx as f64 - sensor_origin[0], wy as f64 - sensor_origin[1]);
             let r2 = dx * dx + dy * dy;
 
             if i % sub_stride == 0
@@ -532,60 +650,36 @@ impl GlassBarrierTracker {
                 self.cached_subground.push([wx, wy, wz]);
             }
             if i % floor_stride == 0
-                && wz >= floor_lo
-                && wz <= floor_hi
+                && (floor_lo..=floor_hi).contains(&wz)
                 && (0.35 * 0.35..=4.5 * 4.5).contains(&r2)
                 && self.cached_floor.len() < MAX_FLOOR_PTS
             {
                 self.cached_floor.push([wx, wy, wz]);
             }
-            if wz < scan_z_lo || wz > scan_z_hi {
-                continue;
-            }
-            if !(0.30 * 0.30..=SCAN_LOOKTHROUGH_MAX_M * SCAN_LOOKTHROUGH_MAX_M).contains(&r2) {
+            if !(scan_z_lo..=scan_z_hi).contains(&wz)
+                || !(0.30 * 0.30..=SCAN_LOOKTHROUGH_MAX_M * SCAN_LOOKTHROUGH_MAX_M).contains(&r2)
+            {
                 continue;
             }
             self.cached_scan.push([wx, wy, wz]);
 
-            if run_spec && r2 <= 5.5 * 5.5 && wz >= spec_z_lo && wz <= spec_z_hi {
+            if run_spec && r2 <= 5.5 * 5.5 && (spec_z_lo..=spec_z_hi).contains(&wz) {
                 let r = r2.sqrt();
-                let mut ang = dy.atan2(dx);
-                if ang < 0.0 {
-                    ang += 2.0 * PI;
-                }
-                let bi = ((ang * (N_BINS as f64 / (2.0 * PI))) as usize).min(N_BINS - 1);
-                let inten = if intensities[i].is_finite() {
-                    intensities[i]
-                } else {
-                    0.0
-                };
+                let bi = az_bin(dx, dy);
+                let inten = if intensities[i].is_finite() { intensities[i] } else { 0.0 };
                 let b = &mut bins[bi];
                 b.all_cnt = b.all_cnt.saturating_add(1);
-                if r < b.min_r {
-                    b.min_r = r;
-                }
-                if r > b.max_r {
-                    b.max_r = r;
-                }
+                b.min_r = b.min_r.min(r);
+                b.max_r = b.max_r.max(r);
                 if r <= 4.20 && inten >= self.spec_intensity_min {
                     b.spec_cnt = b.spec_cnt.saturating_add(1);
                     b.spec_sum_x += wx as f64;
                     b.spec_sum_y += wy as f64;
-                    if r < b.spec_min_r {
-                        b.spec_min_r = r;
-                    }
-                    if wz < b.spec_min_z {
-                        b.spec_min_z = wz;
-                    }
-                    if wz > b.spec_max_z {
-                        b.spec_max_z = wz;
-                    }
+                    b.spec_min_r = b.spec_min_r.min(r);
+                    b.spec_min_z = b.spec_min_z.min(wz);
+                    b.spec_max_z = b.spec_max_z.max(wz);
                 }
-                self.torso_pts.push(TorsoPt {
-                    z: wz,
-                    r: r as f32,
-                    bin: bi as u8,
-                });
+                self.torso_pts.push(TorsoPt { z: wz, r: r as f32, bin: bi as u8 });
             }
         }
 
@@ -597,17 +691,13 @@ impl GlassBarrierTracker {
         // passing above a bright low desk do not fake glass transmission.
         let oz = sensor_origin[2] as f32;
         for p in &self.torso_pts {
-            let bi = p.bin as usize;
-            let b = &mut bins[bi];
+            let b = &mut bins[p.bin as usize];
             if b.spec_cnt > 0 && (p.r as f64) >= b.spec_min_r + 0.40 {
                 let z_at_plane = oz + (p.z - oz) * (b.spec_min_r as f32 / p.r.max(1e-3));
                 if z_at_plane >= b.spec_min_z - SAME_Z_PAD_M
                     && z_at_plane <= b.spec_max_z + SAME_Z_PAD_M
                 {
                     b.behind_cnt = b.behind_cnt.saturating_add(1);
-                    if (p.r as f64) > b.same_z_max_r {
-                        b.same_z_max_r = p.r as f64;
-                    }
                 }
             }
         }
@@ -637,51 +727,33 @@ impl GlassBarrierTracker {
         let Some(instances) = root.get("instances").and_then(Value::as_array) else {
             return 0;
         };
-        let img_w = root.get("image_w").and_then(Value::as_f64).unwrap_or(0.0);
-        let img_h = root.get("image_h").and_then(Value::as_f64).unwrap_or(0.0);
+        let img_w = json_f64(&root, "image_w").unwrap_or(0.0);
+        let img_h = json_f64(&root, "image_h").unwrap_or(0.0);
         let Some(intr) = parse_intrinsics(root.get("intrinsics"), fallback_intr, img_w, img_h)
         else {
             return 0;
         };
 
-        let map_from_cam = map_body.compose(&self.body_from_cam);
-        let cam_from_map = map_from_cam.inverse();
-        let cam_xy = [map_from_cam.tx, map_from_cam.ty];
-        let cam_z = map_from_cam.tz;
-        let fwd = map_from_cam.rotate([0.0, 0.0, 1.0]);
-        let cam_yaw = fwd[1].atan2(fwd[0]);
-
+        let cam = CamView::new(&map_body, &self.body_from_cam, intr);
         let scan_fresh = !self.cached_scan.is_empty() && (mono_s - self.cached_scan_s).abs() <= 1.0;
 
         self.proj_buf.clear();
         self.min_lidar_z.fill(f32::INFINITY);
-        let iw = intr.width.max(1) as f32;
-        let ih = intr.height.max(1) as f32;
+        let (iw, ih) = (cam.iw(), cam.ih());
         if scan_fresh {
             self.proj_buf.reserve(self.cached_scan.len().min(2048));
             for &[wx, wy, wz] in &self.cached_scan {
-                let cp = cam_from_map.transform_point([wx as f64, wy as f64, wz as f64]);
-                if cp[2] < 0.30 || cp[2] > SCAN_LOOKTHROUGH_MAX_M {
+                let Some((u, v, cz)) = cam.project_world([wx as f64, wy as f64, wz as f64]) else {
+                    continue;
+                };
+                if !(0.30..=SCAN_LOOKTHROUGH_MAX_M).contains(&cz) {
                     continue;
                 }
-                let u = (intr.fx * (cp[0] / cp[2]) + intr.cx) as f32;
-                let v = (intr.fy * (cp[1] / cp[2]) + intr.cy) as f32;
                 if u >= -40.0 && u <= iw + 40.0 && v >= 0.0 && v <= ih {
-                    self.proj_buf.push(ProjPt {
-                        u,
-                        v,
-                        cz: cp[2] as f32,
-                        wx,
-                        wy,
-                        wz,
-                    });
+                    self.proj_buf.push(ProjPt { u: u as f32, v: v as f32, cz: cz as f32, wx, wy, wz });
                     if u >= 0.0 && u < iw && v >= 0.0 && v < ih {
-                        let oc = ((u / iw) * OCC_COLS as f32) as usize;
-                        let or = ((v / ih) * OCC_ROWS as f32) as usize;
-                        let idx = or.min(OCC_ROWS - 1) * OCC_COLS + oc.min(OCC_COLS - 1);
-                        if (cp[2] as f32) < self.min_lidar_z[idx] {
-                            self.min_lidar_z[idx] = cp[2] as f32;
-                        }
+                        let idx = cam.occ_cell(u, v);
+                        self.min_lidar_z[idx] = self.min_lidar_z[idx].min(cz as f32);
                     }
                 }
             }
@@ -689,25 +761,15 @@ impl GlassBarrierTracker {
 
         let mut parsed_obs: Vec<CameraObs> = Vec::with_capacity(instances.len().min(16));
         for inst in instances.iter().take(16) {
-            let conf = inst.get("confidence").and_then(Value::as_f64).unwrap_or(0.0);
-            if !conf.is_finite() || conf < 0.45 {
+            if json_f64(inst, "confidence").is_none_or(|c| c < 0.45) {
                 continue;
             }
             let bbox = inst
                 .get("bbox")
                 .and_then(Value::as_array)
                 .filter(|b| b.len() == 4)
-                .and_then(|b| {
-                    Some([
-                        b[0].as_f64()?,
-                        b[1].as_f64()?,
-                        b[2].as_f64()?,
-                        b[3].as_f64()?,
-                    ])
-                })
-                .unwrap_or([0.0, 0.0, 0.0, 0.0]);
-            let mask = decode_mask_rle(inst);
-            let plane_3d = inst.get("plane_3d").cloned();
+                .and_then(|b| Some([b[0].as_f64()?, b[1].as_f64()?, b[2].as_f64()?, b[3].as_f64()?]))
+                .unwrap_or([0.0; 4]);
             let is_door = inst
                 .get("label")
                 .and_then(Value::as_str)
@@ -715,16 +777,15 @@ impl GlassBarrierTracker {
                 .is_some_and(|s| matches!(s.as_str(), "glass_door" | "sliding_glass_door" | "door"));
             parsed_obs.push(CameraObs {
                 bbox,
-                mask,
-                plane_3d,
+                mask: decode_mask_rle(inst),
+                plane_3d: inst.get("plane_3d").cloned(),
                 is_door,
             });
         }
 
         // GlassGuard multi-view reprojection off-mask verification runs even when
         // `parsed_obs` is empty (explicit no-glass view).
-        let cam_pos = [cam_xy[0], cam_xy[1], cam_z];
-        self.verify_segments_multiview(&parsed_obs, &cam_from_map, cam_pos, cam_yaw, &intr, mono_s);
+        self.verify_segments_multiview(&parsed_obs, &cam, mono_s);
         self.prune_floor_conflicts(mono_s);
 
         if parsed_obs.is_empty() || !scan_fresh {
@@ -733,77 +794,47 @@ impl GlassBarrierTracker {
 
         let mut matched = 0usize;
         for obs in &parsed_obs {
-            if let Some(ref plane_obj) = obs.plane_3d {
-                if let Some(cand) = self.verify_plane_3d(plane_obj, &cam_from_map, cam_xy, &intr) {
-                    if !self.is_suppressed_by_evict(cand.p0, cand.p1, mono_s)
-                        && !self.contradicts_trail(cand.p0, cand.p1, self.cached_ground_z, mono_s)
-                        && !self.unmasked_floor_beyond(
-                            cand.p0,
-                            cand.p1,
-                            &parsed_obs,
-                            &cam_from_map,
-                            cam_xy,
-                            cam_z,
-                            &intr,
-                        )
-                        && !self.floor_grid_conflicts(cand.p0, cand.p1, self.cached_ground_z, mono_s)
-                    {
-                        self.record_segment_ex(
-                            cand.p0,
-                            cand.p1,
-                            self.cached_ground_z,
-                            cand.z_min,
-                            cand.z_max,
-                            mono_s,
-                            SRC_CAM,
-                            Some((cam_xy, cam_yaw)),
-                            obs.is_door,
-                        );
-                        matched += 1;
-                        continue;
-                    }
+            if let Some(cand) = obs.plane_3d.as_ref().and_then(|p| self.verify_plane_3d(p, &cam)) {
+                if self.try_accept_camera_cand(cand, &parsed_obs, &cam, obs.is_door, mono_s) {
+                    matched += 1;
+                    continue;
                 }
             }
-
-            if self.proj_buf.len() < 9 {
-                continue;
-            }
             let [u0, v0, u1, v1] = obs.bbox;
-            let (bw, bh) = (u1 - u0, v1 - v0);
-            if bw < 24.0 || bh < 24.0 {
+            if self.proj_buf.len() < 9 || (u1 - u0) < 24.0 || (v1 - v0) < 24.0 {
                 continue;
             }
-
-            if let Some(cand) = self.extract_pillar_plane(obs, &map_from_cam, cam_xy, &intr) {
-                if !self.is_suppressed_by_evict(cand.p0, cand.p1, mono_s)
-                    && !self.contradicts_trail(cand.p0, cand.p1, self.cached_ground_z, mono_s)
-                    && !self.unmasked_floor_beyond(
-                        cand.p0,
-                        cand.p1,
-                        &parsed_obs,
-                        &cam_from_map,
-                        cam_xy,
-                        cam_z,
-                        &intr,
-                    )
-                    && !self.floor_grid_conflicts(cand.p0, cand.p1, self.cached_ground_z, mono_s)
-                {
-                    self.record_segment_ex(
-                        cand.p0,
-                        cand.p1,
-                        self.cached_ground_z,
-                        cand.z_min,
-                        cand.z_max,
-                        mono_s,
-                        SRC_CAM,
-                        Some((cam_xy, cam_yaw)),
-                        obs.is_door,
-                    );
+            if let Some(cand) = self.extract_pillar_plane(obs, &cam) {
+                if self.try_accept_camera_cand(cand, &parsed_obs, &cam, obs.is_door, mono_s) {
                     matched += 1;
                 }
             }
         }
         matched
+    }
+
+    fn try_accept_camera_cand(
+        &mut self,
+        cand: PlaneCand,
+        parsed_obs: &[CameraObs],
+        cam: &CamView,
+        is_door: bool,
+        mono_s: f64,
+    ) -> bool {
+        if self.is_suppressed_by_evict(cand.p0, cand.p1, mono_s)
+            || self.contradicts_trail(cand.p0, cand.p1, self.cached_ground_z, mono_s)
+            || self.unmasked_floor_beyond(cand.p0, cand.p1, parsed_obs, cam)
+        {
+            return false;
+        }
+        self.record_segment_ex(SegmentInput {
+            z_min: cand.z_min,
+            z_max: cand.z_max,
+            mv_pose: Some((cam.xy(), cam.yaw)),
+            door_hint: is_door,
+            ..SegmentInput::band(cand.p0, cand.p1, self.cached_ground_z, mono_s, SRC_CAM)
+        });
+        true
     }
 
     /// Cross-validate enclosed RGB-D `depth == 0` holes against LiDAR behind-plane
@@ -822,75 +853,22 @@ impl GlassBarrierTracker {
         {
             return 0;
         }
-        let mut intr = *intr_in;
-        if intr.width != frame.width || intr.height != frame.height {
-            let sx = frame.width as f64 / intr.width.max(1) as f64;
-            let sy = frame.height as f64 / intr.height.max(1) as f64;
-            intr.fx *= sx;
-            intr.cx *= sx;
-            intr.fy *= sy;
-            intr.cy *= sy;
-            intr.width = frame.width;
-            intr.height = frame.height;
-        }
-        let is_u16 = frame.encoding == "16UC1" || frame.encoding == "mono16";
-        let is_f32 = frame.encoding == "32FC1";
-        if !is_u16 && !is_f32 {
+        let intr = intr_in.scaled_to(frame.width, frame.height);
+        let Some(bpp) = depth_encoding_bpp(&frame.encoding) else {
             return 0;
-        }
-        let scale = if is_u16 {
-            if intr.depth_scale > 0.0 && intr.depth_scale.is_finite() {
-                intr.depth_scale
-            } else {
-                0.001
-            }
+        };
+        let scale = if bpp == 2 {
+            if intr.depth_scale.is_finite() && intr.depth_scale > 0.0 { intr.depth_scale } else { 0.001 }
         } else {
             1.0
         };
         let stride = 4usize;
-        let w = frame.width as usize;
-        let h = frame.height as usize;
-        let w4 = w / stride;
-        let h4 = h / stride;
+        let (w4, h4) = (frame.width as usize / stride, frame.height as usize / stride);
         if w4 < 16 || h4 < 12 {
             return 0;
         }
-
         let read_d = |u4: usize, v4: usize| -> f64 {
-            if u4 >= w4 || v4 >= h4 {
-                return 0.0;
-            }
-            let u = u4 * stride;
-            let v = v4 * stride;
-            let row_off = v * frame.step;
-            if is_u16 {
-                let off = row_off + u * 2;
-                if off + 2 > frame.data.len() {
-                    return 0.0;
-                }
-                let raw = u16::from_le_bytes([frame.data[off], frame.data[off + 1]]);
-                if raw == 0 {
-                    0.0
-                } else {
-                    raw as f64 * scale
-                }
-            } else {
-                let off = row_off + u * 4;
-                if off + 4 > frame.data.len() {
-                    return 0.0;
-                }
-                let val = f32::from_le_bytes([
-                    frame.data[off],
-                    frame.data[off + 1],
-                    frame.data[off + 2],
-                    frame.data[off + 3],
-                ]) as f64;
-                if val.is_finite() && val > 0.0 {
-                    val
-                } else {
-                    0.0
-                }
-            }
+            if u4 >= w4 || v4 >= h4 { 0.0 } else { frame.read_depth_m(u4 * stride, v4 * stride, scale) }
         };
 
         let v_lo = (0.05 * h4 as f64).floor() as usize;
@@ -900,14 +878,10 @@ impl GlassBarrierTracker {
             return 0;
         }
         // Skip direct-sunlight IR washout frames where overall valid depth collapses.
-        let mut valid_px = 0usize;
-        for v4 in 0..h4 {
-            for u4 in 0..w4 {
-                if read_d(u4, v4) > 0.0 {
-                    valid_px += 1;
-                }
-            }
-        }
+        let valid_px = (0..h4)
+            .flat_map(|v4| (0..w4).map(move |u4| (u4, v4)))
+            .filter(|&(u4, v4)| read_d(u4, v4) > 0.0)
+            .count();
         if valid_px * 100 < (w4 * h4) * MIN_VALID_DEPTH_PCT {
             return 0;
         }
@@ -922,6 +896,14 @@ impl GlassBarrierTracker {
         }
         let mut runs: Vec<RowRun> = Vec::new();
         for v4 in v_lo..v_hi {
+            let find_border = |start: usize, step: isize| -> f64 {
+                (1..=5isize)
+                    .map(|k| start as isize + step * k)
+                    .take_while(|&ui| ui >= 0 && ui < w4 as isize)
+                    .map(|ui| read_d(ui as usize, v4))
+                    .find(|d| (0.45..=3.80).contains(d))
+                    .unwrap_or(0.0)
+            };
             let mut u = 1usize;
             while u < w4.saturating_sub(1) {
                 if read_d(u, v4) > 0.0 {
@@ -936,28 +918,7 @@ impl GlassBarrierTracker {
                 if e - s + 1 < min_run_w4 {
                     continue;
                 }
-                let mut dl = 0.0;
-                for k in 1..=5 {
-                    if s < k {
-                        break;
-                    }
-                    let d = read_d(s - k, v4);
-                    if (0.45..=3.80).contains(&d) {
-                        dl = d;
-                        break;
-                    }
-                }
-                let mut dr = 0.0;
-                for k in 1..=5 {
-                    if e + k >= w4 {
-                        break;
-                    }
-                    let d = read_d(e + k, v4);
-                    if (0.45..=3.80).contains(&d) {
-                        dr = d;
-                        break;
-                    }
-                }
+                let (dl, dr) = (find_border(s, -1), find_border(e, 1));
                 if dl > 0.0 && dr > 0.0 && (dl - dr).abs() <= 0.65 {
                     runs.push(RowRun { u0: s, u1: e, dl, dr, v: v4 });
                 }
@@ -969,28 +930,28 @@ impl GlassBarrierTracker {
 
         let mut groups: Vec<Vec<&RowRun>> = Vec::new();
         for r in &runs {
-            let mut placed = false;
-            for g in &mut groups {
+            if let Some(g) = groups.iter_mut().find(|g| {
                 let last = g[g.len() - 1];
                 let overlap = r.u1.min(last.u1) as isize - r.u0.max(last.u0) as isize;
                 let width_min = (r.u1 - r.u0 + 1).min(last.u1 - last.u0 + 1) as isize;
-                if r.v <= last.v + 2
-                    && overlap >= (width_min / 2).max(1)
-                    && (r.dl - last.dl).abs() <= 0.65
-                {
-                    g.push(r);
-                    placed = true;
-                    break;
-                }
-            }
-            if !placed {
+                r.v <= last.v + 2 && overlap >= (width_min / 2).max(1) && (r.dl - last.dl).abs() <= 0.65
+            }) {
+                g.push(r);
+            } else {
                 groups.push(vec![r]);
             }
         }
 
-        let map_from_cam = map_body.compose(&self.body_from_cam);
-        let cam_from_map = map_from_cam.inverse();
-        let cam_xy = [map_from_cam.tx, map_from_cam.ty];
+        let cam = CamView::new(map_body, &self.body_from_cam, intr);
+        let proj_px4 = |p: [f64; 3], max_z: f64| -> Option<(usize, usize)> {
+            let (u, v, cz) = cam.project_world(p)?;
+            if !(0.30..=max_z).contains(&cz) {
+                return None;
+            }
+            let (pu, pv) = ((u / stride as f64).round() as isize, (v / stride as f64).round() as isize);
+            (pu >= 0 && pv >= 0 && (pu as usize) < w4 && (pv as usize) < h4)
+                .then_some((pu as usize, pv as usize))
+        };
         let min_rows = ((band_h as f64 * 0.25).ceil() as usize).max(8);
         let mut matched = 0usize;
 
@@ -998,17 +959,10 @@ impl GlassBarrierTracker {
             if g.len() < min_rows {
                 continue;
             }
-            let mut u0s: Vec<usize> = g.iter().map(|r| r.u0).collect();
-            let mut u1s: Vec<usize> = g.iter().map(|r| r.u1).collect();
-            let mut dls: Vec<f64> = g.iter().map(|r| r.dl).collect();
-            let mut drs: Vec<f64> = g.iter().map(|r| r.dr).collect();
-            u0s.sort_unstable();
-            u1s.sort_unstable();
-            dls.sort_by(f64::total_cmp);
-            drs.sort_by(f64::total_cmp);
-            let mid = g.len() / 2;
-            let (hu0, hu1) = (u0s[mid], u1s[mid]);
-            let (dl, dr) = (dls[mid], drs[mid]);
+            let hu0 = median_usize(g.iter().map(|r| r.u0).collect());
+            let hu1 = median_usize(g.iter().map(|r| r.u1).collect());
+            let dl = median_f64(g.iter().map(|r| r.dl).collect());
+            let dr = median_f64(g.iter().map(|r| r.dr).collect());
             let d_plane = 0.5 * (dl + dr);
             let hv0 = g.first().map(|r| r.v).unwrap_or(0);
             let hv1 = g.last().map(|r| r.v).unwrap_or(0);
@@ -1016,24 +970,23 @@ impl GlassBarrierTracker {
                 continue;
             }
 
-            let mut total = 0usize;
-            let mut zeros = 0usize;
-            for v4 in hv0..=hv1 {
-                for u4 in hu0..=hu1 {
-                    total += 1;
-                    if read_d(u4, v4) == 0.0 {
-                        zeros += 1;
-                    }
-                }
-            }
+            let total = (hv1 - hv0 + 1) * (hu1 - hu0 + 1);
+            let zeros = (hv0..=hv1)
+                .flat_map(|v4| (hu0..=hu1).map(move |u4| (u4, v4)))
+                .filter(|&(u4, v4)| read_d(u4, v4) == 0.0)
+                .count();
             if total == 0 || (zeros as f64 / total as f64) < 0.65 {
                 continue;
             }
 
-            // Open-floor pass-through veto: reject doorways where valid floor continues past the plane.
-            let mut bot_vals: Vec<f64> = Vec::new();
+            // Open-floor pass-through veto and sill check in one fused scan below the hole.
+            let sill_end = (hv1 + 5).min(h4);
+            let sill_tot = sill_end.saturating_sub(hv1 + 1) * (hu1 - hu0 + 1);
+            let mut bot_vals = Vec::new();
             let mut bot_far = 0usize;
+            let mut sill_vals = Vec::new();
             for v4 in (hv1 + 1)..h4 {
+                let in_sill = v4 < sill_end;
                 for u4 in hu0..=hu1 {
                     let d = read_d(u4, v4);
                     if d > 0.0 {
@@ -1041,171 +994,107 @@ impl GlassBarrierTracker {
                         if d > d_plane + 0.35 {
                             bot_far += 1;
                         }
+                        if in_sill {
+                            sill_vals.push(d);
+                        }
                     }
                 }
             }
-            if bot_vals.len() >= 6 {
-                let far_frac = bot_far as f64 / bot_vals.len() as f64;
-                bot_vals.sort_by(f64::total_cmp);
-                let bot_med = bot_vals[bot_vals.len() / 2];
-                if far_frac >= 0.25 || bot_med > d_plane + 0.35 {
-                    continue;
-                }
-            }
-
-            let sill_end = (hv1 + 5).min(h4);
-            let mut sill_tot = 0usize;
-            let mut sill_vals: Vec<f64> = Vec::new();
-            for v4 in (hv1 + 1)..sill_end {
-                for u4 in hu0..=hu1 {
-                    sill_tot += 1;
-                    let d = read_d(u4, v4);
-                    if d > 0.0 {
-                        sill_vals.push(d);
-                    }
-                }
-            }
-            let has_solid_sill = if sill_tot > 0 && (sill_vals.len() as f64 / sill_tot as f64) >= 0.40 {
-                sill_vals.sort_by(f64::total_cmp);
-                (sill_vals[sill_vals.len() / 2] - d_plane).abs() <= 0.45
-            } else {
-                false
-            };
-
-            let vm = (0.5 * (hv0 + hv1) as f64) * stride as f64;
-            let ul = hu0 as f64 * stride as f64;
-            let ur = hu1 as f64 * stride as f64;
-            let pl_w = map_from_cam.transform_point([
-                (ul - intr.cx) * dl / intr.fx,
-                (vm - intr.cy) * dl / intr.fy,
-                dl,
-            ]);
-            let pr_w = map_from_cam.transform_point([
-                (ur - intr.cx) * dr / intr.fx,
-                (vm - intr.cy) * dr / intr.fy,
-                dr,
-            ]);
-            let p0 = [pl_w[0], pl_w[1]];
-            let p1 = [pr_w[0], pr_w[1]];
-            let span = (p1[0] - p0[0]).hypot(p1[1] - p0[1]);
-            if !(0.35..=4.20).contains(&span) {
+            let bot_n = bot_vals.len();
+            if bot_n >= 6
+                && (bot_far as f64 / bot_n as f64 >= 0.25 || median_f64(bot_vals) > d_plane + 0.35)
+            {
                 continue;
             }
+            let has_solid_sill = sill_tot > 0
+                && (sill_vals.len() as f64 / sill_tot as f64) >= 0.40
+                && (median_f64(sill_vals) - d_plane).abs() <= 0.45;
 
-            let (mut nx, mut ny) = (-(p1[1] - p0[1]) / span, (p1[0] - p0[0]) / span);
-            let pmid = [0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])];
-            if (pmid[0] - cam_xy[0]) * nx + (pmid[1] - cam_xy[1]) * ny < 0.0 {
-                nx = -nx;
-                ny = -ny;
+            let vm = 0.5 * (hv0 + hv1) as f64 * stride as f64;
+            let pl_w = cam.unproject_world(hu0 as f64 * stride as f64, vm, dl);
+            let pr_w = cam.unproject_world(hu1 as f64 * stride as f64, vm, dr);
+            let (p0, p1) = ([pl_w[0], pl_w[1]], [pr_w[0], pr_w[1]]);
+            let Some(pf) = PlaneFrame2D::oriented_away(p0, p1, cam.xy()) else {
+                continue;
+            };
+            if !(0.35..=4.20).contains(&pf.span) {
+                continue;
             }
-            let (tx, ty) = ((p1[0] - p0[0]) / span, (p1[1] - p0[1]) / span);
 
             // When floor glare or sunlight washes out depth below the opening,
             // veto unconditionally if LiDAR sees walkable floor beyond the plane.
-            if bot_vals.len() < 6 && !has_solid_sill {
-                let mut glare_floor_beyond = 0usize;
-                for &[fx, fy, fz] in &self.cached_floor {
-                    let s = (fx as f64 - p0[0]) * tx + (fy as f64 - p0[1]) * ty;
-                    let sd = (fx as f64 - pmid[0]) * nx + (fy as f64 - pmid[1]) * ny;
-                    if s < 0.15 * span || s > 0.85 * span || sd <= 0.35 {
-                        continue;
-                    }
-                    let cp = cam_from_map.transform_point([fx as f64, fy as f64, fz as f64]);
-                    if cp[2] <= 0.30 {
-                        continue;
-                    }
-                    let pu = ((intr.fx * (cp[0] / cp[2]) + intr.cx) / stride as f64).round() as isize;
-                    let pv = ((intr.fy * (cp[1] / cp[2]) + intr.cy) / stride as f64).round() as isize;
-                    if pu >= hu0 as isize
-                        && pu <= hu1 as isize
-                        && pv >= 0
-                        && (pv as usize) < h4
-                    {
-                        glare_floor_beyond += 1;
-                        if glare_floor_beyond >= 4 {
-                            break;
-                        }
-                    }
-                }
-                if glare_floor_beyond >= 4 {
-                    continue;
-                }
-            }
-
-            // Descending stairwell mouths expose treads below current floor Z behind the opening.
-            let mut below_ground = 0usize;
-            for &[wx, wy, _wz] in &self.cached_subground {
-                let s = (wx as f64 - p0[0]) * tx + (wy as f64 - p0[1]) * ty;
-                let sd = (wx as f64 - pmid[0]) * nx + (wy as f64 - pmid[1]) * ny;
-                if s >= 0.15 * span && s <= 0.85 * span && sd >= 0.20 {
-                    below_ground += 1;
-                }
-            }
-            if below_ground >= 3 {
+            if bot_n < 6
+                && !has_solid_sill
+                && self
+                    .cached_floor
+                    .iter()
+                    .filter(|&&[fx, fy, fz]| {
+                        let p = [fx as f64, fy as f64];
+                        let s = pf.along(p);
+                        s >= 0.15 * pf.span
+                            && s <= 0.85 * pf.span
+                            && pf.signed_dist(p) > 0.35
+                            && proj_px4([p[0], p[1], fz as f64], f64::INFINITY)
+                                .is_some_and(|(pu, _)| (hu0..=hu1).contains(&pu))
+                    })
+                    .take(4)
+                    .count()
+                    >= 4
+            {
                 continue;
             }
 
-            let mut edge_l = 0usize;
-            let mut edge_r = 0usize;
-            let mut behind = 0usize;
-            let mut behind_in_rgbd = 0usize;
-            let mut on_plane = 0usize;
+            // Descending stairwell mouths expose treads below current floor Z behind the opening.
+            if self
+                .cached_subground
+                .iter()
+                .filter(|&&[wx, wy, _]| {
+                    let p = [wx as f64, wy as f64];
+                    let s = pf.along(p);
+                    s >= 0.15 * pf.span && s <= 0.85 * pf.span && pf.signed_dist(p) >= 0.20
+                })
+                .take(3)
+                .count()
+                >= 3
+            {
+                continue;
+            }
+
+            let (mut edge_l, mut edge_r, mut behind, mut behind_in_rgbd, mut on_plane) = (0, 0, 0, 0, 0);
             for &[wx, wy, wz] in &self.cached_scan {
                 let p = [wx as f64, wy as f64];
-                if dist2(p, p0) <= 0.30 * 0.30 {
-                    edge_l += 1;
-                }
-                if dist2(p, p1) <= 0.30 * 0.30 {
-                    edge_r += 1;
-                }
-                let s = (p[0] - p0[0]) * tx + (p[1] - p0[1]) * ty;
-                if s >= 0.15 * span && s <= 0.85 * span {
-                    let sd = (p[0] - pmid[0]) * nx + (p[1] - pmid[1]) * ny;
+                edge_l += usize::from(dist2(p, p0) <= 0.30 * 0.30);
+                edge_r += usize::from(dist2(p, p1) <= 0.30 * 0.30);
+                let s = pf.along(p);
+                if s >= 0.15 * pf.span && s <= 0.85 * pf.span {
+                    let sd = pf.signed_dist(p);
                     if sd >= 0.35 {
                         behind += 1;
-                        let cp = cam_from_map.transform_point([p[0], p[1], wz as f64]);
-                        if cp[2] >= 0.30 && cp[2] <= RGBD_RELIABLE_MAX_M {
-                            let pu = ((intr.fx * (cp[0] / cp[2]) + intr.cx) / stride as f64)
-                                .round() as isize;
-                            let pv = ((intr.fy * (cp[1] / cp[2]) + intr.cy) / stride as f64)
-                                .round() as isize;
-                            if pu >= 0
-                                && pv >= 0
-                                && (pu as usize) < w4
-                                && (pv as usize) < h4
-                                && read_d(pu as usize, pv as usize) == 0.0
-                            {
-                                behind_in_rgbd += 1;
-                            }
-                        }
+                        behind_in_rgbd += usize::from(
+                            proj_px4([p[0], p[1], wz as f64], RGBD_RELIABLE_MAX_M)
+                                .is_some_and(|(pu, pv)| read_d(pu, pv) == 0.0),
+                        );
                     } else if sd.abs() < 0.16 {
                         on_plane += 1;
                     }
                 }
             }
-            if edge_l < 2 || edge_r < 2 || on_plane > 1 {
-                continue;
-            }
-            if !(behind_in_rgbd >= 3 || (behind >= 3 && has_solid_sill)) {
-                continue;
-            }
-            if self.is_suppressed_by_evict(p0, p1, mono_s)
+            if edge_l < 2
+                || edge_r < 2
+                || on_plane > 1
+                || !(behind_in_rgbd >= 3 || (behind >= 3 && has_solid_sill))
+                || self.is_suppressed_by_evict(p0, p1, mono_s)
                 || self.contradicts_trail(p0, p1, self.cached_ground_z, mono_s)
-                || self.floor_grid_conflicts(p0, p1, self.cached_ground_z, mono_s)
             {
                 continue;
             }
-            self.record_segment_ex(
+            self.record_segment_ex(SegmentInput::band(
                 p0,
                 p1,
                 self.cached_ground_z,
-                self.cached_ground_z + 0.18,
-                self.cached_ground_z + 1.18,
                 mono_s,
                 SRC_DEPTH,
-                None,
-                false,
-            );
+            ));
             matched += 1;
         }
         matched
@@ -1234,7 +1123,6 @@ impl GlassBarrierTracker {
             self.trail
                 .push_back(([robot_xy[0], robot_xy[1], self.cached_ground_z], mono_s));
         }
-        self.mark_floor_traversed(robot_xy, mono_s);
 
         let mut evicted_cam: Vec<([f64; 2], [f64; 2])> = Vec::new();
         self.segments.retain_mut(|s| {
@@ -1242,7 +1130,7 @@ impl GlassBarrierTracker {
             if s.map_door {
                 if walked {
                     s.open_until_s = mono_s + DOOR_OPEN_TTL_S;
-                    s.mv_consec_bad = 0;
+                    s.mv.consec_bad = 0;
                 } else if s.open_until_s.is_finite() && mono_s > s.open_until_s {
                     s.open_until_s = f64::NEG_INFINITY;
                 }
@@ -1261,8 +1149,7 @@ impl GlassBarrierTracker {
             .retain(|a| mono_s <= a.last_s + SPECULAR_TTL_S);
         self.prune_floor_conflicts(mono_s);
         if self.confirmed_count() != before_confirmed {
-            self.overlay_dirty = true;
-            self.rev = self.rev.wrapping_add(1);
+            self.mark_dirty();
         }
     }
 
@@ -1274,45 +1161,35 @@ impl GlassBarrierTracker {
         }
         self.overlay_pts.clear();
         self.overlay_dirty = false;
-        let confirmed: Vec<&GlassSegment> = self
+        let now = self.last_mono_s;
+        let (n_conf, total_len) = self
             .segments
             .iter()
-            .filter(|s| s.confirmed_blocking(self.last_mono_s))
-            .collect();
-        if confirmed.is_empty() {
+            .filter(|s| s.confirmed_blocking(now))
+            .fold((0usize, 0.0), |(n, l), s| (n + 1, l + s.len()));
+        if n_conf == 0 {
             return &self.overlay_pts;
         }
         let step_z = res_m.clamp(0.16, 0.22);
         let z_levels = ((1.0 / step_z).ceil() as usize + 1).max(2);
-        let total_len: f64 = confirmed
-            .iter()
-            .map(|s| (s.p1[0] - s.p0[0]).hypot(s.p1[1] - s.p0[1]))
-            .sum();
-        let max_cols = (MAX_OVERLAY_POINTS / z_levels).max(confirmed.len() * 2);
+        let max_cols = (MAX_OVERLAY_POINTS / z_levels).max(n_conf * 2);
         let base_step_xy = res_m.clamp(0.06, 0.14);
-        let need_cols = (total_len / base_step_xy).ceil() as usize + confirmed.len();
-        let step_xy = if need_cols > max_cols {
-            (total_len / max_cols.saturating_sub(confirmed.len()).max(1) as f64)
-                .clamp(base_step_xy, 0.24)
+        let step_xy = if (total_len / base_step_xy).ceil() as usize + n_conf > max_cols {
+            (total_len / max_cols.saturating_sub(n_conf).max(1) as f64).clamp(base_step_xy, 0.24)
         } else {
             base_step_xy
         };
-        for seg in confirmed {
-            let (dx, dy) = (seg.p1[0] - seg.p0[0], seg.p1[1] - seg.p0[1]);
-            let len = dx.hypot(dy);
-            let n_xy = ((len / step_xy).ceil() as usize).max(1);
+        for seg in self.segments.iter().filter(|s| s.confirmed_blocking(now)) {
+            let n_xy = ((seg.len() / step_xy).ceil() as usize).max(1);
             let z0 = seg.z_min.max(seg.ground_z + 0.18);
             let z1 = seg.z_max.max(z0 + 0.40).min(seg.ground_z + 2.20);
             for ix in 0..=n_xy {
-                let t = (ix as f64) / (n_xy as f64);
-                let x = seg.p0[0] + t * dx;
-                let y = seg.p0[1] + t * dy;
+                let [x, y] = seg.point_at(ix as f64 / n_xy as f64);
                 for iz in 0..z_levels {
                     if self.overlay_pts.len() >= MAX_OVERLAY_POINTS {
                         return &self.overlay_pts;
                     }
-                    let z = (z0 + (iz as f64) * step_z).min(z1);
-                    self.overlay_pts.push([x, y, z]);
+                    self.overlay_pts.push([x, y, (z0 + iz as f64 * step_z).min(z1)]);
                 }
             }
         }
@@ -1331,17 +1208,10 @@ impl GlassBarrierTracker {
     /// `in_static_map` suppression inside `mls_core::collect_live_cells`, while
     /// preserving elevated transom clearance (`z_lo >= ground_z + body_height_m`).
     pub fn confirmed_columns_for_height(&self, grid_m: f64, body_height_m: f64) -> Vec<[f64; 4]> {
-        let cell = grid_m.max(0.10);
-        let h_cap = body_height_m.clamp(0.55, 1.60);
-        let mut seen = Vec::<(i32, i32)>::new();
-        let mut cols = Vec::new();
-        for seg in &self.segments {
-            if !seg.confirmed_blocking(self.last_mono_s) {
-                continue;
-            }
-            let (dx, dy) = (seg.p1[0] - seg.p0[0], seg.p1[1] - seg.p0[1]);
-            let len = dx.hypot(dy);
-            let n = ((len / (0.5 * cell)).ceil() as usize).max(1);
+        let (cell, h_cap) = (grid_m.max(0.10), body_height_m.clamp(0.55, 1.60));
+        let (mut seen, mut cols) = (Vec::<(i32, i32)>::new(), Vec::new());
+        for seg in self.segments.iter().filter(|s| s.confirmed_blocking(self.last_mono_s)) {
+            let n = ((seg.len() / (0.5 * cell)).ceil() as usize).max(1);
             let z_lo = seg.z_min.max(seg.ground_z + 0.22);
             let body_top = seg.ground_z + h_cap;
             let z_hi = if z_lo >= body_top {
@@ -1350,9 +1220,7 @@ impl GlassBarrierTracker {
                 seg.z_max.min(body_top).max(z_lo + 0.25).min(seg.ground_z + 1.60)
             };
             for i in 0..=n {
-                let t = (i as f64) / (n as f64);
-                let x = seg.p0[0] + t * dx;
-                let y = seg.p0[1] + t * dy;
+                let [x, y] = seg.point_at(i as f64 / n as f64);
                 let key = ((x / cell).floor() as i32, (y / cell).floor() as i32);
                 if !seen.contains(&key) {
                     seen.push(key);
@@ -1363,107 +1231,67 @@ impl GlassBarrierTracker {
         cols
     }
 
-    fn verify_plane_3d(
-        &self,
-        plane_obj: &Value,
-        cam_from_map: &RigidTransform,
-        cam_xy: [f64; 2],
-        intr: &DepthIntrinsics,
-    ) -> Option<PlaneCand> {
+    fn verify_plane_3d(&self, plane_obj: &Value, cam: &CamView) -> Option<PlaneCand> {
         let p0 = parse_xy(plane_obj.get("p0")?)?;
         let p1 = parse_xy(plane_obj.get("p1")?)?;
-        let span = (p1[0] - p0[0]).hypot(p1[1] - p0[1]);
-        if !(0.35..=6.50).contains(&span) {
+        let pf = PlaneFrame2D::oriented_away(p0, p1, cam.xy())?;
+        if !(0.35..=6.50).contains(&pf.span) {
             return None;
         }
-        let mid = [0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])];
-        let mid_r = (mid[0] - cam_xy[0]).hypot(mid[1] - cam_xy[1]);
+        let mid_r = (pf.mid[0] - cam.xy()[0]).hypot(pf.mid[1] - cam.xy()[1]);
         if !(0.30..=5.20).contains(&mid_r) {
             return None;
         }
-        let z_min = plane_obj
-            .get("z_min")
-            .and_then(Value::as_f64)
-            .filter(|v| v.is_finite())
-            .unwrap_or(self.cached_ground_z + 0.18)
-            .clamp(self.cached_ground_z + 0.18, self.cached_ground_z + 1.85);
-        let z_max = plane_obj
-            .get("z_max")
-            .and_then(Value::as_f64)
-            .filter(|v| v.is_finite())
-            .unwrap_or(self.cached_ground_z + 1.18)
-            .clamp(z_min + 0.30, self.cached_ground_z + 2.20);
-        let hole_ratio = plane_obj
-            .get("hole_ratio")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
-        let pass_ratio = plane_obj
-            .get("pass_through_ratio")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
-        let source = plane_obj
-            .get("source")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let gz = self.cached_ground_z;
+        let z_min = json_f64(plane_obj, "z_min")
+            .unwrap_or(gz + 0.18)
+            .clamp(gz + 0.18, gz + 1.85);
+        let z_max = json_f64(plane_obj, "z_max")
+            .unwrap_or(gz + 1.18)
+            .clamp(z_min + 0.30, gz + 2.20);
+        let hole_ratio = json_f64(plane_obj, "hole_ratio").unwrap_or(0.0);
+        let pass_ratio = json_f64(plane_obj, "pass_through_ratio").unwrap_or(0.0);
+        let source = plane_obj.get("source").and_then(Value::as_str).unwrap_or("");
         let has_sill = plane_obj
             .get("has_solid_sill")
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-        let (mut nx, mut ny) = (-(p1[1] - p0[1]) / span, (p1[0] - p0[0]) / span);
-        if (mid[0] - cam_xy[0]) * nx + (mid[1] - cam_xy[1]) * ny < 0.0 {
-            nx = -nx;
-            ny = -ny;
-        }
-        let (tx, ty) = ((p1[0] - p0[0]) / span, (p1[1] - p0[1]) / span);
-        let interior_pad = (0.12 * span).min(0.18);
-        let mut behind = 0usize;
-        let mut behind_in_rgbd = 0usize;
-        let mut on_plane = 0usize;
-        for pt in &self.proj_buf {
-            let s = (pt.wx as f64 - p0[0]) * tx + (pt.wy as f64 - p0[1]) * ty;
-            if s < -0.05 || s > span + 0.05 {
-                continue;
-            }
-            let sd = (pt.wx as f64 - mid[0]) * nx + (pt.wy as f64 - mid[1]) * ny;
-            if sd >= 0.30 {
-                behind += 1;
-                if (pt.cz as f64) <= RGBD_RELIABLE_MAX_M {
-                    behind_in_rgbd += 1;
-                }
-            } else if sd.abs() < 0.16 && s >= interior_pad && s <= span - interior_pad {
-                on_plane += 1;
-            }
-        }
-        // Fallback to unclipped cached_scan when pitched-down camera FOV cuts off
-        // behind-glass LiDAR returns above v < 0.
-        if behind < 3 {
-            behind = 0;
-            behind_in_rgbd = 0;
-            on_plane = 0;
-            for &[wx, wy, wz] in &self.cached_scan {
-                let cp = cam_from_map.transform_point([wx as f64, wy as f64, wz as f64]);
-                if cp[2] < 0.30 || cp[2] > SCAN_LOOKTHROUGH_MAX_M {
+        let interior_pad = (0.12 * pf.span).min(0.18);
+        let tally = |pts: &mut dyn Iterator<Item = (f64, f64, f64)>| {
+            let (mut behind, mut behind_in_rgbd, mut on_plane) = (0usize, 0usize, 0usize);
+            for (wx, wy, cz) in pts {
+                let s = pf.along([wx, wy]);
+                if s < -0.05 || s > pf.span + 0.05 {
                     continue;
                 }
-                let u = intr.fx * (cp[0] / cp[2]) + intr.cx;
-                if u < -40.0 || u > intr.width as f64 + 40.0 {
-                    continue;
-                }
-                let s = (wx as f64 - p0[0]) * tx + (wy as f64 - p0[1]) * ty;
-                if s < -0.05 || s > span + 0.05 {
-                    continue;
-                }
-                let sd = (wx as f64 - mid[0]) * nx + (wy as f64 - mid[1]) * ny;
+                let sd = pf.signed_dist([wx, wy]);
                 if sd >= 0.30 {
                     behind += 1;
-                    if cp[2] <= RGBD_RELIABLE_MAX_M {
-                        behind_in_rgbd += 1;
-                    }
-                } else if sd.abs() < 0.16 && s >= interior_pad && s <= span - interior_pad {
+                    behind_in_rgbd += usize::from(cz <= RGBD_RELIABLE_MAX_M);
+                } else if sd.abs() < 0.16 && s >= interior_pad && s <= pf.span - interior_pad {
                     on_plane += 1;
                 }
             }
+            (behind, behind_in_rgbd, on_plane)
+        };
+        let (mut behind, mut behind_in_rgbd, mut on_plane) = tally(
+            &mut self
+                .proj_buf
+                .iter()
+                .map(|pt| (pt.wx as f64, pt.wy as f64, pt.cz as f64)),
+        );
+        // Fallback to unclipped cached_scan when pitched-down camera FOV cuts off
+        // behind-glass LiDAR returns above v < 0.
+        if behind < 3 {
+            let iw = cam.iw();
+            (behind, behind_in_rgbd, on_plane) = tally(&mut self.cached_scan.iter().filter_map(
+                |&[wx, wy, wz]| {
+                    let (u, _, cz) = cam.project_world([wx as f64, wy as f64, wz as f64])?;
+                    ((0.30..=SCAN_LOOKTHROUGH_MAX_M).contains(&cz) && u >= -40.0 && u <= iw + 40.0)
+                        .then_some((wx as f64, wy as f64, cz))
+                },
+            ));
         }
 
         let handle_ok = on_plane <= 1 || (behind >= 4 && behind >= 2 * on_plane);
@@ -1473,32 +1301,20 @@ impl GlassBarrierTracker {
             (behind >= 3 && behind > on_plane)
                 || ((hole_ratio >= 0.50 || pass_ratio >= 0.50) && behind >= 2 && handle_ok)
         };
-        ok.then_some(PlaneCand {
-            p0,
-            p1,
-            z_min,
-            z_max,
-        })
+        ok.then_some(PlaneCand { p0, p1, z_min, z_max })
     }
 
     // GlassGuard Stage 2: depth-hole-free vertical pillar/mullion hypothesis
     // generation from a 2D glass mask + LiDAR returns.
-    fn extract_pillar_plane(
-        &self,
-        obs: &CameraObs,
-        map_from_cam: &RigidTransform,
-        cam_xy: [f64; 2],
-        intr: &DepthIntrinsics,
-    ) -> Option<PlaneCand> {
+    fn extract_pillar_plane(&self, obs: &CameraObs, cam: &CamView) -> Option<PlaneCand> {
         let [u0, v0, u1, v1] = obs.bbox;
         let (bw, bh) = (u1 - u0, v1 - v0);
-        let mut left_raw: Vec<ProjPt> = Vec::new();
-        let mut right_raw: Vec<ProjPt> = Vec::new();
-        let mut inner_pts: Vec<ProjPt> = Vec::new();
+        let intr = &cam.intr;
+        let cam_xy = cam.xy();
+        let (mut left_raw, mut right_raw, mut inner_pts) = (Vec::new(), Vec::new(), Vec::new());
 
         if let Some(ref m) = obs.mask {
-            let sx = m.w as f64 / intr.width.max(1) as f64;
-            let sy = m.h as f64 / intr.height.max(1) as f64;
+            let (sx, sy) = (m.w as f64 / cam.iw(), m.h as f64 / cam.ih());
             let band_u = (0.08 * bw * sx).clamp(3.0, 10.0) as isize;
             for &pt in &self.proj_buf {
                 if (pt.v as f64) < v0 - 6.0 || (pt.v as f64) > v1 + 6.0 {
@@ -1513,11 +1329,9 @@ impl GlassBarrierTracker {
                 if hi < lo as isize {
                     continue;
                 }
-                let left_unclipped = lo > 1;
-                let right_unclipped = hi < (m.w as isize - 2);
-                if left_unclipped && (mx - lo as isize).abs() <= band_u {
+                if lo > 1 && (mx - lo as isize).abs() <= band_u {
                     left_raw.push(pt);
-                } else if right_unclipped && (mx - hi).abs() <= band_u {
+                } else if hi < (m.w as isize - 2) && (mx - hi).abs() <= band_u {
                     right_raw.push(pt);
                 } else if mx >= 0 && mx < m.w as isize {
                     let (vt, vb) = m.col_bounds[mx as usize];
@@ -1534,8 +1348,7 @@ impl GlassBarrierTracker {
         } else {
             let margin_u = (0.08 * bw).clamp(12.0, 36.0);
             for &pt in &self.proj_buf {
-                let u = pt.u as f64;
-                let v = pt.v as f64;
+                let (u, v) = (pt.u as f64, pt.v as f64);
                 if v < v0 || v > v1 {
                     continue;
                 }
@@ -1554,20 +1367,24 @@ impl GlassBarrierTracker {
         }
 
         let mut pillars: Vec<PillarCluster> = Vec::with_capacity(6);
-        pillars.extend(cluster_depth_pillars(&left_raw, cam_xy, 0.20, true, 1));
-        pillars.extend(cluster_depth_pillars(&right_raw, cam_xy, 0.20, true, 1));
+        for raw in [&left_raw, &right_raw] {
+            pillars.extend(cluster_depth_pillars(raw, cam_xy, 0.20, true, 1));
+        }
         if pillars.len() < 2 {
             pillars.extend(extract_interior_mullions(&inner_pts, u0, u1, cam_xy));
         }
         if pillars.len() < 2 || inner_pts.len() < 3 {
             return None;
         }
-        let cam_from_map = map_from_cam.inverse();
         let v_mid = 0.5 * (v0 + v1);
-        let dir_l = map_from_cam.rotate([(u0 - intr.cx) / intr.fx, (v_mid - intr.cy) / intr.fy, 1.0]);
-        let dir_r = map_from_cam.rotate([(u1 - intr.cx) / intr.fx, (v_mid - intr.cy) / intr.fy, 1.0]);
+        let ray_dir = |u: f64| {
+            let d = cam.map_from_cam.rotate([(u - intr.cx) / intr.fx, (v_mid - intr.cy) / intr.fy, 1.0]);
+            [d[0], d[1]]
+        };
+        let (dir_l, dir_r) = (ray_dir(u0), ray_dir(u1));
         let unclipped_v = v0 > 4.0 && v1 < intr.height as f64 - 5.0;
         let stride_in = (inner_pts.len() / 256).max(1);
+        let gz = self.cached_ground_z;
 
         let mut best: Option<(f64, PlaneCand)> = None;
         for i in 0..pillars.len() {
@@ -1580,67 +1397,47 @@ impl GlassBarrierTracker {
                 if pj.u_mean - pi.u_mean < 0.25 * bw || (pi.range_m - pj.range_m).abs() > 1.50 {
                     continue;
                 }
-                let base_dx = pj.xy[0] - pi.xy[0];
-                let base_dy = pj.xy[1] - pi.xy[1];
-                let base_len = base_dx.hypot(base_dy);
-                if base_len < 0.20 {
+                let Some(base_pf) = PlaneFrame2D::oriented_away(pi.xy, pj.xy, cam_xy) else {
                     continue;
-                }
-                let (tx, ty) = (base_dx / base_len, base_dy / base_len);
-                let mut nx = -ty;
-                let mut ny = tx;
-                let mid0 = [0.5 * (pi.xy[0] + pj.xy[0]), 0.5 * (pi.xy[1] + pj.xy[1])];
-                if (mid0[0] - cam_xy[0]) * nx + (mid0[1] - cam_xy[1]) * ny < 0.0 {
-                    nx = -nx;
-                    ny = -ny;
+                };
+                if base_pf.span < 0.20 {
+                    continue;
                 }
 
                 // Extend interior mullions toward mask left/right edges (capped at 1.20 m).
-                let (mut p0, mut p1) = (pi.xy, pj.xy);
-                if !pi.is_outer {
-                    if let Some(ext) = intersect_ray_line(cam_xy, [dir_l[0], dir_l[1]], pi.xy, [nx, ny]) {
-                        let s = (ext[0] - pi.xy[0]) * tx + (ext[1] - pi.xy[1]) * ty;
-                        if (-1.20..0.0).contains(&s) {
-                            p0 = ext;
+                let extend_end = |p: PillarCluster, dir: [f64; 2], s_rng: std::ops::RangeInclusive<f64>| {
+                    if !p.is_outer {
+                        if let Some(ext) = intersect_ray_line(cam_xy, dir, p.xy, base_pf.n) {
+                            let s = (ext[0] - p.xy[0]) * base_pf.t[0] + (ext[1] - p.xy[1]) * base_pf.t[1];
+                            if s_rng.contains(&s) {
+                                return ext;
+                            }
                         }
                     }
-                }
-                if !pj.is_outer {
-                    if let Some(ext) = intersect_ray_line(cam_xy, [dir_r[0], dir_r[1]], pj.xy, [nx, ny]) {
-                        let s = (ext[0] - pj.xy[0]) * tx + (ext[1] - pj.xy[1]) * ty;
-                        if (0.0..=1.20).contains(&s) {
-                            p1 = ext;
-                        }
-                    }
-                }
-
-                let span = (p1[0] - p0[0]).hypot(p1[1] - p0[1]);
-                if !(0.35..=4.50).contains(&span) {
+                    p.xy
+                };
+                let p0 = extend_end(pi, dir_l, -1.20..=0.0);
+                let p1 = extend_end(pj, dir_r, 0.0..=1.20);
+                let Some(pf) = PlaneFrame2D::oriented_away(p0, p1, cam_xy) else {
                     continue;
-                }
-                // Reject bbox-only hallucinated boxes anchored onto receding corridor side walls (G9).
-                if obs.mask.is_none()
-                    && self.is_receding_wall_pair(p0, p1, [tx, ty], [nx, ny])
+                };
+                if !(0.35..=4.50).contains(&pf.span)
+                    || (obs.mask.is_none() && self.is_receding_wall_pair(&pf))
+                    || pf.incidence(cam_xy) < 0.31
                 {
-                    continue;
-                }
-                let mid = [0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])];
-                let (vx, vy) = (mid[0] - cam_xy[0], mid[1] - cam_xy[1]);
-                let vn = vx.hypot(vy).max(1e-6);
-                let incidence = ((vx * nx + vy * ny) / vn).abs();
-                if incidence < 0.31 {
                     continue;
                 }
 
                 let (mut n_behind, mut n_on, mut n_front, mut n_int) = (0usize, 0usize, 0usize, 0usize);
                 for idx in (0..inner_pts.len()).step_by(stride_in) {
                     let pt = inner_pts[idx];
-                    let s = (pt.wx as f64 - p0[0]) * tx + (pt.wy as f64 - p0[1]) * ty;
-                    if s < 0.10 * span || s > 0.90 * span {
+                    let p = [pt.wx as f64, pt.wy as f64];
+                    let s = pf.along(p);
+                    if s < 0.10 * pf.span || s > 0.90 * pf.span {
                         continue;
                     }
                     n_int += 1;
-                    let sd = (pt.wx as f64 - mid[0]) * nx + (pt.wy as f64 - mid[1]) * ny;
+                    let sd = pf.signed_dist(p);
                     if sd >= 0.30 {
                         n_behind += 1;
                     } else if sd.abs() < 0.16 {
@@ -1656,42 +1453,23 @@ impl GlassBarrierTracker {
                 // Depth-free projective consistency: clamp probe height into the
                 // camera's visible vertical FOV so pitched-down cameras (e.g. -20 deg)
                 // do not project z_mid above v < 0.
-                let z_raw_lo = pi.z_min.max(pj.z_min).max(self.cached_ground_z + 0.18);
-                let z_raw_hi = pi
-                    .z_max
-                    .min(pj.z_max)
-                    .min(self.cached_ground_z + 1.30)
-                    .max(z_raw_lo + 0.12);
-                let z_mid = if let Some((vz_lo, vz_hi)) = visible_z_bounds_on_vertical(
-                    mid,
-                    z_raw_lo,
-                    z_raw_hi,
-                    &cam_from_map,
-                    intr,
-                    8.0,
-                ) {
-                    0.5 * (vz_lo + vz_hi)
-                } else {
-                    (0.5 * (z_raw_lo + z_raw_hi))
-                        .clamp(self.cached_ground_z + 0.25, self.cached_ground_z + 1.10)
-                };
-                let mut in_mask = 0usize;
-                for k in 0..7 {
-                    let t = 0.10 + 0.80 * (k as f64 / 6.0);
-                    let cp = cam_from_map.transform_point([
-                        p0[0] + t * (p1[0] - p0[0]),
-                        p0[1] + t * (p1[1] - p0[1]),
-                        z_mid,
-                    ]);
-                    if cp[2] <= 0.20 {
-                        continue;
-                    }
-                    let u = intr.fx * (cp[0] / cp[2]) + intr.cx;
-                    let v = intr.fy * (cp[1] / cp[2]) + intr.cy;
-                    if obs_covers_uv(obs, u, v, intr, 8.0) {
-                        in_mask += 1;
-                    }
-                }
+                let z_raw_lo = pi.z_min.max(pj.z_min).max(gz + 0.18);
+                let z_raw_hi = pi.z_max.min(pj.z_max).min(gz + 1.30).max(z_raw_lo + 0.12);
+                let z_mid = cam
+                    .visible_z_bounds(pf.mid, z_raw_lo, z_raw_hi, 8.0)
+                    .map(|(lo, hi)| 0.5 * (lo + hi))
+                    .unwrap_or_else(|| (0.5 * (z_raw_lo + z_raw_hi)).clamp(gz + 0.25, gz + 1.10));
+                let in_mask = (0..7)
+                    .filter(|&k| {
+                        let t = 0.10 + 0.80 * (k as f64 / 6.0);
+                        cam.project_world([
+                            p0[0] + t * (p1[0] - p0[0]),
+                            p0[1] + t * (p1[1] - p0[1]),
+                            z_mid,
+                        ])
+                        .is_some_and(|(u, v, cz)| cz > 0.20 && obs_covers_uv(obs, u, v, intr, 8.0))
+                    })
+                    .count();
                 let f_in_mask = in_mask as f64 / 7.0;
                 if f_in_mask < 0.65 {
                     continue;
@@ -1702,16 +1480,14 @@ impl GlassBarrierTracker {
                 let mut e_persp = 0.0;
                 if unclipped_v {
                     if let Some(ref m) = obs.mask {
-                        let sx = m.w as f64 / intr.width.max(1) as f64;
+                        let sx = m.w as f64 / cam.iw();
                         let cl = (pi.u_mean * sx).round().clamp(0.0, (m.w - 1) as f64) as usize;
                         let cr = (pj.u_mean * sx).round().clamp(0.0, (m.w - 1) as f64) as usize;
-                        let (lt, lb) = m.col_bounds[cl];
-                        let (rt, rb) = m.col_bounds[cr];
+                        let ((lt, lb), (rt, rb)) = (m.col_bounds[cl], m.col_bounds[cr]);
                         if lb > lt as isize + 4 && rb > rt as isize + 4 {
-                            let hl = (lb - lt as isize) as f64;
-                            let hr = (rb - rt as isize) as f64;
-                            let cp0 = cam_from_map.transform_point([p0[0], p0[1], z_mid]);
-                            let cp1 = cam_from_map.transform_point([p1[0], p1[1], z_mid]);
+                            let (hl, hr) = ((lb - lt as isize) as f64, (rb - rt as isize) as f64);
+                            let cp0 = cam.cam_from_map.transform_point([p0[0], p0[1], z_mid]);
+                            let cp1 = cam.cam_from_map.transform_point([p1[0], p1[1], z_mid]);
                             if cp0[2] > 0.30 && cp1[2] > 0.30 {
                                 e_persp = ((hr / hl) / (cp0[2] / cp1[2])).ln().abs();
                                 if e_persp > 0.45 {
@@ -1727,31 +1503,19 @@ impl GlassBarrierTracker {
                     + if pi.is_outer && pj.is_outer { 0.8 } else { 0.0 }
                     - 2.0 * (n_front as f64 / (n_int + 1) as f64)
                     - e_persp.min(1.0);
-                let mut z_min = pi
-                    .z_min
-                    .min(pj.z_min)
-                    .clamp(self.cached_ground_z + 0.18, self.cached_ground_z + 0.90);
-                let z_max = pi
-                    .z_max
-                    .max(pj.z_max)
-                    .clamp(z_min + 0.35, self.cached_ground_z + 1.60);
+                let mut z_min = pi.z_min.min(pj.z_min).clamp(gz + 0.18, gz + 0.90);
+                let z_max = pi.z_max.max(pj.z_max).clamp(z_min + 0.35, gz + 1.60);
                 // Preserve elevated transom clearance when the glass mask's bottom edge
                 // sits visibly above robot torso height on full-height door jambs.
                 if v1 < intr.height as f64 - 12.0 {
-                    if let Some(z_bot) = vertical_z_at_image_v(mid, v1, &cam_from_map, intr) {
+                    if let Some(z_bot) = cam.vertical_z_at_v(pf.mid, v1) {
                         if z_bot > z_min + 0.20 {
                             z_min = z_bot.min(z_max - 0.20);
                         }
                     }
                 }
-                let cand = PlaneCand {
-                    p0,
-                    p1,
-                    z_min,
-                    z_max,
-                };
                 if best.as_ref().is_none_or(|(bs, _)| score > *bs) {
-                    best = Some((score, cand));
+                    best = Some((score, PlaneCand { p0, p1, z_min, z_max }));
                 }
             }
         }
@@ -1762,21 +1526,11 @@ impl GlassBarrierTracker {
     // >= 0.20 m translation or >= 8 deg yaw change, with plane-vs-plane occlusion
     // (SPILL_PLANE_OCC), per-plane spill baseline calibration (SPILL_BASE_N=2),
     // hard-threshold fast eviction, and post-eviction suppression.
-    fn verify_segments_multiview(
-        &mut self,
-        parsed_obs: &[CameraObs],
-        cam_from_map: &RigidTransform,
-        cam_pos: [f64; 3],
-        cam_yaw: f64,
-        intr: &DepthIntrinsics,
-        mono_s: f64,
-    ) {
+    fn verify_segments_multiview(&mut self, parsed_obs: &[CameraObs], cam: &CamView, mono_s: f64) {
         self.last_mono_s = mono_s;
-        let cam_xy = [cam_pos[0], cam_pos[1]];
-        let iw = intr.width as f64;
-        let ih = intr.height as f64;
+        let (cam_pos, cam_xy, cam_yaw) = (cam.pos(), cam.xy(), cam.yaw);
+        let (iw, ih) = (cam.intr.width as f64, cam.intr.height as f64);
         let mut changed = false;
-        let mut keep = vec![true; self.segments.len()];
         let mut evicted_spans: Vec<([f64; 2], [f64; 2])> = Vec::new();
         let occluders: Vec<(usize, [f64; 2], [f64; 2], f64, f64)> = self
             .segments
@@ -1786,232 +1540,181 @@ impl GlassBarrierTracker {
             .map(|(i, s)| (i, s.p0, s.p1, s.z_min, s.z_max))
             .collect();
 
-        for (idx, seg) in self.segments.iter_mut().enumerate() {
+        let min_lidar_z = &self.min_lidar_z;
+        let mut next_idx = 0usize;
+        self.segments.retain_mut(|seg| {
+            let idx = next_idx;
+            next_idx += 1;
             // Never let camera detector FN erase LiDAR-only specular segments.
             if !seg.is_camera_sourced() {
-                continue;
+                return true;
             }
             if seg.map_door {
                 if mono_s - seg.last_door_check_s < 0.20 {
-                    continue;
+                    return true;
                 }
-            } else if seg.mv_has_pose {
-                let dp = (cam_xy[0] - seg.last_mv_cam_xy[0]).hypot(cam_xy[1] - seg.last_mv_cam_xy[1]);
-                let dyaw = wrap_pi(cam_yaw - seg.last_mv_yaw).abs();
-                if dp < MV_MIN_MOVE_M && dyaw < MV_MIN_YAW_RAD {
-                    continue;
+            } else if let Some((last_xy, last_yaw)) = seg.mv.pose {
+                if (cam_xy[0] - last_xy[0]).hypot(cam_xy[1] - last_xy[1]) < MV_MIN_MOVE_M
+                    && wrap_pi(cam_yaw - last_yaw).abs() < MV_MIN_YAW_RAD
+                {
+                    return true;
                 }
             }
 
-            let span = (seg.p1[0] - seg.p0[0]).hypot(seg.p1[1] - seg.p0[1]).max(1e-6);
-            let (nx, ny) = (-(seg.p1[1] - seg.p0[1]) / span, (seg.p1[0] - seg.p0[0]) / span);
-            let mid = [0.5 * (seg.p0[0] + seg.p1[0]), 0.5 * (seg.p0[1] + seg.p1[1])];
-            let (vx, vy) = (mid[0] - cam_xy[0], mid[1] - cam_xy[1]);
-            let vn = vx.hypot(vy).max(1e-6);
-            if seg.map_door && vn > 5.0 {
-                continue;
-            }
-            if ((vx * nx + vy * ny) / vn).abs() < 0.26 {
-                continue;
+            let Some(pf) = PlaneFrame2D::from_span(seg.p0, seg.p1) else {
+                return true;
+            };
+            if (seg.map_door && (pf.mid[0] - cam_xy[0]).hypot(pf.mid[1] - cam_xy[1]) > 5.0)
+                || pf.incidence(cam_xy) < 0.26
+            {
+                return true;
             }
 
             let z_base_lo = seg.z_min.max(seg.ground_z + 0.18);
             let z_base_hi = seg.z_max.min(seg.ground_z + 1.30).max(z_base_lo + 0.20);
-            let Some((z_lo, z_hi)) =
-                visible_z_bounds_on_vertical(mid, z_base_lo, z_base_hi, cam_from_map, intr, 16.0)
-            else {
-                continue;
+            let Some((z_lo, z_hi)) = cam.visible_z_bounds(pf.mid, z_base_lo, z_base_hi, 16.0) else {
+                return true;
             };
             let dz = (z_hi - z_lo).max(0.08);
-            let mut n_vis = 0usize;
-            let mut n_off = 0usize;
+            let (mut n_vis, mut n_off) = (0usize, 0usize);
             for &t in &[0.10_f64, 0.30, 0.50, 0.70, 0.90] {
-                let wx = seg.p0[0] + t * (seg.p1[0] - seg.p0[0]);
-                let wy = seg.p0[1] + t * (seg.p1[1] - seg.p0[1]);
+                let [wx, wy] = seg.point_at(t);
                 for &zf in &[0.20_f64, 0.50, 0.80] {
                     let wz = z_lo + zf * dz;
-                    let cp = cam_from_map.transform_point([wx, wy, wz]);
-                    if !(0.45..=4.50).contains(&cp[2]) {
+                    let Some((u, v, cz)) = cam.project_world([wx, wy, wz]) else {
                         continue;
-                    }
-                    let u = intr.fx * (cp[0] / cp[2]) + intr.cx;
-                    let v = intr.fy * (cp[1] / cp[2]) + intr.cy;
-                    if u < 16.0 || u > iw - 16.0 || v < 16.0 || v > ih - 16.0 {
-                        continue;
-                    }
-                    let oc = ((u / iw) * OCC_COLS as f64) as usize;
-                    let or = ((v / ih) * OCC_ROWS as f64) as usize;
-                    let cell_z = self.min_lidar_z[or.min(OCC_ROWS - 1) * OCC_COLS + oc.min(OCC_COLS - 1)];
-                    if cell_z < (cp[2] as f32) - 0.30 {
-                        continue;
-                    }
-                    if ray_occluded_by_plane(&occluders, idx, cam_pos, [wx, wy, wz]) {
+                    };
+                    if !(0.45..=4.50).contains(&cz)
+                        || u < 16.0
+                        || u > iw - 16.0
+                        || v < 16.0
+                        || v > ih - 16.0
+                        || min_lidar_z[cam.occ_cell(u, v)] < (cz as f32) - 0.30
+                        || ray_occluded_by_plane(&occluders, idx, cam_pos, [wx, wy, wz])
+                    {
                         continue;
                     }
                     n_vis += 1;
-                    let on_any = parsed_obs
-                        .iter()
-                        .any(|obs| obs_covers_uv(obs, u, v, intr, 8.0));
-                    if !on_any {
-                        n_off += 1;
-                    }
+                    n_off += usize::from(
+                        !parsed_obs.iter().any(|obs| obs_covers_uv(obs, u, v, &cam.intr, 8.0)),
+                    );
                 }
             }
             if n_vis < 6 {
-                continue;
+                return true;
             }
-            seg.last_mv_cam_xy = cam_xy;
-            seg.last_mv_yaw = cam_yaw;
-            seg.mv_has_pose = true;
+            seg.mv.pose = Some((cam_xy, cam_yaw));
             let off_ratio = n_off as f64 / n_vis as f64;
             if seg.map_door {
                 seg.last_door_check_s = mono_s;
                 if off_ratio >= MV_BAD_RATIO {
-                    seg.mv_consec_bad = seg.mv_consec_bad.saturating_add(1);
-                    if seg.mv_consec_bad >= 2 {
-                        let was_open = seg.is_open_at(mono_s);
+                    seg.mv.consec_bad = seg.mv.consec_bad.saturating_add(1);
+                    if seg.mv.consec_bad >= 2 {
+                        changed |= !seg.is_open_at(mono_s);
                         seg.open_until_s = mono_s + DOOR_OPEN_TTL_S;
-                        if !was_open {
-                            changed = true;
-                        }
                     }
                 } else if off_ratio <= MV_GOOD_RATIO {
-                    seg.mv_consec_bad = 0;
+                    seg.mv.consec_bad = 0;
                     if seg.is_open_at(mono_s) {
                         seg.open_until_s = f64::NEG_INFINITY;
                         changed = true;
                     }
                 }
-                continue;
+                return true;
             }
             if off_ratio >= MV_BAD_RATIO {
-                seg.mv_bad_views = seg.mv_bad_views.saturating_add(1);
-                seg.mv_consec_bad = seg.mv_consec_bad.saturating_add(1);
-                if !seg.confirmed() {
-                    if seg.mv_consec_bad >= 1 {
-                        keep[idx] = false;
-                        evicted_spans.push((seg.p0, seg.p1));
-                    }
-                } else if seg.mv_consec_bad >= 2
-                    || (seg.mv_bad_views >= 3 && seg.mv_bad_views > seg.mv_good_views)
+                seg.mv.bad_views = seg.mv.bad_views.saturating_add(1);
+                seg.mv.consec_bad = seg.mv.consec_bad.saturating_add(1);
+                if !seg.confirmed()
+                    || seg.mv.consec_bad >= 2
+                    || (seg.mv.bad_views >= 3 && seg.mv.bad_views > seg.mv.good_views)
                 {
-                    keep[idx] = false;
                     evicted_spans.push((seg.p0, seg.p1));
+                    changed |= seg.confirmed();
+                    return false;
+                }
+                return true;
+            }
+            if off_ratio <= MV_GOOD_RATIO {
+                seg.mv.good_views = seg.mv.good_views.saturating_add(1);
+                seg.mv.consec_bad = 0;
+                seg.mv.bad_views = seg.mv.bad_views.saturating_sub(1);
+                if !seg.confirmed() {
+                    seg.hits = seg.hits.max(CONFIRM_HITS);
                     changed = true;
                 }
-            } else if seg.mv_base_len < SPILL_BASE_N {
-                seg.mv_base_samples[seg.mv_base_len as usize] = off_ratio as f32;
-                seg.mv_base_len += 1;
-                seg.mv_base_spill = if seg.mv_base_len == 1 {
-                    seg.mv_base_samples[0]
-                } else {
-                    0.5 * (seg.mv_base_samples[0] + seg.mv_base_samples[1])
-                };
-                if off_ratio <= MV_GOOD_RATIO {
-                    seg.mv_good_views = seg.mv_good_views.saturating_add(1);
-                    seg.mv_consec_bad = 0;
-                    seg.mv_bad_views = seg.mv_bad_views.saturating_sub(1);
-                    if !seg.confirmed() {
-                        seg.hits = seg.hits.max(CONFIRM_HITS);
-                        changed = true;
-                    }
-                    seg.expires_s = seg.expires_s.max(mono_s + CAMERA_TTL_S);
-                }
+                seg.expires_s = seg.expires_s.max(mono_s + CAMERA_TTL_S);
+            }
+            if seg.mv.base_len < SPILL_BASE_N {
+                let r = off_ratio as f32;
+                seg.mv.base_spill =
+                    if seg.mv.base_len == 0 { r } else { 0.5 * (seg.mv.base_spill + r) };
+                seg.mv.base_len += 1;
             } else {
-                let eff = ((off_ratio as f32) - seg.mv_base_spill).max(0.0);
-                if off_ratio <= MV_GOOD_RATIO {
-                    seg.mv_good_views = seg.mv_good_views.saturating_add(1);
-                    seg.mv_consec_bad = 0;
-                    seg.mv_bad_views = seg.mv_bad_views.saturating_sub(1);
-                    if !seg.confirmed() {
-                        seg.hits = seg.hits.max(CONFIRM_HITS);
-                        changed = true;
-                    }
-                    seg.expires_s = seg.expires_s.max(mono_s + CAMERA_TTL_S);
+                let eff = ((off_ratio as f32) - seg.mv.base_spill).max(0.0);
+                if eff > SPILL_TUG_START && eff > seg.mv.last_eff + 0.01 {
+                    seg.mv.tug = seg.mv.tug.saturating_add(1);
+                } else if eff < seg.mv.last_eff - 0.01 {
+                    seg.mv.tug = seg.mv.tug.saturating_sub(1);
                 }
-                if eff > SPILL_TUG_START && eff > seg.mv_last_eff + 0.01 {
-                    seg.mv_tug = seg.mv_tug.saturating_add(1);
-                } else if eff < seg.mv_last_eff - 0.01 {
-                    seg.mv_tug = seg.mv_tug.saturating_sub(1);
-                }
-                seg.mv_last_eff = eff;
-                if seg.mv_tug >= SPILL_PERSIST {
-                    keep[idx] = false;
+                seg.mv.last_eff = eff;
+                if seg.mv.tug >= SPILL_PERSIST {
                     evicted_spans.push((seg.p0, seg.p1));
-                    if seg.confirmed() {
-                        changed = true;
-                    }
+                    changed |= seg.confirmed();
+                    return false;
                 }
             }
-        }
+            true
+        });
 
-        if keep.iter().any(|&k| !k) {
-            let mut i = 0usize;
-            self.segments.retain(|_| {
-                let k = keep[i];
-                i += 1;
-                k
-            });
-            for (p0, p1) in evicted_spans {
-                self.push_evict_suppress(p0, p1, mono_s);
-            }
+        for (p0, p1) in evicted_spans {
+            self.push_evict_suppress(p0, p1, mono_s);
         }
         if changed {
-            self.overlay_dirty = true;
-            self.rev = self.rev.wrapping_add(1);
+            self.mark_dirty();
         }
     }
 
     fn push_evict_suppress(&mut self, p0: [f64; 2], p1: [f64; 2], mono_s: f64) {
         self.evict_suppress.retain(|e| mono_s <= e.until_s);
-        let span = (p1[0] - p0[0]).hypot(p1[1] - p0[1]).max(1e-6);
-        let normal = [-(p1[1] - p0[1]) / span, (p1[0] - p0[0]) / span];
+        let Some(pf) = PlaneFrame2D::from_span(p0, p1) else {
+            return;
+        };
         if self.evict_suppress.len() >= 32 {
             self.evict_suppress.remove(0);
         }
         self.evict_suppress.push(EvictSuppress {
             p0,
             p1,
-            normal,
+            normal: pf.n,
             until_s: mono_s + EVICT_SUPPRESS_TTL_S,
         });
     }
 
     fn is_suppressed_by_evict(&self, p0: [f64; 2], p1: [f64; 2], mono_s: f64) -> bool {
-        let span = (p1[0] - p0[0]).hypot(p1[1] - p0[1]).max(1e-6);
-        let normal = [-(p1[1] - p0[1]) / span, (p1[0] - p0[0]) / span];
-        let mid = [0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])];
+        let Some(pf) = PlaneFrame2D::from_span(p0, p1) else {
+            return false;
+        };
         self.evict_suppress.iter().any(|e| {
             mono_s <= e.until_s
-                && (normal[0] * e.normal[0] + normal[1] * e.normal[1]).abs() >= EVICT_SUPPRESS_NDOT
-                && dist2_pt_seg(mid, e.p0, e.p1) <= EVICT_SUPPRESS_LAT_M * EVICT_SUPPRESS_LAT_M
+                && (pf.n[0] * e.normal[0] + pf.n[1] * e.normal[1]).abs() >= EVICT_SUPPRESS_NDOT
+                && dist2_pt_seg(pf.mid, e.p0, e.p1) <= EVICT_SUPPRESS_LAT_M * EVICT_SUPPRESS_LAT_M
         })
     }
 
-    fn is_receding_wall_pair(
-        &self,
-        p0: [f64; 2],
-        p1: [f64; 2],
-        t: [f64; 2],
-        n: [f64; 2],
-    ) -> bool {
-        let count_ahead = |anchor: [f64; 2]| -> usize {
-            let mut hits = 0usize;
-            for &[wx, wy, _wz] in &self.cached_scan {
-                let dx = wx as f64 - anchor[0];
-                let dy = wy as f64 - anchor[1];
-                let dt = (dx * t[0] + dy * t[1]).abs();
-                let dn = dx * n[0] + dy * n[1];
-                if dt <= 0.15 && (-0.85..=-0.15).contains(&dn) {
-                    hits += 1;
-                    if hits >= 3 {
-                        return hits;
-                    }
-                }
-            }
-            hits
+    fn is_receding_wall_pair(&self, pf: &PlaneFrame2D) -> bool {
+        let count_ahead = |anchor: [f64; 2]| {
+            self.cached_scan
+                .iter()
+                .filter(|&&[wx, wy, _]| {
+                    let (dx, dy) = (wx as f64 - anchor[0], wy as f64 - anchor[1]);
+                    (dx * pf.t[0] + dy * pf.t[1]).abs() <= 0.15
+                        && (-0.85..=-0.15).contains(&(dx * pf.n[0] + dy * pf.n[1]))
+                })
+                .take(3)
+                .count()
         };
-        count_ahead(p0) >= 3 && count_ahead(p1) >= 3
+        count_ahead(pf.p0) >= 3 && count_ahead(pf.p1) >= 3
     }
 
     // Reject false planes floating over open floor where non-masked floor returns
@@ -2021,173 +1724,57 @@ impl GlassBarrierTracker {
         p0: [f64; 2],
         p1: [f64; 2],
         parsed_obs: &[CameraObs],
-        cam_from_map: &RigidTransform,
-        cam_xy: [f64; 2],
-        cam_z: f64,
-        intr: &DepthIntrinsics,
+        cam: &CamView,
     ) -> bool {
-        let span = (p1[0] - p0[0]).hypot(p1[1] - p0[1]).max(1e-6);
-        let mid = [0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])];
-        let (tx, ty) = ((p1[0] - p0[0]) / span, (p1[1] - p0[1]) / span);
-        let (mut nx, mut ny) = (-ty, tx);
-        if (mid[0] - cam_xy[0]) * nx + (mid[1] - cam_xy[1]) * ny < 0.0 {
-            nx = -nx;
-            ny = -ny;
-        }
-        let plane_dist = (mid[0] - cam_xy[0]) * nx + (mid[1] - cam_xy[1]) * ny;
+        let Some(pf) = PlaneFrame2D::oriented_away(p0, p1, cam.xy()) else {
+            return false;
+        };
+        let plane_dist = pf.plane_dist(cam.xy());
         if plane_dist <= 0.30 {
             return false;
         }
-        let cam_h = (cam_z - self.cached_ground_z).max(0.20);
-        let z_clear_thresh = self.cached_ground_z + (0.22_f64).min(0.45 * cam_h);
-        let iw = intr.width as f64;
-        let ih = intr.height as f64;
-        let mut bad = 0usize;
-        for &[fx, fy, fz] in &self.cached_floor {
-            let s = (fx as f64 - p0[0]) * tx + (fy as f64 - p0[1]) * ty;
-            if s < 0.15 * span || s > 0.85 * span {
-                continue;
-            }
-            let sd = (fx as f64 - mid[0]) * nx + (fy as f64 - mid[1]) * ny;
-            if sd < 0.25 {
-                continue;
-            }
-            let ray_dn = (fx as f64 - cam_xy[0]) * nx + (fy as f64 - cam_xy[1]) * ny;
-            if ray_dn <= plane_dist + 0.10 {
-                continue;
-            }
-            let t_plane = plane_dist / ray_dn;
-            let z_at_plane = cam_z + t_plane * (fz as f64 - cam_z);
-            if z_at_plane < z_clear_thresh {
-                continue;
-            }
-            let cp = cam_from_map.transform_point([fx as f64, fy as f64, fz as f64]);
-            if cp[2] <= 0.30 {
-                continue;
-            }
-            let u = intr.fx * (cp[0] / cp[2]) + intr.cx;
-            let v = intr.fy * (cp[1] / cp[2]) + intr.cy;
-            if u < 16.0 || u > iw - 16.0 || v < 16.0 || v > ih - 16.0 {
-                continue;
-            }
-            let on_any = parsed_obs
-                .iter()
-                .any(|obs| obs_covers_uv(obs, u, v, intr, 4.0));
-            if !on_any {
-                bad += 1;
-                if bad >= 4 {
-                    return true;
+        let cam_z = cam.map_from_cam.tz;
+        let z_clear_thresh = self.cached_ground_z + 0.22_f64.min(0.45 * (cam_z - self.cached_ground_z).max(0.20));
+        let (iw, ih) = (cam.intr.width as f64, cam.intr.height as f64);
+        self.cached_floor
+            .iter()
+            .filter(|&&[fx, fy, fz]| {
+                let p = [fx as f64, fy as f64];
+                let (s, sd) = (pf.along(p), pf.signed_dist(p));
+                let ray_dn = sd + plane_dist;
+                if s < 0.15 * pf.span
+                    || s > 0.85 * pf.span
+                    || sd < 0.25
+                    || ray_dn <= plane_dist + 0.10
+                    || cam_z + (plane_dist / ray_dn) * (fz as f64 - cam_z) < z_clear_thresh
+                {
+                    return false;
                 }
-            }
-        }
-        false
-    }
-
-    fn mark_floor_traversed(&mut self, robot_xy: [f64; 2], mono_s: f64) {
-        // Stamp only the robot's current 0.20 m floor cell (up to 0.28 m diagonal reach);
-        // a 3x3 stamp reaches 0.566 m diagonally and falsely evicts real oblique glass walls
-        // during legal wall-parallel gliding, while walked_through/contradicts_trail already
-        // handle exact Euclidean walkthrough clearing.
-        let cell = floor_cell_mut_in(
-            &mut self.floor_grid,
-            robot_xy[0],
-            robot_xy[1],
-            self.cached_ground_z,
-            mono_s,
-        );
-        cell.traversed = true;
-        cell.ground_z = self.cached_ground_z;
-        cell.last_s = mono_s;
-    }
-
-    fn floor_cell_get(&self, x: f64, y: f64, ground_z: f64, mono_s: f64) -> Option<&FloorCell> {
-        let ix = (x / FLOOR_CELL_M).floor() as i32;
-        let iy = (y / FLOOR_CELL_M).floor() as i32;
-        let slot = (iy.rem_euclid(FLOOR_GRID_DIM as i32) as usize) * FLOOR_GRID_DIM
-            + (ix.rem_euclid(FLOOR_GRID_DIM as i32) as usize);
-        let cell = &self.floor_grid[slot];
-        (cell.ix == ix
-            && cell.iy == iy
-            && (mono_s - cell.last_s) <= FLOOR_EVIDENCE_TTL_S
-            && (cell.ground_z - ground_z).abs() <= 0.45)
-            .then_some(cell)
+                cam.project_world([p[0], p[1], fz as f64]).is_some_and(|(u, v, cz)| {
+                    cz > 0.30
+                        && u >= 16.0
+                        && u <= iw - 16.0
+                        && v >= 16.0
+                        && v <= ih - 16.0
+                        && !parsed_obs.iter().any(|obs| obs_covers_uv(obs, u, v, &cam.intr, 4.0))
+                })
+            })
+            .take(4)
+            .count()
+            >= 4
     }
 
     fn contradicts_trail(&self, p0: [f64; 2], p1: [f64; 2], ground_z: f64, mono_s: f64) -> bool {
-        if self.trail.is_empty() {
-            return false;
-        }
-        let q0 = [p0[0] + 0.08 * (p1[0] - p0[0]), p0[1] + 0.08 * (p1[1] - p0[1])];
-        let q1 = [p0[0] + 0.92 * (p1[0] - p0[0]), p0[1] + 0.92 * (p1[1] - p0[1])];
-        let len2 = dist2(p0, p1);
-        let clear_r2 = if len2 <= 0.60 * 0.60 {
-            0.28 * 0.28
-        } else {
-            0.22 * 0.22
-        };
-        let mut prev: Option<[f64; 3]> = None;
-        for &(cur, ts) in &self.trail {
-            if (mono_s - ts) > TRAIL_TTL_S {
-                prev = None;
-                continue;
-            }
-            if (cur[2] - ground_z).abs() <= 0.35 {
-                if dist2_pt_seg([cur[0], cur[1]], q0, q1) <= clear_r2 {
-                    return true;
-                }
-                if let Some(a) = prev {
-                    if dist2([a[0], a[1]], [cur[0], cur[1]]) <= 1.5 * 1.5
-                        && segments_intersect([a[0], a[1]], [cur[0], cur[1]], q0, q1)
-                    {
-                        return true;
-                    }
-                }
-            }
-            prev = Some(cur);
-        }
-        false
-    }
-
-    // Evict segments whose footprint the robot physically traversed on the same floor.
-    fn floor_grid_conflicts(&self, p0: [f64; 2], p1: [f64; 2], ground_z: f64, mono_s: f64) -> bool {
-        for k in 0..7 {
-            let t = 0.15 + 0.70 * (k as f64 / 6.0);
-            let x = p0[0] + t * (p1[0] - p0[0]);
-            let y = p0[1] + t * (p1[1] - p0[1]);
-            if self
-                .floor_cell_get(x, y, ground_z, mono_s)
-                .is_some_and(|c| c.traversed)
-            {
-                return true;
-            }
-        }
-        false
+        trail_contradicts(&self.trail, p0, p1, ground_z, mono_s)
     }
 
     fn prune_floor_conflicts(&mut self, mono_s: f64) {
         let before = self.confirmed_count();
-        let mut keep = vec![true; self.segments.len()];
-        for (idx, seg) in self.segments.iter().enumerate() {
-            if seg.map_door {
-                continue;
-            }
-            if self.contradicts_trail(seg.p0, seg.p1, seg.ground_z, mono_s)
-                || self.floor_grid_conflicts(seg.p0, seg.p1, seg.ground_z, mono_s)
-            {
-                keep[idx] = false;
-            }
-        }
-        if keep.iter().any(|&k| !k) {
-            let mut i = 0usize;
-            self.segments.retain(|_| {
-                let k = keep[i];
-                i += 1;
-                k
-            });
-        }
+        let trail = &self.trail;
+        self.segments
+            .retain(|s| s.map_door || !trail_contradicts(trail, s.p0, s.p1, s.ground_z, mono_s));
         if self.confirmed_count() != before {
-            self.overlay_dirty = true;
-            self.rev = self.rev.wrapping_add(1);
+            self.mark_dirty();
         }
     }
 
@@ -2203,85 +1790,66 @@ impl GlassBarrierTracker {
         xyzh: &[f32],
         interior_only: bool,
     ) -> bool {
-        let dx = p1[0] - p0[0];
-        let dy = p1[1] - p0[1];
-        let span = dx.hypot(dy);
-        if span < 0.10 {
+        let Some(pf) = PlaneFrame2D::oriented_away(p0, p1, [sensor_origin[0], sensor_origin[1]]) else {
+            return false;
+        };
+        let plane_d = pf.plane_dist([sensor_origin[0], sensor_origin[1]]);
+        if pf.span < 0.10 || plane_d < 0.25 {
             return false;
         }
-        let (tx, ty) = (dx / span, dy / span);
-        let mid = [0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])];
-        let (mut nx, mut ny) = (-ty, tx);
-        let mut plane_d = (mid[0] - sensor_origin[0]) * nx + (mid[1] - sensor_origin[1]) * ny;
-        if plane_d < 0.0 {
-            nx = -nx;
-            ny = -ny;
-            plane_d = -plane_d;
-        }
-        if plane_d < 0.25 {
-            return false;
-        }
-
-        let s_lo = if interior_only { 0.10 * span } else { -0.02 };
-        let s_hi = if interior_only { 0.90 * span } else { span + 0.02 };
+        let s_lo = if interior_only { 0.10 * pf.span } else { -0.02 };
+        let s_hi = if interior_only { 0.90 * pf.span } else { pf.span + 0.02 };
         let s_mid = 0.5 * (s_lo + s_hi);
-        let floor_lo = ground_z - 0.15;
-        let floor_hi = ground_z + 0.15;
-        let pane_lo = ground_z + 0.18;
-        let pane_hi = ground_z + 1.60;
+        let (floor_lo, floor_hi) = (ground_z - 0.15, ground_z + 0.15);
+        let (pane_lo, pane_hi) = (ground_z + 0.18, ground_z + 1.60);
 
         let mut floor_bands = [0u16; 3];
         let mut pane_cnt = 0u16;
         let mut pane_halves = [0u16; 2];
-        let mut pane_z_min = f64::INFINITY;
-        let mut pane_z_max = f64::NEG_INFINITY;
+        let (mut pane_z_min, mut pane_z_max) = (f64::INFINITY, f64::NEG_INFINITY);
 
         for pt in xyzh.chunks_exact(4) {
             let wz = pt[2] as f64;
-            let is_floor = wz >= floor_lo && wz <= floor_hi;
-            let is_pane_z = wz >= pane_lo && wz <= pane_hi;
+            let is_floor = (floor_lo..=floor_hi).contains(&wz);
+            let is_pane_z = (pane_lo..=pane_hi).contains(&wz);
             if !is_floor && !is_pane_z {
                 continue;
             }
-            let rdx = pt[0] as f64 - sensor_origin[0];
-            let rdy = pt[1] as f64 - sensor_origin[1];
+            let (rdx, rdy) = (pt[0] as f64 - sensor_origin[0], pt[1] as f64 - sensor_origin[1]);
             let r_pt = rdx.hypot(rdy);
             if r_pt < 0.25 {
                 continue;
             }
-            let cos_inc = (rdx * nx + rdy * ny) / r_pt;
+            let cos_inc = (rdx * pf.n[0] + rdy * pf.n[1]) / r_pt;
             if cos_inc <= 0.20 {
                 continue;
             }
             let plane_r = plane_d / cos_inc;
             let dr = r_pt - plane_r;
-            if is_floor && (-0.10..=0.50).contains(&dr) {
-                let scale = plane_r / r_pt;
-                let ix = sensor_origin[0] + rdx * scale;
-                let iy = sensor_origin[1] + rdy * scale;
-                let s = (ix - p0[0]) * tx + (iy - p0[1]) * ty;
-                if s >= s_lo && s <= s_hi {
-                    let b = if dr < 0.10 { 0 } else if dr < 0.30 { 1 } else { 2 };
-                    floor_bands[b] = floor_bands[b].saturating_add(1);
-                }
+            let floor_hit = is_floor && (-0.10..=0.50).contains(&dr);
+            let pane_hit = is_pane_z && dr.abs() <= 0.15;
+            if !floor_hit && !pane_hit {
+                continue;
             }
-            if is_pane_z && dr.abs() <= 0.15 {
-                let scale = plane_r / r_pt;
-                let ix = sensor_origin[0] + rdx * scale;
-                let iy = sensor_origin[1] + rdy * scale;
-                let s = (ix - p0[0]) * tx + (iy - p0[1]) * ty;
-                if s >= s_lo && s <= s_hi {
-                    pane_cnt = pane_cnt.saturating_add(1);
-                    let half = usize::from(s >= s_mid);
-                    pane_halves[half] = pane_halves[half].saturating_add(1);
-                    pane_z_min = pane_z_min.min(wz);
-                    pane_z_max = pane_z_max.max(wz);
-                }
+            let scale = plane_r / r_pt;
+            let s = pf.along([sensor_origin[0] + rdx * scale, sensor_origin[1] + rdy * scale]);
+            if !(s_lo..=s_hi).contains(&s) {
+                continue;
+            }
+            if floor_hit {
+                let b = if dr < 0.10 { 0 } else if dr < 0.30 { 1 } else { 2 };
+                floor_bands[b] = floor_bands[b].saturating_add(1);
+            }
+            if pane_hit {
+                pane_cnt = pane_cnt.saturating_add(1);
+                let half = usize::from(s >= s_mid);
+                pane_halves[half] = pane_halves[half].saturating_add(1);
+                pane_z_min = pane_z_min.min(wz);
+                pane_z_max = pane_z_max.max(wz);
             }
         }
 
-        let continuous_floor = floor_bands[0] >= 2 && floor_bands[1] >= 2 && floor_bands[2] >= 2;
-        if !continuous_floor {
+        if floor_bands.iter().any(|&c| c < 2) {
             return false;
         }
         let has_vertical_pane = if interior_only {
@@ -2290,9 +1858,7 @@ impl GlassBarrierTracker {
                 && (pane_z_max - pane_z_min) >= 0.25
                 && pane_z_min <= ground_z + 0.70
         } else {
-            pane_cnt >= 4
-                && (pane_z_max - pane_z_min) >= 0.22
-                && pane_z_min <= ground_z + 0.70
+            pane_cnt >= 4 && (pane_z_max - pane_z_min) >= 0.22 && pane_z_min <= ground_z + 0.70
         };
         !has_vertical_pane
     }
@@ -2319,11 +1885,8 @@ impl GlassBarrierTracker {
             if guard >= N_BINS {
                 return;
             }
-            let mut width = 0usize;
-            let mut total_cnt = 0u32;
-            let mut sum_x = 0.0;
-            let mut sum_y = 0.0;
-            let mut min_r = f64::INFINITY;
+            let (mut width, mut total_cnt) = (0usize, 0u32);
+            let (mut sum_x, mut sum_y, mut min_r) = (0.0, 0.0, f64::INFINITY);
             let mut cur = s;
             while bins[cur].spec_cnt > 0 && width < N_BINS {
                 visited[cur] = true;
@@ -2338,12 +1901,10 @@ impl GlassBarrierTracker {
             // Real Fresnel glass hotspots span >= 4 deg (width >= 2 bins) and transmit
             // through >= 2 interior bins; single-bin spikes or grazing corners match
             // narrow metal latches, poles, and cabinet trims (G8/G12).
-            if width < 2 || width > 5 || total_cnt < 4 || !min_r.is_finite() {
+            if !(2..=5).contains(&width) || total_cnt < 4 || !min_r.is_finite() {
                 continue;
             }
-            let mut behind_inside = 0usize;
-            let mut peak_bin = s;
-            let mut peak_cnt = 0u16;
+            let (mut behind_inside, mut peak_bin, mut peak_cnt) = (0usize, s, 0u16);
             for k in 0..width {
                 let bi = (s + k) % N_BINS;
                 let b = &bins[bi];
@@ -2351,38 +1912,24 @@ impl GlassBarrierTracker {
                     peak_cnt = b.spec_cnt;
                     peak_bin = bi;
                 }
-                if b.behind_cnt >= 2 {
-                    behind_inside += 1;
-                }
+                behind_inside += usize::from(b.behind_cnt >= 2);
             }
             let center_bin = (s + width / 2) % N_BINS;
-            let center_ok =
-                bins[peak_bin].behind_cnt >= 1 || bins[center_bin].behind_cnt >= 1;
-            if behind_inside < 2 || !center_ok {
+            if behind_inside < 2
+                || (bins[peak_bin].behind_cnt < 1 && bins[center_bin].behind_cnt < 1)
+            {
                 continue;
             }
-            let cx = sum_x / (total_cnt as f64);
-            let cy = sum_y / (total_cnt as f64);
+            let (cx, cy) = (sum_x / total_cnt as f64, sum_y / total_cnt as f64);
             let (rx, ry) = (cx - sensor_origin[0], cy - sensor_origin[1]);
             let rn = rx.hypot(ry).max(1e-6);
             let (tx, ty) = (-ry / rn, rx / rn);
-            let half = (0.5 * (width as f64) * BIN_RAD * rn).clamp(0.12, 0.25);
-            let p0 = [cx - tx * half, cy - ty * half];
-            let p1 = [cx + tx * half, cy + ty * half];
+            let half = (0.5 * width as f64 * BIN_RAD * rn).clamp(0.12, 0.25);
+            let (p0, p1) = ([cx - tx * half, cy - ty * half], [cx + tx * half, cy + ty * half]);
             if self.specular_walkable_floor_veto(p0, p1, sensor_origin, ground_z, xyzh, false) {
                 continue;
             }
-            self.record_segment_ex(
-                p0,
-                p1,
-                ground_z,
-                ground_z + 0.18,
-                ground_z + 1.18,
-                mono_s,
-                SRC_SPEC,
-                None,
-                false,
-            );
+            self.record_segment_ex(SegmentInput::band(p0, p1, ground_z, mono_s, SRC_SPEC));
             self.record_spec_anchor(cx, cy, sensor_origin[0], sensor_origin[1], ground_z, mono_s);
         }
     }
@@ -2410,25 +1957,8 @@ impl GlassBarrierTracker {
                 return;
             }
         }
-        if self.spec_anchors.len() >= MAX_SPEC_ANCHORS {
-            if let Some((idx, _)) = self
-                .spec_anchors
-                .iter()
-                .enumerate()
-                .min_by(|a, b| a.1.last_s.total_cmp(&b.1.last_s))
-            {
-                self.spec_anchors.swap_remove(idx);
-            }
-        }
-        self.spec_anchors.push(SpecAnchor {
-            x,
-            y,
-            sensor_x,
-            sensor_y,
-            ground_z,
-            last_s: mono_s,
-            hits: 1,
-        });
+        evict_min(&mut self.spec_anchors, MAX_SPEC_ANCHORS, |a| a.last_s);
+        self.spec_anchors.push(SpecAnchor { x, y, sensor_x, sensor_y, ground_z, last_s: mono_s, hits: 1 });
     }
 
     fn merge_specular_planes(
@@ -2458,69 +1988,47 @@ impl GlassBarrierTracker {
                 if used[j] {
                     continue;
                 }
-                let d_ij = (confirmed[j].x - confirmed[i].x).hypot(confirmed[j].y - confirmed[i].y);
-                if !(0.25..=3.80).contains(&d_ij) {
+                let Some(pair_pf) = PlaneFrame2D::from_span(
+                    [confirmed[i].x, confirmed[i].y],
+                    [confirmed[j].x, confirmed[j].y],
+                ) else {
+                    continue;
+                };
+                if !(0.25..=3.80).contains(&pair_pf.span) {
                     continue;
                 }
                 let mut cluster = vec![i, j];
-                let (ux, uy) = (
-                    (confirmed[j].x - confirmed[i].x) / d_ij,
-                    (confirmed[j].y - confirmed[i].y) / d_ij,
-                );
-                let (nx0, ny0) = (-uy, ux);
-                for k in 0..confirmed.len() {
-                    if k == i || k == j || used[k] {
-                        continue;
-                    }
-                    let dx = confirmed[k].x - confirmed[i].x;
-                    let dy = confirmed[k].y - confirmed[i].y;
-                    if (dx * nx0 + dy * ny0).abs() <= 0.10 {
-                        cluster.push(k);
-                    }
-                }
-                let pts: Vec<[f64; 2]> = cluster
-                    .iter()
-                    .map(|&idx| [confirmed[idx].x, confirmed[idx].y])
-                    .collect();
+                cluster.extend((0..confirmed.len()).filter(|&k| {
+                    k != i
+                        && k != j
+                        && !used[k]
+                        && pair_pf.signed_dist([confirmed[k].x, confirmed[k].y]).abs() <= 0.10
+                }));
+                let pts: Vec<[f64; 2]> = cluster.iter().map(|&idx| [confirmed[idx].x, confirmed[idx].y]).collect();
                 let Some((mx, my, tx, ty, nx, ny)) = pca_line_2d(&pts) else {
                     continue;
                 };
-                if pts
-                    .iter()
-                    .any(|p| ((p[0] - mx) * nx + (p[1] - my) * ny).abs() > 0.10)
-                {
+                if pts.iter().any(|p| ((p[0] - mx) * nx + (p[1] - my) * ny).abs() > 0.10) {
                     continue;
                 }
-                let mut s_min = f64::INFINITY;
-                let mut s_max = f64::NEG_INFINITY;
-                for p in &pts {
-                    let s = (p[0] - mx) * tx + (p[1] - my) * ty;
-                    s_min = s_min.min(s);
-                    s_max = s_max.max(s);
-                }
+                let (s_min, s_max) = pts
+                    .iter()
+                    .map(|p| (p[0] - mx) * tx + (p[1] - my) * ty)
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), s| (lo.min(s), hi.max(s)));
                 let span = s_max - s_min;
                 if !(0.25..=4.50).contains(&span) {
                     continue;
                 }
-                let mut behind_ok = 0usize;
-                let mut on_plane_solid = 0usize;
-                let mut tibebu_hits = 0usize;
-                for s_step in 1..12 {
-                    let t = s_step as f64 / 12.0;
-                    let s = s_min + t * span;
-                    let wx = mx + s * tx;
-                    let wy = my + s * ty;
-                    let dx = wx - sensor_origin[0];
-                    let dy = wy - sensor_origin[1];
+                let bin_at_s = |s: f64, max_r: f64| -> Option<(usize, f64)> {
+                    let (dx, dy) = (mx + s * tx - sensor_origin[0], my + s * ty - sensor_origin[1]);
                     let plane_r = dx.hypot(dy);
-                    if !(0.30..=5.0).contains(&plane_r) {
+                    (0.30..=max_r).contains(&plane_r).then(|| (az_bin(dx, dy), plane_r))
+                };
+                let (mut behind_ok, mut on_plane_solid, mut tibebu_hits) = (0usize, 0usize, 0usize);
+                for s_step in 1..12 {
+                    let Some((bi, plane_r)) = bin_at_s(s_min + (s_step as f64 / 12.0) * span, 5.0) else {
                         continue;
-                    }
-                    let mut ang = dy.atan2(dx);
-                    if ang < 0.0 {
-                        ang += 2.0 * PI;
-                    }
-                    let bi = ((ang * (N_BINS as f64 / (2.0 * PI))) as usize).min(N_BINS - 1);
+                    };
                     let b = &bins[bi];
                     if b.all_cnt == 0 {
                         continue;
@@ -2530,29 +2038,20 @@ impl GlassBarrierTracker {
                     } else if (b.min_r - plane_r).abs() < 0.15 {
                         on_plane_solid += 1;
                     }
-                    if tibebu[bi] {
-                        tibebu_hits += 1;
-                    }
+                    tibebu_hits += usize::from(tibebu[bi]);
                 }
                 if (behind_ok + tibebu_hits) < 2 || on_plane_solid > behind_ok + 1 {
                     continue;
                 }
 
-                // Stationary anchor pairs stay strictly bounded to [s_min, s_max] (no open-air
-                // extrapolation and subject to walkable-floor veto against bollard pairs).
-                // Sliding Fresnel tracks observed from translated sensor poses along the plane
-                // tangent extend along verified transparent/Tibebu rays up to MAX_PLANE_EXT_M.
-                let mut sensor_t_min = f64::INFINITY;
-                let mut sensor_t_max = f64::NEG_INFINITY;
-                for &idx in &cluster {
-                    let st = (confirmed[idx].sensor_x - mx) * tx
-                        + (confirmed[idx].sensor_y - my) * ty;
-                    sensor_t_min = sensor_t_min.min(st);
-                    sensor_t_max = sensor_t_max.max(st);
-                }
-                let sliding_fresnel = (sensor_t_max - sensor_t_min) >= 0.15;
-                let mut final_min = s_min;
-                let mut final_max = s_max;
+                // Stationary anchor pairs stay strictly bounded to [s_min, s_max];
+                // sliding Fresnel tracks extend along verified transparent/Tibebu rays.
+                let (st_min, st_max) = cluster
+                    .iter()
+                    .map(|&idx| (confirmed[idx].sensor_x - mx) * tx + (confirmed[idx].sensor_y - my) * ty)
+                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), s| (lo.min(s), hi.max(s)));
+                let sliding_fresnel = (st_max - st_min) >= 0.15;
+                let (mut final_min, mut final_max) = (s_min, s_max);
                 if sliding_fresnel {
                     let ext_step = 0.15_f64;
                     let max_steps = (MAX_PLANE_EXT_M / ext_step).round() as usize;
@@ -2564,35 +2063,18 @@ impl GlassBarrierTracker {
                             if (final_max - final_min) + ext_step > 4.50 {
                                 break;
                             }
-                            let wx = mx + s_next * tx;
-                            let wy = my + s_next * ty;
-                            let dx = wx - sensor_origin[0];
-                            let dy = wy - sensor_origin[1];
-                            let plane_r = dx.hypot(dy);
-                            if !(0.30..=4.80).contains(&plane_r) {
+                            let Some((bi, plane_r)) = bin_at_s(s_next, 4.80) else {
                                 break;
-                            }
-                            let mut ang = dy.atan2(dx);
-                            if ang < 0.0 {
-                                ang += 2.0 * PI;
-                            }
-                            let bi = ((ang * (N_BINS as f64 / (2.0 * PI))) as usize).min(N_BINS - 1);
+                            };
                             let b = &bins[bi];
-                            let solid_on_plane =
-                                b.all_cnt > 0 && b.min_r <= plane_r + 0.18 && b.max_r < plane_r + 0.35;
-                            let transparent_hit =
-                                b.max_r >= plane_r + 0.35 && b.min_r > plane_r + 0.18;
-                            if solid_on_plane {
+                            if b.all_cnt > 0 && b.min_r <= plane_r + 0.18 && b.max_r < plane_r + 0.35 {
                                 break;
                             }
+                            let transparent_hit = b.max_r >= plane_r + 0.35 && b.min_r > plane_r + 0.18;
                             if transparent_hit || tibebu[bi] {
                                 s_cur = s_next;
                                 gap_miss = 0;
-                                if dir < 0.0 {
-                                    final_min = s_next;
-                                } else {
-                                    final_max = s_next;
-                                }
+                                if dir < 0.0 { final_min = s_next; } else { final_max = s_next; }
                             } else {
                                 gap_miss += 1;
                                 if gap_miss >= 2 {
@@ -2610,36 +2092,13 @@ impl GlassBarrierTracker {
                 {
                     continue;
                 }
-                let tmp = GlassSegment {
-                    p0,
-                    p1,
-                    ground_z,
-                    z_min: ground_z + 0.18,
-                    z_max: ground_z + 1.18,
-                    hits: CONFIRM_HITS,
-                    last_confirm_s: mono_s,
-                    expires_s: mono_s + SPECULAR_TTL_S,
-                    source_mask: SRC_SPEC,
-                    last_mv_cam_xy: [0.0; 2],
-                    last_mv_yaw: 0.0,
-                    mv_has_pose: false,
-                    mv_good_views: 0,
-                    mv_bad_views: 0,
-                    mv_consec_bad: 0,
-                    mv_base_samples: [0.0; 2],
-                    mv_base_len: 0,
-                    mv_base_spill: 0.0,
-                    mv_last_eff: 0.0,
-                    mv_tug: 0,
-                    map_door: false,
-                    door_hint: false,
-                    open_until_s: f64::NEG_INFINITY,
-                    last_door_check_s: f64::NEG_INFINITY,
-                };
-                if !tmp.walked_through([sensor_origin[0], sensor_origin[1]])
+                if !GlassSegment::span_walked_through(p0, p1, [sensor_origin[0], sensor_origin[1]])
                     && !self.contradicts_trail(p0, p1, ground_z, mono_s)
                 {
-                    self.record_confirmed_plane(p0, p1, ground_z, mono_s);
+                    self.record_segment_ex(SegmentInput {
+                        confirmed_immediately: true,
+                        ..SegmentInput::band(p0, p1, ground_z, mono_s, SRC_SPEC)
+                    });
                     for &idx in &cluster {
                         used[idx] = true;
                     }
@@ -2649,203 +2108,82 @@ impl GlassBarrierTracker {
         }
     }
 
-    fn record_confirmed_plane(&mut self, p0: [f64; 2], p1: [f64; 2], ground_z: f64, mono_s: f64) {
-        let mut geom_changed = false;
-        for seg in &mut self.segments {
-            if let Some((np0, np1)) = collinear_merge(seg, p0, p1, ground_z) {
-                if seg.map_door {
-                    if seg.is_open_at(mono_s) {
-                        seg.open_until_s = f64::NEG_INFINITY;
-                        seg.mv_consec_bad = 0;
-                        self.overlay_dirty = true;
-                        self.rev = self.rev.wrapping_add(1);
-                    }
-                    return;
-                }
-                let was_confirmed = seg.confirmed();
-                let shift = seg_shift(seg.p0, seg.p1, seg.ground_z, np0, np1, ground_z);
-                seg.p0 = np0;
-                seg.p1 = np1;
-                seg.ground_z = ground_z;
-                seg.hits = seg.hits.max(CONFIRM_HITS);
-                seg.last_confirm_s = mono_s;
-                seg.expires_s = seg.expires_s.max(mono_s + SPECULAR_TTL_S);
-                seg.source_mask |= SRC_SPEC;
-                if !was_confirmed || shift > GEOM_UPDATE_EPS_M {
-                    geom_changed = true;
-                }
-                if geom_changed {
-                    self.overlay_dirty = true;
-                    self.rev = self.rev.wrapping_add(1);
-                }
-                return;
-            }
-        }
-        if self.segments.len() >= MAX_SEGMENTS {
-            if let Some((idx, _)) = self
-                .segments
-                .iter()
-                .enumerate()
-                .min_by(|a, b| a.1.expires_s.total_cmp(&b.1.expires_s))
-            {
-                self.segments.swap_remove(idx);
-            }
-        }
-        self.segments.push(GlassSegment {
-            p0,
-            p1,
-            ground_z,
-            z_min: ground_z + 0.18,
-            z_max: ground_z + 1.18,
-            hits: CONFIRM_HITS,
-            last_confirm_s: mono_s,
-            expires_s: mono_s + SPECULAR_TTL_S,
-            source_mask: SRC_SPEC,
-            last_mv_cam_xy: [0.0; 2],
-            last_mv_yaw: 0.0,
-            mv_has_pose: false,
-            mv_good_views: 0,
-            mv_bad_views: 0,
-            mv_consec_bad: 0,
-            mv_base_samples: [0.0; 2],
-            mv_base_len: 0,
-            mv_base_spill: 0.0,
-            mv_last_eff: 0.0,
-            mv_tug: 0,
-            map_door: false,
-            door_hint: false,
-            open_until_s: f64::NEG_INFINITY,
-            last_door_check_s: f64::NEG_INFINITY,
-        });
-        self.overlay_dirty = true;
-        self.rev = self.rev.wrapping_add(1);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn record_segment_ex(
-        &mut self,
-        p0: [f64; 2],
-        p1: [f64; 2],
-        ground_z: f64,
-        z_min: f64,
-        z_max: f64,
-        mono_s: f64,
-        src: u8,
-        mv_pose: Option<([f64; 2], f64)>,
-        door_hint: bool,
-    ) {
-        let ttl = if (src & SRC_CAM) != 0 {
+    fn record_segment_ex(&mut self, inp: SegmentInput) {
+        let ttl = if (inp.src & SRC_CAM) != 0 {
             CAMERA_TTL_S
-        } else if (src & SRC_DEPTH) != 0 {
+        } else if (inp.src & SRC_DEPTH) != 0 {
             DEPTH_TTL_S
         } else {
             SPECULAR_TTL_S
         };
-        let tol = if (src & (SRC_CAM | SRC_DEPTH)) != 0 {
-            0.40
-        } else {
-            0.30
-        };
+        let tol = if (inp.src & (SRC_CAM | SRC_DEPTH)) != 0 { 0.40 } else { 0.30 };
         for seg in &mut self.segments {
-            let d_same = dist2(seg.p0, p0).max(dist2(seg.p1, p1));
-            let d_flip = dist2(seg.p0, p1).max(dist2(seg.p1, p0));
-            let direct_match = d_same.min(d_flip) <= tol * tol
-                && (seg.ground_z - ground_z).abs() <= 0.25;
+            let d_same = dist2(seg.p0, inp.p0).max(dist2(seg.p1, inp.p1));
+            let d_flip = dist2(seg.p0, inp.p1).max(dist2(seg.p1, inp.p0));
+            let direct_match = !inp.confirmed_immediately
+                && d_same.min(d_flip) <= tol * tol
+                && (seg.ground_z - inp.ground_z).abs() <= 0.25;
             let merged = if direct_match {
-                let (a, b) = if d_flip < d_same { (p1, p0) } else { (p0, p1) };
+                let (a, b) = if d_flip < d_same { (inp.p1, inp.p0) } else { (inp.p0, inp.p1) };
                 Some((
                     [0.5 * (seg.p0[0] + a[0]), 0.5 * (seg.p0[1] + a[1])],
                     [0.5 * (seg.p1[0] + b[0]), 0.5 * (seg.p1[1] + b[1])],
                 ))
             } else {
-                collinear_merge(seg, p0, p1, ground_z)
+                collinear_merge(seg, inp.p0, inp.p1, inp.ground_z)
             };
             if let Some((np0, np1)) = merged {
                 if seg.map_door {
-                    if seg.is_open_at(mono_s) {
+                    if seg.is_open_at(inp.mono_s) {
                         seg.open_until_s = f64::NEG_INFINITY;
-                        seg.mv_consec_bad = 0;
-                        self.overlay_dirty = true;
-                        self.rev = self.rev.wrapping_add(1);
+                        seg.mv.consec_bad = 0;
+                        self.mark_dirty();
                     }
                     return;
                 }
                 let was_confirmed = seg.confirmed();
-                let old_p0 = seg.p0;
-                let old_p1 = seg.p1;
-                let old_gz = seg.ground_z;
-                seg.source_mask |= src;
-                seg.door_hint |= door_hint;
-                seg.z_min = seg.z_min.min(z_min);
-                seg.z_max = seg.z_max.max(z_max);
-                if mono_s - seg.last_confirm_s >= MIN_CONFIRM_DT_S {
-                    seg.hits = seg.hits.saturating_add(1);
-                    seg.last_confirm_s = mono_s;
+                let (old_p0, old_p1, old_gz) = (seg.p0, seg.p1, seg.ground_z);
+                seg.source_mask |= inp.src;
+                seg.door_hint |= inp.door_hint;
+                if inp.confirmed_immediately {
+                    seg.hits = seg.hits.max(CONFIRM_HITS);
+                    seg.last_confirm_s = inp.mono_s;
+                } else {
+                    seg.z_min = seg.z_min.min(inp.z_min);
+                    seg.z_max = seg.z_max.max(inp.z_max);
+                    if inp.mono_s - seg.last_confirm_s >= MIN_CONFIRM_DT_S {
+                        seg.hits = seg.hits.saturating_add(1);
+                        seg.last_confirm_s = inp.mono_s;
+                    }
                 }
-                if let Some((xy, yaw)) = mv_pose {
-                    seg.last_mv_cam_xy = xy;
-                    seg.last_mv_yaw = yaw;
-                    seg.mv_has_pose = true;
+                if inp.mv_pose.is_some() {
+                    seg.mv.pose = inp.mv_pose;
                 }
                 if seg.confirmed() {
                     seg.p0 = np0;
                     seg.p1 = np1;
-                    seg.ground_z = ground_z;
-                    seg.expires_s = seg.expires_s.max(mono_s + ttl);
+                    seg.ground_z = inp.ground_z;
+                    seg.expires_s = seg.expires_s.max(inp.mono_s + ttl);
                     // Gate revision bumps on real state/geometry change so stationary
                     // refreshes never defeat `TeleopAvoidPlanner`'s dead-end latch.
                     if !was_confirmed
-                        || seg_shift(old_p0, old_p1, old_gz, np0, np1, ground_z) > GEOM_UPDATE_EPS_M
+                        || seg_shift(old_p0, old_p1, old_gz, np0, np1, inp.ground_z) > GEOM_UPDATE_EPS_M
                     {
-                        self.overlay_dirty = true;
-                        self.rev = self.rev.wrapping_add(1);
+                        self.mark_dirty();
                     }
                 } else {
-                    seg.expires_s = seg.expires_s.max(mono_s + PENDING_TTL_S);
+                    seg.expires_s = seg.expires_s.max(inp.mono_s + PENDING_TTL_S);
                 }
                 return;
             }
         }
-        if self.segments.len() >= MAX_SEGMENTS {
-            if let Some((idx, _)) = self
-                .segments
-                .iter()
-                .enumerate()
-                .min_by(|a, b| a.1.expires_s.total_cmp(&b.1.expires_s))
-            {
-                self.segments.swap_remove(idx);
-            }
+        evict_min(&mut self.segments, MAX_SEGMENTS, |s| s.expires_s);
+        let hits = if inp.confirmed_immediately { CONFIRM_HITS } else { 1 };
+        let expires_s = inp.mono_s + if inp.confirmed_immediately { ttl } else { PENDING_TTL_S };
+        self.segments.push(GlassSegment::new(&inp, hits, expires_s, false));
+        if inp.confirmed_immediately {
+            self.mark_dirty();
         }
-        let (last_mv_cam_xy, last_mv_yaw, mv_has_pose) = match mv_pose {
-            Some((xy, yaw)) => (xy, yaw, true),
-            None => ([0.0; 2], 0.0, false),
-        };
-        self.segments.push(GlassSegment {
-            p0,
-            p1,
-            ground_z,
-            z_min,
-            z_max,
-            hits: 1,
-            last_confirm_s: mono_s,
-            expires_s: mono_s + PENDING_TTL_S,
-            source_mask: src,
-            last_mv_cam_xy,
-            last_mv_yaw,
-            mv_has_pose,
-            mv_good_views: 0,
-            mv_bad_views: 0,
-            mv_consec_bad: 0,
-            mv_base_samples: [0.0; 2],
-            mv_base_len: 0,
-            mv_base_spill: 0.0,
-            mv_last_eff: 0.0,
-            mv_tug: 0,
-            map_door: false,
-            door_hint,
-            open_until_s: f64::NEG_INFINITY,
-            last_door_check_s: f64::NEG_INFINITY,
-        });
     }
 }
 
@@ -2865,19 +2203,15 @@ impl RleMask {
 }
 
 fn decode_mask_rle(inst: &Value) -> Option<RleMask> {
-    let w = inst.get("mask_w")?.as_u64()? as usize;
-    let h = inst.get("mask_h")?.as_u64()? as usize;
+    let (w, h) = (inst.get("mask_w")?.as_u64()? as usize, inst.get("mask_h")?.as_u64()? as usize);
     if w < 3 || h < 3 || w > 320 || h > 240 {
         return None;
     }
-    let arr = inst.get("mask_rle")?.as_array()?;
     let total = w * h;
     let mut data = vec![0u8; total];
-    let mut idx = 0usize;
-    let mut val = 0u8;
-    for run in arr {
-        let len = run.as_u64()? as usize;
-        let end = (idx + len).min(total);
+    let (mut idx, mut val) = (0usize, 0u8);
+    for run in inst.get("mask_rle")?.as_array()? {
+        let end = (idx + run.as_u64()? as usize).min(total);
         if val != 0 {
             data[idx..end].fill(1);
         }
@@ -2887,134 +2221,31 @@ fn decode_mask_rle(inst: &Value) -> Option<RleMask> {
             break;
         }
     }
-    let mut row_bounds = vec![(0usize, -1isize); h];
-    let mut col_bounds = vec![(0usize, -1isize); w];
-    for y in 0..h {
-        let row = &data[y * w..(y + 1) * w];
-        for (x, &px) in row.iter().enumerate() {
-            if px != 0 {
-                if row_bounds[y].1 < 0 {
-                    row_bounds[y].0 = x;
-                }
-                row_bounds[y].1 = x as isize;
-                if col_bounds[x].1 < 0 {
-                    col_bounds[x].0 = y;
-                }
-                col_bounds[x].1 = y as isize;
-            }
+    let (mut row_bounds, mut col_bounds) = (vec![(0usize, -1isize); h], vec![(0usize, -1isize); w]);
+    for (y, row) in data.chunks_exact(w).enumerate() {
+        for (x, _) in row.iter().enumerate().filter(|&(_, &px)| px != 0) {
+            if row_bounds[y].1 < 0 { row_bounds[y].0 = x; }
+            row_bounds[y].1 = x as isize;
+            if col_bounds[x].1 < 0 { col_bounds[x].0 = y; }
+            col_bounds[x].1 = y as isize;
         }
     }
-    Some(RleMask {
-        w,
-        h,
-        data,
-        row_bounds,
-        col_bounds,
-    })
-}
-
-fn floor_cell_mut_in(
-    grid: &mut [FloorCell; FLOOR_GRID_DIM * FLOOR_GRID_DIM],
-    x: f64,
-    y: f64,
-    ground_z: f64,
-    mono_s: f64,
-) -> &mut FloorCell {
-    let ix = (x / FLOOR_CELL_M).floor() as i32;
-    let iy = (y / FLOOR_CELL_M).floor() as i32;
-    let slot = (iy.rem_euclid(FLOOR_GRID_DIM as i32) as usize) * FLOOR_GRID_DIM
-        + (ix.rem_euclid(FLOOR_GRID_DIM as i32) as usize);
-    let cell = &mut grid[slot];
-    if cell.ix != ix
-        || cell.iy != iy
-        || (mono_s - cell.last_s) > FLOOR_EVIDENCE_TTL_S
-        || (cell.ground_z - ground_z).abs() > 0.45
-    {
-        *cell = FloorCell {
-            ix,
-            iy,
-            ground_z,
-            last_s: mono_s,
-            ..FloorCell::default()
-        };
-    }
-    cell
-}
-
-fn vertical_z_at_image_v(
-    xy: [f64; 2],
-    v_px: f64,
-    cam_from_map: &RigidTransform,
-    intr: &DepthIntrinsics,
-) -> Option<f64> {
-    let p0 = cam_from_map.transform_point([xy[0], xy[1], 0.0]);
-    let d = cam_from_map.rotate([0.0, 0.0, 1.0]);
-    let vn = (v_px - intr.cy) / intr.fy.max(1.0);
-    let a = d[1] - vn * d[2];
-    let b = p0[1] - vn * p0[2];
-    if a.abs() < 1e-6 {
-        return None;
-    }
-    let z = -b / a;
-    let cz = p0[2] + d[2] * z;
-    (z.is_finite() && cz > 0.30).then_some(z)
-}
-
-fn visible_z_bounds_on_vertical(
-    xy: [f64; 2],
-    z_lo: f64,
-    z_hi: f64,
-    cam_from_map: &RigidTransform,
-    intr: &DepthIntrinsics,
-    v_margin: f64,
-) -> Option<(f64, f64)> {
-    let p0 = cam_from_map.transform_point([xy[0], xy[1], 0.0]);
-    let d = cam_from_map.rotate([0.0, 0.0, 1.0]);
-    let mut lo = z_lo;
-    let mut hi = z_hi;
-    let ih = intr.height as f64;
-    let v_min_n = (v_margin - intr.cy) / intr.fy.max(1.0);
-    let v_max_n = (ih - v_margin - intr.cy) / intr.fy.max(1.0);
-    // Enforce: cz >= 0.30, cy - v_min_n * cz >= 0, cy - v_max_n * cz <= 0.
-    let ineqs = [
-        (d[2], p0[2] - 0.30),
-        (d[1] - v_min_n * d[2], p0[1] - v_min_n * p0[2]),
-        (-(d[1] - v_max_n * d[2]), -(p0[1] - v_max_n * p0[2])),
-    ];
-    for (a, b) in ineqs {
-        if a.abs() < 1e-9 {
-            if b < 0.0 {
-                return None;
-            }
-        } else if a > 0.0 {
-            lo = lo.max(-b / a);
-        } else {
-            hi = hi.min(-b / a);
-        }
-    }
-    (hi - lo >= 0.08).then_some((lo, hi))
+    Some(RleMask { w, h, data, row_bounds, col_bounds })
 }
 
 fn obs_covers_uv(obs: &CameraObs, u: f64, v: f64, intr: &DepthIntrinsics, pad_px: f64) -> bool {
     if let Some(ref m) = obs.mask {
-        let sx = m.w as f64 / intr.width.max(1) as f64;
-        let sy = m.h as f64 / intr.height.max(1) as f64;
-        let cx = (u * sx).floor() as isize;
-        let cy = (v * sy).floor() as isize;
+        let (sx, sy) = (m.w as f64 / intr.width.max(1) as f64, m.h as f64 / intr.height.max(1) as f64);
+        let (cx, cy) = ((u * sx).floor() as isize, (v * sy).floor() as isize);
         let r = (pad_px * sx.max(sy) * 0.25).ceil().clamp(1.0, 2.0) as isize;
-        for dy in -r..=r {
+        (-r..=r).any(|dy| {
             let y = cy + dy;
-            if y < 0 || y >= m.h as isize {
-                continue;
-            }
-            for dx in -r..=r {
-                let x = cx + dx;
-                if x >= 0 && x < m.w as isize && m.get(x as usize, y as usize) {
-                    return true;
-                }
-            }
-        }
-        false
+            (0..m.h as isize).contains(&y)
+                && (-r..=r).any(|dx| {
+                    let x = cx + dx;
+                    (0..m.w as isize).contains(&x) && m.get(x as usize, y as usize)
+                })
+        })
     } else {
         let [u0, v0, u1, v1] = obs.bbox;
         u >= u0 - pad_px && u <= u1 + pad_px && v >= v0 - pad_px && v <= v1 + pad_px
@@ -3041,8 +2272,7 @@ fn cluster_depth_pillars(
     }
     keyed.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-    let mut clusters: Vec<PillarCluster> = Vec::new();
-    let mut start = 0usize;
+    let (mut clusters, mut start) = (Vec::new(), 0usize);
     while start < keyed.len() && clusters.len() < max_keep {
         let mut end = start + 1;
         while end < keyed.len() && keyed[end].0 - keyed[end - 1].0 <= 0.35 {
@@ -3050,21 +2280,19 @@ fn cluster_depth_pillars(
         }
         let slice = &keyed[start..end];
         if slice.len() >= 3 && slice[slice.len() - 1].0 - slice[0].0 <= 0.45 {
-            let mut z_min = f64::INFINITY;
-            let mut z_max = f64::NEG_INFINITY;
-            let mut u_sum = 0.0;
-            let mut r_sum = 0.0;
-            let mut xys: Vec<[f64; 2]> = Vec::with_capacity(slice.len());
+            let (mut z_min, mut z_max, mut u_sum, mut r_sum) = (f64::INFINITY, f64::NEG_INFINITY, 0.0, 0.0);
             for &(r, p) in slice {
                 z_min = z_min.min(p.wz as f64);
                 z_max = z_max.max(p.wz as f64);
                 u_sum += p.u as f64;
                 r_sum += r;
-                xys.push([p.wx as f64, p.wy as f64]);
             }
             if z_max - z_min >= min_dz {
                 clusters.push(PillarCluster {
-                    xy: median_xy(&xys),
+                    xy: [
+                        median_f64(slice.iter().map(|p| p.1.wx as f64).collect()),
+                        median_f64(slice.iter().map(|p| p.1.wy as f64).collect()),
+                    ],
                     z_min,
                     z_max,
                     u_mean: u_sum / slice.len() as f64,
@@ -3078,30 +2306,18 @@ fn cluster_depth_pillars(
     clusters
 }
 
-fn extract_interior_mullions(
-    inner: &[ProjPt],
-    u0: f64,
-    u1: f64,
-    cam_xy: [f64; 2],
-) -> Vec<PillarCluster> {
+fn extract_interior_mullions(inner: &[ProjPt], u0: f64, u1: f64, cam_xy: [f64; 2]) -> Vec<PillarCluster> {
     const N_UBINS: usize = 16;
     let bw = (u1 - u0).max(1.0);
     let mut bins: Vec<Vec<ProjPt>> = vec![Vec::new(); N_UBINS];
     for &p in inner {
-        let k = (((p.u as f64 - u0) / bw) * N_UBINS as f64)
-            .floor()
-            .clamp(0.0, (N_UBINS - 1) as f64) as usize;
+        let k = (((p.u as f64 - u0) / bw) * N_UBINS as f64).floor().clamp(0.0, (N_UBINS - 1) as f64) as usize;
         bins[k].push(p);
     }
     let mut med_r = [f64::INFINITY; N_UBINS];
-    for k in 0..N_UBINS {
-        if !bins[k].is_empty() {
-            let mut rs: Vec<f64> = bins[k]
-                .iter()
-                .map(|p| (p.wx as f64 - cam_xy[0]).hypot(p.wy as f64 - cam_xy[1]))
-                .collect();
-            rs.sort_by(f64::total_cmp);
-            med_r[k] = rs[rs.len() / 2];
+    for (k, bin) in bins.iter().enumerate() {
+        if !bin.is_empty() {
+            med_r[k] = median_f64(bin.iter().map(|p| (p.wx as f64 - cam_xy[0]).hypot(p.wy as f64 - cam_xy[1])).collect());
         }
     }
     let mut out = Vec::new();
@@ -3110,35 +2326,20 @@ fn extract_interior_mullions(
             break;
         }
         let adj = med_r[k - 1].min(med_r[k + 1]);
-        if !adj.is_finite() {
-            continue;
-        }
-        for c in cluster_depth_pillars(&bins[k], cam_xy, 0.35, false, 1) {
-            if c.range_m + 0.35 <= adj {
-                out.push(c);
-            }
+        if adj.is_finite() {
+            out.extend(cluster_depth_pillars(&bins[k], cam_xy, 0.35, false, 1).into_iter().filter(|c| c.range_m + 0.35 <= adj));
         }
     }
     out
 }
 
-fn intersect_ray_line(
-    origin: [f64; 2],
-    dir: [f64; 2],
-    pt: [f64; 2],
-    normal: [f64; 2],
-) -> Option<[f64; 2]> {
+fn intersect_ray_line(origin: [f64; 2], dir: [f64; 2], pt: [f64; 2], normal: [f64; 2]) -> Option<[f64; 2]> {
     let dn = dir[0] * normal[0] + dir[1] * normal[1];
-    let dlen = dir[0].hypot(dir[1]).max(1e-6);
-    if (dn / dlen).abs() < 0.20 {
+    if (dn / dir[0].hypot(dir[1]).max(1e-6)).abs() < 0.20 {
         return None;
     }
-    let num = (pt[0] - origin[0]) * normal[0] + (pt[1] - origin[1]) * normal[1];
-    let t = num / dn;
-    if !(0.35..=5.20).contains(&t) {
-        return None;
-    }
-    Some([origin[0] + t * dir[0], origin[1] + t * dir[1]])
+    let t = ((pt[0] - origin[0]) * normal[0] + (pt[1] - origin[1]) * normal[1]) / dn;
+    (0.35..=5.20).contains(&t).then_some([origin[0] + t * dir[0], origin[1] + t * dir[1]])
 }
 
 // Merge collinear overlapping/adjacent segments across modalities (normal <= 15 deg,
@@ -3152,61 +2353,99 @@ fn collinear_merge(
     if (seg.ground_z - ground_z).abs() > 0.25 {
         return None;
     }
-    let (dx1, dy1) = (seg.p1[0] - seg.p0[0], seg.p1[1] - seg.p0[1]);
-    let (dx2, dy2) = (p1[0] - p0[0], p1[1] - p0[1]);
-    let l1 = dx1.hypot(dy1);
-    let l2 = dx2.hypot(dy2);
-    if l1 < 1e-4 || l2 < 1e-4 {
-        return None;
-    }
-    let (tx, ty) = (dx1 / l1, dy1 / l1);
-    let (t2x, t2y) = (dx2 / l2, dy2 / l2);
-    if (tx * t2x + ty * t2y).abs() < 0.9659 {
+    let f1 = PlaneFrame2D::from_span(seg.p0, seg.p1)?;
+    let f2 = PlaneFrame2D::from_span(p0, p1)?;
+    if f1.span < 1e-4 || f2.span < 1e-4 || (f1.t[0] * f2.t[0] + f1.t[1] * f2.t[1]).abs() < 0.9659 {
         return None; // > 15 deg
     }
-    let (nx, ny) = (-ty, tx);
-    let d0 = ((p0[0] - seg.p0[0]) * nx + (p0[1] - seg.p0[1]) * ny).abs();
-    let d1 = ((p1[0] - seg.p0[0]) * nx + (p1[1] - seg.p0[1]) * ny).abs();
-    if d0.max(d1) > 0.18 {
+    if f1.signed_dist(p0).abs().max(f1.signed_dist(p1).abs()) > 0.18 {
         return None;
     }
-    let s0 = (p0[0] - seg.p0[0]) * tx + (p0[1] - seg.p0[1]) * ty;
-    let s1 = (p1[0] - seg.p0[0]) * tx + (p1[1] - seg.p0[1]) * ty;
+    let (s0, s1) = (f1.along(p0), f1.along(p1));
     let (a, b) = (s0.min(s1), s0.max(s1));
-    let gap = (a - l1).max(-b);
-    if gap > 0.35 {
+    if (a - f1.span).max(-b) > 0.35 {
         return None;
     }
-    let lo = 0.0_f64.min(a);
-    let hi = l1.max(b);
-    if hi - lo > 6.50 {
-        return None;
-    }
-    Some((
-        [seg.p0[0] + lo * tx, seg.p0[1] + lo * ty],
-        [seg.p0[0] + hi * tx, seg.p0[1] + hi * ty],
+    let (lo, hi) = (0.0_f64.min(a), f1.span.max(b));
+    (hi - lo <= 6.50).then_some((
+        [seg.p0[0] + lo * f1.t[0], seg.p0[1] + lo * f1.t[1]],
+        [seg.p0[0] + hi * f1.t[0], seg.p0[1] + hi * f1.t[1]],
     ))
 }
 
-fn seg_shift(
+fn trail_contradicts(
+    trail: &VecDeque<([f64; 3], f64)>,
     p0: [f64; 2],
     p1: [f64; 2],
-    gz: f64,
-    np0: [f64; 2],
-    np1: [f64; 2],
-    ngz: f64,
-) -> f64 {
+    ground_z: f64,
+    mono_s: f64,
+) -> bool {
+    if trail.is_empty() {
+        return false;
+    }
+    let q0 = [p0[0] + 0.08 * (p1[0] - p0[0]), p0[1] + 0.08 * (p1[1] - p0[1])];
+    let q1 = [p0[0] + 0.92 * (p1[0] - p0[0]), p0[1] + 0.92 * (p1[1] - p0[1])];
+    let clear_r2 = if dist2(p0, p1) <= 0.60 * 0.60 { 0.28 * 0.28 } else { 0.22 * 0.22 };
+    let mut prev: Option<[f64; 3]> = None;
+    for &(cur, ts) in trail {
+        if (mono_s - ts) > TRAIL_TTL_S {
+            prev = None;
+            continue;
+        }
+        if (cur[2] - ground_z).abs() <= 0.35 {
+            if dist2_pt_seg([cur[0], cur[1]], q0, q1) <= clear_r2 {
+                return true;
+            }
+            if let Some(a) = prev {
+                if dist2([a[0], a[1]], [cur[0], cur[1]]) <= 1.5 * 1.5
+                    && segments_intersect([a[0], a[1]], [cur[0], cur[1]], q0, q1)
+                {
+                    return true;
+                }
+            }
+        }
+        prev = Some(cur);
+    }
+    false
+}
+
+fn evict_min<T>(v: &mut Vec<T>, cap: usize, key: impl Fn(&T) -> f64) {
+    if v.len() >= cap {
+        if let Some((idx, _)) = v.iter().enumerate().min_by(|a, b| key(a.1).total_cmp(&key(b.1))) {
+            v.swap_remove(idx);
+        }
+    }
+}
+
+#[inline]
+fn az_bin(dx: f64, dy: f64) -> usize {
+    let ang = dy.atan2(dx).rem_euclid(2.0 * PI);
+    ((ang * (N_BINS as f64 / (2.0 * PI))) as usize).min(N_BINS - 1)
+}
+
+#[inline]
+fn json_f64(v: &Value, key: &str) -> Option<f64> {
+    v.get(key).and_then(Value::as_f64).filter(|x| x.is_finite())
+}
+
+fn median_f64(mut v: Vec<f64>) -> f64 {
+    let mid = v.len() / 2;
+    *v.select_nth_unstable_by(mid, f64::total_cmp).1
+}
+
+fn median_usize(mut v: Vec<usize>) -> usize {
+    let mid = v.len() / 2;
+    *v.select_nth_unstable(mid).1
+}
+
+fn seg_shift(p0: [f64; 2], p1: [f64; 2], gz: f64, np0: [f64; 2], np1: [f64; 2], ngz: f64) -> f64 {
     let same = dist2(p0, np0).max(dist2(p1, np1)).sqrt();
     let flip = dist2(p0, np1).max(dist2(p1, np0)).sqrt();
     same.min(flip).max((gz - ngz).abs())
 }
 
 fn segments_intersect(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
-    let o1 = cross2(a, b, c);
-    let o2 = cross2(a, b, d);
-    let o3 = cross2(c, d, a);
-    let o4 = cross2(c, d, b);
-    (o1 * o2 < 0.0) && (o3 * o4 < 0.0)
+    (cross2(a, b, c) * cross2(a, b, d) < 0.0) && (cross2(c, d, a) * cross2(c, d, b) < 0.0)
 }
 
 #[inline]
@@ -3227,35 +2466,24 @@ fn dist2_pt_seg(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
 
 #[inline]
 fn wrap_pi(a: f64) -> f64 {
-    let mut x = (a + PI).rem_euclid(2.0 * PI) - PI;
-    if x < -PI {
-        x += 2.0 * PI;
-    }
-    x
+    (a + PI).rem_euclid(2.0 * PI) - PI
 }
 
 // Tibebu (Sensors 2021) rolling N=11 azimuthal range-variance discontinuity detector.
 fn compute_tibebu_flags(bins: &[AzBin; N_BINS]) -> [bool; N_BINS] {
     let mut flags = [false; N_BINS];
-    let half = TIBEBU_WIN / 2;
+    let half = (TIBEBU_WIN / 2) as isize;
+    let valid_r = |bi: usize| (bins[bi].all_cnt > 0 && bins[bi].min_r.is_finite()).then_some(bins[bi].min_r);
     for i in 0..N_BINS {
-        if bins[i].all_cnt == 0 || !bins[i].min_r.is_finite() {
+        let (Some(ri), Some(rp)) = (valid_r(i), valid_r((i + N_BINS - 1) % N_BINS)) else {
+            continue;
+        };
+        if (ri - rp).abs() < TIBEBU_JUMP_MIN {
             continue;
         }
-        let prev = (i + N_BINS - 1) % N_BINS;
-        if bins[prev].all_cnt == 0 || !bins[prev].min_r.is_finite() {
-            continue;
-        }
-        if (bins[i].min_r - bins[prev].min_r).abs() < TIBEBU_JUMP_MIN {
-            continue;
-        }
-        let mut sum = 0.0;
-        let mut sum2 = 0.0;
-        let mut cnt = 0usize;
-        for off in -(half as isize)..=(half as isize) {
-            let bi = ((i as isize + off).rem_euclid(N_BINS as isize)) as usize;
-            if bins[bi].all_cnt > 0 && bins[bi].min_r.is_finite() {
-                let r = bins[bi].min_r;
+        let (mut sum, mut sum2, mut cnt) = (0.0, 0.0, 0usize);
+        for off in -half..=half {
+            if let Some(r) = valid_r((i as isize + off).rem_euclid(N_BINS as isize) as usize) {
                 sum += r;
                 sum2 += r * r;
                 cnt += 1;
@@ -3263,10 +2491,7 @@ fn compute_tibebu_flags(bins: &[AzBin; N_BINS]) -> [bool; N_BINS] {
         }
         if cnt >= 4 {
             let mean = sum / cnt as f64;
-            let var = (sum2 / cnt as f64 - mean * mean).max(0.0);
-            if var.sqrt() > TIBEBU_STDV_MIN {
-                flags[i] = true;
-            }
+            flags[i] = (sum2 / cnt as f64 - mean * mean).max(0.0).sqrt() > TIBEBU_STDV_MIN;
         }
     }
     flags
@@ -3277,30 +2502,21 @@ fn pca_line_2d(pts: &[[f64; 2]]) -> Option<(f64, f64, f64, f64, f64, f64)> {
         return None;
     }
     let n = pts.len() as f64;
-    let mx = pts.iter().map(|p| p[0]).sum::<f64>() / n;
-    let my = pts.iter().map(|p| p[1]).sum::<f64>() / n;
-    let (mut cxx, mut cxy, mut cyy) = (0.0, 0.0, 0.0);
-    for p in pts {
+    let (mx, my) = (pts.iter().map(|p| p[0]).sum::<f64>() / n, pts.iter().map(|p| p[1]).sum::<f64>() / n);
+    let (cxx, cxy, cyy) = pts.iter().fold((0.0, 0.0, 0.0), |(xx, xy, yy), p| {
         let (dx, dy) = (p[0] - mx, p[1] - my);
-        cxx += dx * dx;
-        cxy += dx * dy;
-        cyy += dy * dy;
-    }
+        (xx + dx * dx, xy + dx * dy, yy + dy * dy)
+    });
     if cxx + cyy < 1e-6 {
         return None;
     }
-    let theta = 0.5 * (2.0 * cxy).atan2(cxx - cyy);
-    let (ty, tx) = theta.sin_cos();
+    let (ty, tx) = (0.5 * (2.0 * cxy).atan2(cxx - cyy)).sin_cos();
     Some((mx, my, tx, ty, -ty, tx))
 }
 
 fn parse_xy(v: &Value) -> Option<[f64; 2]> {
     let arr = v.as_array()?;
-    if arr.len() < 2 {
-        return None;
-    }
-    let x = arr[0].as_f64()?;
-    let y = arr[1].as_f64()?;
+    let (x, y) = (arr.first()?.as_f64()?, arr.get(1)?.as_f64()?);
     (x.is_finite() && y.is_finite()).then_some([x, y])
 }
 
@@ -3310,15 +2526,6 @@ fn dist2(a: [f64; 2], b: [f64; 2]) -> f64 {
     dx * dx + dy * dy
 }
 
-fn median_xy(pts: &[[f64; 2]]) -> [f64; 2] {
-    let mid = pts.len() / 2;
-    let mut xs: Vec<f64> = pts.iter().map(|p| p[0]).collect();
-    let mut ys: Vec<f64> = pts.iter().map(|p| p[1]).collect();
-    xs.sort_by(f64::total_cmp);
-    ys.sort_by(f64::total_cmp);
-    [xs[mid], ys[mid]]
-}
-
 fn parse_intrinsics(
     wire: Option<&Value>,
     fallback: Option<DepthIntrinsics>,
@@ -3326,19 +2533,13 @@ fn parse_intrinsics(
     img_h: f64,
 ) -> Option<DepthIntrinsics> {
     let mut intr = if let Some(obj) = wire {
-        let fx = obj.get("fx").and_then(Value::as_f64)?;
-        let fy = obj.get("fy").and_then(Value::as_f64)?;
-        let cx = obj.get("cx").and_then(Value::as_f64)?;
-        let cy = obj.get("cy").and_then(Value::as_f64)?;
-        let w = obj.get("width").and_then(Value::as_u64).unwrap_or(img_w as u64) as u32;
-        let h = obj.get("height").and_then(Value::as_u64).unwrap_or(img_h as u64) as u32;
         DepthIntrinsics {
-            width: w,
-            height: h,
-            fx,
-            fy,
-            cx,
-            cy,
+            width: obj.get("width").and_then(Value::as_u64).unwrap_or(img_w as u64) as u32,
+            height: obj.get("height").and_then(Value::as_u64).unwrap_or(img_h as u64) as u32,
+            fx: json_f64(obj, "fx")?,
+            fy: json_f64(obj, "fy")?,
+            cx: json_f64(obj, "cx")?,
+            cy: json_f64(obj, "cy")?,
             depth_scale: 0.001,
         }
     } else {
@@ -3351,14 +2552,7 @@ fn parse_intrinsics(
         && img_h >= 3.0
         && ((intr.width as f64 - img_w).abs() > 1.0 || (intr.height as f64 - img_h).abs() > 1.0)
     {
-        let sx = img_w / (intr.width as f64);
-        let sy = img_h / (intr.height as f64);
-        intr.fx *= sx;
-        intr.cx *= sx;
-        intr.fy *= sy;
-        intr.cy *= sy;
-        intr.width = img_w.round() as u32;
-        intr.height = img_h.round() as u32;
+        intr = intr.scaled_to(img_w.round() as u32, img_h.round() as u32);
     }
     Some(intr)
 }
@@ -3369,38 +2563,28 @@ fn ray_occluded_by_plane(
     cam_pos: [f64; 3],
     target: [f64; 3],
 ) -> bool {
-    let rdx = target[0] - cam_pos[0];
-    let rdy = target[1] - cam_pos[1];
+    let (rdx, rdy) = (target[0] - cam_pos[0], target[1] - cam_pos[1]);
     let ray_len = rdx.hypot(rdy);
     if ray_len < 0.20 {
         return false;
     }
-    for &(j, a, b, z_min, z_max) in occluders {
+    occluders.iter().any(|&(j, a, b, z_min, z_max)| {
         if j == skip_idx {
-            continue;
+            return false;
         }
-        let sdx = b[0] - a[0];
-        let sdy = b[1] - a[1];
+        let (sdx, sdy) = (b[0] - a[0], b[1] - a[1]);
         let denom = rdx * sdy - rdy * sdx;
         if denom.abs() < 1e-9 {
-            continue;
+            return false;
         }
-        let qpx = a[0] - cam_pos[0];
-        let qpy = a[1] - cam_pos[1];
-        let t_ray = (qpx * sdy - qpy * sdx) / denom;
-        let u_seg = (qpx * rdy - qpy * rdx) / denom;
-        if !(0.05..0.99).contains(&t_ray) || !(0.0..=1.0).contains(&u_seg) {
-            continue;
-        }
-        if ray_len * (1.0 - t_ray) <= 0.15 {
-            continue;
+        let (qpx, qpy) = (a[0] - cam_pos[0], a[1] - cam_pos[1]);
+        let (t_ray, u_seg) = ((qpx * sdy - qpy * sdx) / denom, (qpx * rdy - qpy * rdx) / denom);
+        if !(0.05..0.99).contains(&t_ray) || !(0.0..=1.0).contains(&u_seg) || ray_len * (1.0 - t_ray) <= 0.15 {
+            return false;
         }
         let z_hit = cam_pos[2] + t_ray * (target[2] - cam_pos[2]);
-        if z_hit >= z_min - 0.05 && z_hit <= z_max + 0.05 {
-            return true;
-        }
-    }
-    false
+        z_hit >= z_min - 0.05 && z_hit <= z_max + 0.05
+    })
 }
 
 #[cfg(test)]
@@ -3741,8 +2925,8 @@ mod tests {
         let cols = tracker.confirmed_columns(0.20);
         assert!(!cols.is_empty());
         assert!(cols.iter().all(|c| c[2] >= 0.12 + 0.22 - 1e-9));
-        assert!(tracker.overlaps_confirmed_xy(2.2, 0.0, 0.12, 0.30));
-        assert!(!tracker.overlaps_confirmed_xy(3.0, 0.0, 0.12, 0.30));
+        assert!(tracker.overlaps_active_xy(2.2, 0.0, 0.12, 0.30));
+        assert!(!tracker.overlaps_active_xy(3.0, 0.0, 0.12, 0.30));
     }
 
     #[test]
@@ -3879,7 +3063,10 @@ mod tests {
         assert_eq!(tracker.confirmed_source_counts(), (0, 1, 0));
 
         // Specular merge at t=21.0 must NOT truncate 25 s camera TTL down to 15 s.
-        tracker.record_confirmed_plane([2.2, -0.7], [2.2, 0.7], 0.0, 21.0);
+        tracker.record_segment_ex(SegmentInput {
+            confirmed_immediately: true,
+            ..SegmentInput::band([2.2, -0.7], [2.2, 0.7], 0.0, 21.0, SRC_SPEC)
+        });
         tracker.prune_and_walk_clear([0.0, 0.0], 40.0);
         assert_eq!(tracker.confirmed_count(), 1);
         assert_eq!(tracker.confirmed_source_counts(), (1, 1, 0));
@@ -4072,8 +3259,12 @@ mod tests {
     #[test]
     fn elevated_transom_preserves_doorway_clearance_in_columns() {
         let mut tracker = GlassBarrierTracker::new([0.2, 0.0, 0.1, -FRAC_PI_2, 0.0, -FRAC_PI_2], 155.0);
-        tracker.record_segment_ex([2.2, -0.6], [2.2, 0.6], 0.0, 1.35, 1.85, 1.0, SRC_CAM, None, false);
-        tracker.record_segment_ex([2.2, 0.6], [2.2, -0.6], 0.0, 1.35, 1.85, 1.2, SRC_CAM, None, false);
+        tracker.record_segment_ex(SegmentInput {
+            z_min: 1.35, z_max: 1.85, ..SegmentInput::band([2.2, -0.6], [2.2, 0.6], 0.0, 1.0, SRC_CAM)
+        });
+        tracker.record_segment_ex(SegmentInput {
+            z_min: 1.35, z_max: 1.85, ..SegmentInput::band([2.2, 0.6], [2.2, -0.6], 0.0, 1.2, SRC_CAM)
+        });
         let spans = tracker.confirmed_segment_spans();
         assert_eq!(spans.len(), 1);
         let span_len = (spans[0].1[0] - spans[0].0[0]).hypot(spans[0].1[1] - spans[0].0[1]);
@@ -4089,13 +3280,16 @@ mod tests {
     fn active_overlap_and_body_height_columns() {
         let mut tracker = GlassBarrierTracker::new([0.2, 0.0, 0.1, -FRAC_PI_2, 0.0, -FRAC_PI_2], 155.0);
         // Frame 1 pending segment: not confirmed yet, but must already guard ClearObserved.
-        tracker.record_segment_ex([2.2, -0.6], [2.2, 0.6], 0.0, 0.18, 1.50, 1.0, SRC_CAM, None, false);
+        tracker.record_segment_ex(SegmentInput {
+            z_max: 1.50, ..SegmentInput::band([2.2, -0.6], [2.2, 0.6], 0.0, 1.0, SRC_CAM)
+        });
         assert_eq!(tracker.confirmed_count(), 0);
-        assert!(!tracker.overlaps_confirmed_xy(2.2, 0.0, 0.0, 0.30));
         assert!(tracker.overlaps_active_xy(2.2, 0.0, 0.0, 0.30));
 
         // Frame 2 confirms; body-capped columns stay under 1.2 m door headers.
-        tracker.record_segment_ex([2.2, -0.6], [2.2, 0.6], 0.0, 0.18, 1.50, 1.2, SRC_CAM, None, true);
+        tracker.record_segment_ex(SegmentInput {
+            z_max: 1.50, door_hint: true, ..SegmentInput::band([2.2, -0.6], [2.2, 0.6], 0.0, 1.2, SRC_CAM)
+        });
         assert_eq!(tracker.confirmed_blocking_spans(0.80).len(), 1);
         let specs = tracker.confirmed_plane_specs();
         assert_eq!(specs.len(), 1);
@@ -4142,8 +3336,12 @@ mod tests {
         assert_eq!(tracker.confirmed_count(), 1, "expired open door must revert to CLOSED");
 
         // Door hint propagates on newly perceived glass_door planes.
-        tracker.record_segment_ex([4.0, -0.6], [4.0, 0.6], 0.0, 0.18, 1.50, 40.0, SRC_CAM, None, true);
-        tracker.record_segment_ex([4.0, -0.6], [4.0, 0.6], 0.0, 0.18, 1.50, 40.2, SRC_CAM, None, true);
+        tracker.record_segment_ex(SegmentInput {
+            z_max: 1.50, door_hint: true, ..SegmentInput::band([4.0, -0.6], [4.0, 0.6], 0.0, 40.0, SRC_CAM)
+        });
+        tracker.record_segment_ex(SegmentInput {
+            z_max: 1.50, door_hint: true, ..SegmentInput::band([4.0, -0.6], [4.0, 0.6], 0.0, 40.2, SRC_CAM)
+        });
         let specs = tracker.confirmed_plane_specs();
         assert_eq!(specs.len(), 1);
         assert!(specs[0].4, "glass_door hint must propagate to confirmed_plane_specs");
