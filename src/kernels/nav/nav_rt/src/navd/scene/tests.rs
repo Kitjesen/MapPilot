@@ -30,10 +30,9 @@ fn detour_avoids_pitched_front_dyn() {
         hit_bounds_count: 0,
     };
     let mut cache = SceneGridCache::new(&cfg, bytes);
-    cache.inflated_bits = Arc::new(vec![0u8; bytes]);
-    cache.measured_bits = Arc::new(vec![0u8; bytes]);
+    cache.bits[BIT_INF] = Arc::new(vec![0u8; bytes]);
+    cache.bits[BIT_MEAS] = Arc::new(vec![0u8; bytes]);
     cache.last_prediction_mono_s = 1.0;
-    cache.last_motion_stamp_s = 1.0;
     // Dynamic prediction blocking y=0 lane at z in [0.46, 0.90] (above body center 0.45 m,
     // overlapping pitched front cylinder ~0.524 m on a 23-deg stair slope).
     cache.predictions.push(LtScanPrediction {
@@ -52,7 +51,6 @@ fn detour_avoids_pitched_front_dyn() {
     let path = cache
         .plan_local_detour_with_budget(
             meta,
-            None,
             start,
             0.0,
             target,
@@ -121,14 +119,14 @@ fn path_segment_uses_obs_layers() {
     }
     let sh = cfg.body_profile_3d().support_height_m;
     let mut cache = SceneGridCache::new(&cfg, bytes);
-    cache.inflated_bits = Arc::new(inf);
-    cache.measured_bits = Arc::new(vec![0u8; bytes]);
+    cache.bits[BIT_INF] = Arc::new(inf);
+    cache.bits[BIT_MEAS] = Arc::new(vec![0u8; bytes]);
     let geofence = GeofenceStore::new(None);
     let start = [0.0, 0.0, 0.025 + sh];
     let wps = [[0.0, 0.0, 0.025 + sh], [1.6, 0.0, 0.025 + sh]];
 
     assert!(
-        cache.path_segment_blocked(meta, None, start, 0.0, &wps, 0, 2.0, &geofence, false, 1.0),
+        cache.path_segment_blocked(meta, start, 0.0, &wps, 0, 2.0, &geofence, false, 1.0),
         "raw fallback without surface layers must flag inflated voxels"
     );
 
@@ -136,23 +134,23 @@ fn path_segment_uses_obs_layers() {
     let mut obs_cols = Vec::new();
     build_z_cols_u128(&sup, sx, sy, sz, &mut sup_cols);
     build_z_cols_u128(&obs, sx, sy, sz, &mut obs_cols);
-    cache.support_bits = Arc::new(sup);
-    cache.obstacle_bits = Arc::new(obs.clone());
-    cache.known_free_bits = Arc::new(kf);
-    cache.support_z_cols = Arc::new(sup_cols);
-    cache.obstacle_z_cols = Arc::new(obs_cols);
+    cache.bits[BIT_SUP] = Arc::new(sup);
+    cache.bits[BIT_OBS] = Arc::new(obs.clone());
+    cache.bits[BIT_KF] = Arc::new(kf);
+    cache.cols[COL_SUP] = Arc::new(sup_cols);
+    cache.cols[COL_OBS] = Arc::new(obs_cols);
     assert!(
-        !cache.path_segment_blocked(meta, None, start, 0.0, &wps, 0, 2.0, &geofence, false, 1.0),
+        !cache.path_segment_blocked(meta, start, 0.0, &wps, 0, 2.0, &geofence, false, 1.0),
         "classified clean tread must not trigger path_segment_blocked"
     );
 
     set_bit(&mut obs, bx, 20, fz + 8);
     let mut obs_cols = Vec::new();
     build_z_cols_u128(&obs, sx, sy, sz, &mut obs_cols);
-    cache.obstacle_bits = Arc::new(obs);
-    cache.obstacle_z_cols = Arc::new(obs_cols);
+    cache.bits[BIT_OBS] = Arc::new(obs);
+    cache.cols[COL_OBS] = Arc::new(obs_cols);
     assert!(
-        cache.path_segment_blocked(meta, None, start, 0.0, &wps, 0, 2.0, &geofence, false, 1.0),
+        cache.path_segment_blocked(meta, start, 0.0, &wps, 0, 2.0, &geofence, false, 1.0),
         "real obstacle in obstacle_bits must trigger path_segment_blocked"
     );
 }
@@ -217,19 +215,19 @@ fn detour_blocks_stair_cliff() {
 
     let sh = cfg.body_profile_3d().support_height_m;
     let mut cache = SceneGridCache::new(&cfg, bytes);
-    cache.inflated_bits = Arc::new(vec![0u8; bytes]);
-    cache.measured_bits = Arc::new(vec![0u8; bytes]);
-    cache.support_bits = Arc::new(sup);
-    cache.obstacle_bits = Arc::new(obs);
-    cache.known_free_bits = Arc::new(kf);
-    cache.support_z_cols = Arc::new(sup_cols);
-    cache.obstacle_z_cols = Arc::new(obs_cols);
+    cache.bits[BIT_INF] = Arc::new(vec![0u8; bytes]);
+    cache.bits[BIT_MEAS] = Arc::new(vec![0u8; bytes]);
+    cache.bits[BIT_SUP] = Arc::new(sup);
+    cache.bits[BIT_OBS] = Arc::new(obs);
+    cache.bits[BIT_KF] = Arc::new(kf);
+    cache.cols[COL_SUP] = Arc::new(sup_cols);
+    cache.cols[COL_OBS] = Arc::new(obs_cols);
 
     let geofence = GeofenceStore::new(None);
     let start = [0.0, 0.0, sh];
     let target = [2.0, 0.0, 0.85 + sh];
     let res_blocked = cache.plan_local_detour_with_budget(
-        meta, None, start, 0.0, target, &geofence, false, 1.0, 4000, 0.25,
+        meta, start, 0.0, target, &geofence, false, 1.0, 4000, 0.25,
     );
     assert!(
         res_blocked.is_none(),
@@ -305,13 +303,13 @@ fn detour_target_approach_yaw() {
     build_z_cols_u128(&obs, sx, sy, sz, &mut obs_cols);
     let sh = cfg.body_profile_3d().support_height_m;
     let mut cache = SceneGridCache::new(&cfg, bytes);
-    cache.inflated_bits = Arc::new(vec![0u8; bytes]);
-    cache.measured_bits = Arc::new(vec![0u8; bytes]);
-    cache.support_bits = Arc::new(sup);
-    cache.obstacle_bits = Arc::new(obs.clone());
-    cache.known_free_bits = Arc::new(kf);
-    cache.support_z_cols = Arc::new(sup_cols);
-    cache.obstacle_z_cols = Arc::new(obs_cols);
+    cache.bits[BIT_INF] = Arc::new(vec![0u8; bytes]);
+    cache.bits[BIT_MEAS] = Arc::new(vec![0u8; bytes]);
+    cache.bits[BIT_SUP] = Arc::new(sup);
+    cache.bits[BIT_OBS] = Arc::new(obs.clone());
+    cache.bits[BIT_KF] = Arc::new(kf);
+    cache.cols[COL_SUP] = Arc::new(sup_cols);
+    cache.cols[COL_OBS] = Arc::new(obs_cols);
 
     let geofence = GeofenceStore::new(None);
     let start = [0.0, 0.0, sh];
@@ -319,7 +317,7 @@ fn detour_target_approach_yaw() {
     let target = [0.0, 1.92, sh];
     let path = cache
         .plan_local_detour_with_budget(
-            meta, None, start, 0.0, target, &geofence, false, 1.0, 4000, 0.25,
+            meta, start, 0.0, target, &geofence, false, 1.0, 4000, 0.25,
         )
         .expect("detour into +Y corridor should succeed");
     let last = *path.last().unwrap();
@@ -338,11 +336,11 @@ fn detour_target_approach_yaw() {
     }
     let mut obs_cols2 = Vec::new();
     build_z_cols_u128(&obs, sx, sy, sz, &mut obs_cols2);
-    cache.obstacle_bits = Arc::new(obs);
-    cache.obstacle_z_cols = Arc::new(obs_cols2);
+    cache.bits[BIT_OBS] = Arc::new(obs);
+    cache.cols[COL_OBS] = Arc::new(obs_cols2);
     cache.last_map_gen = u64::MAX;
     if let Some(path2) = cache.plan_local_detour_with_budget(
-        meta, None, start, 0.0, target, &geofence, false, 1.0, 4000, 0.25,
+        meta, start, 0.0, target, &geofence, false, 1.0, 4000, 0.25,
     ) {
         let last2 = *path2.last().unwrap();
         assert!(
@@ -383,6 +381,15 @@ fn plan_queue_priority_coalesce() {
     let opts = default_planner_config();
     let zero_pose = mls_pose([0.0, 0.0, 0.35], 0.0);
 
+    let mk_common = |path: &str, identity: MlsMapIdentity| PlanCommon {
+        map_path: PathBuf::from(path),
+        identity,
+        start: zero_pose,
+        options: opts,
+        no_go: Vec::new(),
+        live_obstacles: Vec::new(),
+        terrain_semantics: None,
+    };
     q.push(PlanWorkerJob::ClearObserved {
         map_id: "m1".into(),
         content_epoch: 1,
@@ -390,14 +397,8 @@ fn plan_queue_priority_coalesce() {
     });
     q.push(PlanWorkerJob::PlanQuery {
         request_id: "q1".into(),
-        map_path: PathBuf::from("m.pcd"),
-        identity: id.clone(),
-        start: zero_pose,
+        common: mk_common("m.pcd", id.clone()),
         goal: zero_pose,
-        options: opts,
-        no_go: Vec::new(),
-        live_obstacles: Vec::new(),
-        terrain_semantics: None,
     });
     q.push(PlanWorkerJob::ClearObserved {
         map_id: "m1".into(),
@@ -408,15 +409,9 @@ fn plan_queue_priority_coalesce() {
         goal_epoch: 7,
         task_id: "t1".into(),
         request_id: "g1".into(),
-        map_path: PathBuf::from("m.pcd"),
-        identity: id,
-        start: zero_pose,
+        common: mk_common("m.pcd", id),
         goal: zero_pose,
-        options: opts,
-        no_go: Vec::new(),
         temporary_overlay: TemporaryOverlay::default(),
-        live_obstacles: Vec::new(),
-        terrain_semantics: None,
         cancel: Arc::new(AtomicBool::new(false)),
     });
 
@@ -445,16 +440,19 @@ fn prewarm_runs_before_clear_observed() {
     let opts = default_planner_config();
     let zero_pose = mls_pose([0.0, 0.0, 0.35], 0.0);
 
-    q.push(PlanWorkerJob::PlanQuery {
-        request_id: "q1".into(),
-        map_path: PathBuf::from("m2.pcd"),
-        identity: id.clone(),
+    let mk_common = |path: &str, identity: MlsMapIdentity| PlanCommon {
+        map_path: PathBuf::from(path),
+        identity,
         start: zero_pose,
-        goal: zero_pose,
         options: opts,
         no_go: Vec::new(),
         live_obstacles: Vec::new(),
         terrain_semantics: None,
+    };
+    q.push(PlanWorkerJob::PlanQuery {
+        request_id: "q1".into(),
+        common: mk_common("m2.pcd", id.clone()),
+        goal: zero_pose,
     });
     q.push(PlanWorkerJob::ClearObserved {
         map_id: "m2".into(),
@@ -471,15 +469,9 @@ fn prewarm_runs_before_clear_observed() {
         goal_epoch: 9,
         task_id: "t2".into(),
         request_id: "g2".into(),
-        map_path: PathBuf::from("m2.pcd"),
-        identity: id,
-        start: zero_pose,
+        common: mk_common("m2.pcd", id),
         goal: zero_pose,
-        options: opts,
-        no_go: Vec::new(),
         temporary_overlay: TemporaryOverlay::default(),
-        live_obstacles: Vec::new(),
-        terrain_semantics: None,
         cancel: Arc::new(AtomicBool::new(false)),
     });
     q.push(PlanWorkerJob::ClearObserved {
@@ -532,7 +524,7 @@ fn lazy_dyn_astar_direct_corridor() {
     let target = [2.0, 0.0, 0.35];
     let direct = cache
         .plan_local_detour_with_budget(
-            meta, None, start, 0.0, target, &geofence, false, 1.0, 600, 0.05,
+            meta, start, 0.0, target, &geofence, false, 1.0, 600, 0.05,
         )
         .expect("open corridor succeeds via direct fast-path");
     assert!(cache.dyn_astar.is_none(), "open corridor must not allocate DynAStar");
@@ -550,11 +542,11 @@ fn lazy_dyn_astar_direct_corridor() {
             }
         }
     }
-    cache.inflated_bits = Arc::new(inf);
+    cache.bits[BIT_INF] = Arc::new(inf);
     cache.last_map_gen = u64::MAX;
     let detour = cache
         .plan_local_detour_with_budget(
-            meta, None, start, 0.0, target, &geofence, false, 1.0, 1200, 0.10,
+            meta, start, 0.0, target, &geofence, false, 1.0, 1200, 0.10,
         )
         .expect("blocked corridor detours via lazy DynAStar");
     assert!(cache.dyn_astar.is_some(), "blocked corridor must lazily initialize DynAStar");
@@ -637,13 +629,8 @@ fn support_cache_wired_scenes() {
         pos,
         &[],
         &glass_pts,
-        &mut inf,
-        &mut meas,
-        &mut sup,
-        &mut obs,
-        &mut kf,
-        &mut sup_cols,
-        &mut obs_cols,
+        [&mut inf, &mut meas, &mut sup, &mut obs, &mut kf],
+        [&mut sup_cols, &mut obs_cols],
     );
     assert!(has_ov);
     let mut ref_obs_cols = Vec::new();
@@ -653,9 +640,15 @@ fn support_cache_wired_scenes() {
     assert_eq!(obs_cols, ref_obs_cols, "glass obs_z_cols must match obstacle_bits");
     assert_eq!(sup_cols, ref_sup_cols, "glass sup_z_cols must match support_bits");
     assert!(obs_cols.iter().any(|&c| c != 0), "glass barrier must populate obs_z_cols");
-    let g_grid = sync_scene.grid.cached_grid.as_ref().expect("cached grid");
+    let mut ref_kf_cols = Vec::new();
+    build_z_cols_u128(&kf, meta.size_x, meta.size_y, meta.size_z, &mut ref_kf_cols);
+    let g_grid = sync_scene
+        .sync_cache
+        .as_ref()
+        .and_then(|c| c.cached_grid.as_ref())
+        .expect("cached grid");
     let mut g_cache = SupportSurfaceCache::new();
-    g_cache.rebuild_into(g_grid, &sup_cols, &obs_cols, &kf);
+    g_cache.rebuild_into_with_kf_cols(g_grid, &sup_cols, &obs_cols, &ref_kf_cols, None);
     assert!(
         g_cache.obs_block4_z.iter().any(|&b| b != 0),
         "glass barrier must appear in SupportSurfaceCache::obs_block4_z"
@@ -663,7 +656,7 @@ fn support_cache_wired_scenes() {
 
     // 3. AsyncObstacleScene publishes and attaches valid SupportSurfaceCache.
     let mut async_scene = AsyncObstacleScene::new(&cfg);
-    async_scene.submit_cloud_transformed(pos, cloud, None, None, 1.0, 1.0);
+    async_scene.submit_cloud_transformed_opts(pos, cloud, None, None, 1.0, None, 1.0);
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     while std::time::Instant::now() < deadline && async_scene.last_cloud_mono_s() != Some(1.0) {
         async_scene.poll_snapshot();

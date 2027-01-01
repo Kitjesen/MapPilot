@@ -169,7 +169,8 @@ fi
 run_stage "rust_workspace_unified" \
   cargo build --release "${CARGO_OFFLINE_FLAG[@]}" --jobs "${LINGTU_BUILD_JOBS}" \
     -p lingtu_pointcloud_codec -p lingtu_vision_core -p lingtu_zenoh_bus \
-    -p lingtu_inspection_core_rs -p lingtu_nav_client -p lingtu_nav_rt -p lingtu_map_core_rs \
+    -p lingtu_inspection_core_rs -p lingtu_nav_client -p lingtu_nav_rt \
+    -p lingtu_traversability_rt -p lingtu_explore_rt -p lingtu_map_core_rs \
     -p lingtu_maps_rt -p lingtu_recording_cli -p lingtu_gnss_dds \
     -p lingtu_livox_lidar \
     -p lingtu_slam_rt -p lingtu_map_opt_core -p lingtu_camera_rt \
@@ -177,7 +178,8 @@ run_stage "rust_workspace_unified" \
     "${DRIVER_CARGO_ARGS[@]}" \
     --lib \
     --bin lingtu_dds_probe --bin slamd --bin slamctl \
-    --bin navd --bin mapd \
+    --bin navd --bin lingtu_traversability_dds --bin lingtu_explore_dds --bin lingtu_nav_control \
+    --bin mapd \
     --bin prune --bin lingtu_recorder --bin lingtu_gnss_dds --bin livox_sdk2_stream \
     --bin lingtu_camera_dds --bin lingtu_gateway \
     "${VIDEO_CARGO_ARGS[@]}"

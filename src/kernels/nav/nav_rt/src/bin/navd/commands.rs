@@ -2,60 +2,90 @@
 
 use super::*;
 
+fn bytes_str(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+pub(super) fn lookup_cmd_cache<E: Clone>(
+    cache: &mut RequestIdCache<(i32, bool, String, E)>,
+    request_id: &str,
+    kind: i32,
+    mono_s: f64,
+) -> Option<(bool, bool, String, E)> {
+    let (ck, ok, reason, extra) = cache.get(request_id, mono_s)?.clone();
+    Some(if ck == kind {
+        (ok, true, reason, extra)
+    } else {
+        (false, false, "request_id_conflict".to_owned(), extra)
+    })
+}
+
+fn insp_status_msg(st: &InspectionRunStatus) -> msg::InspectionStatus {
+    msg::InspectionStatus {
+        header: now_header("map"),
+        task_id: bytes_str(&st.task_id),
+        route_id: bytes_str(&st.route_id),
+        route_revision: st.route_revision,
+        state: st.state,
+        point_index: st.point_index as u32,
+        point_count: st.point_count as u32,
+        loop_index: st.loop_index,
+        retry_count: st.retry_count,
+        action: bytes_str(&st.action),
+        action_request_id: bytes_str(&st.action_request_id),
+        evidence_id: bytes_str(&st.evidence_id),
+        phase_started_at: st.phase_started_at_s,
+        stable_since: st.stable_since_s,
+        deadline: st.deadline_s,
+        reason: bytes_str(&st.reason),
+    }
+}
+
 impl NavdRuntime {
-    #[allow(clippy::too_many_arguments)]
+    pub(super) fn publish_nav_ack(
+        &mut self,
+        pubs: &NavdPubs,
+        task_id: String,
+        request_id: String,
+        kind: i32,
+        accepted: bool,
+        duplicate: bool,
+        reason: String,
+    ) {
+        self.counters.command_acks += 1;
+        self.last_command_accepted = accepted;
+        let _ = pubs.nav_ack.publish(&msg::NavigationCommandAck {
+            header: now_header("map"), task_id, request_id, kind, accepted, duplicate, reason,
+        });
+    }
+
     pub(super) fn handle_nav_command(
         &mut self,
         req: &msg::NavigationCommandRequest,
         now_s: f64,
-        ack_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationCommandAck>,
-        goal_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
-        path_pub: &lingtu_zenoh_bus::TypedPublisher<msg::Path>,
-        seg_status_pub: &lingtu_zenoh_bus::TypedPublisher<msg::ExplorationSegmentStatus>,
-        posture_req_pub: &lingtu_zenoh_bus::TypedPublisher<msg::MotionPostureRequest>,
+        pubs: &NavdPubs,
     ) {
         self.counters.nav_cmd_rx += 1;
         let mono_s = self.start_instant.elapsed().as_secs_f64();
 
         if !req.request_id.is_empty() {
-            if let Some((cached_kind, cached_ok, cached_reason)) =
-                self.nav_cmd_cache.get(&req.request_id, mono_s).cloned()
+            if let Some((accepted, duplicate, reason, ())) =
+                lookup_cmd_cache(&mut self.nav_cmd_cache, &req.request_id, req.kind, mono_s)
             {
-                let (accepted, duplicate, reason) = if cached_kind == req.kind {
-                    (cached_ok, true, cached_reason)
-                } else {
-                    (false, false, "request_id_conflict".to_owned())
-                };
-                self.counters.command_acks += 1;
-                self.last_command_accepted = accepted;
-                let _ = ack_pub.publish(&msg::NavigationCommandAck {
-                    header: now_header("map"),
-                    task_id: req.task_id.clone(),
-                    request_id: req.request_id.clone(),
-                    kind: req.kind,
-                    accepted,
-                    duplicate,
-                    reason,
-                });
+                self.publish_nav_ack(
+                    pubs, req.task_id.clone(), req.request_id.clone(), req.kind,
+                    accepted, duplicate, reason,
+                );
                 return;
             }
-            if self
-                .pending_posture
-                .as_ref()
-                .is_some_and(|p| p.request_id == req.request_id && p.action == req.kind)
-            {
-                // Retried while the correlated driver posture transition is still in flight.
+            if self.pending_posture.as_ref().is_some_and(|p| p.request_id == req.request_id && p.action == req.kind) {
                 return;
             }
         }
 
         let (accepted, reason) = match req.kind {
             enums::NavigationCommandKind::GOAL => {
-                let goal_xyz = [
-                    req.goal.position.x,
-                    req.goal.position.y,
-                    req.goal.position.z,
-                ];
+                let goal_xyz = [req.goal.position.x, req.goal.position.y, req.goal.position.z];
                 if !goal_xyz.iter().all(|v| v.is_finite()) {
                     (false, "non_finite_goal".to_owned())
                 } else {
@@ -64,45 +94,24 @@ impl NavdRuntime {
                     } else if !req.request_id.trim().is_empty() {
                         req.request_id.clone()
                     } else {
-                        format!("goal-{}", self.goal_epoch_seq + 1)
+                        format!("goal-{}", self.meta.goal_epoch_seq + 1)
                     };
                     let goal_speed_limit = (req.max_speed_mps.is_finite() && req.max_speed_mps > 0.0)
                         .then_some(req.max_speed_mps);
-                    let prev_map_path = self.map_path.clone();
-                    let prev_map_id = self.map_id.clone();
-                    let prev_map_epoch = self.map_content_epoch;
-                    if !req.map_path.is_empty() {
-                        self.map_path = req.map_path.clone();
-                    }
-                    if !req.map_id.is_empty() {
-                        self.map_id = req.map_id.clone();
-                    }
-                    if req.map_content_epoch > 0 {
-                        self.map_content_epoch = req.map_content_epoch;
-                    }
+                    let prev_map = (self.map_path.clone(), self.map_id.clone(), self.map_content_epoch);
+                    if !req.map_path.is_empty() { self.map_path = req.map_path.clone(); }
+                    if !req.map_id.is_empty() { self.map_id = req.map_id.clone(); }
+                    if req.map_content_epoch > 0 { self.map_content_epoch = req.map_content_epoch; }
                     self.refresh_static_terrain();
                     let explicit_yaw = optional_yaw_from_quat(&req.goal.orientation);
-                    let yaw = explicit_yaw.unwrap_or(0.0);
-                    let align_terminal_yaw = explicit_yaw.is_some();
                     match self.start_goal(
-                        effective_task_id,
-                        req.request_id.clone(),
-                        goal_xyz,
-                        yaw,
-                        align_terminal_yaw,
-                        req.acceptance_radius_m,
-                        goal_speed_limit,
-                        false,
-                        req.continue_motion,
-                        goal_pub,
-                        path_pub,
-                        seg_status_pub,
+                        effective_task_id, req.request_id.clone(), goal_xyz,
+                        explicit_yaw.unwrap_or(0.0), explicit_yaw.is_some(),
+                        req.acceptance_radius_m, goal_speed_limit, false, req.continue_motion, pubs,
                     ) {
                         Ok(()) => (true, "accepted".to_owned()),
                         Err(e) => {
-                            self.map_path = prev_map_path;
-                            self.map_id = prev_map_id;
-                            self.map_content_epoch = prev_map_epoch;
+                            (self.map_path, self.map_id, self.map_content_epoch) = prev_map;
                             self.refresh_static_terrain();
                             (false, e)
                         }
@@ -111,252 +120,135 @@ impl NavdRuntime {
             }
             enums::NavigationCommandKind::TASK_CANCEL => {
                 if req.task_id.is_empty() {
-                    self.cancel_active_goal("cancelled_by_command", goal_pub, seg_status_pub);
-                    self.cancel_active_inspection("cancelled_by_command", now_s);
-                    self.cancel_active_waypoint_mission("cancelled_by_command");
+                    self.cancel_all_tasks("cancelled_by_command", now_s, pubs);
                     self.smoother.reset();
                     (true, "cancelled".to_owned())
                 } else {
-                    let matches_pending = self
-                        .pending_goal
-                        .as_ref()
-                        .is_some_and(|p| p.task_id == req.task_id);
-                    let matches_active = self
-                        .active_goal
-                        .as_ref()
-                        .is_some_and(|a| a.task_id == req.task_id);
+                    let matches_pending = self.pending_goal.as_ref().is_some_and(|p| p.task_id == req.task_id);
+                    let matches_active = self.active_goal.as_ref().is_some_and(|a| a.task_id == req.task_id);
                     let matches_insp = self.inspection_exec.active()
                         && self.inspection_exec.status().task_id == req.task_id.as_bytes();
-                    let matches_wp = self
-                        .waypoint_mission
-                        .as_ref()
-                        .is_some_and(|m| m.is_active() && m.task_id == req.task_id);
-                    if !matches_pending && !matches_active && !matches_insp && !matches_wp {
-                        let reason = if self.active_goal.is_some()
+                    let matches_wp = self.waypoint_mission.as_ref().is_some_and(|m| m.is_active() && m.task_id == req.task_id);
+                    if !(matches_pending || matches_active || matches_insp || matches_wp) {
+                        let any_active = self.active_goal.is_some()
                             || self.pending_goal.is_some()
                             || self.inspection_exec.active()
-                            || self
-                                .waypoint_mission
-                                .as_ref()
-                                .is_some_and(|m| m.is_active())
-                        {
-                            "task_id_mismatch"
-                        } else {
-                            "no_active_goal"
-                        };
-                        (false, reason.to_owned())
+                            || self.waypoint_mission.as_ref().is_some_and(|m| m.is_active());
+                        (false, if any_active { "task_id_mismatch" } else { "no_active_goal" }.to_owned())
                     } else if matches_pending && !matches_active {
-                        self.cancel_pending_goal("cancelled_by_command", goal_pub);
+                        self.cancel_pending_goal("cancelled_by_command", pubs);
                         (true, "cancelled".to_owned())
                     } else {
-                        let active_from_insp = matches_active
-                            && self.active_goal.as_ref().is_some_and(|g| g.from_inspection);
-                        let active_from_wp = matches_active
-                            && self.active_goal.as_ref().is_some_and(|g| g.from_waypoints);
-                        if matches_active {
-                            self.cancel_active_goal(
-                                "cancelled_by_command",
-                                goal_pub,
-                                seg_status_pub,
-                            );
-                        }
-                        if matches_insp || active_from_insp {
-                            self.cancel_active_inspection("cancelled_by_command", now_s);
-                        }
-                        if matches_wp || active_from_wp {
-                            self.cancel_active_waypoint_mission("cancelled_by_command");
-                        }
+                        let (active_from_insp, active_from_wp) = self.active_goal.as_ref()
+                            .filter(|_| matches_active)
+                            .map_or((false, false), |g| (g.from_inspection, g.from_waypoints));
+                        if matches_active { self.cancel_active_goal("cancelled_by_command", pubs); }
+                        if matches_insp || active_from_insp { self.cancel_active_inspection("cancelled_by_command", now_s); }
+                        if matches_wp || active_from_wp { self.cancel_active_waypoint_mission("cancelled_by_command"); }
                         self.smoother.reset();
                         (true, "cancelled".to_owned())
                     }
                 }
             }
             enums::NavigationCommandKind::STOP => {
-                self.cancel_active_goal("stopped_by_command", goal_pub, seg_status_pub);
-                self.cancel_active_inspection("stopped_by_command", now_s);
-                self.cancel_active_waypoint_mission("stopped_by_command");
-                self.operator.clear("stop_command");
-                self.last_teleop_cmd = LtNavTwist::default();
-                self.last_final_cmd = LtNavTwist::default();
-                self.smoother.reset();
-                self.stop_evidence.on_stop_requested(&req.request_id);
+                self.cancel_all_motion_tasks("stopped_by_command", "stop_command", &req.request_id, now_s, pubs);
                 (true, "stopped".to_owned())
             }
             enums::NavigationCommandKind::ESTOP => {
                 self.estop = true;
                 save_estop_latch(self.cfg.estop_latch_file.as_deref(), true);
                 if self.pending_posture.as_ref().is_some_and(|p| {
-                    p.action != enums::NavigationCommandKind::DISABLE_MOTORS
-                        && p.action != enums::NavigationCommandKind::DAMP
+                    !matches!(p.action, enums::NavigationCommandKind::DISABLE_MOTORS | enums::NavigationCommandKind::DAMP)
                 }) {
-                    self.abort_pending_posture("estop_active", posture_req_pub, ack_pub);
+                    self.abort_pending_posture("estop_active", pubs);
                 }
-                self.cancel_active_goal("estop", goal_pub, seg_status_pub);
-                self.cancel_active_inspection("estop", now_s);
-                self.cancel_active_waypoint_mission("estop");
-                self.operator.clear("estop");
-                self.last_teleop_cmd = LtNavTwist::default();
-                self.last_final_cmd = LtNavTwist::default();
-                self.smoother.reset();
-                self.stop_evidence.on_stop_requested("");
+                self.cancel_all_motion_tasks("estop", "estop", "", now_s, pubs);
                 self.hold_reason = "estop_latched".to_owned();
                 (true, "estop_latched".to_owned())
             }
             enums::NavigationCommandKind::CLEAR_ESTOP => {
                 if self.geofence.corrupt_on_load() {
                     (false, "geofence_corrupt_repair_required".to_owned())
-                } else if self.driver_state_seen
-                    && self.last_driver_connected
-                    && self.last_driver_hw_estop
-                {
+                } else if self.driver.seen && self.driver.connected && self.driver.hw_estop {
                     (false, "hw_estop_active".to_owned())
                 } else {
                     self.estop = false;
                     save_estop_latch(self.cfg.estop_latch_file.as_deref(), false);
                     self.operator.clear("estop_cleared");
-                    self.last_teleop_cmd = LtNavTwist::default();
+                    self.meta.last_teleop_cmd = LtNavTwist::default();
                     self.last_final_cmd = LtNavTwist::default();
                     self.smoother.reset();
-                    if self.hold_reason == "estop_latched" {
-                        self.hold_reason.clear();
-                    }
+                    if self.hold_reason == "estop_latched" { self.hold_reason.clear(); }
                     (true, "estop_cleared".to_owned())
                 }
             }
-            enums::NavigationCommandKind::PAUSE_TASK => {
-                match self.active_goal.as_ref() {
-                    None => (false, "no_active_goal".to_owned()),
-                    Some(g) if !req.task_id.is_empty() && g.task_id != req.task_id => {
-                        (false, "task_id_mismatch".to_owned())
+            enums::NavigationCommandKind::PAUSE_TASK => match self.active_goal.as_ref() {
+                None => (false, "no_active_goal".to_owned()),
+                Some(g) if !req.task_id.is_empty() && g.task_id != req.task_id => (false, "task_id_mismatch".to_owned()),
+                Some(_) => {
+                    self.cancel_pending_goal("paused", pubs);
+                    let g = self.active_goal.as_mut().unwrap();
+                    g.paused = true;
+                    let (tid, rid, ep, from_wp, busy) =
+                        (g.task_id.clone(), g.request_id.clone(), g.goal_epoch, g.from_waypoints, g.planning || g.replan_in_flight);
+                    if from_wp {
+                        if let Some(m) = self.waypoint_mission.as_mut() { let _ = m.pause("paused"); }
+                        self.meta.waypoint_status_dirty = true;
                     }
-                    Some(_) => {
-                        // Cancel any queued continue_motion replacement so it cannot supersede the pause.
-                        self.cancel_pending_goal("paused", goal_pub);
-                        let g = self.active_goal.as_mut().unwrap();
-                        g.paused = true;
-                        let from_wp = g.from_waypoints;
-                        let tid = g.task_id.clone();
-                        let rid = g.request_id.clone();
-                        let ep = g.goal_epoch;
-                        let busy = g.planning || g.replan_in_flight;
-                        if from_wp {
-                            if let Some(m) = self.waypoint_mission.as_mut() {
-                                let _ = m.pause("paused");
-                            }
-                            self.waypoint_status_dirty = true;
-                        }
-                        let _ = self.nav_fsm.sync_paused(true, mono_s, busy);
-                        self.mppi_local.reset();
-                        self.smoother.reset();
-                        self.recovery.reset();
-                        self.blockage_gate.reset();
-                        self.lifecycle_state = enums::NavigationLifecycle::PAUSED;
-                        self.recovery_state = enums::NavigationRecoveryState::IDLE;
-                        self.emit_goal_status(
-                            goal_pub,
-                            &tid,
-                            &rid,
-                            ep,
-                            enums::NavigationGoalState::PAUSED,
-                            "paused",
-                        );
-                        (true, "paused".to_owned())
-                    }
+                    let _ = self.nav_fsm.sync_paused(true, mono_s, busy);
+                    self.mppi_local.reset();
+                    self.smoother.reset();
+                    self.recovery.reset();
+                    self.blockage_gate.reset();
+                    self.lifecycle_state = enums::NavigationLifecycle::PAUSED;
+                    self.recovery_state = enums::NavigationRecoveryState::IDLE;
+                    self.emit_goal_status(pubs, &tid, &rid, ep, enums::NavigationGoalState::PAUSED, "paused");
+                    (true, "paused".to_owned())
                 }
-            }
+            },
             enums::NavigationCommandKind::RESUME_TASK => {
                 if let Err(reason) = self.check_autonomy_admission(mono_s, false, true) {
                     (false, reason)
                 } else if self.active_goal.is_none() {
                     (false, "no_active_goal".to_owned())
-                } else if !req.task_id.is_empty()
-                    && self
-                        .active_goal
-                        .as_ref()
-                        .is_some_and(|g| g.task_id != req.task_id)
-                {
+                } else if !req.task_id.is_empty() && self.active_goal.as_ref().is_some_and(|g| g.task_id != req.task_id) {
                     (false, "task_id_mismatch".to_owned())
                 } else {
                     let plan_failed = self.planning_state == enums::NavigationPlanningState::FAILED;
-                    let (tid, rid, ep, from_wp, initial_planning, replanning, fsm_goal) = {
+                    let (tid, rid, ep, from_wp, initial_planning, replanning) = {
                         let g = self.active_goal.as_mut().unwrap();
                         g.paused = false;
-                        (
-                            g.task_id.clone(),
-                            g.request_id.clone(),
-                            g.goal_epoch,
-                            g.from_waypoints,
-                            g.planning,
-                            g.replan_in_flight,
-                            FsmGoal {
-                                task_id: g.task_id.clone(),
-                                request_id: g.task_id.clone(),
-                                active_goal_epoch: g.goal_epoch,
-                                map_identity: self.fsm_map_identity(),
-                            },
-                        )
+                        (g.task_id.clone(), g.request_id.clone(), g.goal_epoch, g.from_waypoints, g.planning, g.replan_in_flight)
                     };
-                    let fsm_planning = if !initial_planning {
+                    let fsm_goal = self.fsm_goal_for(self.active_goal.as_ref().unwrap());
+                    let fsm_planning = !initial_planning && {
                         let _ = self.nav_fsm.observe_goal(&fsm_goal, mono_s);
                         self.nav_fsm.state() == LT_NAV_STATE_PLANNING
-                    } else {
-                        false
                     };
-                    if initial_planning || replanning || plan_failed || fsm_planning {
-                        let resuming_replan = replanning || plan_failed || fsm_planning;
-                        if from_wp {
-                            if let Some(m) = self.waypoint_mission.as_mut() {
-                                if m.state == enums::WaypointMissionState::PAUSED {
-                                    m.state = enums::WaypointMissionState::PLANNING;
-                                    m.reason = if resuming_replan {
-                                        "resumed_replanning".to_owned()
-                                    } else {
-                                        "resumed".to_owned()
-                                    };
-                                }
+                    let needs_plan = initial_planning || replanning || plan_failed || fsm_planning;
+                    let resuming_replan = replanning || plan_failed || fsm_planning;
+                    if from_wp {
+                        if let Some(m) = self.waypoint_mission.as_mut() {
+                            if m.state == enums::WaypointMissionState::PAUSED {
+                                m.state = if needs_plan { enums::WaypointMissionState::PLANNING } else { enums::WaypointMissionState::EXECUTING };
+                                m.reason = if needs_plan && resuming_replan { "resumed_replanning" } else { "resumed" }.to_owned();
                             }
-                            self.waypoint_status_dirty = true;
                         }
-                        // Only request an immediate replan when nav_fsm did not already arm a
-                        // backoff/in-flight replan, avoiding duplicate concurrent replan jobs.
+                        self.meta.waypoint_status_dirty = true;
+                    }
+                    let (goal_st, reason_lbl) = if needs_plan {
                         if plan_failed && !fsm_planning && !replanning {
                             self.replan_after_jump = true;
                         }
                         self.lifecycle_state = enums::NavigationLifecycle::PLANNING;
                         self.planning_state = enums::NavigationPlanningState::PLANNING;
                         self.execution_state = enums::NavigationExecutionState::IDLE;
-                        self.emit_goal_status(
-                            goal_pub,
-                            &tid,
-                            &rid,
-                            ep,
-                            enums::NavigationGoalState::PLANNING,
-                            if resuming_replan {
-                                "resumed_replanning"
-                            } else {
-                                "resumed_planning"
-                            },
-                        );
+                        (enums::NavigationGoalState::PLANNING, if resuming_replan { "resumed_replanning" } else { "resumed_planning" })
                     } else {
-                        if from_wp {
-                            if let Some(m) = self.waypoint_mission.as_mut() {
-                                if m.state == enums::WaypointMissionState::PAUSED {
-                                    m.state = enums::WaypointMissionState::EXECUTING;
-                                    m.reason = "resumed".to_owned();
-                                }
-                            }
-                            self.waypoint_status_dirty = true;
-                        }
                         self.lifecycle_state = enums::NavigationLifecycle::EXECUTING;
-                        self.emit_goal_status(
-                            goal_pub,
-                            &tid,
-                            &rid,
-                            ep,
-                            enums::NavigationGoalState::PATH_ACTIVE,
-                            "resumed",
-                        );
-                    }
+                        (enums::NavigationGoalState::PATH_ACTIVE, "resumed")
+                    };
+                    self.emit_goal_status(pubs, &tid, &rid, ep, goal_st, reason_lbl);
                     (true, "resumed".to_owned())
                 }
             }
@@ -367,29 +259,17 @@ impl NavdRuntime {
                 let target_mode = req.control_mode;
                 let is_standby = matches!(
                     target_mode,
-                    enums::NavigationControlMode::TELEOP
-                        | enums::NavigationControlMode::TELEOP_AVOID
+                    enums::NavigationControlMode::TELEOP | enums::NavigationControlMode::TELEOP_AVOID
                 );
                 if !is_standby && target_mode != enums::NavigationControlMode::AUTONOMY {
                     (false, "invalid_control_mode".to_owned())
                 } else if self.estop && !is_standby {
                     (false, "estop_active".to_owned())
                 } else {
-                    // Atomically stop active motion & drop stale spatial state before applying new mode/map bindings.
-                    // Standby transitions (TELEOP / TELEOP_AVOID) stay allowed under software estop while
-                    // preserving `self.estop`, `hold_reason`, and zero-velocity output.
-                    self.cancel_active_goal("mode_switched", goal_pub, seg_status_pub);
-                    self.cancel_active_inspection("mode_switched", now_s);
-                    self.cancel_active_waypoint_mission("mode_switched");
-                    self.operator.clear("mode_switched");
-                    self.teleop_avoid.reset();
-                    self.teleop_detour_path_active = false;
+                    self.cancel_all_motion_tasks("mode_switched", "mode_switched", "", now_s, pubs);
+                    self.meta.teleop_detour_path_active = false;
                     self.global_speed_limit = None;
-                    self.last_teleop_cmd = LtNavTwist::default();
-                    self.last_final_cmd = LtNavTwist::default();
-                    self.smoother.reset();
-                    self.stop_evidence.on_stop_requested("");
-                    self.reset_spatial_state(true, Some(path_pub));
+                    self.reset_spatial_state(true, Some(pubs));
                     self.loc_gate.on_mode_switch();
                     self.control_mode = target_mode;
                     self.cfg.teleop_local_planner = match target_mode {
@@ -397,8 +277,6 @@ impl NavdRuntime {
                         enums::NavigationControlMode::TELEOP_AVOID => true,
                         _ => req.teleop_local_planner,
                     };
-                    // Replace/clear map identity on full mode switches (mode_name set, non-autonomy,
-                    // or explicit map fields), while allowing bare CLI `mode autonomy` to keep `--map`.
                     let replace_map = !req.profile_name.is_empty()
                         || !req.map_path.is_empty()
                         || !req.map_id.is_empty()
@@ -407,11 +285,7 @@ impl NavdRuntime {
                         self.map_path = req.map_path.clone();
                         self.map_id = req.map_id.clone();
                         self.map_content_epoch = req.map_content_epoch;
-                        self.map_frame = if req.map_frame.is_empty() {
-                            "map".to_owned()
-                        } else {
-                            req.map_frame.clone()
-                        };
+                        self.map_frame = if req.map_frame.is_empty() { "map".to_owned() } else { req.map_frame.clone() };
                         self.loc_gate.set_expected_map_id(&self.map_id);
                     }
                     self.refresh_static_terrain();
@@ -423,7 +297,7 @@ impl NavdRuntime {
                             options: self.cfg.octo_options,
                         });
                     }
-                    self.authority_label = control_mode_name(target_mode).to_owned();
+                    self.meta.authority_label = control_mode_name(target_mode).to_owned();
                     (true, format!("mode:{}", control_mode_name(target_mode)))
                 }
             }
@@ -431,44 +305,20 @@ impl NavdRuntime {
                 if self.estop {
                     (false, "estop_active".to_owned())
                 } else {
-                    // Release operator takeover and transient holds without overriding control_mode.
                     self.operator.clear("resume_autonomy");
-                    if self.hold_reason != "estop_latched" {
-                        self.hold_reason.clear();
-                    }
-                    self.authority_label = control_mode_name(self.control_mode).to_owned();
+                    if self.hold_reason != "estop_latched" { self.hold_reason.clear(); }
+                    self.meta.authority_label = control_mode_name(self.control_mode).to_owned();
                     (true, "autonomy_resumed".to_owned())
                 }
             }
             enums::NavigationCommandKind::PREWARM_MAP => {
-                // Only warm PlannerSession; never mutate active map_path/map_id/map_content_epoch.
-                let target_path = if !req.map_path.trim().is_empty() {
-                    req.map_path.trim()
-                } else {
-                    self.map_path.trim()
-                };
+                let target_path = if !req.map_path.trim().is_empty() { req.map_path.trim() } else { self.map_path.trim() };
                 if !target_path.is_empty() && Path::new(target_path).is_file() {
-                    let target_id = if !req.map_id.trim().is_empty() {
-                        req.map_id.trim().to_owned()
-                    } else if target_path == self.map_path.trim() {
-                        self.map_identity().map_id
-                    } else {
-                        "prewarm_map".to_owned()
-                    };
-                    let target_epoch = if req.map_content_epoch > 0 {
-                        req.map_content_epoch
-                    } else if target_path == self.map_path.trim() {
-                        self.map_identity().content_epoch
-                    } else {
-                        1
-                    };
-                    let target_frame = if !req.map_frame.trim().is_empty() {
-                        req.map_frame.trim().to_owned()
-                    } else if self.map_frame.is_empty() {
-                        "map".to_owned()
-                    } else {
-                        self.map_frame.clone()
-                    };
+                    let same = target_path == self.map_path.trim();
+                    let cur = self.map_identity();
+                    let target_id = if !req.map_id.trim().is_empty() { req.map_id.trim().to_owned() } else if same { cur.map_id } else { "prewarm_map".to_owned() };
+                    let target_epoch = if req.map_content_epoch > 0 { req.map_content_epoch } else if same { cur.content_epoch } else { 1 };
+                    let target_frame = if !req.map_frame.trim().is_empty() { req.map_frame.trim().to_owned() } else { cur.frame_id };
                     let _ = self.planner.submit(PlanWorkerJob::Prewarm {
                         request_id: req.request_id.clone(),
                         map_path: PathBuf::from(target_path),
@@ -500,8 +350,7 @@ impl NavdRuntime {
                 if is_damp {
                     self.estop = true;
                     self.hold_reason = "estop_latched".to_owned();
-                    let _ = self.cancel_all_motion_tasks("damp", now_s, goal_pub, seg_status_pub);
-                    self.stop_evidence.on_stop_requested("");
+                    self.cancel_all_motion_tasks("damp", "damp", "", now_s, pubs);
                 }
                 let allow_under_estop = matches!(
                     req.kind,
@@ -513,40 +362,22 @@ impl NavdRuntime {
                     (false, "estop_active".to_owned())
                 } else if req.request_id.trim().is_empty() {
                     (false, "empty_request_id".to_owned())
-                } else if posture_req_pub.matched_subscribers() == 0 {
-                    // Fail closed: never report accepted:true without a live driver consumer.
+                } else if pubs.posture_req.matched_subscribers() == 0 {
                     (false, "driver_posture_unavailable".to_owned())
                 } else if self.pending_posture.is_some() && !is_damp {
                     (false, "posture_request_in_progress".to_owned())
                 } else {
                     if is_damp && self.pending_posture.is_some() {
-                        self.abort_pending_posture("preempted_by_damp", posture_req_pub, ack_pub);
+                        self.abort_pending_posture("preempted_by_damp", pubs);
                     }
-                    if matches!(
-                        req.kind,
-                        enums::NavigationCommandKind::DISABLE_MOTORS
-                            | enums::NavigationCommandKind::DAMP
-                            | enums::NavigationCommandKind::ENTER_EXTERNAL
-                    ) {
-                        self.cancel_active_goal("posture_command", goal_pub, seg_status_pub);
-                        self.cancel_active_inspection("posture_command", now_s);
-                        self.cancel_active_waypoint_mission("posture_command");
-                        self.operator.clear("posture_command");
-                        self.last_teleop_cmd = LtNavTwist::default();
-                        self.last_final_cmd = LtNavTwist::default();
-                        self.smoother.reset();
-                        self.stop_evidence.on_stop_requested("");
+                    if matches!(req.kind, enums::NavigationCommandKind::DISABLE_MOTORS | enums::NavigationCommandKind::ENTER_EXTERNAL) {
+                        self.cancel_all_motion_tasks("posture_command", "posture_command", "", now_s, pubs);
                     }
-                    let client_id = if req.client_id.trim().is_empty() {
-                        self.boot_id.clone()
-                    } else {
-                        req.client_id.clone()
-                    };
                     let now = Instant::now();
                     let pending = PendingPosture {
                         task_id: req.task_id.clone(),
                         request_id: req.request_id.clone(),
-                        client_id,
+                        client_id: if req.client_id.trim().is_empty() { self.boot_id.clone() } else { req.client_id.clone() },
                         action: req.kind,
                         profile_name: req.profile_name.clone(),
                         external_session_id: req.external_session_id.clone(),
@@ -556,7 +387,7 @@ impl NavdRuntime {
                         zero_barrier_until: None,
                         stop_entered_driver_count: self.stop_evidence.driver_sample_count,
                     };
-                    self.publish_posture_req(&pending, 0, posture_req_pub);
+                    self.publish_posture_req(&pending, 0, pubs);
                     self.pending_posture = Some(pending);
                     return;
                 }
@@ -564,61 +395,40 @@ impl NavdRuntime {
             _ => (false, "unsupported_command_kind".to_owned()),
         };
 
-        if !req.request_id.is_empty() {
-            self.nav_cmd_cache.insert(
-                req.request_id.clone(),
-                (req.kind, accepted, reason.clone()),
-                mono_s,
-            );
-        }
-        self.counters.command_acks += 1;
-        self.last_command_accepted = accepted;
-        let _ = ack_pub.publish(&msg::NavigationCommandAck {
-            header: now_header("map"),
-            task_id: req.task_id.clone(),
-            request_id: req.request_id.clone(),
-            kind: req.kind,
-            accepted,
-            duplicate: false,
-            reason,
-        });
+        self.nav_cmd_cache.insert(req.request_id.clone(), (req.kind, accepted, reason.clone(), ()), mono_s);
+        self.publish_nav_ack(pubs, req.task_id.clone(), req.request_id.clone(), req.kind, accepted, false, reason);
     }
 
     pub(super) fn update_odom_clock(&mut self, odom_stamp_s: f64, mono_s: f64) {
         if !odom_stamp_s.is_finite() || odom_stamp_s <= 0.0 {
             return;
         }
-        let extrapolated = if self.odom_clock_origin_s.is_some() && self.last_odom_mono_s >= 0.0 {
-            self.last_odom_rel_s + (mono_s - self.last_odom_mono_s).clamp(0.0, 0.20)
+        let extrapolated = if self.meta.odom_clock_origin_s.is_some() && self.last_odom_mono_s >= 0.0 {
+            self.meta.last_odom_rel_s + (mono_s - self.last_odom_mono_s).clamp(0.0, 0.20)
         } else {
-            self.last_odom_rel_s
+            self.meta.last_odom_rel_s
         };
-        if let Some(origin) = self.odom_clock_origin_s {
+        if let Some(origin) = self.meta.odom_clock_origin_s {
             let delta = odom_stamp_s - origin;
-            if delta >= self.last_odom_rel_s && delta <= self.last_odom_rel_s + 10.0 {
-                self.last_odom_rel_s = delta.max(extrapolated);
-            } else if delta < 0.0 || delta > self.last_odom_rel_s + 10.0 {
-                // Keep SCAN's relative clock monotonic across external clock resets or jumps.
-                self.last_odom_rel_s = extrapolated;
-                self.odom_clock_origin_s = Some(odom_stamp_s - self.last_odom_rel_s);
+            if delta >= self.meta.last_odom_rel_s && delta <= self.meta.last_odom_rel_s + 10.0 {
+                self.meta.last_odom_rel_s = delta.max(extrapolated);
             } else {
-                self.last_odom_rel_s = extrapolated;
+                self.meta.last_odom_rel_s = extrapolated;
+                if delta < 0.0 || delta > self.meta.last_odom_rel_s + 10.0 {
+                    self.meta.odom_clock_origin_s = Some(odom_stamp_s - self.meta.last_odom_rel_s);
+                }
             }
         } else {
-            self.odom_clock_origin_s = Some(odom_stamp_s);
-            self.last_odom_rel_s = 0.0;
+            self.meta.odom_clock_origin_s = Some(odom_stamp_s);
+            self.meta.last_odom_rel_s = 0.0;
         }
         self.last_odom_mono_s = mono_s;
     }
 
     pub(super) fn scan_clock_s(&self, mono_s: f64) -> f64 {
-        if self.odom_clock_origin_s.is_some() {
-            let dt_since = if self.last_odom_mono_s >= 0.0 {
-                (mono_s - self.last_odom_mono_s).clamp(0.0, 0.20)
-            } else {
-                0.0
-            };
-            self.last_odom_rel_s + dt_since
+        if self.meta.odom_clock_origin_s.is_some() {
+            let dt = if self.last_odom_mono_s >= 0.0 { (mono_s - self.last_odom_mono_s).clamp(0.0, 0.20) } else { 0.0 };
+            self.meta.last_odom_rel_s + dt
         } else {
             mono_s
         }
@@ -627,12 +437,7 @@ impl NavdRuntime {
     pub(super) fn check_inspection_task_id(&self, task_id: &str) -> Result<(), String> {
         let active = &self.inspection_exec.status().task_id;
         if !task_id.is_empty() && active.as_slice() != task_id.as_bytes() {
-            return Err(if active.is_empty() {
-                "inspection_not_active"
-            } else {
-                "task_id_mismatch"
-            }
-            .to_owned());
+            return Err(if active.is_empty() { "inspection_not_active" } else { "task_id_mismatch" }.to_owned());
         }
         Ok(())
     }
@@ -641,59 +446,40 @@ impl NavdRuntime {
         &mut self,
         req: &msg::InspectionTaskRequest,
         now_s: f64,
-        ack_pub: &lingtu_zenoh_bus::TypedPublisher<msg::InspectionTaskAck>,
-        goal_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
-        seg_status_pub: &lingtu_zenoh_bus::TypedPublisher<msg::ExplorationSegmentStatus>,
+        pubs: &NavdPubs,
     ) {
         let mono_s = self.start_instant.elapsed().as_secs_f64();
-        if !req.request_id.is_empty() {
-            if let Some((cached_kind, cached_ok, cached_reason)) =
-                self.insp_cmd_cache.get(&req.request_id, mono_s).cloned()
-            {
-                let (accepted, reason) = if cached_kind == req.kind {
-                    (cached_ok, cached_reason)
-                } else {
-                    (false, "request_id_conflict".to_owned())
-                };
-                let _ = ack_pub.publish(&msg::InspectionTaskAck {
-                    header: now_header("map"),
-                    task_id: req.task_id.clone(),
-                    request_id: req.request_id.clone(),
-                    kind: req.kind,
-                    accepted,
-                    reason,
-                });
-                return;
-            }
+        let pub_ack = |accepted: bool, reason: String| {
+            let _ = pubs.insp_ack.publish(&msg::InspectionTaskAck {
+                header: now_header("map"), task_id: req.task_id.clone(),
+                request_id: req.request_id.clone(), kind: req.kind, accepted, reason,
+            });
+        };
+        if let Some((accepted, _, reason, ())) =
+            lookup_cmd_cache(&mut self.insp_cmd_cache, &req.request_id, req.kind, mono_s)
+        {
+            pub_ack(accepted, reason);
+            return;
         }
         let (accepted, reason) = match req.kind {
             enums::InspectionCommandKind::START => {
                 if let Err(reason) = self.check_autonomy_admission(mono_s, false, true) {
                     (false, reason)
                 } else if let Some(store) = self.inspection_store.as_ref() {
-                    if let Some(route) =
-                        store.get(self.map_id.as_bytes(), req.route_id.as_bytes())
-                    {
+                    if let Some(route) = store.get(self.map_id.as_bytes(), req.route_id.as_bytes()) {
                         if req.route_revision != 0 && route.revision != req.route_revision {
                             (false, "route_revision_mismatch".to_owned())
                         } else {
                             match self.inspection_exec.start(
-                                route,
-                                req.task_id.as_bytes().to_vec(),
-                                req.request_id.as_bytes().to_vec(),
-                                self.map_id.as_bytes(),
-                                self.map_content_epoch.max(1),
-                                now_s,
+                                route, req.task_id.as_bytes().to_vec(), req.request_id.as_bytes().to_vec(),
+                                self.map_id.as_bytes(), self.map_content_epoch.max(1), now_s,
                             ) {
                                 Ok(()) => {
                                     self.cancel_active_waypoint_mission("preempted_by_inspection");
-                                    self.inspection_goal_dispatched = false;
+                                    self.meta.inspection_goal_dispatched = false;
                                     (true, "started".to_owned())
                                 }
-                                Err(err) => (
-                                    false,
-                                    String::from_utf8_lossy(&err).into_owned(),
-                                ),
+                                Err(err) => (false, bytes_str(&err)),
                             }
                         }
                     } else {
@@ -703,93 +489,52 @@ impl NavdRuntime {
                     (false, "inspection_store_unconfigured".to_owned())
                 }
             }
-            enums::InspectionCommandKind::PAUSE => {
+            enums::InspectionCommandKind::PAUSE | enums::InspectionCommandKind::CANCEL => {
+                let is_pause = req.kind == enums::InspectionCommandKind::PAUSE;
                 if let Err(rej) = self.check_inspection_task_id(&req.task_id) {
                     (false, rej)
                 } else {
-                    let ok = self.inspection_exec.request_pause(
-                        req.reason.as_bytes(),
-                        req.request_id.as_bytes(),
-                        now_s,
-                    );
-                    if ok {
-                        self.cancel_active_goal("inspection_paused", goal_pub, seg_status_pub);
-                        self.inspection_goal_dispatched = false;
-                        self.inspection_exec.commit_pause(now_s);
-                        (true, "paused".to_owned())
+                    let ok = if is_pause {
+                        self.inspection_exec.request_pause(req.reason.as_bytes(), req.request_id.as_bytes(), now_s)
                     } else {
-                        (false, "inspection_not_running".to_owned())
+                        self.inspection_exec.request_cancel(req.reason.as_bytes(), req.request_id.as_bytes(), now_s)
+                    };
+                    if ok {
+                        self.cancel_active_goal(if is_pause { "inspection_paused" } else { "inspection_cancelled" }, pubs);
+                        self.meta.inspection_goal_dispatched = false;
+                        if is_pause { self.inspection_exec.commit_pause(now_s); } else { self.inspection_exec.commit_cancel(now_s); }
+                        (true, if is_pause { "paused" } else { "cancelled" }.to_owned())
+                    } else {
+                        (false, if is_pause { "inspection_not_running" } else { "inspection_not_active" }.to_owned())
                     }
                 }
             }
             enums::InspectionCommandKind::RESUME => {
-                if let Err(rej) = self.check_inspection_task_id(&req.task_id) {
+                if let Err(rej) = self.check_inspection_task_id(&req.task_id)
+                    .and_then(|()| self.check_autonomy_admission(mono_s, false, true))
+                {
                     (false, rej)
-                } else if let Err(reason) = self.check_autonomy_admission(mono_s, false, true) {
-                    (false, reason)
+                } else if self.inspection_exec.resume(
+                    self.map_id.as_bytes(), self.map_content_epoch.max(1), now_s, req.request_id.as_bytes(),
+                ) {
+                    self.meta.inspection_goal_dispatched = false;
+                    (true, "resumed".to_owned())
                 } else {
-                    let ok = self.inspection_exec.resume(
-                        self.map_id.as_bytes(),
-                        self.map_content_epoch.max(1),
-                        now_s,
-                        req.request_id.as_bytes(),
-                    );
-                    if ok {
-                        self.inspection_goal_dispatched = false;
-                        (true, "resumed".to_owned())
-                    } else {
-                        (false, "inspection_not_paused".to_owned())
-                    }
-                }
-            }
-            enums::InspectionCommandKind::CANCEL => {
-                if let Err(rej) = self.check_inspection_task_id(&req.task_id) {
-                    (false, rej)
-                } else {
-                    let ok = self.inspection_exec.request_cancel(
-                        req.reason.as_bytes(),
-                        req.request_id.as_bytes(),
-                        now_s,
-                    );
-                    if ok {
-                        self.cancel_active_goal("inspection_cancelled", goal_pub, seg_status_pub);
-                        self.inspection_goal_dispatched = false;
-                        self.inspection_exec.commit_cancel(now_s);
-                        (true, "cancelled".to_owned())
-                    } else {
-                        (false, "inspection_not_active".to_owned())
-                    }
+                    (false, "inspection_not_paused".to_owned())
                 }
             }
             _ => (false, "unknown_inspection_command".to_owned()),
         };
 
-        if !req.request_id.is_empty() {
-            self.insp_cmd_cache.insert(
-                req.request_id.clone(),
-                (req.kind, accepted, reason.clone()),
-                mono_s,
-            );
-        }
-        let _ = ack_pub.publish(&msg::InspectionTaskAck {
-            header: now_header("map"),
-            task_id: req.task_id.clone(),
-            request_id: req.request_id.clone(),
-            kind: req.kind,
-            accepted,
-            reason,
-        });
+        self.insp_cmd_cache.insert(req.request_id.clone(), (req.kind, accepted, reason.clone(), ()), mono_s);
+        pub_ack(accepted, reason);
     }
 
     pub(super) fn advance_inspection(&mut self, now_s: f64, mono_s: f64) {
         self.inspection_exec.tick(now_s);
         if self.inspection_exec.route_completion_pending() {
-            let zero = linear_speed(self.last_final_cmd) < 1e-4 && self.last_final_cmd.wz.abs() < 1e-4;
             let (_, reason, zero_confirmed) = self.stop_evidence.evaluate(
-                zero,
-                self.cfg.publish_cmd_vel,
-                mono_s,
-                self.cfg.driver_control_max_age_s,
+                self.is_zero_output(), self.cfg.publish_cmd_vel, mono_s, self.cfg.driver_control_max_age_s,
             );
             if zero_confirmed {
                 self.inspection_exec.commit_route_completion(now_s);
@@ -798,13 +543,11 @@ impl NavdRuntime {
             }
             return;
         }
-        // The sensor clock may be simulation time. Use it for identity and use
-        // the original receive time for the executor's wall-clock age check.
         let Some(pose) = self.pose_tf else { return };
-        if pose.stamp_s <= self.inspection_odom_stamp_s {
+        if pose.stamp_s <= self.meta.inspection_odom_stamp_s {
             return;
         }
-        self.inspection_odom_stamp_s = pose.stamp_s;
+        self.meta.inspection_odom_stamp_s = pose.stamp_s;
         if self.inspection_exec.status().state == InspectionRunState::Settling as i32
             && self.stop_evidence.odom_at_s == self.last_odom_mono_s
         {
@@ -819,87 +562,54 @@ impl NavdRuntime {
         }
     }
 
-    pub(super) fn tick_inspection(
-        &mut self,
-        now_s: f64,
-        goal_pub: &lingtu_zenoh_bus::TypedPublisher<msg::NavigationGoalStatus>,
-        path_pub: &lingtu_zenoh_bus::TypedPublisher<msg::Path>,
-        seg_status_pub: &lingtu_zenoh_bus::TypedPublisher<msg::ExplorationSegmentStatus>,
-        insp_event_pub: &lingtu_zenoh_bus::TypedPublisher<msg::InspectionTaskEvent>,
-        insp_status_pub: &lingtu_zenoh_bus::TypedPublisher<msg::InspectionStatus>,
-        insp_evid_req_pub: &lingtu_zenoh_bus::TypedPublisher<msg::InspectionEvidenceRequest>,
-    ) {
+    pub(super) fn tick_inspection(&mut self, now_s: f64, pubs: &NavdPubs) {
         let active = self.inspection_exec.active();
         if active {
             let mono_s = self.start_instant.elapsed().as_secs_f64();
             self.advance_inspection(now_s, mono_s);
-
             if let Some(act) = self.inspection_exec.pending_action() {
                 let st = self.inspection_exec.status().clone();
                 let req = msg::InspectionEvidenceRequest {
                     header: now_header("map"),
-                    request_id: String::from_utf8_lossy(&act.request_id).into_owned(),
-                    task_id: String::from_utf8_lossy(&act.task_id).into_owned(),
-                    route_id: String::from_utf8_lossy(&act.route_id).into_owned(),
+                    request_id: bytes_str(&act.request_id),
+                    task_id: bytes_str(&act.task_id),
+                    route_id: bytes_str(&act.route_id),
                     route_revision: act.route_revision,
-                    map_id: String::from_utf8_lossy(&st.map_id).into_owned(),
+                    map_id: bytes_str(&st.map_id),
                     map_content_epoch: st.map_content_epoch,
                     point_index: act.point_index as u32,
-                    action: String::from_utf8_lossy(&act.action).into_owned(),
+                    action: bytes_str(&act.action),
                     deadline_s: st.deadline_s,
                 };
-                if insp_evid_req_pub.publish(&req).is_ok() {
+                if pubs.insp_evid_req.publish(&req).is_ok() {
                     self.inspection_exec.on_action_started(&act.request_id, now_s);
                 }
             }
-
-            let (gate_ready, _, _) = self.evaluate_gate(mono_s);
-            if !self.inspection_goal_dispatched
-                && !self.estop
-                && !self.geofence.corrupt_on_load()
-                && self.control_mode == enums::NavigationControlMode::AUTONOMY
-                && gate_ready
+            if !self.meta.inspection_goal_dispatched
                 && self.pose.is_some()
+                && self.check_autonomy_admission(mono_s, true, false).is_ok()
             {
                 if let Some(pt) = self.inspection_exec.pending_goal().cloned() {
                     let st = self.inspection_exec.status().clone();
-                    let task_id = String::from_utf8_lossy(&st.task_id).into_owned();
+                    let task_id = bytes_str(&st.task_id);
                     let req_id = format!("insp-{}-{}", task_id, st.point_index);
                     self.inspection_exec.on_planning_started(now_s);
                     match self.start_goal(
-                        task_id,
-                        req_id,
-                        [pt.x_m, pt.y_m, pt.z_m],
-                        pt.yaw_rad,
-                        pt.has_yaw,
-                        pt.position_tolerance_m,
-                        None,
-                        true,
-                        false,
-                        goal_pub,
-                        path_pub,
-                        seg_status_pub,
+                        task_id, req_id, [pt.x_m, pt.y_m, pt.z_m], pt.yaw_rad, pt.has_yaw,
+                        pt.position_tolerance_m, None, true, false, pubs,
                     ) {
                         Ok(()) => {
-                            self.inspection_goal_dispatched = true;
+                            self.meta.inspection_goal_dispatched = true;
                             self.inspection_exec.on_plan_ready(now_s);
                         }
-                        Err(reason) => {
-                            self.inspection_exec
-                                .on_leg_failed(reason.as_bytes(), now_s);
-                        }
+                        Err(reason) => self.inspection_exec.on_leg_failed(reason.as_bytes(), now_s),
                     }
                 }
             }
         }
 
         let mut events = Vec::new();
-        let startup_replayed = if let Some(ev) = self.pending_startup_inspection_event.take() {
-            events.push((ev, false));
-            true
-        } else {
-            false
-        };
+        let startup_replayed = self.pending_startup_inspection_event.take().map(|ev| events.push((ev, false))).is_some();
         for ev in self.inspection_exec.take_task_events() {
             events.push((ev, true));
         }
@@ -912,55 +622,25 @@ impl NavdRuntime {
                     persist.enqueue_checkpoint(ev.clone());
                 }
             }
-            let _ = insp_event_pub.publish(&msg::InspectionTaskEvent {
-                header: now_header("map"),
-                boot_id: self.boot_id.clone(),
-                event_sequence: ev.sequence,
-                kind: ev.kind,
-                task_id: String::from_utf8_lossy(&ev.status.task_id).into_owned(),
-                request_id: String::from_utf8_lossy(&ev.request_id).into_owned(),
-                state: ev.status.state,
-                map_id: String::from_utf8_lossy(&ev.status.map_id).into_owned(),
-                map_content_epoch: ev.status.map_content_epoch,
-                route_id: String::from_utf8_lossy(&ev.status.route_id).into_owned(),
-                route_revision: ev.status.route_revision,
-                point_index: ev.status.point_index as u32,
-                point_count: ev.status.point_count as u32,
-                loop_index: ev.status.loop_index,
-                retry_count: ev.status.retry_count,
-                action: String::from_utf8_lossy(&ev.status.action).into_owned(),
-                action_request_id: String::from_utf8_lossy(&ev.status.action_request_id)
-                    .into_owned(),
-                evidence_id: String::from_utf8_lossy(&ev.status.evidence_id).into_owned(),
-                reason: String::from_utf8_lossy(&ev.status.reason).into_owned(),
+            let s = insp_status_msg(&ev.status);
+            let _ = pubs.insp_event_pub.publish(&msg::InspectionTaskEvent {
+                header: s.header, boot_id: self.boot_id.clone(), event_sequence: ev.sequence, kind: ev.kind,
+                task_id: s.task_id, request_id: bytes_str(&ev.request_id), state: s.state,
+                map_id: bytes_str(&ev.status.map_id), map_content_epoch: ev.status.map_content_epoch,
+                route_id: s.route_id, route_revision: s.route_revision,
+                point_index: s.point_index, point_count: s.point_count,
+                loop_index: s.loop_index, retry_count: s.retry_count,
+                action: s.action, action_request_id: s.action_request_id,
+                evidence_id: s.evidence_id, reason: s.reason,
             });
         }
-
         if had_new_events {
             if let Some(ref persist) = self.inspection_persist {
                 persist.enqueue_run_status(self.inspection_exec.status().clone());
             }
         }
         if active || had_events || startup_replayed {
-            let st = self.inspection_exec.status();
-            let _ = insp_status_pub.publish(&msg::InspectionStatus {
-                header: now_header("map"),
-                task_id: String::from_utf8_lossy(&st.task_id).into_owned(),
-                route_id: String::from_utf8_lossy(&st.route_id).into_owned(),
-                route_revision: st.route_revision,
-                state: st.state,
-                point_index: st.point_index as u32,
-                point_count: st.point_count as u32,
-                loop_index: st.loop_index,
-                retry_count: st.retry_count,
-                action: String::from_utf8_lossy(&st.action).into_owned(),
-                action_request_id: String::from_utf8_lossy(&st.action_request_id).into_owned(),
-                evidence_id: String::from_utf8_lossy(&st.evidence_id).into_owned(),
-                phase_started_at: st.phase_started_at_s,
-                stable_since: st.stable_since_s,
-                deadline: st.deadline_s,
-                reason: String::from_utf8_lossy(&st.reason).into_owned(),
-            });
+            let _ = pubs.insp_status.publish(&insp_status_msg(self.inspection_exec.status()));
         }
     }
 }

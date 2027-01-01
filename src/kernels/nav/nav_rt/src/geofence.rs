@@ -1,6 +1,6 @@
 //! Polygon geofence (no-go zone) management, persistence, and geometric queries.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -10,9 +10,81 @@ use lingtu_nav_core::scan_grid::LtScanNoGoBox;
 use lingtu_zenoh_bus::generated::{enums, messages as msg};
 use serde::{Deserialize, Serialize};
 
-use crate::client::now_header;
+use lingtu_nav_client::client::now_header;
+
+use crate::navd::{sync_parent_dir, RequestIdCache};
 
 const EPS: f64 = 1e-9;
+
+fn prism_contains_3d(
+    min_xy: [f64; 2],
+    max_xy: [f64; 2],
+    z_bounds: Option<(f64, f64)>,
+    poly: &[[f64; 2]],
+    p: [f64; 3],
+) -> bool {
+    if !p[0].is_finite() || !p[1].is_finite() {
+        return false;
+    }
+    if let Some((zlo, zhi)) = z_bounds {
+        if !p[2].is_finite() || p[2] < zlo - EPS || p[2] > zhi + EPS {
+            return false;
+        }
+    }
+    if p[0] < min_xy[0] - EPS
+        || p[0] > max_xy[0] + EPS
+        || p[1] < min_xy[1] - EPS
+        || p[1] > max_xy[1] + EPS
+    {
+        return false;
+    }
+    poly.len() < 3 || point_in_polygon(p[0], p[1], poly)
+}
+
+fn prism_segment_intersects_3d(
+    min_xy: [f64; 2],
+    max_xy: [f64; 2],
+    z_bounds: Option<(f64, f64)>,
+    poly: &[[f64; 2]],
+    a: [f64; 3],
+    b: [f64; 3],
+) -> bool {
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+    for (axis, bounds) in [Some((min_xy[0], max_xy[0])), Some((min_xy[1], max_xy[1])), z_bounds]
+        .into_iter()
+        .enumerate()
+    {
+        let Some((lo, hi)) = bounds else { continue };
+        if !a[axis].is_finite() || !b[axis].is_finite() {
+            return false;
+        }
+        let (lo, hi, d) = (lo - EPS, hi + EPS, b[axis] - a[axis]);
+        if d.abs() <= EPS {
+            if a[axis] < lo || a[axis] > hi {
+                return false;
+            }
+        } else {
+            let (mut u0, mut u1) = ((lo - a[axis]) / d, (hi - a[axis]) / d);
+            if u0 > u1 {
+                std::mem::swap(&mut u0, &mut u1);
+            }
+            t0 = t0.max(u0);
+            t1 = t1.min(u1);
+            if t0 > t1 {
+                return false;
+            }
+        }
+    }
+    if poly.len() < 3 {
+        return true;
+    }
+    let pa = [a[0] + t0 * (b[0] - a[0]), a[1] + t0 * (b[1] - a[1])];
+    let pb = [a[0] + t1 * (b[0] - a[0]), a[1] + t1 * (b[1] - a[1])];
+    point_in_polygon(pa[0], pa[1], poly)
+        || point_in_polygon(pb[0], pb[1], poly)
+        || segment_intersects_polygon(pa, pb, poly)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GeofenceZone {
@@ -27,50 +99,21 @@ pub struct GeofenceZone {
 
 impl GeofenceZone {
     pub fn contains(&self, x: f64, y: f64) -> bool {
-        if !self.enabled || self.polygon.len() < 3 {
-            return false;
-        }
-        if let Some((lo, hi)) = self.aabb_2d() {
-            if x < lo[0] - EPS || x > hi[0] + EPS || y < lo[1] - EPS || y > hi[1] + EPS {
-                return false;
-            }
-        }
-        point_in_polygon(x, y, &self.polygon)
+        self.enabled && self.polygon.len() >= 3
+            && self.aabb_2d().is_some_and(|(lo, hi)| prism_contains_3d(lo, hi, None, &self.polygon, [x, y, 0.0]))
     }
 
     pub fn contains_3d(&self, x: f64, y: f64, z: f64) -> bool {
-        if !self.z_contains(z) {
-            return false;
-        }
-        self.contains(x, y)
+        self.enabled && self.polygon.len() >= 3
+            && self.aabb_2d().is_some_and(|(lo, hi)| prism_contains_3d(lo, hi, self.z_min.zip(self.z_max), &self.polygon, [x, y, z]))
     }
 
-    fn z_contains(&self, z: f64) -> bool {
-        if let (Some(lo), Some(hi)) = (self.z_min, self.z_max) {
-            if !z.is_finite() || z < lo - EPS || z > hi + EPS {
-                return false;
-            }
-        }
-        true
+    pub fn segment_intersects_3d(&self, a: [f64; 3], b: [f64; 3]) -> bool {
+        self.enabled && self.polygon.len() >= 3
+            && self.aabb_2d().is_some_and(|(lo, hi)| prism_segment_intersects_3d(lo, hi, self.z_min.zip(self.z_max), &self.polygon, a, b))
     }
 
-    fn z_segment_overlaps(&self, za: f64, zb: f64) -> bool {
-        if let (Some(lo), Some(hi)) = (self.z_min, self.z_max) {
-            if !za.is_finite() || !zb.is_finite() {
-                return false;
-            }
-            let seg_lo = za.min(zb);
-            let seg_hi = za.max(zb);
-            if seg_hi < lo - EPS || seg_lo > hi + EPS {
-                return false;
-            }
-        }
-        true
-    }
-
-    pub fn aabb_2d(&self) -> Option<([f64; 2], [f64; 2])> {
-        polygon_aabb_2d(&self.polygon)
-    }
+    pub fn aabb_2d(&self) -> Option<([f64; 2], [f64; 2])> { polygon_aabb_2d(&self.polygon) }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -83,101 +126,34 @@ pub struct MapNoGoZone {
 
 impl MapNoGoZone {
     pub fn contains_3d(&self, x: f64, y: f64, z: f64) -> bool {
-        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-            return false;
-        }
-        if x < self.min[0] - EPS
-            || x > self.max[0] + EPS
-            || y < self.min[1] - EPS
-            || y > self.max[1] + EPS
-            || z < self.min[2] - EPS
-            || z > self.max[2] + EPS
-        {
-            return false;
-        }
-        if self.polygon.len() >= 3 {
-            point_in_polygon(x, y, &self.polygon)
-        } else {
-            true
-        }
+        prism_contains_3d([self.min[0], self.min[1]], [self.max[0], self.max[1]], Some((self.min[2], self.max[2])), &self.polygon, [x, y, z])
     }
 
     pub fn segment_intersects_3d(&self, a: [f64; 3], b: [f64; 3]) -> bool {
-        let mut t0 = 0.0_f64;
-        let mut t1 = 1.0_f64;
-        for axis in 0..3 {
-            let lo = self.min[axis] - EPS;
-            let hi = self.max[axis] + EPS;
-            let d = b[axis] - a[axis];
-            if d.abs() <= EPS {
-                if a[axis] < lo || a[axis] > hi {
-                    return false;
-                }
-            } else {
-                let mut u0 = (lo - a[axis]) / d;
-                let mut u1 = (hi - a[axis]) / d;
-                if u0 > u1 {
-                    std::mem::swap(&mut u0, &mut u1);
-                }
-                t0 = t0.max(u0);
-                t1 = t1.min(u1);
-                if t0 > t1 {
-                    return false;
-                }
-            }
-        }
-        if self.polygon.len() < 3 {
-            return true;
-        }
-        let pa = [a[0] + t0 * (b[0] - a[0]), a[1] + t0 * (b[1] - a[1])];
-        let pb = [a[0] + t1 * (b[0] - a[0]), a[1] + t1 * (b[1] - a[1])];
-        point_in_polygon(pa[0], pa[1], &self.polygon)
-            || point_in_polygon(pb[0], pb[1], &self.polygon)
-            || segment_intersects_polygon(pa, pb, &self.polygon)
+        prism_segment_intersects_3d([self.min[0], self.min[1]], [self.max[0], self.max[1]], Some((self.min[2], self.max[2])), &self.polygon, a, b)
     }
 
     fn as_metric_region(&self) -> LtMlsMetricRegion {
         LtMlsMetricRegion {
-            min: LtMlsPoint {
-                x: self.min[0],
-                y: self.min[1],
-                z: self.min[2],
-            },
-            max: LtMlsPoint {
-                x: self.max[0],
-                y: self.max[1],
-                z: self.max[2],
-            },
+            min: LtMlsPoint { x: self.min[0], y: self.min[1], z: self.min[2] },
+            max: LtMlsPoint { x: self.max[0], y: self.max[1], z: self.max[2] },
         }
     }
 }
 
 fn polygon_aabb_2d(poly: &[[f64; 2]]) -> Option<([f64; 2], [f64; 2])> {
-    if poly.is_empty() {
-        return None;
-    }
-    let mut min_x = f64::INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
+    if poly.is_empty() { return None; }
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
     for &[px, py] in poly {
-        min_x = min_x.min(px);
-        min_y = min_y.min(py);
-        max_x = max_x.max(px);
-        max_y = max_y.max(py);
+        min_x = min_x.min(px); min_y = min_y.min(py);
+        max_x = max_x.max(px); max_y = max_y.max(py);
     }
-    if min_x.is_finite() && max_x.is_finite() && min_y.is_finite() && max_y.is_finite() {
-        Some(([min_x, min_y], [max_x, max_y]))
-    } else {
-        None
-    }
+    (min_x.is_finite() && max_x.is_finite() && min_y.is_finite() && max_y.is_finite())
+        .then_some(([min_x, min_y], [max_x, max_y]))
 }
 
 #[derive(Serialize, Deserialize)]
-struct GeofenceFileDoc {
-    revision: u64,
-    zones: Vec<GeofenceZone>,
-}
+struct GeofenceFileDoc { revision: u64, zones: Vec<GeofenceZone> }
 
 #[derive(Deserialize)]
 struct MapNoGoRegionDoc {
@@ -190,20 +166,10 @@ struct MapNoGoRegionDoc {
 }
 
 #[derive(Deserialize)]
-struct MapNoGoDoc {
-    schema: String,
-    frame_id: String,
-    regions: Vec<MapNoGoRegionDoc>,
-}
+struct MapNoGoDoc { schema: String, frame_id: String, regions: Vec<MapNoGoRegionDoc> }
 
-pub fn load_map_no_go_zones(
-    map_path: &Path,
-    expected_frame: &str,
-) -> Result<Option<Vec<MapNoGoZone>>, String> {
-    let dir = match map_path.parent() {
-        Some(d) if !d.as_os_str().is_empty() => d,
-        _ => Path::new("."),
-    };
+pub fn load_map_no_go_zones(map_path: &Path, expected_frame: &str) -> Result<Option<Vec<MapNoGoZone>>, String> {
+    let dir = map_path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let no_go_path = dir.join("no_go.json");
     match fs::metadata(&no_go_path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -212,17 +178,10 @@ pub fn load_map_no_go_zones(
         Ok(_) => {}
     }
     let text = fs::read_to_string(&no_go_path).map_err(|e| format!("read no_go.json: {e}"))?;
-    let doc: MapNoGoDoc =
-        serde_json::from_str(&text).map_err(|e| format!("parse no_go.json: {e}"))?;
-    let req_frame = if expected_frame.trim().is_empty() {
-        "map"
-    } else {
-        expected_frame.trim()
-    };
+    let doc: MapNoGoDoc = serde_json::from_str(&text).map_err(|e| format!("parse no_go.json: {e}"))?;
+    let req_frame = if expected_frame.trim().is_empty() { "map" } else { expected_frame.trim() };
     if doc.schema != "lingtu.no_go.v1" || doc.frame_id != req_frame {
-        return Err(format!(
-            "no_go.json requires schema lingtu.no_go.v1 in frame {req_frame}"
-        ));
+        return Err(format!("no_go.json requires schema lingtu.no_go.v1 in frame {req_frame}"));
     }
     let mut out = Vec::with_capacity(doc.regions.len());
     for (idx, r) in doc.regions.into_iter().enumerate() {
@@ -231,9 +190,7 @@ pub fn load_map_no_go_zones(
         }
         let polygon = match r.polygon {
             Some(pts) if !pts.is_empty() => {
-                if pts.len() < 3 {
-                    return Err("no_go.json polygon requires at least 3 vertices".to_owned());
-                }
+                if pts.len() < 3 { return Err("no_go.json polygon requires at least 3 vertices".to_owned()); }
                 if pts.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) {
                     return Err("no_go.json polygon vertices must be finite".to_owned());
                 }
@@ -241,17 +198,8 @@ pub fn load_map_no_go_zones(
             }
             _ => Vec::new(),
         };
-        let id = if r.id.trim().is_empty() {
-            format!("no_go_{idx}")
-        } else {
-            r.id.trim().to_owned()
-        };
-        out.push(MapNoGoZone {
-            id,
-            min: r.min,
-            max: r.max,
-            polygon,
-        });
+        let id = if r.id.trim().is_empty() { format!("no_go_{idx}") } else { r.id.trim().to_owned() };
+        out.push(MapNoGoZone { id, min: r.min, max: r.max, polygon });
     }
     Ok(Some(out))
 }
@@ -263,77 +211,38 @@ pub struct GeofenceStore {
     map_no_go_zones: Vec<MapNoGoZone>,
     map_no_go_rev: u64,
     map_no_go_corrupt: bool,
-    map_no_go_error: String,
     persist_path: Option<PathBuf>,
     corrupt_on_load: bool,
-    recent_acks: VecDeque<(String, msg::GeofenceCommandAck)>,
+    recent_acks: RequestIdCache<msg::GeofenceCommandAck>,
 }
 
 impl GeofenceStore {
     pub fn new(persist_path: Option<PathBuf>) -> Self {
         let mut store = Self {
-            zones: BTreeMap::new(),
-            revision: 0,
-            map_no_go: Vec::new(),
-            map_no_go_zones: Vec::new(),
-            map_no_go_rev: 0,
-            map_no_go_corrupt: false,
-            map_no_go_error: String::new(),
-            persist_path,
-            corrupt_on_load: false,
-            recent_acks: VecDeque::new(),
+            zones: BTreeMap::new(), revision: 0, map_no_go: Vec::new(), map_no_go_zones: Vec::new(),
+            map_no_go_rev: 0, map_no_go_corrupt: false, persist_path, corrupt_on_load: false,
+            recent_acks: RequestIdCache::new(32, 1.0),
         };
         store.load_if_exists();
         store
     }
 
-    pub fn corrupt_on_load(&self) -> bool {
-        self.corrupt_on_load
-    }
+    pub fn corrupt_on_load(&self) -> bool { self.corrupt_on_load }
+    pub fn map_no_go_corrupt(&self) -> bool { self.map_no_go_corrupt }
+    pub fn revision(&self) -> u64 { self.revision }
+    pub fn no_go_revision(&self) -> u64 { self.revision.wrapping_add(self.map_no_go_rev) }
 
-    pub fn map_no_go_corrupt(&self) -> bool {
-        self.map_no_go_corrupt
-    }
-
-    pub fn map_no_go_error(&self) -> &str {
-        &self.map_no_go_error
-    }
-
-    pub fn set_map_no_go_corrupt(&mut self, err: String) {
+    pub fn set_map_no_go_corrupt(&mut self) {
         if !self.map_no_go_zones.is_empty() {
             self.map_no_go.clear();
             self.map_no_go_zones.clear();
             self.map_no_go_rev = self.map_no_go_rev.wrapping_add(1);
         }
         self.map_no_go_corrupt = true;
-        self.map_no_go_error = err;
-    }
-
-    pub fn revision(&self) -> u64 {
-        self.revision
-    }
-
-    pub fn no_go_revision(&self) -> u64 {
-        self.revision.wrapping_add(self.map_no_go_rev)
-    }
-
-    pub fn set_map_no_go(&mut self, regions: Vec<LtMlsMetricRegion>) {
-        let zones = regions
-            .into_iter()
-            .enumerate()
-            .map(|(idx, r)| MapNoGoZone {
-                id: format!("no_go_{idx}"),
-                min: [r.min.x, r.min.y, r.min.z],
-                max: [r.max.x, r.max.y, r.max.z],
-                polygon: Vec::new(),
-            })
-            .collect();
-        self.set_map_no_go_zones(zones);
     }
 
     pub fn set_map_no_go_zones(&mut self, zones: Vec<MapNoGoZone>) {
         self.map_no_go_corrupt = false;
-        self.map_no_go_error.clear();
         if self.map_no_go_zones != zones {
             self.map_no_go = zones.iter().map(MapNoGoZone::as_metric_region).collect();
             self.map_no_go_zones = zones;
@@ -342,152 +251,70 @@ impl GeofenceStore {
     }
 
     pub fn has_enabled_zones(&self) -> bool {
-        self.zones.values().any(|z| z.enabled && z.polygon.len() >= 3)
-            || !self.map_no_go_zones.is_empty()
+        self.zones.values().any(|z| z.enabled && z.polygon.len() >= 3) || !self.map_no_go_zones.is_empty()
     }
 
     pub fn summaries(&self) -> Vec<msg::GeofenceZoneSummary> {
-        self.zones
-            .values()
-            .map(|z| msg::GeofenceZoneSummary {
-                name: z.name.clone(),
-                enabled: z.enabled,
-                vertex_count: z.polygon.len() as u32,
-            })
-            .collect()
+        self.zones.values().map(|z| msg::GeofenceZoneSummary {
+            name: z.name.clone(), enabled: z.enabled, vertex_count: z.polygon.len() as u32,
+        }).collect()
     }
 
     pub fn violated_zone(&self, x: f64, y: f64) -> Option<&str> {
-        for z in self.zones.values() {
-            if z.contains(x, y) {
-                return Some(z.name.as_str());
-            }
-        }
-        None
+        self.zones.values().find(|z| z.contains(x, y)).map(|z| z.name.as_str())
     }
 
     pub fn violated_zone_3d(&self, x: f64, y: f64, z: f64) -> Option<&str> {
-        for zone in self.zones.values() {
-            if zone.contains_3d(x, y, z) {
-                return Some(zone.name.as_str());
-            }
-        }
-        for zone in &self.map_no_go_zones {
-            if zone.contains_3d(x, y, z) {
-                return Some(zone.id.as_str());
-            }
-        }
-        None
-    }
-
-    pub fn segment_violates(&self, a: [f64; 2], b: [f64; 2]) -> Option<&str> {
-        for z in self.zones.values() {
-            if !z.enabled || z.polygon.len() < 3 {
-                continue;
-            }
-            if let Some((lo, hi)) = z.aabb_2d() {
-                if a[0].max(b[0]) < lo[0] - EPS
-                    || a[0].min(b[0]) > hi[0] + EPS
-                    || a[1].max(b[1]) < lo[1] - EPS
-                    || a[1].min(b[1]) > hi[1] + EPS
-                {
-                    continue;
-                }
-            }
-            if z.contains(a[0], a[1])
-                || z.contains(b[0], b[1])
-                || segment_intersects_polygon(a, b, &z.polygon)
-            {
-                return Some(z.name.as_str());
-            }
-        }
-        None
+        self.zones.values().find(|zone| zone.contains_3d(x, y, z)).map(|zone| zone.name.as_str())
+            .or_else(|| self.map_no_go_zones.iter().find(|zone| zone.contains_3d(x, y, z)).map(|zone| zone.id.as_str()))
     }
 
     pub fn segment_violates_3d(&self, a: [f64; 3], b: [f64; 3]) -> Option<&str> {
-        for z in self.zones.values() {
-            if !z.enabled || z.polygon.len() < 3 || !z.z_segment_overlaps(a[2], b[2]) {
-                continue;
-            }
-            if let Some((lo, hi)) = z.aabb_2d() {
-                if a[0].max(b[0]) < lo[0] - EPS
-                    || a[0].min(b[0]) > hi[0] + EPS
-                    || a[1].max(b[1]) < lo[1] - EPS
-                    || a[1].min(b[1]) > hi[1] + EPS
-                {
-                    continue;
-                }
-            }
-            if z.contains(a[0], a[1])
-                || z.contains(b[0], b[1])
-                || segment_intersects_polygon([a[0], a[1]], [b[0], b[1]], &z.polygon)
-            {
-                return Some(z.name.as_str());
-            }
-        }
-        for z in &self.map_no_go_zones {
-            if z.segment_intersects_3d(a, b) {
-                return Some(z.id.as_str());
-            }
-        }
-        None
+        self.zones.values().find(|z| z.segment_intersects_3d(a, b)).map(|z| z.name.as_str())
+            .or_else(|| self.map_no_go_zones.iter().find(|z| z.segment_intersects_3d(a, b)).map(|z| z.id.as_str()))
+    }
+
+    fn enabled_zone_aabbs(&self) -> impl Iterator<Item = ([f64; 3], [f64; 3])> + '_ {
+        self.zones.values().filter(|z| z.enabled && z.polygon.len() >= 3).filter_map(|z| {
+            let (lo, hi) = z.aabb_2d()?;
+            Some(([lo[0], lo[1], z.z_min.unwrap_or(-1e3)], [hi[0], hi[1], z.z_max.unwrap_or(1e3)]))
+        })
     }
 
     pub fn scan_no_go_boxes(&self) -> Vec<LtScanNoGoBox> {
-        let mut boxes: Vec<LtScanNoGoBox> = self
-            .zones
-            .values()
-            .filter(|z| z.enabled && z.polygon.len() >= 3)
-            .filter_map(|z| {
-                let (lo, hi) = z.aabb_2d()?;
-                Some(LtScanNoGoBox {
-                    min: [lo[0], lo[1], z.z_min.unwrap_or(-1e3)],
-                    max: [hi[0], hi[1], z.z_max.unwrap_or(1e3)],
-                })
-            })
-            .collect();
-        boxes.extend(self.map_no_go.iter().map(|r| LtScanNoGoBox {
-            min: [r.min.x, r.min.y, r.min.z],
-            max: [r.max.x, r.max.y, r.max.z],
-        }));
-        boxes
+        self.enabled_zone_aabbs()
+            .map(|(min, max)| LtScanNoGoBox { min, max })
+            .chain(self.map_no_go.iter().map(|r| LtScanNoGoBox {
+                min: [r.min.x, r.min.y, r.min.z], max: [r.max.x, r.max.y, r.max.z],
+            }))
+            .collect()
     }
 
     pub fn mls_no_go_regions(&self) -> Vec<LtMlsMetricRegion> {
-        let mut regions: Vec<LtMlsMetricRegion> = self
-            .zones
-            .values()
-            .filter(|z| z.enabled && z.polygon.len() >= 3)
-            .filter_map(|z| {
-                let (lo, hi) = z.aabb_2d()?;
-                Some(LtMlsMetricRegion {
-                    min: LtMlsPoint {
-                        x: lo[0],
-                        y: lo[1],
-                        z: z.z_min.unwrap_or(-1e3),
-                    },
-                    max: LtMlsPoint {
-                        x: hi[0],
-                        y: hi[1],
-                        z: z.z_max.unwrap_or(1e3),
-                    },
-                })
+        self.enabled_zone_aabbs()
+            .map(|(min, max)| LtMlsMetricRegion {
+                min: LtMlsPoint { x: min[0], y: min[1], z: min[2] },
+                max: LtMlsPoint { x: max[0], y: max[1], z: max[2] },
             })
-            .collect();
-        regions.extend_from_slice(&self.map_no_go);
-        regions
+            .chain(self.map_no_go.iter().copied())
+            .collect()
+    }
+
+    fn commit_persist(&mut self, ok_label: &str, rollback: impl FnOnce(&mut Self)) -> (bool, String) {
+        self.revision += 1;
+        if let Err(err) = self.save() {
+            self.revision -= 1;
+            rollback(self);
+            (false, format!("geofence_persist_failed:{err}"))
+        } else {
+            self.corrupt_on_load = false;
+            (true, ok_label.to_owned())
+        }
     }
 
     pub fn handle_command(&mut self, req: &msg::GeofenceCommandRequest) -> msg::GeofenceCommandAck {
-        if !req.request_id.is_empty() {
-            if let Some((_, cached)) = self
-                .recent_acks
-                .iter()
-                .rev()
-                .find(|(id, _)| id == &req.request_id)
-            {
-                return cached.clone();
-            }
+        if let Some(cached) = self.recent_acks.get(&req.request_id, 0.0) {
+            return cached.clone();
         }
         let name = req.name.trim();
         let (accepted, reason) = match req.action {
@@ -496,168 +323,70 @@ impl GeofenceStore {
                     (false, "empty_zone_name".to_owned())
                 } else if req.polygon.len() < 3 {
                     (false, "polygon_requires_at_least_3_vertices".to_owned())
-                } else if req
-                    .polygon
-                    .iter()
-                    .any(|p| !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite())
-                {
+                } else if req.polygon.iter().any(|p| !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite())) {
                     (false, "non_finite_polygon_vertex".to_owned())
                 } else {
-                    let polygon: Vec<[f64; 2]> =
-                        req.polygon.iter().map(|p| [p.x, p.y]).collect();
-                    let mut p_z_min = f64::INFINITY;
-                    let mut p_z_max = f64::NEG_INFINITY;
-                    let mut has_nonzero_z = false;
+                    let polygon: Vec<[f64; 2]> = req.polygon.iter().map(|p| [p.x, p.y]).collect();
+                    let (mut p_z_min, mut p_z_max, mut has_nz) = (f64::INFINITY, f64::NEG_INFINITY, false);
                     for p in &req.polygon {
                         p_z_min = p_z_min.min(p.z);
                         p_z_max = p_z_max.max(p.z);
-                        if p.z.abs() > EPS {
-                            has_nonzero_z = true;
-                        }
+                        has_nz |= p.z.abs() > EPS;
                     }
-                    let (z_min, z_max) = if has_nonzero_z && p_z_min.is_finite() && p_z_max.is_finite() {
-                        if p_z_max - p_z_min > EPS {
-                            (Some(p_z_min), Some(p_z_max))
-                        } else {
-                            (Some(p_z_min - 0.5), Some(p_z_max + 2.0))
-                        }
+                    let (z_min, z_max) = if has_nz && p_z_min.is_finite() && p_z_max.is_finite() {
+                        if p_z_max - p_z_min > EPS { (Some(p_z_min), Some(p_z_max)) } else { (Some(p_z_min - 0.5), Some(p_z_max + 2.0)) }
                     } else {
                         (None, None)
                     };
-                    let prev_zone = self.zones.insert(
-                        name.to_owned(),
-                        GeofenceZone {
-                            name: name.to_owned(),
-                            enabled: true,
-                            polygon,
-                            z_min,
-                            z_max,
-                        },
-                    );
-                    self.revision += 1;
-                    if let Err(err) = self.save() {
-                        self.revision -= 1;
-                        if let Some(old) = prev_zone {
-                            self.zones.insert(name.to_owned(), old);
-                        } else {
-                            self.zones.remove(name);
-                        }
-                        (false, format!("geofence_persist_failed:{err}"))
-                    } else {
-                        self.corrupt_on_load = false;
-                        (true, "added".to_owned())
-                    }
+                    let prev_zone = self.zones.insert(name.to_owned(), GeofenceZone {
+                        name: name.to_owned(), enabled: true, polygon, z_min, z_max,
+                    });
+                    self.commit_persist("added", |s| {
+                        if let Some(old) = prev_zone { s.zones.insert(name.to_owned(), old); } else { s.zones.remove(name); }
+                    })
                 }
             }
             enums::GeofenceAction::REMOVE => {
-                if name.is_empty() {
-                    (false, "empty_zone_name".to_owned())
-                } else if let Some(removed) = self.zones.remove(name) {
-                    self.revision += 1;
-                    if let Err(err) = self.save() {
-                        self.revision -= 1;
-                        self.zones.insert(name.to_owned(), removed);
-                        (false, format!("geofence_persist_failed:{err}"))
-                    } else {
-                        self.corrupt_on_load = false;
-                        (true, "removed".to_owned())
-                    }
-                } else {
-                    (false, "zone_not_found".to_owned())
-                }
+                if name.is_empty() { (false, "empty_zone_name".to_owned()) }
+                else if let Some(removed) = self.zones.remove(name) {
+                    self.commit_persist("removed", |s| { s.zones.insert(name.to_owned(), removed); })
+                } else { (false, "zone_not_found".to_owned()) }
             }
             enums::GeofenceAction::CLEAR => {
                 if !self.zones.is_empty() || self.corrupt_on_load {
                     let prev = std::mem::take(&mut self.zones);
-                    self.revision += 1;
-                    if let Err(err) = self.save() {
-                        self.revision -= 1;
-                        self.zones = prev;
-                        (false, format!("geofence_persist_failed:{err}"))
-                    } else {
-                        self.corrupt_on_load = false;
-                        (true, "cleared".to_owned())
-                    }
-                } else {
-                    (true, "cleared".to_owned())
-                }
+                    self.commit_persist("cleared", |s| s.zones = prev)
+                } else { (true, "cleared".to_owned()) }
             }
-            enums::GeofenceAction::ENABLE => {
+            enums::GeofenceAction::ENABLE | enums::GeofenceAction::DISABLE => {
+                let enable = req.action == enums::GeofenceAction::ENABLE;
                 if let Some(z) = self.zones.get_mut(name) {
                     let prev = z.enabled;
-                    z.enabled = true;
-                    self.revision += 1;
-                    if let Err(err) = self.save() {
-                        self.revision -= 1;
-                        if let Some(z2) = self.zones.get_mut(name) {
-                            z2.enabled = prev;
-                        }
-                        (false, format!("geofence_persist_failed:{err}"))
-                    } else {
-                        self.corrupt_on_load = false;
-                        (true, "enabled".to_owned())
-                    }
-                } else {
-                    (false, "zone_not_found".to_owned())
-                }
-            }
-            enums::GeofenceAction::DISABLE => {
-                if let Some(z) = self.zones.get_mut(name) {
-                    let prev = z.enabled;
-                    z.enabled = false;
-                    self.revision += 1;
-                    if let Err(err) = self.save() {
-                        self.revision -= 1;
-                        if let Some(z2) = self.zones.get_mut(name) {
-                            z2.enabled = prev;
-                        }
-                        (false, format!("geofence_persist_failed:{err}"))
-                    } else {
-                        self.corrupt_on_load = false;
-                        (true, "disabled".to_owned())
-                    }
-                } else {
-                    (false, "zone_not_found".to_owned())
-                }
+                    z.enabled = enable;
+                    self.commit_persist(if enable { "enabled" } else { "disabled" }, |s| {
+                        if let Some(z2) = s.zones.get_mut(name) { z2.enabled = prev; }
+                    })
+                } else { (false, "zone_not_found".to_owned()) }
             }
             enums::GeofenceAction::LIST => (true, "ok".to_owned()),
             _ => (false, "unknown_geofence_action".to_owned()),
         };
 
         let ack = msg::GeofenceCommandAck {
-            header: now_header("map"),
-            request_id: req.request_id.clone(),
-            action: req.action,
-            accepted,
-            reason,
-            revision: self.revision,
-            zones: self.summaries(),
+            header: now_header("map"), request_id: req.request_id.clone(), action: req.action,
+            accepted, reason, revision: self.revision, zones: self.summaries(),
         };
-        if !req.request_id.is_empty() {
-            self.recent_acks
-                .push_back((req.request_id.clone(), ack.clone()));
-            if self.recent_acks.len() > 32 {
-                self.recent_acks.pop_front();
-            }
-        }
+        self.recent_acks.insert(req.request_id.clone(), ack.clone(), 0.0);
         ack
     }
 
     fn load_if_exists(&mut self) {
-        let Some(path) = self.persist_path.as_ref() else {
-            return;
-        };
-        if !path.exists() {
-            return;
-        }
+        let Some(path) = self.persist_path.as_ref().filter(|p| p.exists()) else { return };
         let raw = match fs::read_to_string(path) {
             Ok(s) => s,
             Err(err) => {
                 self.corrupt_on_load = true;
-                eprintln!(
-                    "geofence: failed to read persisted file {}: {err}",
-                    path.display()
-                );
+                eprintln!("geofence: failed to read persisted file {}: {err}", path.display());
                 return;
             }
         };
@@ -671,76 +400,39 @@ impl GeofenceStore {
                 }
             }
             Err(err) => {
-                // Corrupt or power-loss truncated geofence file must fail closed, not fail open.
                 self.corrupt_on_load = true;
-                eprintln!(
-                    "geofence: corrupt persisted file {} ({err}); failing closed until cleared/rewritten",
-                    path.display()
-                );
+                eprintln!("geofence: corrupt persisted file {} ({err}); failing closed until cleared/rewritten", path.display());
             }
         }
     }
 
     fn save(&self) -> Result<(), String> {
-        let Some(path) = self.persist_path.as_ref() else {
-            return Ok(());
-        };
-        write_geofence_file(path, self.revision, &self.zones)
-    }
-}
-
-fn sync_parent_dir(path: &Path) {
-    #[cfg(unix)]
-    if let Some(parent) = path.parent() {
-        if let Ok(dir) = File::open(parent) {
-            let _ = dir.sync_all();
+        let Some(path) = self.persist_path.as_ref() else { return Ok(()) };
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("create_dir_all: {e}"))?;
         }
+        let doc = GeofenceFileDoc { revision: self.revision, zones: self.zones.values().cloned().collect() };
+        let text = serde_json::to_string_pretty(&doc).map_err(|e| format!("serialize: {e}"))?;
+        let tmp = path.with_extension("json.tmp");
+        {
+            let mut f = File::create(&tmp).map_err(|e| format!("create tmp: {e}"))?;
+            f.write_all(text.as_bytes()).map_err(|e| format!("write tmp: {e}"))?;
+            f.sync_data().map_err(|e| format!("sync tmp: {e}"))?;
+        }
+        fs::rename(&tmp, path).map_err(|e| format!("rename: {e}"))?;
+        sync_parent_dir(path);
+        Ok(())
     }
-    #[cfg(not(unix))]
-    let _ = path;
-}
-
-fn write_geofence_file(
-    path: &Path,
-    revision: u64,
-    zones: &BTreeMap<String, GeofenceZone>,
-) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create_dir_all: {e}"))?;
-    }
-    let doc = GeofenceFileDoc {
-        revision,
-        zones: zones.values().cloned().collect(),
-    };
-    let text = serde_json::to_string_pretty(&doc).map_err(|e| format!("serialize: {e}"))?;
-    let tmp = path.with_extension("json.tmp");
-    {
-        let mut f = File::create(&tmp).map_err(|e| format!("create tmp: {e}"))?;
-        f.write_all(text.as_bytes())
-            .map_err(|e| format!("write tmp: {e}"))?;
-        f.sync_data().map_err(|e| format!("sync tmp: {e}"))?;
-    }
-    fs::rename(&tmp, path).map_err(|e| format!("rename: {e}"))?;
-    sync_parent_dir(path);
-    Ok(())
 }
 
 pub fn point_in_polygon(x: f64, y: f64, poly: &[[f64; 2]]) -> bool {
     let n = poly.len();
-    if n < 3 {
-        return false;
-    }
-    let mut inside = false;
-    let mut j = n - 1;
+    if n < 3 { return false; }
+    let (mut inside, mut j) = (false, n - 1);
     for i in 0..n {
-        let [xi, yi] = poly[i];
-        let [xj, yj] = poly[j];
-        if point_on_segment([x, y], [xi, yi], [xj, yj]) {
-            return true;
-        }
-        let intersects = ((yi > y) != (yj > y))
-            && (x < (xj - xi) * (y - yi) / (yj - yi) + xi);
-        if intersects {
+        let ([xi, yi], [xj, yj]) = (poly[i], poly[j]);
+        if point_on_segment([x, y], [xi, yi], [xj, yj]) { return true; }
+        if ((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi) {
             inside = !inside;
         }
         j = i;
@@ -749,15 +441,9 @@ pub fn point_in_polygon(x: f64, y: f64, poly: &[[f64; 2]]) -> bool {
 }
 
 fn point_on_segment(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> bool {
-    let cross = (p[0] - a[0]) * (b[1] - a[1]) - (p[1] - a[1]) * (b[0] - a[0]);
-    if cross.abs() > EPS {
-        return false;
-    }
-    let min_x = a[0].min(b[0]) - EPS;
-    let max_x = a[0].max(b[0]) + EPS;
-    let min_y = a[1].min(b[1]) - EPS;
-    let max_y = a[1].max(b[1]) + EPS;
-    p[0] >= min_x && p[0] <= max_x && p[1] >= min_y && p[1] <= max_y
+    ((p[0] - a[0]) * (b[1] - a[1]) - (p[1] - a[1]) * (b[0] - a[0])).abs() <= EPS
+        && p[0] >= a[0].min(b[0]) - EPS && p[0] <= a[0].max(b[0]) + EPS
+        && p[1] >= a[1].min(b[1]) - EPS && p[1] <= a[1].max(b[1]) + EPS
 }
 
 fn orient(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
@@ -765,30 +451,14 @@ fn orient(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
 }
 
 fn segments_intersect(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
-    let o1 = orient(a, b, c);
-    let o2 = orient(a, b, d);
-    let o3 = orient(c, d, a);
-    let o4 = orient(c, d, b);
-    if (o1 > EPS && o2 < -EPS || o1 < -EPS && o2 > EPS)
-        && (o3 > EPS && o4 < -EPS || o3 < -EPS && o4 > EPS)
-    {
-        return true;
-    }
-    point_on_segment(c, a, b)
-        || point_on_segment(d, a, b)
-        || point_on_segment(a, c, d)
-        || point_on_segment(b, c, d)
+    let (o1, o2, o3, o4) = (orient(a, b, c), orient(a, b, d), orient(c, d, a), orient(c, d, b));
+    ((o1 > EPS && o2 < -EPS || o1 < -EPS && o2 > EPS) && (o3 > EPS && o4 < -EPS || o3 < -EPS && o4 > EPS))
+        || point_on_segment(c, a, b) || point_on_segment(d, a, b)
+        || point_on_segment(a, c, d) || point_on_segment(b, c, d)
 }
 
 fn segment_intersects_polygon(a: [f64; 2], b: [f64; 2], poly: &[[f64; 2]]) -> bool {
-    let n = poly.len();
-    for i in 0..n {
-        let j = (i + 1) % n;
-        if segments_intersect(a, b, poly[i], poly[j]) {
-            return true;
-        }
-    }
-    false
+    (0..poly.len()).any(|i| segments_intersect(a, b, poly[i], poly[(i + 1) % poly.len()]))
 }
 
 #[cfg(test)]
@@ -815,7 +485,7 @@ mod tests {
         assert_eq!(add.revision, 1);
         assert_eq!(store.violated_zone(2.0, 2.0), Some("keepout"));
         assert_eq!(store.violated_zone(0.0, 0.0), None);
-        assert_eq!(store.segment_violates([0.0, 2.0], [4.0, 2.0]), Some("keepout"));
+        assert_eq!(store.segment_violates_3d([0.0, 2.0, 0.0], [4.0, 2.0, 0.0]), Some("keepout"));
 
         let dis = store.handle_command(&msg::GeofenceCommandRequest {
             request_id: "r2".into(),
@@ -958,7 +628,7 @@ mod tests {
         assert!(load_map_no_go_zones(&map_pcd, "odom").unwrap().is_some());
 
         let mut store = GeofenceStore::new(None);
-        store.set_map_no_go_corrupt("bad".to_owned());
+        store.set_map_no_go_corrupt();
         assert!(store.map_no_go_corrupt());
         store.set_map_no_go_zones(Vec::new());
         assert!(!store.map_no_go_corrupt());

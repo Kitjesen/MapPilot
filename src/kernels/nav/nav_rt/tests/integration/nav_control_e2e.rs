@@ -11,7 +11,7 @@ use lingtu_zenoh_bus::BusSession;
 use serde_json::Value;
 
 fn run_navctl(args: &[&str]) -> (i32, Value, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_lingtu_nav_control"))
+    let out = Command::new(crate::nav_control_bin())
         .args(args)
         .output()
         .expect("spawn lingtu_nav_control");
@@ -180,7 +180,7 @@ fn pure_rust_motion_mock_dds_cmd_vel_to_odometry_e2e() {
     let status_file = tmp.join("mock.status.json");
     let stop_file = tmp.join("mock.stop");
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_lingtu_motion_mock_dds"))
+    let mut child = Command::new(crate::motion_mock_bin())
         .args([
             "--domain-id",
             "208",
@@ -346,7 +346,7 @@ fn op_motion_ready_file_after_claim() {
     thread::sleep(Duration::from_millis(200));
 
     // 1. Spawn operator-motion with --ready-file; marker must appear only AFTER CLAIM ACK.
-    let child = Command::new(env!("CARGO_BIN_EXE_lingtu_nav_control"))
+    let child = Command::new(crate::nav_control_bin())
         .args([
             "operator-motion",
             "0.2",
@@ -395,7 +395,7 @@ fn op_motion_ready_file_after_claim() {
 
     // 2. Rejected CLAIM must exit non-zero and never write ready-file.
     reject_claim.store(true, Ordering::SeqCst);
-    let out_rej = Command::new(env!("CARGO_BIN_EXE_lingtu_nav_control"))
+    let out_rej = Command::new(crate::nav_control_bin())
         .args([
             "operator-motion",
             "0.2",

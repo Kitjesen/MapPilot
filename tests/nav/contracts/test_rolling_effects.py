@@ -3,9 +3,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 NAV_RT = ROOT / "src" / "kernels" / "nav" / "nav_rt"
 NAVD_LIB = NAV_RT / "src" / "navd.rs"
+NAVD_EXEC_GRID = NAV_RT / "src" / "navd" / "execution_grid.rs"
 NAVD_BIN = NAV_RT / "src" / "bin" / "navd.rs"
 NAVD_GOAL_FLOW = NAV_RT / "src" / "bin" / "navd" / "goal_flow.rs"
 NAVD_LIFECYCLE = NAV_RT / "src" / "bin" / "navd" / "lifecycle.rs"
+NAVD_LOOP_RUN = NAV_RT / "src" / "bin" / "navd" / "loop_run.rs"
 NAVD_CARGO = NAV_RT / "Cargo.toml"
 NAVD_E2E = NAV_RT / "tests" / "integration" / "navd_e2e.rs"
 BUILD_SCRIPT = ROOT / "scripts" / "build" / "build_nav_endpoint.sh"
@@ -17,10 +19,8 @@ def _read(path: Path) -> str:
 
 
 def _planner_section() -> str:
-    source = _read(NAVD_LIB)
-    return source.split("pub fn plan_execution_segment(", 1)[1].split(
-        "// Pure-Pursuit + Heading-Align Path Tracker", 1
-    )[0]
+    source = _read(NAVD_EXEC_GRID)
+    return source.split("pub fn plan_execution_segment(", 1)[1]
 
 
 def test_declares_transport_free_rolling_segment_planner_files() -> None:
@@ -44,7 +44,7 @@ def test_cargo_manifest_wires_navd_and_rolling_segment_library() -> None:
 
 
 def test_native_endpoint_handles_rolling_segments_through_dedicated_methods() -> None:
-    source = _read(NAVD_BIN) + "\n" + _read(NAVD_GOAL_FLOW) + "\n" + _read(NAVD_LIFECYCLE)
+    source = "\n".join(_read(p) for p in (NAVD_BIN, NAVD_GOAL_FLOW, NAVD_LIFECYCLE, NAVD_LOOP_RUN))
     assert "fn handle_segment_request(" in source
     assert "fn cancel_active_goal(" in source
     assert "fn emit_goal_terminal(" in source

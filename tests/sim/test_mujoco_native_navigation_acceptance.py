@@ -3068,7 +3068,7 @@ def test_mujoco_sensor_record_clock_contract_separates_navigation_fixture_from_r
         ROOT / "src" / "kernels" / "nav" / "nav_rt" / "src" / "bin" / "navd.rs"
     )
     traversability = (
-        ROOT / "src" / "kernels" / "nav" / "nav_rt" / "src" / "bin" / "lingtu_traversability_dds.rs"
+        ROOT / "src" / "kernels" / "nav" / "traversability_rt" / "src" / "daemon.rs"
     ).read_text(encoding="utf-8")
 
     assert "--restamp-stdin-records" in cli
@@ -3105,7 +3105,8 @@ def test_mujoco_sensor_record_clock_contract_separates_navigation_fixture_from_r
     assert "let now_inst = Instant::now();" in traversability
     assert "last_pub_inst = Some(now_inst);" in traversability
     assert "map_body_buf.sample(c_stamp, cfg.cloud_pose_max_gap_s)" in traversability
-    assert "map_odom_buf\n                        .sample(c_stamp, cfg.tf_max_age_s.min(cfg.cloud_pose_max_gap_s))" in traversability
+    assert "map_odom_buf.sample($stamp, $gap)" in traversability
+    assert "sample_map_odom!(c_stamp, cfg.tf_max_age_s.min(cfg.cloud_pose_max_gap_s))" in traversability
 
 
 def test_motion_log_contract_captures_native_navigation_and_visual_state(tmp_path):
@@ -6399,7 +6400,7 @@ def test_native_control_waits_for_business_ack_and_local_path_is_telemetry_only(
     ).read_text(encoding="utf-8")
 
     from_start = client.index("pub fn from_session(")
-    from_end = client.index("fn explore_rpc(", from_start)
+    from_end = client.index("pub fn send_nav_command(", from_start)
     from_body = client[from_start:from_end]
     assert "topics::NAV_COMMAND_REQUEST" in from_body
     assert "topics::NAV_COMMAND_ACK" in from_body
@@ -6408,7 +6409,7 @@ def test_native_control_waits_for_business_ack_and_local_path_is_telemetry_only(
     call_start = client.index("pub fn call(")
     call_end = client.index("impl<Req: CdrEncode, Ack> Drop for PersistentRpc", call_start)
     call_body = client[call_start:call_end]
-    register_index = call_body.index("map.insert(request_id.to_owned(), tx)")
+    register_index = call_body.index(".insert(request_id.to_owned(), tx)")
     publish_index = call_body.index("self.pub_.publish(req)?", register_index)
     ack_index = call_body.index("rx.recv_timeout(", publish_index)
     assert register_index < publish_index < ack_index
@@ -6417,7 +6418,8 @@ def test_native_control_waits_for_business_ack_and_local_path_is_telemetry_only(
     send_end = client.index("pub fn send_goal(", send_start)
     send_body = client[send_start:send_end]
     assert "self.nav_rpc" in send_body
-    assert ".call(" in send_body
+    assert "call_cmd(&self.nav_rpc," in send_body
+    assert "rpc.call(" in client
 
     assert "local_path_pub.publish(&build_path_msg(" in navd_bin
     assert "drainLocalPath" not in navd_bin

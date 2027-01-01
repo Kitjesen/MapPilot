@@ -2,33 +2,13 @@
 name = "lingtu_nav_rt"
 version.workspace = true
 edition.workspace = true
-description = "Pure-Rust Zenoh navigation runtime daemons (navd, explore, traversability) and control CLIs"
+description = "Pure-Rust Zenoh navd navigation runtime daemon and safety arbitration core"
 license = "Apache-2.0"
 
 [lib]
 name = "lingtu_nav_rt"
 path = "src/lib.rs"
 crate-type = ["rlib"]
-
-[[bin]]
-name = "lingtu_nav_control"
-path = "src/bin/lingtu_nav_control.rs"
-
-[[bin]]
-name = "lingtu_operator_keyboard"
-path = "src/bin/lingtu_operator_keyboard.rs"
-
-[[bin]]
-name = "lingtu_motion_mock_dds"
-path = "src/bin/lingtu_motion_mock_dds.rs"
-
-[[bin]]
-name = "lingtu_explore_dds"
-path = "src/bin/lingtu_explore_dds.rs"
-
-[[bin]]
-name = "lingtu_traversability_dds"
-path = "src/bin/lingtu_traversability_dds.rs"
 
 [[bin]]
 name = "navd"
@@ -41,6 +21,8 @@ lingtu_map_core_rs = { path = "../../maps/map_core" }
 lingtu_mls_core = { path = "../mls_core" }
 lingtu_nav_client = { path = "../nav_client" }
 lingtu_nav_core = { path = "../nav_core" }
+lingtu_nav_mission = { path = "../nav_mission" }
+lingtu_nav_sensors = { path = "../nav_sensors" }
 lingtu_zenoh_bus = { path = "../../transport/zenoh_bus" }
 serde.workspace = true
 serde_json.workspace = true

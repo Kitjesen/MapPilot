@@ -16,7 +16,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use lingtu_nav_rt::client::now_header;
+use lingtu_nav_client::client::now_header;
 use lingtu_nav_rt::navd::{SEGMENT_CMD_EXECUTE, SEGMENT_STATE_FAILED, SEGMENT_STATE_REACHED};
 use lingtu_zenoh_bus::generated::{enums, messages as msg, topics};
 use lingtu_zenoh_bus::BusSession;
@@ -205,7 +205,7 @@ fn wait_for_cloud_ready(
 }
 
 fn run_navctl(domain: i32, args: &[&str]) -> serde_json::Value {
-    let bin = env!("CARGO_BIN_EXE_lingtu_nav_control");
+    let bin = crate::nav_control_bin();
     let domain_str = domain.to_string();
     let mut full: Vec<&str> = args.to_vec();
     full.extend_from_slice(&["--domain-id", &domain_str, "--timeout-ms", "8000"]);
@@ -241,7 +241,7 @@ fn pure_rust_navd_full_stack_e2e() {
     let geofence_file = tmp.join("geofence.json");
 
     // 1. Spawn pure-Rust lingtu_motion_mock_dds first and wait for its status file.
-    let mock_child = Command::new(env!("CARGO_BIN_EXE_lingtu_motion_mock_dds"))
+    let mock_child = Command::new(crate::motion_mock_bin())
         .args([
             "--domain-id",
             &domain.to_string(),
@@ -611,7 +611,7 @@ fn pure_rust_navd_full_stack_e2e() {
     assert_eq!(estop_out["accepted"].as_bool(), Some(true));
 
     // Verify navctl goal while estopped returns accepted=false (navctl exits 0 or non-zero depending on acceptance; check directly via NavClient).
-    let client = lingtu_nav_rt::client::NavClient::open(domain as u32, "e2e_client").unwrap();
+    let client = lingtu_nav_client::client::NavClient::open(domain as u32, "e2e_client").unwrap();
     let rej_ack = client
         .send_goal(3.0, 0.0, 0.0, None, "t_blocked", "", Duration::from_secs(3))
         .expect("estop rejection ack");
@@ -784,7 +784,7 @@ fn navd_follow_and_recovery_e2e() {
     let navd_status = tmp.join("navd_status.json");
     let navd_stop = tmp.join("navd.stop");
 
-    let mock_child = Command::new(env!("CARGO_BIN_EXE_lingtu_motion_mock_dds"))
+    let mock_child = Command::new(crate::motion_mock_bin())
         .args([
             "--domain-id",
             &domain.to_string(),
@@ -1731,7 +1731,7 @@ fn narrow_corridor_behind_goal_reaches() {
     let navd_status = tmp.join("navd_status.json");
     let navd_stop = tmp.join("navd.stop");
 
-    let mock_child = Command::new(env!("CARGO_BIN_EXE_lingtu_motion_mock_dds"))
+    let mock_child = Command::new(crate::motion_mock_bin())
         .args([
             "--domain-id",
             &domain.to_string(),
@@ -1955,7 +1955,7 @@ fn rejects_unreached_and_blocked_goals() {
         let navd_status = tmp.join("n1.json");
         let navd_stop = tmp.join("n1.stop");
 
-        let mock_child = Command::new(env!("CARGO_BIN_EXE_lingtu_motion_mock_dds"))
+        let mock_child = Command::new(crate::motion_mock_bin())
             .args([
                 "--domain-id",
                 &domain.to_string(),
@@ -2168,7 +2168,7 @@ fn rejects_unreached_and_blocked_goals() {
         let navd_status = tmp.join("n2.json");
         let navd_stop = tmp.join("n2.stop");
 
-        let mock_child = Command::new(env!("CARGO_BIN_EXE_lingtu_motion_mock_dds"))
+        let mock_child = Command::new(crate::motion_mock_bin())
             .args([
                 "--domain-id",
                 &domain.to_string(),
@@ -2335,7 +2335,7 @@ fn front_wall_recovery_no_blind_reverse() {
     let navd_status = tmp.join("n.json");
     let navd_stop = tmp.join("n.stop");
 
-    let mock_child = Command::new(env!("CARGO_BIN_EXE_lingtu_motion_mock_dds"))
+    let mock_child = Command::new(crate::motion_mock_bin())
         .args([
             "--domain-id",
             &domain.to_string(),
@@ -2525,7 +2525,7 @@ fn enclosed_box_recovery_fails_closed() {
     let navd_status = tmp.join("n.json");
     let navd_stop = tmp.join("n.stop");
 
-    let mock_child = Command::new(env!("CARGO_BIN_EXE_lingtu_motion_mock_dds"))
+    let mock_child = Command::new(crate::motion_mock_bin())
         .args([
             "--domain-id",
             &domain.to_string(),
@@ -2694,7 +2694,7 @@ fn mid_motion_cloud_dropout_stops_and_recovers() {
     let navd_status = tmp.join("n.json");
     let navd_stop = tmp.join("n.stop");
 
-    let mock_child = Command::new(env!("CARGO_BIN_EXE_lingtu_motion_mock_dds"))
+    let mock_child = Command::new(crate::motion_mock_bin())
         .args([
             "--domain-id",
             &domain.to_string(),
@@ -2884,7 +2884,7 @@ fn cloud_missing_and_stale_stop_e2e() {
     let navd_status = tmp.join("n.json");
     let navd_stop = tmp.join("n.stop");
 
-    let mock_child = Command::new(env!("CARGO_BIN_EXE_lingtu_motion_mock_dds"))
+    let mock_child = Command::new(crate::motion_mock_bin())
         .args([
             "--domain-id",
             &domain.to_string(),
@@ -3259,7 +3259,7 @@ fn depth_supplement_blocks_and_clears_e2e() {
     let navd_status = tmp.join("n.json");
     let navd_stop = tmp.join("n.stop");
 
-    let mock_child = Command::new(env!("CARGO_BIN_EXE_lingtu_motion_mock_dds"))
+    let mock_child = Command::new(crate::motion_mock_bin())
         .args([
             "--domain-id",
             &domain.to_string(),

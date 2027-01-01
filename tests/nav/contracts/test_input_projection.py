@@ -5,9 +5,9 @@ NAV_RT_ROOT = REPO_ROOT / "src/kernels/nav/nav_rt"
 CARGO_TOML = NAV_RT_ROOT / "Cargo.toml"
 NAVD_BIN = NAV_RT_ROOT / "src/bin/navd.rs"
 NAVD_LIB = NAV_RT_ROOT / "src/navd.rs"
-NAVD_SCENE = NAV_RT_ROOT / "src/navd/scene.rs"
+NAVD_SCENE = NAV_RT_ROOT / "src/navd/scene/mod.rs"
 NAVD_GATES = NAV_RT_ROOT / "src/navd/gates.rs"
-TRAV_LIB = NAV_RT_ROOT / "src/traversability.rs"
+TRAV_LIB = REPO_ROOT / "src/kernels/nav/traversability_rt/src/traversability.rs"
 GEOFENCE_LIB = NAV_RT_ROOT / "src/geofence.rs"
 ZENOH_SESSION = REPO_ROOT / "src/kernels/transport/zenoh_bus/src/session.rs"
 ENDPOINT_BUILD_SCRIPT = REPO_ROOT / "scripts/build/build_nav_endpoint.sh"
@@ -16,7 +16,15 @@ NAV_RT_SOURCES = (NAVD_BIN, NAVD_LIB, TRAV_LIB, GEOFENCE_LIB)
 
 
 def _read(path: Path) -> str:
-    return path.read_text(encoding="utf-8", errors="ignore")
+    parts: list[str] = []
+    if path.is_file():
+        parts.append(path.read_text(encoding="utf-8", errors="ignore"))
+    sub = path.parent if path.name == "mod.rs" else path.with_suffix("")
+    if sub.is_dir():
+        for child in sorted(sub.rglob("*.rs")):
+            if child != path and child.name != "tests.rs":
+                parts.append(child.read_text(encoding="utf-8", errors="ignore"))
+    return "\n".join(parts)
 
 
 def _assert_in_order(source: str, markers: list[str]) -> None:
@@ -76,7 +84,7 @@ def test_linux_endpoint_build_requires_input_projector_regression_test() -> None
     workflow = _read(NATIVE_MOTION_WORKFLOW)
     assert "cargo test -p lingtu_nav_client -p lingtu_nav_rt -p lingtu_inspection_core_rs" in build_script
     assert (NAV_RT_ROOT / "tests/integration/navd_e2e.rs").is_file()
-    assert (NAV_RT_ROOT / "tests/integration/traversability_e2e.rs").is_file()
+    assert (REPO_ROOT / "src/kernels/nav/traversability_rt/tests/traversability_e2e.rs").is_file()
     assert "bash scripts/build/build_nav_endpoint.sh" in workflow
 
 
@@ -100,14 +108,14 @@ def test_endpoint_loop_batches_dds_input_before_runtime_work() -> None:
             "while let Ok(Some((tf, _))) = tf_sub.take()",
             "while let Ok(Some((odom, _))) = odom_sub.take()",
             "if let Ok(Some((cloud, _, drained))) = cloud_sub.take_latest()",
-            "while let Ok(Some((req, _))) = nav_cmd_sub.take()",
-            "while let Ok(Some((ctrl, _))) = op_ctrl_sub.take()",
-            "while let Ok(Some((sample, _))) = op_sample_sub.take()",
+            "drain!(nav_cmd_sub,",
+            "drain!(op_ctrl_sub,",
+            "drain!(op_sample_sub,",
             "rt.drain_planner_replies(",
             "rt.tick_inspection(",
             "let final_cmd = rt.compute_control(",
-            "cmd_vel_pub.publish(",
-            "nav_state_pub.publish(",
+            "pubs.cmd_vel.publish(",
+            "pubs.nav_state.publish(",
         ],
     )
 
@@ -177,9 +185,10 @@ def test_epoch_reset_keeps_synchronous_external_side_effects_in_main() -> None:
         "enums::NavigationCommandKind::RESUME_AUTONOMY =>",
     )
 
-    assert 'self.cancel_active_goal("mode_switched", goal_pub, seg_status_pub)' in mode_switch
-    assert "self.operator.clear(" in mode_switch
-    assert "self.smoother.reset()" in mode_switch
+    assert 'self.cancel_all_motion_tasks("mode_switched", "mode_switched", "", now_s, pubs);' in mode_switch
+    assert "self.reset_spatial_state(true, Some(pubs));" in mode_switch
+    assert "self.operator.clear(" in source
+    assert "self.smoother.reset()" in source
     assert "rt.inspection_exec\n" in source or "inspection_exec" in source
     assert ".on_map_changed(" in source
     assert "PathEcho" not in source + navd_lib
@@ -189,11 +198,11 @@ def test_epoch_reset_keeps_synchronous_external_side_effects_in_main() -> None:
 def test_zero_publish_records_synchronous_stop_evidence() -> None:
     source = _read(NAVD_BIN)
     navd_lib = _read(NAVD_LIB) + _read(NAVD_GATES)
-    shutdown = _block_after(source, "// Motion-safe shutdown:", "fn main() -> ExitCode")
+    shutdown = _block_after(source, "// Motion-safe shutdown:", "Ok(())")
     stop_evidence = _block_after(
         source,
-        "let motion_stop_evidence = json!({",
-        "let operator_takeover_latched =",
+        '"motion_stop_evidence": {',
+        '"control_loop_health": {',
     )
 
     assert '"state": stop_state' in stop_evidence
@@ -210,7 +219,7 @@ def test_projector_owns_sensor_input_projection_only() -> None:
     scene_block = _block_after(
         navd_scene,
         "pub struct ObstacleScene3D",
-        "// Async 3D MLS Global Planner Worker",
+        "mod async_scene;",
     )
 
     for marker in (

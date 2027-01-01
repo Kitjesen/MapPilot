@@ -3,8 +3,8 @@ from __future__ import annotations
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-EXPLORE_DDS = ROOT / "src" / "kernels" / "nav" / "nav_rt" / "src" / "bin" / "lingtu_explore_dds.rs"
-EXPLORE_CORE = ROOT / "src" / "kernels" / "nav" / "nav_rt" / "src" / "explore.rs"
+EXPLORE_DDS = ROOT / "src" / "kernels" / "explore" / "explore_rt" / "src" / "daemon.rs"
+EXPLORE_CORE = ROOT / "src" / "kernels" / "explore" / "explore_rt" / "src" / "explore.rs"
 
 
 def _source() -> str:
@@ -27,8 +27,8 @@ def test_explore_reader_uses_zenoh_typed_subscribers_without_cyclone_alloc() -> 
 
 def test_explore_status_path_borrows_snapshot_instead_of_copying_grid() -> None:
     source = _source()
-    status_section = source.split("if mono_s >= next_status_s", maxsplit=1)[1].split(
-        "write_status_file(status_path, &payload);", maxsplit=1
+    status_section = source.split("macro_rules! emit_status {", maxsplit=1)[1].split(
+        "while !STOP_REQUESTED.load(Ordering::Relaxed)", maxsplit=1
     )[0]
 
     assert "match snapshot.as_ref()" in status_section
@@ -60,7 +60,7 @@ def test_explore_runtime_uses_the_public_dispatching_state() -> None:
 def test_map_route_uses_product_bound_occupancy() -> None:
     source = _source()
 
-    assert 'env_str("EXPLORE_OCCUPANCY_PATH")' in source
+    assert 'env_nonempty("EXPLORE_OCCUPANCY_PATH")' in source
     assert "load_saved_coverage_grid(" in source
     assert "NAV_MAP_DIR" not in source
     assert "--map-root" not in source
@@ -71,13 +71,17 @@ def test_map_route_uses_product_bound_occupancy() -> None:
 def test_saved_coverage_is_built_once_and_borrowed_without_cell_copy() -> None:
     source = _source()
     core = _core_source()
+    plan_macro = source.split("macro_rules! plan_policy_step {", maxsplit=1)[1].split(
+        "macro_rules! emit_status {", maxsplit=1
+    )[0]
     planning = source.split("if !already_committed {", maxsplit=1)[1].split(
         "if control.running()\n            && last_decision.done", maxsplit=1
     )[0]
 
     assert "load_saved_coverage_grid" not in planning
-    assert "saved.view()" in planning
-    assert "snap.grid.view()" in planning
+    assert "saved.view()" in plan_macro
+    assert "snap.grid.view()" in plan_macro
+    assert "plan_policy_step!(" in planning
     assert "cells: &self.cells" in core
 
 
@@ -101,8 +105,8 @@ def test_explore_shutdown_reports_terminal_state_and_flushes_outbox() -> None:
 
 def test_explore_status_exposes_run_event_delivery_health() -> None:
     source = _source()
-    status = source.split("if mono_s >= next_status_s", maxsplit=1)[1].split(
-        "write_status_file(status_path, &payload);", maxsplit=1
+    status = source.split("macro_rules! emit_status {", maxsplit=1)[1].split(
+        "while !STOP_REQUESTED.load(Ordering::Relaxed)", maxsplit=1
     )[0]
 
     assert "outbox.stats()" in status

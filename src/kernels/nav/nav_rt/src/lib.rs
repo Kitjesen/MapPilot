@@ -1,15 +1,5 @@
-//! Pure-Rust Zenoh navigation runtime, exploration daemon, and control tools.
-//! C ABI shared libraries (`liblingtu_nav_client` / evidence bridge) live in `lingtu_nav_client`.
+//! Pure-Rust Zenoh `navd` navigation runtime daemon and safety arbitration core.
 
-pub use lingtu_nav_client::{client, evidence_bridge_c_api, nav_client_c_api};
-
-pub mod depth_shm;
-pub mod depth_supplement;
-pub mod explore;
 pub mod geofence;
-pub mod glass_barrier;
 pub mod navd;
 pub mod teleop_avoid;
-pub mod transform;
-pub mod traversability;
-pub mod waypoints;

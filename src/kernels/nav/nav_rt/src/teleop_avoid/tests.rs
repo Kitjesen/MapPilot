@@ -1,5 +1,12 @@
 use super::*;
+use lingtu_nav_core::control::{linear_speed, LtNavCmdSafetyDecision};
+use lingtu_nav_core::mppi_3d::Mppi3dStepOutcome;
+use lingtu_nav_core::teleop_avoid::{
+    build_corridor_reference, select_margin_escape, AssistMode, TickCtx,
+};
 use lingtu_zenoh_bus::generated::messages as msg;
+
+use crate::navd::{normalize_angle, ObstacleScene3D};
 
 #[derive(Default)]
 struct TestTeleopPlanner {
@@ -36,9 +43,9 @@ impl TestTeleopPlanner {
         geofence: &GeofenceStore,
         task_speed_limit: Option<f64>,
     ) -> TeleopAvoidOutcome {
-        self.inner.assist(
-            op_cmd, pos, yaw, measured, measured_valid, mono_s, cfg, scene, geofence,
-            task_speed_limit, &mut self.mppi, &mut self.esdf,
+        assist_nav_scene_pitched(
+            &mut self.inner, op_cmd, pos, yaw, 0.0, measured, measured_valid, mono_s, cfg, scene,
+            geofence, task_speed_limit, &mut self.mppi, &mut self.esdf,
         )
     }
 
@@ -57,9 +64,9 @@ impl TestTeleopPlanner {
         geofence: &GeofenceStore,
         task_speed_limit: Option<f64>,
     ) -> TeleopAvoidOutcome {
-        self.inner.assist_pitched(
-            op_cmd, pos, yaw, pose_pitch, measured, measured_valid, mono_s, cfg, scene, geofence,
-            task_speed_limit, &mut self.mppi, &mut self.esdf,
+        assist_nav_scene_pitched(
+            &mut self.inner, op_cmd, pos, yaw, pose_pitch, measured, measured_valid, mono_s, cfg,
+            scene, geofence, task_speed_limit, &mut self.mppi, &mut self.esdf,
         )
     }
 
@@ -69,7 +76,8 @@ impl TestTeleopPlanner {
         decision: &LtNavCmdSafetyDecision,
         cfg: &NavdConfig,
     ) {
-        self.inner.observe_safety(stick, decision, cfg, &mut self.mppi);
+        let teleop_cfg = teleop_avoid_config(cfg, None);
+        self.inner.observe_safety(stick, decision, &teleop_cfg, &mut self.mppi);
     }
 
     fn reset_command_shaper(&mut self) {
@@ -332,7 +340,8 @@ fn limited_stick_settles() {
     let cfg = NavdConfig::default();
     let stick = LtNavTwist { vx: 0.25, ..Default::default() };
     for (vx, slowed, hold) in [(0.039, 1, true), (0.039, 0, false), (0.20, 1, false)] {
-        let mut planner = TestTeleopPlanner { inner: TeleopAvoidPlanner { anchor_yaw: Some(0.0), ..Default::default() }, ..Default::default() };
+        let mut planner = TestTeleopPlanner::default();
+        planner.anchor_yaw = Some(0.0);
         let decision = LtNavCmdSafetyDecision {
             cmd: LtNavTwist { vx, ..Default::default() },
             slowed,
@@ -358,7 +367,8 @@ fn assist_ramp_feedback() {
         (AssistMode::Detour, 1, true),
         (AssistMode::Realign, 1, false),
     ] {
-        let mut planner = TestTeleopPlanner { inner: TeleopAvoidPlanner { last_mode: mode, ..Default::default() }, ..Default::default() };
+        let mut planner = TestTeleopPlanner::default();
+        planner.last_mode = mode;
         planner.mppi.record_applied(stick);
         let decision = LtNavCmdSafetyDecision {
             cmd: LtNavTwist { vx: 0.20, ..Default::default() },
@@ -1839,7 +1849,7 @@ fn wide_stair_detour_and_margin_escape_pitched() {
 
     // Margin-graze pose right against the box must keep pitched margin escape feasible.
     let graze_pos = [1.05, 0.0, 0.62];
-    let tc = super::TickCtx {
+    let tc = TickCtx {
         pos: graze_pos, yaw: 0.0, base_pitch: 0.45, op_cmd: op,
         measured: LtNavTwist::default(), measured_valid: false, stick_angle: 0.0,
         move_yaw: 0.0, cmd_speed: 0.50, min_motion_speed_mps: 0.05,
@@ -1849,7 +1859,7 @@ fn wide_stair_detour_and_margin_escape_pitched() {
         lookahead_m: 0.85, near_stationary: true, mono_s: 1.05,
     };
     let escape = scene.with_predicted_grid_view(graze_pos, 0.0, &geofence, true, 1.05, |view| {
-        super::select_margin_escape(&view?, &tc, 0.45, 0.0, 1.0, None)
+        select_margin_escape(&view?, &tc, 0.45, 0.0, 1.0, None)
     });
     assert!(escape.is_some(), "pitched stair margin escape must stay feasible");
 }
@@ -3210,4 +3220,81 @@ fn close_pillar_turn_detour() {
         }
     }
     assert!(pos[0] > 1.65, "expected clean bypass past close wide pillar, got pos={pos:?}");
+}
+
+// Wide outdoor detours (> 2.2 m laterally) blend back toward centerline while staying
+// within 1.8 m laterally of the robot so escape_grid keeps a valid local goal.
+#[test]
+fn wide_detour_stays_in_escape_grid() {
+    let cfg = NavdConfig::default();
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let fence = GeofenceStore::new(None);
+    let anchor_pos = [0.0, 0.0, 0.0];
+    let anchor = 0.0;
+    let check = |scene: &mut ObstacleScene3D, pos: [f64; 3], s_cur: f64| -> [[f64; 3]; 5] {
+        scene
+            .with_predicted_grid_view(pos, anchor, &fence, false, 1.0, |v| {
+                let g = v?;
+                Some(build_corridor_reference(&g, pos, anchor_pos, anchor, s_cur, 0.0, 0.35))
+            })
+            .unwrap()
+    };
+    // Seed an open scene so ScanGridView is valid.
+    scene.ingest_cloud([0.0, 0.0, 0.35], &make_cloud(&[[10.0, 10.0, 0.5]], 1.0), 1.0, 1.0);
+
+    // Normal <= 1.2 m detour stays anchored on centerline y = 0.0.
+    let near = check(&mut scene, [1.0, 0.9, 0.0], 1.0);
+    assert!(near.iter().all(|p| p[1].abs() < 1e-6));
+
+    // Wide +2.6 m detour (e.g. parked car) blends smoothly toward 0.0 within 1.8 m of pos.
+    let wide = check(&mut scene, [2.0, 2.6, 0.0], 2.0);
+    assert!((wide[0][1] - 2.6).abs() < 1e-6);
+    assert!((wide[4][1] - 0.8).abs() < 1e-6);
+    for p in &wide {
+        assert!((p[1] - 2.6).abs() <= 1.8 + 1e-6, "ref drifted outside 1.8 m band: {p:?}");
+    }
+
+    // Negative side -3.0 m is symmetric.
+    let neg = check(&mut scene, [2.0, -3.0, 0.0], 2.0);
+    assert!((neg[0][1] + 3.0).abs() < 1e-6);
+    assert!((neg[4][1] + 1.2).abs() < 1e-6);
+    for p in &neg {
+        assert!((p[1] + 3.0).abs() <= 1.8 + 1e-6, "neg ref drifted outside 1.8 m band: {p:?}");
+    }
+}
+
+// TeleopAvoidPlanner borrows navd's shared Mppi3dController + LocalEsdf3d without owning
+// a duplicate copy, and `reset()` leaves the shared autonomy controller untouched.
+#[test]
+fn shared_mppi_esdf_roundtrip() {
+    let cfg = NavdConfig::default();
+    let mut scene = ObstacleScene3D::new(&cfg);
+    let fence = GeofenceStore::new(None);
+    let mut mppi = Mppi3dController::new();
+    let mut esdf = LocalEsdf3d::default();
+    let mut teleop = TeleopAvoidPlanner::default();
+    assert!(std::mem::size_of::<TeleopAvoidPlanner>() < 512);
+
+    let mut pts = Vec::new();
+    for ix in 0..=4 {
+        for iy in -2..=2 {
+            for iz in 2..=7 {
+                pts.push([1.2 + ix as f32 * 0.08, iy as f32 * 0.08, iz as f32 * 0.10]);
+            }
+        }
+    }
+    scene.ingest_cloud([0.0, 0.0, 0.35], &make_cloud(&pts, 1.0), 1.0, 1.0);
+
+    let op = LtNavTwist { vx: 0.6, vy: 0.0, wz: 0.0 };
+    let out = assist_nav_scene_pitched(
+        &mut teleop, op, [0.0, 0.0, 0.0], 0.0, 0.0, LtNavTwist::default(), true, 1.0,
+        &cfg, &mut scene, &fence, None, &mut mppi, &mut esdf,
+    );
+    assert!(out.active && esdf.valid());
+    let esdf_rev = esdf.revision();
+
+    // Autonomy ticks call `teleop.reset()`, which must not wipe the shared ESDF cache.
+    teleop.reset();
+    assert!(!teleop.is_active());
+    assert!(esdf.valid() && esdf.revision() == esdf_rev);
 }

@@ -14,7 +14,7 @@ from pathlib import Path
 from lingtu.assembly.compile_plan import compile_run_plan
 
 ROOT = Path(__file__).resolve().parents[3]
-NAVD_CONFIG = ROOT / "src/kernels/nav/nav_rt/src/navd.rs"
+NAVD_CONFIG = ROOT / "src/kernels/nav/nav_rt/src/navd/config.rs"
 
 # Session-bound paths/identities not owned by the compiled RunPlan setting tables.
 _SESSION_BOUND_FIELDS = frozenset(
@@ -122,8 +122,17 @@ _REQUIRED_SETTINGS_FIELDS = frozenset(
 
 def _parsed_field_env_vars() -> dict[str, set[str]]:
     source = NAVD_CONFIG.read_text(encoding="utf-8")
-    env_section = source.split("pub fn parse_args(", 1)[1].split("let mut i = 0usize;", 1)[0]
     mapping: dict[str, set[str]] = {}
+    if "define_navd_config!" in source:
+        decl = source.split("define_navd_config!", 1)[1].split("impl NavdConfig {", 1)[0]
+        for line in decl.splitlines():
+            env_names = set(re.findall(r'env\([^)]*"([A-Z][A-Z0-9_]+)"', line))
+            if not env_names:
+                continue
+            m = re.match(r"^\s*([a-z0-9_.]+)\s*(?::|=>)", line)
+            if m:
+                mapping.setdefault(m.group(1), set()).update(env_names)
+    env_section = source.split("pub fn parse_args(", 1)[1].split("let mut i = 0usize;", 1)[0]
     for clause in env_section.split("if let Some(")[1:]:
         names = set(re.findall(r'"([A-Z][A-Z0-9_]+)"', clause))
         for field in re.findall(r"\bcfg\.([a-z0-9_.]+)\s*=", clause):

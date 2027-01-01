@@ -10,7 +10,6 @@
 
 use std::f64::consts::PI;
 
-use lingtu_nav_core::body::ObbBox;
 use lingtu_nav_core::control::{
     evaluate_final_safety_with_grid, linear_speed, LtNavCmdSafetyConfig, LtNavFinalEvalInput,
     LtNavFinalSafetyParams, LtNavTwist,
@@ -400,8 +399,6 @@ struct ScenarioCfg {
     delayed_barricade: Option<DelayedBarricade>,
     /// Optional sudden SLAM localization pose + yaw jump mid-dodge (Family 8).
     slam_jump: Option<SlamJump>,
-    /// Optional asymmetric 3D robot OBB (Family 3).
-    obb_box: Option<ObbBox>,
     cyl_rad: f64,
     cyl_off: f64,
     /// Optional spin-drift vector [dx_per_rad, dy_per_rad] during pure terminal rotation.
@@ -532,10 +529,7 @@ where
     let build_grid = |local_map: &LocalObstacleMap,
                       inf_bits: &mut Vec<u8>,
                       meas_bits: &mut Vec<u8>,
-                      pos: [f64; 3],
-                      yaw: f64,
-                      preds: Vec<LtScanPrediction>,
-                      obb_box: Option<ObbBox>|
+                      preds: Vec<LtScanPrediction>|
      -> ScanGrid {
         let meta = local_map.meta();
         inf_bits.resize(meta.bitmap_bytes, 0);
@@ -548,16 +542,10 @@ where
             check_obstacle: 1,
             collision_valid: 1,
             allow_boundary_departure: 1,
-            configured_resolution: meta.resolution_m,
             cylinder_offset: cyl_off,
             cylinder_radius: cyl_rad,
             clearance_below: CLR_BELOW,
             clearance_above: CLR_ABOVE,
-            heading_align_threshold_rad: std::f64::consts::FRAC_PI_4,
-            max_departure_yaw_rate_rad_s: mppi_cfg.max_yaw_rate_rad_s,
-            heading_sweep_padding: 0.0,
-            robot_yaw: yaw,
-            robot_pos: pos,
             prediction_age_s: 0.0,
             prediction_horizon_s: horizon,
             size_x: meta.size_x as i32,
@@ -566,22 +554,8 @@ where
             resolution: meta.resolution_m,
             aabb_min: meta.min_xyz,
             aabb_max: meta.max_xyz,
-            grid_from_planning_translation: [0.0; 3],
-            grid_from_planning_yaw: 0.0,
-            grid_from_planning_cos: 1.0,
-            grid_from_planning_sin: 0.0,
-            inflated_bits: std::ptr::null(),
-            inflated_bytes: 0,
-            measured_bits: std::ptr::null(),
-            measured_bytes: 0,
-            body_headings: std::ptr::null(),
-            body_headings_count: 0,
-            no_go_boxes: std::ptr::null(),
-            no_go_count: 0,
-            predictions: std::ptr::null(),
-            prediction_count: 0,
         };
-        ScanGrid::from_parts(&scan_cfg, Vec::new(), preds).with_obb_box(obb_box)
+        ScanGrid::from_parts(&scan_cfg, Vec::new(), preds)
     };
 
     let mut report = SimReport {
@@ -695,14 +669,11 @@ where
                 &local_map,
                 &mut inf_bits,
                 &mut meas_bits,
-                pos,
-                yaw,
                 preds.clone(),
-                cfg.obb_box,
             ));
         } else if let Some(g) = grid.as_mut() {
             let horizon = if preds.is_empty() { 0.0 } else { 1.0 };
-            g.update_dynamic_state(pos, yaw, true, 0.0, horizon, &preds);
+            g.update_dynamic_state(true, 0.0, horizon, &preds);
         }
 
         let map_gen = local_map.meta().generation;
@@ -1160,7 +1131,7 @@ where
         }
 
         // Exact physical collision audit against static walls + active dynamic actors.
-        if cfg.obb_box.is_none() && twin_cyl_hits_boxes(pos, yaw, &world_boxes, PHYS_RAD) {
+        if twin_cyl_hits_boxes(pos, yaw, &world_boxes, PHYS_RAD) {
             report.collisions += 1;
             report.wall_collisions += 1;
         }
@@ -1299,7 +1270,6 @@ fn fuzz_barricade_reroute() {
             flicker_box_idx: None,
             delayed_barricade: None,
             slam_jump: None,
-            obb_box: None,
             cyl_rad: CYL_RAD,
             cyl_off: CYL_OFF,
             spin_drift_per_rad: [0.0, 0.0],
@@ -1362,7 +1332,6 @@ fn fuzz_rear_pedestrian_barricade() {
             flicker_box_idx: None,
             delayed_barricade: None,
             slam_jump: None,
-            obb_box: None,
             cyl_rad: CYL_RAD,
             cyl_off: CYL_OFF,
             spin_drift_per_rad: [0.0, 0.0],
@@ -1406,45 +1375,26 @@ fn fuzz_rear_pedestrian_barricade() {
 // Family 3: Terminal Sidewall & Spin Drift (10 randomized seeds)
 // ============================================================================
 
-// Random terminal yaw targets + 2-4 cm spin drift + side walls across both
-// twin-cylinder (5 seeds) and asymmetric ObbBox (5 seeds) must reach 100%
-// with zero deadband hang and zero boundary chatter.
+// Random terminal yaw targets + 2-4 cm spin drift + side walls across
+// twin-cylinder scenarios (10 seeds) must reach 100% with zero deadband hang.
 #[test]
 fn fuzz_terminal_sidewall_drift() {
     for idx in 0..10u64 {
         let seed = 0x3003_0000 + idx * 7919;
         let mut rng = SplitMix64::new(seed);
-        let asymmetric = idx >= 5;
         let acc_rad = rng.range(0.24, 0.30);
         let start_yaw = rng.range(-0.15, 0.15);
 
-        let (goal_yaw, world_boxes, obb_box) = if asymmetric {
-            // Asymmetric body with forward equipment boom; front-left or front-right pillar
-            // blocks shortest sweep so GoalChecker must flip cleanly the opposite way.
-            let side = if idx % 2 == 0 { 1.0 } else { -1.0 };
-            let target_yaw = normalize_angle(start_yaw + side * rng.range(1.75, 2.65));
-            let pillar = if side > 0.0 {
-                ([0.36, 0.22, 0.15], [0.54, 0.42, 0.95])
-            } else {
-                ([0.36, -0.42, 0.15], [0.54, -0.22, 0.95])
-            };
-            let obb = ObbBox {
-                center: [0.18, 0.0, 0.0],
-                half_size: [0.36, 0.10, 0.10],
-            };
-            (target_yaw, vec![pillar], Some(obb))
+        // Twin-cylinder next to a randomized side wall at 0.56..0.72 m lateral offset.
+        let target_yaw = rng.range(-PI + 0.15, PI - 0.15);
+        let wall_side = if idx % 2 == 0 { 1.0 } else { -1.0 };
+        let wall_dist = rng.range(0.56, 0.72);
+        let wall = if wall_side > 0.0 {
+            ([-1.2, wall_dist, 0.15], [1.4, wall_dist + 0.20, 0.95])
         } else {
-            // Twin-cylinder next to a randomized side wall at 0.54..0.72 m lateral offset.
-            let target_yaw = rng.range(-PI + 0.15, PI - 0.15);
-            let wall_side = if idx % 2 == 0 { 1.0 } else { -1.0 };
-            let wall_dist = rng.range(0.56, 0.72);
-            let wall = if wall_side > 0.0 {
-                ([-1.2, wall_dist, 0.15], [1.4, wall_dist + 0.20, 0.95])
-            } else {
-                ([-1.2, -wall_dist - 0.20, 0.15], [1.4, -wall_dist, 0.95])
-            };
-            (target_yaw, vec![wall], None)
+            ([-1.2, -wall_dist - 0.20, 0.15], [1.4, -wall_dist, 0.95])
         };
+        let (goal_yaw, world_boxes) = (target_yaw, vec![wall]);
 
         // Start inside acc_rad near the outer rim so 2-4 cm spin drift pushes d_goal > acc_rad.
         let start_offset = acc_rad - rng.range(0.015, 0.035);
@@ -1468,9 +1418,8 @@ fn fuzz_terminal_sidewall_drift() {
             flicker_box_idx: None,
             delayed_barricade: None,
             slam_jump: None,
-            obb_box,
-            cyl_rad: if asymmetric { 0.18 } else { CYL_RAD },
-            cyl_off: if asymmetric { 0.0 } else { CYL_OFF },
+            cyl_rad: CYL_RAD,
+            cyl_off: CYL_OFF,
             spin_drift_per_rad: drift_per_rad,
             max_time_s: 10.0,
             max_speed: 0.70,
@@ -1479,7 +1428,7 @@ fn fuzz_terminal_sidewall_drift() {
         let rep = run_fuzz_scenario(cfg, seed ^ 0x33CC, |_| Vec::new());
         assert!(
             rep.reached,
-            "terminal_sidewall_and_drift seed#{idx} (asym={asymmetric}) did not reach: {rep:?}"
+            "terminal_sidewall_and_drift seed#{idx} did not reach: {rep:?}"
         );
         assert_eq!(
             rep.collisions, 0,
@@ -1537,7 +1486,6 @@ fn fuzz_rim_and_multifloor() {
                 flicker_box_idx: None,
                 delayed_barricade: None,
                 slam_jump: None,
-                obb_box: None,
                 cyl_rad: CYL_RAD,
                 cyl_off: CYL_OFF,
                 spin_drift_per_rad: [0.0, 0.0],
@@ -1571,7 +1519,6 @@ fn fuzz_rim_and_multifloor() {
                 flicker_box_idx: None,
                 delayed_barricade: None,
                 slam_jump: None,
-                obb_box: None,
                 cyl_rad: CYL_RAD,
                 cyl_off: CYL_OFF,
                 spin_drift_per_rad: [0.0, 0.0],
@@ -1635,7 +1582,6 @@ fn fuzz_lidar_flicker_deadend() {
             flicker_box_idx: Some(flicker_idx),
             delayed_barricade: None,
             slam_jump: None,
-            obb_box: None,
             cyl_rad: CYL_RAD,
             cyl_off: CYL_OFF,
             spin_drift_per_rad: [0.0, 0.0],
@@ -1713,7 +1659,6 @@ fn fuzz_tight_slot_oncoming() {
             flicker_box_idx: None,
             delayed_barricade: None,
             slam_jump: None,
-            obb_box: None,
             cyl_rad: CYL_RAD,
             cyl_off: CYL_OFF,
             spin_drift_per_rad: [0.0, 0.0],
@@ -1815,7 +1760,6 @@ fn fuzz_double_barricade_reroute() {
             flicker_box_idx: None,
             delayed_barricade: Some(bar2),
             slam_jump: None,
-            obb_box: None,
             cyl_rad: CYL_RAD,
             cyl_off: CYL_OFF,
             spin_drift_per_rad: [0.0, 0.0],
@@ -1915,7 +1859,6 @@ fn fuzz_slam_jump_mid_dodge() {
                 dist_m: jump_dist,
                 yaw_rad: jump_yaw,
             }),
-            obb_box: None,
             cyl_rad: CYL_RAD,
             cyl_off: CYL_OFF,
             spin_drift_per_rad: [0.0, 0.0],
@@ -2008,7 +1951,6 @@ fn fuzz_opposing_crowd_tight_corridor() {
             flicker_box_idx: None,
             delayed_barricade: None,
             slam_jump: None,
-            obb_box: None,
             cyl_rad: CYL_RAD,
             cyl_off: CYL_OFF,
             spin_drift_per_rad: [0.0, 0.0],
@@ -2105,7 +2047,6 @@ fn fuzz_ultra_narrow_doorway() {
             flicker_box_idx: None,
             delayed_barricade: None,
             slam_jump: None,
-            obb_box: None,
             cyl_rad: CYL_RAD,
             cyl_off: CYL_OFF,
             spin_drift_per_rad: [0.0, 0.0],
@@ -2179,7 +2120,6 @@ fn fuzz_centered_oncoming_tight_corridor() {
             flicker_box_idx: None,
             delayed_barricade: None,
             slam_jump: None,
-            obb_box: None,
             cyl_rad: CYL_RAD,
             cyl_off: CYL_OFF,
             spin_drift_per_rad: [0.0, 0.0],

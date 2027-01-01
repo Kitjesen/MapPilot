@@ -166,10 +166,9 @@ def test_field_traversability_has_one_native_control_writer() -> None:
         / "src"
         / "kernels"
         / "nav"
-        / "nav_rt"
+        / "traversability_rt"
         / "src"
-        / "bin"
-        / "lingtu_traversability_dds.rs"
+        / "daemon.rs"
     ).read_text(encoding="utf-8")
 
     assert nav_contract["field_producer"] == "native_traversability_endpoint"
@@ -177,7 +176,8 @@ def test_field_traversability_has_one_native_control_writer() -> None:
     assert "/maps/traversability" not in topics
     assert "MAPS_TRAVERSABILITY" not in mapd_rs
     assert "TRAVERSABILITY" not in mapd_rs
-    assert "topics::TRAVERSABILITY.wire_key" in traversability_rs
+    assert "pub_!(topics::TRAVERSABILITY," in traversability_rs
+    assert "$t.wire_key" in traversability_rs
     assert "MAPS_TRAVERSABILITY" not in traversability_rs
 
 

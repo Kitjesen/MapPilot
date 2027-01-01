@@ -30,6 +30,11 @@ def test_nav_portable_presets_have_matching_build_and_test_entries() -> None:
     sh_builder = (ROOT / "scripts" / "build" / "build_nav_endpoint.sh").read_text(encoding="utf-8")
     ps_builder = (ROOT / "scripts" / "build" / "build_nav_endpoint_windows.ps1").read_text(encoding="utf-8")
     assert "cargo build -p lingtu_nav_rt" in sh_builder
+    assert "-p lingtu_traversability_rt -p lingtu_explore_rt -p lingtu_sim_adapters" in sh_builder
     assert "cargo test -p lingtu_nav_client -p lingtu_nav_rt -p lingtu_inspection_core_rs" in sh_builder
+    assert "-p lingtu_traversability_rt -p lingtu_explore_rt -p lingtu_nav_sensors" in sh_builder
     assert "lingtu_nav_rt" in ps_builder
     assert "lingtu_inspection_core_rs" in ps_builder
+    assert "lingtu_traversability_rt" in ps_builder
+    assert "lingtu_explore_rt" in ps_builder
+    assert "lingtu_sim_adapters" in ps_builder

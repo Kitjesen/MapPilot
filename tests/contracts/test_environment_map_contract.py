@@ -39,17 +39,20 @@ def test_native_odom_local_risk_wiring_preserves_map_safety_authority() -> None:
 
     topics = _read("src/kernels/transport/zenoh_bus/src/generated/topics.rs")
     qos = _read("src/kernels/transport/zenoh_bus/src/qos.rs")
-    producer = _read("src/kernels/nav/nav_rt/src/bin/lingtu_traversability_dds.rs")
-    trav_lib = _read("src/kernels/nav/nav_rt/src/traversability.rs")
+    producer = _read("src/kernels/nav/traversability_rt/src/daemon.rs")
+    trav_lib = _read("src/kernels/nav/traversability_rt/src/traversability.rs")
     navd_lib = _read("src/kernels/nav/nav_rt/src/navd.rs")
-    navd_bin = _read("src/kernels/nav/nav_rt/src/bin/navd.rs")
+    navd_bin = _read("src/kernels/nav/nav_rt/src/bin/navd.rs") + "\n" + _read(
+        "src/kernels/nav/nav_rt/src/bin/navd/control_tick.rs"
+    )
 
     assert 'topic: "/nav/local_traversability",' in topics
     assert 'wire_key: "rt/nav/local_traversability",' in topics
     assert "qos: QosProfile::LocalRiskGrid," in topics
     assert "Self::LocalRiskGrid => mk(false, false, 1, Priority::RealTime, true)" in qos
-    assert "topics::TRAVERSABILITY.wire_key" in producer
-    assert "topics::EXPLORATION_GRID.wire_key" in producer
+    assert "$t.wire_key" in producer
+    assert "pub_!(topics::TRAVERSABILITY," in producer
+    assert "pub_!(topics::EXPLORATION_GRID," in producer
     assert '.publish(&to_occupancy_msg(&occ_grid, c_stamp, "map"))' in producer
     assert "topics::LOCAL_TRAVERSABILITY" not in producer
     assert "project_risk_to_odom" not in producer

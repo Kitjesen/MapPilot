@@ -1848,6 +1848,21 @@ name = "lingtu_explore_core_rs"
 version = "0.1.0"
 
 [[package]]
+name = "lingtu_explore_rt"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "lingtu_explore_core_rs",
+ "lingtu_map_core_rs",
+ "lingtu_nav_client",
+ "lingtu_nav_rt",
+ "lingtu_nav_sensors",
+ "lingtu_zenoh_bus",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "lingtu_follow_core"
 version = "0.1.0"
 dependencies = [
@@ -2018,6 +2033,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "lingtu_zenoh_bus",
+ "serde_json",
 ]
 
 [[package]]
@@ -2049,6 +2065,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lingtu_nav_mission"
+version = "0.1.0"
+dependencies = [
+ "lingtu_zenoh_bus",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "lingtu_nav_rt"
 version = "0.1.0"
 dependencies = [
@@ -2059,9 +2084,28 @@ dependencies = [
  "lingtu_mls_core",
  "lingtu_nav_client",
  "lingtu_nav_core",
+ "lingtu_nav_mission",
+ "lingtu_nav_sensors",
  "lingtu_zenoh_bus",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "lingtu_nav_sensors"
+version = "0.1.0"
+dependencies = [
+ "lingtu_zenoh_bus",
+ "serde_json",
+]
+
+[[package]]
+name = "lingtu_operator_keyboard"
+version = "0.1.0"
+dependencies = [
+ "lingtu_nav_client",
+ "lingtu_nav_rt",
+ "lingtu_zenoh_bus",
 ]
 
 [[package]]
@@ -2126,6 +2170,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "lingtu_traversability_rt"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "lingtu_explore_core_rs",
+ "lingtu_explore_rt",
+ "lingtu_map_core_rs",
+ "lingtu_mls_core",
+ "lingtu_nav_sensors",
+ "lingtu_zenoh_bus",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "lingtu_vision_core"
 version = "0.1.0"
 dependencies = [
@@ -2152,6 +2211,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "futures-channel",
+ "libc",
  "serde_core",
  "smallvec",
  "tokio-util",

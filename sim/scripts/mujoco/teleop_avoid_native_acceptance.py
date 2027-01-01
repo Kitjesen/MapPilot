@@ -468,6 +468,9 @@ def _binary_source_provenance(
 
     nav_rt = ROOT / "src" / "kernels" / "nav" / "nav_rt"
     nav_client = ROOT / "src" / "kernels" / "nav" / "nav_client"
+    nav_sensors = ROOT / "src" / "kernels" / "nav" / "nav_sensors"
+    traversability_rt = ROOT / "src" / "kernels" / "nav" / "traversability_rt"
+    explore_rt = ROOT / "src" / "kernels" / "explore" / "explore_rt"
     nav_core_rs = ROOT / "src" / "kernels" / "nav" / "nav_core"
     mls_core_rs = ROOT / "src" / "kernels" / "nav" / "mls_core"
     inspection_core_rs = ROOT / "src" / "kernels" / "nav" / "inspection_core"
@@ -489,14 +492,7 @@ def _binary_source_provenance(
     motion_core_rs = ROOT / "src" / "kernels" / "drivers" / "motion_core"
     livox_lidar_rs = ROOT / "src" / "kernels" / "drivers" / "livox_lidar"
     zenoh_bus_rs = ROOT / "src" / "kernels" / "transport" / "zenoh_bus"
-    source_exclusions = {
-        "navigation": (
-            nav_rt / "src" / "bin" / "lingtu_nav_control.rs",
-            nav_rt / "src" / "bin" / "lingtu_motion_mock_dds.rs",
-            nav_rt / "src" / "bin" / "lingtu_traversability_dds.rs",
-            nav_rt / "src" / "bin" / "lingtu_explore_dds.rs",
-        ),
-    }
+    source_exclusions: dict[str, tuple[Path, ...]] = {}
     source_specs = {
         "navigation": [
             nav_rt / "Cargo.toml",
@@ -515,9 +511,8 @@ def _binary_source_provenance(
             *common_sources,
         ],
         "navigation_control": [
-            nav_rt / "Cargo.toml",
-            nav_rt / "src" / "bin" / "lingtu_nav_control.rs",
             nav_client / "Cargo.toml",
+            nav_client / "src" / "bin" / "lingtu_nav_control.rs",
             nav_client / "src" / "client.rs",
             nav_client / "src" / "nav_client_c_api.rs",
             zenoh_bus_rs / "Cargo.toml",
@@ -525,11 +520,14 @@ def _binary_source_provenance(
             *common_sources,
         ],
         "explore": [
-            nav_rt / "Cargo.toml",
-            nav_rt / "src" / "bin" / "lingtu_explore_dds.rs",
-            nav_rt / "src" / "explore.rs",
+            explore_rt / "Cargo.toml",
+            explore_rt / "src",
             explore_core_rs / "Cargo.toml",
             explore_core_rs / "src",
+            nav_client / "Cargo.toml",
+            nav_client / "src",
+            nav_sensors / "Cargo.toml",
+            nav_sensors / "src",
             map_core_rs / "Cargo.toml",
             map_core_rs / "src",
             zenoh_bus_rs / "Cargo.toml",
@@ -537,11 +535,14 @@ def _binary_source_provenance(
             *common_sources,
         ],
         "traversability": [
-            nav_rt / "Cargo.toml",
-            nav_rt / "src" / "bin" / "lingtu_traversability_dds.rs",
-            nav_rt / "src" / "traversability.rs",
-            nav_core_rs / "Cargo.toml",
-            nav_core_rs / "src",
+            traversability_rt / "Cargo.toml",
+            traversability_rt / "src",
+            explore_core_rs / "Cargo.toml",
+            explore_core_rs / "src",
+            mls_core_rs / "Cargo.toml",
+            mls_core_rs / "src",
+            nav_sensors / "Cargo.toml",
+            nav_sensors / "src",
             map_core_rs / "Cargo.toml",
             map_core_rs / "src",
             zenoh_bus_rs / "Cargo.toml",

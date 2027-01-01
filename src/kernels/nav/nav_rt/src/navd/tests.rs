@@ -776,7 +776,7 @@ fn async_scene_discards_stale_clear() {
         data,
         is_dense: true,
     };
-    scene.submit_cloud_transformed([0.0, 0.0, 0.3], cloud.clone(), None, None, 1.0, 1.0);
+    scene.submit_cloud_transformed_opts([0.0, 0.0, 0.3], cloud.clone(), None, None, 1.0, None, 1.0);
     let dl = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while std::time::Instant::now() < dl {
         scene.poll_snapshot();
@@ -791,7 +791,7 @@ fn async_scene_discards_stale_clear() {
     assert!(!scene.cloud_fresh(4.0, 2.0));
 
     // Submit another job right before clear() and ensure stale snapshots cannot resurrect cells.
-    scene.submit_cloud_transformed([0.0, 0.0, 0.3], cloud.clone(), None, None, 2.0, 2.0);
+    scene.submit_cloud_transformed_opts([0.0, 0.0, 0.3], cloud.clone(), None, None, 2.0, None, 2.0);
     scene.clear();
     let gen_after_clear = scene.generation();
     scene.ensure_initialized([0.0, 0.0, 0.0]);
@@ -805,7 +805,7 @@ fn async_scene_discards_stale_clear() {
     assert!(scene.live_obstacle_columns().is_empty());
 
     // cloud_count must stay 0 after submit until poll_snapshot() installs the snapshot.
-    scene.submit_cloud_transformed([0.0, 0.0, 0.3], cloud, None, None, 3.0, 3.0);
+    scene.submit_cloud_transformed_opts([0.0, 0.0, 0.3], cloud, None, None, 3.0, None, 3.0);
     assert_eq!(scene.cloud_count(), 0);
     let dl2 = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while std::time::Instant::now() < dl2 {
@@ -834,7 +834,7 @@ fn pure_yaw_and_blockage_predictions() {
     let pos = [0.0, 0.0, 0.45];
     scene.ensure_initialized(pos);
     // Inject a dynamic pedestrian prediction beside the robot (empty static voxels).
-    scene.grid.predictions.push(LtScanPrediction {
+    scene.predictions.push(LtScanPrediction {
         start_x: 0.05,
         start_y: 0.52,
         end_x: 0.05,
@@ -843,7 +843,7 @@ fn pure_yaw_and_blockage_predictions() {
         min_z: 0.0,
         max_z: 1.0,
     });
-    scene.grid.last_prediction_mono_s = 10.0;
+    scene.last_prediction_mono_s = 10.0;
 
     // Pure-yaw autonomy command must brake against the dynamic prediction.
     let eval_cmd = build_final_eval_input(
@@ -896,7 +896,7 @@ fn pure_yaw_and_blockage_predictions() {
         },
     };
     // Record blockage at (0.05, 1.05, 0.45) and move pedestrian prediction onto it.
-    scene.grid.predictions[0] = LtScanPrediction {
+    scene.predictions[0] = LtScanPrediction {
         start_x: 0.05,
         start_y: 1.05,
         end_x: 0.05,
@@ -1240,13 +1240,13 @@ fn smoother_config_honors_decel_overrides() {
     assert!((eval.yaw_decel - 4.5).abs() < 1e-9);
 }
 
-fn make_test_depth_frame(w: u32, h: u32, dist_m: f64, stamp_s: f64) -> crate::depth_supplement::DepthFrame {
+fn make_test_depth_frame(w: u32, h: u32, dist_m: f64, stamp_s: f64) -> lingtu_nav_sensors::depth_supplement::DepthFrame {
     let raw = (dist_m * 1000.0).round() as u16;
     let mut data = Vec::with_capacity((w * h * 2) as usize);
     for _ in 0..(w * h) {
         data.extend_from_slice(&raw.to_le_bytes());
     }
-    crate::depth_supplement::DepthFrame {
+    lingtu_nav_sensors::depth_supplement::DepthFrame {
         stamp_s,
         width: w,
         height: h,
@@ -1330,19 +1330,12 @@ fn doorway_turn_clearance() {
         }
         scene.ingest_cloud(pos, &make_test_cloud(&points, 1.0), 1.0, 1.0);
         let check = |grid: ScanGridView<'_>| {
-            if grid.has_surface_layers() {
-                for step in -8..=8 {
-                    let x = step as f64 * 0.1;
-                    assert!(
-                        grid.pose_clear([x, 0., 0.39], 0.),
-                        "expected clear translation at x={x}, edge={edge}, z={z}"
-                    );
-                }
-            } else {
-                assert_eq!(
-                    grid.segment_inflated_occupancy([-0.8, 0., 0.39], 0., [0.8, 0., 0.39], 0.),
-                    0,
-                    "edge={edge}, z={z}"
+            assert!(grid.has_surface_layers());
+            for step in -8..=8 {
+                let x = step as f64 * 0.1;
+                assert!(
+                    grid.pose_clear([x, 0., 0.39], 0.),
+                    "expected clear translation at x={x}, edge={edge}, z={z}"
                 );
             }
             for yaw in [-PI / 6., PI / 6.] {
@@ -1359,7 +1352,7 @@ fn doorway_turn_clearance() {
 #[test]
 fn depth_confirm_and_ttl_expiry() {
     use std::f64::consts::FRAC_PI_2;
-    use crate::depth_supplement::DepthIntrinsics;
+    use lingtu_nav_sensors::depth_supplement::DepthIntrinsics;
     use crate::navd::scene::ObstacleScene3D;
 
     let mut cfg = NavdConfig::default();
@@ -1438,7 +1431,7 @@ fn depth_confirm_and_ttl_expiry() {
 #[test]
 fn depth_never_erases_lidar() {
     use std::f64::consts::FRAC_PI_2;
-    use crate::depth_supplement::DepthIntrinsics;
+    use lingtu_nav_sensors::depth_supplement::DepthIntrinsics;
     use crate::navd::scene::ObstacleScene3D;
 
     let mut cfg = NavdConfig::default();
@@ -1833,21 +1826,21 @@ fn recovery_uses_hit_bounds() {
             }
         }
         let cloud = make_test_cloud(&hits, t);
-        scene.submit_cloud_transformed([0.0, 0.0, 0.45], cloud, None, None, t, t);
+        scene.submit_cloud_transformed_opts([0.0, 0.0, 0.45], cloud, None, None, t, None, t);
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while std::time::Instant::now() < deadline && scene.last_cloud_mono_s() != Some(t) {
             scene.poll_snapshot();
             thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(scene.last_cloud_mono_s(), Some(t));
-        scene.with_recovery_view(p, 0.0, &fence, true, t, |view| {
+        scene.with_predicted_grid_view(p, 0.0, &fence, true, t, |view| {
             let v = view.unwrap();
             assert!(!v.escape_clear_supported(p, 0.0, [0.26, 0.0, 0.45], 0.45));
-            v.escape_clear_supported(p, 0.0, [-0.23, 0.0, 0.45], 0.45)
+            v.pose_clear(p, 0.0)
         })
     };
-    // The same 5 cm cell spans the bumper at x=0.568. Its first return is outside.
-    assert!(!check(&mut scene, 1.0, 0.592, false));
+    // The same 5 cm cell spans the bumper at x=0.568; sub-voxel hit bounds clear it on frame 1.
+    assert!(check(&mut scene, 1.0, 0.592, false));
     assert!(check(&mut scene, 1.1, 0.592, false));
     // A return inside the actual footprint must still veto the initial overlap.
     assert!(!check(&mut scene, 1.2, 0.556, false));
@@ -2557,7 +2550,7 @@ fn uphill_oob_path_not_blocked() {
     let seg_pitch = (2.75_f64 - 0.45).atan2(4.0);
     let goal_occ = scene.with_grid_view(robot_pos, 0.0, &geofence, false, |view| {
         view.unwrap()
-            .surface_cylinder_occupancy_pitched([4.6, 0.0, 2.75], 0.0, seg_pitch, 0.45)
+            .full_body_occupancy_3d([4.6, 0.0, 2.75], 0.0, seg_pitch, 0.0)
     });
     assert_eq!(goal_occ, -1, "test setup: uphill goal must lie outside local rolling Z bounds");
     assert!(
@@ -2615,8 +2608,9 @@ fn classify_fail_keeps_unobs_layers() {
         assert!(v.pose_clear(robot_pos, 0.0), "empty grid must stay clear");
     });
 
-    // Pure obstacle-only wall cloud (no prior ground and no sub-ground void evidence) falls back
-    // cleanly to 3D obstacle collision instead of fabricating an impassable zero-support void.
+    // Pure obstacle-only wall cloud (no prior ground and no sub-ground void evidence)
+    // still emits classified surface layers (sup = 0, obs = meas) so 3D full-body checks
+    // catch the wall while flat footing stays Unobserved instead of fabricating a cliff void.
     let mut wall_only_scene = ObstacleScene3D::new(&cfg);
     let mut wall_pts = Vec::new();
     for iy in -12..=12 {
@@ -2629,8 +2623,16 @@ fn classify_fail_keeps_unobs_layers() {
     wall_only_scene.with_grid_view(robot_pos, 0.0, &geofence, false, |view| {
         let v = view.expect("wall-only grid view");
         assert!(
-            !v.has_surface_layers(),
-            "wall-only cloud without floor history or sub-ground void must fall back to 3D obstacle checks"
+            v.has_surface_layers(),
+            "non-empty floorless scan must still emit classified surface layers (sup=0, obs=meas)"
+        );
+        assert!(v.support_bits.iter().all(|&b| b == 0));
+        assert_eq!(v.obstacle_bits, v.bits.measured);
+        assert_eq!(v.full_body_occupancy_3d(robot_pos, 0.0, 0.0, 0.0), 0);
+        assert!(v.full_body_occupancy_3d([1.05, 0.0, 0.45], 0.0, 0.0, 0.0) > 0);
+        assert_eq!(
+            v.query_4wheel_support_pitched([0.0, 0.0], 0.0, 0.45, 0.0),
+            SupportQuery::Unobserved
         );
     });
 
@@ -2694,11 +2696,10 @@ fn classify_fail_keeps_unobs_layers() {
             SupportQuery::Unobserved
         ));
         assert!(
-            v.braking_occupancy_pitched(
+            v.braking_occupancy(
                 [0.65, 0.0, 0.45],
                 0.0,
                 0.0,
-                cfg.octo_options.support_height_m,
                 0.40,
                 0.0,
                 0.0,
@@ -2709,11 +2710,10 @@ fn classify_fail_keeps_unobs_layers() {
             "SCAN full-body braking must still block wall approach when support is empty"
         );
         assert!(
-            v.braking_occupancy_pitched(
+            v.braking_occupancy(
                 [1.80, 0.0, 0.45],
                 0.0,
                 0.0,
-                cfg.octo_options.support_height_m,
                 0.40,
                 0.0,
                 0.0,

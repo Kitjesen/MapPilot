@@ -10,13 +10,14 @@ use std::time::Instant;
 use lingtu_nav_core::control::{linear_speed, LtNavTwist};
 use lingtu_nav_core::esdf_3d::LocalEsdf3d;
 use lingtu_nav_core::mppi_3d::{Mppi3dController, Mppi3dStepOutcome};
-use lingtu_nav_rt::depth_supplement::{transform_from_xyz_rpy, DepthFrame, DepthIntrinsics};
+use lingtu_nav_core::teleop_avoid::TeleopAvoidPlanner;
 use lingtu_nav_rt::geofence::GeofenceStore;
 use lingtu_nav_rt::navd::{
     build_final_eval_input, normalize_angle, NavdConfig, ObstacleScene3D,
 };
-use lingtu_nav_rt::teleop_avoid::TeleopAvoidPlanner;
-use lingtu_nav_rt::traversability::RigidTransform;
+use lingtu_nav_rt::teleop_avoid::{assist_nav_scene_pitched, teleop_avoid_config};
+use lingtu_nav_sensors::depth_supplement::{transform_from_xyz_rpy, DepthFrame, DepthIntrinsics};
+use lingtu_nav_sensors::transform::RigidTransform;
 use lingtu_zenoh_bus::generated::{enums, messages as msg};
 
 pub const DT: f64 = 0.02;
@@ -1595,10 +1596,12 @@ pub fn run_scenario(sc: &Scenario) -> EvalMetrics {
         }
 
         let cmd = if sc.is_teleop {
-            let av = teleop.assist(
+            let av = assist_nav_scene_pitched(
+                &mut teleop,
                 sc.teleop_cmd,
                 pos,
                 yaw,
+                0.0,
                 vel,
                 true,
                 t,
@@ -1624,7 +1627,8 @@ pub fn run_scenario(sc: &Scenario) -> EvalMetrics {
                 false,
             );
             let dec = scene.evaluate_safety(&eval_in, &geofence, !av.margin_escaping, t);
-            teleop.observe_safety(sc.teleop_cmd, &dec, &cfg, &mut ctrl);
+            let teleop_cfg = teleop_avoid_config(&cfg, None);
+            teleop.observe_safety(sc.teleop_cmd, &dec, &teleop_cfg, &mut ctrl);
             if dec.stopped != 0 {
                 LtNavTwist::default()
             } else {
@@ -1739,7 +1743,7 @@ pub fn run_scenario(sc: &Scenario) -> EvalMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lingtu_nav_rt::glass_barrier::GlassBarrierTracker;
+    use lingtu_nav_sensors::glass_barrier::GlassBarrierTracker;
 
     fn eval_by_id(id: &str) -> EvalMetrics {
         let sc = build_scenarios().into_iter().find(|s| s.id == id).unwrap();
