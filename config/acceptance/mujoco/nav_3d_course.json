@@ -62,6 +62,7 @@
     "publish_hz": 5.0,
     "imu_hz": 200.0,
     "mid360_samples_per_frame": 2000,
+    "navigation_fixture_synthetic_ground": false,
     "scan_time_profile": "instantaneous",
     "physics_integrator": "euler",
     "stop_on_nav_goal_reached": true

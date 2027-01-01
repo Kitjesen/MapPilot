@@ -119,13 +119,13 @@ fn pool() -> &'static NavPool {
 }
 
 #[inline]
-pub(crate) fn worker_threads() -> usize {
+pub fn worker_threads() -> usize {
     let p = pool();
     1 + p.num_workers.load(Ordering::Relaxed)
 }
 
 #[inline]
-pub(crate) fn is_uncontended() -> bool {
+pub fn is_uncontended() -> bool {
     pool().contention_decay.load(Ordering::Relaxed) == 0
 }
 
@@ -382,7 +382,7 @@ pub(crate) fn parallel_merge_clear_lanes(
 
 /// Partition `slice` into disjoint mutable sub-slices of at least `min_chunk` items
 /// (aligned to `align` elements) and execute `f(start, sub_slice)` in parallel.
-pub(crate) fn parallel_for_chunks_mut<T, F>(
+pub fn parallel_for_chunks_mut<T, F>(
     slice: &mut [T],
     unit: usize,
     min_units: usize,

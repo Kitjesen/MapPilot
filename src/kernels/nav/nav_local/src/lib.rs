@@ -11,4 +11,4 @@ pub mod motion_layer;
 #[forbid(unsafe_code)]
 pub mod surface_classify;
 
-pub(crate) mod worker_pool;
+pub mod worker_pool;

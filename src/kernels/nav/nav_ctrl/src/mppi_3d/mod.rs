@@ -64,6 +64,8 @@ pub struct Mppi3dConfig {
     pub rect_half_extents: Option<[f64; 2]>,
     /// Nominal base height above observed ground for supported terminal translation.
     pub support_height_m: f64,
+    /// Hold heading and yield to orthogonal cross-traffic instead of bow-cutting off-route.
+    pub cross_traffic_yield: bool,
     /// Quadruped locomotion lateral gain and first-order lag parameters.
     pub actuator: ActuatorModel,
 }
@@ -86,6 +88,7 @@ impl Default for Mppi3dConfig {
             loc_uncertainty_m: 0.0,
             rect_half_extents: None,
             support_height_m: 0.0,
+            cross_traffic_yield: true,
             actuator: ActuatorModel::quadruped_default(),
         }
     }
@@ -260,6 +263,7 @@ pub struct Mppi3dController {
     rng_state: u64,
     last_ess: f64,
     candidates: Vec<[[f64; 3]; HORIZON_STEPS]>,
+    eval_scratch: Vec<RolloutEval>,
     costs: [f64; K_MAX_TOTAL],
     feasible: [bool; K_MAX_TOTAL],
     lateral_bias: [f64; K_MAX_TOTAL],
@@ -307,6 +311,7 @@ impl Mppi3dController {
             rng_state: RNG_INIT_SEED,
             last_ess: 1.0,
             candidates: vec![[[0.0; 3]; HORIZON_STEPS]; K_MAX_TOTAL],
+            eval_scratch: vec![RolloutEval::infeasible(); K_MAX_TOTAL],
             costs: [INFEASIBLE_COST; K_MAX_TOTAL],
             feasible: [false; K_MAX_TOTAL],
             lateral_bias: [0.0; K_MAX_TOTAL],
@@ -1203,6 +1208,7 @@ impl Mppi3dController {
                 if !is_rejoin && self.detour_side == 0 {
                     ctx.detour_side = if lat_lane > 0.0 { 1 } else { -1 };
                 }
+                let prev_core_k = core_k;
                 if core_k < K_MAX_SEEDS {
                     self.candidates[core_k] = if steep_stair_pose && vy_max > 0.02 {
                         let lat_dir = (lat_lane - start_cross).signum();
@@ -1220,8 +1226,10 @@ impl Mppi3dController {
                     );
                     core_k += 1;
                 }
+                // Re-score only previously-feasible core seeds (collision geometry is unchanged)
+                // plus the newly added bypass seeds instead of re-running all colliding seeds.
                 best = EvalBest::new();
-                self.eval_range(0..core_k, &ctx, false, &mut best);
+                self.eval_feasible_then_range(prev_core_k, core_k, &ctx, false, &mut best);
             }
         }
 
@@ -1284,6 +1292,78 @@ impl Mppi3dController {
                     })
             })
         };
+        // Orthogonal cross-traffic yield: hold heading and brake cleanly instead of bow-cutting
+        // across the actor's path (which rotates a nose-mounted LiDAR away into its blind spot).
+        let ortho_cross_yield = cfg.cross_traffic_yield
+            && has_preds
+            && !threat_hits_pos
+            && !in_start_margin
+            && !on_slope
+            && self.pred_cache[..self.pred_cache_len].iter().any(|p| {
+                if pos[2] < p.min_z || pos[2] > p.max_z {
+                    return false;
+                }
+                let (dx, dy) = (p.curr_xy[0] - pos[0], p.curr_xy[1] - pos[1]);
+                let dist = dx.hypot(dy);
+                if dist > 2.45 {
+                    return false;
+                }
+                let vx_p = (p.end_xy[1][0] - p.end_xy[0][0]) / HORIZON_DT_S;
+                let vy_p = (p.end_xy[1][1] - p.end_xy[0][1]) / HORIZON_DT_S;
+                let v_fwd = vx_p * start_tan_cos + vy_p * start_tan_sin;
+                let v_lat = -vx_p * start_tan_sin + vy_p * start_tan_cos;
+                if v_lat.abs() < 0.45 || v_lat.abs() <= 1.8 * v_fwd.abs() {
+                    return false;
+                }
+                let fwd = dx * start_tan_cos + dy * start_tan_sin;
+                let lat_ref = -(p.curr_xy[0] - ref_here_pt[0]) * start_tan_sin
+                    + (p.curr_xy[1] - ref_here_pt[1]) * start_tan_cos;
+                let t_cross = -lat_ref / v_lat;
+                let active_cross = (t_cross > 0.0 && t_cross <= 2.2)
+                    || (t_cross >= -0.35 && lat_ref.abs() <= p.hard_r + 0.15);
+                let fwd_cross = fwd + v_fwd * t_cross.max(0.0);
+                active_cross
+                    && fwd_cross >= p.hard_r + cyl_off - 0.02
+                    && fwd_cross <= 1.80
+            });
+        if ortho_cross_yield {
+            self.u_seq = [[0.0; 3]; HORIZON_STEPS];
+            self.detour_side = 0;
+            self.detour_hold_until_s = -1.0;
+            self.reverse_yield_until_s = -1.0;
+            let measured_speed = if measured_vel.vx.is_finite() && measured_vel.vy.is_finite() {
+                measured_vel.vx.hypot(measured_vel.vy)
+            } else {
+                0.0
+            };
+            let _ = self.progress_checker.update_scaled(
+                pos, yaw, start_yaw_err, measured_speed, now_s, true, false, 1.0,
+            );
+            let cmd = self.shape_command(
+                LtNavTwist::default(),
+                dt_ctrl,
+                0.0,
+                v_max,
+                vy_max,
+                w_max,
+                v_min,
+                (1.45 * acc_max).max(2.2),
+                (1.8 * w_acc_max).max(3.6),
+                true,
+            );
+            self.record_cmd_hist(cmd, dt_ctrl);
+            self.last_yaw_error_rad = 0.0;
+            self.consecutive_blocked = 0;
+            return Mppi3dStepOutcome::Command {
+                twist: cmd,
+                progress,
+                execution_frozen: false,
+                yaw_error_rad: 0.0,
+                min_clearance_m: (start_esdf - cyl_rad).max(0.0),
+                local_path: vec![pos, lookahead_pt],
+                margin_escaping: false,
+            };
+        }
         let (relaxed_dyn, reverse_yielding) = if has_preds {
             self.resolve_dynamic_yield(
                 &mut ctx, pos, start_cy, start_sy, start_s, start_cross,

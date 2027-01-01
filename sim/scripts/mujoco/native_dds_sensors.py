@@ -4345,6 +4345,8 @@ def _start_native_publisher(args: argparse.Namespace) -> subprocess.Popen[bytes]
         publisher_args.append("--navigation-fixture")
     if _should_restamp_native_records(args):
         publisher_args.append("--restamp-stdin-records")
+    elif not bool(getattr(args, "navigation_fixture", False)):
+        publisher_args.extend(["--replay-rate", "0"])
     ready_file: Path | None = None
     if _is_portable_sensor_publisher(publisher):
         ready_file = (_publisher_runtime_base(args) / f"mujoco_sensor_publisher_{os.getpid()}.ready.json").resolve()

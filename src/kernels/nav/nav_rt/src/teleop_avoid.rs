@@ -866,6 +866,7 @@ impl TeleopAvoidPlanner {
             height_tolerance_m: cfg.goal_height_tolerance_m,
             rect_half_extents: probe.bp_half_extents.or(cfg.turn_half_extents_m),
             support_height_m: tc.support_h,
+            cross_traffic_yield: false,
             esdf_margin_m: 0.34,
             temperature: 0.45,
             ..Mppi3dConfig::default()

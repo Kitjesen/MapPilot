@@ -30,6 +30,7 @@
     "publish_hz": 10.0,
     "imu_hz": 200.0,
     "mid360_samples_per_frame": 6000,
+    "navigation_fixture_synthetic_ground": false,
     "scan_time_profile": "instantaneous",
     "physical_rolling_sample_mode": "subscan",
     "publish_odom_prior": true

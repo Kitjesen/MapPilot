@@ -374,12 +374,17 @@ def generate_scene_xml(
         raise ValueError(f"unsupported scene preset: {scene_preset}")
     floor_margin = 1.0
     floor_half_length = (float(length) + 2.0 * floor_margin) / 2.0
+    wall_half_width = float(width) / 2.0 + 0.05
+    back_wall_x = -floor_margin
+    front_wall_x = float(length) + floor_margin
     path.write_text(
         f"""<mujoco model="lingtu_mujoco_saved_map_gate">
   <worldbody>
     <geom name="floor" type="box" pos="{length / 2:.3f} 0 -0.025" size="{floor_half_length:.3f} {width / 2:.3f} 0.025"/>
     <geom name="left_rail" type="box" pos="{length / 2:.3f} {width / 2:.3f} 0.4" size="{floor_half_length:.3f} 0.05 0.4"/>
     <geom name="right_rail" type="box" pos="{length / 2:.3f} {-width / 2:.3f} 0.4" size="{floor_half_length:.3f} 0.05 0.4"/>
+    <geom name="back_wall" type="box" pos="{back_wall_x:.3f} 0 0.4" size="0.05 {wall_half_width:.3f} 0.4"/>
+    <geom name="front_wall" type="box" pos="{front_wall_x:.3f} 0 0.4" size="0.05 {wall_half_width:.3f} 0.4"/>
   </worldbody>
 </mujoco>
 """,
@@ -2582,7 +2587,9 @@ def run_gate(args: argparse.Namespace) -> dict[str, Any]:
     if args.map_source == "mujoco_lidar":
         map_start, _ = effective_start_goal(args)
         clip: dict[str, Any] = {"length": args.length, "width": args.width}
-        if scene_preset == "building":
+        if scene_preset == "corridor":
+            clip["margin"] = 1.1
+        elif scene_preset == "building":
             clip.update(building_scene_clip())
         elif scene_preset == "industrial_park":
             clip.update(_resolve_industrial_park_clip(args))
