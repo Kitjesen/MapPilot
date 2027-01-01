@@ -96,3 +96,178 @@ impl Obb3d {
         true
     }
 }
+
+/// Precomputed per-column 2D XY shadow + analytic Z-interval filter for an `Obb3d`.
+///
+/// Every rejection uses exact separating axes from `Obb3d::intersects_aabb`, so any
+/// voxel where `intersects_aabb` is true is guaranteed to have its Z bit set in `col_z_mask`.
+#[derive(Clone, Copy)]
+pub(super) struct ObbColFilter {
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    wx_lim: f64,
+    wy_lim: f64,
+    wz_lim: f64,
+    ex: [f64; 3],
+    ey: [f64; 3],
+    ez: [f64; 3],
+    r_ex: f64,
+    r_ey: f64,
+    r_ez: f64,
+    inv_ex2: f64,
+    inv_ey2: f64,
+    inv_ez2: f64,
+    r_z_ex: f64,
+    r_z_ey: f64,
+    r_z_ez: f64,
+}
+
+impl ObbColFilter {
+    #[inline(always)]
+    pub(super) fn new(obb: &Obb3d, hr: f64) -> Self {
+        Self {
+            cx: obb.center[0],
+            cy: obb.center[1],
+            cz: obb.center[2],
+            wx_lim: obb.world_ext[0] + hr + CONTACT_EPSILON,
+            wy_lim: obb.world_ext[1] + hr + CONTACT_EPSILON,
+            wz_lim: obb.world_ext[2] + hr + CONTACT_EPSILON,
+            ex: obb.ex,
+            ey: obb.ey,
+            ez: obb.ez,
+            r_ex: obb.half[0] + hr * (obb.aex[0] + obb.aex[1] + obb.aex[2]) + CONTACT_EPSILON,
+            r_ey: obb.half[1] + hr * (obb.aey[0] + obb.aey[1] + obb.aey[2]) + CONTACT_EPSILON,
+            r_ez: obb.half[2] + hr * (obb.aez[0] + obb.aez[1] + obb.aez[2]) + CONTACT_EPSILON,
+            inv_ex2: if obb.aex[2] > 1e-9 { 1.0 / obb.ex[2] } else { 0.0 },
+            inv_ey2: if obb.aey[2] > 1e-9 { 1.0 / obb.ey[2] } else { 0.0 },
+            inv_ez2: if obb.aez[2] > 1e-9 { 1.0 / obb.ez[2] } else { 0.0 },
+            r_z_ex: obb.half[1] * obb.aez[2]
+                + obb.half[2] * obb.aey[2]
+                + hr * (obb.aex[1] + obb.aex[0])
+                + CONTACT_EPSILON,
+            r_z_ey: obb.half[0] * obb.aez[2]
+                + obb.half[2] * obb.aex[2]
+                + hr * (obb.aey[1] + obb.aey[0])
+                + CONTACT_EPSILON,
+            r_z_ez: obb.half[0] * obb.aey[2]
+                + obb.half[1] * obb.aex[2]
+                + hr * (obb.aez[1] + obb.aez[0])
+                + CONTACT_EPSILON,
+        }
+    }
+
+    /// Tighten column scan range `[ix0, ix1]` at row `cy` using the 2D XY shadow axes.
+    /// Returns `None` when the entire row lies outside the OBB's XY projection.
+    #[inline(always)]
+    pub(super) fn row_ix_range(
+        &self,
+        cy: f64,
+        aabb_min_x: f64,
+        inv_res: f64,
+        ix0: usize,
+        ix1: usize,
+    ) -> Option<(usize, usize)> {
+        let ty = cy - self.cy;
+        if ty.abs() > self.wy_lim {
+            return None;
+        }
+        let mut tx_lo = -self.wx_lim;
+        let mut tx_hi = self.wx_lim;
+        for (e, r_z) in [
+            (self.ex, self.r_z_ex),
+            (self.ey, self.r_z_ey),
+            (self.ez, self.r_z_ez),
+        ] {
+            let p = ty * e[0];
+            if e[1].abs() <= 1e-9 {
+                if p.abs() > r_z {
+                    return None;
+                }
+            } else {
+                let inv = 1.0 / e[1];
+                let a = (p - r_z) * inv;
+                let b = (p + r_z) * inv;
+                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                if lo > tx_lo {
+                    tx_lo = lo;
+                }
+                if hi < tx_hi {
+                    tx_hi = hi;
+                }
+                if tx_lo > tx_hi {
+                    return None;
+                }
+            }
+        }
+        let c_lo = ((self.cx + tx_lo - aabb_min_x) * inv_res - 0.5 - 1e-9).ceil() as i64;
+        let c_hi = ((self.cx + tx_hi - aabb_min_x) * inv_res - 0.5 + 1e-9).floor() as i64;
+        if c_hi < ix0 as i64 || c_lo > ix1 as i64 || c_lo > c_hi {
+            return None;
+        }
+        Some((c_lo.max(ix0 as i64) as usize, c_hi.min(ix1 as i64) as usize))
+    }
+
+    #[inline(always)]
+    pub(super) fn col_z_mask(
+        &self,
+        cx: f64,
+        cy: f64,
+        aabb_min_z: f64,
+        inv_res: f64,
+        iz0: usize,
+        iz1: usize,
+    ) -> u128 {
+        let tx = cx - self.cx;
+        if tx.abs() > self.wx_lim {
+            return 0;
+        }
+        let ty = cy - self.cy;
+        if ty.abs() > self.wy_lim {
+            return 0;
+        }
+        if (-tx * self.ex[1] + ty * self.ex[0]).abs() > self.r_z_ex
+            || (-tx * self.ey[1] + ty * self.ey[0]).abs() > self.r_z_ey
+            || (-tx * self.ez[1] + ty * self.ez[0]).abs() > self.r_z_ez
+        {
+            return 0;
+        }
+        let mut tz_lo = -self.wz_lim;
+        let mut tz_hi = self.wz_lim;
+        for (e, r, inv_e2) in [
+            (self.ex, self.r_ex, self.inv_ex2),
+            (self.ey, self.r_ey, self.inv_ey2),
+            (self.ez, self.r_ez, self.inv_ez2),
+        ] {
+            let p = tx * e[0] + ty * e[1];
+            if inv_e2 == 0.0 {
+                if p.abs() > r {
+                    return 0;
+                }
+            } else {
+                let a = (-r - p) * inv_e2;
+                let b = (r - p) * inv_e2;
+                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                if lo > tz_lo {
+                    tz_lo = lo;
+                }
+                if hi < tz_hi {
+                    tz_hi = hi;
+                }
+                if tz_lo > tz_hi {
+                    return 0;
+                }
+            }
+        }
+        let u_lo = (self.cz + tz_lo - aabb_min_z) * inv_res - 0.5 - 1e-9;
+        let u_hi = (self.cz + tz_hi - aabb_min_z) * inv_res - 0.5 + 1e-9;
+        let c_lo = u_lo.ceil() as i64;
+        let c_hi = u_hi.floor() as i64;
+        if c_hi < iz0 as i64 || c_lo > iz1 as i64 || c_lo > c_hi {
+            return 0;
+        }
+        let lo = c_lo.max(iz0 as i64) as usize;
+        let hi = c_hi.min(iz1 as i64) as usize;
+        super::z_range_mask_u128(lo, hi)
+    }
+}

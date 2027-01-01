@@ -169,7 +169,7 @@ mod view_braking;
 mod tests;
 
 pub use grid::ScanGrid;
-use obb::Obb3d;
+use obb::{Obb3d, ObbColFilter};
 pub use support_cache::{
     SupportLayerCell, SupportSurfaceCache, SUP_AGREE2, SUP_DESPIKED, SUP_MULTI_LAYER,
     SUP_RAW_CENTER, SUP_VALID,

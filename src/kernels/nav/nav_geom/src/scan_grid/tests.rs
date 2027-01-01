@@ -6704,3 +6704,53 @@ fn escape_blind_cone_keeps_cliffs_vetoed() {
         "intervening obstacle inside shadow must not bridge to far floor"
     );
 }
+
+// Verify ObbColFilter scanline X-range and analytic Z-mask never miss any voxel
+// intersecting the 3D OBB under exact 15-axis SAT across yaw/pitch/roll poses.
+#[test]
+fn obb_col_filter_parity() {
+    let res = 0.08_f64;
+    let half_res = 0.5 * res;
+    let inv_res = 1.0 / res;
+    let aabb_min = [-0.80_f64, -0.80, -0.80];
+    let n = 20usize;
+    let hv = [half_res; 3];
+    let half = [0.50_f64, 0.30, 0.22];
+
+    for yaw_deg in [0.0_f64, 23.0, 45.0, 77.0, 125.0, -142.0] {
+        let (sy, cy) = yaw_deg.to_radians().sin_cos();
+        for pitch_deg in [-32.0_f64, 0.0, 18.0, 35.0] {
+            let (sp, cp) = pitch_deg.to_radians().sin_cos();
+            for roll_deg in [-18.0_f64, 0.0, 15.0] {
+                let (sr, cr) = roll_deg.to_radians().sin_cos();
+                let ex = [cy * cp, sy * cp, -sp];
+                let ey = [cy * sp * sr - sy * cr, sy * sp * sr + cy * cr, cp * sr];
+                let ez = [cy * sp * cr + sy * sr, sy * sp * cr - cy * sr, cp * cr];
+                let obb = Obb3d::new([0.03, -0.02, 0.05], half, ex, ey, ez);
+                let flt = ObbColFilter::new(&obb, half_res);
+                for iy in 0..n {
+                    let cy_v = aabb_min[1] + (iy as f64 + 0.5) * res;
+                    let span = flt.row_ix_range(cy_v, aabb_min[0], inv_res, 0, n - 1);
+                    for ix in 0..n {
+                        let cx_v = aabb_min[0] + (ix as f64 + 0.5) * res;
+                        let in_span = span.is_some_and(|(x0, x1)| ix >= x0 && ix <= x1);
+                        let zmask = if in_span {
+                            flt.col_z_mask(cx_v, cy_v, aabb_min[2], inv_res, 0, n - 1)
+                        } else {
+                            0
+                        };
+                        for iz in 0..n {
+                            let cz_v = aabb_min[2] + (iz as f64 + 0.5) * res;
+                            if obb.intersects_aabb([cx_v, cy_v, cz_v], hv) {
+                                assert!(
+                                    in_span && (zmask & (1u128 << iz)) != 0,
+                                    "ObbColFilter missed SAT hit at ({ix},{iy},{iz}) for yaw={yaw_deg} pitch={pitch_deg} roll={roll_deg} span={span:?} zmask={zmask:#x}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

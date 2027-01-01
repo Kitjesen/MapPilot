@@ -519,6 +519,8 @@ impl SupportSurfaceCache {
 
         let (sx_i, sy_i, sz_i) = (sx as i64, sy as i64, sz as i64);
         let mut any_hit = false;
+        let (mut hit_x0, mut hit_x1) = (sx, 0usize);
+        let (mut hit_y0, mut hit_y1) = (sy, 0usize);
         const SINGLE_RAW_MASK: u8 = SUP_VALID | SUP_RAW_CENTER | SUP_MULTI_LAYER | SUP_DESPIKED;
         const SINGLE_RAW_VAL: u8 = SUP_VALID | SUP_RAW_CENTER;
         for s in hb.samples() {
@@ -528,7 +530,8 @@ impl SupportSurfaceCache {
             if ix < 0 || ix >= sx_i || iy < 0 || iy >= sy_i || iz < 0 || iz >= sz_i {
                 continue;
             }
-            let col = (iy as usize) * sx + (ix as usize);
+            let (ux, uy) = (ix as usize, iy as usize);
+            let col = uy * sx + ux;
             let cell = self.primary[col];
             if (cell.flags & SINGLE_RAW_MASK) == SINGLE_RAW_VAL && cell.raw_iz as usize == iz as usize {
                 let lo = (s.center.z - s.half_size.z) as f32;
@@ -539,6 +542,10 @@ impl SupportSurfaceCache {
                 if hi > self.hit_z_hi[col] {
                     self.hit_z_hi[col] = hi;
                 }
+                hit_x0 = hit_x0.min(ux);
+                hit_x1 = hit_x1.max(ux);
+                hit_y0 = hit_y0.min(uy);
+                hit_y1 = hit_y1.max(uy);
                 any_hit = true;
             }
         }
@@ -576,11 +583,35 @@ impl SupportSurfaceCache {
             }
         };
 
-        for iy in 0..sy {
-            for ix in 0..sx {
+        let y_start = hit_y0.saturating_sub(1);
+        let y_end = (hit_y1 + 1).min(sy - 1);
+        let x_start = hit_x0.saturating_sub(1);
+        let x_end = (hit_x1 + 1).min(sx - 1);
+        for iy in y_start..=y_end {
+            for ix in x_start..=x_end {
                 let col = iy * sx + ix;
                 let cell = self.primary[col];
                 if (cell.flags & (SUP_VALID | SUP_MULTI_LAYER | SUP_DESPIKED)) != SUP_VALID {
+                    continue;
+                }
+                // Fast skip when neither center nor any 3x3 neighbor received a sub-voxel hit.
+                let mut near_hit = self.hit_z_lo[col].is_finite();
+                if !near_hit {
+                    for &(dx, dy) in &OFF_XY {
+                        let nx = ix as isize + dx;
+                        let ny = iy as isize + dy;
+                        if nx >= 0
+                            && nx < sx as isize
+                            && ny >= 0
+                            && ny < sy as isize
+                            && self.hit_z_lo[(ny as usize) * sx + (nx as usize)].is_finite()
+                        {
+                            near_hit = true;
+                            break;
+                        }
+                    }
+                }
+                if !near_hit {
                     continue;
                 }
                 let ref_iz = cell.raw_iz as usize;
