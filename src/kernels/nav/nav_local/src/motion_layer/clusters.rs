@@ -782,6 +782,8 @@ impl MotionLayer {
                 self.rim_queue_scratch.sort_unstable_by(|a, b| {
                     a.0.z.cmp(&b.0.z).then_with(|| a.0.y.cmp(&b.0.y)).then_with(|| a.0.x.cmp(&b.0.x))
                 });
+                // Post-confirmation bounded non-Static rim recovery (reusing persistent buffers),
+                // excluding persistent static walls so near-wall pedestrians do not bloat radius_xy.
                 let max_rim_r = (emitted.radius_xy + 0.55).min(emitted.radius_xy * 2.5 + 0.35);
                 let max_rim_r2 = max_rim_r * max_rim_r;
                 let max_z_hops = (2.0 * self.inv_voxel_size).ceil().clamp(6.0, 28.0) as u8;
@@ -818,6 +820,7 @@ impl MotionLayer {
                                 }
                                 let (nx, ny, nz) = (nc.x as f64, nc.y as f64, nc.z as f64);
                                 if (nx - cluster.x).powi(2) + (ny - cluster.y).powi(2) > max_rim_r2
+                                    || is_persistent_static(nx, ny, nz)
                                     || !self.current_dynamic_keys.insert(nk)
                                 {
                                     continue;

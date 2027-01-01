@@ -1132,14 +1132,17 @@ fn detours_around_predicted_pedestrian() {
         let t = 0.2 * (warm + 1) as f64;
         scene.ingest_cloud(origin, &make_cloud(&wall_pts, t), t, t);
     }
+    // Pedestrian approaches along -X from x=2.3..1.5 so its time-parameterized
+    // prediction intersects the robot's forward trajectory without relying on leaked
+    // static ankle voxels in LocalObstacleMap.
     for frame in 0..5 {
         let t = 1.0 + (frame as f64) * 0.2;
-        let py = -1.0_f32 + (frame as f32) * 0.25;
+        let px = 2.3_f32 - (frame as f32) * 0.20;
         let mut pts = wall_pts.clone();
         for ix in -1..=1 {
             for iy in -1..=1 {
                 for iz in 2..=12 {
-                    pts.push([1.5 + ix as f32 * 0.08, py + iy as f32 * 0.08, iz as f32 * 0.10]);
+                    pts.push([px + ix as f32 * 0.08, iy as f32 * 0.08, iz as f32 * 0.10]);
                 }
             }
         }

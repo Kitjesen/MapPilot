@@ -799,6 +799,16 @@ impl LocalSurfaceClassifier {
             })
         };
 
+        let metric_ring_ok = |ix: usize, iy: usize, cz: usize| -> bool {
+            let Some(zb) = z_bounds_at else {
+                return true;
+            };
+            let ring_tol = res + 0.04;
+            match zb(ix, iy, cz) {
+                Some((_, top_max)) => (top_max as f64 - rz_exp_m).abs() <= ring_tol,
+                None => ((aabb_min[2] + (cz as f64 + 0.5) * res) - rz_exp_m).abs() <= ring_tol,
+            }
+        };
         let seed_ring = |max_r: isize, min_d2_excl: isize, allow_core: bool,
                          best: &mut Option<(isize, usize)>, reached: &mut [u128], q: &mut Vec<(u16, u16, u32)>| {
             let max_r2 = max_r * max_r;
@@ -815,7 +825,7 @@ impl LocalSurfaceClassifier {
                     let z_ok = if in_core {
                         dz_abs <= seed_tol_cells && metric_seed_ok(ix as usize, iy as usize, cz)
                     } else {
-                        dz_abs <= 1 && !path_has_drop_air(dx, dy)
+                        dz_abs <= 1 && !path_has_drop_air(dx, dy) && metric_ring_ok(ix as usize, iy as usize, cz)
                     };
                     if z_ok && !is_wall_skirt(&self.meas_cols, ix, iy, cz) {
                         let score = dz_abs * 12 + d2;
@@ -829,7 +839,11 @@ impl LocalSurfaceClassifier {
         };
         seed_ring(crest_seed_r, -1, true, &mut best_seed, &mut self.reached_cols, &mut self.bfs_queue);
 
-        let max_fb_z_m = (rz_exp_m + cfg.max_step_height_m).min(robot_pos[2] - 0.08);
+        // Sparse fallback (1.35 m) searches descending treads/floor below expected ground;
+        // elevated uphill steps directly in front are already seeded by the 0.70 m core ring.
+        // Bounding upper fallback to `res + 0.04` prevents distant floating torso/ankle ghosts
+        // in floorless scenes from fabricating a phantom floor.
+        let max_fb_z_m = (rz_exp_m + (res + 0.04).min(cfg.max_step_height_m)).min(robot_pos[2] - 0.08);
         let max_fb_z = ((max_fb_z_m - aabb_min[2]) / res - 0.5).floor() as isize;
         let max_fb_z_hi = (((max_fb_z_m + METRIC_STEP_TOL_M) - aabb_min[2]) / res).floor() as isize;
         let seed_sparse_fallback = |fb_r_m: f64, fb_r_min: isize, z_drop_m: f64,
@@ -3906,5 +3920,36 @@ mod tests {
             has_voxel(&sup, sx, sy, 15, 8, z_top) && has_voxel(&obs, sx, sy, 15, 8, z_top + 3),
             "narrow handrail must keep floor below in SUPPORT and rail in OBSTACLE"
         );
+    }
+
+    // In a floorless 2.5D scan, distant floating ghosts at +0.18 m above expected foot elevation
+    // must not hijack the outer ring or sparse fallback to fabricate a phantom ground floor.
+    #[test]
+    fn distant_floating_ghost_no_floor_seed() {
+        let (sx, sy, sz, res) = (80usize, 40usize, 24usize, 0.08_f64);
+        let aabb_min = [-3.20, -1.60, -0.36];
+        let plane = sx * sy;
+        let mut meas_cols = vec![0u128; plane];
+        let kf_cols = vec![0u128; plane];
+        // Place a small floating ankle-ghost patch 1.6 m behind the robot at exact top_max = 0.24 m
+        // while expected ground is rz_exp_m = 0.45 - 0.39 = 0.06 m (+0.18 m above feet).
+        let iz_ghost = ((0.24 - aabb_min[2]) / res).floor() as usize;
+        for ix in 18..=21 {
+            for iy in 20..=22 {
+                meas_cols[iy * sx + ix] |= 1u128 << iz_ghost;
+            }
+        }
+        let cfg = LocalSurfaceConfig::default();
+        let mut clf = LocalSurfaceClassifier::default();
+        let bytes = (plane * sz).div_ceil(8);
+        let (mut sup, mut obs) = (vec![0u8; bytes], vec![0u8; bytes]);
+        let ok = clf.classify_with_prior_cols_z_rf(
+            sx, sy, sz, res, aabb_min, &meas_cols, &kf_cols, &kf_cols,
+            [0.0, 0.0, 0.45], cfg, None,
+            |_ix, _iy, iz| (iz == iz_ghost).then_some((0.24_f32, 0.24_f32)),
+            &mut sup, &mut obs,
+        );
+        let sup_cells: usize = clf.sup_cols().iter().map(|b| b.count_ones() as usize).sum();
+        assert!(!ok && sup_cells == 0, "floating +0.18 m ghost must not seed a phantom floor (ok={ok}, sup={sup_cells})");
     }
 }

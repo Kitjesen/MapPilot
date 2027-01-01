@@ -106,13 +106,21 @@ fn collect_dynamic_boxes(
     let (mut filter_boxes, mut clear_current, mut clear_wake) = (Vec::new(), Vec::new(), Vec::new());
     let floor_z = ground_z + 0.10;
     const FILTER_PAD_M: f64 = 0.08;
-    const CLEAR_PAD_M: f64 = 0.10;
+    const CLEAR_CORE_PAD_M: f64 = 0.03;
+    const CLEAR_HALO_PAD_M: f64 = 0.10;
 
     for c in motion_layer.observed_dynamic_clusters() {
         let base_r = c.radius_xy.max(0.15);
-        let (rf, rc) = (base_r + FILTER_PAD_M, base_r + CLEAR_PAD_M);
-        let (z_lo_f, z_hi_f) = ((c.min_z - FILTER_PAD_M).max(floor_z), c.max_z + FILTER_PAD_M);
-        let (z_lo_c, z_hi_c) = ((c.min_z - CLEAR_PAD_M).max(floor_z), c.max_z + CLEAR_PAD_M);
+        let (rf, rc_core, rc_halo) = (base_r + FILTER_PAD_M, base_r + CLEAR_CORE_PAD_M, base_r + CLEAR_HALO_PAD_M);
+        let grounded = c.min_z >= ground_z - 0.25 && c.min_z <= ground_z + 0.65;
+        let (z_lo_f, z_hi_f) = (
+            if grounded { floor_z } else { (c.min_z - FILTER_PAD_M).max(floor_z) },
+            c.max_z + FILTER_PAD_M,
+        );
+        let (z_lo_c, z_hi_c) = (
+            if grounded { floor_z } else { (c.min_z - CLEAR_HALO_PAD_M).max(floor_z) },
+            c.max_z + CLEAR_HALO_PAD_M,
+        );
         if !(c.x.is_finite()
             && c.y.is_finite()
             && rf.is_finite()
@@ -123,7 +131,10 @@ fn collect_dynamic_boxes(
             continue;
         }
         filter_boxes.push(([c.x - rf, c.y - rf, z_lo_f], [c.x + rf, c.y + rf, z_hi_f]));
-        clear_current.push(([c.x - rc, c.y - rc, z_lo_c], [c.x + rc, c.y + rc, z_hi_c]));
+        // Tight core clears previously stationary actors once confirmed moving; outer halo and
+        // swept wake use transient clearing so pedestrians passing near walls never carve walls.
+        clear_current.push(([c.x - rc_core, c.y - rc_core, z_lo_c], [c.x + rc_core, c.y + rc_core, z_hi_c]));
+        clear_wake.push(([c.x - rc_halo, c.y - rc_halo, z_lo_c], [c.x + rc_halo, c.y + rc_halo, z_hi_c]));
 
         if c.vx.is_finite() && c.vy.is_finite() {
             let speed = c.vx.hypot(c.vy);
@@ -133,7 +144,7 @@ fn collect_dynamic_boxes(
                 // Two compact trail boxes along motion vector avoid carving corridor walls.
                 for frac in [0.5, 1.0] {
                     let (px, py) = (c.x - ux * (step * frac), c.y - uy * (step * frac));
-                    clear_wake.push(([px - rc, py - rc, z_lo_c], [px + rc, py + rc, z_hi_c]));
+                    clear_wake.push(([px - rc_halo, py - rc_halo, z_lo_c], [px + rc_halo, py + rc_halo, z_hi_c]));
                 }
             }
         }
@@ -524,14 +535,23 @@ impl ObstacleScene3D {
         self.predictions.clear();
         if vol_count > 0 {
             let max_z_pad = (self.support_height_m - 0.06).max(self.grid_params.clearance_below_m);
+            let gz = ground_z as f64;
+            let floor_z = gz + 0.10;
             self.predictions.extend(self.motion_layer.predicted_volumes().iter().map(|v| {
+                // Keep Z lower bound aligned with `collect_dynamic_boxes` for grounded actors so
+                // ankle voxels filtered from `local_map` never fall into a Z-gap below `pred.min_z`.
+                let eff_min_z = if v.min_z >= gz - 0.25 && v.min_z <= gz + 0.65 {
+                    v.min_z.min(floor_z)
+                } else {
+                    v.min_z
+                };
                 LtScanPrediction {
                     start_x: v.start[0],
                     start_y: v.start[1],
                     end_x: v.end[0],
                     end_y: v.end[1],
                     radius: v.radius + self.grid_params.cylinder_radius_m,
-                    min_z: v.min_z - self.grid_params.clearance_above_m,
+                    min_z: eff_min_z - self.grid_params.clearance_above_m,
                     max_z: v.max_z + max_z_pad,
                 }
             }));

@@ -843,7 +843,11 @@ impl Mppi3dController {
                 cost += dist_c;
                 if tilted_terrain { cost += spd_c; } else { unobs_spd_pen += spd_c; }
             } else if let Some(sp) = step_sp {
-                if in_prefix { supported_prefix = supported_prefix.saturating_add(1); }
+                // Count actual spatial progress on observed floor so a stationary prefix (`u = 0`)
+                // cannot farm `supported_prefix >= 3` at the edge of an unobserved zone and stall.
+                if in_prefix && step_xy >= 0.025 {
+                    supported_prefix = supported_prefix.saturating_add(1);
+                }
                 if t >= 3 { supported_ahead = supported_ahead.saturating_add(1); }
                 let stair_ahead = !self.ref_is_flat && (eff_slope.abs() >= 0.14 || ref_stair_ahead);
                 if !(tilted_terrain || stair_ahead) {

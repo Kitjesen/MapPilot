@@ -1145,3 +1145,64 @@ fn fov_sliver_keeps_confirmed_coast() {
         "confirmed moving track clipped to tiny FoV-edge sliver must keep coasting"
     );
 }
+
+// Pedestrian walking parallel to a nearby static wall must not absorb freshly hit wall voxels
+// during post-confirmation rim recovery and bloat `radius_xy` across the corridor.
+#[test]
+fn near_wall_rim_recovery_ignores_static_wall() {
+    let mut cfg = LtMotionLayerConfig::default();
+    cfg.voxel_size_m = 0.08;
+    cfg.decay_s = 10.0;
+    cfg.ray_clear_max_range_m = 5.0;
+    cfg.max_clearing_rays = 1024;
+    cfg.dynamic_min_cells = 6;
+    cfg.dynamic_free_min_frames = 2;
+    cfg.dynamic_confirm_frames = 3;
+    cfg.dynamic_min_speed_mps = 0.25;
+    cfg.dynamic_max_speed_mps = 2.5;
+
+    let origin = LtSensorOrigin { x: 0.0, y: 0.0, z: 0.50, valid: 1 };
+    let mut clear_rays = Vec::new();
+    for iy in -10..=2 {
+        let y = iy as f32 * 0.08;
+        for iz in 2..=10 {
+            let z = iz as f32 * 0.08;
+            clear_rays.extend_from_slice(&[4.8, y, z, z]);
+        }
+    }
+    let mut layer = MotionLayer::new(cfg);
+    for s in [0.1, 0.2, 0.3] {
+        layer.update_from_scan(origin, &clear_rays, s, None);
+    }
+
+    // Pedestrian radius ~0.16 m walks at y = -0.64 right beside corridor wall at y = -0.92.
+    let wall_static = |_x: f64, y: f64, _z: f64| y <= -0.88;
+    for (k, cx) in [3.2_f32, 3.04, 2.88, 2.72].iter().enumerate() {
+        let t = 1.0 + k as f64 * 0.2;
+        let mut scan = Vec::new();
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for iz in 3..=9 {
+                    let z = iz as f32 * 0.08;
+                    scan.extend_from_slice(&[cx + dx as f32 * 0.08, -0.64 + dy as f32 * 0.08, z, z]);
+                }
+            }
+        }
+        // Freshly revealed corridor wall at y = -0.92 (1-frame Occupied, right beside pedestrian).
+        for ix in -4..=4 {
+            for iz in 2..=10 {
+                let z = iz as f32 * 0.08;
+                scan.extend_from_slice(&[cx + ix as f32 * 0.08, -0.92, z, z]);
+            }
+        }
+        layer.update_from_scan(origin, &scan, t, None);
+        let _ = layer.prepare_dynamic_clusters_with_static(8, t, wall_static);
+    }
+    let cs = layer.observed_dynamic_clusters();
+    assert_eq!(cs.len(), 1, "near-wall pedestrian must confirm");
+    assert!(
+        cs[0].radius_xy <= 0.28,
+        "rim recovery must not absorb adjacent wall and bloat radius_xy (got {:.3})",
+        cs[0].radius_xy
+    );
+}
