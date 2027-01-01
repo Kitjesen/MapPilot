@@ -691,28 +691,25 @@ fn has_trench_below_metric(
     lvls.iter().any(|&(_, oidx)| {
         let oz = obs_z[oidx as usize];
         let drop = cand_z - oz;
-        // Below a walked trajectory prior, surfaces >= 0.90 m down belong to a separate lower
-        // architectural layer (e.g. lower-story ceiling/slab), matching TGS-Planner's
-        // `near_drop_maximum = 0.85 m` / `min_layer_separation = 0.90 m`.
-        if drop < 0.30 || (from_traj_prior && drop >= 0.90) {
-            return false;
-        }
-        // An observed surface `oz` with a full-height empty room (>= 1.80 m clear below it)
-        // in the same column is a lower-story ceiling, not a walkable floor under a desk.
+        // Separate lower layer (>= 0.90 m below walked trajectory, matching TGS-Planner's
+        // min_layer_separation) or a lower-story ceiling (>= 1.80 m empty room below `oz`)
+        // is never a trench on this floor.
         let oz_is_ceiling = drop > 0.60
             && metric.grid.get(x, y).is_some_and(|col| {
-                let mut best_below = f32::NEG_INFINITY;
-                for &(_, i) in col {
-                    let top = metric.max_z[i as usize];
-                    if top < oz - 0.15 && top > best_below {
-                        best_below = top;
-                    }
-                }
-                best_below.is_finite() && (oz - best_below) >= 1.80
+                col.iter()
+                    .filter_map(|&(_, i)| {
+                        let top = metric.max_z[i as usize];
+                        (top < oz - 0.15).then_some(top)
+                    })
+                    .reduce(f32::max)
+                    .is_some_and(|below| oz - below >= 1.80)
             });
-        // Reject (0.60, 0.90) outside trajectory-prior (desks over floor in close_holes)
-        // unless `oz` is a lower-story ceiling, and reject ground-backed [0.30, 0.60] curbs.
-        if (drop > 0.60 && drop < 0.90 && !from_traj_prior && !oz_is_ceiling)
+        if drop < 0.30 || (from_traj_prior && drop >= 0.90) || oz_is_ceiling {
+            return false;
+        }
+        // Reject (0.60, 0.90) desks over ground outside trajectory prior, and
+        // ground-backed [0.30, 0.60] curbs/retaining walls.
+        if (drop > 0.60 && drop < 0.90 && !from_traj_prior)
             || (drop <= 0.60 && occ_any(x, y, &|i| metric.max_z[i] > oz - 0.60 && metric.min_z[i] < oz - 0.15))
         {
             return true;

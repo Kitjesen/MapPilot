@@ -152,10 +152,16 @@ def test_every_native_inspection_c_export_has_a_catch_all_exception_boundary() -
         "lingtu_inspection_store_last_error",
         "lingtu_inspection_string_free",
     }
+    assert "catch_unwind(" in _rust_function_body(source, "with_handle<T>")
+    assert "with_handle(" in _rust_function_body(source, "with_store_i32")
+    assert "with_handle(" in _rust_function_body(source, "with_store_json")
     for export in sorted(exports):
         body = _rust_function_body(source, export)
         if export in infallible_getters:
             for forbidden in ("unwrap", "expect", "panic!", "assert"):
                 assert forbidden not in body, f"{export} can panic across the C ABI"
         else:
-            assert "catch_unwind(" in body, f"{export} is missing its Rust C ABI panic boundary"
+            has_boundary = any(
+                token in body for token in ("catch_unwind(", "with_handle(", "with_store_i32(", "with_store_json(")
+            )
+            assert has_boundary, f"{export} is missing its Rust C ABI panic boundary"

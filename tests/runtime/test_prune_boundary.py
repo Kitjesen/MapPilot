@@ -30,7 +30,8 @@ def test_prune_build_only_builds_production_cleaner() -> None:
 def test_save_pipeline_uses_prune() -> None:
     assert not (ROOT / "src/maps/cpp/build/pipeline.cpp").exists()
     save_coord = (ROOT / "src/kernels/maps/maps_rt/src/save_coord.rs").read_text(encoding="utf-8")
-    assert "lingtu_map_core_rs::dufo::{clean_static_map, CleanStaticOptions}" in save_coord
+    assert "use lingtu_map_core_rs::dufo::{" in save_coord
+    assert "clean_static_map" in save_coord and "CleanStaticOptions" in save_coord
     assert "opts.apply_to_map = true;" in save_coord
     assert "opts.overwrite = true;" in save_coord
     assert "clean_static_map(&opts)" in save_coord

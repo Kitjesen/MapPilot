@@ -1577,8 +1577,11 @@ def test_operator_motion_observability_consumers_are_truthful() -> None:
         ("native_nav_runtime", "out", "operator_motion_ack"),
         ("operator_motion_adapter", "in", "operator_motion_ack"),
     }
-    assert "op_ack_sub: session.declare_typed_subscriber(" in client_rs
-    assert "topics::OPERATOR_MOTION_ACK.wire_key" in client_rs
+    assert (
+        "op_ack_sub: session.declare_typed_subscriber(" in client_rs
+        or "op_rpc: rpc!(topics::OPERATOR_MOTION_CONTROL, topics::OPERATOR_MOTION_ACK" in client_rs
+    )
+    assert "topics::OPERATOR_MOTION_ACK" in client_rs
 
     assert status["consumers"] == []
     assert status["external_diagnostics_subscribable"] is True
