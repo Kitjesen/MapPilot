@@ -24,20 +24,12 @@ pub const LT_TRIGGER_LOCAL_PLANNING_BLOCKED: i32 = 0;
 pub const LT_TRIGGER_UNLOCATED_BLOCKED: i32 = 1;
 pub const LT_TRIGGER_RECOVERY_DONE: i32 = 2;
 
-pub const LT_FSM_CFG_OK: i32 = 0;
-pub const LT_FSM_CFG_ERR_BACKOFF: i32 = 1;
-pub const LT_FSM_CFG_ERR_PROGRESS_RESET: i32 = 2;
-pub const LT_FSM_CFG_ERR_MAX_RECOVERIES: i32 = 3;
-
 const MAX_REPLANS_BEFORE_RECOVERY: i32 = 3;
 const FAILED_REPLANS_BEFORE_RECOVERY: i32 = 2;
 const MAX_CONSECUTIVE_FAILED_REPLANS: i32 = 3;
 const MAX_STAGNANT_REPLANS: i32 = 8;
 const SURROUNDED_RECOVERY_HOLD_S: f64 = 0.15;
-/// Upper bound on temporary blockage lifetime so passing pedestrians cannot
-/// wall off corridors for minutes when callers pass a large TTL.
-pub const DEFAULT_BLOCKAGE_TTL_S: f64 = 20.0;
-/// Shorter lifetime for unpromoted near-start `deferred_blockage` entries.
+const DEFAULT_BLOCKAGE_TTL_S: f64 = 20.0;
 const DEFERRED_BLOCKAGE_TTL_S: f64 = 8.0;
 const DEFAULT_BLOCK_RADIUS_M: f64 = 0.3;
 const MIN_BLOCK_RADIUS_M: f64 = 0.05;
@@ -45,7 +37,6 @@ const START_MARGIN_M: f64 = 0.05;
 const BLOCK_HALF_HEIGHT_M: f64 = 0.45;
 const MERGE_DISTANCE_M: f64 = 0.15;
 
-#[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct LtNavFsmConfig {
     pub backoff_s: f64,
@@ -56,16 +47,10 @@ pub struct LtNavFsmConfig {
 
 impl Default for LtNavFsmConfig {
     fn default() -> Self {
-        Self {
-            backoff_s: 0.0,
-            progress_reset_m: 0.5,
-            max_recoveries: 0,
-            _pad: 0,
-        }
+        Self { backoff_s: 0.0, progress_reset_m: 0.5, max_recoveries: 0, _pad: 0 }
     }
 }
 
-#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LtNavFsmBlockedRegion {
     pub center_x: f64,
@@ -88,7 +73,7 @@ impl MapIdentity {
         !self.map_id.is_empty() && self.content_epoch > 0 && !self.frame_id.is_empty()
     }
 
-    pub fn same_map(&self, other: &Self) -> bool {
+    fn same_map(&self, other: &Self) -> bool {
         self.map_id == other.map_id && self.content_epoch == other.content_epoch
     }
 }
@@ -108,20 +93,19 @@ pub struct GoalReplanIdentity {
     pub map_identity: MapIdentity,
 }
 
-impl GoalReplanIdentity {
-    fn same_blocked_goal(&self, other: &Self) -> bool {
-        self.task_id == other.task_id
-            && self.request_id == other.request_id
-            && self.map_identity.same_map(&other.map_identity)
-    }
-}
-
 #[derive(Clone, Debug)]
 struct DeferredBlockage {
     center: [f64; 3],
     desired_radius_m: f64,
     obstacle_generation: u64,
     recorded_at_s: Option<f64>,
+}
+
+fn blocked_region(pt: [f64; 3], radius_xy_m: f64) -> LtNavFsmBlockedRegion {
+    LtNavFsmBlockedRegion {
+        center_x: pt[0], center_y: pt[1], center_z: pt[2], radius_xy_m,
+        min_z: pt[2] - BLOCK_HALF_HEIGHT_M, max_z: pt[2] + BLOCK_HALF_HEIGHT_M,
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -159,19 +143,6 @@ pub struct NavOverlay {
     pub blocked_regions: Vec<LtNavFsmBlockedRegion>,
 }
 
-pub fn validate_fsm_config(cfg: &LtNavFsmConfig) -> i32 {
-    if !cfg.backoff_s.is_finite() || cfg.backoff_s < 0.0 {
-        return LT_FSM_CFG_ERR_BACKOFF;
-    }
-    if !cfg.progress_reset_m.is_finite() || cfg.progress_reset_m <= 0.0 {
-        return LT_FSM_CFG_ERR_PROGRESS_RESET;
-    }
-    if cfg.max_recoveries < 0 {
-        return LT_FSM_CFG_ERR_MAX_RECOVERIES;
-    }
-    LT_FSM_CFG_OK
-}
-
 #[derive(Clone, Debug)]
 pub struct NavFsm {
     config: LtNavFsmConfig,
@@ -187,7 +158,6 @@ pub struct NavFsm {
     stuck_poses: Vec<[f64; 3]>,
     corridor_origin: Option<[f64; 2]>,
     corridor_max_dist_m: f64,
-
     task_id: String,
     request_id: String,
     active_goal_epoch: u64,
@@ -196,7 +166,6 @@ pub struct NavFsm {
     deadline_s: f64,
     last_time_s: Option<f64>,
     reason: String,
-
     blocked_goal: Option<GoalReplanIdentity>,
     blocked_regions: Vec<TrackedBlockage>,
     blocked_obstacle_generation: u64,
@@ -206,9 +175,14 @@ pub struct NavFsm {
 
 impl NavFsm {
     pub fn new(config: LtNavFsmConfig) -> Result<Self, i32> {
-        let rc = validate_fsm_config(&config);
-        if rc != LT_FSM_CFG_OK {
-            return Err(rc);
+        if !config.backoff_s.is_finite() || config.backoff_s < 0.0 {
+            return Err(1);
+        }
+        if !config.progress_reset_m.is_finite() || config.progress_reset_m <= 0.0 {
+            return Err(2);
+        }
+        if config.max_recoveries < 0 {
+            return Err(3);
         }
         Ok(Self {
             config,
@@ -240,18 +214,29 @@ impl NavFsm {
         })
     }
 
+    #[inline]
     pub fn state(&self) -> i32 {
         self.state
     }
 
+    #[inline]
     pub fn recovering(&self) -> bool {
         self.state == LT_NAV_STATE_RECOVERING
     }
 
-    pub fn attempt_active(&self) -> bool {
+    #[inline]
+    pub fn backoff_pending(&self, now_s: f64) -> bool {
+        self.backoff_pending && (!now_s.is_finite() || now_s < self.deadline_s)
+    }
+
+    #[inline]
+    pub fn replan_in_flight(&self) -> bool {
+        self.replan_in_flight
+    }
+
+    fn attempt_active(&self) -> bool {
         self.state == LT_NAV_STATE_RECOVERING
-            || (self.state == LT_NAV_STATE_PLANNING
-                && (self.backoff_pending || self.replan_in_flight))
+            || (self.state == LT_NAV_STATE_PLANNING && (self.backoff_pending || self.replan_in_flight))
     }
 
     pub fn snapshot(&self) -> NavFsmSnapshot {
@@ -270,10 +255,23 @@ impl NavFsm {
         }
     }
 
-    fn set_state(&mut self, next: i32, reason: &str) {
-        self.state = next;
+    fn set_reason(&mut self, reason: &str) {
         self.reason.clear();
         self.reason.push_str(reason);
+    }
+
+    fn set_state(&mut self, next: i32, reason: &str) {
+        self.state = next;
+        self.set_reason(reason);
+    }
+
+    fn decide(&mut self, action: i32, reason: &str) -> NavDecision {
+        self.set_reason(reason);
+        self.decision(action)
+    }
+
+    fn decision(&self, action: i32) -> NavDecision {
+        NavDecision { action, reason: self.reason.clone() }
     }
 
     fn valid_goal(goal: &NavGoal) -> bool {
@@ -287,13 +285,14 @@ impl NavFsm {
         self.has_goal && self.task_id == goal.task_id && self.request_id == goal.request_id
     }
 
+    fn same_map_as(&self, map: &MapIdentity) -> bool {
+        self.map_identity.as_ref().is_some_and(|m| m.same_map(map))
+    }
+
     fn same_token(&self, goal: &NavGoal) -> bool {
         self.same_key(goal)
             && self.active_goal_epoch == goal.active_goal_epoch
-            && self
-                .map_identity
-                .as_ref()
-                .is_some_and(|m| m.same_map(&goal.map_identity))
+            && self.same_map_as(&goal.map_identity)
     }
 
     fn valid_time(&mut self, now_s: f64) -> bool {
@@ -301,11 +300,9 @@ impl NavFsm {
             self.cancel_attempt("invalid_time");
             return false;
         }
-        if let Some(last) = self.last_time_s {
-            if now_s < last {
-                self.cancel_attempt("clock_regression");
-                return false;
-            }
+        if self.last_time_s.is_some_and(|last| now_s < last) {
+            self.cancel_attempt("clock_regression");
+            return false;
         }
         self.last_time_s = Some(now_s);
         true
@@ -319,6 +316,18 @@ impl NavFsm {
         self.has_goal = true;
     }
 
+    fn clear_pending_flags(&mut self) {
+        self.backoff_pending = false;
+        self.replan_in_flight = false;
+        self.deadline_s = 0.0;
+    }
+
+    fn reset_retry_counters(&mut self) {
+        self.recoveries = 0;
+        self.replans_at_anchor = 0;
+        self.consecutive_failed_replans = 0;
+    }
+
     fn clear_blockages(&mut self) {
         self.blocked_regions.clear();
         self.blocked_obstacle_generation = 0;
@@ -326,458 +335,41 @@ impl NavFsm {
     }
 
     fn reset_attempt_state(&mut self) {
-        self.backoff_pending = false;
-        self.replan_in_flight = false;
-        self.recoveries = 0;
-        self.replans_at_anchor = 0;
+        self.clear_pending_flags();
+        self.reset_retry_counters();
         self.stagnant_replans = 0;
         self.best_goal_dist_m = None;
-        self.consecutive_failed_replans = 0;
         self.anchor = None;
         self.stuck_poses.clear();
         self.corridor_origin = None;
         self.corridor_max_dist_m = 0.0;
-        self.deadline_s = 0.0;
         self.blocked_goal = None;
         self.clear_blockages();
     }
 
     fn record_stuck_pose(&mut self, pos: Option<[f64; 3]>) {
-        let Some(p) = pos.filter(|p| p[0].is_finite() && p[1].is_finite()) else {
-            return;
-        };
-        if self.corridor_origin.is_none() {
-            self.corridor_origin = Some([p[0], p[1]]);
-        }
+        let Some(p) = pos.filter(|p| p[0].is_finite() && p[1].is_finite()) else { return };
+        self.corridor_origin.get_or_insert([p[0], p[1]]);
         let p3 = [p[0], p[1], if p[2].is_finite() { p[2] } else { 0.0 }];
-        if self
-            .stuck_poses
-            .iter()
-            .any(|s| (p3[0] - s[0]).hypot(p3[1] - s[1]).hypot(p3[2] - s[2]) < 0.25)
-        {
+        if self.stuck_poses.iter().any(|s| (p3[0] - s[0]).hypot(p3[1] - s[1]).hypot(p3[2] - s[2]) < 0.25) {
             return;
         }
-        if self.stuck_poses.len() >= 4 {
-            self.stuck_poses.remove(0);
-        }
+        if self.stuck_poses.len() >= 4 { self.stuck_poses.remove(0); }
         self.stuck_poses.push(p3);
     }
 
     fn cancel_attempt(&mut self, reason: &str) {
-        self.backoff_pending = false;
-        self.replan_in_flight = false;
-        self.deadline_s = 0.0;
-        if self.has_goal {
-            self.set_state(LT_NAV_STATE_CANCELLED, reason);
-        } else {
-            self.set_state(LT_NAV_STATE_IDLE, reason);
-        }
-    }
-
-    fn clear_goal(&mut self) {
-        self.task_id.clear();
-        self.request_id.clear();
-        self.active_goal_epoch = 0;
-        self.map_identity = None;
-        self.has_goal = false;
-    }
-
-    fn decision(&self, action: i32) -> NavDecision {
-        NavDecision {
-            action,
-            reason: self.reason.clone(),
-        }
+        self.clear_pending_flags();
+        self.set_state(if self.has_goal { LT_NAV_STATE_CANCELLED } else { LT_NAV_STATE_IDLE }, reason);
     }
 
     fn cancel_stale_token(&mut self, goal: &NavGoal) -> NavDecision {
-        let same_map = goal.map_identity.valid()
-            && self
-                .map_identity
-                .as_ref()
-                .is_some_and(|m| m.same_map(&goal.map_identity));
-        self.cancel_attempt(if same_map {
-            "stale_active_goal_epoch"
-        } else {
-            "stale_map_identity"
-        });
+        let same_map = goal.map_identity.valid() && self.same_map_as(&goal.map_identity);
+        self.cancel_attempt(if same_map { "stale_active_goal_epoch" } else { "stale_map_identity" });
         self.decision(LT_NAV_ACTION_CANCEL)
     }
 
-    fn start_recovery_or_fail(&mut self, exhausted_reason: &str) -> NavDecision {
-        if self.recoveries >= self.config.max_recoveries {
-            self.cancel_attempt(exhausted_reason);
-            return self.decision(LT_NAV_ACTION_FAIL);
-        }
-        self.recoveries += 1;
-        self.replans_at_anchor = 0;
-        self.consecutive_failed_replans = 0;
-        if self.recoveries == self.config.max_recoveries {
-            self.clear_blockages();
-        }
-        self.backoff_pending = false;
-        self.replan_in_flight = false;
-        self.deadline_s = 0.0;
-        self.set_state(LT_NAV_STATE_RECOVERING, "start_rotate_recovery");
-        self.decision(LT_NAV_ACTION_START_RECOVERY)
-    }
-
-    pub fn observe_goal(&mut self, goal: &NavGoal, now_s: f64) -> NavDecision {
-        if !self.valid_time(now_s) {
-            return self.decision(LT_NAV_ACTION_REJECT);
-        }
-        if !Self::valid_goal(goal) {
-            self.cancel_attempt("invalid_goal_identity");
-            return self.decision(LT_NAV_ACTION_REJECT);
-        }
-        if !self.has_goal {
-            self.bind_goal(goal);
-            self.reset_attempt_state();
-            self.set_state(LT_NAV_STATE_CONTROLLING, "new_goal_observed");
-            return self.decision(LT_NAV_ACTION_NONE);
-        }
-        if !self.same_key(goal) {
-            let superseded_active = self.attempt_active();
-            self.bind_goal(goal);
-            self.reset_attempt_state();
-            self.set_state(
-                LT_NAV_STATE_CONTROLLING,
-                if superseded_active {
-                    "superseded_by_new_goal"
-                } else {
-                    "new_goal_observed"
-                },
-            );
-            return self.decision(if superseded_active {
-                LT_NAV_ACTION_CANCEL
-            } else {
-                LT_NAV_ACTION_NONE
-            });
-        }
-        let same_map = self
-            .map_identity
-            .as_ref()
-            .is_some_and(|m| m.same_map(&goal.map_identity));
-        if !same_map {
-            let newer_map = self.map_identity.as_ref().is_none_or(|m| {
-                m.map_id != goal.map_identity.map_id
-                    || goal.map_identity.content_epoch > m.content_epoch
-            });
-            let was_active = self.attempt_active();
-            self.clear_blockages();
-            self.blocked_goal = None;
-            if was_active {
-                self.cancel_attempt("map_identity_changed");
-                self.map_identity = Some(goal.map_identity.clone());
-                self.active_goal_epoch = goal.active_goal_epoch;
-                return self.decision(LT_NAV_ACTION_CANCEL);
-            }
-            if self.state == LT_NAV_STATE_CANCELLED {
-                if newer_map {
-                    self.map_identity = Some(goal.map_identity.clone());
-                    self.active_goal_epoch = goal.active_goal_epoch;
-                    self.reset_attempt_state();
-                    self.set_state(LT_NAV_STATE_CONTROLLING, "map_identity_advanced");
-                    return self.decision(LT_NAV_ACTION_NONE);
-                }
-                self.reason = "stale_map_identity".to_string();
-                return self.decision(LT_NAV_ACTION_REJECT);
-            }
-            self.map_identity = Some(goal.map_identity.clone());
-            self.active_goal_epoch = goal.active_goal_epoch;
-            if self.state == LT_NAV_STATE_PAUSED {
-                self.backoff_pending = false;
-                self.replan_in_flight = false;
-                self.deadline_s = 0.0;
-                self.set_state(LT_NAV_STATE_CONTROLLING, "map_identity_advanced");
-            } else {
-                self.reason = "map_identity_advanced".to_string();
-            }
-            return self.decision(LT_NAV_ACTION_NONE);
-        }
-        if goal.active_goal_epoch != self.active_goal_epoch {
-            if self.attempt_active() {
-                self.cancel_attempt("active_goal_epoch_changed");
-                self.active_goal_epoch = goal.active_goal_epoch;
-                return self.decision(LT_NAV_ACTION_CANCEL);
-            }
-            if self.state == LT_NAV_STATE_CANCELLED {
-                if goal.active_goal_epoch > self.active_goal_epoch {
-                    self.active_goal_epoch = goal.active_goal_epoch;
-                    self.reset_attempt_state();
-                    self.set_state(LT_NAV_STATE_CONTROLLING, "active_goal_epoch_advanced");
-                    return self.decision(LT_NAV_ACTION_NONE);
-                }
-                self.reason = "stale_active_goal_epoch".to_string();
-                return self.decision(LT_NAV_ACTION_REJECT);
-            }
-            self.active_goal_epoch = goal.active_goal_epoch;
-            if self.state == LT_NAV_STATE_PAUSED {
-                self.backoff_pending = false;
-                self.replan_in_flight = false;
-                self.deadline_s = 0.0;
-                self.set_state(LT_NAV_STATE_CONTROLLING, "active_goal_epoch_advanced");
-            } else {
-                self.reason = "active_goal_epoch_advanced".to_string();
-            }
-            return self.decision(LT_NAV_ACTION_NONE);
-        }
-        if self.state == LT_NAV_STATE_PAUSED {
-            if self.backoff_pending || self.replan_in_flight {
-                self.set_state(LT_NAV_STATE_PLANNING, "resumed_to_planning");
-            } else {
-                self.set_state(LT_NAV_STATE_CONTROLLING, "resumed_to_controlling");
-            }
-            return self.decision(LT_NAV_ACTION_NONE);
-        }
-        self.reason = "goal_unchanged".to_string();
-        self.decision(LT_NAV_ACTION_NONE)
-    }
-
-    /// Tracks 3D progress toward `goal_pos`; every `>= progress_reset_m` improvement
-    /// ratchets `best_goal_dist_m` and clears `stagnant_replans` so long-distance trips
-    /// never hit a lifetime replan cap.
-    pub fn observe_progress_toward(&mut self, pos: [f64; 3], goal_pos: [f64; 3]) {
-        if self.state != LT_NAV_STATE_CONTROLLING || !pos[0].is_finite() || !pos[1].is_finite() {
-            return;
-        }
-        let dist_3d = |a: [f64; 3], b: [f64; 3]| {
-            let dz = if a[2].is_finite() && b[2].is_finite() {
-                a[2] - b[2]
-            } else {
-                0.0
-            };
-            (a[0] - b[0]).hypot(a[1] - b[1]).hypot(dz)
-        };
-        if goal_pos[0].is_finite() && goal_pos[1].is_finite() {
-            let dist = dist_3d(pos, goal_pos);
-            match self.best_goal_dist_m {
-                None => self.best_goal_dist_m = Some(dist),
-                Some(best) if dist <= best - self.config.progress_reset_m => {
-                    self.best_goal_dist_m = Some(dist);
-                    self.stagnant_replans = 0;
-                }
-                Some(_) => {}
-            }
-        }
-        let Some(anchor) = self.anchor else {
-            return;
-        };
-        let cleared_anchor = dist_3d(pos, anchor) >= self.config.progress_reset_m;
-        let cleared_stuck = self
-            .stuck_poses
-            .iter()
-            .all(|s| dist_3d(pos, *s) >= self.config.progress_reset_m);
-        if cleared_anchor && cleared_stuck {
-            // Stop resetting recovery/replan budgets only when replans stop making net
-            // progress toward the goal (e.g. pacing inside a sealed room).
-            let stagnant =
-                self.best_goal_dist_m.is_some() && self.stagnant_replans >= MAX_STAGNANT_REPLANS;
-            if !stagnant {
-                self.recoveries = 0;
-                self.replans_at_anchor = 0;
-                self.consecutive_failed_replans = 0;
-            }
-            self.anchor = None;
-            self.stuck_poses.clear();
-            self.corridor_origin = None;
-            self.corridor_max_dist_m = 0.0;
-            self.deferred_blockage = None;
-            // Retain blocked_regions while detouring for the active goal/map.
-        }
-    }
-
-    pub fn on_trigger(
-        &mut self,
-        goal: &NavGoal,
-        kind: i32,
-        pos: Option<[f64; 3]>,
-        now_s: f64,
-        stop_confirmed: bool,
-        trigger_reason: &str,
-    ) -> NavDecision {
-        // Validate time, goal identity, token, expected state, and stop confirmation
-        // BEFORE mutating anchor, recovery counters, or corridor progress state.
-        if !self.valid_time(now_s) {
-            return self.decision(LT_NAV_ACTION_REJECT);
-        }
-        if !Self::valid_goal(goal) {
-            self.cancel_attempt("invalid_goal_identity");
-            return self.decision(LT_NAV_ACTION_REJECT);
-        }
-        let valid_pos = pos.filter(|p| p[0].is_finite() && p[1].is_finite());
-
-        if kind == LT_TRIGGER_RECOVERY_DONE {
-            if !self.has_goal || !self.same_key(goal) {
-                self.reason = "recovery_done_for_unknown_goal".to_string();
-                return self.decision(LT_NAV_ACTION_IGNORE);
-            }
-            if !self.same_token(goal) {
-                return self.cancel_stale_token(goal);
-            }
-            if self.state == LT_NAV_STATE_CANCELLED {
-                return self.decision(LT_NAV_ACTION_REJECT);
-            }
-            if self.state != LT_NAV_STATE_RECOVERING {
-                self.reason = "not_recovering".to_string();
-                return self.decision(LT_NAV_ACTION_IGNORE);
-            }
-            if !stop_confirmed {
-                self.reason = "stop_pending".to_string();
-                return self.decision(LT_NAV_ACTION_HOLD);
-            }
-            let min_backoff = if trigger_reason == "recovery_surrounded_blocked" {
-                SURROUNDED_RECOVERY_HOLD_S
-            } else {
-                0.0
-            };
-            let backoff_s = if min_backoff > self.config.backoff_s {
-                min_backoff
-            } else {
-                self.config.backoff_s
-            };
-            if (backoff_s > 0.0 && now_s == f64::MAX) || now_s > f64::MAX - backoff_s {
-                self.cancel_attempt("deadline_overflow");
-                return self.decision(LT_NAV_ACTION_REJECT);
-            }
-
-            let moved_from_anchor_m = self
-                .anchor
-                .zip(valid_pos)
-                .map_or(0.0, |(a, p)| (p[0] - a[0]).hypot(p[1] - a[1]));
-            let dist_origin = self
-                .corridor_origin
-                .zip(valid_pos)
-                .map_or(0.0, |(o, p)| (p[0] - o[0]).hypot(p[1] - o[1]));
-            // Keep dead-end backup re-anchoring and reject short recovery ping-pong; reset
-            // only on genuine multi-meter monotonic escape along a narrow corridor.
-            let near_anchor_blockage = self.deferred_blockage.is_some()
-                || self.anchor.is_some_and(|a| {
-                    self.blocked_regions.iter().any(|b| {
-                        (b.region.center_x - a[0]).hypot(b.region.center_y - a[1])
-                            <= b.region.radius_xy_m + 1.5
-                    })
-                });
-            let monotonic_corridor = dist_origin >= self.corridor_max_dist_m + 1.5;
-            let reset_budget = trigger_reason == "escape_recovery_done"
-                && moved_from_anchor_m >= self.config.progress_reset_m.max(2.0)
-                && !near_anchor_blockage
-                && monotonic_corridor;
-            if reset_budget {
-                self.corridor_max_dist_m = dist_origin;
-                self.recoveries = 0;
-                self.replans_at_anchor = 0;
-                self.consecutive_failed_replans = 0;
-                self.anchor = None;
-            } else {
-                self.anchor = valid_pos;
-            }
-            self.deadline_s = now_s + backoff_s;
-            self.backoff_pending = true;
-            self.replan_in_flight = false;
-            self.set_state(LT_NAV_STATE_PLANNING, "backoff_pending");
-            return self.decision(LT_NAV_ACTION_HOLD);
-        }
-
-        if !self.has_goal || !self.same_key(goal) {
-            self.bind_goal(goal);
-            self.reset_attempt_state();
-            self.set_state(LT_NAV_STATE_CONTROLLING, "new_goal_observed");
-        }
-        if !self.same_token(goal) {
-            return self.cancel_stale_token(goal);
-        }
-        if self.state == LT_NAV_STATE_CANCELLED {
-            return self.decision(LT_NAV_ACTION_REJECT);
-        }
-        if self.state == LT_NAV_STATE_PAUSED {
-            self.reason = "task_paused".to_string();
-            return self.decision(LT_NAV_ACTION_IGNORE);
-        }
-        if self.state == LT_NAV_STATE_RECOVERING {
-            self.reason = "recovery_already_active".to_string();
-            return self.decision(LT_NAV_ACTION_HOLD);
-        }
-        if self.replan_in_flight {
-            self.reason = "replan_already_in_flight".to_string();
-            return self.decision(LT_NAV_ACTION_HOLD);
-        }
-
-        let escalate_to_recovery = kind == LT_TRIGGER_UNLOCATED_BLOCKED
-            || (self.config.max_recoveries > 0
-                && self.replans_at_anchor + 1 >= MAX_REPLANS_BEFORE_RECOVERY);
-        if !escalate_to_recovery && self.state == LT_NAV_STATE_PLANNING && self.backoff_pending {
-            self.reason = "backoff_already_pending".to_string();
-            return self.decision(LT_NAV_ACTION_HOLD);
-        }
-        if !stop_confirmed {
-            self.reason = "stop_pending".to_string();
-            return self.decision(LT_NAV_ACTION_HOLD);
-        }
-
-        if !escalate_to_recovery {
-            let backoff_s = self.config.backoff_s;
-            if (backoff_s > 0.0 && now_s == f64::MAX) || now_s > f64::MAX - backoff_s {
-                self.cancel_attempt("deadline_overflow");
-                return self.decision(LT_NAV_ACTION_REJECT);
-            }
-            if self.anchor.is_none() {
-                self.anchor = valid_pos;
-            }
-            self.deadline_s = now_s + backoff_s;
-            self.backoff_pending = true;
-            self.replan_in_flight = false;
-            self.set_state(LT_NAV_STATE_PLANNING, "backoff_pending");
-            return self.decision(LT_NAV_ACTION_HOLD);
-        }
-
-        if self.config.max_recoveries <= 0 {
-            self.cancel_attempt("unlocated_blockage");
-            return self.decision(LT_NAV_ACTION_FAIL);
-        }
-        if self.anchor.is_none() {
-            self.anchor = valid_pos;
-        }
-        self.record_stuck_pose(valid_pos);
-        self.start_recovery_or_fail("recovery_retries_exhausted")
-    }
-
-    pub fn arm_replan(
-        &mut self,
-        goal: &NavGoal,
-        now_s: f64,
-        stop_confirmed: bool,
-        min_backoff_s: f64,
-    ) -> NavDecision {
-        if !self.valid_time(now_s) {
-            return self.decision(LT_NAV_ACTION_REJECT);
-        }
-        if !Self::valid_goal(goal) {
-            self.cancel_attempt("invalid_goal_identity");
-            return self.decision(LT_NAV_ACTION_REJECT);
-        }
-        if !self.has_goal || !self.same_key(goal) {
-            self.bind_goal(goal);
-            self.reset_attempt_state();
-            self.set_state(LT_NAV_STATE_CONTROLLING, "new_goal_observed");
-        }
-        if !self.same_token(goal) {
-            return self.cancel_stale_token(goal);
-        }
-        if self.state == LT_NAV_STATE_CANCELLED {
-            return self.decision(LT_NAV_ACTION_REJECT);
-        }
-        if self.state == LT_NAV_STATE_PLANNING && self.backoff_pending {
-            self.reason = "backoff_already_pending".to_string();
-            return self.decision(LT_NAV_ACTION_HOLD);
-        }
-        if self.state == LT_NAV_STATE_PLANNING && self.replan_in_flight {
-            self.reason = "replan_already_in_flight".to_string();
-            return self.decision(LT_NAV_ACTION_HOLD);
-        }
-        if !stop_confirmed {
-            self.reason = "stop_pending".to_string();
-            return self.decision(LT_NAV_ACTION_HOLD);
-        }
+    fn schedule_backoff(&mut self, now_s: f64, min_backoff_s: f64) -> NavDecision {
         let backoff_s = if min_backoff_s.is_finite() && min_backoff_s > self.config.backoff_s {
             min_backoff_s
         } else {
@@ -794,25 +386,265 @@ impl NavFsm {
         self.decision(LT_NAV_ACTION_HOLD)
     }
 
-    pub fn tick_planning(&mut self, goal: &NavGoal, now_s: f64) -> NavDecision {
+    fn validate_existing_token(
+        &mut self,
+        goal: &NavGoal,
+        now_s: f64,
+        check_valid_goal: bool,
+        unknown_reason: &str,
+        reject_cancelled: bool,
+    ) -> Result<(), NavDecision> {
+        if !self.valid_time(now_s) {
+            return Err(self.decision(LT_NAV_ACTION_REJECT));
+        }
+        if check_valid_goal && !Self::valid_goal(goal) {
+            self.cancel_attempt("invalid_goal_identity");
+            return Err(self.decision(LT_NAV_ACTION_REJECT));
+        }
+        if !self.has_goal || !self.same_key(goal) {
+            return Err(self.decide(LT_NAV_ACTION_IGNORE, unknown_reason));
+        }
+        if !self.same_token(goal) {
+            return Err(self.cancel_stale_token(goal));
+        }
+        if reject_cancelled && self.state == LT_NAV_STATE_CANCELLED {
+            return Err(self.decision(LT_NAV_ACTION_REJECT));
+        }
+        Ok(())
+    }
+
+    fn validate_goal_and_token(&mut self, goal: &NavGoal, now_s: f64) -> Result<(), NavDecision> {
+        if !self.valid_time(now_s) {
+            return Err(self.decision(LT_NAV_ACTION_REJECT));
+        }
+        if !Self::valid_goal(goal) {
+            self.cancel_attempt("invalid_goal_identity");
+            return Err(self.decision(LT_NAV_ACTION_REJECT));
+        }
+        if !self.has_goal || !self.same_key(goal) {
+            self.bind_goal(goal);
+            self.reset_attempt_state();
+            self.set_state(LT_NAV_STATE_CONTROLLING, "new_goal_observed");
+        }
+        if !self.same_token(goal) {
+            return Err(self.cancel_stale_token(goal));
+        }
+        if self.state == LT_NAV_STATE_CANCELLED {
+            return Err(self.decision(LT_NAV_ACTION_REJECT));
+        }
+        Ok(())
+    }
+
+    fn apply_token_change(
+        &mut self, goal: &NavGoal, update_map: bool, is_newer: bool,
+        changed_reason: &str, advanced_reason: &str, stale_reason: &str,
+    ) -> NavDecision {
+        let apply = |s: &mut Self| {
+            if update_map { s.map_identity = Some(goal.map_identity.clone()); }
+            s.active_goal_epoch = goal.active_goal_epoch;
+        };
+        if self.attempt_active() {
+            self.cancel_attempt(changed_reason);
+            apply(self);
+            return self.decision(LT_NAV_ACTION_CANCEL);
+        }
+        if self.state == LT_NAV_STATE_CANCELLED {
+            if is_newer {
+                apply(self);
+                self.reset_attempt_state();
+                self.set_state(LT_NAV_STATE_CONTROLLING, advanced_reason);
+                return self.decision(LT_NAV_ACTION_NONE);
+            }
+            return self.decide(LT_NAV_ACTION_REJECT, stale_reason);
+        }
+        apply(self);
+        if self.state == LT_NAV_STATE_PAUSED {
+            self.clear_pending_flags();
+            self.set_state(LT_NAV_STATE_CONTROLLING, advanced_reason);
+        } else {
+            self.set_reason(advanced_reason);
+        }
+        self.decision(LT_NAV_ACTION_NONE)
+    }
+
+    fn start_recovery_or_fail(&mut self, exhausted_reason: &str) -> NavDecision {
+        if self.recoveries >= self.config.max_recoveries {
+            self.cancel_attempt(exhausted_reason);
+            return self.decision(LT_NAV_ACTION_FAIL);
+        }
+        self.recoveries += 1;
+        self.replans_at_anchor = 0;
+        self.consecutive_failed_replans = 0;
+        if self.recoveries == self.config.max_recoveries { self.clear_blockages(); }
+        self.clear_pending_flags();
+        self.set_state(LT_NAV_STATE_RECOVERING, "start_rotate_recovery");
+        self.decision(LT_NAV_ACTION_START_RECOVERY)
+    }
+
+    pub fn observe_goal(&mut self, goal: &NavGoal, now_s: f64) -> NavDecision {
         if !self.valid_time(now_s) {
             return self.decision(LT_NAV_ACTION_REJECT);
         }
+        if !Self::valid_goal(goal) {
+            self.cancel_attempt("invalid_goal_identity");
+            return self.decision(LT_NAV_ACTION_REJECT);
+        }
         if !self.has_goal || !self.same_key(goal) {
-            self.reason = "tick_for_unknown_goal".to_string();
-            return self.decision(LT_NAV_ACTION_IGNORE);
+            let superseded = self.has_goal && self.attempt_active();
+            self.bind_goal(goal);
+            self.reset_attempt_state();
+            self.set_state(
+                LT_NAV_STATE_CONTROLLING,
+                if superseded { "superseded_by_new_goal" } else { "new_goal_observed" },
+            );
+            return self.decision(if superseded { LT_NAV_ACTION_CANCEL } else { LT_NAV_ACTION_NONE });
         }
-        if !self.same_token(goal) {
-            return self.cancel_stale_token(goal);
+        if !self.same_map_as(&goal.map_identity) {
+            let newer = self.map_identity.as_ref().is_none_or(|m| {
+                m.map_id != goal.map_identity.map_id || goal.map_identity.content_epoch > m.content_epoch
+            });
+            self.clear_blockages();
+            self.blocked_goal = None;
+            return self.apply_token_change(
+                goal, true, newer, "map_identity_changed", "map_identity_advanced", "stale_map_identity",
+            );
         }
-        if self.state != LT_NAV_STATE_PLANNING || !self.backoff_pending {
-            self.reason = "no_pending_replan".to_string();
+        if goal.active_goal_epoch != self.active_goal_epoch {
+            return self.apply_token_change(
+                goal, false, goal.active_goal_epoch > self.active_goal_epoch,
+                "active_goal_epoch_changed", "active_goal_epoch_advanced", "stale_active_goal_epoch",
+            );
+        }
+        if self.state == LT_NAV_STATE_PAUSED {
+            if self.backoff_pending || self.replan_in_flight {
+                self.set_state(LT_NAV_STATE_PLANNING, "resumed_to_planning");
+            } else {
+                self.set_state(LT_NAV_STATE_CONTROLLING, "resumed_to_controlling");
+            }
             return self.decision(LT_NAV_ACTION_NONE);
         }
-        if now_s < self.deadline_s {
-            self.reason = "backoff_pending".to_string();
-            return self.decision(LT_NAV_ACTION_HOLD);
+        self.decide(LT_NAV_ACTION_NONE, "goal_unchanged")
+    }
+
+    /// Tracks 3D progress toward `goal_pos`; every `>= progress_reset_m` improvement
+    /// ratchets `best_goal_dist_m` and clears `stagnant_replans`.
+    pub fn observe_progress_toward(&mut self, pos: [f64; 3], goal_pos: [f64; 3]) {
+        if self.state != LT_NAV_STATE_CONTROLLING || !pos[0].is_finite() || !pos[1].is_finite() {
+            return;
         }
+        let dist_3d = |a: [f64; 3], b: [f64; 3]| {
+            let dz = if a[2].is_finite() && b[2].is_finite() { a[2] - b[2] } else { 0.0 };
+            (a[0] - b[0]).hypot(a[1] - b[1]).hypot(dz)
+        };
+        if goal_pos[0].is_finite() && goal_pos[1].is_finite() {
+            let dist = dist_3d(pos, goal_pos);
+            if self.best_goal_dist_m.is_none_or(|best| dist <= best - self.config.progress_reset_m) {
+                if self.best_goal_dist_m.is_some() {
+                    self.stagnant_replans = 0;
+                }
+                self.best_goal_dist_m = Some(dist);
+            }
+        }
+        let Some(anchor) = self.anchor else { return };
+        if dist_3d(pos, anchor) >= self.config.progress_reset_m
+            && self.stuck_poses.iter().all(|s| dist_3d(pos, *s) >= self.config.progress_reset_m)
+        {
+            if !(self.best_goal_dist_m.is_some() && self.stagnant_replans >= MAX_STAGNANT_REPLANS) {
+                self.reset_retry_counters();
+            }
+            self.anchor = None;
+            self.stuck_poses.clear();
+            self.corridor_origin = None;
+            self.corridor_max_dist_m = 0.0;
+            self.deferred_blockage = None;
+        }
+    }
+
+    pub fn on_trigger(
+        &mut self, goal: &NavGoal, kind: i32, pos: Option<[f64; 3]>,
+        now_s: f64, stop_confirmed: bool, trigger_reason: &str,
+    ) -> NavDecision {
+        let valid_pos = pos.filter(|p| p[0].is_finite() && p[1].is_finite());
+
+        if kind == LT_TRIGGER_RECOVERY_DONE {
+            if let Err(dec) = self.validate_existing_token(goal, now_s, true, "recovery_done_for_unknown_goal", true) {
+                return dec;
+            }
+            if self.state != LT_NAV_STATE_RECOVERING {
+                return self.decide(LT_NAV_ACTION_IGNORE, "not_recovering");
+            }
+            if !stop_confirmed {
+                return self.decide(LT_NAV_ACTION_HOLD, "stop_pending");
+            }
+            let min_backoff = if trigger_reason == "recovery_surrounded_blocked" { SURROUNDED_RECOVERY_HOLD_S } else { 0.0 };
+            let dec = self.schedule_backoff(now_s, min_backoff);
+            if dec.action != LT_NAV_ACTION_HOLD { return dec; }
+            let moved_from_anchor = self.anchor.zip(valid_pos).map_or(0.0, |(a, p)| (p[0] - a[0]).hypot(p[1] - a[1]));
+            let dist_origin = self.corridor_origin.zip(valid_pos).map_or(0.0, |(o, p)| (p[0] - o[0]).hypot(p[1] - o[1]));
+            let near_anchor_blockage = self.deferred_blockage.is_some()
+                || self.anchor.is_some_and(|a| {
+                    self.blocked_regions.iter().any(|b| {
+                        (b.region.center_x - a[0]).hypot(b.region.center_y - a[1]) <= b.region.radius_xy_m + 1.5
+                    })
+                });
+            if trigger_reason == "escape_recovery_done"
+                && moved_from_anchor >= self.config.progress_reset_m.max(2.0)
+                && !near_anchor_blockage
+                && dist_origin >= self.corridor_max_dist_m + 1.5
+            {
+                self.corridor_max_dist_m = dist_origin;
+                self.reset_retry_counters();
+                self.anchor = None;
+            } else {
+                self.anchor = valid_pos;
+            }
+            return dec;
+        }
+
+        if let Err(dec) = self.validate_goal_and_token(goal, now_s) { return dec; }
+        if self.state == LT_NAV_STATE_PAUSED { return self.decide(LT_NAV_ACTION_IGNORE, "task_paused"); }
+        if self.state == LT_NAV_STATE_RECOVERING { return self.decide(LT_NAV_ACTION_HOLD, "recovery_already_active"); }
+        if self.replan_in_flight { return self.decide(LT_NAV_ACTION_HOLD, "replan_already_in_flight"); }
+        let escalate = kind == LT_TRIGGER_UNLOCATED_BLOCKED
+            || (self.config.max_recoveries > 0 && self.replans_at_anchor + 1 >= MAX_REPLANS_BEFORE_RECOVERY);
+        if !escalate && self.state == LT_NAV_STATE_PLANNING && self.backoff_pending {
+            return self.decide(LT_NAV_ACTION_HOLD, "backoff_already_pending");
+        }
+        if !stop_confirmed { return self.decide(LT_NAV_ACTION_HOLD, "stop_pending"); }
+        if !escalate {
+            let dec = self.schedule_backoff(now_s, 0.0);
+            if dec.action == LT_NAV_ACTION_HOLD && self.anchor.is_none() { self.anchor = valid_pos; }
+            return dec;
+        }
+        if self.config.max_recoveries <= 0 {
+            self.cancel_attempt("unlocated_blockage");
+            return self.decision(LT_NAV_ACTION_FAIL);
+        }
+        if self.anchor.is_none() { self.anchor = valid_pos; }
+        self.record_stuck_pose(valid_pos);
+        self.start_recovery_or_fail("recovery_retries_exhausted")
+    }
+
+    pub fn arm_replan(&mut self, goal: &NavGoal, now_s: f64, stop_confirmed: bool, min_backoff_s: f64) -> NavDecision {
+        if let Err(dec) = self.validate_goal_and_token(goal, now_s) { return dec; }
+        if self.state == LT_NAV_STATE_PLANNING && self.backoff_pending {
+            return self.decide(LT_NAV_ACTION_HOLD, "backoff_already_pending");
+        }
+        if self.state == LT_NAV_STATE_PLANNING && self.replan_in_flight {
+            return self.decide(LT_NAV_ACTION_HOLD, "replan_already_in_flight");
+        }
+        if !stop_confirmed { return self.decide(LT_NAV_ACTION_HOLD, "stop_pending"); }
+        self.schedule_backoff(now_s, min_backoff_s)
+    }
+
+    pub fn tick_planning(&mut self, goal: &NavGoal, now_s: f64) -> NavDecision {
+        if let Err(dec) = self.validate_existing_token(goal, now_s, false, "tick_for_unknown_goal", false) {
+            return dec;
+        }
+        if self.state != LT_NAV_STATE_PLANNING || !self.backoff_pending {
+            return self.decide(LT_NAV_ACTION_NONE, "no_pending_replan");
+        }
+        if now_s < self.deadline_s { return self.decide(LT_NAV_ACTION_HOLD, "backoff_pending"); }
         self.backoff_pending = false;
         self.replan_in_flight = true;
         self.replans_at_anchor += 1;
@@ -825,24 +657,12 @@ impl NavFsm {
         self.on_plan_done_with_recovery(goal, now_s, success, true)
     }
 
-    pub fn on_plan_done_with_recovery(
-        &mut self,
-        goal: &NavGoal,
-        now_s: f64,
-        ok: bool,
-        allow_recovery: bool,
-    ) -> NavDecision {
-        if !self.valid_time(now_s) {
-            return self.decision(LT_NAV_ACTION_REJECT);
+    pub fn on_plan_done_with_recovery(&mut self, goal: &NavGoal, now_s: f64, ok: bool, allow_recovery: bool) -> NavDecision {
+        if !self.valid_time(now_s) { return self.decision(LT_NAV_ACTION_REJECT); }
+        if !self.same_token(goal) || !self.replan_in_flight {
+            return self.decide(LT_NAV_ACTION_IGNORE, "stale_replan_completion");
         }
-        if !self.has_goal || !self.same_key(goal) || !self.same_token(goal) || !self.replan_in_flight
-        {
-            self.reason = "stale_replan_completion".to_string();
-            return self.decision(LT_NAV_ACTION_IGNORE);
-        }
-        self.replan_in_flight = false;
-        self.backoff_pending = false;
-        self.deadline_s = 0.0;
+        self.clear_pending_flags();
         if ok {
             self.consecutive_failed_replans = 0;
             self.set_state(LT_NAV_STATE_CONTROLLING, "replan_completed");
@@ -864,26 +684,15 @@ impl NavFsm {
         if armed.action != LT_NAV_ACTION_HOLD {
             return armed;
         }
-        self.reason = "replan_waiting".to_string();
-        self.decision(LT_NAV_ACTION_HOLD)
+        self.decide(LT_NAV_ACTION_HOLD, "replan_waiting")
     }
 
     pub fn sync_paused(&mut self, has_goal: bool, now_s: f64, planner_busy: bool) -> bool {
         let was_recovering = self.state == LT_NAV_STATE_RECOVERING;
         if now_s.is_finite() {
-            self.last_time_s = Some(match self.last_time_s {
-                Some(last) => last.max(now_s),
-                None => now_s,
-            });
+            self.last_time_s = Some(self.last_time_s.map_or(now_s, |last| last.max(now_s)));
         }
-        if was_recovering {
-            self.backoff_pending = true;
-            self.replan_in_flight = false;
-            if now_s.is_finite() {
-                self.deadline_s = now_s + self.config.backoff_s;
-            }
-        }
-        if self.replan_in_flight && !planner_busy && has_goal {
+        if was_recovering || (self.replan_in_flight && !planner_busy && has_goal) {
             self.replan_in_flight = false;
             self.backoff_pending = true;
             if now_s.is_finite() {
@@ -897,11 +706,15 @@ impl NavFsm {
     }
 
     pub fn reset(&mut self) {
-        self.clear_goal();
+        self.task_id.clear();
+        self.request_id.clear();
+        self.active_goal_epoch = 0;
+        self.map_identity = None;
+        self.has_goal = false;
         self.reset_attempt_state();
         self.state = LT_NAV_STATE_IDLE;
         self.last_time_s = None;
-        self.reason = "reset".to_string();
+        self.set_reason("reset");
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -913,123 +726,79 @@ impl NavFsm {
         obstacle_generation: u64,
         robot_pos: [f64; 3],
         robot_radius_m: f64,
-        body_offset_m: f64,
+        _body_offset_m: f64,
         now_s: f64,
     ) {
-        if !self
-            .blocked_goal
-            .as_ref()
-            .is_some_and(|bg| bg.same_blocked_goal(trigger_goal))
-        {
+        let same_goal = self.blocked_goal.as_ref().is_some_and(|bg| {
+            bg.task_id == trigger_goal.task_id
+                && bg.request_id == trigger_goal.request_id
+                && bg.map_identity.same_map(&trigger_goal.map_identity)
+        });
+        if !same_goal {
             self.blocked_goal = Some(trigger_goal.clone());
             self.clear_blockages();
         }
-
-        let _ = body_offset_m;
         let recorded_at = if now_s.is_finite() {
-            self.last_time_s = Some(match self.last_time_s {
-                Some(last) => last.max(now_s),
-                None => now_s,
-            });
+            self.last_time_s = Some(self.last_time_s.map_or(now_s, |last| last.max(now_s)));
             Some(now_s)
         } else {
             self.last_time_s
         };
         let insert_region = |regions: &mut Vec<TrackedBlockage>,
                              gen_out: &mut u64,
-                             point: [f64; 3],
+                             pt: [f64; 3],
                              desired: f64,
                              obs_gen: u64,
-                             stamp_s: Option<f64>|
-         -> bool {
-            // Match mls_core square AABB inflation (center +/- (radius + robot_radius_m))
-            // so 45-deg diagonal blockages never overlap the robot start pose.
-            let dx = point[0] - robot_pos[0];
-            let dy = point[1] - robot_pos[1];
+                             stamp_s: Option<f64>| -> bool {
+            let (dx, dy) = (pt[0] - robot_pos[0], pt[1] - robot_pos[1]);
             if !dx.is_finite() || !dy.is_finite() {
                 return false;
             }
-            let dist_linf = dx.abs().max(dy.abs());
-            let clearance = dist_linf - robot_radius_m - START_MARGIN_M;
-            let radius = desired.min(clearance);
+            let radius = desired.min(dx.abs().max(dy.abs()) - robot_radius_m - START_MARGIN_M);
             if !radius.is_finite() || radius < MIN_BLOCK_RADIUS_M {
                 return false;
             }
             if obs_gen != 0 {
                 *gen_out = obs_gen;
             }
-            let candidate = LtNavFsmBlockedRegion {
-                center_x: point[0],
-                center_y: point[1],
-                center_z: point[2],
-                radius_xy_m: radius,
-                min_z: point[2] - BLOCK_HALF_HEIGHT_M,
-                max_z: point[2] + BLOCK_HALF_HEIGHT_M,
-            };
-            for existing in regions.iter_mut() {
-                let z_overlaps = existing.region.min_z <= candidate.max_z
-                    && existing.region.max_z >= candidate.min_z;
-                if z_overlaps
-                    && (existing.region.center_x - candidate.center_x)
-                        .hypot(existing.region.center_y - candidate.center_y)
-                        <= MERGE_DISTANCE_M
+            let cand = blocked_region(pt, radius);
+            for ex in regions.iter_mut() {
+                if ex.region.min_z <= cand.max_z
+                    && ex.region.max_z >= cand.min_z
+                    && (ex.region.center_x - cand.center_x).hypot(ex.region.center_y - cand.center_y) <= MERGE_DISTANCE_M
                 {
-                    existing.region.radius_xy_m =
-                        existing.region.radius_xy_m.max(candidate.radius_xy_m);
-                    existing.region.min_z = existing.region.min_z.min(candidate.min_z);
-                    existing.region.max_z = existing.region.max_z.max(candidate.max_z);
+                    ex.region.radius_xy_m = ex.region.radius_xy_m.max(cand.radius_xy_m);
+                    ex.region.min_z = ex.region.min_z.min(cand.min_z);
+                    ex.region.max_z = ex.region.max_z.max(cand.max_z);
                     if stamp_s.is_some() {
-                        existing.recorded_at_s = stamp_s;
+                        ex.recorded_at_s = stamp_s;
                     }
                     return true;
                 }
             }
-            regions.push(TrackedBlockage {
-                region: candidate,
-                recorded_at_s: stamp_s,
-            });
+            regions.push(TrackedBlockage { region: cand, recorded_at_s: stamp_s });
             true
         };
 
         if let Some(def) = self.deferred_blockage.clone() {
-            let stale = recorded_at
-                .zip(def.recorded_at_s)
-                .is_some_and(|(now, t0)| now - t0 >= DEFERRED_BLOCKAGE_TTL_S);
+            let stale = recorded_at.zip(def.recorded_at_s).is_some_and(|(now, t0)| now - t0 >= DEFERRED_BLOCKAGE_TTL_S);
             if stale
                 || insert_region(
-                    &mut self.blocked_regions,
-                    &mut self.blocked_obstacle_generation,
-                    def.center,
-                    def.desired_radius_m,
-                    def.obstacle_generation,
-                    def.recorded_at_s.or(recorded_at),
+                    &mut self.blocked_regions, &mut self.blocked_obstacle_generation,
+                    def.center, def.desired_radius_m, def.obstacle_generation, def.recorded_at_s.or(recorded_at),
                 )
             {
                 self.deferred_blockage = None;
             }
         }
-
-        let Some(point) = blocked_point else {
-            return;
-        };
-
-        let desired = match blocked_radius_m {
-            Some(r) if r.is_finite() && r > 0.0 => r,
-            _ => DEFAULT_BLOCK_RADIUS_M,
-        };
+        let Some(point) = blocked_point else { return };
+        let desired = blocked_radius_m.filter(|r| r.is_finite() && *r > 0.0).unwrap_or(DEFAULT_BLOCK_RADIUS_M);
         if !insert_region(
-            &mut self.blocked_regions,
-            &mut self.blocked_obstacle_generation,
-            point,
-            desired,
-            obstacle_generation,
-            recorded_at,
+            &mut self.blocked_regions, &mut self.blocked_obstacle_generation,
+            point, desired, obstacle_generation, recorded_at,
         ) {
             self.deferred_blockage = Some(DeferredBlockage {
-                center: point,
-                desired_radius_m: desired,
-                obstacle_generation,
-                recorded_at_s: recorded_at,
+                center: point, desired_radius_m: desired, obstacle_generation, recorded_at_s: recorded_at,
             });
         }
     }
@@ -1038,67 +807,41 @@ impl NavFsm {
         !self.blocked_regions.is_empty() || self.deferred_blockage.is_some()
     }
 
+    fn prune_impl(&mut self, mut keep: impl FnMut(&LtNavFsmBlockedRegion, Option<f64>, bool) -> bool) -> usize {
+        let before = self.blocked_regions.len();
+        self.blocked_regions.retain(|b| keep(&b.region, b.recorded_at_s, false));
+        let mut removed = before - self.blocked_regions.len();
+        if let Some(ref def) = self.deferred_blockage {
+            if !keep(&blocked_region(def.center, def.desired_radius_m), def.recorded_at_s, true) {
+                self.deferred_blockage = None;
+                removed += 1;
+            }
+        }
+        if self.blocked_regions.is_empty() {
+            self.blocked_obstacle_generation = 0;
+        }
+        removed
+    }
+
     /// Expire out-of-sight temporary blockages older than `ttl_s` (capped at `DEFAULT_BLOCKAGE_TTL_S`).
     pub fn prune_expired_blockages(&mut self, now_s: f64, ttl_s: f64) -> usize {
         if !now_s.is_finite() || !ttl_s.is_finite() || ttl_s <= 0.0 {
             return 0;
         }
-        let effective_ttl = ttl_s.min(DEFAULT_BLOCKAGE_TTL_S);
-        let deferred_ttl = effective_ttl.min(DEFERRED_BLOCKAGE_TTL_S);
-        let before = self.blocked_regions.len();
-        self.blocked_regions
-            .retain(|b| b.recorded_at_s.is_none_or(|t| now_s - t < effective_ttl));
-        let mut removed = before - self.blocked_regions.len();
-        if let Some(ref def) = self.deferred_blockage {
-            if def.recorded_at_s.is_some_and(|t| now_s - t >= deferred_ttl) {
-                self.deferred_blockage = None;
-                removed += 1;
-            }
-        }
-        if self.blocked_regions.is_empty() {
-            self.blocked_obstacle_generation = 0;
-        }
-        removed
+        let ttl = ttl_s.min(DEFAULT_BLOCKAGE_TTL_S);
+        let def_ttl = ttl.min(DEFERRED_BLOCKAGE_TTL_S);
+        self.prune_impl(|_, stamp, is_def| stamp.is_none_or(|t| now_s - t < if is_def { def_ttl } else { ttl }))
     }
 
     /// Retain only temporary blockages still corroborated by live 3D evidence.
     pub fn prune_blockages<F: FnMut(&LtNavFsmBlockedRegion) -> bool>(&mut self, mut keep: F) -> usize {
-        let before = self.blocked_regions.len();
-        self.blocked_regions.retain(|b| keep(&b.region));
-        let mut removed = before - self.blocked_regions.len();
-        if let Some(ref def) = self.deferred_blockage {
-            let probe = LtNavFsmBlockedRegion {
-                center_x: def.center[0],
-                center_y: def.center[1],
-                center_z: def.center[2],
-                radius_xy_m: def.desired_radius_m,
-                min_z: def.center[2] - BLOCK_HALF_HEIGHT_M,
-                max_z: def.center[2] + BLOCK_HALF_HEIGHT_M,
-            };
-            if !keep(&probe) {
-                self.deferred_blockage = None;
-                removed += 1;
-            }
-        }
-        if self.blocked_regions.is_empty() {
-            self.blocked_obstacle_generation = 0;
-        }
-        removed
+        self.prune_impl(|r, _, _| keep(r))
     }
 
     pub fn build_overlay(&mut self, frame_epoch: u64, obstacle_generation: u64) -> NavOverlay {
-        let effective_gen = if obstacle_generation != 0 {
-            obstacle_generation
-        } else {
-            self.blocked_obstacle_generation
-        };
+        let effective_gen = if obstacle_generation != 0 { obstacle_generation } else { self.blocked_obstacle_generation };
         if self.blocked_regions.is_empty() || effective_gen == 0 {
-            return NavOverlay {
-                revision: 0,
-                frame_epoch: 0,
-                obstacle_generation: 0,
-                blocked_regions: Vec::new(),
-            };
+            return NavOverlay { revision: 0, frame_epoch: 0, obstacle_generation: 0, blocked_regions: Vec::new() };
         }
         self.overlay_revision += 1;
         NavOverlay {

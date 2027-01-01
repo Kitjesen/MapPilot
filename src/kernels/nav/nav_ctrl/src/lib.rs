@@ -6,3 +6,4 @@ pub mod mppi_3d;
 pub mod nav_fsm;
 pub mod nav_gates;
 pub mod recovery;
+pub mod teleop_avoid;
