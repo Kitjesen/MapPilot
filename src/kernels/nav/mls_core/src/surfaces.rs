@@ -691,12 +691,28 @@ fn has_trench_below_metric(
     lvls.iter().any(|&(_, oidx)| {
         let oz = obs_z[oidx as usize];
         let drop = cand_z - oz;
-        if drop < 0.30 {
+        // Below a walked trajectory prior, surfaces >= 0.90 m down belong to a separate lower
+        // architectural layer (e.g. lower-story ceiling/slab), matching TGS-Planner's
+        // `near_drop_maximum = 0.85 m` / `min_layer_separation = 0.90 m`.
+        if drop < 0.30 || (from_traj_prior && drop >= 0.90) {
             return false;
         }
+        // An observed surface `oz` with a full-height empty room (>= 1.80 m clear below it)
+        // in the same column is a lower-story ceiling, not a walkable floor under a desk.
+        let oz_is_ceiling = drop > 0.60
+            && metric.grid.get(x, y).is_some_and(|col| {
+                let mut best_below = f32::NEG_INFINITY;
+                for &(_, i) in col {
+                    let top = metric.max_z[i as usize];
+                    if top < oz - 0.15 && top > best_below {
+                        best_below = top;
+                    }
+                }
+                best_below.is_finite() && (oz - best_below) >= 1.80
+            });
         // Reject (0.60, 0.90) outside trajectory-prior (desks over floor in close_holes)
-        // and ground-backed [0.30, 0.60] curbs/retaining walls.
-        if (drop > 0.60 && drop < 0.90 && !from_traj_prior)
+        // unless `oz` is a lower-story ceiling, and reject ground-backed [0.30, 0.60] curbs.
+        if (drop > 0.60 && drop < 0.90 && !from_traj_prior && !oz_is_ceiling)
             || (drop <= 0.60 && occ_any(x, y, &|i| metric.max_z[i] > oz - 0.60 && metric.min_z[i] < oz - 0.15))
         {
             return true;
@@ -2034,6 +2050,122 @@ mod tests {
             inf_z[idx].abs() < 0.08,
             "injected floor beside 1-sided +0.27 m sill must stay near 0.00 m, got {}",
             inf_z[idx]
+        );
+    }
+
+    // Walked 2F blind landing 0.97 m above an observed 1F ceiling (drop >= 0.90 m) must
+    // still heal along the trajectory and up to enclosing stairwell walls, matching TGS-Planner.
+    #[test]
+    fn traj_landing_heals_over_lower_ceiling() {
+        let res = 0.10_f64;
+        let z_2f = 3.85_f32;
+        let z_1f_ceil = 2.88_f32; // drop = 0.97 m >= 0.90 m layer separation
+        let cz_2f = (f64::from(z_2f) / res - 0.5).floor() as i32;
+        let cz_ceil = (f64::from(z_1f_ceil) / res - 0.5).floor() as i32;
+        let mut raw: Vec<(SurfaceCell, f32)> = Vec::new();
+        for cx in 0..=30 {
+            for cy in 0..=12 {
+                // Enclosing stairwell sidewalls at cy == 0 and cy == 12 rising above 2F.
+                if cy == 0 || cy == 12 {
+                    for k in 0..=12 {
+                        let wz = z_2f + k as f32 * 0.10;
+                        let cz = (f64::from(wz) / res - 0.5).floor() as i32;
+                        raw.push((SurfaceCell::new(cx, cy, cz), wz));
+                    }
+                    continue;
+                }
+                // Observed 1F ceiling spans the blind 2F landing region cx in 10..=20.
+                if (10..=20).contains(&cx) {
+                    raw.push((SurfaceCell::new(cx, cy, cz_ceil), z_1f_ceil));
+                } else {
+                    raw.push((SurfaceCell::new(cx, cy, cz_2f), z_2f));
+                }
+            }
+        }
+        raw.sort_unstable_by_key(|&(c, _)| c);
+        raw.dedup_by_key(|p| p.0);
+        let occ: Vec<SurfaceCell> = raw.iter().map(|&(c, _)| c).collect();
+        let occ_z: Vec<f32> = raw.iter().map(|&(_, z)| z).collect();
+        let occ_grid = ColumnGrid::from_sorted_indexed(&occ);
+        let metric = MetricOccupied {
+            grid: &occ_grid,
+            min_z: &occ_z,
+            max_z: &occ_z,
+            floor_z: &occ_z,
+            clearance_m: 0.74,
+            step_limit_m: 0.265,
+            resolution: res as f32,
+        };
+        let cfg = SurfaceConfig {
+            clearance_cells: 8,
+            closing_passes: 2,
+            closing_radius_cells: 2.0,
+        };
+        let traj: Vec<[f64; 3]> = (3..=27)
+            .step_by(3)
+            .map(|cx| [cx as f64 * res + 0.05, 0.65, f64::from(z_2f) + 0.40])
+            .collect();
+        let (sm, _, inf_z) = extract_surfaces_from_sorted_metric_with_traj(
+            &occ,
+            cfg,
+            Some(res),
+            3,
+            Some(metric),
+            &traj,
+            0.40,
+        );
+        let inf_z = inf_z.expect("metric mode returns inferred elevations");
+        let idx = sm
+            .inferred
+            .iter()
+            .position(|c| c.x == 15 && c.y == 6 && (c.z - cz_2f).abs() <= 1)
+            .expect("walked 2F blind landing over 1F ceiling (drop=0.97 m) must heal");
+        assert!((inf_z[idx] - z_2f).abs() < 0.10);
+    }
+
+    // Pure-PCD close_holes closes a 2F slab pinhole 0.84 m above a 1F ceiling that spans an
+    // empty >= 1.80 m room below, while desks over a ground floor stay rejected.
+    #[test]
+    fn close_holes_heals_2f_over_1f_ceiling() {
+        let res = 0.10_f64;
+        let (z_1f, z_ceil, z_2f) = (-0.30_f32, 2.92_f32, 3.76_f32);
+        let cz_1f = (f64::from(z_1f) / res - 0.5).floor() as i32;
+        let cz_ceil = (f64::from(z_ceil) / res - 0.5).floor() as i32;
+        let cz_2f = (f64::from(z_2f) / res - 0.5).floor() as i32;
+        let mut raw: Vec<(SurfaceCell, f32)> = Vec::new();
+        for cx in 0..=24 {
+            for cy in 0..=24 {
+                raw.push((SurfaceCell::new(cx, cy, cz_1f), z_1f));
+                raw.push((SurfaceCell::new(cx, cy, cz_ceil), z_ceil));
+                if !(cx == 12 && cy == 12) {
+                    raw.push((SurfaceCell::new(cx, cy, cz_2f), z_2f));
+                }
+            }
+        }
+        raw.sort_unstable_by_key(|&(c, _)| c);
+        let occ: Vec<SurfaceCell> = raw.iter().map(|&(c, _)| c).collect();
+        let occ_z: Vec<f32> = raw.iter().map(|&(_, z)| z).collect();
+        let occ_grid = ColumnGrid::from_sorted_indexed(&occ);
+        let metric = MetricOccupied {
+            grid: &occ_grid,
+            min_z: &occ_z,
+            max_z: &occ_z,
+            floor_z: &occ_z,
+            clearance_m: 0.74,
+            step_limit_m: 0.265,
+            resolution: res as f32,
+        };
+        let cfg = SurfaceConfig {
+            clearance_cells: 8,
+            closing_passes: 2,
+            closing_radius_cells: 2.0,
+        };
+        let (sm, _, _) = extract_surfaces_from_sorted_metric_with_traj(
+            &occ, cfg, Some(res), 3, Some(metric), &[], 0.0,
+        );
+        assert!(
+            sm.inferred.iter().any(|c| c.x == 12 && c.y == 12 && (c.z - cz_2f).abs() <= 1),
+            "2F pinhole over 1F ceiling (with 3.22 m room below) must close in pure-PCD mode"
         );
     }
 }

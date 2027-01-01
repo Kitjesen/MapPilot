@@ -210,12 +210,14 @@ fn derive_surface_and_graph_config_inner(
     } else {
         0
     };
-    // Continuous cell clearance using voxel-center wall distance (`(w + 1.0) * res >= robot_radius`
-    // since `w = distance - 1` free cells), clamped >= 0.25 whenever `r >= res` so `w = 0.0` and
-    // diagonal `0.207` stay blocked while real >= 0.72 m doorways pass across all grid phases.
+    // Continuous cell clearance using voxel-center wall distance with 0.25-cell voxel-snap
+    // tolerance (`(w + 1.25) * res >= robot_radius`), clamped >= 0.25 whenever `r >= res` so
+    // `w = 0.0`, diagonal `0.207`, and <= 0.40 m wall cracks (`w = 1.0` at 0.10 m for r = 0.25)
+    // stay blocked while real 0.70-0.95 m doorways and diagonal stair treads (`w = 1.414` / `2.0`)
+    // are never sealed by global grid quantization.
     let metric_wall_clearance_cells = if has_metric_z && resolution > 0.0 && cfg.robot_radius > 0.0
     {
-        let raw = (cfg.robot_radius / resolution - 1.0).max(0.0);
+        let raw = (cfg.robot_radius / resolution - 1.25).max(0.0);
         if cfg.robot_radius >= resolution {
             raw.max(0.25) as f32
         } else {

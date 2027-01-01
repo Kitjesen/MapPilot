@@ -1372,9 +1372,15 @@ impl Mppi3dController {
             let stationary = early_v < 0.05 && early_w < 0.10 && best.best_eval.lateral_bias.abs() < 0.20;
             stationary || (lane_sealed && best_prog < 0.55 && best.best_eval.lateral_bias.abs() < 0.45)
         });
+        // In tight corridors (`pass_room < 0.75 m`), keep an active reverse-yield engaged while
+        // the robot is still reversing and the oncoming actor's near-term trajectory still hits
+        // the robot's pose so actuator-lagged backward coasting does not drop yield mid-pass.
         let hold_rev = !on_slope && now_s.is_finite() && now_s < self.reverse_yield_until_s
             && (closing_ahead || threat_hits_pos)
-            && (best.best_k.is_none() || lane_sealed || (threat_hits_pos && fwd_stalled));
+            && (best.best_k.is_none()
+                || lane_sealed
+                || (threat_hits_pos
+                    && (fwd_stalled || (pass_room < 0.75 && ctx.init_exec_u[0] < -0.15))));
         let need_rev = best.best_k.is_none()
             || (threat_hits_pos && !on_slope && fwd_stalled)
             || (lane_sealed && (axial_stair || fwd_stalled));

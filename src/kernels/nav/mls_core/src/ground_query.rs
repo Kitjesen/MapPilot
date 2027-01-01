@@ -517,7 +517,7 @@ fn endpoint_surface_line_clear(
 /// 2. prepared wall clearance (`surface.allowed(idx)`, open floor never dipping inside
 ///    `clearance`, and `stair_exempt` subroutes staying `>= 1.0` when the base route did), and
 /// 3. `blocked_regions` / no-go exclusion.
-/// Returns `(weighted_cost, total_rise)` on success.
+/// Returns `(weighted_cost, total_rise, min_wall_seen)` on success.
 #[allow(clippy::too_many_arguments)]
 fn surface_chord_cost(
     index: &Index,
@@ -528,7 +528,7 @@ fn surface_chord_cost(
     config: &LtMlsGroundConfig,
     blocked: BlockedRegions<'_>,
     cost_scale: Option<&dyn Fn([f64; 3]) -> f32>,
-) -> Option<(f64, f64)> {
+) -> Option<(f64, f64, f32)> {
     let dx = b.x - a.x;
     let dy = b.y - a.y;
     let dz = b.z - a.z;
@@ -536,7 +536,7 @@ fn surface_chord_cost(
     let rise_end = dz.abs();
     let len = run.hypot(rise_end);
     if len <= EPS {
-        return Some((0.0, 0.0));
+        return Some((0.0, 0.0, f32::INFINITY));
     }
     if run <= EPS {
         return None;
@@ -556,6 +556,8 @@ fn surface_chord_cost(
     let clearance = surface.wall_clearance();
     let graph_max_slope = f64::from(gcfg.max_slope.max(0.0));
     let dev_tol = (step_tol + 0.5 * res).max(0.25);
+
+    let min_wall_seen = std::cell::Cell::<f32>::new(f32::INFINITY);
 
     let check_col =
         |cx: i32, cy: i32, z_ref: f64, prev: Option<(SurfaceCell, f64)>| -> Option<(SurfaceCell, usize, f64)> {
@@ -577,6 +579,7 @@ fn surface_chord_cost(
                     return None;
                 }
             }
+            min_wall_seen.set(min_wall_seen.get().min(w));
             let z_m = surface.cell_z_m(idx, res);
             if let Some((pc, pz_m)) = prev {
                 if !step_transition_ok(
@@ -685,7 +688,7 @@ fn surface_chord_cost(
                 && check_col(cx, cy + step_y, z_tie, cur_prev).is_some()
         },
     );
-    ok.then(|| (cost + f64::from(gcfg.step_penalty_weight.max(0.0)) * total_rise, total_rise))
+    ok.then(|| (cost + f64::from(gcfg.step_penalty_weight.max(0.0)) * total_rise, total_rise, min_wall_seen.get()))
 }
 
 /// Surface-only string-puller over path vertices using 2D DDA grid checks.
@@ -719,6 +722,7 @@ fn string_pull_surface(
         .collect();
 
     let (mut prefix_cost, mut prefix_rise) = (vec![0.0_f64; n], vec![0.0_f64; n]);
+    let mut seg_min_w = vec![f32::INFINITY; n - 1];
     let step_w = f64::from(gcfg.step_penalty_weight.max(0.0));
     let fallback_w_pen = 1.0
         + f64::from(crate::edges::wall_penalty_per_unit(
@@ -726,9 +730,10 @@ fn string_pull_surface(
         ));
     for k in 1..n {
         let (a, b) = (route[k - 1].point, route[k].point);
-        if let Some((c, r)) = surface_chord_cost(index, surface, a, b, -1.0, config, blocked, cost_scale) {
+        if let Some((c, r, mw)) = surface_chord_cost(index, surface, a, b, -1.0, config, blocked, cost_scale) {
             prefix_cost[k] = prefix_cost[k - 1] + c;
             prefix_rise[k] = prefix_rise[k - 1] + r;
+            seg_min_w[k - 1] = mw;
         } else {
             // Finite segment upper bound so semantic `cost_scale` is never bypassed.
             let dz = (b.z - a.z).abs();
@@ -739,12 +744,11 @@ fn string_pull_surface(
             prefix_cost[k] =
                 prefix_cost[k - 1] + a.dist_3d(b) * fallback_w_pen * scale_est + dz * step_w;
             prefix_rise[k] = prefix_rise[k - 1] + dz;
+            seg_min_w[k - 1] = vertex_buf_wall[k - 1].min(vertex_buf_wall[k]);
         }
     }
 
-    // Match `edges::wall_penalty_per_unit`, which promotes any positive `wall_buffer_weight`
-    // to `eff_weight >= 2.0` so string-pulling never spends slack to cut buffered corners.
-    let cost_slack = if gcfg.wall_buffer_weight > 0.0 { 1.0 } else { 1.03 };
+    let cost_slack = if cost_scale.is_some() { 1.0 } else { 1.03 };
 
     let mut out = vec![route[0]];
     let mut anchor = 0usize;
@@ -759,11 +763,24 @@ fn string_pull_surface(
             if a.dist_3d(b) > base_cost * cost_slack + 1e-3 {
                 return false;
             }
-            let min_buf_wall = vertex_buf_wall[anchor..=j].iter().copied().fold(f32::INFINITY, f32::min);
+            // Derive hard wall-clearance floor from actual traversed DDA cells (not just
+            // endpoints) so stair-exempt subroutes whose vertices have high `w` do not
+            // falsely require flat-floor `clearance` across stair treads.
+            let min_buf_wall = seg_min_w[anchor..j]
+                .iter()
+                .copied()
+                .fold(vertex_buf_wall[anchor].min(vertex_buf_wall[j]), f32::min);
+            let hard_floor_w = if min_buf_wall + 1e-4 >= clearance {
+                clearance
+            } else if min_buf_wall + 1e-4 >= 1.0 {
+                1.0
+            } else {
+                -1.0
+            };
             let net_dz = (b.z - a.z).abs();
             let base_wasted = (prefix_rise[j] - prefix_rise[anchor] - net_dz).max(0.0);
-            surface_chord_cost(index, surface, a, b, min_buf_wall, config, blocked, cost_scale)
-                .is_some_and(|(c, r)| {
+            surface_chord_cost(index, surface, a, b, hard_floor_w, config, blocked, cost_scale)
+                .is_some_and(|(c, r, _)| {
                     (r - net_dz).max(0.0) <= base_wasted + 0.12 && c <= base_cost * cost_slack + 1e-3
                 })
         };
@@ -802,8 +819,9 @@ fn xy_turn_deg(a: LtMlsPoint, b: LtMlsPoint, c: LtMlsPoint) -> f64 {
 
 /// Continuous safety-verified post-pass:
 /// 1. Prune micro-segments (< 0.25 m) and near-collinear bends (< 6 deg).
-/// 2. Gently relax interior vertices toward neighbor midpoint + corridor-centering wall nudge.
-/// 3. Chamfer sharp interior corners (> 35 deg, both legs >= 0.50 m).
+/// 2. Gently relax interior vertices toward neighbor midpoint + corridor-centering wall nudge
+///    (also unfreezing sparse-graph hop vertices whenever a continuous DDA pair succeeds).
+/// 3. Safety-verified Quadratic Bezier corner fillets for interior bends (> 10 deg).
 #[allow(clippy::too_many_arguments)]
 fn refine_ground_route(
     index: &Index,
@@ -827,6 +845,11 @@ fn refine_ground_route(
     } else {
         1.04
     };
+    let step_w = f64::from(gcfg.step_penalty_weight.max(0.0));
+    let fallback_w_pen = 1.0
+        + f64::from(crate::edges::wall_penalty_per_unit(
+            0.0, 1.0, 0.0, gcfg.wall_buffer_weight.max(0.0),
+        ));
     let allowed_surface = |p: LtMlsPoint| -> Option<(f32, f64)> {
         let (_, idx) = column_ground_surface_indexed(index, surface, p, res, dev_tol)?;
         surface
@@ -836,12 +859,34 @@ fn refine_ground_route(
     let chord = |p: LtMlsPoint, q: LtMlsPoint, min_w: f32| {
         surface_chord_cost(index, surface, p, q, min_w, config, blocked, cost_scale)
     };
+    let hard_floor_for = |raw_min: f32| -> f32 {
+        if raw_min + 1e-4 >= clearance {
+            clearance
+        } else if raw_min + 1e-4 >= 1.0 {
+            1.0
+        } else {
+            -1.0
+        }
+    };
     // Evaluate `(a -> b -> c)` returning `(wb, min_w, old_cost, net_dz, old_wasted)`.
-    let eval_triplet = |a: LtMlsPoint, b: LtMlsPoint, c: LtMlsPoint| -> Option<(f32, f32, f64, f64, f64)> {
+    // Uses actual minimum wall distance along both existing chords (not only endpoint `w`)
+    // so stair-exempt legs whose endpoints have `w >= clearance` stay relaxable and filletable.
+    let eval_triplet = |a: LtMlsPoint, b: LtMlsPoint, c: LtMlsPoint, allow_sparse_hop: bool| -> Option<(f32, f32, f64, f64, f64)> {
         let ((wa, _), (wb, _), (wc, _)) = (allowed_surface(a)?, allowed_surface(b)?, allowed_surface(c)?);
-        let ((c1, r1), (c2, r2)) = (chord(a, b, -1.0)?, chord(b, c, -1.0)?);
+        let seg_eval = |u: LtMlsPoint, v: LtMlsPoint, wu: f32, wv: f32| -> Option<(f64, f64, f32)> {
+            if let Some(crw) = chord(u, v, -1.0) {
+                return Some(crw);
+            }
+            if !allow_sparse_hop || cost_scale.is_some() {
+                return None;
+            }
+            let dz = (v.z - u.z).abs();
+            Some((u.dist_3d(v) * fallback_w_pen + dz * step_w, dz, wu.min(wv)))
+        };
+        let ((c1, r1, mw1), (c2, r2, mw2)) = (seg_eval(a, b, wa, wb)?, seg_eval(b, c, wb, wc)?);
         let net_dz = (c.z - a.z).abs();
-        Some((wb, wa.min(wb).min(wc), c1 + c2, net_dz, (r1 + r2 - net_dz).max(0.0)))
+        let min_w = hard_floor_for(wa.min(wb).min(wc).min(mw1).min(mw2));
+        Some((wb, min_w, c1 + c2, net_dz, (r1 + r2 - net_dz).max(0.0)))
     };
     let edit_ok = |new_c: f64, new_r: f64, old_c: f64, net_dz: f64, old_w: f64, slack: f64, rise_tol: f64| {
         new_c <= old_c * slack + 1e-3 && (new_r - net_dz).max(0.0) <= old_w + rise_tol
@@ -856,9 +901,9 @@ fn refine_ground_route(
                 i += 1;
                 continue;
             }
-            if let Some((_, min_w, old_cost, net_dz, old_wasted)) = eval_triplet(a, b, c) {
+            if let Some((_, min_w, old_cost, net_dz, old_wasted)) = eval_triplet(a, b, c, true) {
                 if chord(a, c, min_w)
-                    .is_some_and(|(cn, rn)| edit_ok(cn, rn, old_cost, net_dz, old_wasted, cost_slack, 0.12))
+                    .is_some_and(|(cn, rn, _)| edit_ok(cn, rn, old_cost, net_dz, old_wasted, cost_slack, 0.12))
                 {
                     pts.remove(i);
                     i = i.saturating_sub(1).max(1);
@@ -874,15 +919,16 @@ fn refine_ground_route(
     }
 
     // 2. Elastic-band interior vertex relaxation (6 passes) with corridor-centering wall nudge.
-    let relax_slack = if cost_scale.is_some() || gcfg.wall_buffer_weight > 0.0 { 1.0 } else { 1.02 };
+    let relax_slack = if cost_scale.is_some() { 1.0 } else { 1.02 };
     for _ in 0..6 {
         let mut moved_any = false;
         for i in 1..(pts.len() - 1) {
             let (a, cur, c) = (pts[i - 1].point, pts[i].point, pts[i + 1].point);
-            let Some((wb, min_w, old_cost, net_dz, old_wasted)) = eval_triplet(a, cur, c) else {
+            let Some((wb, min_w, old_cost, net_dz, old_wasted)) = eval_triplet(a, cur, c, true) else {
                 continue;
             };
             let old_turn = xy_turn_deg(a, cur, c);
+            let old_len = a.dist_3d(cur) + cur.dist_3d(c);
             let (mut tx, mut ty) = (
                 cur.x + 0.35 * (0.5 * (a.x + c.x) - cur.x),
                 cur.y + 0.35 * (0.5 * (a.y + c.y) - cur.y),
@@ -904,27 +950,48 @@ fn refine_ground_route(
                     ty += 0.35 * res * (gy / gn);
                 }
             }
-            let min_cand_w = if wb + 1e-4 >= clearance { (wb - 0.15).max(clearance) } else { wb };
+            let min_cand_w = min_w.max(0.0);
+            let (acx, acy) = (c.x - a.x, c.y - a.y);
+            let ac_len2 = acx * acx + acy * acy;
             for &scale in &[1.0_f64, 0.5] {
                 let (cx, cy) = (cur.x + scale * (tx - cur.x), cur.y + scale * (ty - cur.y));
                 if (cx - cur.x).hypot(cy - cur.y) < 0.015 {
                     continue;
                 }
-                let Some((cw, cz)) = allowed_surface(LtMlsPoint { x: cx, y: cy, z: 0.5 * (a.z + c.z) }) else {
+                // Project `(cx, cy)` onto `a -> c` for an accurate ramp/stair reference Z
+                // instead of fixed `0.5 * (a.z + c.z)`, which misses asymmetric stair legs.
+                let z_ref = if ac_len2 > 1e-6 {
+                    let t = (((cx - a.x) * acx + (cy - a.y) * acy) / ac_len2).clamp(0.0, 1.0);
+                    a.z + t * (c.z - a.z)
+                } else {
+                    cur.z
+                };
+                let Some((cw, cz)) = allowed_surface(LtMlsPoint { x: cx, y: cy, z: z_ref }) else {
                     continue;
                 };
-                if cw + 1e-4 < min_cand_w {
+                if min_w >= 0.0 && cw + 1e-4 < min_cand_w {
                     continue;
                 }
                 let cand = LtMlsPoint { x: cx, y: cy, z: cz };
-                let (Some((c1_new, r1_new)), Some((c2_new, r2_new))) =
+                let (Some((c1_new, r1_new, _)), Some((c2_new, r2_new, _))) =
                     (chord(a, cand, min_w), chord(cand, c, min_w))
                 else {
                     continue;
                 };
                 let new_cost = c1_new + c2_new;
-                if edit_ok(new_cost, r1_new + r2_new, old_cost, net_dz, old_wasted, relax_slack, 0.04)
-                    && (xy_turn_deg(a, cand, c) + 0.5 < old_turn || new_cost + 0.01 < old_cost)
+                let new_turn = xy_turn_deg(a, cand, c);
+                let new_len = a.dist_3d(cand) + cand.dist_3d(c);
+                let eff_slack = if cost_scale.is_none()
+                    && old_turn > 22.0
+                    && new_turn + 5.0 < old_turn
+                    && new_len <= old_len + 0.02
+                {
+                    1.15
+                } else {
+                    relax_slack
+                };
+                if edit_ok(new_cost, r1_new + r2_new, old_cost, net_dz, old_wasted, eff_slack, 0.04)
+                    && (new_turn + 0.5 < old_turn || new_cost + 0.01 < old_cost)
                 {
                     pts[i].point = cand;
                     moved_any = true;
@@ -936,51 +1003,177 @@ fn refine_ground_route(
             break;
         }
     }
+    prune_pass(&mut pts);
+    if pts.len() <= 2 {
+        return pts;
+    }
 
-    // 3. Safety-verified corner chamfering for sharp interior bends (> 35 deg, legs >= 0.50 m).
-    let mut chamfered = Vec::with_capacity(pts.len() + 8);
-    chamfered.push(pts[0]);
+    // 3. Safety-verified Quadratic Bezier corner fillets for interior bends (> 10 deg).
+    // Straight corridors and stair flights stay minimal; every curved sub-segment is verified
+    // against 3D MLS support, hard wall clearance (`min_w`), step/slope limits, blocked regions,
+    // and semantic `cost_scale`.
+    let mut rounded = Vec::with_capacity(pts.len() * 3);
+    rounded.push(pts[0]);
     for i in 1..(pts.len() - 1) {
-        let (a, cur, c) = (chamfered.last().unwrap().point, pts[i].point, pts[i + 1].point);
+        let (a, cur, c) = (rounded.last().unwrap().point, pts[i].point, pts[i + 1].point);
         let (l1, l2) = (a.dist_xy(cur), cur.dist_xy(c));
-        let mut did_chamfer = false;
-        if xy_turn_deg(a, cur, c) > 35.0 && l1 >= 0.50 && l2 >= 0.50 {
-            if let Some((wb, min_w, old_cost, net_dz, old_wasted)) = eval_triplet(a, cur, c) {
-                if wb + 1e-4 >= clearance + 0.5 {
-                    let d = (0.30 * l1.min(l2)).clamp(0.25, 0.50);
-                    let snap_lerp = |to: LtMlsPoint, f: f64| {
-                        let raw = LtMlsPoint {
-                            x: cur.x + f * (to.x - cur.x),
-                            y: cur.y + f * (to.y - cur.y),
-                            z: cur.z + f * (to.z - cur.z),
-                        };
-                        allowed_surface(raw).map(|(_, z)| LtMlsPoint { x: raw.x, y: raw.y, z })
+        let turn = xy_turn_deg(a, cur, c);
+        // Reserve half of outgoing leg when `c` is itself an interior corner so adjacent
+        // fillets never overlap or fold backward.
+        let l_in_cap = 0.85 * l1;
+        let l_out_cap = if i + 1 < pts.len() - 1 { 0.45 * l2 } else { 0.85 * l2 };
+        let d_max = l_in_cap.min(l_out_cap).min(0.95);
+        let mut did_fillet = false;
+        if turn > 10.0 && d_max >= 0.12 {
+            if let Some((_, min_w, old_cost, net_dz, old_wasted)) = eval_triplet(a, cur, c, true) {
+                let old_len = a.dist_3d(cur) + cur.dist_3d(c);
+                let segs: usize = if turn > 75.0 {
+                    5
+                } else if turn > 40.0 {
+                    4
+                } else if turn > 20.0 {
+                    3
+                } else {
+                    2
+                };
+                let mut arc_buf: Vec<LtMlsPoint> = Vec::with_capacity(segs + 1);
+                for &frac in &[1.0_f64, 0.70, 0.45, 0.25] {
+                    let d = d_max * frac;
+                    if d < 0.10 {
+                        continue;
+                    }
+                    let (f1, f2) = (d / l1, d / l2);
+                    let p0 = LtMlsPoint {
+                        x: cur.x + f1 * (a.x - cur.x),
+                        y: cur.y + f1 * (a.y - cur.y),
+                        z: cur.z + f1 * (a.z - cur.z),
                     };
-                    if let (Some(p_in), Some(p_out)) = (snap_lerp(a, d / l1), snap_lerp(c, d / l2)) {
-                        if let (Some((ca, ra)), Some((cb, rb)), Some((cc, rc))) = (
-                            chord(a, p_in, min_w),
-                            chord(p_in, p_out, min_w),
-                            chord(p_out, c, min_w),
-                        ) {
-                            if edit_ok(ca + cb + cc, ra + rb + rc, old_cost, net_dz, old_wasted, cost_slack, 0.05) {
-                                chamfered.push(LtMlsPose { point: p_in, yaw: 0.0, has_yaw: 0 });
-                                chamfered.push(LtMlsPose { point: p_out, yaw: 0.0, has_yaw: 0 });
-                                did_chamfer = true;
+                    let p2 = LtMlsPoint {
+                        x: cur.x + f2 * (c.x - cur.x),
+                        y: cur.y + f2 * (c.y - cur.y),
+                        z: cur.z + f2 * (c.z - cur.z),
+                    };
+                    arc_buf.clear();
+                    let mut all_ok = true;
+                    for k in 0..=segs {
+                        let t = (k as f64) / (segs as f64);
+                        let mt = 1.0 - t;
+                        let raw = LtMlsPoint {
+                            x: mt * mt * p0.x + 2.0 * mt * t * cur.x + t * t * p2.x,
+                            y: mt * mt * p0.y + 2.0 * mt * t * cur.y + t * t * p2.y,
+                            z: mt * mt * p0.z + 2.0 * mt * t * cur.z + t * t * p2.z,
+                        };
+                        let Some((w_pt, z_pt)) = allowed_surface(raw) else {
+                            all_ok = false;
+                            break;
+                        };
+                        if min_w >= 0.0 && w_pt + 1e-4 < min_w {
+                            all_ok = false;
+                            break;
+                        }
+                        arc_buf.push(LtMlsPoint { x: raw.x, y: raw.y, z: z_pt });
+                    }
+                    if !all_ok {
+                        continue;
+                    }
+                    let (mut new_c, mut new_r, mut new_len) = (0.0_f64, 0.0_f64, 0.0_f64);
+                    let mut prev_p = a;
+                    for &next_p in arc_buf.iter().chain(std::iter::once(&c)) {
+                        let seg_d = prev_p.dist_3d(next_p);
+                        if seg_d <= 1e-4 {
+                            continue;
+                        }
+                        let Some((sc, sr, _)) = chord(prev_p, next_p, min_w) else {
+                            all_ok = false;
+                            break;
+                        };
+                        new_c += sc;
+                        new_r += sr;
+                        new_len += seg_d;
+                        prev_p = next_p;
+                    }
+                    let accepted = if cost_scale.is_some() {
+                        edit_ok(new_c, new_r, old_cost, net_dz, old_wasted, 1.0, 0.06)
+                    } else {
+                        new_len <= old_len + 0.02
+                            && edit_ok(new_c, new_r, old_cost, net_dz, old_wasted, 1.30, 0.06)
+                    };
+                    if all_ok && accepted {
+                        for &ap in &arc_buf {
+                            if rounded.last().unwrap().point.dist_xy(ap) >= 0.03 {
+                                rounded.push(LtMlsPose { point: ap, yaw: 0.0, has_yaw: 0 });
                             }
                         }
+                        did_fillet = true;
+                        break;
                     }
                 }
             }
         }
-        if !did_chamfer {
-            chamfered.push(pts[i]);
+        if !did_fillet && rounded.last().unwrap().point.dist_xy(pts[i].point) >= 0.02 {
+            rounded.push(pts[i]);
         }
     }
-    chamfered.push(*pts.last().unwrap());
-
-    // 4. Final micro-segment / collinear cleanup.
-    prune_pass(&mut chamfered);
-    chamfered
+    let goal_pose = *pts.last().unwrap();
+    if rounded.last().unwrap().point.dist_xy(goal_pose.point) < 0.02 && rounded.len() > 1 {
+        *rounded.last_mut().unwrap() = goal_pose;
+    } else {
+        rounded.push(goal_pose);
+    }
+    // Collapse same-voxel endpoint overshoot hooks (exact sub-voxel start/goal behind its
+    // own voxel center creating a > 90 deg micro-reversal) when the direct DDA chord stays
+    // strictly on allowed, unblocked surface cells.
+    if cost_scale.is_none() && rounded.len() >= 3 {
+        let same_xy_cell = |p: LtMlsPoint, q: LtMlsPoint| -> bool {
+            (p.x / res).floor() as i32 == (q.x / res).floor() as i32
+                && (p.y / res).floor() as i32 == (q.y / res).floor() as i32
+        };
+        let dda_allowed = |a: LtMlsPoint, b: LtMlsPoint| -> bool {
+            if blocked.blocks(a, b, config.robot_radius, config.body_height) {
+                return false;
+            }
+            let dz = b.z - a.z;
+            walk_dda_2d(
+                a,
+                b,
+                res,
+                |cx, cy, t0, t1, _| {
+                    let z_ref = a.z + 0.5 * (t0 + t1) * dz;
+                    column_ground_surface_at_col(index, surface, cx, cy, z_ref, res, dev_tol)
+                        .is_some_and(|(_, idx)| surface.allowed(idx))
+                },
+                |cx, cy, sx, sy, tn| {
+                    let z_tie = a.z + tn * dz;
+                    column_ground_surface_at_col(index, surface, cx + sx, cy, z_tie, res, dev_tol)
+                        .is_some_and(|(_, idx)| surface.allowed(idx))
+                        && column_ground_surface_at_col(index, surface, cx, cy + sy, z_tie, res, dev_tol)
+                            .is_some_and(|(_, idx)| surface.allowed(idx))
+                },
+            )
+        };
+        let n = rounded.len();
+        if n >= 3 {
+            let (a, b, c) = (rounded[n - 3].point, rounded[n - 2].point, rounded[n - 1].point);
+            if same_xy_cell(b, c)
+                && b.dist_xy(c) <= 0.75 * res
+                && xy_turn_deg(a, b, c) > 90.0
+                && dda_allowed(a, c)
+            {
+                rounded.remove(n - 2);
+            }
+        }
+        if rounded.len() >= 3 {
+            let (a, b, c) = (rounded[0].point, rounded[1].point, rounded[2].point);
+            if same_xy_cell(a, b)
+                && a.dist_xy(b) <= 0.75 * res
+                && xy_turn_deg(a, b, c) > 90.0
+                && dda_allowed(a, c)
+            {
+                rounded.remove(1);
+            }
+        }
+    }
+    rounded
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2233,5 +2426,110 @@ mod tests {
                 tail.x
             );
         }
+    }
+
+    // L-shaped corridor with a 90 deg corner gets rounded by Bezier fillets without clipping
+    // the inner wall or exceeding hard wall clearance.
+    #[test]
+    fn bezier_fillet_rounds_l_corridor_corner() {
+        let mut occupied = Vec::new();
+        for x in 0..=24 {
+            for y in 0..=24 {
+                occupied.push(SurfaceCell::new(x, y, 0));
+                let in_arm1 = (2..=18).contains(&x) && (2..=10).contains(&y);
+                let in_arm2 = (10..=18).contains(&x) && (2..=22).contains(&y);
+                if !in_arm1 && !in_arm2 {
+                    for z in 1..=5 {
+                        occupied.push(SurfaceCell::new(x, y, z));
+                    }
+                }
+            }
+        }
+        let state = PlannerState::from_occupied_test(
+            occupied,
+            SurfaceConfig { clearance_cells: 3, ..SurfaceConfig::default() },
+            GraphConfig {
+                node_spacing_cells: 2,
+                max_link_cells: 2,
+                wall_clearance_cells: 1,
+                wall_buffer_cells: 2,
+                wall_buffer_weight: 0.5,
+                max_step_cells: 2,
+                horizontal_hop_cells: 2,
+                ..GraphConfig::default()
+            },
+        );
+        let cfg = LtMlsGroundConfig {
+            resolution: 0.20,
+            robot_radius: 0.20,
+            body_height: 0.60,
+            smooth: 1,
+            ..LtMlsGroundConfig::default()
+        };
+        let route = state
+            .query_ground(pose(0.7, 1.3, 0.20), pose(2.9, 4.1, 0.20), cfg, &[], || false)
+            .expect("L-corridor route");
+        assert!(route.len() >= 4, "expected filleted corner waypoints, got {}", route.len());
+        let max_turn = route
+            .windows(3)
+            .map(|w| xy_turn_deg(w[0].point, w[1].point, w[2].point))
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_turn < 35.0,
+            "expected smooth Bezier corner (< 35 deg per turn), got max_turn={max_turn:.1} deg"
+        );
+        let surf = state.query_surface();
+        let idx = state.geometry_index.get().unwrap();
+        for wp in &route {
+            let (_, si) = column_ground_surface_indexed(idx, surf, wp.point, 0.20, 0.40)
+                .expect("fillet waypoint must stay on surface");
+            assert!(surf.allowed(si), "fillet waypoint must stay in allowed clearance zone");
+        }
+    }
+
+    // Sub-voxel goal sitting slightly behind its own voxel center must not emit a >90 deg
+    // endpoint overshoot hook on a sloped ramp/stair approach.
+    #[test]
+    fn goal_same_voxel_hook_collapsed() {
+        let mut occupied = Vec::new();
+        for x in 0..=20 {
+            for y in 0..=10 {
+                let z = if x < 10 { 0 } else { (x - 10) / 2 };
+                occupied.push(SurfaceCell::new(x, y, z));
+            }
+        }
+        let state = PlannerState::from_occupied_test(
+            occupied,
+            SurfaceConfig { clearance_cells: 3, ..SurfaceConfig::default() },
+            GraphConfig {
+                node_spacing_cells: 1,
+                max_link_cells: 1,
+                wall_clearance_cells: 0,
+                max_step_cells: 2,
+                ..GraphConfig::default()
+            },
+        );
+        let cfg = LtMlsGroundConfig {
+            resolution: 0.10,
+            robot_radius: 0.20,
+            body_height: 0.60,
+            max_step: 0.25,
+            max_slope: 0.85,
+            smooth: 1,
+            ..LtMlsGroundConfig::default()
+        };
+        // Goal cell (16, 5) has center (1.65, 0.55); exact goal (1.615, 0.55) lies 3.5 cm
+        // back along the approach inside the same voxel.
+        let route = state
+            .query_ground(pose(0.25, 0.55, 0.10), pose(1.615, 0.55, 0.40), cfg, &[], || false)
+            .expect("ramp route");
+        let max_turn = route
+            .windows(3)
+            .map(|w| xy_turn_deg(w[0].point, w[1].point, w[2].point))
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_turn < 45.0,
+            "same-voxel goal must not create an overshoot hook, got max_turn={max_turn:.1} deg, route={route:?}"
+        );
     }
 }
