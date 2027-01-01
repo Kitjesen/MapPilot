@@ -20,16 +20,25 @@ pub const ACTION_TIMEOUT_S: f64 = 30.0;
 pub const OUTBOX_DEFAULT_CAPACITY: usize = 1024;
 pub const OUTBOX_DEFAULT_FLUSH_LIMIT: usize = 32;
 
+fn restart_err(reason: impl Into<String>) -> RestartTaskEventResult {
+    RestartTaskEventResult { reason: reason.into(), ..Default::default() }
+}
+
+fn non_empty_or(value: &[u8], fallback: &[u8]) -> Vec<u8> {
+    if value.is_empty() { fallback } else { value }.to_vec()
+}
+
+fn prefixed(prefix: &[u8], suffix: &[u8]) -> Vec<u8> {
+    [prefix, suffix].concat()
+}
+
 pub fn reconcile_task_event_after_restart(
     checkpoint: &TaskEvent,
     timestamp_s: f64,
 ) -> RestartTaskEventResult {
     let validation = validate_task_event(checkpoint);
     if !validation.ok {
-        return RestartTaskEventResult {
-            reason: format!("invalid_checkpoint:{}", validation.reason),
-            ..Default::default()
-        };
+        return restart_err(format!("invalid_checkpoint:{}", validation.reason));
     }
     if is_terminal_run_state(checkpoint.status.state) {
         return RestartTaskEventResult {
@@ -41,22 +50,13 @@ pub fn reconcile_task_event_after_restart(
         };
     }
     if !is_active_run_state(checkpoint.status.state) {
-        return RestartTaskEventResult {
-            reason: "checkpoint_state_not_recoverable".to_string(),
-            ..Default::default()
-        };
+        return restart_err("checkpoint_state_not_recoverable");
     }
     if !timestamp_s.is_finite() || timestamp_s < 0.0 {
-        return RestartTaskEventResult {
-            reason: "restart_timestamp_invalid".to_string(),
-            ..Default::default()
-        };
+        return restart_err("restart_timestamp_invalid");
     }
     if checkpoint.sequence == u64::MAX {
-        return RestartTaskEventResult {
-            reason: "checkpoint_sequence_exhausted".to_string(),
-            ..Default::default()
-        };
+        return restart_err("checkpoint_sequence_exhausted");
     }
 
     let mut restored = checkpoint.clone();
@@ -65,36 +65,28 @@ pub fn reconcile_task_event_after_restart(
     restored.kind = TaskEventKind::StateChanged as i32;
     restored.request_id = restored.status.request_id.clone();
     let cancelling = checkpoint.status.state == RunState::Cancelling as i32;
-    restored.status.state = if cancelling {
-        RunState::Cancelled as i32
-    } else {
-        RunState::Paused as i32
-    };
-    restored.status.action_request_id.clear();
-    restored.status.phase_started_at_s = 0.0;
-    restored.status.stable_since_s = 0.0;
-    restored.status.deadline_s = 0.0;
+    let s = &mut restored.status;
+    s.state = if cancelling { RunState::Cancelled } else { RunState::Paused } as i32;
+    s.action_request_id.clear();
+    (s.phase_started_at_s, s.stable_since_s, s.deadline_s) = (0.0, 0.0, 0.0);
     let waiting_loop = checkpoint.status.state == RunState::WaitingNextLoop as i32
-        || checkpoint
-            .status
-            .reason
-            .starts_with(b"loop_wait_pause_requested")
-        || checkpoint.status.reason == b"loop_wait_paused"
-        || checkpoint.status.reason == b"restart_loop_wait_resume_required";
-    restored.status.reason = if cancelling {
-        b"cancelled_after_restart".to_vec()
+        || checkpoint.status.reason.starts_with(b"loop_wait_pause_requested")
+        || matches!(
+            checkpoint.status.reason.as_slice(),
+            b"loop_wait_paused" | b"restart_loop_wait_resume_required"
+        );
+    let reason: &[u8] = if cancelling {
+        b"cancelled_after_restart"
     } else if waiting_loop {
-        b"restart_loop_wait_resume_required".to_vec()
+        b"restart_loop_wait_resume_required"
     } else {
-        b"restart_resume_required".to_vec()
+        b"restart_resume_required"
     };
+    s.reason = reason.to_vec();
 
     let restored_validation = validate_task_event(&restored);
     if !restored_validation.ok {
-        return RestartTaskEventResult {
-            reason: format!("restart_event_invalid:{}", restored_validation.reason),
-            ..Default::default()
-        };
+        return restart_err(format!("restart_event_invalid:{}", restored_validation.reason));
     }
     RestartTaskEventResult {
         ok: true,
@@ -211,7 +203,16 @@ impl TaskEventOutbox {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
+struct EventSeq(u64);
+
+impl Default for EventSeq {
+    fn default() -> Self {
+        Self(1)
+    }
+}
+
+#[derive(Clone, Default)]
 pub struct Executor {
     route: Route,
     status: RunStatus,
@@ -228,35 +229,12 @@ pub struct Executor {
     waiting_next_loop: bool,
     loop_wait_remaining_s: f64,
     task_events: VecDeque<TaskEvent>,
-    next_task_event_sequence: u64,
-}
-
-impl Default for Executor {
-    fn default() -> Self {
-        Self::new()
-    }
+    next_task_event_sequence: EventSeq,
 }
 
 impl Executor {
     pub fn new() -> Self {
-        Self {
-            route: Route::default(),
-            status: RunStatus::default(),
-            has_route: false,
-            goal_submitted: false,
-            dwell_deadline_s: 0.0,
-            last_arrival_sample_s: 0.0,
-            has_arrival_sample: false,
-            stable_sample_count: 0,
-            action_request_serial: 0,
-            action_started: false,
-            route_completion_pending: false,
-            pending_stop_reason: Vec::new(),
-            waiting_next_loop: false,
-            loop_wait_remaining_s: 0.0,
-            task_events: VecDeque::new(),
-            next_task_event_sequence: 1,
-        }
+        Self::default()
     }
 
     pub fn start(
@@ -272,31 +250,25 @@ impl Executor {
         self.has_route = false;
         self.route = Route::default();
         self.pending_stop_reason.clear();
-        self.waiting_next_loop = false;
-        self.loop_wait_remaining_s = 0.0;
+        self.clear_loop_wait();
         self.reset_point_phase();
         self.status.state = RunState::Validating as i32;
 
         if !now_s.is_finite() {
-            self.fail(b"invalid_start_time".to_vec(), now_s);
-            return Err(self.status.reason.clone());
+            return self.fail_err(b"invalid_start_time", now_s);
         }
         let validation = validate_route(&route);
         if !validation.ok {
-            self.fail(validation.reason.as_bytes().to_vec(), now_s);
-            return Err(validation.reason.as_bytes().to_vec());
+            return self.fail_err(validation.reason.as_bytes(), now_s);
         }
         if !safe_task_id(&task_id) || task_id.len() > 96 {
-            self.fail(b"invalid_task_id".to_vec(), now_s);
-            return Err(self.status.reason.clone());
+            return self.fail_err(b"invalid_task_id", now_s);
         }
         if !request_id.is_empty() && (!safe_task_id(&request_id) || request_id.len() > 96) {
-            self.fail(b"invalid_request_id".to_vec(), now_s);
-            return Err(self.status.reason.clone());
+            return self.fail_err(b"invalid_request_id", now_s);
         }
         if !request_id.is_empty() && task_id == request_id {
-            self.fail(b"task_id_must_differ_from_request_id".to_vec(), now_s);
-            return Err(self.status.reason.clone());
+            return self.fail_err(b"task_id_must_differ_from_request_id", now_s);
         }
 
         self.route = route;
@@ -310,8 +282,7 @@ impl Executor {
         self.status.point_count = validation.enabled_points;
 
         if !self.map_matches(active_map_id, active_map_content_epoch) {
-            self.fail(b"route_map_content_epoch_mismatch".to_vec(), now_s);
-            return Err(self.status.reason.clone());
+            return self.fail_err(b"route_map_content_epoch_mismatch", now_s);
         }
         self.status.point_index = 0;
         self.status.loop_index = 0;
@@ -319,12 +290,11 @@ impl Executor {
         self.goal_submitted = false;
         self.reset_point_phase();
         if !self.select_current_point() {
-            self.fail(b"route_has_no_enabled_points".to_vec(), now_s);
-            return Err(self.status.reason.clone());
+            return self.fail_err(b"route_has_no_enabled_points", now_s);
         }
         let req_id = self.status.request_id.clone();
         self.record_task_event(TaskEventKind::TaskAccepted, now_s, &req_id);
-        if !self.begin_planning(now_s, b"route_started".to_vec()) {
+        if !self.begin_planning(now_s, b"route_started") {
             return Err(self.status.reason.clone());
         }
         Ok(())
@@ -336,14 +306,8 @@ impl Executor {
         checkpoint: &TaskEvent,
         now_s: f64,
     ) -> RestartTaskEventResult {
-        if self.has_route
-            || self.status.state != RunState::Idle as i32
-            || !self.task_events.is_empty()
-        {
-            return RestartTaskEventResult {
-                reason: "executor_not_fresh".to_string(),
-                ..Default::default()
-            };
+        if self.has_route || !self.is_state(RunState::Idle) || !self.task_events.is_empty() {
+            return restart_err("executor_not_fresh");
         }
         let mut recovery = reconcile_task_event_after_restart(checkpoint, now_s);
         if !recovery.ok {
@@ -351,10 +315,7 @@ impl Executor {
         }
         let validation = validate_route(&route);
         if !validation.ok {
-            return RestartTaskEventResult {
-                reason: format!("restart_route_invalid:{}", validation.reason),
-                ..Default::default()
-            };
+            return restart_err(format!("restart_route_invalid:{}", validation.reason));
         }
         let saved = &checkpoint.status;
         if route.id != saved.route_id
@@ -363,26 +324,17 @@ impl Executor {
             || route.map_content_epoch != saved.map_content_epoch
             || validation.enabled_points != saved.point_count
         {
-            return RestartTaskEventResult {
-                reason: "restart_route_mismatch".to_string(),
-                ..Default::default()
-            };
+            return restart_err("restart_route_mismatch");
         }
         if !is_terminal_run_state(saved.state)
             && (saved.point_index >= route.points.len()
                 || !route.points[saved.point_index].enabled
                 || (route.loop_count > 0 && saved.loop_index >= route.loop_count))
         {
-            return RestartTaskEventResult {
-                reason: "restart_route_progress_invalid".to_string(),
-                ..Default::default()
-            };
+            return restart_err("restart_route_progress_invalid");
         }
         if recovery.event.sequence >= u64::MAX - 1 {
-            return RestartTaskEventResult {
-                reason: "checkpoint_sequence_exhausted".to_string(),
-                ..Default::default()
-            };
+            return restart_err("checkpoint_sequence_exhausted");
         }
 
         self.route = route;
@@ -395,7 +347,7 @@ impl Executor {
         }
         // Starting above the saved cursor prevents delayed old evidence results from matching.
         self.action_request_serial = recovery.event.sequence;
-        self.next_task_event_sequence = recovery.event.sequence + 1;
+        self.next_task_event_sequence = EventSeq(recovery.event.sequence + 1);
 
         let completed_point = saved.reason.starts_with(b"route_stop_unconfirmed:")
             || checkpoint.kind == TaskEventKind::EvidenceRecorded as i32
@@ -403,14 +355,14 @@ impl Executor {
                 && (saved.reason == b"point_completed"
                     || saved.reason.starts_with(b"point_skipped:")));
         let previous_loop = self.status.loop_index;
-        if self.status.state == RunState::Paused as i32 && completed_point {
+        if self.is_state(RunState::Paused) && completed_point {
             if !self.advance_point() {
                 self.await_route_stop(saved.point_index, previous_loop);
             } else if previous_loop != self.status.loop_index && self.route.loop_interval_s > 0.0 {
                 self.status.reason = b"restart_loop_wait_resume_required".to_vec();
             }
         }
-        self.waiting_next_loop = self.status.state == RunState::Paused as i32
+        self.waiting_next_loop = self.is_state(RunState::Paused)
             && self.status.reason == b"restart_loop_wait_resume_required";
         if self.waiting_next_loop {
             // Explicit resume starts a complete configured interval after an endpoint restart.
@@ -423,83 +375,59 @@ impl Executor {
     pub fn request_pause(&mut self, reason: &[u8], request_id: &[u8], now_s: f64) -> bool {
         if !self.active()
             || self.route_completion_pending
-            || self.status.state == RunState::Paused as i32
-            || self.status.state == RunState::Pausing as i32
-            || self.status.state == RunState::Cancelling as i32
+            || self.is_state(RunState::Paused)
+            || self.is_stopping()
+            || !self.set_request_id(request_id)
         {
             return false;
         }
-        if !self.set_request_id(request_id) {
-            return false;
+        if self.is_state(RunState::WaitingNextLoop) {
+            self.loop_wait_remaining_s = (self.status.deadline_s - now_s).max(0.0);
         }
-        if self.status.state == RunState::WaitingNextLoop as i32 {
-            let remaining = self.status.deadline_s - now_s;
-            self.loop_wait_remaining_s = if remaining > 0.0 { remaining } else { 0.0 };
-        }
-        self.pending_stop_reason = if reason.is_empty() {
-            b"paused".to_vec()
-        } else {
-            reason.to_vec()
-        };
-        self.status.state = RunState::Pausing as i32;
-        self.status.reason = if self.waiting_next_loop {
-            b"loop_wait_pause_requested".to_vec()
-        } else {
-            b"pause_requested".to_vec()
-        };
+        self.pending_stop_reason = non_empty_or(reason, b"paused");
         self.goal_submitted = false;
         self.reset_point_phase();
-        self.record_task_event(TaskEventKind::StateChanged, now_s, request_id);
+        let msg: &[u8] = if self.waiting_next_loop {
+            b"loop_wait_pause_requested"
+        } else {
+            b"pause_requested"
+        };
+        self.enter_state(RunState::Pausing, msg, now_s, None, request_id);
         true
     }
 
     pub fn commit_pause(&mut self, now_s: f64) -> bool {
-        if self.status.state != RunState::Pausing as i32 {
+        if !self.is_state(RunState::Pausing) {
             return false;
         }
-        self.status.state = RunState::Paused as i32;
-        self.status.reason = if self.waiting_next_loop {
+        let reason = if self.waiting_next_loop {
             b"loop_wait_paused".to_vec()
         } else {
-            self.pending_stop_reason.clone()
+            std::mem::take(&mut self.pending_stop_reason)
         };
         self.pending_stop_reason.clear();
-        self.record_task_event(TaskEventKind::StateChanged, now_s, b"");
+        self.enter_state(RunState::Paused, reason, now_s, None, b"");
         true
     }
 
     pub fn request_cancel(&mut self, reason: &[u8], request_id: &[u8], now_s: f64) -> bool {
-        if !self.active()
-            || self.status.state == RunState::Pausing as i32
-            || self.status.state == RunState::Cancelling as i32
-        {
+        if !self.active() || self.is_stopping() || !self.set_request_id(request_id) {
             return false;
         }
-        if !self.set_request_id(request_id) {
-            return false;
-        }
-        self.waiting_next_loop = false;
-        self.loop_wait_remaining_s = 0.0;
-        self.pending_stop_reason = if reason.is_empty() {
-            b"cancelled".to_vec()
-        } else {
-            reason.to_vec()
-        };
-        self.status.state = RunState::Cancelling as i32;
-        self.status.reason = b"cancel_requested".to_vec();
+        self.clear_loop_wait();
+        self.pending_stop_reason = non_empty_or(reason, b"cancelled");
         self.goal_submitted = false;
         self.reset_point_phase();
-        self.record_task_event(TaskEventKind::StateChanged, now_s, request_id);
+        self.enter_state(RunState::Cancelling, b"cancel_requested", now_s, None, request_id);
         true
     }
 
     pub fn commit_cancel(&mut self, now_s: f64) -> bool {
-        if self.status.state != RunState::Cancelling as i32 {
+        if !self.is_state(RunState::Cancelling) {
             return false;
         }
-        self.status.state = RunState::Cancelled as i32;
-        self.status.reason = std::mem::take(&mut self.pending_stop_reason);
-        self.record_task_event(TaskEventKind::StateChanged, now_s, b"");
+        let reason = std::mem::take(&mut self.pending_stop_reason);
+        self.enter_state(RunState::Cancelled, reason, now_s, None, b"");
         true
     }
 
@@ -512,41 +440,29 @@ impl Executor {
             return false;
         }
         self.route_completion_pending = false;
-        self.status.state = RunState::Succeeded as i32;
         self.status.point_index = self.status.point_count;
         self.status.loop_index = self.route.loop_count;
         self.status.action.clear();
-        self.status.reason = b"route_complete".to_vec();
-        self.record_task_event(TaskEventKind::StateChanged, now_s, b"");
+        self.enter_state(RunState::Succeeded, b"route_complete", now_s, None, b"");
         true
     }
 
     pub fn mark_stop_confirmation_failed(&mut self, reason: &[u8], now_s: f64) {
         if self.route_completion_pending {
-            let mut full = b"route_stop_unconfirmed:".to_vec();
-            full.extend_from_slice(reason);
-            self.status.reason = full;
-            self.record_task_event(TaskEventKind::StateChanged, now_s, b"");
+            let msg = prefixed(b"route_stop_unconfirmed:", reason);
+            self.emit_event(TaskEventKind::StateChanged, msg, now_s, b"");
             return;
         }
-        if self.status.state != RunState::Pausing as i32
-            && self.status.state != RunState::Cancelling as i32
-        {
+        if !self.is_stopping() {
             return;
         }
-        let base = if reason.is_empty() {
-            b"stop_confirmation_unconfirmed".to_vec()
+        let base = non_empty_or(reason, b"stop_confirmation_unconfirmed");
+        let full = if self.waiting_next_loop {
+            prefixed(b"loop_wait_pause_requested:", &base)
         } else {
-            reason.to_vec()
+            base
         };
-        if self.waiting_next_loop {
-            let mut full = b"loop_wait_pause_requested:".to_vec();
-            full.extend_from_slice(&base);
-            self.status.reason = full;
-        } else {
-            self.status.reason = base;
-        }
-        self.record_task_event(TaskEventKind::StopConfirmationFailed, now_s, b"");
+        self.emit_event(TaskEventKind::StopConfirmationFailed, full, now_s, b"");
     }
 
     pub fn pause(&mut self, reason: &[u8]) -> bool {
@@ -560,19 +476,17 @@ impl Executor {
         now_s: f64,
         request_id: &[u8],
     ) -> bool {
-        if self.status.state != RunState::Paused as i32
+        if !self.is_state(RunState::Paused)
             || self.route_completion_pending
             || !self.map_matches(active_map_id, active_map_content_epoch)
+            || !self.set_request_id(request_id)
         {
-            return false;
-        }
-        if !self.set_request_id(request_id) {
             return false;
         }
         if self.waiting_next_loop {
             return self.begin_loop_wait(now_s, self.loop_wait_remaining_s);
         }
-        self.begin_planning(now_s, b"resumed_replan_current_leg".to_vec())
+        self.begin_planning(now_s, b"resumed_replan_current_leg")
     }
 
     pub fn cancel(&mut self, reason: &[u8]) -> bool {
@@ -580,11 +494,9 @@ impl Executor {
     }
 
     pub fn pending_goal(&self) -> Option<&Point> {
-        if self.route_completion_pending {
-            return None;
-        }
-        if !self.has_route
-            || self.status.state != RunState::Planning as i32
+        if self.route_completion_pending
+            || !self.has_route
+            || !self.is_state(RunState::Planning)
             || self.goal_submitted
             || self.status.point_index >= self.route.points.len()
         {
@@ -594,60 +506,38 @@ impl Executor {
     }
 
     pub fn on_planning_started(&mut self, now_s: f64) -> bool {
-        if self.status.state != RunState::Planning as i32
-            || self.goal_submitted
-            || !now_s.is_finite()
-        {
+        if !self.is_state(RunState::Planning) || self.goal_submitted || !now_s.is_finite() {
             return false;
         }
         self.goal_submitted = true;
-        self.status.reason = b"planning_started".to_vec();
-        self.record_task_event(TaskEventKind::Milestone, now_s, b"");
+        self.emit_event(TaskEventKind::Milestone, b"planning_started", now_s, b"");
         true
     }
 
     pub fn on_plan_ready(&mut self, now_s: f64) -> bool {
-        if self.status.state != RunState::Planning as i32
-            || !self.goal_submitted
-            || !now_s.is_finite()
-        {
+        if !self.is_state(RunState::Planning) || !self.goal_submitted || !now_s.is_finite() {
             return false;
         }
-        self.status.state = RunState::Navigating as i32;
-        self.status.phase_started_at_s = now_s;
-        self.status.deadline_s = 0.0;
-        self.status.reason = b"leg_path_ready".to_vec();
-        self.record_task_event(TaskEventKind::StateChanged, now_s, b"");
+        self.enter_state(RunState::Navigating, b"leg_path_ready", now_s, Some(0.0), b"");
         true
     }
 
     pub fn on_leg_failed(&mut self, reason: &[u8], now_s: f64) {
-        if self.status.state != RunState::Planning as i32 {
-            return;
+        if self.is_state(RunState::Planning) {
+            self.handle_point_failure(non_empty_or(reason, b"leg_failed"), now_s);
         }
-        let msg = if reason.is_empty() {
-            b"leg_failed".to_vec()
-        } else {
-            reason.to_vec()
-        };
-        self.handle_point_failure(msg, now_s);
     }
 
     pub fn on_navigation_failed(&mut self, reason: &[u8], now_s: f64) -> bool {
-        if self.status.state != RunState::Navigating as i32 || !now_s.is_finite() {
+        if !self.is_state(RunState::Navigating) || !now_s.is_finite() {
             return false;
         }
-        let msg = if reason.is_empty() {
-            b"navigation_failed".to_vec()
-        } else {
-            reason.to_vec()
-        };
-        self.handle_point_failure(msg, now_s);
+        self.handle_point_failure(non_empty_or(reason, b"navigation_failed"), now_s);
         true
     }
 
     pub fn on_goal_reached(&mut self, now_s: f64) {
-        if self.status.state != RunState::Navigating as i32
+        if !self.is_state(RunState::Navigating)
             || self.status.point_index >= self.route.points.len()
             || !now_s.is_finite()
         {
@@ -655,19 +545,14 @@ impl Executor {
         }
         self.goal_submitted = false;
         self.reset_point_phase();
-        self.status.state = RunState::Settling as i32;
-        self.status.phase_started_at_s = now_s;
-        self.status.deadline_s = now_s + SETTLING_TIMEOUT_S;
-        self.status.reason = b"point_reached_settling".to_vec();
-        self.record_task_event(TaskEventKind::StateChanged, now_s, b"");
+        self.enter_state(RunState::Settling, b"point_reached_settling", now_s, Some(now_s + SETTLING_TIMEOUT_S), b"");
     }
 
     pub fn on_arrival_sample(&mut self, sample: ArrivalSample, now_s: f64) -> bool {
-        if self.status.state != RunState::Settling as i32
-            || !now_s.is_finite()
-            || !sample.sample_time_s.is_finite()
-            || !sample.linear_speed_mps.is_finite()
-            || !sample.angular_speed_radps.is_finite()
+        if !self.is_state(RunState::Settling)
+            || ![now_s, sample.sample_time_s, sample.linear_speed_mps, sample.angular_speed_radps]
+                .iter()
+                .all(|v| v.is_finite())
         {
             return false;
         }
@@ -676,8 +561,8 @@ impl Executor {
         let had_previous_sample = self.has_arrival_sample;
         let monotonic = !had_previous_sample || sample.sample_time_s > previous_sample_s;
         let age_s = now_s - sample.sample_time_s;
-        let fresh = (-ARRIVAL_FUTURE_TOLERANCE_S..=ARRIVAL_SAMPLE_MAX_AGE_S).contains(&age_s);
-        if !monotonic || !fresh {
+        if !monotonic || !(-ARRIVAL_FUTURE_TOLERANCE_S..=ARRIVAL_SAMPLE_MAX_AGE_S).contains(&age_s)
+        {
             self.reset_arrival_stability();
             return false;
         }
@@ -708,11 +593,9 @@ impl Executor {
     }
 
     pub fn pending_action(&self) -> Option<ActionRequest> {
-        if self.route_completion_pending {
-            return None;
-        }
-        if !self.has_route
-            || self.status.state != RunState::ActionPending as i32
+        if self.route_completion_pending
+            || !self.has_route
+            || !self.is_state(RunState::ActionPending)
             || self.action_started
             || self.status.action_request_id.is_empty()
             || self.status.point_index >= self.route.points.len()
@@ -729,20 +612,22 @@ impl Executor {
         })
     }
 
+    fn action_ready(&self, started: bool, request_id: &[u8], now_s: f64) -> bool {
+        self.is_state(RunState::ActionPending)
+            && self.action_started == started
+            && request_id == self.status.action_request_id.as_slice()
+            && now_s.is_finite()
+            && !(self.status.deadline_s > 0.0 && now_s >= self.status.deadline_s)
+    }
+
     pub fn on_action_started(&mut self, request_id: &[u8], now_s: f64) -> bool {
-        if self.status.state != RunState::ActionPending as i32
-            || self.action_started
-            || request_id != self.status.action_request_id.as_slice()
-            || !now_s.is_finite()
-            || (self.status.deadline_s > 0.0 && now_s >= self.status.deadline_s)
-        {
+        if !self.action_ready(false, request_id, now_s) {
             return false;
         }
         self.action_started = true;
         self.status.phase_started_at_s = now_s;
         self.status.deadline_s = now_s + ACTION_TIMEOUT_S;
-        self.status.reason = b"point_action_started".to_vec();
-        self.record_task_event(TaskEventKind::Milestone, now_s, request_id);
+        self.emit_event(TaskEventKind::Milestone, b"point_action_started", now_s, request_id);
         true
     }
 
@@ -754,12 +639,7 @@ impl Executor {
         reason: &[u8],
         now_s: f64,
     ) -> bool {
-        if self.status.state != RunState::ActionPending as i32
-            || !self.action_started
-            || request_id != self.status.action_request_id.as_slice()
-            || !now_s.is_finite()
-            || (self.status.deadline_s > 0.0 && now_s >= self.status.deadline_s)
-        {
+        if !self.action_ready(true, request_id, now_s) {
             return false;
         }
         if success {
@@ -768,18 +648,12 @@ impl Executor {
                 return true;
             }
             self.status.evidence_id = evidence_id.to_vec();
-            self.status.reason = b"point_action_succeeded".to_vec();
-            self.record_task_event(TaskEventKind::EvidenceRecorded, now_s, request_id);
+            self.emit_event(TaskEventKind::EvidenceRecorded, b"point_action_succeeded", now_s, request_id);
             self.reset_point_phase();
             self.advance_or_finish(now_s, true);
             return true;
         }
-        let msg = if reason.is_empty() {
-            b"action_failed".to_vec()
-        } else {
-            reason.to_vec()
-        };
-        self.handle_point_failure(msg, now_s);
+        self.handle_point_failure(non_empty_or(reason, b"action_failed"), now_s);
         true
     }
 
@@ -787,43 +661,38 @@ impl Executor {
         if !now_s.is_finite() || self.route_completion_pending {
             return;
         }
-        if self.status.state == RunState::WaitingNextLoop as i32 && now_s >= self.status.deadline_s
-        {
-            let _ = self.begin_planning(now_s, b"next_loop".to_vec());
-            return;
-        }
-        if self.status.state == RunState::Settling as i32
-            && self.status.deadline_s > 0.0
-            && now_s >= self.status.deadline_s
-        {
-            self.handle_point_failure(b"settling_timeout".to_vec(), now_s);
-            return;
-        }
-        if self.status.state == RunState::Dwelling as i32 && now_s >= self.dwell_deadline_s {
-            if self.status.action.is_empty() {
-                self.reset_point_phase();
-                self.advance_or_finish(now_s, true);
-            } else {
-                self.begin_action(now_s);
+        match RunState::from_i32(self.status.state) {
+            Some(RunState::WaitingNextLoop) if now_s >= self.status.deadline_s => {
+                let _ = self.begin_planning(now_s, b"next_loop");
             }
-            return;
-        }
-        if self.status.state == RunState::ActionPending as i32
-            && self.status.deadline_s > 0.0
-            && now_s >= self.status.deadline_s
-        {
-            self.handle_point_failure(b"action_timeout".to_vec(), now_s);
+            Some(RunState::Settling)
+                if self.status.deadline_s > 0.0 && now_s >= self.status.deadline_s =>
+            {
+                self.handle_point_failure(b"settling_timeout".to_vec(), now_s);
+            }
+            Some(RunState::Dwelling) if now_s >= self.dwell_deadline_s => {
+                if self.status.action.is_empty() {
+                    self.reset_point_phase();
+                    self.advance_or_finish(now_s, true);
+                } else {
+                    self.begin_action(now_s);
+                }
+            }
+            Some(RunState::ActionPending)
+                if self.status.deadline_s > 0.0 && now_s >= self.status.deadline_s =>
+            {
+                self.handle_point_failure(b"action_timeout".to_vec(), now_s);
+            }
+            _ => {}
         }
     }
 
     pub fn on_map_changed(&mut self, active_map_id: &[u8], active_map_content_epoch: i64) {
         if self.active()
-            && self.status.state != RunState::Pausing as i32
-            && self.status.state != RunState::Cancelling as i32
+            && !self.is_stopping()
             && !self.map_matches(active_map_id, active_map_content_epoch)
         {
-            let phase_start = self.status.phase_started_at_s;
-            self.fail(b"active_map_changed".to_vec(), phase_start);
+            self.fail(b"active_map_changed", self.status.phase_started_at_s);
         }
     }
 
@@ -843,9 +712,6 @@ impl Executor {
     where
         F: FnMut(&TaskEvent) -> bool,
     {
-        if max_events == 0 {
-            return 0;
-        }
         let mut delivered = 0usize;
         while delivered < max_events {
             let Some(front) = self.task_events.front() else {
@@ -865,25 +731,33 @@ impl Executor {
     }
 
     pub fn set_next_task_event_sequence(&mut self, next_sequence: u64) -> bool {
-        if self.status.state != RunState::Idle as i32
+        if !self.is_state(RunState::Idle)
             || self.has_route
             || !self.task_events.is_empty()
             || next_sequence == 0
-            || next_sequence < self.next_task_event_sequence
+            || next_sequence < self.next_task_event_sequence.0
             || next_sequence == u64::MAX
         {
             return false;
         }
-        self.next_task_event_sequence = next_sequence;
+        self.next_task_event_sequence = EventSeq(next_sequence);
         true
     }
 
     pub fn next_task_event_sequence(&self) -> u64 {
-        self.next_task_event_sequence
+        self.next_task_event_sequence.0
     }
 
     pub fn pending_task_event_count(&self) -> usize {
         self.task_events.len()
+    }
+
+    fn is_state(&self, state: RunState) -> bool {
+        self.status.state == state as i32
+    }
+
+    fn is_stopping(&self) -> bool {
+        self.is_state(RunState::Pausing) || self.is_state(RunState::Cancelling)
     }
 
     fn map_matches(&self, map_id: &[u8], map_content_epoch: i64) -> bool {
@@ -906,32 +780,51 @@ impl Executor {
         true
     }
 
+    fn emit_event(
+        &mut self,
+        kind: TaskEventKind,
+        reason: impl AsRef<[u8]>,
+        now_s: f64,
+        request_id: &[u8],
+    ) {
+        self.status.reason = reason.as_ref().to_vec();
+        self.record_task_event(kind, now_s, request_id);
+    }
+
+    fn enter_state(
+        &mut self,
+        state: RunState,
+        reason: impl AsRef<[u8]>,
+        now_s: f64,
+        deadline_s: Option<f64>,
+        request_id: &[u8],
+    ) {
+        self.status.state = state as i32;
+        if let Some(deadline) = deadline_s {
+            self.status.phase_started_at_s = now_s;
+            self.status.deadline_s = deadline;
+        }
+        self.emit_event(TaskEventKind::StateChanged, reason, now_s, request_id);
+    }
+
     fn record_task_event(&mut self, kind: TaskEventKind, timestamp_s: f64, request_id: &[u8]) {
         if self.status.task_id.is_empty() {
             return;
         }
-        let safe_timestamp = if timestamp_s.is_finite() {
+        let ts = if timestamp_s.is_finite() {
             timestamp_s
-        } else {
+        } else if self.status.phase_started_at_s.is_finite() {
             self.status.phase_started_at_s
-        };
-        let ts = if safe_timestamp.is_finite() {
-            safe_timestamp
         } else {
             0.0
         };
-        let seq = self.next_task_event_sequence;
-        self.next_task_event_sequence = self.next_task_event_sequence.wrapping_add(1);
-        let req_id = if request_id.is_empty() {
-            self.status.request_id.clone()
-        } else {
-            request_id.to_vec()
-        };
+        let seq = self.next_task_event_sequence.0;
+        self.next_task_event_sequence.0 = seq.wrapping_add(1);
         self.task_events.push_back(TaskEvent {
             sequence: seq,
             timestamp_s: ts,
             kind: kind as i32,
-            request_id: req_id,
+            request_id: non_empty_or(request_id, &self.status.request_id),
             status: self.status.clone(),
         });
     }
@@ -949,26 +842,21 @@ impl Executor {
         true
     }
 
-    fn begin_planning(&mut self, now_s: f64, reason: Vec<u8>) -> bool {
+    fn begin_planning(&mut self, now_s: f64, reason: impl AsRef<[u8]>) -> bool {
         if !now_s.is_finite() {
-            self.fail(b"invalid_transition_time".to_vec(), now_s);
+            self.fail(b"invalid_transition_time", now_s);
             return false;
         }
         self.reset_point_phase();
-        self.waiting_next_loop = false;
-        self.loop_wait_remaining_s = 0.0;
+        self.clear_loop_wait();
         self.goal_submitted = false;
-        self.status.state = RunState::Planning as i32;
-        self.status.phase_started_at_s = now_s;
-        self.status.deadline_s = 0.0;
-        self.status.reason = reason;
-        self.record_task_event(TaskEventKind::StateChanged, now_s, b"");
+        self.enter_state(RunState::Planning, reason, now_s, Some(0.0), b"");
         true
     }
 
     fn begin_loop_wait(&mut self, now_s: f64, remaining_s: f64) -> bool {
         if remaining_s == 0.0 {
-            return self.begin_planning(now_s, b"next_loop".to_vec());
+            return self.begin_planning(now_s, b"next_loop");
         }
         if !now_s.is_finite() {
             return false;
@@ -977,38 +865,23 @@ impl Executor {
         self.goal_submitted = false;
         self.waiting_next_loop = true;
         self.loop_wait_remaining_s = remaining_s;
-        self.status.state = RunState::WaitingNextLoop as i32;
-        self.status.phase_started_at_s = now_s;
-        self.status.deadline_s = now_s + remaining_s;
-        self.status.reason = b"waiting_next_loop".to_vec();
-        self.record_task_event(TaskEventKind::StateChanged, now_s, b"");
+        self.enter_state(RunState::WaitingNextLoop, b"waiting_next_loop", now_s, Some(now_s + remaining_s), b"");
         true
     }
 
     fn begin_dwell(&mut self, now_s: f64) {
-        let dwell_s = self.route.points[self.status.point_index].dwell_s;
-        self.dwell_deadline_s = now_s + dwell_s;
-        self.status.state = RunState::Dwelling as i32;
-        self.status.phase_started_at_s = now_s;
-        self.status.deadline_s = self.dwell_deadline_s;
-        self.status.reason = b"point_settled_dwelling".to_vec();
+        self.dwell_deadline_s = now_s + self.route.points[self.status.point_index].dwell_s;
         self.stable_sample_count = 0;
-        self.record_task_event(TaskEventKind::StateChanged, now_s, b"");
+        self.enter_state(RunState::Dwelling, b"point_settled_dwelling", now_s, Some(self.dwell_deadline_s), b"");
     }
 
     fn begin_action(&mut self, now_s: f64) {
         self.dwell_deadline_s = 0.0;
         self.action_started = false;
-        self.status.state = RunState::ActionPending as i32;
-        self.status.phase_started_at_s = now_s;
-        self.status.deadline_s = now_s + ACTION_TIMEOUT_S;
         self.action_request_serial += 1;
-        let mut req_id = self.status.task_id.clone();
-        req_id.extend_from_slice(b"-action-");
-        req_id.extend_from_slice(self.action_request_serial.to_string().as_bytes());
-        self.status.action_request_id = req_id;
-        self.status.reason = b"point_action_pending".to_vec();
-        self.record_task_event(TaskEventKind::StateChanged, now_s, b"");
+        let suffix = format!("-action-{}", self.action_request_serial);
+        self.status.action_request_id = prefixed(&self.status.task_id, suffix.as_bytes());
+        self.enter_state(RunState::ActionPending, b"point_action_pending", now_s, Some(now_s + ACTION_TIMEOUT_S), b"");
     }
 
     fn handle_point_failure(&mut self, reason: Vec<u8>, now_s: f64) {
@@ -1022,14 +895,16 @@ impl Executor {
             return;
         }
         if self.route.failure_policy == FailurePolicy::Skip as i32 {
-            let mut msg = b"point_skipped:".to_vec();
-            msg.extend_from_slice(&reason);
-            self.status.reason = msg;
-            self.record_task_event(TaskEventKind::Milestone, now_s, b"");
+            self.emit_event(TaskEventKind::Milestone, prefixed(b"point_skipped:", &reason), now_s, b"");
             self.advance_or_finish(now_s, false);
             return;
         }
         self.fail(reason, now_s);
+    }
+
+    fn clear_loop_wait(&mut self) {
+        self.waiting_next_loop = false;
+        self.loop_wait_remaining_s = 0.0;
     }
 
     fn reset_arrival_stability(&mut self) {
@@ -1045,9 +920,7 @@ impl Executor {
         self.action_started = false;
         self.route_completion_pending = false;
         self.status.action_request_id.clear();
-        self.status.phase_started_at_s = 0.0;
-        self.status.stable_since_s = 0.0;
-        self.status.deadline_s = 0.0;
+        (self.status.phase_started_at_s, self.status.stable_since_s, self.status.deadline_s) = (0.0, 0.0, 0.0);
     }
 
     fn advance_point(&mut self) -> bool {
@@ -1068,26 +941,24 @@ impl Executor {
 
     fn advance_or_finish(&mut self, now_s: f64, completed: bool) {
         if completed {
-            self.status.reason = b"point_completed".to_vec();
-            self.record_task_event(TaskEventKind::Milestone, now_s, b"");
+            self.emit_event(TaskEventKind::Milestone, b"point_completed", now_s, b"");
         }
         self.reset_point_phase();
-        let previous_point = self.status.point_index;
-        let previous_loop = self.status.loop_index;
+        let (prev_point, prev_loop) = (self.status.point_index, self.status.loop_index);
         if self.advance_point() {
-            if previous_loop != self.status.loop_index && self.route.loop_interval_s > 0.0 {
+            if prev_loop != self.status.loop_index && self.route.loop_interval_s > 0.0 {
                 let _ = self.begin_loop_wait(now_s, self.route.loop_interval_s);
             } else {
-                let reason = if previous_loop == self.status.loop_index {
-                    b"next_point".to_vec()
+                let reason: &[u8] = if prev_loop == self.status.loop_index {
+                    b"next_point"
                 } else {
-                    b"next_loop".to_vec()
+                    b"next_loop"
                 };
                 let _ = self.begin_planning(now_s, reason);
             }
             return;
         }
-        self.await_route_stop(previous_point, previous_loop);
+        self.await_route_stop(prev_point, prev_loop);
     }
 
     fn await_route_stop(&mut self, last_point: usize, last_loop: u32) {
@@ -1097,14 +968,16 @@ impl Executor {
         self.route_completion_pending = true;
     }
 
-    fn fail(&mut self, reason: Vec<u8>, now_s: f64) {
+    fn fail_err(&mut self, reason: impl AsRef<[u8]>, now_s: f64) -> Result<(), Vec<u8>> {
+        self.fail(reason, now_s);
+        Err(self.status.reason.clone())
+    }
+
+    fn fail(&mut self, reason: impl AsRef<[u8]>, now_s: f64) {
         self.reset_point_phase();
-        self.status.state = RunState::Failed as i32;
-        self.status.reason = reason;
         self.goal_submitted = false;
-        self.waiting_next_loop = false;
-        self.loop_wait_remaining_s = 0.0;
+        self.clear_loop_wait();
         self.pending_stop_reason.clear();
-        self.record_task_event(TaskEventKind::StateChanged, now_s, b"");
+        self.enter_state(RunState::Failed, reason, now_s, None, b"");
     }
 }

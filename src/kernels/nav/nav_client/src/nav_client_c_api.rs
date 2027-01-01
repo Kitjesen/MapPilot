@@ -39,7 +39,7 @@ fn set_last_error(msg: &str) {
     TLS_LAST_ERROR.with(|slot| *slot.borrow_mut() = cstr);
 }
 
-fn write_fixed<const N: usize>(dst: &mut [u8; N], src: &str) {
+pub(crate) fn write_fixed<const N: usize>(dst: &mut [u8; N], src: &str) {
     dst.fill(0);
     let bytes = src.as_bytes();
     let len = bytes.len().min(N.saturating_sub(1));
@@ -47,17 +47,56 @@ fn write_fixed<const N: usize>(dst: &mut [u8; N], src: &str) {
 }
 
 unsafe fn opt_cstr(ptr: *const c_char) -> String {
-    if ptr.is_null() {
-        String::new()
-    } else {
-        CStr::from_ptr(ptr).to_string_lossy().into_owned()
-    }
+    if ptr.is_null() { String::new() } else { CStr::from_ptr(ptr).to_string_lossy().into_owned() }
 }
 
-fn stamp_to_s(stamp: &msg::Time) -> f64 {
+pub(crate) fn stamp_to_s(stamp: &msg::Time) -> f64 {
     stamp.sec as f64 + (stamp.nanosec as f64) * 1e-9
 }
 
+macro_rules! c_fill_fields {
+    ($dst:expr, $src:expr; $($tt:tt)*) => { c_fill_fields!(@item $dst, $src; $($tt)*); };
+    (@item $dst:expr, $src:expr;) => {};
+    (@item $dst:expr, $src:expr; header, $($rest:tt)*) => {
+        $dst.timestamp_s = stamp_to_s(&$src.header.stamp);
+        write_fixed(&mut $dst.frame_id, &$src.header.frame_id);
+        c_fill_fields!(@item $dst, $src; $($rest)*);
+    };
+    (@item $dst:expr, $src:expr; str: [$($f:ident),* $(,)?], $($rest:tt)*) => {
+        $(write_fixed(&mut $dst.$f, &$src.$f);)*
+        c_fill_fields!(@item $dst, $src; $($rest)*);
+    };
+    (@item $dst:expr, $src:expr; copy: [$($f:ident),* $(,)?], $($rest:tt)*) => {
+        $($dst.$f = $src.$f;)*
+        c_fill_fields!(@item $dst, $src; $($rest)*);
+    };
+    (@item $dst:expr, $src:expr; bool_i32: [$($f:ident),* $(,)?], $($rest:tt)*) => {
+        $($dst.$f = i32::from($src.$f);)*
+        c_fill_fields!(@item $dst, $src; $($rest)*);
+    };
+    (@item $dst:expr, $src:expr; bool_u8: [$($f:ident),* $(,)?], $($rest:tt)*) => {
+        $($dst.$f = u8::from($src.$f);)*
+        c_fill_fields!(@item $dst, $src; $($rest)*);
+    };
+    (@item $dst:expr, $src:expr; map($f_fn:expr): [$($f:ident),* $(,)?], $($rest:tt)*) => {
+        $($dst.$f = $f_fn(&$src.$f);)*
+        c_fill_fields!(@item $dst, $src; $($rest)*);
+    };
+    (@item $dst:expr, $src:expr; str $f:ident = $e:expr, $($rest:tt)*) => {
+        write_fixed(&mut $dst.$f, $e);
+        c_fill_fields!(@item $dst, $src; $($rest)*);
+    };
+    (@item $dst:expr, $src:expr; $f:ident = $e:expr, $($rest:tt)*) => {
+        $dst.$f = $e;
+        c_fill_fields!(@item $dst, $src; $($rest)*);
+    };
+}
+
+macro_rules! set_cstrs {
+    ($r:expr; $($f:ident $(= $src:ident)?),* $(,)?) => { $(set_cstrs!(@one $r, $f $(= $src)?);)* };
+    (@one $r:expr, $f:ident) => { $r.$f = opt_cstr($f); };
+    (@one $r:expr, $f:ident = $src:ident) => { $r.$f = opt_cstr($src); };
+}
 
 mod demux;
 mod types;
@@ -73,34 +112,20 @@ struct NavClientHandle {
     _session: BusSession,
     boot_id: String,
     host_boot_id: String,
-    nav_cmd_pub: TypedPublisher<msg::NavigationCommandRequest>,
-    nav_ack_sub: TypedSubscriber<msg::NavigationCommandAck>,
-    nav_ack_demux: RpcDemux<msg::NavigationCommandAck>,
+    nav_rpc: RpcChannel<msg::NavigationCommandRequest, msg::NavigationCommandAck>,
+    plan_rpc: RpcChannel<msg::PlanRequest, msg::PlanResult>,
+    sem_rpc: RpcChannel<msg::SemanticViewRequest, msg::SemanticViewResult>,
+    slam_rpc: RpcChannel<msg::RelocalizationRequest, msg::RelocalizationResponse>,
+    exp_rpc: RpcChannel<msg::ExplorationCommandRequest, msg::ExplorationCommandAck>,
+    insp_rpc: RpcChannel<msg::InspectionTaskRequest, msg::InspectionTaskAck>,
+    op_rpc: RpcChannel<msg::OperatorMotionControl, msg::OperatorMotionAck>,
     nav_state_sub: TypedSubscriber<msg::NavigationState>,
     goal_status_sub: TypedSubscriber<msg::NavigationGoalStatus>,
-    plan_req_pub: TypedPublisher<msg::PlanRequest>,
-    plan_res_sub: TypedSubscriber<msg::PlanResult>,
-    plan_res_demux: RpcDemux<msg::PlanResult>,
-    sem_req_pub: TypedPublisher<msg::SemanticViewRequest>,
-    sem_res_sub: TypedSubscriber<msg::SemanticViewResult>,
-    sem_res_demux: RpcDemux<msg::SemanticViewResult>,
-    slam_req_pub: TypedPublisher<msg::RelocalizationRequest>,
-    slam_res_sub: TypedSubscriber<msg::RelocalizationResponse>,
-    slam_res_demux: RpcDemux<msg::RelocalizationResponse>,
     ext_cmd_pub: TypedPublisher<msg::ExternalCommand>,
     ext_state_sub: TypedSubscriber<msg::ExternalControlState>,
-    exp_cmd_pub: TypedPublisher<msg::ExplorationCommandRequest>,
-    exp_ack_sub: TypedSubscriber<msg::ExplorationCommandAck>,
-    exp_ack_demux: RpcDemux<msg::ExplorationCommandAck>,
     exp_event_sub: TypedSubscriber<msg::ExplorationRunEvent>,
-    insp_req_pub: TypedPublisher<msg::InspectionTaskRequest>,
-    insp_ack_sub: TypedSubscriber<msg::InspectionTaskAck>,
-    insp_ack_demux: RpcDemux<msg::InspectionTaskAck>,
     insp_event_sub: TypedSubscriber<msg::InspectionTaskEvent>,
-    op_ctrl_pub: TypedPublisher<msg::OperatorMotionControl>,
     op_sample_pub: TypedPublisher<msg::OperatorMotionSample>,
-    op_ack_sub: TypedSubscriber<msg::OperatorMotionAck>,
-    op_ack_demux: RpcDemux<msg::OperatorMotionAck>,
     op_status_sub: TypedSubscriber<msg::OperatorMotionStatus>,
     global_path_sub: TypedSubscriber<msg::Path>,
     local_path_sub: TypedSubscriber<msg::Path>,
@@ -133,259 +158,40 @@ impl NavClientHandle {
         let session = BusSession::open(domain_id, None)?;
         let boot_id = format!("nav-client-rs-{}-{}", std::process::id(), now_unix_ns());
         let host_boot_id = read_host_boot_id(None);
+        macro_rules! pub_ { ($t:expr) => { session.declare_typed_publisher($t.wire_key, $t.qos)? }; }
+        macro_rules! sub { ($t:expr) => { session.declare_typed_subscriber($t.wire_key, $t.qos)? }; }
+        macro_rules! rpc {
+            ($req:expr, $ack:expr, $retry:expr, $slice:expr, $min_to:expr, $label:expr) => {
+                RpcChannel::open(&session, $req, $ack, $retry, $slice, $min_to, $label)?
+            };
+        }
         Ok(Self {
-            nav_cmd_pub: session.declare_typed_publisher(
-                topics::NAV_COMMAND_REQUEST.wire_key,
-                topics::NAV_COMMAND_REQUEST.qos,
-            )?,
-            nav_ack_sub: session.declare_typed_subscriber(
-                topics::NAV_COMMAND_ACK.wire_key,
-                topics::NAV_COMMAND_ACK.qos,
-            )?,
-            nav_ack_demux: RpcDemux::default(),
-            nav_state_sub: session.declare_typed_subscriber(
-                topics::NAV_STATE.wire_key,
-                topics::NAV_STATE.qos,
-            )?,
-            goal_status_sub: session.declare_typed_subscriber(
-                topics::NAV_GOAL_STATUS.wire_key,
-                topics::NAV_GOAL_STATUS.qos,
-            )?,
-            plan_req_pub: session.declare_typed_publisher(
-                topics::PLAN_REQUEST.wire_key,
-                topics::PLAN_REQUEST.qos,
-            )?,
-            plan_res_sub: session.declare_typed_subscriber(
-                topics::PLAN_RESULT.wire_key,
-                topics::PLAN_RESULT.qos,
-            )?,
-            plan_res_demux: RpcDemux::default(),
-            sem_req_pub: session.declare_typed_publisher(
-                topics::SEMANTIC_VIEW_REQUEST.wire_key,
-                topics::SEMANTIC_VIEW_REQUEST.qos,
-            )?,
-            sem_res_sub: session.declare_typed_subscriber(
-                topics::SEMANTIC_VIEW_RESULT.wire_key,
-                topics::SEMANTIC_VIEW_RESULT.qos,
-            )?,
-            sem_res_demux: RpcDemux::default(),
-            slam_req_pub: session.declare_typed_publisher(
-                topics::SLAM_RELOCALIZATION_REQUEST.wire_key,
-                topics::SLAM_RELOCALIZATION_REQUEST.qos,
-            )?,
-            slam_res_sub: session.declare_typed_subscriber(
-                topics::SLAM_RELOCALIZATION_RESPONSE.wire_key,
-                topics::SLAM_RELOCALIZATION_RESPONSE.qos,
-            )?,
-            slam_res_demux: RpcDemux::default(),
-            ext_cmd_pub: session.declare_typed_publisher(
-                topics::EXTERNAL_COMMAND.wire_key,
-                topics::EXTERNAL_COMMAND.qos,
-            )?,
-            ext_state_sub: session.declare_typed_subscriber(
-                topics::EXTERNAL_CONTROL_STATE.wire_key,
-                topics::EXTERNAL_CONTROL_STATE.qos,
-            )?,
-            exp_cmd_pub: session.declare_typed_publisher(
-                topics::EXPLORATION_COMMAND.wire_key,
-                topics::EXPLORATION_COMMAND.qos,
-            )?,
-            exp_ack_sub: session.declare_typed_subscriber(
-                topics::EXPLORATION_ACK.wire_key,
-                topics::EXPLORATION_ACK.qos,
-            )?,
-            exp_ack_demux: RpcDemux::default(),
-            exp_event_sub: session.declare_typed_subscriber(
-                topics::EXPLORATION_RUN_EVENT.wire_key,
-                topics::EXPLORATION_RUN_EVENT.qos,
-            )?,
-            insp_req_pub: session.declare_typed_publisher(
-                topics::INSPECTION_TASK_REQUEST.wire_key,
-                topics::INSPECTION_TASK_REQUEST.qos,
-            )?,
-            insp_ack_sub: session.declare_typed_subscriber(
-                topics::INSPECTION_TASK_ACK.wire_key,
-                topics::INSPECTION_TASK_ACK.qos,
-            )?,
-            insp_ack_demux: RpcDemux::default(),
-            insp_event_sub: session.declare_typed_subscriber(
-                topics::INSPECTION_TASK_EVENT.wire_key,
-                topics::INSPECTION_TASK_EVENT.qos,
-            )?,
-            op_ctrl_pub: session.declare_typed_publisher(
-                topics::OPERATOR_MOTION_CONTROL.wire_key,
-                topics::OPERATOR_MOTION_CONTROL.qos,
-            )?,
-            op_sample_pub: session.declare_typed_publisher(
-                topics::OPERATOR_MOTION_SAMPLE.wire_key,
-                topics::OPERATOR_MOTION_SAMPLE.qos,
-            )?,
-            op_ack_sub: session.declare_typed_subscriber(
-                topics::OPERATOR_MOTION_ACK.wire_key,
-                topics::OPERATOR_MOTION_ACK.qos,
-            )?,
-            op_ack_demux: RpcDemux::default(),
-            op_status_sub: session.declare_typed_subscriber(
-                topics::OPERATOR_MOTION_STATUS.wire_key,
-                topics::OPERATOR_MOTION_STATUS.qos,
-            )?,
-            global_path_sub: session.declare_typed_subscriber(
-                topics::GLOBAL_PATH.wire_key,
-                topics::GLOBAL_PATH.qos,
-            )?,
-            local_path_sub: session.declare_typed_subscriber(
-                topics::LOCAL_PATH.wire_key,
-                topics::LOCAL_PATH.qos,
-            )?,
-            trav_sub: session.declare_typed_subscriber(
-                topics::TRAVERSABILITY.wire_key,
-                topics::TRAVERSABILITY.qos,
-            )?,
-            joint_sub: session.declare_typed_subscriber(
-                topics::ROBOT_JOINT_STATES.wire_key,
-                topics::ROBOT_JOINT_STATES.qos,
-            )?,
-            map_scene_sub: session.declare_typed_subscriber(
-                topics::MAPS_SCENE.wire_key,
-                topics::MAPS_SCENE.qos,
-            )?,
-            map_state_sub: session.declare_typed_subscriber(
-                topics::MAPS_STATE.wire_key,
-                topics::MAPS_STATE.qos,
-            )?,
+            nav_rpc: rpc!(topics::NAV_COMMAND_REQUEST, topics::NAV_COMMAND_ACK, 120, 20, 1, "navigation command"),
+            plan_rpc: rpc!(topics::PLAN_REQUEST, topics::PLAN_RESULT, 150, 20, 1, "plan preview"),
+            sem_rpc: rpc!(topics::SEMANTIC_VIEW_REQUEST, topics::SEMANTIC_VIEW_RESULT, 150, 20, 1, "semantic view query"),
+            slam_rpc: rpc!(topics::SLAM_RELOCALIZATION_REQUEST, topics::SLAM_RELOCALIZATION_RESPONSE, 200, 25, 100, "slam command"),
+            exp_rpc: rpc!(topics::EXPLORATION_COMMAND, topics::EXPLORATION_ACK, 120, 20, 1, "exploration command"),
+            insp_rpc: rpc!(topics::INSPECTION_TASK_REQUEST, topics::INSPECTION_TASK_ACK, 120, 20, 1, "inspection command"),
+            op_rpc: rpc!(topics::OPERATOR_MOTION_CONTROL, topics::OPERATOR_MOTION_ACK, 100, 15, 1, "operator motion control"),
+            nav_state_sub: sub!(topics::NAV_STATE),
+            goal_status_sub: sub!(topics::NAV_GOAL_STATUS),
+            ext_cmd_pub: pub_!(topics::EXTERNAL_COMMAND),
+            ext_state_sub: sub!(topics::EXTERNAL_CONTROL_STATE),
+            exp_event_sub: sub!(topics::EXPLORATION_RUN_EVENT),
+            insp_event_sub: sub!(topics::INSPECTION_TASK_EVENT),
+            op_sample_pub: pub_!(topics::OPERATOR_MOTION_SAMPLE),
+            op_status_sub: sub!(topics::OPERATOR_MOTION_STATUS),
+            global_path_sub: sub!(topics::GLOBAL_PATH),
+            local_path_sub: sub!(topics::LOCAL_PATH),
+            trav_sub: sub!(topics::TRAVERSABILITY),
+            joint_sub: sub!(topics::ROBOT_JOINT_STATES),
+            map_scene_sub: sub!(topics::MAPS_SCENE),
+            map_state_sub: sub!(topics::MAPS_STATE),
             _session: session,
             boot_id,
             host_boot_id,
             state: Mutex::new(CachedState::default()),
         })
-    }
-
-    fn send_nav_cmd(
-        &self,
-        mut req: msg::NavigationCommandRequest,
-        timeout_ms: c_int,
-    ) -> Result<msg::NavigationCommandAck, String> {
-        if req.request_id.is_empty() {
-            req.request_id = make_request_id("nav");
-        }
-        if req.client_id.is_empty() {
-            req.client_id = self.boot_id.clone();
-        }
-        req.header = now_header("map");
-        let req_id = req.request_id.clone();
-        self.nav_ack_demux.exchange(
-            &req_id,
-            Duration::from_millis(timeout_ms.max(1) as u64),
-            Duration::from_millis(120),
-            Duration::from_millis(20),
-            || self.nav_cmd_pub.publish(&req),
-            |w| self.nav_ack_sub.wait_take(w).map(|o| o.map(|(m, _)| m)),
-            || self.nav_ack_sub.take().map(|o| o.map(|(m, _)| m)),
-            |ack| ack.request_id.as_str(),
-            format!("navigation command timed out (request_id={req_id})"),
-        )
-    }
-
-    fn send_explore_cmd(
-        &self,
-        mut req: msg::ExplorationCommandRequest,
-        timeout_ms: c_int,
-    ) -> Result<msg::ExplorationCommandAck, String> {
-        if req.request_id.is_empty() {
-            req.request_id = make_request_id("exp");
-        }
-        req.header = now_header("map");
-        let req_id = req.request_id.clone();
-        self.exp_ack_demux.exchange(
-            &req_id,
-            Duration::from_millis(timeout_ms.max(1) as u64),
-            Duration::from_millis(120),
-            Duration::from_millis(20),
-            || self.exp_cmd_pub.publish(&req),
-            |w| self.exp_ack_sub.wait_take(w).map(|o| o.map(|(m, _)| m)),
-            || self.exp_ack_sub.take().map(|o| o.map(|(m, _)| m)),
-            |ack| ack.request_id.as_str(),
-            format!("exploration command timed out (request_id={req_id})"),
-        )
-    }
-
-    fn send_inspection_cmd(
-        &self,
-        mut req: msg::InspectionTaskRequest,
-        timeout_ms: c_int,
-    ) -> Result<msg::InspectionTaskAck, String> {
-        if req.request_id.is_empty() {
-            req.request_id = make_request_id("insp");
-        }
-        req.header = now_header("map");
-        let req_id = req.request_id.clone();
-        self.insp_ack_demux.exchange(
-            &req_id,
-            Duration::from_millis(timeout_ms.max(1) as u64),
-            Duration::from_millis(120),
-            Duration::from_millis(20),
-            || self.insp_req_pub.publish(&req),
-            |w| self.insp_ack_sub.wait_take(w).map(|o| o.map(|(m, _)| m)),
-            || self.insp_ack_sub.take().map(|o| o.map(|(m, _)| m)),
-            |ack| ack.request_id.as_str(),
-            format!("inspection command timed out (request_id={req_id})"),
-        )
-    }
-
-    fn send_op_ctrl(
-        &self,
-        mut req: msg::OperatorMotionControl,
-        timeout_ms: c_int,
-    ) -> Result<msg::OperatorMotionAck, String> {
-        if req.request_id.is_empty() {
-            req.request_id = make_request_id("op");
-        }
-        req.header = now_header("map");
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1) as u64);
-        let mut next_pub = Instant::now();
-        while Instant::now() < deadline {
-            let now = Instant::now();
-            if now >= next_pub {
-                self.op_ctrl_pub.publish(&req)?;
-                next_pub = now + Duration::from_millis(100);
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            let until_pub = next_pub
-                .saturating_duration_since(Instant::now())
-                .max(Duration::from_millis(1));
-            let slice = Duration::from_millis(15).min(remaining).min(until_pub);
-            match self.op_ack_demux.acquire_or_wait(&req.request_id, slice) {
-                DemuxTurn::Matched(ack) => return Ok(ack),
-                DemuxTurn::WaitAgain => {}
-                DemuxTurn::Reader(_guard) => {
-                    let mut matched = None;
-                    if let Some((ack, _)) = self.op_ack_sub.wait_take(slice)? {
-                        if ack.request_id == req.request_id {
-                            matched = Some(ack);
-                        } else {
-                            self.op_ack_demux.stash(ack.request_id.clone(), ack);
-                        }
-                    }
-                    while let Some((extra, _)) = self.op_ack_sub.take()? {
-                        if matched.is_none() && extra.request_id == req.request_id {
-                            matched = Some(extra);
-                        } else {
-                            self.op_ack_demux.stash(extra.request_id.clone(), extra);
-                        }
-                    }
-                    if let Some(ack) = matched {
-                        return Ok(ack);
-                    }
-                }
-            }
-        }
-        if let Some(ack) = self.op_ack_demux.try_pop(&req.request_id) {
-            return Ok(ack);
-        }
-        Err(format!("operator motion control timed out (request_id={})", req.request_id))
     }
 
     fn drain_goal_statuses(&self, st: &mut CachedState) {
@@ -404,39 +210,27 @@ impl NavClientHandle {
     }
 }
 
-
 // ============================================================================
 // Core Lifecycle Exports
 // ============================================================================
 
 #[no_mangle]
-pub extern "C" fn lingtu_nav_client_abi_version() -> u32 {
-    LINGTU_NAV_CLIENT_ABI_VERSION
-}
+pub extern "C" fn lingtu_nav_client_abi_version() -> u32 { LINGTU_NAV_CLIENT_ABI_VERSION }
 
 #[no_mangle]
 pub extern "C" fn lingtu_nav_client_create(domain_id: c_int) -> *mut c_void {
     catch_unwind(AssertUnwindSafe(|| match NavClientHandle::open(domain_id) {
-        Ok(h) => {
-            set_last_error("");
-            Box::into_raw(Box::new(h)) as *mut c_void
-        }
-        Err(e) => {
-            set_last_error(&e);
-            ptr::null_mut()
-        }
+        Ok(h) => { set_last_error(""); Box::into_raw(Box::new(h)) as *mut c_void }
+        Err(e) => { set_last_error(&e); ptr::null_mut() }
     }))
     .unwrap_or(ptr::null_mut())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn lingtu_nav_client_destroy(handle: *mut c_void) {
-    if handle.is_null() {
-        return;
+    if !handle.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(handle as *mut NavClientHandle))));
     }
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        drop(Box::from_raw(handle as *mut NavClientHandle));
-    }));
 }
 
 #[no_mangle]
@@ -445,79 +239,277 @@ pub extern "C" fn lingtu_nav_client_last_error(_handle: *mut c_void) -> *const c
 }
 
 // ============================================================================
-// Navigation Command Exports
+// Declarative RPC Command Export Macro
+// ============================================================================
+
+macro_rules! c_rpc_export {
+    (@receipt $rpc:ident, $req_ty:ty, $receipt_ty:ty, $fill:ident;
+     $($fn_name:ident($($arg:ident: $ty:ty),* $(,)?) |$r:ident| $body:block);* $(;)?) => {
+        $(
+            #[no_mangle]
+            pub unsafe extern "C" fn $fn_name(
+                handle: *mut c_void, $($arg: $ty,)* timeout_ms: c_int, receipt: *mut $receipt_ty,
+            ) -> c_int {
+                with_out_ptr(handle, receipt, "receipt", |c, dst| {
+                    let mut $r = <$req_ty>::default();
+                    $body
+                    let ack = c.$rpc.send($r, &c.boot_id, timeout_ms)?;
+                    $fill(dst, &ack);
+                    Ok(0)
+                })
+            }
+        )*
+    };
+    (@receipt_variants $rpc:ident, $req_ty:ty, $receipt_ty:ty, $fill:ident, $($enum_mod:ident)::+,
+     ($($arg:ident: $ty:ty),* $(,)?) |$r:ident, $kind:ident| $body:block => {}) => {};
+    (@receipt_variants $rpc:ident, $req_ty:ty, $receipt_ty:ty, $fill:ident, $($enum_mod:ident)::+,
+     ($($arg:ident: $ty:ty),* $(,)?) |$r:ident, $kind:ident| $body:block => {
+         $fn_name:ident => $variant:ident $(, $($rest:tt)*)?
+     }) => {
+        c_rpc_export!(@receipt $rpc, $req_ty, $receipt_ty, $fill;
+            $fn_name($($arg: $ty),*) |$r| { let $kind = $($enum_mod)::+::$variant; $body });
+        c_rpc_export!(@receipt_variants $rpc, $req_ty, $receipt_ty, $fill, $($enum_mod)::+,
+            ($($arg: $ty),*) |$r, $kind| $body => { $($($rest)*)? });
+    };
+    (@ack $rpc:ident, $req_ty:ty, $fallback:expr;
+     $($fn_name:ident($($arg:ident: $ty:ty),* $(,)?) |$r:ident| $body:block);* $(;)?) => {
+        $(
+            #[no_mangle]
+            pub unsafe extern "C" fn $fn_name(
+                handle: *mut c_void, $($arg: $ty,)* timeout_ms: c_int,
+            ) -> c_int {
+                with_handle(handle, |c| {
+                    let mut $r = <$req_ty>::default();
+                    $body
+                    let ack = c.$rpc.send($r, &c.boot_id, timeout_ms)?;
+                    if ack.accepted {
+                        Ok(0)
+                    } else {
+                        Err(if ack.reason.is_empty() { $fallback.to_owned() } else { ack.reason })
+                    }
+                })
+            }
+        )*
+    };
+    (@ack_variants $rpc:ident, $req_ty:ty, $fallback:expr, $($enum_mod:ident)::+,
+     ($($arg:ident: $ty:ty),* $(,)?) |$r:ident, $kind:ident| $body:block => {}) => {};
+    (@ack_variants $rpc:ident, $req_ty:ty, $fallback:expr, $($enum_mod:ident)::+,
+     ($($arg:ident: $ty:ty),* $(,)?) |$r:ident, $kind:ident| $body:block => {
+         $fn_name:ident => $variant:ident $(, $($rest:tt)*)?
+     }) => {
+        c_rpc_export!(@ack $rpc, $req_ty, $fallback;
+            $fn_name($($arg: $ty),*) |$r| { let $kind = $($enum_mod)::+::$variant; $body });
+        c_rpc_export!(@ack_variants $rpc, $req_ty, $fallback, $($enum_mod)::+,
+            ($($arg: $ty),*) |$r, $kind| $body => { $($($rest)*)? });
+    };
+}
+
+// ============================================================================
+// Navigation, Exploration, Inspection & Operator Motion Command Exports
+// ============================================================================
+
+c_rpc_export! {
+    @receipt nav_rpc, msg::NavigationCommandRequest, CNavigationCommandReceipt, fill_nav_receipt;
+    lingtu_nav_client_start_task(
+        task_id: *const c_char, request_id: *const c_char, x: f64, y: f64, z: f64, yaw: f64,
+        map_id: *const c_char, map_content_epoch: i64, max_speed_mps: f64,
+        acceptance_radius_m: f64, continue_motion: c_int,
+    ) |r| {
+        r.kind = enums::NavigationCommandKind::GOAL;
+        set_cstrs!(r; task_id, request_id, map_id);
+        r.goal = msg::Pose {
+            position: msg::Point { x, y, z },
+            orientation: if yaw.is_finite() { quat_from_yaw(yaw) } else { msg::Quaternion::default() },
+        };
+        r.map_content_epoch = map_content_epoch;
+        r.max_speed_mps = max_speed_mps;
+        r.acceptance_radius_m = acceptance_radius_m;
+        r.continue_motion = continue_motion != 0;
+    };
+    lingtu_nav_client_select_planner(name: *const c_char, request_id: *const c_char) |r| {
+        r.kind = enums::NavigationCommandKind::SELECT_PLANNER;
+        set_cstrs!(r; local_planner = name, request_id);
+    };
+    lingtu_nav_client_configure_mode(
+        control_mode: i32, teleop_local_planner: i32, map_path: *const c_char,
+        map_id: *const c_char, map_content_epoch: i64, map_frame: *const c_char,
+        mode_name: *const c_char, request_id: *const c_char, reason: *const c_char,
+    ) |r| {
+        r.kind = enums::NavigationCommandKind::CONFIGURE_MODE;
+        r.control_mode = control_mode;
+        r.teleop_local_planner = teleop_local_planner != 0;
+        r.map_content_epoch = map_content_epoch;
+        set_cstrs!(r; map_path, map_id, map_frame, profile_name = mode_name, request_id, reason);
+    };
+    lingtu_nav_client_prewarm_map(
+        map_path: *const c_char, map_id: *const c_char, map_content_epoch: i64,
+        map_frame: *const c_char, request_id: *const c_char, reason: *const c_char,
+    ) |r| {
+        r.kind = enums::NavigationCommandKind::PREWARM_MAP;
+        r.map_content_epoch = map_content_epoch;
+        set_cstrs!(r; map_path, map_id, map_frame, request_id, reason);
+    };
+    lingtu_nav_client_set_task_speed_limit(
+        task_id: *const c_char, request_id: *const c_char, max_speed_mps: f64,
+    ) |r| {
+        r.kind = enums::NavigationCommandKind::TASK_SPEED_LIMIT;
+        set_cstrs!(r; task_id, request_id);
+        r.max_speed_mps = max_speed_mps;
+    };
+    lingtu_nav_client_switch_profile(
+        request_id: *const c_char, name: *const c_char, reason: *const c_char,
+    ) |r| {
+        r.kind = enums::NavigationCommandKind::SWITCH_PROFILE;
+        set_cstrs!(r; request_id, profile_name = name, reason);
+    };
+    lingtu_nav_client_external_control(
+        kind: i32, session_id: *const c_char, request_id: *const c_char, reason: *const c_char,
+    ) |r| {
+        r.kind = kind;
+        set_cstrs!(r; external_session_id = session_id, request_id, reason);
+    };
+}
+
+c_rpc_export!(
+    @receipt_variants nav_rpc, msg::NavigationCommandRequest, CNavigationCommandReceipt, fill_nav_receipt,
+    enums::NavigationCommandKind,
+    (task_id: *const c_char, request_id: *const c_char, reason: *const c_char) |r, kind| {
+        r.kind = kind; set_cstrs!(r; task_id, request_id, reason);
+    } => {
+        lingtu_nav_client_cancel_task => TASK_CANCEL,
+        lingtu_nav_client_pause_task => PAUSE_TASK,
+        lingtu_nav_client_resume_task => RESUME_TASK,
+    }
+);
+
+c_rpc_export!(
+    @ack_variants nav_rpc, msg::NavigationCommandRequest, "command rejected",
+    enums::NavigationCommandKind,
+    (request_id: *const c_char, reason: *const c_char) |r, kind| {
+        r.kind = kind; set_cstrs!(r; request_id, reason);
+    } => {
+        lingtu_nav_client_stop => STOP,
+        lingtu_nav_client_estop => ESTOP,
+        lingtu_nav_client_clear_estop => CLEAR_ESTOP,
+        lingtu_nav_client_resume_autonomy => RESUME_AUTONOMY,
+    }
+);
+
+c_rpc_export!(
+    @receipt_variants nav_rpc, msg::NavigationCommandRequest, CNavigationCommandReceipt, fill_nav_receipt,
+    enums::NavigationCommandKind,
+    (request_id: *const c_char, reason: *const c_char) |r, kind| {
+        r.kind = kind; set_cstrs!(r; request_id, reason);
+    } => {
+        lingtu_nav_client_resume_autonomy_with_receipt => RESUME_AUTONOMY,
+        lingtu_nav_client_stand => STAND,
+        lingtu_nav_client_sit => SIT,
+        lingtu_nav_client_enable_motors => ENABLE_MOTORS,
+        lingtu_nav_client_disable_motors => DISABLE_MOTORS,
+    }
+);
+
+c_rpc_export!(
+    @receipt_variants exp_rpc, msg::ExplorationCommandRequest, CExplorationCommandReceipt, fill_explore_receipt,
+    enums::ExplorationCommandKind,
+    (request_id: *const c_char, exploration_run_id: *const c_char, product_session_id: *const c_char, reason: *const c_char)
+    |r, kind| {
+        r.kind = kind; set_cstrs!(r; request_id, exploration_run_id, product_session_id, reason);
+    } => {
+        lingtu_nav_client_start_exploration => START,
+        lingtu_nav_client_pause_exploration => PAUSE,
+        lingtu_nav_client_resume_exploration => RESUME,
+        lingtu_nav_client_stop_exploration => STOP,
+        lingtu_nav_client_clear_directed_exploration_target => CLEAR_DIRECTED_TARGET,
+    }
+);
+
+c_rpc_export! {
+    @receipt exp_rpc, msg::ExplorationCommandRequest, CExplorationCommandReceipt, fill_explore_receipt;
+    lingtu_nav_client_set_directed_exploration_target(
+        request_id: *const c_char, exploration_run_id: *const c_char, x: f64, y: f64, ttl_s: f64,
+        product_session_id: *const c_char, reason: *const c_char,
+    ) |r| {
+        r.kind = enums::ExplorationCommandKind::SET_DIRECTED_TARGET;
+        set_cstrs!(r; request_id, exploration_run_id, product_session_id, reason);
+        r.has_directed_target = true; r.directed_target_x = x; r.directed_target_y = y; r.directed_target_ttl_s = ttl_s;
+    };
+    lingtu_nav_client_configure_exploration_route(
+        request_id: *const c_char, route: *const c_char, product_session_id: *const c_char,
+        map_id: *const c_char, map_content_epoch: i64, map_frame: *const c_char,
+        occupancy_path: *const c_char, reason: *const c_char,
+    ) |r| {
+        r.kind = enums::ExplorationCommandKind::CONFIGURE_ROUTE;
+        r.map_content_epoch = map_content_epoch;
+        set_cstrs!(r; request_id, route, product_session_id, map_id, map_frame, occupancy_path, reason);
+    };
+}
+
+c_rpc_export! {
+    @ack insp_rpc, msg::InspectionTaskRequest, "";
+    lingtu_nav_client_start_inspection_task(
+        task_id: *const c_char, request_id: *const c_char, route_id: *const c_char, route_revision: u64,
+    ) |r| {
+        r.kind = enums::InspectionCommandKind::START;
+        set_cstrs!(r; task_id, request_id, route_id);
+        r.route_revision = route_revision;
+    };
+}
+
+c_rpc_export!(
+    @ack_variants insp_rpc, msg::InspectionTaskRequest, "",
+    enums::InspectionCommandKind,
+    (task_id: *const c_char, request_id: *const c_char, reason: *const c_char) |r, kind| {
+        r.kind = kind; set_cstrs!(r; task_id, request_id, reason);
+    } => {
+        lingtu_nav_client_pause_inspection_task => PAUSE,
+        lingtu_nav_client_resume_inspection_task => RESUME,
+        lingtu_nav_client_cancel_inspection_task => CANCEL,
+    }
+);
+
+c_rpc_export! {
+    @receipt op_rpc, msg::OperatorMotionControl, COperatorMotionReceipt, fill_op_receipt;
+    lingtu_nav_client_operator_motion_claim(
+        request_id: *const c_char, source_id: *const c_char, source_epoch: u64,
+        sequence: u64, lease_ttl_ms: c_uint,
+    ) |r| {
+        r.action = enums::OperatorMotionAction::CLAIM;
+        set_cstrs!(r; request_id, source_id);
+        r.source_epoch = source_epoch; r.source_sequence = sequence;
+        r.lease_ttl_ms = lease_ttl_ms; r.reason = "claim".to_owned();
+    };
+}
+
+c_rpc_export!(
+    @receipt_variants op_rpc, msg::OperatorMotionControl, COperatorMotionReceipt, fill_op_receipt,
+    enums::OperatorMotionAction,
+    (request_id: *const c_char, source_id: *const c_char, source_epoch: u64, sequence: u64, reason: *const c_char)
+    |r, action| {
+        r.action = action; set_cstrs!(r; request_id, source_id, reason);
+        r.source_epoch = source_epoch; r.source_sequence = sequence;
+    } => {
+        lingtu_nav_client_operator_motion_hold => HOLD,
+        lingtu_nav_client_operator_motion_release => RELEASE,
+    }
+);
+
+// ============================================================================
+// Query & Streaming Publisher Exports
 // ============================================================================
 
 #[no_mangle]
-pub unsafe extern "C" fn lingtu_nav_client_start_task(
-    handle: *mut c_void,
-    task_id: *const c_char,
-    request_id: *const c_char,
-    x: f64,
-    y: f64,
-    z: f64,
-    yaw: f64,
-    map_id: *const c_char,
-    map_content_epoch: i64,
-    max_speed_mps: f64,
-    acceptance_radius_m: f64,
-    continue_motion: c_int,
-    timeout_ms: c_int,
-    receipt: *mut CNavigationCommandReceipt,
-) -> c_int {
-    with_handle(handle, |c| {
-        if receipt.is_null() {
-            return Err("receipt pointer is null".to_owned());
-        }
-        let mut req = msg::NavigationCommandRequest::default();
-        req.kind = enums::NavigationCommandKind::GOAL;
-        req.task_id = opt_cstr(task_id);
-        req.request_id = opt_cstr(request_id);
-        req.goal = msg::Pose {
-            position: msg::Point { x, y, z },
-            orientation: if yaw.is_finite() {
-                quat_from_yaw(yaw)
-            } else {
-                msg::Quaternion::default()
-            },
-        };
-        req.map_id = opt_cstr(map_id);
-        req.map_content_epoch = map_content_epoch;
-        req.max_speed_mps = max_speed_mps;
-        req.acceptance_radius_m = acceptance_radius_m;
-        req.continue_motion = continue_motion != 0;
-        let ack = c.send_nav_cmd(req, timeout_ms)?;
-        fill_nav_receipt(&mut *receipt, &ack);
-        Ok(0)
-    })
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn lingtu_nav_client_preview_plan(
-    handle: *mut c_void,
-    request_id: *const c_char,
-    x: f64,
-    y: f64,
-    z: f64,
-    acceptance_radius_m: f64,
-    timeout_ms: c_int,
-    result: *mut CPlanResult,
-    points: *mut CPathPoint,
-    point_capacity: u64,
+    handle: *mut c_void, request_id: *const c_char, x: f64, y: f64, z: f64,
+    acceptance_radius_m: f64, timeout_ms: c_int, result: *mut CPlanResult,
+    points: *mut CPathPoint, point_capacity: u64,
 ) -> c_int {
-    with_handle(handle, |c| {
-        if result.is_null() {
-            return Err("result pointer is null".to_owned());
-        }
+    with_out_ptr(handle, result, "result", |c, dst| {
         let req_id = opt_cstr(request_id);
         if req_id.is_empty() {
             return Err("request_id is required".to_owned());
         }
-
-        let cached = {
-            let mut st = c.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.pending_plans.remove(&req_id)
-        };
+        let cached = c.state.lock().unwrap_or_else(|e| e.into_inner()).pending_plans.remove(&req_id);
         let pr = match cached {
             Some(found) => found,
             None => {
@@ -527,56 +519,24 @@ pub unsafe extern "C" fn lingtu_nav_client_preview_plan(
                     goal: msg::Point { x, y, z },
                     acceptance_radius_m,
                 };
-                c.plan_res_demux.exchange(
-                    &req_id,
-                    Duration::from_millis(timeout_ms.max(1) as u64),
-                    Duration::from_millis(150),
-                    Duration::from_millis(20),
-                    || c.plan_req_pub.publish(&req),
-                    |w| c.plan_res_sub.wait_take(w).map(|o| o.map(|(m, _)| m)),
-                    || c.plan_res_sub.take().map(|o| o.map(|(m, _)| m)),
-                    |res| res.request_id.as_str(),
-                    format!("plan preview timed out (request_id={req_id})"),
-                )?
+                c.plan_rpc.call(&req, &req_id, timeout_ms)?
             }
         };
-
-        let dst = &mut *result;
-        dst.timestamp_s = stamp_to_s(&pr.header.stamp);
-        write_fixed(&mut dst.frame_id, &pr.header.frame_id);
-        write_fixed(&mut dst.request_id, &pr.request_id);
-        dst.feasible = i32::from(pr.feasible);
-        dst.start_valid = i32::from(pr.start_valid);
-        write_fixed(&mut dst.reason, &pr.reason);
-        dst.elapsed_ms = pr.elapsed_ms;
-        write_fixed(&mut dst.planner, &pr.planner);
-        dst.start = CPathPoint {
-            x: pr.start.x,
-            y: pr.start.y,
-            z: pr.start.z,
-        };
-        dst.goal = CPathPoint {
-            x: pr.goal.x,
-            y: pr.goal.y,
-            z: pr.goal.z,
-        };
-        dst.point_count = pr.path.len() as u64;
-
+        c_fill_fields!(dst, pr;
+            header, str: [request_id, reason, planner], copy: [elapsed_ms], bool_i32: [feasible, start_valid],
+            start = CPathPoint { x: pr.start.x, y: pr.start.y, z: pr.start.z },
+            goal = CPathPoint { x: pr.goal.x, y: pr.goal.y, z: pr.goal.z },
+            point_count = pr.path.len() as u64,
+        );
         if pr.path.is_empty() {
             return Ok(1);
         }
         if points.is_null() || (point_capacity as usize) < pr.path.len() {
-            let mut st = c.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.pending_plans.insert(req_id, pr);
+            c.state.lock().unwrap_or_else(|e| e.into_inner()).pending_plans.insert(req_id, pr);
             return Ok(2);
         }
-        let out_slice = slice::from_raw_parts_mut(points, pr.path.len());
-        for (dst_p, src_p) in out_slice.iter_mut().zip(pr.path.iter()) {
-            *dst_p = CPathPoint {
-                x: src_p.x,
-                y: src_p.y,
-                z: src_p.z,
-            };
+        for (dp, sp) in slice::from_raw_parts_mut(points, pr.path.len()).iter_mut().zip(&pr.path) {
+            *dp = CPathPoint { x: sp.x, y: sp.y, z: sp.z };
         }
         Ok(1)
     })
@@ -584,85 +544,42 @@ pub unsafe extern "C" fn lingtu_nav_client_preview_plan(
 
 #[no_mangle]
 pub unsafe extern "C" fn lingtu_nav_client_query_semantic_views(
-    handle: *mut c_void,
-    boot_id: *const c_char,
-    map_id: *const c_char,
-    map_content_epoch: i64,
-    frame_id: *const c_char,
-    frame_epoch: u64,
-    reference_z: f64,
-    camera_range_m: f64,
-    camera_horizontal_fov_rad: f64,
-    views: *const CSemanticCameraView,
-    view_count: u32,
-    timeout_ms: c_int,
-    result: *mut CSemanticViewResult,
+    handle: *mut c_void, boot_id: *const c_char, map_id: *const c_char, map_content_epoch: i64,
+    frame_id: *const c_char, frame_epoch: u64, reference_z: f64, camera_range_m: f64,
+    camera_horizontal_fov_rad: f64, views: *const CSemanticCameraView, view_count: u32,
+    timeout_ms: c_int, result: *mut CSemanticViewResult,
 ) -> c_int {
-    with_handle(handle, |c| {
-        if result.is_null() {
-            return Err("result pointer is null".to_owned());
-        }
+    with_out_ptr(handle, result, "result", |c, dst| {
         if view_count as usize > SEMANTIC_VIEW_MAX_VIEWS {
             return Err("view_count exceeds limit".to_owned());
         }
         let req_id = make_request_id("semview");
-        let mut msg_views = Vec::with_capacity(view_count as usize);
-        if view_count > 0 && !views.is_null() {
-            for v in slice::from_raw_parts(views, view_count as usize) {
-                msg_views.push(msg::SemanticCameraView {
-                    x: v.x,
-                    y: v.y,
-                    yaw: v.yaw,
-                    range_m: v.range_m,
-                    horizontal_fov_rad: v.horizontal_fov_rad,
-                });
-            }
-        }
-        let req = msg::SemanticViewRequest {
-            header: now_header(&opt_cstr(frame_id)),
-            request_id: req_id.clone(),
-            boot_id: opt_cstr(boot_id),
-            map_id: opt_cstr(map_id),
-            map_content_epoch,
-            frame_epoch,
-            reference_z,
-            camera_range_m,
-            camera_horizontal_fov_rad,
-            views: msg_views,
+        let msg_views = if view_count > 0 && !views.is_null() {
+            slice::from_raw_parts(views, view_count as usize)
+                .iter()
+                .map(|v| msg::SemanticCameraView {
+                    x: v.x, y: v.y, yaw: v.yaw, range_m: v.range_m, horizontal_fov_rad: v.horizontal_fov_rad,
+                })
+                .collect()
+        } else {
+            Vec::new()
         };
-        let res = c.sem_res_demux.exchange(
-            &req_id,
-            Duration::from_millis(timeout_ms.max(1) as u64),
-            Duration::from_millis(150),
-            Duration::from_millis(20),
-            || c.sem_req_pub.publish(&req),
-            |w| c.sem_res_sub.wait_take(w).map(|o| o.map(|(m, _)| m)),
-            || c.sem_res_sub.take().map(|o| o.map(|(m, _)| m)),
-            |r| r.request_id.as_str(),
-            format!("semantic view query timed out (request_id={req_id})"),
-        )?;
-        let dst = &mut *result;
-        dst.timestamp_s = stamp_to_s(&res.header.stamp);
-        write_fixed(&mut dst.frame_id, &res.header.frame_id);
-        write_fixed(&mut dst.request_id, &res.request_id);
-        write_fixed(&mut dst.boot_id, &res.boot_id);
-        write_fixed(&mut dst.map_id, &res.map_id);
-        dst.map_content_epoch = res.map_content_epoch;
-        dst.frame_epoch = res.frame_epoch;
-        dst.reference_z = res.reference_z;
-        dst.available = i32::from(res.available);
-        dst.geometry_exhausted = i32::from(res.geometry_exhausted);
-        write_fixed(&mut dst.reason, &res.reason);
+        let req = msg::SemanticViewRequest {
+            header: now_header(&opt_cstr(frame_id)), request_id: req_id.clone(),
+            boot_id: opt_cstr(boot_id), map_id: opt_cstr(map_id), map_content_epoch,
+            frame_epoch, reference_z, camera_range_m, camera_horizontal_fov_rad, views: msg_views,
+        };
+        let res = c.sem_rpc.call(&req, &req_id, timeout_ms)?;
         let n = res.candidates.len().min(SEMANTIC_VIEW_MAX_CANDIDATES);
-        dst.candidate_count = n as u32;
-        for (slot, cand) in dst.candidates[..n].iter_mut().zip(res.candidates.iter()) {
+        c_fill_fields!(dst, res;
+            header, str: [request_id, boot_id, map_id, reason],
+            copy: [map_content_epoch, frame_epoch, reference_z],
+            bool_i32: [available, geometry_exhausted], candidate_count = n as u32,
+        );
+        for (slot, cand) in dst.candidates[..n].iter_mut().zip(&res.candidates) {
             *slot = CSemanticViewCandidate {
-                x: cand.position.x,
-                y: cand.position.y,
-                z: cand.position.z,
-                yaw: cand.yaw,
-                score: cand.score,
-                route_cost_m: cand.route_cost_m,
+                x: cand.position.x, y: cand.position.y, z: cand.position.z,
+                yaw: cand.yaw, score: cand.score, route_cost_m: cand.route_cost_m,
                 visible_cells: cand.visible_cells,
             };
         }
@@ -670,196 +587,13 @@ pub unsafe extern "C" fn lingtu_nav_client_query_semantic_views(
     })
 }
 
-unsafe fn task_lifecycle_cmd(
-    handle: *mut c_void,
-    kind: i32,
-    task_id: *const c_char,
-    request_id: *const c_char,
-    reason: *const c_char,
-    timeout_ms: c_int,
-    receipt: *mut CNavigationCommandReceipt,
-) -> c_int {
-    with_handle(handle, |c| {
-        if receipt.is_null() {
-            return Err("receipt pointer is null".to_owned());
-        }
-        let mut req = msg::NavigationCommandRequest::default();
-        req.kind = kind;
-        req.task_id = opt_cstr(task_id);
-        req.request_id = opt_cstr(request_id);
-        req.reason = opt_cstr(reason);
-        let ack = c.send_nav_cmd(req, timeout_ms)?;
-        fill_nav_receipt(&mut *receipt, &ack);
-        Ok(0)
-    })
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn lingtu_nav_client_cancel_task(
-    handle: *mut c_void,
-    task_id: *const c_char,
-    request_id: *const c_char,
-    reason: *const c_char,
-    timeout_ms: c_int,
-    receipt: *mut CNavigationCommandReceipt,
-) -> c_int {
-    task_lifecycle_cmd(
-        handle,
-        enums::NavigationCommandKind::TASK_CANCEL,
-        task_id,
-        request_id,
-        reason,
-        timeout_ms,
-        receipt,
-    )
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn lingtu_nav_client_pause_task(
-    handle: *mut c_void,
-    task_id: *const c_char,
-    request_id: *const c_char,
-    reason: *const c_char,
-    timeout_ms: c_int,
-    receipt: *mut CNavigationCommandReceipt,
-) -> c_int {
-    task_lifecycle_cmd(
-        handle,
-        enums::NavigationCommandKind::PAUSE_TASK,
-        task_id,
-        request_id,
-        reason,
-        timeout_ms,
-        receipt,
-    )
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn lingtu_nav_client_resume_task(
-    handle: *mut c_void,
-    task_id: *const c_char,
-    request_id: *const c_char,
-    reason: *const c_char,
-    timeout_ms: c_int,
-    receipt: *mut CNavigationCommandReceipt,
-) -> c_int {
-    task_lifecycle_cmd(
-        handle,
-        enums::NavigationCommandKind::RESUME_TASK,
-        task_id,
-        request_id,
-        reason,
-        timeout_ms,
-        receipt,
-    )
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn lingtu_nav_client_select_planner(
-    handle: *mut c_void,
-    name: *const c_char,
-    request_id: *const c_char,
-    timeout_ms: c_int,
-    receipt: *mut CNavigationCommandReceipt,
-) -> c_int {
-    with_handle(handle, |c| {
-        if receipt.is_null() {
-            return Err("receipt pointer is null".to_owned());
-        }
-        let mut req = msg::NavigationCommandRequest::default();
-        req.kind = enums::NavigationCommandKind::SELECT_PLANNER;
-        req.local_planner = opt_cstr(name);
-        req.request_id = opt_cstr(request_id);
-        let ack = c.send_nav_cmd(req, timeout_ms)?;
-        fill_nav_receipt(&mut *receipt, &ack);
-        Ok(0)
-    })
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn lingtu_nav_client_configure_mode(
-    handle: *mut c_void,
-    control_mode: i32,
-    teleop_local_planner: i32,
-    map_path: *const c_char,
-    map_id: *const c_char,
-    map_content_epoch: i64,
-    map_frame: *const c_char,
-    mode_name: *const c_char,
-    request_id: *const c_char,
-    reason: *const c_char,
-    timeout_ms: c_int,
-    receipt: *mut CNavigationCommandReceipt,
-) -> c_int {
-    with_handle(handle, |c| {
-        if receipt.is_null() {
-            return Err("receipt pointer is null".to_owned());
-        }
-        let mut req = msg::NavigationCommandRequest::default();
-        req.kind = enums::NavigationCommandKind::CONFIGURE_MODE;
-        req.control_mode = control_mode;
-        req.teleop_local_planner = teleop_local_planner != 0;
-        req.map_path = opt_cstr(map_path);
-        req.map_id = opt_cstr(map_id);
-        req.map_content_epoch = map_content_epoch;
-        req.map_frame = opt_cstr(map_frame);
-        req.profile_name = opt_cstr(mode_name);
-        req.request_id = opt_cstr(request_id);
-        req.reason = opt_cstr(reason);
-        let ack = c.send_nav_cmd(req, timeout_ms)?;
-        fill_nav_receipt(&mut *receipt, &ack);
-        Ok(0)
-    })
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn lingtu_nav_client_prewarm_map(
-    handle: *mut c_void,
-    map_path: *const c_char,
-    map_id: *const c_char,
-    map_content_epoch: i64,
-    map_frame: *const c_char,
-    request_id: *const c_char,
-    reason: *const c_char,
-    timeout_ms: c_int,
-    receipt: *mut CNavigationCommandReceipt,
-) -> c_int {
-    with_handle(handle, |c| {
-        if receipt.is_null() {
-            return Err("receipt pointer is null".to_owned());
-        }
-        let mut req = msg::NavigationCommandRequest::default();
-        req.kind = enums::NavigationCommandKind::PREWARM_MAP;
-        req.map_path = opt_cstr(map_path);
-        req.map_id = opt_cstr(map_id);
-        req.map_content_epoch = map_content_epoch;
-        req.map_frame = opt_cstr(map_frame);
-        req.request_id = opt_cstr(request_id);
-        req.reason = opt_cstr(reason);
-        let ack = c.send_nav_cmd(req, timeout_ms)?;
-        fill_nav_receipt(&mut *receipt, &ack);
-        Ok(0)
-    })
-}
-
 #[no_mangle]
 pub unsafe extern "C" fn lingtu_nav_client_slam_command(
-    handle: *mut c_void,
-    action: *const c_char,
-    map_path: *const c_char,
-    has_initial_pose: i32,
-    x: f64,
-    y: f64,
-    z: f64,
-    yaw: f64,
-    timeout_ms: c_int,
-    request_id: *const c_char,
+    handle: *mut c_void, action: *const c_char, map_path: *const c_char, has_initial_pose: i32,
+    x: f64, y: f64, z: f64, yaw: f64, timeout_ms: c_int, request_id: *const c_char,
     response: *mut CSlamCommandResponse,
 ) -> c_int {
-    with_handle(handle, |c| {
-        if response.is_null() {
-            return Err("response pointer is null".to_owned());
-        }
+    with_out_ptr(handle, response, "response", |c, dst| {
         let mut req_id = opt_cstr(request_id);
         if req_id.is_empty() {
             req_id = make_request_id("slam");
@@ -867,862 +601,78 @@ pub unsafe extern "C" fn lingtu_nav_client_slam_command(
         let action_str = opt_cstr(action);
         let engine = match action_str.as_str() {
             "global_relocalize" | "global-relocalize" => "bbs3d_gicp",
-            "relocalize" | "seeded_relocalize" | "relocalize-saved-map" | "relocalize_saved_map" => {
-                "seeded_gicp"
-            }
+            "relocalize" | "seeded_relocalize" | "relocalize-saved-map" | "relocalize_saved_map" => "seeded_gicp",
             _ => "",
         };
         let req = msg::RelocalizationRequest {
-            request_id: req_id.clone(),
-            action: action_str,
-            engine: engine.to_owned(),
-            map_path: opt_cstr(map_path),
-            has_initial_pose: has_initial_pose != 0,
-            initial_pose: msg::Pose {
-                position: msg::Point { x, y, z },
-                orientation: quat_from_yaw(yaw),
-            },
+            request_id: req_id.clone(), action: action_str, engine: engine.to_owned(),
+            map_path: opt_cstr(map_path), has_initial_pose: has_initial_pose != 0,
+            initial_pose: msg::Pose { position: msg::Point { x, y, z }, orientation: quat_from_yaw(yaw) },
             timeout_s: (timeout_ms.max(100) as f64) * 1e-3,
         };
-        let resp = c.slam_res_demux.exchange(
-            &req_id,
-            Duration::from_millis(timeout_ms.max(100) as u64),
-            Duration::from_millis(200),
-            Duration::from_millis(25),
-            || c.slam_req_pub.publish(&req),
-            |w| c.slam_res_sub.wait_take(w).map(|o| o.map(|(m, _)| m)),
-            || c.slam_res_sub.take().map(|o| o.map(|(m, _)| m)),
-            |r| r.request_id.as_str(),
-            format!("slam command timed out (request_id={req_id})"),
-        )?;
-        let dst = &mut *response;
-        dst.success = i32::from(resp.success);
-        dst.map_loaded = i32::from(resp.map_loaded);
-        write_fixed(&mut dst.request_id, &resp.request_id);
-        write_fixed(&mut dst.action, &resp.action);
-        write_fixed(&mut dst.engine, &resp.engine);
-        write_fixed(&mut dst.state, &resp.state);
-        write_fixed(&mut dst.message, &resp.message);
-        dst.quality = resp.quality;
-        Ok(0)
-    })
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn lingtu_nav_client_set_task_speed_limit(
-    handle: *mut c_void,
-    task_id: *const c_char,
-    request_id: *const c_char,
-    max_speed_mps: f64,
-    timeout_ms: c_int,
-    receipt: *mut CNavigationCommandReceipt,
-) -> c_int {
-    with_handle(handle, |c| {
-        if receipt.is_null() {
-            return Err("receipt pointer is null".to_owned());
-        }
-        let mut req = msg::NavigationCommandRequest::default();
-        req.kind = enums::NavigationCommandKind::TASK_SPEED_LIMIT;
-        req.task_id = opt_cstr(task_id);
-        req.request_id = opt_cstr(request_id);
-        req.max_speed_mps = max_speed_mps;
-        let ack = c.send_nav_cmd(req, timeout_ms)?;
-        fill_nav_receipt(&mut *receipt, &ack);
-        Ok(0)
-    })
-}
-
-unsafe fn simple_reason_cmd(
-    handle: *mut c_void,
-    kind: i32,
-    request_id: *const c_char,
-    reason: *const c_char,
-    timeout_ms: c_int,
-) -> c_int {
-    with_handle(handle, |c| {
-        let mut req = msg::NavigationCommandRequest::default();
-        req.kind = kind;
-        req.request_id = opt_cstr(request_id);
-        req.reason = opt_cstr(reason);
-        let ack = c.send_nav_cmd(req, timeout_ms)?;
-        if ack.accepted {
-            Ok(0)
-        } else {
-            Err(if ack.reason.is_empty() {
-                "command rejected".to_owned()
-            } else {
-                ack.reason
-            })
-        }
-    })
-}
-
-unsafe fn reason_receipt_cmd(
-    handle: *mut c_void,
-    kind: i32,
-    request_id: *const c_char,
-    reason: *const c_char,
-    timeout_ms: c_int,
-    receipt: *mut CNavigationCommandReceipt,
-) -> c_int {
-    with_handle(handle, |c| {
-        if receipt.is_null() {
-            return Err("receipt pointer is null".to_owned());
-        }
-        let mut req = msg::NavigationCommandRequest::default();
-        req.kind = kind;
-        req.request_id = opt_cstr(request_id);
-        req.reason = opt_cstr(reason);
-        let ack = c.send_nav_cmd(req, timeout_ms)?;
-        fill_nav_receipt(&mut *receipt, &ack);
-        Ok(0)
-    })
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn lingtu_nav_client_stop(
-    handle: *mut c_void,
-    request_id: *const c_char,
-    reason: *const c_char,
-    timeout_ms: c_int,
-) -> c_int {
-    simple_reason_cmd(handle, enums::NavigationCommandKind::STOP, request_id, reason, timeout_ms)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn lingtu_nav_client_estop(
-    handle: *mut c_void,
-    request_id: *const c_char,
-    reason: *const c_char,
-    timeout_ms: c_int,
-) -> c_int {
-    simple_reason_cmd(handle, enums::NavigationCommandKind::ESTOP, request_id, reason, timeout_ms)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn lingtu_nav_client_clear_estop(
-    handle: *mut c_void,
-    request_id: *const c_char,
-    reason: *const c_char,
-    timeout_ms: c_int,
-) -> c_int {
-    simple_reason_cmd(
-        handle,
-        enums::NavigationCommandKind::CLEAR_ESTOP,
-        request_id,
-        reason,
-        timeout_ms,
-    )
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn lingtu_nav_client_resume_autonomy(
-    handle: *mut c_void,
-    request_id: *const c_char,
-    reason: *const c_char,
-    timeout_ms: c_int,
-) -> c_int {
-    simple_reason_cmd(
-        handle,
-        enums::NavigationCommandKind::RESUME_AUTONOMY,
-        request_id,
-        reason,
-        timeout_ms,
-    )
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn lingtu_nav_client_resume_autonomy_with_receipt(
-    handle: *mut c_void,
-    request_id: *const c_char,
-    reason: *const c_char,
-    timeout_ms: c_int,
-    receipt: *mut CNavigationCommandReceipt,
-) -> c_int {
-    reason_receipt_cmd(
-        handle,
-        enums::NavigationCommandKind::RESUME_AUTONOMY,
-        request_id,
-        reason,
-        timeout_ms,
-        receipt,
-    )
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn lingtu_nav_client_stand(
-    handle: *mut c_void,
-    request_id: *const c_char,
-    reason: *const c_char,
-    timeout_ms: c_int,
-    receipt: *mut CNavigationCommandReceipt,
-) -> c_int {
-    reason_receipt_cmd(
-        handle,
-        enums::NavigationCommandKind::STAND,
-        request_id,
-        reason,
-        timeout_ms,
-        receipt,
-    )
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn lingtu_nav_client_sit(
-    handle: *mut c_void,
-    request_id: *const c_char,
-    reason: *const c_char,
-    timeout_ms: c_int,
-    receipt: *mut CNavigationCommandReceipt,
-) -> c_int {
-    reason_receipt_cmd(
-        handle,
-        enums::NavigationCommandKind::SIT,
-        request_id,
-        reason,
-        timeout_ms,
-        receipt,
-    )
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn lingtu_nav_client_enable_motors(
-    handle: *mut c_void,
-    request_id: *const c_char,
-    reason: *const c_char,
-    timeout_ms: c_int,
-    receipt: *mut CNavigationCommandReceipt,
-) -> c_int {
-    reason_receipt_cmd(
-        handle,
-        enums::NavigationCommandKind::ENABLE_MOTORS,
-        request_id,
-        reason,
-        timeout_ms,
-        receipt,
-    )
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn lingtu_nav_client_disable_motors(
-    handle: *mut c_void,
-    request_id: *const c_char,
-    reason: *const c_char,
-    timeout_ms: c_int,
-    receipt: *mut CNavigationCommandReceipt,
-) -> c_int {
-    reason_receipt_cmd(
-        handle,
-        enums::NavigationCommandKind::DISABLE_MOTORS,
-        request_id,
-        reason,
-        timeout_ms,
-        receipt,
-    )
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn lingtu_nav_client_switch_profile(
-    handle: *mut c_void,
-    request_id: *const c_char,
-    name: *const c_char,
-    reason: *const c_char,
-    timeout_ms: c_int,
-    receipt: *mut CNavigationCommandReceipt,
-) -> c_int {
-    with_handle(handle, |c| {
-        if receipt.is_null() {
-            return Err("receipt pointer is null".to_owned());
-        }
-        let mut req = msg::NavigationCommandRequest::default();
-        req.kind = enums::NavigationCommandKind::SWITCH_PROFILE;
-        req.request_id = opt_cstr(request_id);
-        req.profile_name = opt_cstr(name);
-        req.reason = opt_cstr(reason);
-        let ack = c.send_nav_cmd(req, timeout_ms)?;
-        fill_nav_receipt(&mut *receipt, &ack);
-        Ok(0)
-    })
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn lingtu_nav_client_external_control(
-    handle: *mut c_void,
-    kind: i32,
-    session_id: *const c_char,
-    request_id: *const c_char,
-    reason: *const c_char,
-    timeout_ms: c_int,
-    receipt: *mut CNavigationCommandReceipt,
-) -> c_int {
-    with_handle(handle, |c| {
-        if receipt.is_null() {
-            return Err("receipt pointer is null".to_owned());
-        }
-        let mut req = msg::NavigationCommandRequest::default();
-        req.kind = kind;
-        req.external_session_id = opt_cstr(session_id);
-        req.request_id = opt_cstr(request_id);
-        req.reason = opt_cstr(reason);
-        let ack = c.send_nav_cmd(req, timeout_ms)?;
-        fill_nav_receipt(&mut *receipt, &ack);
+        let resp = c.slam_rpc.call(&req, &req_id, timeout_ms)?;
+        c_fill_fields!(dst, resp;
+            str: [request_id, action, engine, state, message], copy: [quality], bool_i32: [success, map_loaded],
+        );
         Ok(0)
     })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn lingtu_nav_client_external_frame(
-    handle: *mut c_void,
-    session_id: *const c_char,
-    sequence: u64,
-    input_window: u64,
-    joints: *const CExternalJoint,
-    count: u32,
+    handle: *mut c_void, session_id: *const c_char, sequence: u64, input_window: u64,
+    joints: *const CExternalJoint, count: u32,
 ) -> c_int {
     with_handle(handle, |c| {
         if joints.is_null() || count != 16 {
             return Err("external_frame requires 16 joints".to_owned());
         }
-        let raw = slice::from_raw_parts(joints, 16);
         let mut out_joints: [msg::ExternalJointCommand; 16] = Default::default();
-        for (dst, src) in out_joints.iter_mut().zip(raw.iter()) {
-            *dst = msg::ExternalJointCommand {
-                q: src.q,
-                dq: src.dq,
-                kp: src.kp,
-                kd: src.kd,
-                tau: src.tau,
-            };
+        for (dst, src) in out_joints.iter_mut().zip(slice::from_raw_parts(joints, 16)) {
+            *dst = msg::ExternalJointCommand { q: src.q, dq: src.dq, kp: src.kp, kd: src.kd, tau: src.tau };
         }
-        let cmd = msg::ExternalCommand {
-            host_boot_id: c.host_boot_id.clone(),
-            session_id: opt_cstr(session_id),
-            frame_sequence: sequence,
-            source_boottime_ns: now_boottime_ns(),
-            input_window,
-            heartbeat: false,
-            joints: out_joints,
-        };
-        c.ext_cmd_pub.publish(&cmd)?;
+        c.ext_cmd_pub.publish(&msg::ExternalCommand {
+            host_boot_id: c.host_boot_id.clone(), session_id: opt_cstr(session_id),
+            frame_sequence: sequence, source_boottime_ns: now_boottime_ns(),
+            input_window, heartbeat: false, joints: out_joints,
+        })?;
         Ok(0)
     })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn lingtu_nav_client_external_heartbeat(
-    handle: *mut c_void,
-    session_id: *const c_char,
+    handle: *mut c_void, session_id: *const c_char,
 ) -> c_int {
     with_handle(handle, |c| {
-        let cmd = msg::ExternalCommand {
-            host_boot_id: c.host_boot_id.clone(),
-            session_id: opt_cstr(session_id),
-            frame_sequence: 0,
-            source_boottime_ns: now_boottime_ns(),
-            input_window: 0,
-            heartbeat: true,
-            joints: Default::default(),
-        };
-        c.ext_cmd_pub.publish(&cmd)?;
-        Ok(0)
-    })
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn lingtu_nav_client_external_status(
-    handle: *mut c_void,
-    state: *mut CExternalState,
-) -> c_int {
-    with_handle(handle, |c| {
-        if state.is_null() {
-            return Err("state pointer is null".to_owned());
-        }
-        let mut st = c.state.lock().unwrap_or_else(|e| e.into_inner());
-        while let Ok(Some((es, _))) = c.ext_state_sub.take() {
-            st.latest_ext_state = Some(es);
-        }
-        let Some(ref es) = st.latest_ext_state else {
-            return Ok(0);
-        };
-        let dst = &mut *state;
-        write_fixed(&mut dst.session_id, &es.session_id);
-        dst.selected = u8::from(es.selected);
-        dst.active = u8::from(es.active);
-        dst.motors_enabled = u8::from(es.motors_enabled);
-        dst.fresh = u8::from(es.fresh);
-        dst.last_sequence = es.last_sequence;
-        dst.joint_count = es.joint_count;
-        write_fixed(&mut dst.reason, &es.reason);
-        dst.input_window = es.input_window;
-        dst.motor_disable_confirmed = u8::from(es.motor_disable_confirmed);
-        Ok(1)
-    })
-}
-
-// ============================================================================
-// Exploration & Inspection Command Exports
-// ============================================================================
-
-unsafe fn simple_explore_cmd(
-    handle: *mut c_void,
-    kind: i32,
-    request_id: *const c_char,
-    exploration_run_id: *const c_char,
-    product_session_id: *const c_char,
-    reason: *const c_char,
-    timeout_ms: c_int,
-    receipt: *mut CExplorationCommandReceipt,
-) -> c_int {
-    with_handle(handle, |c| {
-        if receipt.is_null() {
-            return Err("receipt pointer is null".to_owned());
-        }
-        let mut req = msg::ExplorationCommandRequest::default();
-        req.kind = kind;
-        req.request_id = opt_cstr(request_id);
-        req.exploration_run_id = opt_cstr(exploration_run_id);
-        req.product_session_id = opt_cstr(product_session_id);
-        req.reason = opt_cstr(reason);
-        let ack = c.send_explore_cmd(req, timeout_ms)?;
-        fill_explore_receipt(&mut *receipt, &ack);
-        Ok(0)
-    })
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn lingtu_nav_client_start_exploration(
-    handle: *mut c_void,
-    request_id: *const c_char,
-    exploration_run_id: *const c_char,
-    product_session_id: *const c_char,
-    reason: *const c_char,
-    timeout_ms: c_int,
-    receipt: *mut CExplorationCommandReceipt,
-) -> c_int {
-    simple_explore_cmd(
-        handle,
-        enums::ExplorationCommandKind::START,
-        request_id,
-        exploration_run_id,
-        product_session_id,
-        reason,
-        timeout_ms,
-        receipt,
-    )
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn lingtu_nav_client_pause_exploration(
-    handle: *mut c_void,
-    request_id: *const c_char,
-    exploration_run_id: *const c_char,
-    product_session_id: *const c_char,
-    reason: *const c_char,
-    timeout_ms: c_int,
-    receipt: *mut CExplorationCommandReceipt,
-) -> c_int {
-    simple_explore_cmd(
-        handle,
-        enums::ExplorationCommandKind::PAUSE,
-        request_id,
-        exploration_run_id,
-        product_session_id,
-        reason,
-        timeout_ms,
-        receipt,
-    )
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn lingtu_nav_client_resume_exploration(
-    handle: *mut c_void,
-    request_id: *const c_char,
-    exploration_run_id: *const c_char,
-    product_session_id: *const c_char,
-    reason: *const c_char,
-    timeout_ms: c_int,
-    receipt: *mut CExplorationCommandReceipt,
-) -> c_int {
-    simple_explore_cmd(
-        handle,
-        enums::ExplorationCommandKind::RESUME,
-        request_id,
-        exploration_run_id,
-        product_session_id,
-        reason,
-        timeout_ms,
-        receipt,
-    )
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn lingtu_nav_client_stop_exploration(
-    handle: *mut c_void,
-    request_id: *const c_char,
-    exploration_run_id: *const c_char,
-    product_session_id: *const c_char,
-    reason: *const c_char,
-    timeout_ms: c_int,
-    receipt: *mut CExplorationCommandReceipt,
-) -> c_int {
-    simple_explore_cmd(
-        handle,
-        enums::ExplorationCommandKind::STOP,
-        request_id,
-        exploration_run_id,
-        product_session_id,
-        reason,
-        timeout_ms,
-        receipt,
-    )
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn lingtu_nav_client_set_directed_exploration_target(
-    handle: *mut c_void,
-    request_id: *const c_char,
-    exploration_run_id: *const c_char,
-    x: f64,
-    y: f64,
-    ttl_s: f64,
-    product_session_id: *const c_char,
-    reason: *const c_char,
-    timeout_ms: c_int,
-    receipt: *mut CExplorationCommandReceipt,
-) -> c_int {
-    with_handle(handle, |c| {
-        if receipt.is_null() {
-            return Err("receipt pointer is null".to_owned());
-        }
-        let mut req = msg::ExplorationCommandRequest::default();
-        req.kind = enums::ExplorationCommandKind::SET_DIRECTED_TARGET;
-        req.request_id = opt_cstr(request_id);
-        req.exploration_run_id = opt_cstr(exploration_run_id);
-        req.product_session_id = opt_cstr(product_session_id);
-        req.has_directed_target = true;
-        req.directed_target_x = x;
-        req.directed_target_y = y;
-        req.directed_target_ttl_s = ttl_s;
-        req.reason = opt_cstr(reason);
-        let ack = c.send_explore_cmd(req, timeout_ms)?;
-        fill_explore_receipt(&mut *receipt, &ack);
-        Ok(0)
-    })
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn lingtu_nav_client_clear_directed_exploration_target(
-    handle: *mut c_void,
-    request_id: *const c_char,
-    exploration_run_id: *const c_char,
-    product_session_id: *const c_char,
-    reason: *const c_char,
-    timeout_ms: c_int,
-    receipt: *mut CExplorationCommandReceipt,
-) -> c_int {
-    simple_explore_cmd(
-        handle,
-        enums::ExplorationCommandKind::CLEAR_DIRECTED_TARGET,
-        request_id,
-        exploration_run_id,
-        product_session_id,
-        reason,
-        timeout_ms,
-        receipt,
-    )
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn lingtu_nav_client_configure_exploration_route(
-    handle: *mut c_void,
-    request_id: *const c_char,
-    route: *const c_char,
-    product_session_id: *const c_char,
-    map_id: *const c_char,
-    map_content_epoch: i64,
-    map_frame: *const c_char,
-    occupancy_path: *const c_char,
-    reason: *const c_char,
-    timeout_ms: c_int,
-    receipt: *mut CExplorationCommandReceipt,
-) -> c_int {
-    with_handle(handle, |c| {
-        if receipt.is_null() {
-            return Err("receipt pointer is null".to_owned());
-        }
-        let mut req = msg::ExplorationCommandRequest::default();
-        req.kind = enums::ExplorationCommandKind::CONFIGURE_ROUTE;
-        req.request_id = opt_cstr(request_id);
-        req.route = opt_cstr(route);
-        req.product_session_id = opt_cstr(product_session_id);
-        req.map_id = opt_cstr(map_id);
-        req.map_content_epoch = map_content_epoch;
-        req.map_frame = opt_cstr(map_frame);
-        req.occupancy_path = opt_cstr(occupancy_path);
-        req.reason = opt_cstr(reason);
-        let ack = c.send_explore_cmd(req, timeout_ms)?;
-        fill_explore_receipt(&mut *receipt, &ack);
-        Ok(0)
-    })
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn lingtu_nav_client_start_inspection_task(
-    handle: *mut c_void,
-    task_id: *const c_char,
-    request_id: *const c_char,
-    route_id: *const c_char,
-    route_revision: u64,
-    timeout_ms: c_int,
-) -> c_int {
-    with_handle(handle, |c| {
-        let req = msg::InspectionTaskRequest {
-            header: now_header("map"),
-            task_id: opt_cstr(task_id),
-            request_id: opt_cstr(request_id),
-            kind: enums::InspectionCommandKind::START,
-            route_id: opt_cstr(route_id),
-            route_revision,
-            reason: String::new(),
-        };
-        let ack = c.send_inspection_cmd(req, timeout_ms)?;
-        if ack.accepted {
-            Ok(0)
-        } else {
-            Err(ack.reason)
-        }
-    })
-}
-
-unsafe fn inspection_lifecycle_cmd(
-    handle: *mut c_void,
-    kind: i32,
-    task_id: *const c_char,
-    request_id: *const c_char,
-    reason: *const c_char,
-    timeout_ms: c_int,
-) -> c_int {
-    with_handle(handle, |c| {
-        let req = msg::InspectionTaskRequest {
-            header: now_header("map"),
-            task_id: opt_cstr(task_id),
-            request_id: opt_cstr(request_id),
-            kind,
-            route_id: String::new(),
-            route_revision: 0,
-            reason: opt_cstr(reason),
-        };
-        let ack = c.send_inspection_cmd(req, timeout_ms)?;
-        if ack.accepted {
-            Ok(0)
-        } else {
-            Err(ack.reason)
-        }
-    })
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn lingtu_nav_client_pause_inspection_task(
-    handle: *mut c_void,
-    task_id: *const c_char,
-    request_id: *const c_char,
-    reason: *const c_char,
-    timeout_ms: c_int,
-) -> c_int {
-    inspection_lifecycle_cmd(
-        handle,
-        enums::InspectionCommandKind::PAUSE,
-        task_id,
-        request_id,
-        reason,
-        timeout_ms,
-    )
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn lingtu_nav_client_resume_inspection_task(
-    handle: *mut c_void,
-    task_id: *const c_char,
-    request_id: *const c_char,
-    reason: *const c_char,
-    timeout_ms: c_int,
-) -> c_int {
-    inspection_lifecycle_cmd(
-        handle,
-        enums::InspectionCommandKind::RESUME,
-        task_id,
-        request_id,
-        reason,
-        timeout_ms,
-    )
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn lingtu_nav_client_cancel_inspection_task(
-    handle: *mut c_void,
-    task_id: *const c_char,
-    request_id: *const c_char,
-    reason: *const c_char,
-    timeout_ms: c_int,
-) -> c_int {
-    inspection_lifecycle_cmd(
-        handle,
-        enums::InspectionCommandKind::CANCEL,
-        task_id,
-        request_id,
-        reason,
-        timeout_ms,
-    )
-}
-
-// ============================================================================
-// Operator Motion Exports
-// ============================================================================
-
-#[no_mangle]
-pub unsafe extern "C" fn lingtu_nav_client_operator_motion_claim(
-    handle: *mut c_void,
-    request_id: *const c_char,
-    source_id: *const c_char,
-    source_epoch: u64,
-    sequence: u64,
-    lease_ttl_ms: c_uint,
-    timeout_ms: c_int,
-    receipt: *mut COperatorMotionReceipt,
-) -> c_int {
-    with_handle(handle, |c| {
-        if receipt.is_null() {
-            return Err("receipt pointer is null".to_owned());
-        }
-        let req = msg::OperatorMotionControl {
-            header: now_header("map"),
-            source_id: opt_cstr(source_id),
-            source_epoch,
-            source_sequence: sequence,
-            request_id: opt_cstr(request_id),
-            action: enums::OperatorMotionAction::CLAIM,
-            lease_ttl_ms,
-            reason: "claim".to_owned(),
-        };
-        let ack = c.send_op_ctrl(req, timeout_ms)?;
-        fill_op_receipt(&mut *receipt, &ack);
+        c.ext_cmd_pub.publish(&msg::ExternalCommand {
+            host_boot_id: c.host_boot_id.clone(), session_id: opt_cstr(session_id),
+            frame_sequence: 0, source_boottime_ns: now_boottime_ns(),
+            input_window: 0, heartbeat: true, joints: Default::default(),
+        })?;
         Ok(0)
     })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn lingtu_nav_client_operator_motion_sample(
-    handle: *mut c_void,
-    request_id: *const c_char,
-    source_id: *const c_char,
-    source_epoch: u64,
-    sequence: u64,
-    deadman: c_int,
-    manual_mode: c_int,
-    vx: f64,
-    vy: f64,
-    wz: f64,
-    freshness_budget_ms: c_uint,
-    _timeout_ms: c_int,
+    handle: *mut c_void, request_id: *const c_char, source_id: *const c_char, source_epoch: u64,
+    sequence: u64, deadman: c_int, manual_mode: c_int, vx: f64, vy: f64, wz: f64,
+    freshness_budget_ms: c_uint, _timeout_ms: c_int,
 ) -> c_int {
     with_handle(handle, |c| {
-        let sample = msg::OperatorMotionSample {
-            header: now_header("map"),
-            source_id: opt_cstr(source_id),
-            source_epoch,
-            source_sequence: sequence,
-            request_id: opt_cstr(request_id),
-            deadman: deadman != 0,
-            manual_mode: manual_mode != 0,
+        c.op_sample_pub.publish(&msg::OperatorMotionSample {
+            header: now_header("map"), source_id: opt_cstr(source_id), source_epoch,
+            source_sequence: sequence, request_id: opt_cstr(request_id),
+            deadman: deadman != 0, manual_mode: manual_mode != 0,
             velocity: msg::Twist {
                 linear: msg::Vector3 { x: vx, y: vy, z: 0.0 },
                 angular: msg::Vector3 { x: 0.0, y: 0.0, z: wz },
             },
-            freshness_budget_ms,
-            source_stamp_ns: now_unix_ns(),
-        };
-        c.op_sample_pub.publish(&sample)?;
+            freshness_budget_ms, source_stamp_ns: now_unix_ns(),
+        })?;
         Ok(0)
     })
-}
-
-unsafe fn op_reason_ctrl(
-    handle: *mut c_void,
-    action: i32,
-    request_id: *const c_char,
-    source_id: *const c_char,
-    source_epoch: u64,
-    sequence: u64,
-    reason: *const c_char,
-    timeout_ms: c_int,
-    receipt: *mut COperatorMotionReceipt,
-) -> c_int {
-    with_handle(handle, |c| {
-        if receipt.is_null() {
-            return Err("receipt pointer is null".to_owned());
-        }
-        let req = msg::OperatorMotionControl {
-            header: now_header("map"),
-            source_id: opt_cstr(source_id),
-            source_epoch,
-            source_sequence: sequence,
-            request_id: opt_cstr(request_id),
-            action,
-            lease_ttl_ms: 0,
-            reason: opt_cstr(reason),
-        };
-        let ack = c.send_op_ctrl(req, timeout_ms)?;
-        fill_op_receipt(&mut *receipt, &ack);
-        Ok(0)
-    })
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn lingtu_nav_client_operator_motion_hold(
-    handle: *mut c_void,
-    request_id: *const c_char,
-    source_id: *const c_char,
-    source_epoch: u64,
-    sequence: u64,
-    reason: *const c_char,
-    timeout_ms: c_int,
-    receipt: *mut COperatorMotionReceipt,
-) -> c_int {
-    op_reason_ctrl(
-        handle,
-        enums::OperatorMotionAction::HOLD,
-        request_id,
-        source_id,
-        source_epoch,
-        sequence,
-        reason,
-        timeout_ms,
-        receipt,
-    )
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn lingtu_nav_client_operator_motion_release(
-    handle: *mut c_void,
-    request_id: *const c_char,
-    source_id: *const c_char,
-    source_epoch: u64,
-    sequence: u64,
-    reason: *const c_char,
-    timeout_ms: c_int,
-    receipt: *mut COperatorMotionReceipt,
-) -> c_int {
-    op_reason_ctrl(
-        handle,
-        enums::OperatorMotionAction::RELEASE,
-        request_id,
-        source_id,
-        source_epoch,
-        sequence,
-        reason,
-        timeout_ms,
-        receipt,
-    )
 }
 
 // ============================================================================
@@ -1730,376 +680,220 @@ pub unsafe extern "C" fn lingtu_nav_client_operator_motion_release(
 // ============================================================================
 
 #[no_mangle]
-pub unsafe extern "C" fn lingtu_nav_client_read_navigation_state(
-    handle: *mut c_void,
-    state: *mut CNavigationState,
+pub unsafe extern "C" fn lingtu_nav_client_external_status(
+    handle: *mut c_void, state: *mut CExternalState,
 ) -> c_int {
-    with_handle(handle, |c| {
-        if state.is_null() {
-            return Err("state pointer is null".to_owned());
+    with_out_ptr(handle, state, "state", |c, dst| {
+        let mut st = c.state.lock().unwrap_or_else(|e| e.into_inner());
+        while let Ok(Some((es, _))) = c.ext_state_sub.take() {
+            st.latest_ext_state = Some(es);
         }
+        let Some(ref es) = st.latest_ext_state else { return Ok(0); };
+        c_fill_fields!(dst, es;
+            str: [session_id, reason], copy: [last_sequence, joint_count, input_window],
+            bool_u8: [selected, active, motors_enabled, fresh, motor_disable_confirmed],
+        );
+        Ok(1)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lingtu_nav_client_read_navigation_state(
+    handle: *mut c_void, state: *mut CNavigationState,
+) -> c_int {
+    with_out_ptr(handle, state, "state", |c, dst| {
         let mut st = c.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((ns, _, _)) = c.nav_state_sub.take_latest()? {
             st.latest_nav_state = Some(ns);
         }
-        let Some(ref ns) = st.latest_nav_state else {
-            return Ok(0);
-        };
-        let dst = &mut *state;
-        dst.timestamp_s = stamp_to_s(&ns.header.stamp);
-        write_fixed(&mut dst.frame_id, &ns.header.frame_id);
-        write_fixed(&mut dst.boot_id, &ns.boot_id);
-        dst.sequence = ns.state_sequence;
-        dst.control_mode = ns.control_mode;
-        dst.teleop_local_planner = i32::from(ns.teleop_local_planner);
-        dst.lifecycle_state = ns.lifecycle_state;
-        write_fixed(&mut dst.active_task_id, &ns.active_task_id);
-        write_fixed(&mut dst.active_request_id, &ns.active_request_id);
-        dst.goal_epoch = ns.goal_epoch;
-        write_fixed(&mut dst.map_id, &ns.map_id);
-        dst.map_content_epoch = ns.map_content_epoch;
-        dst.planning_state = ns.planning_state;
-        dst.execution_state = ns.execution_state;
-        dst.recovery_state = ns.recovery_state;
-        dst.progress = ns.progress;
-        write_fixed(&mut dst.authority, &ns.authority);
-        write_fixed(&mut dst.hold_reason, &ns.hold_reason);
-        write_fixed(&mut dst.failure_code, &ns.failure_code);
+        let Some(ref ns) = st.latest_nav_state else { return Ok(0); };
+        c_fill_fields!(dst, ns;
+            header,
+            str: [boot_id, active_task_id, active_request_id, map_id, authority, hold_reason, failure_code],
+            copy: [control_mode, lifecycle_state, goal_epoch, map_content_epoch, planning_state, execution_state, recovery_state, progress],
+            bool_i32: [teleop_local_planner], sequence = ns.state_sequence,
+        );
         Ok(1)
     })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn lingtu_nav_client_read_operator_motion_status(
-    handle: *mut c_void,
-    max_age_ms: u32,
-    state: *mut COperatorMotionStatus,
+    handle: *mut c_void, max_age_ms: u32, state: *mut COperatorMotionStatus,
 ) -> c_int {
-    with_handle(handle, |c| {
-        if state.is_null() {
-            return Err("state pointer is null".to_owned());
-        }
+    with_out_ptr(handle, state, "state", |c, dst| {
         let mut st = c.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((os, _, _)) = c.op_status_sub.take_latest()? {
             st.latest_op_status = Some((os, Instant::now()));
         }
-        let Some((ref os, recv_at)) = st.latest_op_status else {
-            return Ok(0);
-        };
+        let Some((ref os, recv_at)) = st.latest_op_status else { return Ok(0); };
         let age_ms = recv_at.elapsed().as_secs_f64() * 1000.0;
-        let dst = &mut *state;
-        dst.timestamp_s = stamp_to_s(&os.header.stamp).max(1.0);
-        write_fixed(&mut dst.active_source_id, &os.active_source_id);
-        dst.active_source_epoch = os.active_source_epoch;
-        dst.has_active_authority = i32::from(os.has_active_authority);
-        dst.holding = i32::from(os.holding);
-        dst.has_active_sample = i32::from(os.has_active_sample);
-        dst.last_sample_sequence = os.last_sample_sequence;
-        dst.admitted_sequence = os.admitted_sequence;
-        dst.final_output_sequence = os.final_output_sequence;
-        write_fixed(&mut dst.authority_reason, &os.authority_reason);
-        write_fixed(&mut dst.input_gate_reason, &os.input_gate_reason);
-        dst.received_age_ms = age_ms;
-        dst.fresh = i32::from(age_ms <= max_age_ms as f64);
+        c_fill_fields!(dst, os;
+            str: [active_source_id, authority_reason, input_gate_reason],
+            copy: [active_source_epoch, last_sample_sequence, admitted_sequence, final_output_sequence],
+            bool_i32: [has_active_authority, holding, has_active_sample],
+            timestamp_s = stamp_to_s(&os.header.stamp).max(1.0),
+            received_age_ms = age_ms, fresh = i32::from(age_ms <= max_age_ms as f64),
+        );
+        Ok(1)
+    })
+}
+
+unsafe fn read_goal_status(
+    handle: *mut c_void,
+    status: *mut CNavigationGoalStatus,
+    pick: impl FnOnce(&mut CachedState) -> Option<msg::NavigationGoalStatus>,
+) -> c_int {
+    with_out_ptr(handle, status, "status", |c, dst| {
+        let mut st = c.state.lock().unwrap_or_else(|e| e.into_inner());
+        c.drain_goal_statuses(&mut st);
+        let Some(gs) = pick(&mut st) else { return Ok(0); };
+        fill_goal_status(dst, &gs);
         Ok(1)
     })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn lingtu_nav_client_take_navigation_goal_status(
-    handle: *mut c_void,
-    status: *mut CNavigationGoalStatus,
+    handle: *mut c_void, status: *mut CNavigationGoalStatus,
 ) -> c_int {
-    with_handle(handle, |c| {
-        if status.is_null() {
-            return Err("status pointer is null".to_owned());
-        }
-        let mut st = c.state.lock().unwrap_or_else(|e| e.into_inner());
-        c.drain_goal_statuses(&mut st);
-        let Some(gs) = st.goal_queue.pop_front() else {
-            return Ok(0);
-        };
-        fill_goal_status(&mut *status, &gs);
-        Ok(1)
-    })
+    read_goal_status(handle, status, |st| st.goal_queue.pop_front())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn lingtu_nav_client_get_navigation_goal_status(
-    handle: *mut c_void,
-    request_id: *const c_char,
-    status: *mut CNavigationGoalStatus,
+    handle: *mut c_void, request_id: *const c_char, status: *mut CNavigationGoalStatus,
 ) -> c_int {
-    with_handle(handle, |c| {
-        if status.is_null() {
-            return Err("status pointer is null".to_owned());
-        }
-        let key = opt_cstr(request_id);
-        let mut st = c.state.lock().unwrap_or_else(|e| e.into_inner());
-        c.drain_goal_statuses(&mut st);
-        let Some(gs) = st.goal_by_req.get(&key) else {
-            return Ok(0);
-        };
-        fill_goal_status(&mut *status, gs);
-        Ok(1)
-    })
+    let key = opt_cstr(request_id);
+    read_goal_status(handle, status, |st| st.goal_by_req.get(&key).cloned())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn lingtu_nav_client_get_navigation_task_status(
-    handle: *mut c_void,
-    task_id: *const c_char,
-    status: *mut CNavigationGoalStatus,
+    handle: *mut c_void, task_id: *const c_char, status: *mut CNavigationGoalStatus,
 ) -> c_int {
-    with_handle(handle, |c| {
-        if status.is_null() {
-            return Err("status pointer is null".to_owned());
-        }
-        let key = opt_cstr(task_id);
-        let mut st = c.state.lock().unwrap_or_else(|e| e.into_inner());
-        c.drain_goal_statuses(&mut st);
-        let Some(gs) = st.goal_by_task.get(&key) else {
-            return Ok(0);
-        };
-        fill_goal_status(&mut *status, gs);
-        Ok(1)
-    })
+    let key = opt_cstr(task_id);
+    read_goal_status(handle, status, |st| st.goal_by_task.get(&key).cloned())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn lingtu_nav_client_take_inspection_task_event(
-    handle: *mut c_void,
-    event: *mut CInspectionTaskEvent,
+    handle: *mut c_void, event: *mut CInspectionTaskEvent,
 ) -> c_int {
-    with_handle(handle, |c| {
-        if event.is_null() {
-            return Err("event pointer is null".to_owned());
-        }
-        let Some((ev, _)) = c.insp_event_sub.take()? else {
-            return Ok(0);
-        };
-        let dst = &mut *event;
-        dst.timestamp_s = stamp_to_s(&ev.header.stamp);
-        write_fixed(&mut dst.frame_id, &ev.header.frame_id);
-        write_fixed(&mut dst.boot_id, &ev.boot_id);
-        dst.event_sequence = ev.event_sequence;
-        dst.kind = ev.kind;
-        write_fixed(&mut dst.task_id, &ev.task_id);
-        write_fixed(&mut dst.request_id, &ev.request_id);
-        dst.state = ev.state;
-        write_fixed(&mut dst.map_id, &ev.map_id);
-        dst.map_content_epoch = ev.map_content_epoch;
-        write_fixed(&mut dst.route_id, &ev.route_id);
-        dst.route_revision = ev.route_revision;
-        dst.point_index = ev.point_index;
-        dst.point_count = ev.point_count;
-        dst.loop_index = ev.loop_index;
-        dst.retry_count = ev.retry_count;
-        write_fixed(&mut dst.action, &ev.action);
-        write_fixed(&mut dst.action_request_id, &ev.action_request_id);
-        write_fixed(&mut dst.evidence_id, &ev.evidence_id);
-        write_fixed(&mut dst.reason, &ev.reason);
+    with_out_ptr(handle, event, "event", |c, dst| {
+        let Some((ev, _)) = c.insp_event_sub.take()? else { return Ok(0); };
+        c_fill_fields!(dst, ev;
+            header,
+            str: [boot_id, task_id, request_id, map_id, route_id, action, action_request_id, evidence_id, reason],
+            copy: [event_sequence, kind, state, map_content_epoch, route_revision, point_index, point_count, loop_index, retry_count],
+        );
         Ok(1)
     })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn lingtu_nav_client_take_exploration_run_event(
-    handle: *mut c_void,
-    event: *mut CExplorationRunEvent,
+    handle: *mut c_void, event: *mut CExplorationRunEvent,
 ) -> c_int {
-    with_handle(handle, |c| {
-        if event.is_null() {
-            return Err("event pointer is null".to_owned());
-        }
-        let Some((ev, _)) = c.exp_event_sub.take()? else {
-            return Ok(0);
-        };
-        let dst = &mut *event;
-        dst.timestamp_s = ev.timestamp_s;
-        write_fixed(&mut dst.frame_id, &ev.frame_id);
-        write_fixed(&mut dst.boot_id, &ev.boot_id);
-        dst.event_sequence = ev.event_sequence;
-        dst.kind = ev.kind;
-        write_fixed(&mut dst.exploration_run_id, &ev.exploration_run_id);
-        write_fixed(&mut dst.start_request_id, &ev.start_request_id);
-        write_fixed(&mut dst.command_request_id, &ev.command_request_id);
-        write_fixed(&mut dst.product_session_id, &ev.product_session_id);
-        dst.state = ev.state;
-        write_fixed(&mut dst.route, &ev.route);
-        write_fixed(&mut dst.map_id, &ev.map_id);
-        dst.map_content_epoch = ev.map_content_epoch;
-        write_fixed(&mut dst.reason, &ev.reason);
-        dst.motion_stop_confirmed = i32::from(ev.motion_stop_confirmed);
-        write_fixed(&mut dst.motion_stop_reason, &ev.motion_stop_reason);
+    with_out_ptr(handle, event, "event", |c, dst| {
+        let Some((ev, _)) = c.exp_event_sub.take()? else { return Ok(0); };
+        c_fill_fields!(dst, ev;
+            str: [frame_id, boot_id, exploration_run_id, start_request_id, command_request_id, product_session_id, route, map_id, reason, motion_stop_reason],
+            copy: [timestamp_s, event_sequence, kind, state, map_content_epoch],
+            bool_i32: [motion_stop_confirmed],
+        );
         Ok(1)
     })
 }
 
 unsafe fn take_path_impl(
-    c: &NavClientHandle,
-    is_global: bool,
-    header: *mut CPathHeader,
-    points: *mut CPathPoint,
-    point_capacity: u64,
-) -> Result<c_int, String> {
-    if header.is_null() {
-        return Err("header pointer is null".to_owned());
-    }
-    let mut st = c.state.lock().unwrap_or_else(|e| e.into_inner());
-    let sub = if is_global {
-        &c.global_path_sub
-    } else {
-        &c.local_path_sub
-    };
-    // Keep a probed snapshot intact during the follow-up copy call so newly arriving
-    // paths cannot change point_count between probe and copy.
-    let has_pending = if is_global {
-        st.pending_global_path.is_some()
-    } else {
-        st.pending_local_path.is_some()
-    };
-    if !has_pending || points.is_null() {
-        if let Some((p, _, drained)) = sub.take_latest()? {
-            st.seq += drained as u64;
-            let seq = st.seq;
-            if is_global {
-                st.pending_global_path = Some((seq, p));
-            } else {
-                st.pending_local_path = Some((seq, p));
-            }
-        }
-    }
-    let slot = if is_global {
-        &mut st.pending_global_path
-    } else {
-        &mut st.pending_local_path
-    };
-    let Some((seq, ref path)) = *slot else {
-        return Ok(0);
-    };
-    let dst = &mut *header;
-    dst.timestamp_s = stamp_to_s(&path.header.stamp);
-    write_fixed(&mut dst.frame_id, &path.header.frame_id);
-    dst.receive_sequence = seq;
-    dst.point_count = path.poses.len() as u64;
-
-    if path.poses.is_empty() {
-        *slot = None;
-        return Ok(1);
-    }
-    if points.is_null() || (point_capacity as usize) < path.poses.len() {
-        return Ok(2);
-    }
-    let out = slice::from_raw_parts_mut(points, path.poses.len());
-    for (dp, sp) in out.iter_mut().zip(path.poses.iter()) {
-        *dp = CPathPoint {
-            x: sp.pose.position.x,
-            y: sp.pose.position.y,
-            z: sp.pose.position.z,
+    handle: *mut c_void, is_global: bool, header: *mut CPathHeader,
+    points: *mut CPathPoint, point_capacity: u64,
+) -> c_int {
+    with_out_ptr(handle, header, "header", |c, dst| {
+        let st = &mut *c.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (sub, slot) = if is_global {
+            (&c.global_path_sub, &mut st.pending_global_path)
+        } else {
+            (&c.local_path_sub, &mut st.pending_local_path)
         };
-    }
-    *slot = None;
-    Ok(1)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn lingtu_nav_client_take_global_path(
-    handle: *mut c_void,
-    header: *mut CPathHeader,
-    points: *mut CPathPoint,
-    point_capacity: u64,
-) -> c_int {
-    with_handle(handle, |c| {
-        take_path_impl(c, true, header, points, point_capacity)
+        poll_pending_slot(sub, &mut st.seq, slot, &mut (), points.is_null(), |_, _, _, _, _| true, |_, seq, path| {
+            c_fill_fields!(dst, path; header, receive_sequence = seq, point_count = path.poses.len() as u64,);
+            if path.poses.is_empty() {
+                return true;
+            }
+            if points.is_null() || (point_capacity as usize) < path.poses.len() {
+                return false;
+            }
+            for (dp, sp) in slice::from_raw_parts_mut(points, path.poses.len()).iter_mut().zip(&path.poses) {
+                *dp = CPathPoint { x: sp.pose.position.x, y: sp.pose.position.y, z: sp.pose.position.z };
+            }
+            true
+        })
     })
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn lingtu_nav_client_take_local_path(
-    handle: *mut c_void,
-    header: *mut CPathHeader,
-    points: *mut CPathPoint,
-    point_capacity: u64,
-) -> c_int {
-    with_handle(handle, |c| {
-        take_path_impl(c, false, header, points, point_capacity)
-    })
+macro_rules! export_path_takes {
+    ($($fn_name:ident => $is_global:expr),* $(,)?) => {
+        $(
+            #[no_mangle]
+            pub unsafe extern "C" fn $fn_name(
+                handle: *mut c_void, header: *mut CPathHeader, points: *mut CPathPoint, point_capacity: u64,
+            ) -> c_int {
+                take_path_impl(handle, $is_global, header, points, point_capacity)
+            }
+        )*
+    };
 }
+
+export_path_takes!(
+    lingtu_nav_client_take_global_path => true,
+    lingtu_nav_client_take_local_path => false,
+);
 
 #[no_mangle]
 pub unsafe extern "C" fn lingtu_nav_client_take_traversability_grid(
-    handle: *mut c_void,
-    header: *mut CTraversabilityGridHeader,
-    cells: *mut u8,
-    cell_capacity: u64,
+    handle: *mut c_void, header: *mut CTraversabilityGridHeader, cells: *mut u8, cell_capacity: u64,
 ) -> c_int {
-    with_handle(handle, |c| {
-        if header.is_null() {
-            return Err("header pointer is null".to_owned());
-        }
-        let mut st = c.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.pending_trav.is_none() || cells.is_null() {
-            if let Some((g, _, drained)) = c.trav_sub.take_latest()? {
-                if g.data.len() <= TRAVERSABILITY_MAX_CELLS {
-                    st.seq += drained as u64;
-                    st.pending_trav = Some((st.seq, g));
+    with_out_ptr(handle, header, "header", |c, dst| {
+        let st = &mut *c.state.lock().unwrap_or_else(|e| e.into_inner());
+        poll_pending_slot(
+            &c.trav_sub, &mut st.seq, &mut st.pending_trav, &mut (), cells.is_null(),
+            |_, g, _, _, _| g.data.len() <= TRAVERSABILITY_MAX_CELLS,
+            |_, seq, g| {
+                let count = g.data.len();
+                c_fill_fields!(dst, g;
+                    header, receive_sequence = seq, reset_epoch = 0,
+                    width = g.info.width, height = g.info.height, resolution = g.info.resolution,
+                    origin_x = g.info.origin.position.x, origin_y = g.info.origin.position.y,
+                    origin_z = g.info.origin.position.z, yaw = yaw_from_quat(&g.info.origin.orientation),
+                    cell_count = count as u64,
+                );
+                if cells.is_null() || (cell_capacity as usize) < count {
+                    return false;
                 }
-            }
-        }
-        let Some((seq, ref g)) = st.pending_trav else {
-            return Ok(0);
-        };
-        let count = g.data.len();
-        let dst = &mut *header;
-        dst.timestamp_s = stamp_to_s(&g.header.stamp);
-        write_fixed(&mut dst.frame_id, &g.header.frame_id);
-        dst.receive_sequence = seq;
-        dst.reset_epoch = 0;
-        dst.width = g.info.width;
-        dst.height = g.info.height;
-        dst.resolution = g.info.resolution;
-        dst.origin_x = g.info.origin.position.x;
-        dst.origin_y = g.info.origin.position.y;
-        dst.origin_z = g.info.origin.position.z;
-        dst.yaw = yaw_from_quat(&g.info.origin.orientation);
-        dst.cell_count = count as u64;
-
-        if cells.is_null() || (cell_capacity as usize) < count {
-            return Ok(2);
-        }
-        if count > 0 {
-            ptr::copy_nonoverlapping(g.data.as_ptr().cast::<u8>(), cells, count);
-        }
-        st.pending_trav = None;
-        Ok(1)
+                if count > 0 {
+                    ptr::copy_nonoverlapping(g.data.as_ptr().cast::<u8>(), cells, count);
+                }
+                true
+            },
+        )
     })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn lingtu_nav_client_take_joint_state(
-    handle: *mut c_void,
-    state: *mut CJointState,
+    handle: *mut c_void, state: *mut CJointState,
 ) -> c_int {
-    with_handle(handle, |c| {
-        if state.is_null() {
-            return Err("state pointer is null".to_owned());
-        }
-        let Some((js, _, _)) = c.joint_sub.take_latest()? else {
-            return Ok(0);
-        };
-        let n = js
-            .names
-            .len()
-            .min(js.position.len())
-            .min(JOINT_STATE_MAX_JOINTS);
+    with_out_ptr(handle, state, "state", |c, dst| {
+        let Some((js, _, _)) = c.joint_sub.take_latest()? else { return Ok(0); };
+        let n = js.names.len().min(js.position.len()).min(JOINT_STATE_MAX_JOINTS);
         if n == 0 {
             return Ok(0);
         }
-        let dst = &mut *state;
-        dst.timestamp_s = stamp_to_s(&js.header.stamp);
-        write_fixed(&mut dst.robot_model, &js.robot_model);
-        dst.joint_count = n as u32;
+        c_fill_fields!(dst, js;
+            str: [robot_model], timestamp_s = stamp_to_s(&js.header.stamp), joint_count = n as u32,
+        );
         for i in 0..n {
             write_fixed(&mut dst.names[i], &js.names[i]);
             dst.position[i] = js.position[i];
@@ -2112,203 +906,119 @@ pub unsafe extern "C" fn lingtu_nav_client_take_joint_state(
 
 #[no_mangle]
 pub unsafe extern "C" fn lingtu_nav_client_take_map_scene(
-    handle: *mut c_void,
-    header: *mut CMapSceneHeader,
-    buffers: *const CMapSceneBuffers,
+    handle: *mut c_void, header: *mut CMapSceneHeader, buffers: *const CMapSceneBuffers,
 ) -> c_int {
-    with_handle(handle, |c| {
-        if header.is_null() {
-            return Err("header pointer is null".to_owned());
-        }
-        let mut st = c.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.pending_scene.is_none() || buffers.is_null() {
-            if let Some((sc, _, drained)) = c.map_scene_sub.take_latest()? {
-                let drained_u64 = drained as u64;
-                st.scene_health.received_samples += drained_u64;
-                st.scene_health.valid_samples += drained_u64;
-                let prior_pending = u64::from(st.pending_scene.is_some());
-                st.scene_health.replaced_samples += prior_pending + drained_u64.saturating_sub(1);
-                st.seq += drained_u64;
-                st.scene_health.last_receive_sequence = st.seq;
-                st.scene_health.last_generation = sc.generation;
-                st.scene_health.last_sample_timestamp_s = stamp_to_s(&sc.header.stamp);
-                st.scene_health.pending = 1;
-                st.pending_scene = Some((st.seq, sc));
-            }
-        }
-        let Some((seq, ref sc)) = st.pending_scene else {
-            return Ok(0);
-        };
-
-        let live_layout = cloud_xyzi_layout(&sc.live_cloud.cloud);
-        let voxel_layout = cloud_xyzi_layout(&sc.voxel_cloud.cloud);
-        let accum_layout = cloud_xyzi_layout(&sc.accumulated_cloud.cloud);
-        let live_count = live_layout.as_ref().map_or(0, |l| l.count);
-        let voxel_count = voxel_layout.as_ref().map_or(0, |l| l.count);
-        let accum_count = accum_layout.as_ref().map_or(0, |l| l.count);
-
-        let dst = &mut *header;
-        dst.timestamp_s = stamp_to_s(&sc.header.stamp);
-        write_fixed(&mut dst.frame_id, &sc.header.frame_id);
-        write_fixed(&mut dst.producer_boot_id, &sc.producer_boot_id);
-        dst.receive_sequence = seq;
-        dst.reset_epoch = sc.reset_epoch;
-        dst.observation_sequence = sc.observation_sequence;
-        dst.generation = sc.generation;
-        dst.live = i32::from(sc.live);
-        dst.sensor_x = sc.map_sensor.position.x;
-        dst.sensor_y = sc.map_sensor.position.y;
-        dst.sensor_z = sc.map_sensor.position.z;
-        dst.sensor_qx = sc.map_sensor.orientation.x;
-        dst.sensor_qy = sc.map_sensor.orientation.y;
-        dst.sensor_qz = sc.map_sensor.orientation.z;
-        dst.sensor_qw = sc.map_sensor.orientation.w;
-        dst.live_point_count = live_count as u64;
-        dst.voxel_point_count = voxel_count as u64;
-        dst.accumulated_point_count = accum_count as u64;
-        dst.occupancy = grid_header_from_msg(&sc.occupancy);
-        dst.elevation = grid_header_from_msg(&sc.elevation);
-        dst.esdf = grid_header_from_msg(&sc.esdf);
-        dst.surface_projection = grid_header_from_msg(&sc.surface_projection);
-        dst.ground_height = grid_header_from_msg(&sc.ground_height);
-        dst.ground_roughness = grid_header_from_msg(&sc.ground_roughness);
-        dst.ground_support = grid_header_from_msg(&sc.ground_support);
-        dst.payload_bytes = ((live_count + voxel_count + accum_count) * 16
-            + (dst.occupancy.cell_count
-                + dst.elevation.cell_count
-                + dst.esdf.cell_count
-                + dst.surface_projection.cell_count
-                + dst.ground_height.cell_count
-                + dst.ground_roughness.cell_count
-                + dst.ground_support.cell_count) as usize
-                * 4) as u64;
-
-        let needs_buffers = dst.payload_bytes > 0;
-        if !needs_buffers {
-            st.pending_scene = None;
-            st.scene_health.pending = 0;
-            return Ok(1);
-        }
-        if buffers.is_null() {
-            return Ok(2);
-        }
-        let b = &*buffers;
-        let fits = (live_count == 0
-            || (!b.live_points.is_null() && b.live_point_capacity as usize >= live_count))
-            && (voxel_count == 0
-                || (!b.voxel_points.is_null()
-                    && b.voxel_point_capacity as usize >= voxel_count))
-            && (accum_count == 0
-                || (!b.accumulated_points.is_null()
-                    && b.accumulated_point_capacity as usize >= accum_count))
-            && (dst.occupancy.cell_count == 0
-                || (!b.occupancy_cells.is_null()
-                    && b.occupancy_cell_capacity >= dst.occupancy.cell_count))
-            && (dst.elevation.cell_count == 0
-                || (!b.elevation_cells.is_null()
-                    && b.elevation_cell_capacity >= dst.elevation.cell_count))
-            && (dst.esdf.cell_count == 0
-                || (!b.esdf_cells.is_null() && b.esdf_cell_capacity >= dst.esdf.cell_count))
-            && (dst.surface_projection.cell_count == 0
-                || (!b.surface_projection_cells.is_null()
-                    && b.surface_projection_cell_capacity >= dst.surface_projection.cell_count))
-            && (dst.ground_height.cell_count == 0
-                || (!b.ground_height_cells.is_null()
-                    && b.ground_height_cell_capacity >= dst.ground_height.cell_count))
-            && (dst.ground_roughness.cell_count == 0
-                || (!b.ground_roughness_cells.is_null()
-                    && b.ground_roughness_cell_capacity >= dst.ground_roughness.cell_count))
-            && (dst.ground_support.cell_count == 0
-                || (!b.ground_support_cells.is_null()
-                    && b.ground_support_cell_capacity >= dst.ground_support.cell_count));
-        if !fits {
-            st.scene_health.consumer_buffer_retries += 1;
-            return Ok(2);
-        }
-
-        if let Some(ref layout) = live_layout {
-            write_cloud_xyzi(&sc.live_cloud.cloud, layout, b.live_points);
-        }
-        if let Some(ref layout) = voxel_layout {
-            write_cloud_xyzi(&sc.voxel_cloud.cloud, layout, b.voxel_points);
-        }
-        if let Some(ref layout) = accum_layout {
-            write_cloud_xyzi(&sc.accumulated_cloud.cloud, layout, b.accumulated_points);
-        }
-        let copy_grid = |src: &[f32], dst_ptr: *mut f32, cnt: u64| {
-            let n = (cnt as usize).min(src.len());
-            if n > 0 && !dst_ptr.is_null() {
-                ptr::copy_nonoverlapping(src.as_ptr(), dst_ptr, n);
-            }
-        };
-        copy_grid(&sc.occupancy.data, b.occupancy_cells, dst.occupancy.cell_count);
-        copy_grid(&sc.elevation.data, b.elevation_cells, dst.elevation.cell_count);
-        copy_grid(&sc.esdf.data, b.esdf_cells, dst.esdf.cell_count);
-        copy_grid(
-            &sc.surface_projection.data,
-            b.surface_projection_cells,
-            dst.surface_projection.cell_count,
-        );
-        copy_grid(
-            &sc.ground_height.data,
-            b.ground_height_cells,
-            dst.ground_height.cell_count,
-        );
-        copy_grid(
-            &sc.ground_roughness.data,
-            b.ground_roughness_cells,
-            dst.ground_roughness.cell_count,
-        );
-        copy_grid(
-            &sc.ground_support.data,
-            b.ground_support_cells,
-            dst.ground_support.cell_count,
-        );
-
-        st.pending_scene = None;
-        st.scene_health.pending = 0;
-        Ok(1)
+    with_out_ptr(handle, header, "header", |c, dst| {
+        let st = &mut *c.state.lock().unwrap_or_else(|e| e.into_inner());
+        poll_pending_slot(
+            &c.map_scene_sub, &mut st.seq, &mut st.pending_scene, &mut st.scene_health, buffers.is_null(),
+            |health, sc, drained_u64, had_prior, next_seq| {
+                health.received_samples += drained_u64;
+                health.valid_samples += drained_u64;
+                health.replaced_samples += u64::from(had_prior) + drained_u64.saturating_sub(1);
+                health.last_receive_sequence = next_seq;
+                health.last_generation = sc.generation;
+                health.last_sample_timestamp_s = stamp_to_s(&sc.header.stamp);
+                health.pending = 1;
+                true
+            },
+            |health, seq, sc| {
+                let (live_l, voxel_l, accum_l) = (
+                    cloud_xyzi_layout(&sc.live_cloud.cloud),
+                    cloud_xyzi_layout(&sc.voxel_cloud.cloud),
+                    cloud_xyzi_layout(&sc.accumulated_cloud.cloud),
+                );
+                let (live_n, voxel_n, accum_n) = (
+                    live_l.as_ref().map_or(0, |l| l.count),
+                    voxel_l.as_ref().map_or(0, |l| l.count),
+                    accum_l.as_ref().map_or(0, |l| l.count),
+                );
+                c_fill_fields!(dst, sc;
+                    header, str: [producer_boot_id], copy: [reset_epoch, observation_sequence, generation],
+                    bool_i32: [live],
+                    map(grid_header_from_msg): [occupancy, elevation, esdf, surface_projection, ground_height, ground_roughness, ground_support],
+                    receive_sequence = seq,
+                    sensor_x = sc.map_sensor.position.x, sensor_y = sc.map_sensor.position.y,
+                    sensor_z = sc.map_sensor.position.z, sensor_qx = sc.map_sensor.orientation.x,
+                    sensor_qy = sc.map_sensor.orientation.y, sensor_qz = sc.map_sensor.orientation.z,
+                    sensor_qw = sc.map_sensor.orientation.w,
+                    live_point_count = live_n as u64, voxel_point_count = voxel_n as u64,
+                    accumulated_point_count = accum_n as u64,
+                );
+                let grid_cells: u64 = [
+                    dst.occupancy, dst.elevation, dst.esdf, dst.surface_projection,
+                    dst.ground_height, dst.ground_roughness, dst.ground_support,
+                ].iter().map(|g| g.cell_count).sum();
+                dst.payload_bytes = ((live_n + voxel_n + accum_n) * 16 + grid_cells as usize * 4) as u64;
+                if dst.payload_bytes == 0 {
+                    health.pending = 0;
+                    return true;
+                }
+                let Some(b) = buffers.as_ref() else { return false; };
+                let grids: [(&[f32], *mut f32, u64, u64); 7] = [
+                    (&sc.occupancy.data, b.occupancy_cells, b.occupancy_cell_capacity, dst.occupancy.cell_count),
+                    (&sc.elevation.data, b.elevation_cells, b.elevation_cell_capacity, dst.elevation.cell_count),
+                    (&sc.esdf.data, b.esdf_cells, b.esdf_cell_capacity, dst.esdf.cell_count),
+                    (&sc.surface_projection.data, b.surface_projection_cells, b.surface_projection_cell_capacity, dst.surface_projection.cell_count),
+                    (&sc.ground_height.data, b.ground_height_cells, b.ground_height_cell_capacity, dst.ground_height.cell_count),
+                    (&sc.ground_roughness.data, b.ground_roughness_cells, b.ground_roughness_cell_capacity, dst.ground_roughness.cell_count),
+                    (&sc.ground_support.data, b.ground_support_cells, b.ground_support_cell_capacity, dst.ground_support.cell_count),
+                ];
+                let clouds = [
+                    (&sc.live_cloud.cloud, &live_l, b.live_points, b.live_point_capacity, live_n),
+                    (&sc.voxel_cloud.cloud, &voxel_l, b.voxel_points, b.voxel_point_capacity, voxel_n),
+                    (&sc.accumulated_cloud.cloud, &accum_l, b.accumulated_points, b.accumulated_point_capacity, accum_n),
+                ];
+                if !clouds.iter().all(|&(_, _, p, cap, cnt)| cnt == 0 || (!p.is_null() && cap as usize >= cnt))
+                    || !grids.iter().all(|&(_, p, cap, cnt)| cnt == 0 || (!p.is_null() && cap >= cnt))
+                {
+                    health.consumer_buffer_retries += 1;
+                    return false;
+                }
+                for &(cloud, layout, dst_ptr, _, _) in &clouds {
+                    if let Some(ref layout) = layout {
+                        write_cloud_xyzi(cloud, layout, dst_ptr);
+                    }
+                }
+                for &(src, dst_ptr, _, cnt) in &grids {
+                    let n = (cnt as usize).min(src.len());
+                    if n > 0 && !dst_ptr.is_null() {
+                        ptr::copy_nonoverlapping(src.as_ptr(), dst_ptr, n);
+                    }
+                }
+                health.pending = 0;
+                true
+            },
+        )
     })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn lingtu_nav_client_read_map_scene_health(
-    handle: *mut c_void,
-    health: *mut CMapSceneHealth,
+    handle: *mut c_void, health: *mut CMapSceneHealth,
 ) -> c_int {
-    with_handle(handle, |c| {
-        if health.is_null() {
-            return Err("health pointer is null".to_owned());
-        }
+    with_out_ptr(handle, health, "health", |c, dst| {
         let mut st = c.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((ms, _, drained)) = c.map_state_sub.take_latest()? {
             let drained_u64 = drained as u64;
-            st.scene_health.state_received_samples += drained_u64;
-            st.scene_health.state_valid_samples += drained_u64;
-            st.scene_health.state_timestamp_s = stamp_to_s(&ms.header.stamp);
-            write_fixed(&mut st.scene_health.state_producer_boot_id, &ms.producer_boot_id);
-            st.scene_health.state_received = 1;
-            st.scene_health.state_running = i32::from(ms.running);
-            st.scene_health.state_live = i32::from(ms.live);
-            st.scene_health.state_required_publications_ready =
-                i32::from(ms.required_publications_ready);
-            st.scene_health.state_current_generation_published =
-                i32::from(ms.current_generation_published);
-            st.scene_health.state_capacity_limited = i32::from(ms.capacity_limited);
-            st.scene_health.state_reset_epoch = ms.reset_epoch;
-            st.scene_health.state_observation_sequence = ms.observation_sequence;
-            st.scene_health.state_generation = ms.generation;
-            st.scene_health.state_scene_published_generation = ms.scene_published_generation;
-            let err_str = if !ms.engine_error.is_empty() {
-                &ms.engine_error
-            } else if !ms.input_error.is_empty() {
-                &ms.input_error
-            } else {
-                &ms.output_error
-            };
-            write_fixed(&mut st.scene_health.state_error, err_str);
+            let err_str = [&ms.engine_error, &ms.input_error, &ms.output_error]
+                .into_iter().find(|s| !s.is_empty()).map_or("", String::as_str);
+            let h = &mut st.scene_health;
+            h.state_received_samples += drained_u64;
+            h.state_valid_samples += drained_u64;
+            c_fill_fields!(h, ms;
+                state_timestamp_s = stamp_to_s(&ms.header.stamp),
+                str state_producer_boot_id = &ms.producer_boot_id,
+                state_received = 1, state_running = i32::from(ms.running), state_live = i32::from(ms.live),
+                state_required_publications_ready = i32::from(ms.required_publications_ready),
+                state_current_generation_published = i32::from(ms.current_generation_published),
+                state_capacity_limited = i32::from(ms.capacity_limited),
+                state_reset_epoch = ms.reset_epoch, state_observation_sequence = ms.observation_sequence,
+                state_generation = ms.generation, state_scene_published_generation = ms.scene_published_generation,
+                str state_error = err_str,
+            );
         }
-        *health = st.scene_health;
+        *dst = st.scene_health;
         Ok(0)
     })
 }

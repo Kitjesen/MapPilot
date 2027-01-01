@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::ptr;
 use std::slice;
 
-use crate::store::{route_list_to_json, route_to_json, Store};
+use crate::store::{route_list_to_json, route_to_json, Store, StoreResult};
 use crate::types::{FailurePolicy, Point, Route};
 
 const INSPECTION_STORE_ABI_VERSION: u32 = 2;
@@ -49,44 +49,63 @@ struct StoreHandle {
 
 impl StoreHandle {
     fn set_error(&mut self, msg: &[u8]) {
-        let cleaned: Vec<u8> = msg.iter().copied().filter(|&b| b != 0).collect();
-        self.last_error = CString::new(cleaned).unwrap_or_default();
+        self.last_error = clean_cstring(msg);
     }
+}
+
+fn clean_cstring(bytes: &[u8]) -> CString {
+    let cleaned: Vec<u8> = bytes.iter().copied().filter(|&b| b != 0).collect();
+    CString::new(cleaned).unwrap_or_default()
 }
 
 unsafe fn cstr_bytes(ptr: *const c_char) -> Vec<u8> {
-    if ptr.is_null() {
-        Vec::new()
-    } else {
-        CStr::from_ptr(ptr).to_bytes().to_vec()
-    }
+    if ptr.is_null() { Vec::new() } else { CStr::from_ptr(ptr).to_bytes().to_vec() }
 }
 
-fn alloc_cstring_bytes(bytes: Vec<u8>) -> *mut c_char {
-    let cleaned: Vec<u8> = bytes.into_iter().filter(|&b| b != 0).collect();
-    match CString::new(cleaned) {
-        Ok(s) => s.into_raw(),
-        Err(_) => ptr::null_mut(),
+unsafe fn with_handle<T>(handle: *mut c_void, fallback: T, op: impl FnOnce(&mut StoreHandle) -> T) -> T {
+    if handle.is_null() {
+        return fallback;
     }
+    let state = &mut *(handle as *mut StoreHandle);
+    catch_unwind(AssertUnwindSafe(|| op(state))).unwrap_or(fallback)
+}
+
+unsafe fn with_store_i32(handle: *mut c_void, op: impl FnOnce(&mut Store) -> StoreResult) -> i32 {
+    with_handle(handle, -1, |state| {
+        let res = op(&mut state.store);
+        state.set_error(if res.ok { b"" } else { res.reason.as_bytes() });
+        if res.ok { 0 } else { -1 }
+    })
+}
+
+unsafe fn with_store_json(
+    handle: *mut c_void,
+    op: impl FnOnce(&mut Store) -> Result<Vec<u8>, &'static [u8]>,
+) -> *mut c_char {
+    with_handle(handle, ptr::null_mut(), |state| match op(&mut state.store) {
+        Ok(bytes) => {
+            state.set_error(b"");
+            clean_cstring(&bytes).into_raw()
+        }
+        Err(err) => {
+            state.set_error(err);
+            ptr::null_mut()
+        }
+    })
 }
 
 unsafe fn to_route(input: &LingtuInspectionRoute) -> Route {
-    let policy = match input.failure_policy {
-        1 => FailurePolicy::Retry as i32,
-        2 => FailurePolicy::Skip as i32,
-        _ => FailurePolicy::Stop as i32,
-    };
+    let policy = FailurePolicy::from_i32(input.failure_policy).unwrap_or(FailurePolicy::Stop);
     let count = input.point_count as usize;
     let raw_pts = if count > 0 && !input.points.is_null() {
         slice::from_raw_parts(input.points, count)
     } else {
         &[]
     };
-    let mut points = Vec::with_capacity(raw_pts.len());
-    for p in raw_pts {
-        points.push(Point {
+    let points = raw_pts
+        .iter()
+        .map(|p| Point {
             id: cstr_bytes(p.id),
-            frame_id: b"map".to_vec(),
             x_m: p.x_m,
             y_m: p.y_m,
             z_m: p.z_m,
@@ -97,22 +116,21 @@ unsafe fn to_route(input: &LingtuInspectionRoute) -> Route {
             dwell_s: p.dwell_s,
             action: cstr_bytes(p.action),
             enabled: p.enabled != 0,
-            pass_through: false,
-        });
-    }
+            ..Point::default()
+        })
+        .collect();
     Route {
         id: cstr_bytes(input.id),
         name: cstr_bytes(input.name),
         map_id: cstr_bytes(input.map_id),
         map_content_epoch: input.map_content_epoch,
         revision: input.revision,
-        loop_mode: b"once".to_vec(),
         loop_count: input.loop_count,
         loop_interval_s: input.loop_interval_s,
-        default_speed_mps: 0.0,
-        failure_policy: policy,
+        failure_policy: policy as i32,
         max_retries: input.max_retries,
         points,
+        ..Route::default()
     }
 }
 
@@ -126,7 +144,7 @@ pub unsafe extern "C" fn lingtu_inspection_store_create(data_dir: *const c_char)
     if data_dir.is_null() {
         return ptr::null_mut();
     }
-    let res = catch_unwind(AssertUnwindSafe(|| {
+    catch_unwind(AssertUnwindSafe(|| {
         let dir_str = CStr::from_ptr(data_dir).to_string_lossy();
         if dir_str.is_empty() {
             return ptr::null_mut();
@@ -136,18 +154,15 @@ pub unsafe extern "C" fn lingtu_inspection_store_create(data_dir: *const c_char)
             last_error: CString::default(),
         });
         Box::into_raw(handle) as *mut c_void
-    }));
-    res.unwrap_or(ptr::null_mut())
+    }))
+    .unwrap_or(ptr::null_mut())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn lingtu_inspection_store_destroy(handle: *mut c_void) {
-    if handle.is_null() {
-        return;
+    if !handle.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(handle as *mut StoreHandle))));
     }
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        drop(Box::from_raw(handle as *mut StoreHandle));
-    }));
 }
 
 #[no_mangle]
@@ -155,109 +170,38 @@ pub unsafe extern "C" fn lingtu_inspection_store_put(
     handle: *mut c_void,
     route: *const LingtuInspectionRoute,
 ) -> i32 {
-    if handle.is_null() || route.is_null() {
+    if handle.is_null() || route.is_null() || ((*route).point_count > 0 && (*route).points.is_null()) {
         return -1;
     }
-    let r = &*route;
-    if r.point_count > 0 && r.points.is_null() {
-        return -1;
-    }
-    let state = &mut *(handle as *mut StoreHandle);
-    catch_unwind(AssertUnwindSafe(|| {
-        let parsed = to_route(r);
-        let res = state.store.put(&parsed);
-        if res.ok {
-            state.set_error(b"");
-            0
-        } else {
-            state.set_error(res.reason.as_bytes());
-            -1
-        }
-    }))
-    .unwrap_or(-1)
+    with_store_i32(handle, |store| store.put(&to_route(&*route)))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn lingtu_inspection_store_delete(
-    handle: *mut c_void,
-    map_id: *const c_char,
-    route_id: *const c_char,
+    handle: *mut c_void, map_id: *const c_char, route_id: *const c_char,
 ) -> i32 {
-    if handle.is_null() {
-        return -1;
-    }
-    let state = &mut *(handle as *mut StoreHandle);
-    catch_unwind(AssertUnwindSafe(|| {
-        let mid = cstr_bytes(map_id);
-        let rid = cstr_bytes(route_id);
-        let res = state.store.delete(&mid, &rid);
-        if res.ok {
-            state.set_error(b"");
-            0
-        } else {
-            state.set_error(res.reason.as_bytes());
-            -1
-        }
-    }))
-    .unwrap_or(-1)
+    with_store_i32(handle, |store| store.delete(&cstr_bytes(map_id), &cstr_bytes(route_id)))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn lingtu_inspection_store_get_json(
-    handle: *mut c_void,
-    map_id: *const c_char,
-    route_id: *const c_char,
+    handle: *mut c_void, map_id: *const c_char, route_id: *const c_char,
 ) -> *mut c_char {
-    if handle.is_null() {
-        return ptr::null_mut();
-    }
-    let state = &mut *(handle as *mut StoreHandle);
-    catch_unwind(AssertUnwindSafe(|| {
-        let mid = cstr_bytes(map_id);
-        let rid = cstr_bytes(route_id);
-        match state.store.get(&mid, &rid) {
-            Some(route) => {
-                state.set_error(b"");
-                alloc_cstring_bytes(route_to_json(&route))
-            }
-            None => {
-                state.set_error(b"route_not_found");
-                ptr::null_mut()
-            }
-        }
-    }))
-    .unwrap_or(ptr::null_mut())
+    with_store_json(handle, |store| {
+        store.get(&cstr_bytes(map_id), &cstr_bytes(route_id))
+            .map(|r| route_to_json(&r))
+            .ok_or(b"route_not_found".as_slice())
+    })
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lingtu_inspection_store_list_json(
-    handle: *mut c_void,
-    map_id: *const c_char,
-) -> *mut c_char {
-    if handle.is_null() {
-        return ptr::null_mut();
-    }
-    let state = &mut *(handle as *mut StoreHandle);
-    catch_unwind(AssertUnwindSafe(|| {
-        let mid = cstr_bytes(map_id);
-        let items = state.store.list(&mid);
-        state.set_error(b"");
-        alloc_cstring_bytes(route_list_to_json(&items))
-    }))
-    .unwrap_or(ptr::null_mut())
+pub unsafe extern "C" fn lingtu_inspection_store_list_json(handle: *mut c_void, map_id: *const c_char) -> *mut c_char {
+    with_store_json(handle, |store| Ok(route_list_to_json(&store.list(&cstr_bytes(map_id)))))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn lingtu_inspection_store_status_json(handle: *mut c_void) -> *mut c_char {
-    if handle.is_null() {
-        return ptr::null_mut();
-    }
-    let state = &mut *(handle as *mut StoreHandle);
-    catch_unwind(AssertUnwindSafe(|| {
-        state.set_error(b"");
-        alloc_cstring_bytes(state.store.status_json())
-    }))
-    .unwrap_or(ptr::null_mut())
+    with_store_json(handle, |store| Ok(store.status_json()))
 }
 
 #[no_mangle]
@@ -265,16 +209,12 @@ pub unsafe extern "C" fn lingtu_inspection_store_last_error(handle: *mut c_void)
     if handle.is_null() {
         return b"invalid_inspection_store_handle\0".as_ptr() as *const c_char;
     }
-    let state = &*(handle as *const StoreHandle);
-    state.last_error.as_ptr()
+    (*(handle as *const StoreHandle)).last_error.as_ptr()
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn lingtu_inspection_string_free(value: *mut c_char) {
-    if value.is_null() {
-        return;
+    if !value.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| drop(CString::from_raw(value))));
     }
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        drop(CString::from_raw(value));
-    }));
 }
