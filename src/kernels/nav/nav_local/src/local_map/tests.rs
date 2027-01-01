@@ -792,16 +792,13 @@ fn build_terrain_preserves_sub_voxel_hit_bounds() {
         center: LtNavVec3 { x: 0.025, y: 0.025, z: 0.025 },
         half_size: LtNavVec3 { x: 0.025, y: 0.025, z: 0.025 },
     };
-    let high_box = lingtu_nav_geom::body::ObbBox {
-        center: [0.0, 0.0, 0.04],
-        half_size: [0.02, 0.02, 0.02],
+    let aabb_overlaps = |c: [f64; 3], h: [f64; 3], b: &LtNavAabb| {
+        (b.center.x - c[0]).abs() <= b.half_size.x + h[0]
+            && (b.center.y - c[1]).abs() <= b.half_size.y + h[1]
+            && (b.center.z - c[2]).abs() <= b.half_size.z + h[2]
     };
-    assert!(terrain.hit_bounds_clear_obb(&high_box, [0.025, 0.025, 0.0], 1.0, 0.0, 0.0, &floor_voxel));
-    let touching_box = lingtu_nav_geom::body::ObbBox {
-        center: [0.0, 0.0, 0.0],
-        half_size: [0.02, 0.02, 0.02],
-    };
-    assert!(!terrain.hit_bounds_clear_obb(&touching_box, [0.0, 0.0, 0.0], 1.0, 0.0, 0.0, &floor_voxel));
+    assert!(terrain.hit_bounds_clear_by(&floor_voxel, |b| aabb_overlaps([0.025, 0.025, 0.04], [0.02, 0.02, 0.02], b)));
+    assert!(!terrain.hit_bounds_clear_by(&floor_voxel, |b| aabb_overlaps([0.0, 0.0, 0.0], [0.02, 0.02, 0.02], b)));
 }
 
 // Stale speckle adjacent to live rays clears while unseen blind-spot obstacles stay intact.

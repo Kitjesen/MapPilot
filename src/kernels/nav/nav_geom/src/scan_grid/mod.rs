@@ -1,16 +1,15 @@
-//! Deterministic 3D twin-cylinder + yaw-rotated OBB voxel collision, braking,
-//! terrain-following, and swept-trajectory queries for local navigation.
+//! Deterministic 3D full-body OBB + 4-wheel support voxel collision, braking,
+//! and swept-trajectory queries for local navigation.
 //!
 //! Zero `unsafe` in pure logic: live bitmap slices (`ScanBitmaps`) are borrowed at call sites.
 
 use std::sync::Arc;
 
-use crate::body::{self, LtNavAabb, LtNavVec3, NavTerrain, ObbBox};
+use crate::body::{LtNavAabb, LtNavVec3, NavTerrain};
 
 pub const BODY_SWEEP_SPACING_M: f64 = 0.01;
 const BOUNDARY_EPSILON: f64 = 1e-4;
 const CONTACT_EPSILON: f64 = 1e-12;
-pub const SURFACE_MAX_DZ_M: f64 = 0.23;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -31,23 +30,16 @@ pub struct LtScanPrediction {
     pub max_z: f64,
 }
 
-#[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct LtScanGridConfig {
     pub valid: u8,
     pub check_obstacle: u8,
     pub collision_valid: u8,
     pub allow_boundary_departure: u8,
-    pub configured_resolution: f64,
     pub cylinder_offset: f64,
     pub cylinder_radius: f64,
     pub clearance_below: f64,
     pub clearance_above: f64,
-    pub heading_align_threshold_rad: f64,
-    pub max_departure_yaw_rate_rad_s: f64,
-    pub heading_sweep_padding: f64,
-    pub robot_yaw: f64,
-    pub robot_pos: [f64; 3],
     pub prediction_age_s: f64,
     pub prediction_horizon_s: f64,
     pub size_x: i32,
@@ -56,35 +48,6 @@ pub struct LtScanGridConfig {
     pub resolution: f64,
     pub aabb_min: [f64; 3],
     pub aabb_max: [f64; 3],
-    pub grid_from_planning_translation: [f64; 3],
-    pub grid_from_planning_yaw: f64,
-    pub grid_from_planning_cos: f64,
-    pub grid_from_planning_sin: f64,
-    pub inflated_bits: *const u8,
-    pub inflated_bytes: usize,
-    pub measured_bits: *const u8,
-    pub measured_bytes: usize,
-    pub body_headings: *const f64,
-    pub body_headings_count: usize,
-    pub no_go_boxes: *const LtScanNoGoBox,
-    pub no_go_count: usize,
-    pub predictions: *const LtScanPrediction,
-    pub prediction_count: usize,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum SurfaceProbe {
-    Clear(f64),
-    Blocked,
-    Missing,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct SurfaceEndpoints {
-    z_front: f64,
-    z_rear: f64,
-    floor_front: Option<f64>,
-    floor_rear: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -159,7 +122,6 @@ pub enum SupportQueryFast {
     Blocked,
 }
 
-
 mod grid;
 mod obb;
 mod support_cache;
@@ -175,7 +137,6 @@ pub use support_cache::{
     SUP_RAW_CENTER, SUP_VALID,
 };
 pub use view::ScanGridView;
-
 
 #[derive(Clone, Copy, Debug)]
 struct BodyProfileDerived {
@@ -332,7 +293,7 @@ fn tan_to_angle_sin_cos(t: f64) -> (f64, f64, f64) {
 }
 
 #[inline(always)]
-fn closest_bit_to(bits: u128, iz_c: usize, prefer_up: bool) -> Option<usize> {
+pub fn closest_bit_to(bits: u128, iz_c: usize, prefer_up: bool) -> Option<usize> {
     if bits == 0 {
         return None;
     }
@@ -357,7 +318,6 @@ fn closest_bit_to(bits: u128, iz_c: usize, prefer_up: bool) -> Option<usize> {
         (None, None) => None,
     }
 }
-
 
 #[derive(Clone, Copy, Debug)]
 pub struct GridAxis {
@@ -426,17 +386,12 @@ pub fn normalize_angle(mut a: f64) -> f64 {
 }
 
 #[inline(always)]
-fn distance_2d(a: [f64; 3], b: [f64; 3]) -> f64 {
-    (a[0] - b[0]).hypot(a[1] - b[1])
-}
-
-#[inline(always)]
 fn finite_vec3(p: [f64; 3]) -> bool {
     p[0].is_finite() && p[1].is_finite() && p[2].is_finite()
 }
 
 #[inline]
-fn point_segment_squared(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+pub fn point_segment_squared(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
     let length = dx * dx + dy * dy;
     let t = if length > 1e-12 {
@@ -450,7 +405,7 @@ fn point_segment_squared(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
 }
 
 #[inline]
-fn segment_squared(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> f64 {
+pub fn segment_squared(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> f64 {
     let (ax, ay) = (b[0] - a[0], b[1] - a[1]);
     let (bx, by) = (d[0] - c[0], d[1] - c[1]);
     let cross = ax * by - ay * bx;
@@ -465,6 +420,43 @@ fn segment_squared(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> f64 {
         .min(point_segment_squared(b, c, d))
         .min(point_segment_squared(c, a, b))
         .min(point_segment_squared(d, a, b))
+}
+
+#[inline]
+pub(super) fn closest_polyline_segment_by<F: Fn(usize) -> [f64; 3]>(
+    pt: [f64; 3],
+    count: usize,
+    get: F,
+) -> Option<(usize, f64, [f64; 3])> {
+    if count < 2 || !finite_vec3(pt) {
+        return None;
+    }
+    let (mut best_seg, mut best_t, mut best_proj, mut best_d2) = (0, 0.0, [0.0; 3], f64::INFINITY);
+    for seg in 0..(count - 1) {
+        let (a, b) = (get(seg), get(seg + 1));
+        if !finite_vec3(a) || !finite_vec3(b) {
+            continue;
+        }
+        let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let len_sq = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+        let t = if len_sq > 1e-12 {
+            (((pt[0] - a[0]) * ab[0] + (pt[1] - a[1]) * ab[1] + (pt[2] - a[2]) * ab[2]) / len_sq)
+                .clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let proj = [a[0] + t * ab[0], a[1] + t * ab[1], a[2] + t * ab[2]];
+        let d2 = (proj[0] - pt[0]).powi(2) + (proj[1] - pt[1]).powi(2) + (proj[2] - pt[2]).powi(2);
+        if d2 < best_d2 {
+            (best_seg, best_t, best_proj, best_d2) = (seg, t, proj, d2);
+        }
+    }
+    best_d2.is_finite().then_some((best_seg, best_t, best_proj))
+}
+
+#[inline]
+pub fn closest_polyline_segment(pt: [f64; 3], pts: &[[f64; 3]]) -> Option<(usize, f64, [f64; 3])> {
+    closest_polyline_segment_by(pt, pts.len(), |i| pts[i])
 }
 
 #[inline]
@@ -576,7 +568,7 @@ fn transpose_8x8_bits(mut x: u64) -> u64 {
 }
 
 #[inline(always)]
-fn z_range_mask_u128(lo: usize, hi: usize) -> u128 {
+pub fn z_range_mask_u128(lo: usize, hi: usize) -> u128 {
     debug_assert!(lo <= hi && hi < 128);
     (u128::MAX >> (127 - hi)) & (u128::MAX << lo)
 }
@@ -597,135 +589,66 @@ pub fn build_z_cols_u128(bits: &[u8], sx: usize, sy: usize, sz: usize, cols: &mu
     let full_words = plane >> 6;
     let byte_aligned_plane = (plane & 7) == 0;
     let plane_bytes = plane >> 3;
-    if sz <= 64 {
-        // Single-write 64-column L1 stack tile (512 B): avoids upfront memset and 7x u128 RMWs.
-        let mut tile = [0u64; 64];
-        for w_idx in 0..full_words {
-            tile.fill(0);
-            let base_xy = w_idx << 6;
-            let base_b = w_idx << 3;
-            let mut iz_base = 0usize;
-            while iz_base < sz {
-                let z_cnt = (sz - iz_base).min(8);
-                let mut w = [0u64; 8];
-                let mut any = 0u64;
-                if byte_aligned_plane {
-                    for dz in 0..z_cnt {
-                        let val = load_le_u64(bits, (iz_base + dz) * plane_bytes + base_b);
-                        w[dz] = val;
-                        any |= val;
-                    }
-                } else {
-                    for dz in 0..z_cnt {
-                        let val = load_unaligned_u64_bits(bits, (iz_base + dz) * plane + base_xy);
-                        w[dz] = val;
-                        any |= val;
-                    }
-                }
-                if any != 0 {
-                    for b in 0..8usize {
-                        let shift = b << 3;
-                        if ((any >> shift) & 0xFF) == 0 {
-                            continue;
-                        }
-                        let x = ((w[0] >> shift) & 0xFF)
-                            | (((w[1] >> shift) & 0xFF) << 8)
-                            | (((w[2] >> shift) & 0xFF) << 16)
-                            | (((w[3] >> shift) & 0xFF) << 24)
-                            | (((w[4] >> shift) & 0xFF) << 32)
-                            | (((w[5] >> shift) & 0xFF) << 40)
-                            | (((w[6] >> shift) & 0xFF) << 48)
-                            | (((w[7] >> shift) & 0xFF) << 56);
-                        let tx = transpose_8x8_bits(x);
-                        tile[shift] |= (tx & 0xFF) << iz_base;
-                        tile[shift + 1] |= ((tx >> 8) & 0xFF) << iz_base;
-                        tile[shift + 2] |= ((tx >> 16) & 0xFF) << iz_base;
-                        tile[shift + 3] |= ((tx >> 24) & 0xFF) << iz_base;
-                        tile[shift + 4] |= ((tx >> 32) & 0xFF) << iz_base;
-                        tile[shift + 5] |= ((tx >> 40) & 0xFF) << iz_base;
-                        tile[shift + 6] |= ((tx >> 48) & 0xFF) << iz_base;
-                        tile[shift + 7] |= ((tx >> 56) & 0xFF) << iz_base;
-                    }
-                }
-                iz_base += 8;
-            }
-            let out = &mut cols[base_xy..base_xy + 64];
-            for i in 0..64 {
-                out[i] = tile[i] as u128;
-            }
+    let tall = sz > 64;
+    let mut lo = [0u64; 64];
+    let mut hi = [0u64; 64];
+    for w_idx in 0..full_words {
+        lo.fill(0);
+        if tall {
+            hi.fill(0);
         }
-    } else {
-        // 4 words = 256 columns = 4 KB of `u128` destinations kept L1-resident across all Z-blocks.
-        cols[..full_words << 6].fill(0);
-        const TILE_WORDS: usize = 4;
-        let mut w_tile = 0usize;
-        while w_tile < full_words {
-            let w_end = (w_tile + TILE_WORDS).min(full_words);
-            let mut iz_base = 0usize;
-            while iz_base < sz {
-                let z_cnt = (sz - iz_base).min(8);
-                for w_idx in w_tile..w_end {
-                    let base_xy = w_idx << 6;
-                    let mut w = [0u64; 8];
-                    let mut any = 0u64;
-                    if byte_aligned_plane {
-                        let base_b = w_idx << 3;
-                        for dz in 0..z_cnt {
-                            let val = load_le_u64(bits, (iz_base + dz) * plane_bytes + base_b);
-                            w[dz] = val;
-                            any |= val;
-                        }
-                    } else {
-                        for dz in 0..z_cnt {
-                            let val =
-                                load_unaligned_u64_bits(bits, (iz_base + dz) * plane + base_xy);
-                            w[dz] = val;
-                            any |= val;
-                        }
-                    }
-                    if any == 0 {
+        let base_xy = w_idx << 6;
+        let base_b = w_idx << 3;
+        let mut iz_base = 0usize;
+        while iz_base < sz {
+            let z_cnt = (sz - iz_base).min(8);
+            let mut w = [0u64; 8];
+            let mut any = 0u64;
+            for dz in 0..z_cnt {
+                let val = if byte_aligned_plane {
+                    load_le_u64(bits, (iz_base + dz) * plane_bytes + base_b)
+                } else {
+                    load_unaligned_u64_bits(bits, (iz_base + dz) * plane + base_xy)
+                };
+                w[dz] = val;
+                any |= val;
+            }
+            if any != 0 {
+                let (dst_tile, z_sh) = if iz_base < 64 {
+                    (&mut lo, iz_base)
+                } else {
+                    (&mut hi, iz_base - 64)
+                };
+                for b in 0..8usize {
+                    let shift = b << 3;
+                    if ((any >> shift) & 0xFF) == 0 {
                         continue;
                     }
-                    for b in 0..8usize {
-                        let shift = b << 3;
-                        if ((any >> shift) & 0xFF) == 0 {
-                            continue;
-                        }
-                        let x = ((w[0] >> shift) & 0xFF)
-                            | (((w[1] >> shift) & 0xFF) << 8)
-                            | (((w[2] >> shift) & 0xFF) << 16)
-                            | (((w[3] >> shift) & 0xFF) << 24)
-                            | (((w[4] >> shift) & 0xFF) << 32)
-                            | (((w[5] >> shift) & 0xFF) << 40)
-                            | (((w[6] >> shift) & 0xFF) << 48)
-                            | (((w[7] >> shift) & 0xFF) << 56);
-                        let tx = transpose_8x8_bits(x);
-                        let dst = &mut cols[base_xy + shift..base_xy + shift + 8];
-                        if iz_base < 64 {
-                            dst[0] |= ((tx & 0xFF) << iz_base) as u128;
-                            dst[1] |= (((tx >> 8) & 0xFF) << iz_base) as u128;
-                            dst[2] |= (((tx >> 16) & 0xFF) << iz_base) as u128;
-                            dst[3] |= (((tx >> 24) & 0xFF) << iz_base) as u128;
-                            dst[4] |= (((tx >> 32) & 0xFF) << iz_base) as u128;
-                            dst[5] |= (((tx >> 40) & 0xFF) << iz_base) as u128;
-                            dst[6] |= (((tx >> 48) & 0xFF) << iz_base) as u128;
-                            dst[7] |= (((tx >> 56) & 0xFF) << iz_base) as u128;
-                        } else {
-                            let sh = iz_base - 64;
-                            dst[0] |= (((tx & 0xFF) << sh) as u128) << 64;
-                            dst[1] |= ((((tx >> 8) & 0xFF) << sh) as u128) << 64;
-                            dst[2] |= ((((tx >> 16) & 0xFF) << sh) as u128) << 64;
-                            dst[3] |= ((((tx >> 24) & 0xFF) << sh) as u128) << 64;
-                            dst[4] |= ((((tx >> 32) & 0xFF) << sh) as u128) << 64;
-                            dst[5] |= ((((tx >> 40) & 0xFF) << sh) as u128) << 64;
-                            dst[6] |= ((((tx >> 48) & 0xFF) << sh) as u128) << 64;
-                            dst[7] |= ((((tx >> 56) & 0xFF) << sh) as u128) << 64;
-                        }
+                    let x = ((w[0] >> shift) & 0xFF)
+                        | (((w[1] >> shift) & 0xFF) << 8)
+                        | (((w[2] >> shift) & 0xFF) << 16)
+                        | (((w[3] >> shift) & 0xFF) << 24)
+                        | (((w[4] >> shift) & 0xFF) << 32)
+                        | (((w[5] >> shift) & 0xFF) << 40)
+                        | (((w[6] >> shift) & 0xFF) << 48)
+                        | (((w[7] >> shift) & 0xFF) << 56);
+                    let tx = transpose_8x8_bits(x);
+                    for i in 0..8 {
+                        dst_tile[shift + i] |= ((tx >> (i * 8)) & 0xFF) << z_sh;
                     }
                 }
-                iz_base += 8;
             }
-            w_tile = w_end;
+            iz_base += 8;
+        }
+        let out = &mut cols[base_xy..base_xy + 64];
+        if tall {
+            for i in 0..64 {
+                out[i] = (lo[i] as u128) | ((hi[i] as u128) << 64);
+            }
+        } else {
+            for i in 0..64 {
+                out[i] = lo[i] as u128;
+            }
         }
     }
 
@@ -749,4 +672,3 @@ pub fn build_z_cols_u128(bits: &[u8], sx: usize, sy: usize, sz: usize, cols: &mu
         }
     }
 }
-

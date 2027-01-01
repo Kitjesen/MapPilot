@@ -1,6 +1,12 @@
 use super::*;
 use std::time::Instant;
 
+impl MotionLayer {
+    fn prepare_dynamic_clusters(&mut self, max_clusters: usize, now_s: f64) -> usize {
+        self.prepare_dynamic_clusters_with_static(max_clusters, now_s, |_, _, _| false)
+    }
+}
+
 #[test]
 fn dynamic_cluster_confirmation_and_prediction_roundtrip() {
     let mut cfg = LtMotionLayerConfig::default();
@@ -84,10 +90,7 @@ fn sparse_hits_need_matching_track() {
     assert_eq!(layer.cluster_tracks.len(), 2);
     assert!(layer.cluster_tracks.iter().all(|t| t.last_seen_s == 0.3));
     assert!(layer.observed_dynamic_clusters().is_empty());
-    assert_eq!(
-        layer.current_dynamic_keys.keys.len() + layer.current_dynamic_keys.overflow.len(),
-        0
-    );
+    assert_eq!(layer.current_dynamic_keys.len(), 0);
 }
 
 // Confirmed dynamic actor making a sudden 90 deg juke stays tracked and snaps velocity immediately.
@@ -192,7 +195,7 @@ fn bench_20k_lidar_scan_pipeline() {
     }
     let nf = frames as f64;
     let ms_per_frame = (t_upd + t_clu + t_vol) / nf;
-    let hit_cells_size = layer.hit_cells.packed_len() + layer.hit_cells.overflow.len();
+    let hit_cells_size = layer.hit_cells.packed_len();
     println!(
         "[motion_layer bench] 20k LiDAR frame pipeline: {ms_per_frame:.3} ms/frame \
          (upd={:.3}, clu={:.3}, vol={:.3} | hit_cells={hit_cells_size})",
@@ -280,8 +283,8 @@ fn bench_20k_mid360_motion_layer() {
         pred_us += (t2 - t1).as_secs_f64() * 1e6;
     }
     let nf = frames as f64;
-    let hit_cells_size = layer.hit_cells.packed_len() + layer.hit_cells.overflow.len();
-    let hit_slots: usize = layer.hit_cells.shards.iter().map(|s| s.map.slots.len()).sum();
+    let hit_cells_size = layer.hit_cells.packed_len();
+    let hit_slots: usize = layer.hit_cells.shards.iter().map(|s| s.slots.len()).sum();
     eprintln!(
         "[motion_layer 20k 2048-rays] update={:.1}us pred_vols={:.1}us total={:.1}us | hit_cells={hit_cells_size} (slots={hit_slots})",
         update_us / nf,
@@ -349,7 +352,7 @@ fn free_voxel_map_oldest_alive_and_no_u16_wrap() {
         assert!(map.find(VoxelKey { x: i, y: 0, z: 0 }).is_some());
     }
 
-    // Simulate decay_s == 0.0 across >u16::MAX distinct frames: must spill to overflow, never wrap.
+    // Simulate decay_s == 0.0 across >u16::MAX distinct frames: never wraps u16 stamp IDs.
     let mut no_decay = FreeVoxelMap::default();
     no_decay.prepare_ring(VoxelKey { x: 0, y: 0, z: 0 }, 32, 16);
     let key_for = |i: usize| VoxelKey {
@@ -362,13 +365,13 @@ fn free_voxel_map_oldest_alive_and_no_u16_wrap() {
         no_decay.mark_free(key_for(i), 1.0 + (i as f64) * 0.01);
     }
     assert_eq!(no_decay.find(key_for(0)).unwrap().free_frames, 1);
-    assert_eq!(no_decay.find(key_for(u16::MAX as usize - 1)).unwrap().free_frames, 1);
-    assert_eq!(no_decay.find(key_for(total - 1)).unwrap().free_frames, 1);
+    assert_eq!(no_decay.find(key_for(u16::MAX as usize - 2)).unwrap().free_frames, 1);
+    assert!(no_decay.find(key_for(total - 1)).is_none());
 
-    // Updating an existing ring cell after saturation migrates it cleanly without corrupting neighbors.
+    // After pruning expired stamps, stamp IDs compact cleanly and ring resumes marking.
+    no_decay.prune(10_000.0, 1.0);
     no_decay.mark_free(key_for(0), 10_000.0);
-    assert_eq!(no_decay.find(key_for(0)).unwrap().free_frames, 2);
-    assert_eq!(no_decay.find(key_for(total - 1)).unwrap().free_frames, 1);
+    assert_eq!(no_decay.find(key_for(0)).unwrap().free_frames, 1);
 }
 
 // Abruptly-stopped actor de-confirms on frame 1; occluded/coasted track leaves observed clusters
@@ -792,8 +795,7 @@ fn split_column_no_double_emit() {
     }
     let cs = layer.observed_dynamic_clusters();
     assert_eq!(cs.len(), 1, "C-shaped moving actor should confirm as 1 cluster");
-    let unique_dyn =
-        layer.current_dynamic_keys.keys.len() + layer.current_dynamic_keys.overflow.len();
+    let unique_dyn = layer.current_dynamic_keys.len();
     assert_eq!(
         cs[0].cells,
         unique_dyn,

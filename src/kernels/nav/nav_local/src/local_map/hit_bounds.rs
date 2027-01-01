@@ -1,7 +1,5 @@
 //! Sharded sub-voxel hit AABB bounds table for precise overhang and stair heights.
 
-use super::RayTarget;
-
 pub(super) const HIT_SCAN_MASK: u32 = (1u32 << 26) - 1;
 pub(super) const HIT_FREE_SHIFT: u32 = 26;
 pub(super) const HIT_SCAN_REBASE_AT: u64 = 60_000_000;
@@ -105,6 +103,27 @@ impl HitBoundsMap {
     }
 
     #[inline(always)]
+    fn find_slot(&self, phys: u32) -> (usize, u32, Option<usize>) {
+        let h = hit_hash(phys);
+        let tag = h & 0xFF00_0000;
+        let mask = self.slots.len() - 1;
+        let mut s = (h as usize) & mask;
+        loop {
+            let sv = self.slots[s];
+            if sv == 0 {
+                return (s, tag, None);
+            }
+            if (sv & 0xFF00_0000) == tag {
+                let idx = ((sv & 0x00FF_FFFF) - 1) as usize;
+                if hit_meta_phys(self.meta[idx]) == phys {
+                    return (s, tag, Some(idx));
+                }
+            }
+            s = (s + 1) & mask;
+        }
+    }
+
+    #[inline(always)]
     pub(super) fn upsert_bounds(
         &mut self,
         phys: u32,
@@ -115,36 +134,23 @@ impl HitBoundsMap {
             self.rehash(self.slots.len() * 2);
         }
         let scan_masked = scan_off & HIT_SCAN_MASK;
-        let h = hit_hash(phys);
-        let tag = h & 0xFF00_0000;
-        let mask = self.slots.len() - 1;
-        let mut s = (h as usize) & mask;
-        loop {
-            let sv = self.slots[s];
-            if sv == 0 {
-                let idx = self.meta.len();
-                if idx >= 0x00FF_FFFF {
-                    return (usize::MAX, false, false);
-                }
-                self.meta.push(hit_meta_pack(phys, scan_masked));
-                self.bounds.push(nb);
-                self.slots[s] = tag | ((idx as u32) + 1);
-                return (idx, true, false);
+        let (s, tag, found) = self.find_slot(phys);
+        if let Some(idx) = found {
+            let first_this_scan = hit_meta_scan_off(self.meta[idx]) != scan_masked;
+            if first_this_scan {
+                self.meta[idx] = hit_meta_pack(phys, scan_masked);
             }
-            if (sv & 0xFF00_0000) == tag {
-                let idx = ((sv & 0x00FF_FFFF) - 1) as usize;
-                let mv = self.meta[idx];
-                if hit_meta_phys(mv) == phys {
-                    let first_this_scan = hit_meta_scan_off(mv) != scan_masked;
-                    if first_this_scan {
-                        self.meta[idx] = hit_meta_pack(phys, scan_masked);
-                    }
-                    let expanded = merge_aabb(&mut self.bounds[idx], nb);
-                    return (idx, first_this_scan, expanded);
-                }
-            }
-            s = (s + 1) & mask;
+            let expanded = merge_aabb(&mut self.bounds[idx], nb);
+            return (idx, first_this_scan, expanded);
         }
+        let idx = self.meta.len();
+        if idx >= 0x00FF_FFFF {
+            return (usize::MAX, false, false);
+        }
+        self.meta.push(hit_meta_pack(phys, scan_masked));
+        self.bounds.push(nb);
+        self.slots[s] = tag | ((idx as u32) + 1);
+        (idx, true, false)
     }
 
     #[inline(always)]
@@ -157,24 +163,11 @@ impl HitBoundsMap {
         if self.meta.is_empty() {
             return None;
         }
-        let h = hit_hash(phys);
-        let tag = h & 0xFF00_0000;
-        let mask = self.slots.len() - 1;
-        let mut s = (h as usize) & mask;
-        loop {
-            let sv = self.slots[s];
-            if sv == 0 {
-                return None;
-            }
-            if (sv & 0xFF00_0000) == tag {
-                let idx = ((sv & 0x00FF_FFFF) - 1) as usize;
-                if hit_meta_phys(self.meta[idx]) == phys {
-                    let b = self.bounds[idx];
-                    return Some((b[2], b[5]));
-                }
-            }
-            s = (s + 1) & mask;
-        }
+        let (_, _, Some(idx)) = self.find_slot(phys) else {
+            return None;
+        };
+        let b = self.bounds[idx];
+        Some((b[2], b[5]))
     }
 
     #[inline(always)]
@@ -182,61 +175,41 @@ impl HitBoundsMap {
         if self.meta.is_empty() {
             return;
         }
-        let h = hit_hash(phys);
-        let tag = h & 0xFF00_0000;
+        let (s, _, Some(idx)) = self.find_slot(phys) else {
+            return;
+        };
         let mask = self.slots.len() - 1;
-        let mut s = (h as usize) & mask;
+        // Linear-probing backshift deletion (zero tombstones).
+        let mut hole = s;
+        let mut cur = (hole + 1) & mask;
         loop {
-            let sv = self.slots[s];
-            if sv == 0 {
-                return;
+            let cs = self.slots[cur];
+            if cs == 0 {
+                break;
             }
-            if (sv & 0xFF00_0000) == tag {
-                let idx = ((sv & 0x00FF_FFFF) - 1) as usize;
-                if hit_meta_phys(self.meta[idx]) == phys {
-                    // Linear-probing backshift deletion (zero tombstones).
-                    let mut hole = s;
-                    let mut cur = (hole + 1) & mask;
-                    loop {
-                        let cs = self.slots[cur];
-                        if cs == 0 {
-                            break;
-                        }
-                        let c_idx = ((cs & 0x00FF_FFFF) - 1) as usize;
-                        let c_phys = hit_meta_phys(self.meta[c_idx]);
-                        let home = (hit_hash(c_phys) as usize) & mask;
-                        if (hole.wrapping_sub(home) & mask) < (cur.wrapping_sub(home) & mask) {
-                            self.slots[hole] = cs;
-                            hole = cur;
-                        }
-                        cur = (cur + 1) & mask;
-                    }
-                    self.slots[hole] = 0;
+            let c_idx = ((cs & 0x00FF_FFFF) - 1) as usize;
+            let home = (hit_hash(hit_meta_phys(self.meta[c_idx])) as usize) & mask;
+            if (hole.wrapping_sub(home) & mask) < (cur.wrapping_sub(home) & mask) {
+                self.slots[hole] = cs;
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+        self.slots[hole] = 0;
 
-                    let last = self.meta.len() - 1;
-                    self.meta.swap_remove(idx);
-                    self.bounds.swap_remove(idx);
-                    if idx < last {
-                        let moved_phys = hit_meta_phys(self.meta[idx]);
-                        let mh = hit_hash(moved_phys);
-                        let mtag = mh & 0xFF00_0000;
-                        let old_val = mtag | ((last as u32) + 1);
-                        let new_val = mtag | ((idx as u32) + 1);
-                        let mut ms = (mh as usize) & mask;
-                        loop {
-                            let msv = self.slots[ms];
-                            if msv == old_val {
-                                self.slots[ms] = new_val;
-                                break;
-                            }
-                            debug_assert!(msv != 0);
-                            ms = (ms + 1) & mask;
-                        }
-                    }
-                    return;
-                }
+        let last = self.meta.len() - 1;
+        self.meta.swap_remove(idx);
+        self.bounds.swap_remove(idx);
+        if idx < last {
+            let mh = hit_hash(hit_meta_phys(self.meta[idx]));
+            let mtag = mh & 0xFF00_0000;
+            let (old_val, new_val) = (mtag | ((last as u32) + 1), mtag | ((idx as u32) + 1));
+            let mut ms = (mh as usize) & mask;
+            while self.slots[ms] != old_val {
+                debug_assert!(self.slots[ms] != 0);
+                ms = (ms + 1) & mask;
             }
-            s = (s + 1) & mask;
+            self.slots[ms] = new_val;
         }
     }
 }
@@ -251,13 +224,9 @@ pub(super) fn hit_bounds_shard(phys: u32) -> usize {
 
 pub(super) struct HitBoundsShard {
     pub(super) map: HitBoundsMap,
-    pub(super) out_hit_cells: Vec<u32>,
-    pub(super) out_ray_targets: Vec<RayTarget>,
-    pub(super) out_bounds_changed: bool,
 }
 
-/// 8-shard L2-resident hit-bounds table enabling lock-free parallel ingest and
-/// neighbor-mask scans without per-scan single-threaded hash contention.
+/// 8-shard L2-resident hit-bounds table.
 pub(super) struct HitBoundsSharded {
     pub(super) shards: [HitBoundsShard; HIT_BOUNDS_SHARDS],
 }
@@ -268,9 +237,6 @@ impl HitBoundsSharded {
         Self {
             shards: std::array::from_fn(|_| HitBoundsShard {
                 map: HitBoundsMap::with_capacity(per),
-                out_hit_cells: Vec::new(),
-                out_ray_targets: Vec::new(),
-                out_bounds_changed: false,
             }),
         }
     }
@@ -288,8 +254,6 @@ impl HitBoundsSharded {
     pub(super) fn clear(&mut self) {
         for s in &mut self.shards {
             s.map.clear();
-            s.out_hit_cells.clear();
-            s.out_ray_targets.clear();
         }
     }
 

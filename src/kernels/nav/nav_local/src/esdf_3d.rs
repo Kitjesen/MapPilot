@@ -14,7 +14,6 @@
 //! - Zero heap allocations after construction; pure safe Rust (`std`-only).
 
 use lingtu_nav_geom::scan_grid::ScanGridView;
-use crate::worker_pool;
 
 const INF_SQ_U16: u16 = u16::MAX;
 const REBUILD_SHIFT_XY_M: f64 = 0.30;
@@ -44,17 +43,16 @@ pub struct EsdfFlatPlane<'a> {
     max_dist_m: f32,
 }
 
-impl<'a> EsdfFlatPlane<'a> {
-    /// True iff `(rx, ry)` stays at least `margin_m` strictly inside the solved ESDF XY window,
-    /// guaranteeing no obstacle outside the window can lie within `margin_m`.
-    #[inline(always)]
-    pub fn inside_safe_xy(&self, rx: f32, ry: f32, margin_m: f32) -> bool {
-        let fx = self.orig_x + rx * self.inv_res;
-        let fy = self.orig_y + ry * self.inv_res;
-        let pad = margin_m * self.inv_res;
-        fx >= pad && fy >= pad && fx <= self.max_x_f32 - pad && fy <= self.max_y_f32 - pad
-    }
+#[inline(always)]
+fn bilinear_plane(plane: &[f32], nx: usize, x0: usize, y0: usize, tx: f32, ty: f32) -> f32 {
+    let r00 = y0 * nx + x0;
+    let s = &plane[r00..r00 + nx + 2];
+    let a0 = s[0] + tx * (s[1] - s[0]);
+    let a1 = s[nx] + tx * (s[nx + 1] - s[nx]);
+    a0 + ty * (a1 - a0)
+}
 
+impl<'a> EsdfFlatPlane<'a> {
     #[inline(always)]
     pub fn distance_local(&self, rx: f32, ry: f32) -> f32 {
         let fx = self.orig_x + rx * self.inv_res;
@@ -62,18 +60,10 @@ impl<'a> EsdfFlatPlane<'a> {
         if fx < -1.0 || fy < -1.0 || fx > self.max_x_f32 + 1.0 || fy > self.max_y_f32 + 1.0 {
             return self.max_dist_m;
         }
-        let cx = fx.clamp(0.0, self.max_x_f32);
-        let cy = fy.clamp(0.0, self.max_y_f32);
+        let (cx, cy) = (fx.clamp(0.0, self.max_x_f32), fy.clamp(0.0, self.max_y_f32));
         let x0 = (cx as usize).min(self.max_x_idx);
         let y0 = (cy as usize).min(self.max_y_idx);
-        let tx = cx - x0 as f32;
-        let ty = cy - y0 as f32;
-        let nx = self.nx;
-        let r00 = y0 * nx + x0;
-        let s = &self.plane[r00..r00 + nx + 2];
-        let a0 = s[0] + tx * (s[1] - s[0]);
-        let a1 = s[nx] + tx * (s[nx + 1] - s[nx]);
-        (a0 + ty * (a1 - a0)).max(0.0)
+        bilinear_plane(self.plane, self.nx, x0, y0, cx - x0 as f32, cy - y0 as f32).max(0.0)
     }
 
     #[inline(always)]
@@ -82,74 +72,51 @@ impl<'a> EsdfFlatPlane<'a> {
             .min(self.distance_local(rx - ox, ry - oy))
     }
 
-    /// 4-wide SoA bilinear ESDF lookup for SIMD-vectorized batch MPPI rollouts.
-    /// Mathematically identical to calling `distance_local` 4 times.
+    /// 4-point batch bilinear ESDF lookup for flat-floor rollout guards.
     #[inline(always)]
     pub fn distance_local_4(&self, rx: [f32; 4], ry: [f32; 4]) -> [f32; 4] {
-        let mut fx = [0.0_f32; 4];
-        let mut fy = [0.0_f32; 4];
-        for i in 0..4 {
-            fx[i] = self.orig_x + rx[i] * self.inv_res;
-            fy[i] = self.orig_y + ry[i] * self.inv_res;
-        }
-        let max_x_oob = self.max_x_f32 + 1.0;
-        let max_y_oob = self.max_y_f32 + 1.0;
-        let in0 = fx[0] >= -1.0 && fy[0] >= -1.0 && fx[0] <= max_x_oob && fy[0] <= max_y_oob;
-        let in1 = fx[1] >= -1.0 && fy[1] >= -1.0 && fx[1] <= max_x_oob && fy[1] <= max_y_oob;
-        let in2 = fx[2] >= -1.0 && fy[2] >= -1.0 && fx[2] <= max_x_oob && fy[2] <= max_y_oob;
-        let in3 = fx[3] >= -1.0 && fy[3] >= -1.0 && fx[3] <= max_x_oob && fy[3] <= max_y_oob;
-        if in0 & in1 & in2 & in3 {
-            let nx = self.nx;
-            let plane = self.plane;
-            let mut tx = [0.0_f32; 4];
-            let mut ty = [0.0_f32; 4];
-            let mut s00 = [0.0_f32; 4];
-            let mut s10 = [0.0_f32; 4];
-            let mut s01 = [0.0_f32; 4];
-            let mut s11 = [0.0_f32; 4];
-            for i in 0..4 {
-                let cx = fx[i].clamp(0.0, self.max_x_f32);
-                let cy = fy[i].clamp(0.0, self.max_y_f32);
-                let x0 = (cx as usize).min(self.max_x_idx);
-                let y0 = (cy as usize).min(self.max_y_idx);
-                tx[i] = cx - x0 as f32;
-                ty[i] = cy - y0 as f32;
-                let r00 = y0 * nx + x0;
-                let s = &plane[r00..r00 + nx + 2];
-                s00[i] = s[0];
-                s10[i] = s[1];
-                s01[i] = s[nx];
-                s11[i] = s[nx + 1];
-            }
-            let mut out = [0.0_f32; 4];
-            for i in 0..4 {
-                let a0 = s00[i] + tx[i] * (s10[i] - s00[i]);
-                let a1 = s01[i] + tx[i] * (s11[i] - s01[i]);
-                out[i] = (a0 + ty[i] * (a1 - a0)).max(0.0);
-            }
-            return out;
-        }
-        let mut out = [self.max_dist_m; 4];
-        let in_b = [in0, in1, in2, in3];
-        for i in 0..4 {
-            if in_b[i] {
-                out[i] = self.distance_local(rx[i], ry[i]);
-            }
-        }
-        out
+        std::array::from_fn(|i| self.distance_local(rx[i], ry[i]))
     }
 }
 
-#[inline]
-fn bitmap_has_any_bit(bytes: &[u8]) -> bool {
-    let chunks = bytes.chunks_exact(8);
-    let rem = chunks.remainder();
-    for c in chunks {
-        if u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) != 0 {
-            return true;
-        }
+#[allow(clippy::too_many_arguments)]
+fn build_axis_spans(
+    out: &mut Vec<[u16; 2]>,
+    g0: usize,
+    g1: usize,
+    aabb_min: f64,
+    win_min: f64,
+    scan_res: f64,
+    esdf_res: f64,
+    n: usize,
+) {
+    out.clear();
+    out.reserve(g1 - g0);
+    let inv_esdf = 1.0 / esdf_res;
+    let n_i = n as isize;
+    let n_f = n as f64;
+    // When scan voxels are coarser than ESDF cells, stamp every overlapped ESDF cell
+    // so 1-voxel-thick walls never perforate into dashed holes.
+    let coarse_scan = scan_res > esdf_res + 1e-9;
+    const EDGE_EPS: f64 = 1e-9;
+    for g in g0..g1 {
+        let span = if coarse_scan {
+            let c0 = aabb_min + (g as f64) * scan_res;
+            let lo = (((c0 - win_min) * inv_esdf + EDGE_EPS).floor() as isize).clamp(0, n_i);
+            let hi =
+                (((c0 + scan_res - win_min) * inv_esdf - EDGE_EPS).ceil() as isize).clamp(0, n_i);
+            if lo < hi { [lo as u16, hi as u16] } else { [0, 0] }
+        } else {
+            let d = (aabb_min + (g as f64 + 0.5) * scan_res - win_min) * inv_esdf;
+            if d >= 0.0 && d < n_f {
+                let i = d as u16;
+                [i, i + 1]
+            } else {
+                [0, 0]
+            }
+        };
+        out.push(span);
     }
-    rem.iter().any(|&b| b != 0)
 }
 
 #[inline(always)]
@@ -217,13 +184,6 @@ pub struct LocalEsdf3d {
     origin_center: [f64; 3],
     /// Robot center (planning frame) at which the window was built.
     window_center: [f64; 3],
-    /// Rigid transform from planning frame to `ScanGrid` frame.
-    gfp_trans: [f64; 3],
-    gfp_cos: f64,
-    gfp_sin: f64,
-    gfp_identity: bool,
-    last_gfp_translation: [f64; 3],
-    last_gfp_yaw: f64,
     /// Cached distance field `[iz * ny * nx + iy * nx + ix]` in meters (center to obstacle surface).
     dist: Vec<f32>,
     /// Per-column Z-layer occupancy mask (`bit iz` set iff layer `iz` is occupied).
@@ -241,24 +201,16 @@ pub struct LocalEsdf3d {
     z_refine_masks: Vec<u64>,
     gx_to_ix: Vec<[u16; 2]>,
     gy_to_iy: Vec<[u16; 2]>,
-    xy_cache_key: [u64; 7],
-    xy_cache_valid: bool,
-    cached_gx0: usize,
-    cached_gx1: usize,
-    cached_gy0: usize,
-    cached_gy1: usize,
     solved_mask: u64,
     solved_z_lo: usize,
     solved_z_hi: usize,
     same_as_next_z_mask: u64,
-    used_inflated_fallback: bool,
     valid: bool,
     last_check_obstacle: bool,
     last_collision_valid: bool,
     last_has_hit_bounds: bool,
     last_generation: u64,
     last_geofence_rev: u64,
-    rebuild_count: u64,
     revision: u64,
 }
 
@@ -308,12 +260,6 @@ impl LocalEsdf3d {
             origin_grid: [0.0; 3],
             origin_center: [0.0; 3],
             window_center: [0.0; 3],
-            gfp_trans: [0.0; 3],
-            gfp_cos: 1.0,
-            gfp_sin: 0.0,
-            gfp_identity: true,
-            last_gfp_translation: [0.0; 3],
-            last_gfp_yaw: 0.0,
             dist: vec![max_dist_m; total],
             col_occ: vec![0u64; plane],
             plane_sq: vec![INF_SQ_U16; plane],
@@ -327,24 +273,16 @@ impl LocalEsdf3d {
             z_refine_masks: Vec::with_capacity(128),
             gx_to_ix: Vec::with_capacity(256),
             gy_to_iy: Vec::with_capacity(256),
-            xy_cache_key: [0; 7],
-            xy_cache_valid: false,
-            cached_gx0: 0,
-            cached_gx1: 0,
-            cached_gy0: 0,
-            cached_gy1: 0,
             solved_mask: 0,
             solved_z_lo: 0,
             solved_z_hi: nz - 1,
             same_as_next_z_mask: 0,
-            used_inflated_fallback: false,
             valid: false,
             last_check_obstacle: true,
             last_collision_valid: false,
             last_has_hit_bounds: false,
             last_generation: u64::MAX,
             last_geofence_rev: u64::MAX,
-            rebuild_count: 0,
             revision: 0,
         }
     }
@@ -359,30 +297,22 @@ impl LocalEsdf3d {
         self.last_geofence_rev = u64::MAX;
     }
 
-    #[inline]
-    pub fn contains_z(&self, z_planning: f64) -> bool {
-        if !self.valid || !z_planning.is_finite() {
-            return false;
-        }
-        let gz = if self.gfp_identity {
-            z_planning
-        } else {
-            self.gfp_trans[2] + z_planning
-        };
-        self.gz_in_solved_band(gz)
+    #[inline(always)]
+    fn snap_origin_z(&self, z0: f64) -> f64 {
+        let z_res_f64 = self.z_res as f64;
+        let z_shift = if self.z_res < self.res { 0.5 * z_res_f64 } else { 0.0 };
+        (z0 / z_res_f64).floor() * z_res_f64 - z_shift
     }
 
-    /// True iff `p` (planning frame) lies at least `margin_m` strictly inside the solved ESDF XY window.
     #[inline(always)]
-    pub fn inside_safe_xy(&self, p: [f64; 3], margin_m: f64) -> bool {
-        if !self.valid {
-            return false;
+    fn stamp_col_occ_rect(&mut self, ix0: usize, ix1: usize, iy0: usize, iy1: usize, mask: u64) {
+        let nx = self.nx;
+        for iy in iy0..iy1 {
+            let row = iy * nx;
+            for ix in ix0..ix1 {
+                self.col_occ[row + ix] |= mask;
+            }
         }
-        let gp = self.to_grid_point(p);
-        let fx = ((gp[0] - self.origin_center[0]) as f32) * self.inv_res;
-        let fy = ((gp[1] - self.origin_center[1]) as f32) * self.inv_res;
-        let pad = (margin_m as f32) * self.inv_res;
-        fx >= pad && fy >= pad && fx <= self.max_x_f32 - pad && fy <= self.max_y_f32 - pad
     }
 
     #[inline(always)]
@@ -414,12 +344,6 @@ impl LocalEsdf3d {
     }
 
     #[inline]
-    pub fn rebuild_count(&self) -> u64 {
-        self.rebuild_count
-    }
-
-    /// Rebuild the full 3D ESDF window only when map generation, geofence revision,
-    /// obstacle-checking state, or robot center moved beyond the sliding-window hysteresis.
     pub fn update_if_needed(
         &mut self,
         view: &ScanGridView<'_>,
@@ -428,12 +352,7 @@ impl LocalEsdf3d {
         geofence_rev: u64,
     ) -> bool {
         self.update_if_needed_for_z_range(
-            view,
-            center_planning,
-            f64::NEG_INFINITY,
-            f64::INFINITY,
-            map_generation,
-            geofence_rev,
+            view, center_planning, f64::NEG_INFINITY, f64::INFINITY, map_generation, geofence_rev,
         )
     }
 
@@ -450,14 +369,6 @@ impl LocalEsdf3d {
         map_generation: u64,
         geofence_rev: u64,
     ) -> bool {
-        let (gfp_t, gfp_c, gfp_s) = view.grid.grid_from_planning_transform();
-        let gfp_yaw = view.grid.grid_from_planning_yaw();
-        let same_gfp = (gfp_t[0] - self.last_gfp_translation[0]).abs() <= 1e-12
-            && (gfp_t[1] - self.last_gfp_translation[1]).abs() <= 1e-12
-            && (gfp_t[2] - self.last_gfp_translation[2]).abs() <= 1e-12
-            && (gfp_yaw - self.last_gfp_yaw).abs() <= 1e-12
-            && (gfp_c - self.gfp_cos).abs() <= 1e-12
-            && (gfp_s - self.gfp_sin).abs() <= 1e-12;
         let dx = center_planning[0] - self.window_center[0];
         let dy = center_planning[1] - self.window_center[1];
         let z_res_f64 = self.z_res as f64;
@@ -465,20 +376,16 @@ impl LocalEsdf3d {
         let z_in_window = if !self.valid {
             false
         } else if !z_min_planning.is_finite() || !z_max_planning.is_finite() {
-            self.contains_z(center_planning[2])
+            center_planning[2].is_finite() && self.gz_in_solved_band(center_planning[2])
         } else {
-            let off_z = if self.gfp_identity { 0.0 } else { self.gfp_trans[2] };
-            let z_lo_g = off_z + z_min_planning.min(z_max_planning);
-            let z_hi_g = off_z + z_min_planning.max(z_max_planning);
-            let cg_z = off_z + center_planning[2];
-            let (min_origin_z, max_origin_z) = Self::z_origin_bounds(cg_z, span_z);
+            let z_lo_g = z_min_planning.min(z_max_planning);
+            let z_hi_g = z_min_planning.max(z_max_planning);
+            let (min_origin_z, max_origin_z) = Self::z_origin_bounds(center_planning[2], span_z);
             if z_hi_g - z_lo_g > span_z - 0.10 {
                 // Path Z span exceeds window height (multi-meter stairs): match `rebuild_z_band`
                 // centering so stationary ticks keep cache hits instead of thrashing every tick.
                 let desired = (0.5 * (z_lo_g + z_hi_g) - 0.5 * span_z).clamp(min_origin_z, max_origin_z);
-                let z_shift = if self.z_res < self.res { 0.5 * z_res_f64 } else { 0.0 };
-                let snapped = (desired / z_res_f64).floor() * z_res_f64 - z_shift;
-                (snapped - self.origin_grid[2]).abs() < 1.5 * z_res_f64
+                (self.snap_origin_z(desired) - self.origin_grid[2]).abs() < 1.5 * z_res_f64
             } else {
                 let out_lo = z_lo_g < self.origin_grid[2] + 0.05
                     && self.origin_grid[2] > min_origin_z + z_res_f64;
@@ -494,7 +401,6 @@ impl LocalEsdf3d {
             && self.last_check_obstacle == view.grid.check_obstacle()
             && self.last_collision_valid == view.grid.collision_valid()
             && self.last_has_hit_bounds == view.hit_bounds().is_some()
-            && same_gfp
             && dx * dx + dy * dy < REBUILD_SHIFT_XY_M * REBUILD_SHIFT_XY_M
             && (center_planning[2] - self.window_center[2]).abs() < REBUILD_SHIFT_Z_M;
 
@@ -521,7 +427,7 @@ impl LocalEsdf3d {
         true
     }
 
-    /// Unconditionally rebuild all Z layers of the 3D ESDF from `view` centered at `center_planning`.
+    #[inline]
     pub fn rebuild(
         &mut self,
         view: &ScanGridView<'_>,
@@ -530,17 +436,12 @@ impl LocalEsdf3d {
         geofence_rev: u64,
     ) {
         self.rebuild_z_band(
-            view,
-            center_planning,
-            f64::NEG_INFINITY,
-            f64::INFINITY,
-            map_generation,
-            geofence_rev,
+            view, center_planning, f64::NEG_INFINITY, f64::INFINITY, map_generation, geofence_rev,
         );
     }
 
     /// Unconditionally rebuild only the vertical Z-band covering `[z_min_planning, z_max_planning]`.
-    pub fn rebuild_z_band(
+    fn rebuild_z_band(
         &mut self,
         view: &ScanGridView<'_>,
         center_planning: [f64; 3],
@@ -559,42 +460,26 @@ impl LocalEsdf3d {
         let cyl_r = grid.cylinder_radius().max(0.10) as f32;
         self.out_of_band_dist_m = (cyl_r + 0.5 * self.res).min(self.max_dist_m);
 
-        let (gfp_t, gfp_c, gfp_s) = grid.grid_from_planning_transform();
-        let gfp_yaw = grid.grid_from_planning_yaw();
-        self.last_gfp_translation = gfp_t;
-        self.last_gfp_yaw = gfp_yaw;
-        self.gfp_trans = gfp_t;
-        self.gfp_cos = gfp_c;
-        self.gfp_sin = gfp_s;
-        self.gfp_identity = gfp_t == [0.0, 0.0, 0.0]
-            && (gfp_c - 1.0).abs() <= 1e-12
-            && gfp_s.abs() <= 1e-12;
-
-        let center_grid = self.to_grid_point(center_planning);
         let res_f64 = self.res as f64;
         let z_res_f64 = self.z_res as f64;
         let span_z = (self.nz as f64) * z_res_f64;
-        let mut z0 = center_grid[2] + self.z_min_offset_m as f64;
+        let mut z0 = center_planning[2] + self.z_min_offset_m as f64;
         let (gz_lo, gz_hi) = if z_min_planning.is_finite() && z_max_planning.is_finite() {
-            let off_z = if self.gfp_identity { 0.0 } else { self.gfp_trans[2] };
-            (off_z + z_min_planning.min(z_max_planning), off_z + z_min_planning.max(z_max_planning))
+            (z_min_planning.min(z_max_planning), z_min_planning.max(z_max_planning))
         } else {
             // Full-window callers still need the robot height inside the solved band.
-            (center_grid[2], center_grid[2])
+            (center_planning[2], center_planning[2])
         };
         if gz_lo < z0 + 0.10 || gz_hi > z0 + span_z - 0.10 {
             let desired_z0 = 0.5 * (gz_lo + gz_hi) - 0.5 * span_z;
-            let (lo_bound, hi_bound) = Self::z_origin_bounds(center_grid[2], span_z);
+            let (lo_bound, hi_bound) = Self::z_origin_bounds(center_planning[2], span_z);
             z0 = desired_z0.clamp(lo_bound, hi_bound);
         }
-        // Snap window origin onto multiples of `res`/`z_res` so stationary walls do not shimmer
-        // across ESDF cell boundaries; when subdivided (`z_res = 0.5 * res`), shift `origin_grid[2]`
-        // by `-0.5 * z_res` so slice centers form a strict nested superset of the unsubdivided grid.
-        let z_shift = if self.z_res < self.res { 0.5 * z_res_f64 } else { 0.0 };
+        // Snap window origin onto multiples of `res`/`z_res` so stationary walls do not shimmer.
         self.origin_grid = [
-            ((center_grid[0] - 0.5 * (self.nx as f64) * res_f64) / res_f64).floor() * res_f64,
-            ((center_grid[1] - 0.5 * (self.ny as f64) * res_f64) / res_f64).floor() * res_f64,
-            (z0 / z_res_f64).floor() * z_res_f64 - z_shift,
+            ((center_planning[0] - 0.5 * (self.nx as f64) * res_f64) / res_f64).floor() * res_f64,
+            ((center_planning[1] - 0.5 * (self.ny as f64) * res_f64) / res_f64).floor() * res_f64,
+            self.snap_origin_z(z0),
         ];
         let half_res = 0.5 * res_f64;
         self.origin_center = [
@@ -606,13 +491,11 @@ impl LocalEsdf3d {
         self.col_occ.fill(0);
         self.solved_mask = 0;
         self.same_as_next_z_mask = 0;
-        self.used_inflated_fallback = false;
 
         let (req_lo, req_hi) = self.z_band_for_planning_range(z_min_planning, z_max_planning);
         let active_mask = z_range_mask(req_lo, req_hi);
         self.stamp_and_solve_band(view, active_mask, req_lo, req_hi, true);
         self.valid = true;
-        self.rebuild_count += 1;
     }
 
     // Keep equal room on each side of the body when the entire window is shorter than 60 cm.
@@ -630,18 +513,8 @@ impl LocalEsdf3d {
         if !z_min_planning.is_finite() || !z_max_planning.is_finite() {
             return (0, self.nz - 1);
         }
-        let z_lo_p = z_min_planning.min(z_max_planning);
-        let z_hi_p = z_min_planning.max(z_max_planning);
-        let gz_lo = if self.gfp_identity {
-            z_lo_p
-        } else {
-            self.gfp_trans[2] + z_lo_p
-        };
-        let gz_hi = if self.gfp_identity {
-            z_hi_p
-        } else {
-            self.gfp_trans[2] + z_hi_p
-        };
+        let gz_lo = z_min_planning.min(z_max_planning);
+        let gz_hi = z_min_planning.max(z_max_planning);
         let fz_lo = ((gz_lo - self.origin_center[2]) as f32) * self.inv_z_res;
         let fz_hi = ((gz_hi - self.origin_center[2]) as f32) * self.inv_z_res;
         let lo = (fz_lo.floor() as isize).clamp(0, (self.nz - 1) as isize) as usize;
@@ -665,104 +538,63 @@ impl LocalEsdf3d {
         let no_go = grid.no_go_boxes();
         let check_obs = grid.valid() && grid.check_obstacle() && grid.collision_valid();
         let plane = self.nx * self.ny;
-        if !check_obs && no_go.is_empty() {
-            for iz in new_lo..=new_hi {
-                if (active_mask & (1u64 << iz)) != 0 {
-                    let base = iz * plane;
-                    self.dist[base..base + plane].fill(self.max_dist_m);
-                }
-            }
-            self.solved_mask |= active_mask;
-            self.solved_z_lo = new_lo;
-            self.solved_z_hi = new_hi;
-            self.same_as_next_z_mask = self.solved_mask & (self.solved_mask >> 1);
-            return;
-        }
-
-        let (sx_i, sy_i, sz_i) = grid.dimensions();
         let scan_res = grid.resolution();
         let mut any_band_occupied = false;
 
-        let (clearance_below, clearance_above) = Self::layer_clearances(view);
-        if check_obs && sx_i > 0 && sy_i > 0 && sz_i > 0 && scan_res.is_finite() && scan_res > 0.0 {
-            let sx = sx_i as usize;
-            let sy = sy_i as usize;
-            let sz = sz_i as usize;
-            let aabb_min = grid.aabb_min();
-            let half_scan = 0.5 * scan_res;
-            let cell_count = grid.cell_count();
-            let has_layers = view.has_surface_layers();
-            let source_bits = if has_layers {
-                view.obstacle_bits
-            } else {
-                view.bits.measured
-            };
-            let has_source = !source_bits.is_empty() && source_bits.len() * 8 >= cell_count;
-            let source_z_cols = if has_layers && sz <= 128 && view.obstacle_z_cols.len() >= sx * sy
+        if check_obs || !no_go.is_empty() {
+            let (clearance_below, clearance_above) = Self::layer_clearances(view);
+            let (sx_i, sy_i, sz_i) = grid.dimensions();
+            if check_obs
+                && sx_i > 0
+                && sy_i > 0
+                && sz_i > 0
+                && scan_res.is_finite()
+                && scan_res > 0.0
             {
-                Some(view.obstacle_z_cols)
-            } else {
-                None
-            };
+                let sx = sx_i as usize;
+                let sy = sy_i as usize;
+                let sz = sz_i as usize;
+                let aabb_min = grid.aabb_min();
+                let half_scan = 0.5 * scan_res;
+                let cell_count = grid.cell_count();
+                let has_layers = view.has_surface_layers();
+                let source_bits = if has_layers {
+                    view.obstacle_bits
+                } else {
+                    view.bits.measured
+                };
+                let has_source = !source_bits.is_empty() && source_bits.len() * 8 >= cell_count;
+                let source_z_cols =
+                    if has_layers && sz <= 128 && view.obstacle_z_cols.len() >= sx * sy {
+                        Some(view.obstacle_z_cols)
+                    } else {
+                        None
+                    };
 
-            let mut measured_hits = 0usize;
-            if (has_source || source_z_cols.is_some()) && !self.used_inflated_fallback {
-                measured_hits = self.stamp_measured_voxels(
-                    source_bits,
-                    source_z_cols,
-                    view.hit_bounds(),
-                    sx,
-                    sy,
-                    sz,
-                    aabb_min,
-                    scan_res,
-                    if has_layers { 0.0 } else { half_scan },
-                    half_scan,
-                    clearance_below,
-                    clearance_above,
-                    active_mask,
-                );
-                if measured_hits > 0 {
+                if (has_source || source_z_cols.is_some())
+                    && self.stamp_measured_voxels(
+                        source_bits,
+                        source_z_cols,
+                        view.hit_bounds(),
+                        sx,
+                        sy,
+                        sz,
+                        aabb_min,
+                        scan_res,
+                        if has_layers { 0.0 } else { half_scan },
+                        half_scan,
+                        clearance_below,
+                        clearance_above,
+                        active_mask,
+                    ) > 0
+                {
                     any_band_occupied = true;
                 }
             }
 
-            // Fallback ONLY for synthetic grids whose `measured` bitmap is absent or globally
-            // empty; never trigger inflated fallback on real maps merely because no raw obstacle
-            // falls inside the local ESDF window while a far wall's inflated halo touches the edge.
-            // Skip fallback when 3D surface layers are active: empty `obstacle_bits` means no obstacles.
-            let allow_inflated = !has_layers
-                && (self.used_inflated_fallback
-                    || (measured_hits == 0
-                        && (fresh_window || self.col_occ.iter().all(|&c| c == 0))
-                        && (!has_source || !bitmap_has_any_bit(source_bits))));
-            if allow_inflated
-                && !view.bits.inflated.is_empty()
-                && view.bits.inflated.len() * 8 >= cell_count
+            if !no_go.is_empty()
+                && self.stamp_no_go_boxes(no_go, clearance_below, clearance_above, active_mask)
             {
-                let inf_hits = self.stamp_inflated_fallback(
-                    view.bits.inflated,
-                    sx,
-                    sy,
-                    sz,
-                    aabb_min,
-                    scan_res,
-                    active_mask,
-                );
-                if inf_hits > 0 {
-                    self.used_inflated_fallback = true;
-                    any_band_occupied = true;
-                }
-            }
-        }
-
-        if !no_go.is_empty() {
-            let pad_xy = if self.used_inflated_fallback {
-                grid.cylinder_radius().max(0.0)
-            } else {
-                0.0
-            };
-            if self.stamp_no_go_boxes(no_go, clearance_below, clearance_above, pad_xy, active_mask) {
                 any_band_occupied = true;
             }
         }
@@ -774,26 +606,25 @@ impl LocalEsdf3d {
                     self.dist[base..base + plane].fill(self.max_dist_m);
                 }
             }
-            self.solved_mask |= active_mask;
-            self.solved_z_lo = new_lo;
-            self.solved_z_hi = new_hi;
-            let mut changed_adj_mask = 0u64;
-            if !fresh_window {
-                for &c in &self.col_occ {
-                    changed_adj_mask |= c ^ (c >> 1);
-                }
-            }
-            self.same_as_next_z_mask =
-                (self.solved_mask & (self.solved_mask >> 1)) & !changed_adj_mask;
+            let changed_adj = if fresh_window {
+                0
+            } else {
+                self.col_occ.iter().fold(0u64, |m, &c| m | (c ^ (c >> 1)))
+            };
+            self.finish_solved_band(active_mask, new_lo, new_hi, changed_adj);
             return;
         }
 
-        let surface_offset_m = if self.used_inflated_fallback {
-            -(grid.cylinder_radius().max(0.0) as f32)
-        } else {
-            (0.5 * scan_res.clamp(0.0, self.res as f64)) as f32
-        };
+        let surface_offset_m = (0.5 * scan_res.clamp(0.0, self.res as f64)) as f32;
         self.solve_layers(active_mask, new_lo, new_hi, surface_offset_m);
+    }
+
+    #[inline(always)]
+    fn finish_solved_band(&mut self, active_mask: u64, new_lo: usize, new_hi: usize, changed_adj: u64) {
+        self.solved_mask |= active_mask;
+        self.solved_z_lo = new_lo;
+        self.solved_z_hi = new_hi;
+        self.same_as_next_z_mask = (self.solved_mask & (self.solved_mask >> 1)) & !changed_adj;
     }
 
     fn layer_clearances(view: &ScanGridView<'_>) -> (f64, f64) {
@@ -826,16 +657,9 @@ impl LocalEsdf3d {
     #[allow(clippy::too_many_arguments)]
     fn refine_voxel_z_mask(
         hb: &lingtu_nav_geom::body::NavTerrain,
-        gx: usize,
-        gy: usize,
-        gz: usize,
-        aabb_min: [f64; 3],
-        scan_res: f64,
-        origin_z: f64,
-        esdf_z_res: f64,
-        clearance_below: f64,
-        clearance_above: f64,
-        coarse_mask: u64,
+        gx: usize, gy: usize, gz: usize,
+        aabb_min: [f64; 3], scan_res: f64, origin_z: f64, esdf_z_res: f64,
+        clearance_below: f64, clearance_above: f64, coarse_mask: u64,
     ) -> u64 {
         use lingtu_nav_geom::body::{LtNavAabb, LtNavVec3};
         let half = 0.5 * scan_res;
@@ -850,8 +674,7 @@ impl LocalEsdf3d {
         let Some((z_lo, z_hi)) = hb.voxel_hit_z_bounds(&cell) else {
             return coarse_mask;
         };
-        let mut refined = 0u64;
-        let mut m = coarse_mask;
+        let (mut refined, mut m) = (0u64, coarse_mask);
         while m != 0 {
             let iz = m.trailing_zeros() as usize;
             m &= m - 1;
@@ -886,96 +709,40 @@ impl LocalEsdf3d {
         let res_f64 = self.res as f64;
         let win_min_x = self.origin_grid[0];
         let win_min_y = self.origin_grid[1];
-        let xy_key = [
-            win_min_x.to_bits(),
-            win_min_y.to_bits(),
-            aabb_min[0].to_bits(),
-            aabb_min[1].to_bits(),
-            scan_res.to_bits(),
-            sx as u64,
-            sy as u64,
-        ];
-        if !self.xy_cache_valid || self.xy_cache_key != xy_key {
-            let win_max_x = win_min_x + (self.nx as f64) * res_f64;
-            let win_max_y = win_min_y + (self.ny as f64) * res_f64;
-            let inv_scan = 1.0 / scan_res;
-            let gx0_i = (((win_min_x - aabb_min[0]) * inv_scan).floor() as isize).clamp(0, sx as isize);
-            let gx1_i = (((win_max_x - aabb_min[0]) * inv_scan).ceil() as isize).clamp(0, sx as isize);
-            let gy0_i = (((win_min_y - aabb_min[1]) * inv_scan).floor() as isize).clamp(0, sy as isize);
-            let gy1_i = (((win_max_y - aabb_min[1]) * inv_scan).ceil() as isize).clamp(0, sy as isize);
-            self.cached_gx0 = gx0_i as usize;
-            self.cached_gx1 = gx1_i as usize;
-            self.cached_gy0 = gy0_i as usize;
-            self.cached_gy1 = gy1_i as usize;
-            self.gx_to_ix.clear();
-            self.gy_to_iy.clear();
-            if self.cached_gx0 < self.cached_gx1 && self.cached_gy0 < self.cached_gy1 {
-                let inv_esdf = 1.0 / res_f64;
-                let nx_i = self.nx as isize;
-                let ny_i = self.ny as isize;
-                let nx_f = self.nx as f64;
-                let ny_f = self.ny as f64;
-                let gx0 = self.cached_gx0;
-                let gx1 = self.cached_gx1;
-                let gy0 = self.cached_gy0;
-                let gy1 = self.cached_gy1;
-                // When scan voxels are coarser than ESDF cells, stamp every overlapped ESDF cell
-                // so 1-voxel-thick walls never perforate into dashed holes.
-                let coarse_scan = scan_res > res_f64 + 1e-9;
-                const EDGE_EPS: f64 = 1e-9;
-                self.gx_to_ix.reserve(gx1 - gx0);
-                for gx in gx0..gx1 {
-                    let span = if coarse_scan {
-                        let x0 = aabb_min[0] + (gx as f64) * scan_res;
-                        let lo = (((x0 - win_min_x) * inv_esdf + EDGE_EPS).floor() as isize)
-                            .clamp(0, nx_i);
-                        let hi = (((x0 + scan_res - win_min_x) * inv_esdf - EDGE_EPS).ceil()
-                            as isize)
-                            .clamp(0, nx_i);
-                        if lo < hi { [lo as u16, hi as u16] } else { [0, 0] }
-                    } else {
-                        let d = (aabb_min[0] + (gx as f64 + 0.5) * scan_res - win_min_x) * inv_esdf;
-                        if d >= 0.0 && d < nx_f {
-                            let ix = d as u16;
-                            [ix, ix + 1]
-                        } else {
-                            [0, 0]
-                        }
-                    };
-                    self.gx_to_ix.push(span);
-                }
-                self.gy_to_iy.reserve(gy1 - gy0);
-                for gy in gy0..gy1 {
-                    let span = if coarse_scan {
-                        let y0 = aabb_min[1] + (gy as f64) * scan_res;
-                        let lo = (((y0 - win_min_y) * inv_esdf + EDGE_EPS).floor() as isize)
-                            .clamp(0, ny_i);
-                        let hi = (((y0 + scan_res - win_min_y) * inv_esdf - EDGE_EPS).ceil()
-                            as isize)
-                            .clamp(0, ny_i);
-                        if lo < hi { [lo as u16, hi as u16] } else { [0, 0] }
-                    } else {
-                        let d = (aabb_min[1] + (gy as f64 + 0.5) * scan_res - win_min_y) * inv_esdf;
-                        if d >= 0.0 && d < ny_f {
-                            let iy = d as u16;
-                            [iy, iy + 1]
-                        } else {
-                            [0, 0]
-                        }
-                    };
-                    self.gy_to_iy.push(span);
-                }
-            }
-            self.xy_cache_key = xy_key;
-            self.xy_cache_valid = true;
-        }
-        let gx0 = self.cached_gx0;
-        let gx1 = self.cached_gx1;
-        let gy0 = self.cached_gy0;
-        let gy1 = self.cached_gy1;
+        let inv_scan = 1.0 / scan_res;
+        let gx0 = (((win_min_x - aabb_min[0]) * inv_scan).floor() as isize)
+            .clamp(0, sx as isize) as usize;
+        let gx1 = (((win_min_x + (self.nx as f64) * res_f64 - aabb_min[0]) * inv_scan).ceil()
+            as isize)
+            .clamp(0, sx as isize) as usize;
+        let gy0 = (((win_min_y - aabb_min[1]) * inv_scan).floor() as isize)
+            .clamp(0, sy as isize) as usize;
+        let gy1 = (((win_min_y + (self.ny as f64) * res_f64 - aabb_min[1]) * inv_scan).ceil()
+            as isize)
+            .clamp(0, sy as isize) as usize;
         if gx0 >= gx1 || gy0 >= gy1 {
             return 0;
         }
+        build_axis_spans(
+            &mut self.gx_to_ix,
+            gx0,
+            gx1,
+            aabb_min[0],
+            win_min_x,
+            scan_res,
+            res_f64,
+            self.nx,
+        );
+        build_axis_spans(
+            &mut self.gy_to_iy,
+            gy0,
+            gy1,
+            aabb_min[1],
+            win_min_y,
+            scan_res,
+            res_f64,
+            self.ny,
+        );
 
         // O(1) scan Z-slice bounds for `active_z_mask` (skips floor and inactive elevations).
         let z_res_f64 = self.z_res as f64;
@@ -985,7 +752,6 @@ impl LocalEsdf3d {
             self.origin_grid[2] + (iz_min as f64 + 0.5) * z_res_f64 - clearance_below - half_scan_below;
         let z_band_hi =
             self.origin_grid[2] + (iz_max as f64 + 0.5) * z_res_f64 + clearance_above + half_scan_above;
-        let inv_scan = 1.0 / scan_res;
         let gz_scan_lo = (((z_band_lo - aabb_min[2]) * inv_scan).floor() as isize).clamp(0, sz as isize) as usize;
         let gz_scan_hi = ((((z_band_hi - aabb_min[2]) * inv_scan).ceil() as isize) + 1).clamp(0, sz as isize) as usize;
         if gz_scan_lo >= gz_scan_hi {
@@ -1036,8 +802,17 @@ impl LocalEsdf3d {
             return 0;
         }
 
-        let nx = self.nx;
         let origin_z = self.origin_grid[2];
+        let refine_if_needed = |gx: usize, gy: usize, gz: usize, full_m: u64, ref_m: u64| match hit_bounds {
+            Some(hb) if ref_m != 0 => {
+                (full_m & !ref_m)
+                    | Self::refine_voxel_z_mask(
+                        hb, gx, gy, gz, aabb_min, scan_res, origin_z, z_res_f64,
+                        clearance_below, clearance_above, ref_m,
+                    )
+            }
+            _ => full_m,
+        };
         let mut hits = 0usize;
 
         // Production fast path: stamp directly from column-indexed `obstacle_z_cols` (`sz <= 128`).
@@ -1062,27 +837,10 @@ impl LocalEsdf3d {
                         let gz = bits.trailing_zeros() as usize;
                         bits &= bits - 1;
                         let gzi = gz - gz_scan_lo;
-                        let full_m = self.z_impact_masks[gzi];
-                        let ref_m = self.z_refine_masks[gzi];
-                        let m = match hit_bounds {
-                            Some(hb) if ref_m != 0 => {
-                                (full_m & !ref_m)
-                                    | Self::refine_voxel_z_mask(
-                                        hb, gx, gy, gz, aabb_min, scan_res, origin_z, z_res_f64,
-                                        clearance_below, clearance_above, ref_m,
-                                    )
-                            }
-                            _ => full_m,
-                        };
-                        occ |= m;
+                        occ |= refine_if_needed(gx, gy, gz, self.z_impact_masks[gzi], self.z_refine_masks[gzi]);
                     }
                     if occ != 0 {
-                        for iy in (iy0 as usize)..(iy1 as usize) {
-                            let row_esdf = iy * nx;
-                            for ix in (ix0 as usize)..(ix1 as usize) {
-                                self.col_occ[row_esdf + ix] |= occ;
-                            }
-                        }
+                        self.stamp_col_occ_rect(ix0 as usize, ix1 as usize, iy0 as usize, iy1 as usize, occ);
                         hits += 1;
                     }
                 }
@@ -1094,11 +852,10 @@ impl LocalEsdf3d {
         let plane_scan = sx * sy;
         for gz in gz_min..gz_max {
             let gzi = gz - gz_scan_lo;
-            let z_mask = self.z_impact_masks[gzi];
+            let (z_mask, z_ref) = (self.z_impact_masks[gzi], self.z_refine_masks[gzi]);
             if z_mask == 0 {
                 continue;
             }
-            let z_ref = self.z_refine_masks[gzi];
             let z_base = gz * plane_scan;
             for gy in gy0..gy1 {
                 let [iy0, iy1] = self.gy_to_iy[gy - gy0];
@@ -1117,23 +874,9 @@ impl LocalEsdf3d {
                     if (byte & (1u8 << (lin & 7))) != 0 {
                         let [ix0, ix1] = self.gx_to_ix[gx - gx0];
                         if ix0 < ix1 {
-                            let occ = match hit_bounds {
-                                Some(hb) if z_ref != 0 => {
-                                    (z_mask & !z_ref)
-                                        | Self::refine_voxel_z_mask(
-                                            hb, gx, gy, gz, aabb_min, scan_res, origin_z, z_res_f64,
-                                            clearance_below, clearance_above, z_ref,
-                                        )
-                                }
-                                _ => z_mask,
-                            };
+                            let occ = refine_if_needed(gx, gy, gz, z_mask, z_ref);
                             if occ != 0 {
-                                for iy in (iy0 as usize)..(iy1 as usize) {
-                                    let row_esdf = iy * nx;
-                                    for ix in (ix0 as usize)..(ix1 as usize) {
-                                        self.col_occ[row_esdf + ix] |= occ;
-                                    }
-                                }
+                                self.stamp_col_occ_rect(ix0 as usize, ix1 as usize, iy0 as usize, iy1 as usize, occ);
                                 hits += 1;
                             }
                         }
@@ -1145,88 +888,11 @@ impl LocalEsdf3d {
         hits
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn stamp_inflated_fallback(
-        &mut self,
-        inflated: &[u8],
-        sx: usize,
-        sy: usize,
-        sz: usize,
-        aabb_min: [f64; 3],
-        scan_res: f64,
-        active_z_mask: u64,
-    ) -> usize {
-        let res_f64 = self.res as f64;
-        let z_res_f64 = self.z_res as f64;
-        let inv_scan = 1.0 / scan_res;
-        let plane_scan = sx * sy;
-        let sx_f = sx as f64;
-        let sy_f = sy as f64;
-        let sz_f = sz as f64;
-
-        // Precompute ESDF -> scan X/Y indices once (zero floor() calls inside the inner loop).
-        let mut ix_to_gx = [u16::MAX; 128];
-        let mut iy_to_gy = [u16::MAX; 128];
-        let mut any_x = false;
-        for ix in 0..self.nx {
-            let d = (self.origin_grid[0] + (ix as f64 + 0.5) * res_f64 - aabb_min[0]) * inv_scan;
-            if d >= 0.0 && d < sx_f {
-                ix_to_gx[ix] = d as u16;
-                any_x = true;
-            }
-        }
-        let mut any_y = false;
-        for iy in 0..self.ny {
-            let d = (self.origin_grid[1] + (iy as f64 + 0.5) * res_f64 - aabb_min[1]) * inv_scan;
-            if d >= 0.0 && d < sy_f {
-                iy_to_gy[iy] = d as u16;
-                any_y = true;
-            }
-        }
-        if !any_x || !any_y {
-            return 0;
-        }
-
-        let mut hits = 0usize;
-        let mut m = active_z_mask;
-        while m != 0 {
-            let iz = m.trailing_zeros() as usize;
-            m &= m - 1;
-            let dz = (self.origin_grid[2] + (iz as f64 + 0.5) * z_res_f64 - aabb_min[2]) * inv_scan;
-            if !(dz >= 0.0 && dz < sz_f) {
-                continue;
-            }
-            let z_base = (dz as usize) * plane_scan;
-            let z_bit = 1u64 << iz;
-            for iy in 0..self.ny {
-                let gy = iy_to_gy[iy];
-                if gy == u16::MAX {
-                    continue;
-                }
-                let row_scan = z_base + (gy as usize) * sx;
-                let row_esdf = iy * self.nx;
-                for ix in 0..self.nx {
-                    let gx = ix_to_gx[ix];
-                    if gx == u16::MAX {
-                        continue;
-                    }
-                    let lin = row_scan + gx as usize;
-                    if (inflated[lin >> 3] & (1u8 << (lin & 7))) != 0 {
-                        self.col_occ[row_esdf + ix] |= z_bit;
-                        hits += 1;
-                    }
-                }
-            }
-        }
-        hits
-    }
-
     fn stamp_no_go_boxes(
         &mut self,
         boxes: &[lingtu_nav_geom::scan_grid::LtScanNoGoBox],
         clearance_below: f64,
         clearance_above: f64,
-        pad_xy: f64,
         active_z_mask: u64,
     ) -> bool {
         let res_f64 = self.res as f64;
@@ -1234,19 +900,14 @@ impl LocalEsdf3d {
         let inv = 1.0 / res_f64;
         let mut stamped = false;
         for b in boxes {
-            let ix0 = (((b.min[0] - pad_xy - self.origin_grid[0]) * inv).floor() as isize)
-                .clamp(0, self.nx as isize);
-            let ix1 = (((b.max[0] + pad_xy - self.origin_grid[0]) * inv).ceil() as isize)
-                .clamp(0, self.nx as isize);
-            let iy0 = (((b.min[1] - pad_xy - self.origin_grid[1]) * inv).floor() as isize)
-                .clamp(0, self.ny as isize);
-            let iy1 = (((b.max[1] + pad_xy - self.origin_grid[1]) * inv).ceil() as isize)
-                .clamp(0, self.ny as isize);
+            let ix0 = (((b.min[0] - self.origin_grid[0]) * inv).floor() as isize).clamp(0, self.nx as isize);
+            let ix1 = (((b.max[0] - self.origin_grid[0]) * inv).ceil() as isize).clamp(0, self.nx as isize);
+            let iy0 = (((b.min[1] - self.origin_grid[1]) * inv).floor() as isize).clamp(0, self.ny as isize);
+            let iy1 = (((b.max[1] - self.origin_grid[1]) * inv).ceil() as isize).clamp(0, self.ny as isize);
             if ix0 >= ix1 || iy0 >= iy1 {
                 continue;
             }
-            let mut z_mask = 0u64;
-            let mut m = active_z_mask;
+            let (mut z_mask, mut m) = (0u64, active_z_mask);
             while m != 0 {
                 let iz = m.trailing_zeros() as usize;
                 m &= m - 1;
@@ -1255,16 +916,10 @@ impl LocalEsdf3d {
                     z_mask |= 1u64 << iz;
                 }
             }
-            if z_mask == 0 {
-                continue;
+            if z_mask != 0 {
+                self.stamp_col_occ_rect(ix0 as usize, ix1 as usize, iy0 as usize, iy1 as usize, z_mask);
+                stamped = true;
             }
-            for iy in (iy0 as usize)..(iy1 as usize) {
-                let row = iy * self.nx;
-                for ix in (ix0 as usize)..(ix1 as usize) {
-                    self.col_occ[row + ix] |= z_mask;
-                }
-            }
-            stamped = true;
         }
         stamped
     }
@@ -1303,49 +958,10 @@ impl LocalEsdf3d {
 
         let mut any_occ_mask = 0u64;
         let mut changed_adj_mask = 0u64;
-        let mut layer_hash = [0u64; 64];
-        let hash_dedup = active_mask.count_ones() >= 3 || self.solved_mask != 0;
-        if hash_dedup {
-            for (idx, &c) in self.col_occ.iter().enumerate() {
-                if c != 0 {
-                    any_occ_mask |= c;
-                    changed_adj_mask |= c ^ (c >> 1);
-                    let h = (idx as u64)
-                        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                        .rotate_left(17)
-                        ^ 0x517C_C1B7_2722_0A95;
-                    let mut m = c;
-                    while m != 0 {
-                        let iz = m.trailing_zeros() as usize;
-                        m &= m - 1;
-                        layer_hash[iz] ^= h;
-                    }
-                }
-            }
-        } else {
-            for &c in &self.col_occ {
-                any_occ_mask |= c;
-                changed_adj_mask |= c ^ (c >> 1);
-            }
+        for &c in &self.col_occ {
+            any_occ_mask |= c;
+            changed_adj_mask |= c ^ (c >> 1);
         }
-
-        // Seed deduplication list with already-solved non-empty layers on incremental expansion.
-        let mut solved_layers = [0usize; 64];
-        let mut solved_count = 0usize;
-        let mut prev_m = self.solved_mask & !active_mask & any_occ_mask;
-        while prev_m != 0 {
-            let iz = prev_m.trailing_zeros() as usize;
-            prev_m &= prev_m - 1;
-            solved_layers[solved_count] = iz;
-            solved_count += 1;
-        }
-
-        // Partition active Z layers into empty, duplicate copies, and unique layers to solve.
-        let mut unique_mask = 0u64;
-        let mut unique_count = 0usize;
-        let mut empty_mask = 0u64;
-        let mut copies = [(0u8, 0u8); 64];
-        let mut copy_count = 0usize;
 
         let mut todo = active_mask;
         let mut available_mask = self.solved_mask;
@@ -1353,102 +969,62 @@ impl LocalEsdf3d {
             let iz = todo.trailing_zeros() as usize;
             todo &= todo - 1;
             let z_bit = 1u64 << iz;
+            let out_base = iz * plane;
 
             if iz > 0
                 && (available_mask & (1u64 << (iz - 1))) != 0
                 && (changed_adj_mask & (1u64 << (iz - 1))) == 0
             {
-                copies[copy_count] = (iz as u8, (iz - 1) as u8);
-                copy_count += 1;
+                let prev_base = (iz - 1) * plane;
+                self.dist.copy_within(prev_base..prev_base + plane, out_base);
                 available_mask |= z_bit;
                 continue;
             }
             if (any_occ_mask & z_bit) == 0 {
-                empty_mask |= z_bit;
+                self.dist[out_base..out_base + plane].fill(max_d);
                 available_mask |= z_bit;
                 continue;
             }
-            // Exact non-adjacent layer deduplication (e.g., identical walls above/below an overhang);
-            // filter via 1-pass per-layer hash and verify bit-for-bit only on hash hit.
-            let mut matched_prev = None;
-            let h_iz = layer_hash[iz];
-            for &prev_iz in &solved_layers[..solved_count] {
-                if hash_dedup && layer_hash[prev_iz] != h_iz {
-                    continue;
-                }
-                let mut identical = true;
-                for &c in &self.col_occ {
-                    if (((c >> iz) ^ (c >> prev_iz)) & 1) != 0 {
-                        identical = false;
-                        break;
-                    }
-                }
-                if identical {
-                    matched_prev = Some(prev_iz);
-                    break;
-                }
-            }
-            if let Some(prev_iz) = matched_prev {
-                copies[copy_count] = (iz as u8, prev_iz as u8);
-                copy_count += 1;
-                available_mask |= z_bit;
-                continue;
-            }
-            solved_layers[solved_count] = iz;
-            solved_count += 1;
-            unique_mask |= z_bit;
-            unique_count += 1;
-            available_mask |= z_bit;
-        }
 
-        let solve_one_layer = |iz: usize,
-                               col_occ: &[u64],
-                               inv_2d: &[f32; 129],
-                               sqrt_lut: &[f32],
-                               row_dist: &mut [u16],
-                               plane_sq: &mut [u16],
-                               edt_v: &mut [u16],
-                               edt_z: &mut [f32],
-                               dist_slice: &mut [f32]| {
-            let z_bit = 1u64 << iz;
             // Pass 1: exact 1D binary distance along X rows, stored transposed as u16 squared
             // distances in `plane_sq` (6 KB for 56x56 -> stays hot in L1 cache).
             for iy in 0..ny {
                 let row = iy * nx;
                 let mut d = inf_d;
                 for ix in 0..nx {
-                    if (col_occ[row + ix] & z_bit) != 0 {
+                    if (self.col_occ[row + ix] & z_bit) != 0 {
                         d = 0;
                     } else if d < inf_d {
                         d += 1;
                     }
-                    row_dist[ix] = d;
+                    self.row_dist[ix] = d;
                 }
                 if d == inf_d {
                     for ix in 0..nx {
-                        plane_sq[ix * ny + iy] = INF_SQ_U16;
+                        self.plane_sq[ix * ny + iy] = INF_SQ_U16;
                     }
                     continue;
                 }
                 let mut d_back = inf_d;
                 for ix in (0..nx).rev() {
-                    let rf = row_dist[ix];
+                    let rf = self.row_dist[ix];
                     if rf == 0 {
                         d_back = 0;
                     } else if d_back < inf_d {
                         d_back += 1;
                     }
                     let df = rf.min(d_back);
-                    plane_sq[ix * ny + iy] = df * df;
+                    self.plane_sq[ix * ny + iy] = df * df;
                 }
             }
 
             // Pass 2: exact 1D squared EDT along contiguous transposed Y columns,
             // writing final meters directly through `sqrt_lut` (zero division, zero sqrt),
             // skipping identical adjacent columns (common along straight walls/corridors).
+            let dist_slice = &mut self.dist[out_base..out_base + plane];
             for ix in 0..nx {
                 let col = ix * ny;
-                if ix > 0 && plane_sq[col..col + ny] == plane_sq[(col - ny)..col] {
+                if ix > 0 && self.plane_sq[col..col + ny] == self.plane_sq[(col - ny)..col] {
                     let mut dst = ix;
                     let mut src = ix - 1;
                     for _ in 0..ny {
@@ -1459,129 +1035,21 @@ impl LocalEsdf3d {
                     continue;
                 }
                 edt_1d_u16_to_dist(
-                    &plane_sq[col..col + ny],
-                    &mut edt_v[..ny],
-                    &mut edt_z[..=ny],
-                    inv_2d,
-                    sqrt_lut,
+                    &self.plane_sq[col..col + ny],
+                    &mut self.edt_v[..ny],
+                    &mut self.edt_z[..=ny],
+                    &self.inv_2d,
+                    &self.sqrt_lut,
                     max_d,
                     dist_slice,
                     ix,
                     nx,
                 );
             }
-        };
-
-        if unique_count >= 4 && worker_pool::worker_threads() > 1 {
-            let col_occ = &self.col_occ;
-            let inv_2d = &self.inv_2d;
-            let sqrt_lut = &self.sqrt_lut;
-            let nz_active_span = self.nz;
-            worker_pool::parallel_for_chunks_mut(
-                &mut self.dist[..nz_active_span * plane],
-                plane,
-                2,
-                |iz_start, dist_sub| {
-                    let count = dist_sub.len() / plane;
-                    let chunk_mask = if count >= 64 {
-                        u64::MAX
-                    } else {
-                        ((1u64 << count) - 1) << iz_start
-                    };
-                    if (unique_mask & chunk_mask) == 0 && (empty_mask & chunk_mask) == 0 {
-                        return;
-                    }
-                    let mut row_dist_buf = [0u16; 128];
-                    let mut edt_v_buf = [0u16; 128];
-                    let mut edt_z_buf = [0.0f32; 129];
-                    let mut plane_stack = [0u16; 4096];
-                    let mut plane_heap = if plane > 4096 {
-                        vec![0u16; plane]
-                    } else {
-                        Vec::new()
-                    };
-                    let plane_sq: &mut [u16] = if plane <= 4096 {
-                        &mut plane_stack[..plane]
-                    } else {
-                        &mut plane_heap
-                    };
-                    let row_dist = &mut row_dist_buf[..nx];
-                    let edt_v = &mut edt_v_buf[..ny];
-                    let edt_z = &mut edt_z_buf[..=ny];
-                    for off in 0..count {
-                        let iz = iz_start + off;
-                        let z_bit = 1u64 << iz;
-                        let dist_slice = &mut dist_sub[off * plane..(off + 1) * plane];
-                        if (empty_mask & z_bit) != 0 {
-                            dist_slice.fill(max_d);
-                        } else if (unique_mask & z_bit) != 0 {
-                            solve_one_layer(
-                                iz,
-                                col_occ,
-                                inv_2d,
-                                sqrt_lut,
-                                row_dist,
-                                plane_sq,
-                                edt_v,
-                                edt_z,
-                                dist_slice,
-                            );
-                        }
-                    }
-                },
-            );
-        } else {
-            let mut em = empty_mask;
-            while em != 0 {
-                let iz = em.trailing_zeros() as usize;
-                em &= em - 1;
-                let out_base = iz * plane;
-                self.dist[out_base..out_base + plane].fill(max_d);
-            }
-            let mut um = unique_mask;
-            while um != 0 {
-                let iz = um.trailing_zeros() as usize;
-                um &= um - 1;
-                let out_base = iz * plane;
-                solve_one_layer(
-                    iz,
-                    &self.col_occ,
-                    &self.inv_2d,
-                    &self.sqrt_lut,
-                    &mut self.row_dist,
-                    &mut self.plane_sq,
-                    &mut self.edt_v,
-                    &mut self.edt_z,
-                    &mut self.dist[out_base..out_base + plane],
-                );
-            }
+            available_mask |= z_bit;
         }
 
-        // Propagate canonical layer distances to deduplicated copies in ascending Z order.
-        for &(dst_iz, src_iz) in &copies[..copy_count] {
-            let src_base = (src_iz as usize) * plane;
-            let dst_base = (dst_iz as usize) * plane;
-            self.dist
-                .copy_within(src_base..src_base + plane, dst_base);
-        }
-
-        self.solved_mask |= active_mask;
-        self.solved_z_lo = new_lo;
-        self.solved_z_hi = new_hi;
-        self.same_as_next_z_mask =
-            (self.solved_mask & (self.solved_mask >> 1)) & !changed_adj_mask;
-    }
-
-    #[inline(always)]
-    fn to_grid_point(&self, p: [f64; 3]) -> [f64; 3] {
-        if self.gfp_identity {
-            return p;
-        }
-        [
-            self.gfp_trans[0] + self.gfp_cos * p[0] - self.gfp_sin * p[1],
-            self.gfp_trans[1] + self.gfp_sin * p[0] + self.gfp_cos * p[1],
-            self.gfp_trans[2] + p[2],
-        ]
+        self.finish_solved_band(active_mask, new_lo, new_hi, changed_adj_mask);
     }
 
     #[inline(always)]
@@ -1604,13 +1072,8 @@ impl LocalEsdf3d {
     /// Precompute the ESDF vertical slice parameters once per tick for flat-floor rollouts.
     #[inline(always)]
     pub fn z_slice(&self, z_planning: f64) -> EsdfZSlice {
-        let gz = if self.gfp_identity {
-            z_planning
-        } else {
-            self.gfp_trans[2] + z_planning
-        };
-        let out_of_band = !self.gz_in_solved_band(gz);
-        let (z0_base, z1_base, tz) = self.z_interp_params(gz);
+        let out_of_band = !self.gz_in_solved_band(z_planning);
+        let (z0_base, z1_base, tz) = self.z_interp_params(z_planning);
         EsdfZSlice {
             z0_base,
             z1_base,
@@ -1619,11 +1082,11 @@ impl LocalEsdf3d {
         }
     }
 
-    /// Return a zero-branch single-plane 2D bilinear view centered on `start_pos` when the grid
-    /// frame equals the planning frame and the active Z slice needs no vertical interpolation.
+    /// Return a zero-branch single-plane 2D bilinear view centered on `start_pos` when
+    /// the active Z slice needs no vertical interpolation.
     #[inline]
     pub fn flat_plane(&self, start_pos: [f64; 3]) -> Option<EsdfFlatPlane<'_>> {
-        if !self.valid || !self.gfp_identity || !self.gz_in_solved_band(start_pos[2]) {
+        if !self.valid || !self.gz_in_solved_band(start_pos[2]) {
             return None;
         }
         let (z0_base, z1_base, tz) = self.z_interp_params(start_pos[2]);
@@ -1656,40 +1119,32 @@ impl LocalEsdf3d {
     ) -> f32 {
         let fx = ((gx - self.origin_center[0]) as f32) * self.inv_res;
         let fy = ((gy - self.origin_center[1]) as f32) * self.inv_res;
-
         if fx < -1.0 || fy < -1.0 || fx > self.max_x_f32 + 1.0 || fy > self.max_y_f32 + 1.0 {
             return self.max_dist_m;
         }
-        let cx = fx.clamp(0.0, self.max_x_f32);
-        let cy = fy.clamp(0.0, self.max_y_f32);
-
+        let (cx, cy) = (fx.clamp(0.0, self.max_x_f32), fy.clamp(0.0, self.max_y_f32));
         let nx = self.nx;
         let x0 = (cx as usize).min(nx - 2);
         let y0 = (cy as usize).min(self.ny - 2);
-        let tx = cx - x0 as f32;
-        let ty = cy - y0 as f32;
-
-        // Single slice subrange lets LLVM elide all 4 per-element bounds checks safely.
-        let r00 = z0_base + y0 * nx + x0;
-        let s0 = &self.dist[r00..r00 + nx + 2];
-        let a0 = s0[0] + tx * (s0[1] - s0[0]);
-        let a1 = s0[nx] + tx * (s0[nx + 1] - s0[nx]);
-        let c0 = a0 + ty * (a1 - a0);
-
+        let (tx, ty) = (cx - x0 as f32, cy - y0 as f32);
+        let plane = nx * self.ny;
+        let c0 = bilinear_plane(&self.dist[z0_base..z0_base + plane], nx, x0, y0, tx, ty);
         if z0_base == z1_base || tz <= 1e-5 {
             return c0.max(0.0);
         }
-        let r00_1 = z1_base + y0 * nx + x0;
-        let s1 = &self.dist[r00_1..r00_1 + nx + 2];
-        let b0 = s1[0] + tx * (s1[1] - s1[0]);
-        let b1 = s1[nx] + tx * (s1[nx + 1] - s1[nx]);
-        let c1 = b0 + ty * (b1 - b0);
-        // Horizontal-per-Z ESDF jumps discontinuously across rock-ledge tops and overhang bottoms;
-        // cap linear Z interpolation by the nearest slice so an open adjacent slice (`max_dist_m`)
-        // cannot average out a zero-distance obstacle inside the current slice and skip voxel checks.
+        let c1 = bilinear_plane(&self.dist[z1_base..z1_base + plane], nx, x0, y0, tx, ty);
+        // Cap linear Z interpolation by the nearest slice across discontinuous ledges/overhangs.
         let lin = c0 + tz * (c1 - c0);
-        let c_near = if tz < 0.5 { c0 } else { c1 };
-        lin.min(c_near).max(0.0)
+        lin.min(if tz < 0.5 { c0 } else { c1 }).max(0.0)
+    }
+
+    #[inline(always)]
+    fn distance_grid_z(&self, x: f64, y: f64, z: f64) -> f32 {
+        if !self.gz_in_solved_band(z) {
+            return self.out_of_band_dist_m;
+        }
+        let (z0_base, z1_base, tz) = self.z_interp_params(z);
+        self.distance_grid_xy(x, y, z0_base, z1_base, tz)
     }
 
     /// Fast flat-floor twin-cylinder distance using precomputed `EsdfZSlice` and offset `(ox, oy)`.
@@ -1705,36 +1160,8 @@ impl LocalEsdf3d {
         if zs.out_of_band {
             return self.out_of_band_dist_m;
         }
-        let (gx, gy, gox, goy) = if self.gfp_identity {
-            (x, y, ox, oy)
-        } else {
-            (
-                self.gfp_trans[0] + self.gfp_cos * x - self.gfp_sin * y,
-                self.gfp_trans[1] + self.gfp_sin * x + self.gfp_cos * y,
-                self.gfp_cos * ox - self.gfp_sin * oy,
-                self.gfp_sin * ox + self.gfp_cos * oy,
-            )
-        };
-        let df = self.distance_grid_xy(gx + gox, gy + goy, zs.z0_base, zs.z1_base, zs.tz);
-        let dr = self.distance_grid_xy(gx - gox, gy - goy, zs.z0_base, zs.z1_base, zs.tz);
-        df.min(dr)
-    }
-
-    /// Fast flat-floor single-point distance using precomputed `EsdfZSlice`.
-    #[inline(always)]
-    pub fn distance_flat(&self, x: f64, y: f64, zs: EsdfZSlice) -> f32 {
-        if zs.out_of_band {
-            return self.out_of_band_dist_m;
-        }
-        let (gx, gy) = if self.gfp_identity {
-            (x, y)
-        } else {
-            (
-                self.gfp_trans[0] + self.gfp_cos * x - self.gfp_sin * y,
-                self.gfp_trans[1] + self.gfp_sin * x + self.gfp_cos * y,
-            )
-        };
-        self.distance_grid_xy(gx, gy, zs.z0_base, zs.z1_base, zs.tz)
+        self.distance_grid_xy(x + ox, y + oy, zs.z0_base, zs.z1_base, zs.tz)
+            .min(self.distance_grid_xy(x - ox, y - oy, zs.z0_base, zs.z1_base, zs.tz))
     }
 
     /// Trilinearly interpolated distance in meters from `p` (planning frame) to
@@ -1744,12 +1171,7 @@ impl LocalEsdf3d {
         if !self.valid || !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
             return self.max_dist_m;
         }
-        let gp = self.to_grid_point(p);
-        if !self.gz_in_solved_band(gp[2]) {
-            return self.out_of_band_dist_m;
-        }
-        let (z0_base, z1_base, tz) = self.z_interp_params(gp[2]);
-        self.distance_grid_xy(gp[0], gp[1], z0_base, z1_base, tz)
+        self.distance_grid_z(p[0], p[1], p[2])
     }
 
     /// Minimum obstacle-center distance across both front and rear twin-cylinder centers.
@@ -1764,45 +1186,7 @@ impl LocalEsdf3d {
             return self.distance_m(center);
         }
         let (s, c) = yaw.sin_cos();
-        self.twin_cylinder_distance_sincos(center, c, s, cylinder_offset)
-    }
-
-    #[inline]
-    pub fn twin_cylinder_distance_sincos(
-        &self,
-        center: [f64; 3],
-        cos_yaw: f64,
-        sin_yaw: f64,
-        cylinder_offset: f64,
-    ) -> f32 {
-        if !self.valid
-            || !center[0].is_finite()
-            || !center[1].is_finite()
-            || !center[2].is_finite()
-        {
-            return self.max_dist_m;
-        }
-        let gp = self.to_grid_point(center);
-        if !self.gz_in_solved_band(gp[2]) {
-            return self.out_of_band_dist_m;
-        }
-        let (z0_base, z1_base, tz) = self.z_interp_params(gp[2]);
-        if cylinder_offset <= 1e-6 {
-            return self.distance_grid_xy(gp[0], gp[1], z0_base, z1_base, tz);
-        }
-        let ox = cylinder_offset * cos_yaw;
-        let oy = cylinder_offset * sin_yaw;
-        let (gox, goy) = if self.gfp_identity {
-            (ox, oy)
-        } else {
-            (
-                self.gfp_cos * ox - self.gfp_sin * oy,
-                self.gfp_sin * ox + self.gfp_cos * oy,
-            )
-        };
-        let df = self.distance_grid_xy(gp[0] + gox, gp[1] + goy, z0_base, z1_base, tz);
-        let dr = self.distance_grid_xy(gp[0] - gox, gp[1] - goy, z0_base, z1_base, tz);
-        df.min(dr)
+        self.twin_cylinder_distance_pitched(center, c, s, cylinder_offset, 0.0)
     }
 
     /// Twin-cylinder ESDF distance with front/rear vertical pitch offset `+-z_half_delta`
@@ -1816,9 +1200,6 @@ impl LocalEsdf3d {
         cylinder_offset: f64,
         z_half_delta: f64,
     ) -> f32 {
-        if z_half_delta.abs() <= 1e-4 {
-            return self.twin_cylinder_distance_sincos(center, cos_yaw, sin_yaw, cylinder_offset);
-        }
         if !self.valid
             || !center[0].is_finite()
             || !center[1].is_finite()
@@ -1826,39 +1207,15 @@ impl LocalEsdf3d {
         {
             return self.max_dist_m;
         }
-        let gp = self.to_grid_point(center);
         if cylinder_offset <= 1e-6 {
-            if !self.gz_in_solved_band(gp[2]) {
-                return self.out_of_band_dist_m;
-            }
-            let (z0_base, z1_base, tz) = self.z_interp_params(gp[2]);
-            return self.distance_grid_xy(gp[0], gp[1], z0_base, z1_base, tz);
+            return self.distance_grid_z(center[0], center[1], center[2]);
         }
-        let ox = cylinder_offset * cos_yaw;
-        let oy = cylinder_offset * sin_yaw;
-        let (gox, goy) = if self.gfp_identity {
-            (ox, oy)
-        } else {
-            (
-                self.gfp_cos * ox - self.gfp_sin * oy,
-                self.gfp_sin * ox + self.gfp_cos * oy,
-            )
-        };
-        let fz = gp[2] + z_half_delta;
-        let rz = gp[2] - z_half_delta;
-        let df = if self.gz_in_solved_band(fz) {
-            let (fz0, fz1, ftz) = self.z_interp_params(fz);
-            self.distance_grid_xy(gp[0] + gox, gp[1] + goy, fz0, fz1, ftz)
-        } else {
-            self.out_of_band_dist_m
-        };
-        let dr = if self.gz_in_solved_band(rz) {
-            let (rz0, rz1, rtz) = self.z_interp_params(rz);
-            self.distance_grid_xy(gp[0] - gox, gp[1] - goy, rz0, rz1, rtz)
-        } else {
-            self.out_of_band_dist_m
-        };
-        df.min(dr)
+        let (ox, oy) = (cylinder_offset * cos_yaw, cylinder_offset * sin_yaw);
+        if z_half_delta.abs() <= 1e-4 {
+            return self.twin_cylinder_distance_flat(center[0], center[1], ox, oy, self.z_slice(center[2]));
+        }
+        self.distance_grid_z(center[0] + ox, center[1] + oy, center[2] + z_half_delta)
+            .min(self.distance_grid_z(center[0] - ox, center[1] - oy, center[2] - z_half_delta))
     }
 }
 
@@ -1976,16 +1333,10 @@ mod tests {
             check_obstacle: 1,
             collision_valid: 1,
             allow_boundary_departure: 1,
-            configured_resolution: res,
             cylinder_offset: 0.15,
             cylinder_radius: 0.28,
             clearance_below: 0.20,
             clearance_above: 0.80,
-            heading_align_threshold_rad: 0.9,
-            max_departure_yaw_rate_rad_s: 1.2,
-            heading_sweep_padding: 0.0,
-            robot_yaw: 0.0,
-            robot_pos: [0.0, 0.0, 0.45],
             prediction_age_s: 0.0,
             prediction_horizon_s: 1.0,
             size_x: sx,
@@ -1998,20 +1349,6 @@ mod tests {
                 -3.0 + (sy as f64) * res,
                 (sz as f64) * res,
             ],
-            grid_from_planning_translation: [0.0; 3],
-            grid_from_planning_yaw: 0.0,
-            grid_from_planning_cos: 1.0,
-            grid_from_planning_sin: 0.0,
-            inflated_bits: std::ptr::null(),
-            inflated_bytes: 0,
-            measured_bits: std::ptr::null(),
-            measured_bytes: 0,
-            body_headings: std::ptr::null(),
-            body_headings_count: 0,
-            no_go_boxes: std::ptr::null(),
-            no_go_count: 0,
-            predictions: std::ptr::null(),
-            prediction_count: 0,
         };
         ScanGrid::from_parts(&cfg, no_go, Vec::new())
     }
@@ -2182,10 +1519,11 @@ mod tests {
         });
         let mut esdf = LocalEsdf3d::default();
         assert!(esdf.update_if_needed(&view, [0.0, 0.0, 0.45], 1, 1));
+        let rev1 = esdf.revision();
         assert!(!esdf.update_if_needed(&view, [0.10, 0.0, 0.45], 1, 1));
-        assert_eq!(esdf.rebuild_count(), 1);
+        assert_eq!(esdf.revision(), rev1);
         assert!(esdf.update_if_needed(&view, [0.35, 0.0, 0.45], 1, 1));
-        assert_eq!(esdf.rebuild_count(), 2);
+        assert_ne!(esdf.revision(), rev1);
 
         let d_center = esdf.distance_m([1.0, 0.0, 0.45]);
         assert!(d_center <= 0.05, "inside no-go box should be 0: {d_center}");
@@ -2257,7 +1595,7 @@ mod tests {
             z_min_offset_m: -0.30,
         });
         assert!(esdf.update_if_needed_for_z_range(&view, pos, 0.35, 0.55, 1, 0));
-        assert!(esdf.contains_z(0.35) && esdf.contains_z(0.55));
+        assert!(esdf.gz_in_solved_band(0.35) && esdf.gz_in_solved_band(0.55));
         assert!(!esdf.update_if_needed_for_z_range(&view, pos, 0.35, 0.55, 1, 0));
     }
 
@@ -2356,8 +1694,8 @@ mod tests {
         let mut esdf = LocalEsdf3d::default();
         // Solve only flat band around z = 0.45 m.
         assert!(esdf.update_if_needed_for_z_range(&view, [0.0, 0.0, 0.45], 0.45, 0.45, 1, 0));
-        assert!(esdf.contains_z(0.45));
-        assert!(!esdf.contains_z(1.85));
+        assert!(esdf.gz_in_solved_band(0.45));
+        assert!(!esdf.gz_in_solved_band(1.85));
         // Lower-floor wall is detected inside solved band.
         assert!(esdf.distance_m([0.025, 0.025, 0.45]) <= 0.06);
         // Out-of-band query above solved band must neither clone 0.0 wall nor return max_dist_m.
@@ -2366,8 +1704,8 @@ mod tests {
 
         // Full 32-slice rebuild covers z in [-1.5, +1.5] relative to center without overflow.
         esdf.rebuild(&view, [0.0, 0.0, 1.80], 2, 0);
-        assert!(esdf.contains_z(0.35));
-        assert!(esdf.contains_z(3.25));
+        assert!(esdf.gz_in_solved_band(0.35));
+        assert!(esdf.gz_in_solved_band(3.25));
 
         // At half the default resolution, 32 slices span only 1.60 m. The
         // default lower offset must not put the robot above the last slice.
@@ -2377,14 +1715,14 @@ mod tests {
         });
         let center = [0.0, 0.0, 0.45];
         assert!(fine.update_if_needed(&view, center, 3, 0));
-        assert!(fine.contains_z(center[2]));
+        assert!(fine.gz_in_solved_band(center[2]));
         assert!(fine.distance_m([0.025, 0.025, 0.45]) <= 0.06);
         assert!(!fine.update_if_needed(&view, center, 3, 0));
     }
 
-    // Cache invalidates on grid_from_planning transform or collision_valid change at same generation.
+    // Cache invalidates on collision_valid change at same generation.
     #[test]
-    fn cache_invalidates_on_gfp_and_collision_valid() {
+    fn cache_invalidates_on_collision_valid() {
         let (sx, sy, sz) = (40usize, 40usize, 20usize);
         let res = 0.05;
         let bytes = (sx * sy * sz + 7) / 8;
@@ -2394,21 +1732,15 @@ mod tests {
             inflated: &inf,
             measured: &meas,
         };
-        let make_cfg = |tx: f64, yaw: f64, coll_valid: u8| LtScanGridConfig {
+        let make_cfg = |coll_valid: u8| LtScanGridConfig {
             valid: 1,
             check_obstacle: 1,
             collision_valid: coll_valid,
             allow_boundary_departure: 1,
-            configured_resolution: res,
             cylinder_offset: 0.15,
             cylinder_radius: 0.28,
             clearance_below: 0.20,
             clearance_above: 0.80,
-            heading_align_threshold_rad: 0.9,
-            max_departure_yaw_rate_rad_s: 1.2,
-            heading_sweep_padding: 0.0,
-            robot_yaw: 0.0,
-            robot_pos: [0.0, 0.0, 0.45],
             prediction_age_s: 0.0,
             prediction_horizon_s: 1.0,
             size_x: sx as i32,
@@ -2417,42 +1749,19 @@ mod tests {
             resolution: res,
             aabb_min: [-1.0, -1.0, 0.0],
             aabb_max: [1.0, 1.0, 1.0],
-            grid_from_planning_translation: [tx, 0.0, 0.0],
-            grid_from_planning_yaw: yaw,
-            grid_from_planning_cos: yaw.cos(),
-            grid_from_planning_sin: yaw.sin(),
-            inflated_bits: std::ptr::null(),
-            inflated_bytes: 0,
-            measured_bits: std::ptr::null(),
-            measured_bytes: 0,
-            body_headings: std::ptr::null(),
-            body_headings_count: 0,
-            no_go_boxes: std::ptr::null(),
-            no_go_count: 0,
-            predictions: std::ptr::null(),
-            prediction_count: 0,
         };
 
-        let g0 = ScanGrid::from_parts(&make_cfg(0.0, 0.0, 1), Vec::new(), Vec::new());
+        let g0 = ScanGrid::from_parts(&make_cfg(1), Vec::new(), Vec::new());
         let mut esdf = LocalEsdf3d::default();
         assert!(esdf.update_if_needed(&g0.view(bits), [0.0, 0.0, 0.45], 7, 1));
+        let rev1 = esdf.revision();
         assert!(!esdf.update_if_needed(&g0.view(bits), [0.0, 0.0, 0.45], 7, 1));
-        assert_eq!(esdf.rebuild_count(), 1);
-
-        // Translation change on same generation must trigger rebuild.
-        let g_tx = ScanGrid::from_parts(&make_cfg(0.25, 0.0, 1), Vec::new(), Vec::new());
-        assert!(esdf.update_if_needed(&g_tx.view(bits), [0.0, 0.0, 0.45], 7, 1));
-        assert_eq!(esdf.rebuild_count(), 2);
-
-        // Yaw change on same generation must trigger rebuild.
-        let g_yaw = ScanGrid::from_parts(&make_cfg(0.25, 0.30, 1), Vec::new(), Vec::new());
-        assert!(esdf.update_if_needed(&g_yaw.view(bits), [0.0, 0.0, 0.45], 7, 1));
-        assert_eq!(esdf.rebuild_count(), 3);
+        assert_eq!(esdf.revision(), rev1);
 
         // collision_valid toggle on same generation must trigger rebuild.
-        let g_cv = ScanGrid::from_parts(&make_cfg(0.25, 0.30, 0), Vec::new(), Vec::new());
+        let g_cv = ScanGrid::from_parts(&make_cfg(0), Vec::new(), Vec::new());
         assert!(esdf.update_if_needed(&g_cv.view(bits), [0.0, 0.0, 0.45], 7, 1));
-        assert_eq!(esdf.rebuild_count(), 4);
+        assert_ne!(esdf.revision(), rev1);
     }
 
     // Steep descent dynamically shifts the Z window downward to cover pos[2] - 1.35 m
@@ -2599,11 +1908,12 @@ mod tests {
         });
         let mut esdf = LocalEsdf3d::default();
         assert!(esdf.update_if_needed_for_z_range(&view, [0.0, 0.0, 1.70], 0.0, 3.40, 1, 0));
+        let rev1 = esdf.revision();
         assert!(
             !esdf.update_if_needed_for_z_range(&view, [0.0, 0.0, 1.70], 0.0, 3.40, 1, 0),
             "stationary multi-meter stair query must hit ESDF cache without rebuilding"
         );
-        assert_eq!(esdf.rebuild_count(), 1);
+        assert_eq!(esdf.revision(), rev1);
     }
 
     // Compact Z-band (`span_z < 0.60 m`, e.g. 8 * 0.05_f32) must never panic in f64::clamp.
@@ -2630,10 +1940,9 @@ mod tests {
         assert!(esdf.valid());
     }
 
-    // Occupied voxel faces cross 0.0 cleanly without +res/2 bilinear overestimate, clamp >= 0.0,
-    // and `inside_safe_xy` flags queries approaching the ESDF XY border.
+    // Occupied voxel faces cross 0.0 cleanly without +res/2 bilinear overestimate and clamp >= 0.0.
     #[test]
-    fn signed_face_zero_and_safe_xy() {
+    fn signed_face_zero() {
         let (sx, sy, sz) = (120usize, 120usize, 16usize);
         let res = 0.05;
         let bytes = (sx * sy * sz).div_ceil(8);
@@ -2673,10 +1982,6 @@ mod tests {
             fp.distance_local(0.20, 0.0) > d_out + 0.08,
             "distance must increase moving -x away from wall"
         );
-        assert!(fp.inside_safe_xy(0.5, 0.0, 0.30));
-        assert!(!fp.inside_safe_xy(1.5, 0.0, 0.30));
-        assert!(esdf.inside_safe_xy([0.5, 0.0, 0.45], 0.30));
-        assert!(!esdf.inside_safe_xy([1.5, 0.0, 0.45], 0.30));
     }
 
     #[test]
@@ -2708,16 +2013,10 @@ mod tests {
             check_obstacle: 1,
             collision_valid: 1,
             allow_boundary_departure: 0,
-            configured_resolution: res,
             cylinder_offset: 0.17,
             cylinder_radius: 0.31,
             clearance_below: 0.05,
             clearance_above: 0.35,
-            heading_align_threshold_rad: 0.8,
-            max_departure_yaw_rate_rad_s: 1.0,
-            heading_sweep_padding: 0.0,
-            robot_yaw: 0.0,
-            robot_pos: [0.0, 0.0, 0.44],
             prediction_age_s: 0.0,
             prediction_horizon_s: 0.0,
             size_x: sx as i32,
@@ -2726,20 +2025,6 @@ mod tests {
             resolution: res,
             aabb_min: [-3.0, -3.0, -0.20],
             aabb_max: [3.0, 3.0, 1.40],
-            grid_from_planning_translation: [0.0; 3],
-            grid_from_planning_yaw: 0.0,
-            grid_from_planning_cos: 1.0,
-            grid_from_planning_sin: 0.0,
-            inflated_bits: std::ptr::null(),
-            inflated_bytes: 0,
-            measured_bits: std::ptr::null(),
-            measured_bytes: 0,
-            body_headings: std::ptr::null(),
-            body_headings_count: 0,
-            no_go_boxes: std::ptr::null(),
-            no_go_count: 0,
-            predictions: std::ptr::null(),
-            prediction_count: 0,
         };
         let _ = &mut cfg;
         let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new())
@@ -2839,16 +2124,10 @@ mod tests {
             check_obstacle: 1,
             collision_valid: 1,
             allow_boundary_departure: 0,
-            configured_resolution: res,
             cylinder_offset: 0.19,
             cylinder_radius: 0.25,
             clearance_below: 0.10,
             clearance_above: 0.24,
-            heading_align_threshold_rad: 0.8,
-            max_departure_yaw_rate_rad_s: 1.0,
-            heading_sweep_padding: 0.0,
-            robot_yaw: 0.0,
-            robot_pos: [0.0, 0.0, 0.35],
             prediction_age_s: 0.0,
             prediction_horizon_s: 0.0,
             size_x: sx as i32,
@@ -2857,20 +2136,6 @@ mod tests {
             resolution: res,
             aabb_min,
             aabb_max,
-            grid_from_planning_translation: [0.0; 3],
-            grid_from_planning_yaw: 0.0,
-            grid_from_planning_cos: 1.0,
-            grid_from_planning_sin: 0.0,
-            inflated_bits: std::ptr::null(),
-            inflated_bytes: 0,
-            measured_bits: std::ptr::null(),
-            measured_bytes: 0,
-            body_headings: std::ptr::null(),
-            body_headings_count: 0,
-            no_go_boxes: std::ptr::null(),
-            no_go_count: 0,
-            predictions: std::ptr::null(),
-            prediction_count: 0,
         };
         let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new()).with_body_profile(bp);
         let view = grid
@@ -2933,16 +2198,10 @@ mod tests {
                 check_obstacle: 1,
                 collision_valid: 1,
                 allow_boundary_departure: 0,
-                configured_resolution: scan_res,
                 cylinder_offset: 0.15,
                 cylinder_radius: 0.25,
                 clearance_below: 0.20,
                 clearance_above: 0.40,
-                heading_align_threshold_rad: 0.8,
-                max_departure_yaw_rate_rad_s: 1.0,
-                heading_sweep_padding: 0.0,
-                robot_yaw: 0.0,
-                robot_pos: [0.0, 0.0, 0.45],
                 prediction_age_s: 0.0,
                 prediction_horizon_s: 0.0,
                 size_x: sx as i32,
@@ -2951,20 +2210,6 @@ mod tests {
                 resolution: scan_res,
                 aabb_min,
                 aabb_max,
-                grid_from_planning_translation: [0.0; 3],
-                grid_from_planning_yaw: 0.0,
-                grid_from_planning_cos: 1.0,
-                grid_from_planning_sin: 0.0,
-                inflated_bits: std::ptr::null(),
-                inflated_bytes: 0,
-                measured_bits: std::ptr::null(),
-                measured_bytes: 0,
-                body_headings: std::ptr::null(),
-                body_headings_count: 0,
-                no_go_boxes: std::ptr::null(),
-                no_go_count: 0,
-                predictions: std::ptr::null(),
-                prediction_count: 0,
             };
             let grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new());
 
@@ -3055,16 +2300,10 @@ mod tests {
             check_obstacle: 1,
             collision_valid: 1,
             allow_boundary_departure: 0,
-            configured_resolution: scan_res,
             cylinder_offset: 0.19,
             cylinder_radius: 0.25,
             clearance_below: 0.10,
             clearance_above: 0.24,
-            heading_align_threshold_rad: 0.9,
-            max_departure_yaw_rate_rad_s: 1.0,
-            heading_sweep_padding: 0.0,
-            robot_yaw: 0.0,
-            robot_pos: [0.0, 0.0, 1.50],
             prediction_age_s: 0.0,
             prediction_horizon_s: 0.0,
             size_x: sx as i32,
@@ -3073,25 +2312,11 @@ mod tests {
             resolution: scan_res,
             aabb_min,
             aabb_max,
-            grid_from_planning_translation: [0.0; 3],
-            grid_from_planning_yaw: 0.0,
-            grid_from_planning_cos: 1.0,
-            grid_from_planning_sin: 0.0,
-            inflated_bits: std::ptr::null(),
-            inflated_bytes: 0,
-            measured_bits: std::ptr::null(),
-            measured_bytes: 0,
-            body_headings: std::ptr::null(),
-            body_headings_count: 0,
-            no_go_boxes: std::ptr::null(),
-            no_go_count: 0,
-            predictions: std::ptr::null(),
-            prediction_count: 0,
         };
         let mut grid = ScanGrid::from_parts(&cfg, Vec::new(), Vec::new()).with_body_profile(profile);
         if let Some(boxes) = make_boxes(wx, wy, scan_res) {
             grid = grid.with_hit_bounds(Arc::new(
-                NavTerrain::from_hit_bounds(&boxes, scan_res).unwrap(),
+                NavTerrain::from_owned_hit_bounds(boxes, scan_res).unwrap(),
             ));
         }
 
