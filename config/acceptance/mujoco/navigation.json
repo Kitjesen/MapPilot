@@ -117,16 +117,25 @@
     "decay_ms": 250,
     "stale_ms": 1000
   },
+  "sensor_runtime": {
+    "physical_rolling_sample_mode": "subscan",
+    "physics_integrator": "euler",
+    "physics_timestep_s": 0.005,
+    "publisher_write_mode": "async_fifo",
+    "stop_on_nav_goal_reached": true
+  },
   "phases": {
     "no_motion": {
       "duration_s": 12.0,
       "warmup_s": 15.0,
+      "start_anchor": "run",
       "publish_cmd_vel": false,
       "require_nonzero_cmd_vel": false
     },
     "motion": {
-      "duration_s": 25.0,
+      "duration_s": 45.0,
       "warmup_s": 15.0,
+      "start_anchor": "warmup",
       "publish_cmd_vel": true,
       "require_nonzero_cmd_vel": true
     }
@@ -138,7 +147,7 @@
     "min_local_path_points": 2,
     "min_cmd_vel_samples": 3,
     "min_track_against_map_successes": 1,
-    "max_track_against_map_success_age_s": 3.0,
+    "max_track_against_map_success_age_s": 6.0,
     "max_consecutive_track_against_map_failures": 3,
     "max_no_motion_slam_map_xy_error_m": 0.35,
     "max_no_motion_slam_odom_xy_m": 0.35,

@@ -26,6 +26,19 @@ from lingtu.assembly.config.maps import default_map_settings, mapd_environment
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def _read_rust_tree(path: Path) -> str:
+    parts: list[str] = []
+    if path.is_file():
+        parts.append(path.read_text(encoding="utf-8"))
+    mod_dir = path.with_suffix("")
+    if mod_dir.is_dir():
+        for child in sorted(mod_dir.rglob("*.rs")):
+            parts.append(child.read_text(encoding="utf-8"))
+    if not parts:
+        raise FileNotFoundError(path)
+    return "\n".join(parts)
+
+
 @pytest.mark.parametrize("name", ["obstacle_5", "acceptance_box"])
 def test_motion_log_records_scene_contacts(name):
     import mujoco
@@ -3051,9 +3064,9 @@ def test_mujoco_sensor_record_clock_contract_separates_navigation_fixture_from_r
     sensor_bridge = (
         ROOT / "sim" / "scripts" / "mujoco" / "native_dds_sensors.py"
     ).read_text(encoding="utf-8")
-    navd_rs = (
+    navd_rs = _read_rust_tree(
         ROOT / "src" / "kernels" / "nav" / "nav_rt" / "src" / "bin" / "navd.rs"
-    ).read_text(encoding="utf-8")
+    )
     traversability = (
         ROOT / "src" / "kernels" / "nav" / "nav_rt" / "src" / "bin" / "lingtu_traversability_dds.rs"
     ).read_text(encoding="utf-8")
@@ -4052,15 +4065,15 @@ def test_industrial_park_navigation_matches_global_and_local_clearance_contracts
     assert sensor_args[sensor_args.index("--physics-integrator") + 1] == "euler"
     source = (ROOT / "sim" / "scripts" / "mujoco" / "native_navigation_acceptance.py").read_text(encoding="utf-8")
     assert '"--corridor-lookahead-m"' in source
-    navd_bin = (
+    navd_bin = _read_rust_tree(
         ROOT / "src" / "kernels" / "nav" / "nav_rt" / "src" / "bin" / "navd.rs"
-    ).read_text(encoding="utf-8")
-    navd_core = (
+    )
+    navd_core = _read_rust_tree(
         ROOT / "src" / "kernels" / "nav" / "nav_rt" / "src" / "navd.rs"
-    ).read_text(encoding="utf-8")
-    navd_scene = (
+    )
+    navd_scene = _read_rust_tree(
         ROOT / "src" / "kernels" / "nav" / "nav_rt" / "src" / "navd" / "scene.rs"
-    ).read_text(encoding="utf-8")
+    )
     assert "cylinder_radius_m: cfg.collision_cylinder_radius_m" in navd_scene
     assert "cylinder_offset_m: cfg.collision_cylinder_offset_m" in navd_scene
     assert "evaluate_final_safety_with_grid_pitched(" in navd_scene
@@ -4515,12 +4528,12 @@ def test_sensor_runtime_options_are_attached_only_to_sensor_process():
 
 
 def test_native_endpoint_keeps_lidar_extrinsic_out_of_body_pose_local_planning():
-    navd_bin = (
+    navd_bin = _read_rust_tree(
         ROOT / "src" / "kernels" / "nav" / "nav_rt" / "src" / "bin" / "navd.rs"
-    ).read_text(encoding="utf-8")
-    navd_core = (
+    )
+    navd_core = _read_rust_tree(
         ROOT / "src" / "kernels" / "nav" / "nav_rt" / "src" / "navd.rs"
-    ).read_text(encoding="utf-8")
+    )
 
     assert "tf.transform_point([" in navd_bin
     assert "rt.cfg.sensor_offset_x_m" in navd_bin
@@ -6378,9 +6391,9 @@ def test_native_control_waits_for_business_ack_and_local_path_is_telemetry_only(
     client = (ROOT / "src" / "kernels" / "nav" / "nav_client" / "src" / "client.rs").read_text(
         encoding="utf-8"
     )
-    navd_bin = (
+    navd_bin = _read_rust_tree(
         ROOT / "src" / "kernels" / "nav" / "nav_rt" / "src" / "bin" / "navd.rs"
-    ).read_text(encoding="utf-8")
+    )
     autonomy_step = (
         ROOT / "src" / "kernels" / "nav" / "nav_rt" / "src" / "bin" / "navd" / "autonomy_step.rs"
     ).read_text(encoding="utf-8")

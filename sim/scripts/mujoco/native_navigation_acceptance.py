@@ -3422,6 +3422,20 @@ def _run_phase(
             "LINGTU_NAV_LOCAL_PLANNER_BACKEND": local_planner_backend,
         }
     )
+    if (
+        local_planner_backend == "scan"
+        and "LINGTU_NAV_COLLISION_CYLINDER_RADIUS_M" not in native_map_env
+    ):
+        compiled_defaults = compile_native_nav_config(
+            "nav", {"native_control_mode": "autonomy"}
+        ).environment
+        for key, value in compiled_defaults.items():
+            if key.startswith("LINGTU_NAV_COLLISION_") or key in {
+                "LINGTU_NAV_VEHICLE_LENGTH_M",
+                "LINGTU_NAV_VEHICLE_WIDTH_M",
+                "LINGTU_TELEOP_OBSTACLE_MARGIN_M",
+            }:
+                native_map_env.setdefault(key, value)
     for key, value in mapd_environment(default_map_settings(), native_map_env).items():
         native_map_env.setdefault(key, value)
     mapd_command, mapd_env = _native_mapd_launch(
