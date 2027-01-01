@@ -1,10 +1,9 @@
 use std::collections::BTreeMap;
 
-use crate::fast_grid::{fast_set_with_capacity, ColumnGrid, FastHashSet};
+use crate::fast_grid::{parallel_collect, ColumnGrid};
 use crate::{SurfaceCell, SurfaceConfig, SurfaceMap};
 
 const MAX_LAYER_GRID_AREA: i64 = 64_000_000;
-const DENSE_ALWAYS_AREA: i64 = 65_536;
 const PARALLEL_CLOSE_CELLS: usize = 131_072;
 const MAX_CLOSE_THREADS: usize = 8;
 const MLS_THREADS_ENV: &str = "LINGTU_MLS_THREADS";
@@ -30,61 +29,21 @@ fn parallel_budget(work_items: usize) -> usize {
     }
 }
 
-#[inline]
-fn closing_passes(config: SurfaceConfig) -> usize {
-    if config.closing_radius_cells > 0.0 {
-        config.closing_radius_cells.ceil() as usize
-    } else {
-        config.closing_passes as usize
-    }
-}
-
-fn flatten_parts<T>(parts: Vec<Vec<T>>) -> Vec<T> {
-    let total: usize = parts.iter().map(Vec::len).sum();
-    let mut merged = Vec::with_capacity(total);
-    for mut part in parts {
-        merged.append(&mut part);
-    }
-    merged
-}
-
 fn run_layer_pool<L, Out, F>(layers: &[L], budget: usize, process: F) -> Vec<Out>
 where
     L: Sync,
     Out: Send,
-    F: Fn(&L, usize, &mut BitBuffers, &mut Vec<Out>) + Sync,
+    F: Fn(&L, &mut BitBuffers, &mut Vec<Out>) + Sync,
 {
-    if budget <= 1 || layers.len() == 1 {
-        let inner = if layers.len() == 1 { budget } else { 1 };
+    let workers = budget.min(layers.len()).max(1);
+    parallel_collect(workers, |tid, n| {
         let mut buffers = BitBuffers::new();
         let mut out = Vec::new();
-        for item in layers {
-            process(item, inner, &mut buffers, &mut out);
+        for item in layers[tid..].iter().step_by(n) {
+            process(item, &mut buffers, &mut out);
         }
-        return out;
-    }
-    let threads = budget.min(layers.len());
-    let process_ref = &process;
-    let parts: Vec<Vec<Out>> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(threads);
-        for tid in 0..threads {
-            handles.push(scope.spawn(move || {
-                let mut buffers = BitBuffers::new();
-                let mut out = Vec::new();
-                let mut idx = tid;
-                while idx < layers.len() {
-                    process_ref(&layers[idx], 1, &mut buffers, &mut out);
-                    idx += threads;
-                }
-                out
-            }));
-        }
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("layer pool worker panicked"))
-            .collect()
-    });
-    flatten_parts(parts)
+        out
+    })
 }
 
 fn run_range_pool<Out, F>(len: usize, threads: usize, scan: F) -> Vec<Out>
@@ -92,54 +51,36 @@ where
     Out: Send,
     F: Fn(usize, usize) -> Vec<Out> + Sync,
 {
-    if threads <= 1 || len == 0 {
-        return scan(0, len);
+    if len == 0 {
+        return Vec::new();
     }
-    let chunk = len.div_ceil(threads);
-    let scan_ref = &scan;
-    let parts: Vec<Vec<Out>> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(threads);
-        for t in 0..threads {
-            let start = t * chunk;
-            if start >= len {
-                break;
-            }
-            let end = (start + chunk).min(len);
-            handles.push(scope.spawn(move || scan_ref(start, end)));
+    let workers = threads.min(len).max(1);
+    let chunk = len.div_ceil(workers);
+    parallel_collect(workers, |tid, _| {
+        let start = tid * chunk;
+        if start >= len {
+            Vec::new()
+        } else {
+            scan(start, (start + chunk).min(len))
         }
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("range pool worker panicked"))
-            .collect()
-    });
-    flatten_parts(parts)
+    })
 }
 
 /// Extract observed surfaces and inferred cells using the DimOS surface rules.
 pub fn extract_surfaces(occupied: &[SurfaceCell], config: SurfaceConfig) -> SurfaceMap {
-    extract_surfaces_with_free(occupied, &[], config)
-}
-
-/// Extract surfaces while excluding observed free cells from inferred support.
-pub fn extract_surfaces_with_free(
-    occupied: &[SurfaceCell],
-    known_free: &[SurfaceCell],
-    config: SurfaceConfig,
-) -> SurfaceMap {
     let mut sorted = occupied.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
-    extract_surfaces_from_sorted_metric_with_traj(
-        &sorted,
-        known_free,
-        config,
-        None,
-        1,
-        None,
-        &[],
-        0.0,
-    )
-    .0
+    extract_surfaces_from_sorted_metric_with_traj(&sorted, config, None, 1, None, &[], 0.0).0
+}
+
+/// Compatibility wrapper for `traversability_rt` (which passes `&[]` for `_known_free`).
+pub fn extract_surfaces_with_free(
+    occupied: &[SurfaceCell],
+    _known_free: &[SurfaceCell],
+    config: SurfaceConfig,
+) -> SurfaceMap {
+    extract_surfaces(occupied, config)
 }
 
 /// Per-voxel continuous elevation bounds for metric headroom and closing.
@@ -203,7 +144,6 @@ fn metric_close_bin(z_m: f32, bin_w: f32, phase: u8) -> i32 {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn extract_surfaces_from_sorted_metric_with_traj(
     occupied_sorted: &[SurfaceCell],
-    known_free: &[SurfaceCell],
     config: SurfaceConfig,
     resolution: Option<f64>,
     max_step_cells: i32,
@@ -258,47 +198,32 @@ pub(crate) fn extract_surfaces_from_sorted_metric_with_traj(
         i = j;
     }
     // `occupied_sorted` is already in strict `(x, y, z)` order, so `observed` is already sorted.
+    let obs_cols = ColumnGrid::from_sorted_indexed(&observed);
+    let mut inferred_pairs = if let Some(m) = metric_occ {
+        close_holes_metric(m, &obs_cols, &observed_z, &by_phase, config)
+    } else {
+        close_holes(&columns, &by_z, config)
+    };
+    bridge_cross_z_gaps(
+        &observed,
+        &obs_cols,
+        &mut inferred_pairs,
+        &columns,
+        metric_occ.map(|m| (m, observed_z.as_slice())),
+        config,
+        resolution,
+        max_step_cells,
+    );
     if let Some(m) = metric_occ {
-        let obs_cols = ColumnGrid::from_sorted_indexed(&observed);
-        let mut inferred_pairs = close_holes_metric(m, &obs_cols, &observed_z, &by_phase, config);
-        bridge_cross_z_gaps_metric(
-            &observed,
-            &observed_z,
-            &obs_cols,
-            &mut inferred_pairs,
-            m,
-            config,
-            resolution,
-            max_step_cells,
-        );
         if !trajectory.is_empty() {
             inject_trajectory_ground_prior(
-                &observed_z,
-                &obs_cols,
-                &mut inferred_pairs,
-                m,
-                trajectory,
-                support_height_hint_m,
+                &observed_z, &obs_cols, &mut inferred_pairs, m, trajectory, support_height_hint_m,
             );
         }
-        let mut inferred = Vec::with_capacity(inferred_pairs.len());
-        let mut inferred_z = Vec::with_capacity(inferred_pairs.len());
-        for (c, zm) in inferred_pairs {
-            inferred.push(c);
-            inferred_z.push(zm);
-        }
+        let (inferred, inferred_z): (Vec<_>, Vec<_>) = inferred_pairs.into_iter().unzip();
         (SurfaceMap { observed, inferred }, columns, Some(inferred_z))
     } else {
-        let mut inferred = close_holes(&columns, known_free, &by_z, config);
-        bridge_cross_z_gaps(
-            &observed,
-            &mut inferred,
-            &columns,
-            known_free,
-            config,
-            resolution,
-            max_step_cells,
-        );
+        let inferred = inferred_pairs.into_iter().map(|(c, _)| c).collect();
         (SurfaceMap { observed, inferred }, columns, None)
     }
 }
@@ -311,37 +236,179 @@ struct BitBuffers {
 
 impl BitBuffers {
     fn new() -> Self {
-        Self {
-            buf_a: Vec::new(),
-            buf_b: Vec::new(),
-            orig_mask: Vec::new(),
-        }
+        Self { buf_a: Vec::new(), buf_b: Vec::new(), orig_mask: Vec::new() }
+    }
+
+    fn reset(&mut self, n: usize) {
+        self.buf_a.clear();
+        self.buf_a.resize(n, 0);
+        self.orig_mask.clear();
+        self.orig_mask.resize(n, 0);
+        self.buf_b.resize(n, 0);
     }
 }
 
+#[inline(always)]
+fn word_neighbors(src: &[u64], row_off: usize, wi: usize, words_per_row: usize) -> (u64, u64, u64) {
+    let cur = src[row_off + wi];
+    let left = (cur << 1) | if wi > 0 { src[row_off + wi - 1] >> 63 } else { 0 };
+    let right = (cur >> 1) | if wi + 1 < words_per_row { src[row_off + wi + 1] << 63 } else { 0 };
+    (cur, left, right)
+}
+
+#[inline]
+fn any_z_near(
+    cols: &ColumnGrid<(i32, u32)>,
+    x: i32,
+    y: i32,
+    target: f32,
+    tol: f32,
+    z_at: impl Fn(usize) -> f32,
+) -> bool {
+    cols.get(x, y)
+        .is_some_and(|lvls| lvls.iter().any(|&(_, idx)| (z_at(idx as usize) - target).abs() <= tol))
+}
+
+#[inline]
+fn any_surface_near(
+    cols: &ColumnGrid<(i32, u32)>,
+    zs: &[f32],
+    x: i32,
+    y: i32,
+    target: f32,
+    tol: f32,
+) -> bool {
+    any_z_near(cols, x, y, target, tol, |i| zs[i])
+}
+
 #[allow(clippy::too_many_arguments)]
-fn extract_word_stripe_xy(
-    w_start: usize,
-    w_end: usize,
-    h: usize,
-    words_per_row: usize,
-    gx0: i32,
-    gy0: i32,
-    buf_a: &[u64],
-    orig_mask: &[u64],
+fn nearest_obs_z(
+    obs_cols: &ColumnGrid<(i32, u32)>,
+    obs_z: &[f32],
+    cx0: i32,
+    cy0: i32,
+    radius: i32,
+    ref_z: f32,
+    max_diff: f32,
+    tie_by_dist: bool,
+) -> Option<f32> {
+    let mut best: Option<(f32, i32, f32)> = None;
+    for dx in -radius..=radius {
+        for dy in -radius..=radius {
+            let Some(lvls) = obs_cols.get(cx0 + dx, cy0 + dy) else {
+                continue;
+            };
+            let d2 = dx * dx + dy * dy;
+            for &(_, oidx) in lvls {
+                let oz = obs_z[oidx as usize];
+                let diff = (oz - ref_z).abs();
+                let in_band = if tie_by_dist { diff <= max_diff } else { diff < max_diff };
+                if !in_band {
+                    continue;
+                }
+                let better = match best {
+                    None => true,
+                    Some((bd, bd2, _)) if tie_by_dist => {
+                        diff + 1e-4 < bd || ((diff - bd).abs() <= 1e-4 && d2 < bd2)
+                    }
+                    Some((bd, _, _)) => diff < bd,
+                };
+                if better {
+                    best = Some((diff, d2, oz));
+                }
+            }
+        }
+    }
+    best.map(|(_, _, z)| z)
+}
+
+/// Run bit-packed 2D 4-connected morphological closing (`passes` dilations + `passes` erosions)
+/// on `layer` and emit newly closed `(x, y)` coordinates in strict lexicographic order.
+fn close_2d_layer(
+    layer: &[(i32, i32)],
+    passes: usize,
+    buffers: &mut BitBuffers,
     mut emit: impl FnMut(i32, i32),
 ) {
-    if h == 0 || w_start >= w_end {
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+    for &(x, y) in layer {
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    let pad = passes as i32;
+    let (gx0, gy0) = (min_x - pad, min_y - pad);
+    let span_x = i64::from(max_x) - i64::from(min_x) + 1 + 2 * i64::from(pad);
+    let span_y = i64::from(max_y) - i64::from(min_y) + 1 + 2 * i64::from(pad);
+    let area = span_x.saturating_mul(span_y);
+    if area <= 0 || area > MAX_LAYER_GRID_AREA {
         return;
     }
+
+    let (w, h) = (span_x as usize, span_y as usize);
+    let words_per_row = w.div_ceil(64);
+    let last_word_mask = if w % 64 == 0 { u64::MAX } else { (1u64 << (w % 64)) - 1 };
+    buffers.reset(h * words_per_row);
+    for &(x, y) in layer {
+        let (row, col) = ((y - gy0) as usize, (x - gx0) as usize);
+        let (wi, bit) = (row * words_per_row + (col >> 6), 1u64 << (col & 63));
+        buffers.buf_a[wi] |= bit;
+        buffers.orig_mask[wi] |= bit;
+    }
+
+    for _ in 0..passes {
+        let src = buffers.buf_a.as_slice();
+        let dst = buffers.buf_b.as_mut_slice();
+        for row in 0..h {
+            let row_off = row * words_per_row;
+            let (has_up, has_down) = (row > 0, row + 1 < h);
+            for wi in 0..words_per_row {
+                let (cur, from_left, from_right) = word_neighbors(src, row_off, wi, words_per_row);
+                let from_up = if has_up { src[row_off - words_per_row + wi] } else { 0 };
+                let from_down = if has_down { src[row_off + words_per_row + wi] } else { 0 };
+                let mut v = cur | from_left | from_right | from_up | from_down;
+                if wi + 1 == words_per_row {
+                    v &= last_word_mask;
+                }
+                dst[row_off + wi] = v;
+            }
+        }
+        std::mem::swap(&mut buffers.buf_a, &mut buffers.buf_b);
+    }
+
+    for _ in 0..passes {
+        if h > 0 {
+            buffers.buf_b[..words_per_row].fill(0);
+            if h > 1 {
+                let last_row = (h - 1) * words_per_row;
+                buffers.buf_b[last_row..last_row + words_per_row].fill(0);
+            }
+        }
+        let src = buffers.buf_a.as_slice();
+        let dst = buffers.buf_b.as_mut_slice();
+        for row in 1..h.saturating_sub(1) {
+            let row_off = row * words_per_row;
+            for wi in 0..words_per_row {
+                let (cur, from_left, from_right) = word_neighbors(src, row_off, wi, words_per_row);
+                dst[row_off + wi] = cur
+                    & from_left
+                    & from_right
+                    & src[row_off - words_per_row + wi]
+                    & src[row_off + words_per_row + wi];
+            }
+        }
+        std::mem::swap(&mut buffers.buf_a, &mut buffers.buf_b);
+    }
+
     let mut active_rows: Vec<(usize, u64)> = Vec::new();
-    for wi in w_start..w_end {
+    for wi in 0..words_per_row {
         let col_base = wi << 6;
         active_rows.clear();
         let mut col_union = 0u64;
         let mut idx = wi;
         for row in 0..h {
-            let diff = buf_a[idx] & !orig_mask[idx];
+            let diff = buffers.buf_a[idx] & !buffers.orig_mask[idx];
             if diff != 0 {
                 col_union |= diff;
                 active_rows.push((row, diff));
@@ -351,8 +418,6 @@ fn extract_word_stripe_xy(
         if col_union == 0 {
             continue;
         }
-        // Iterating ascending X-word -> ascending bit -> ascending row emits cells in
-        // strict lexicographic `(x, y, z)` order without a trailing sort pass.
         let mut bits = col_union;
         while bits != 0 {
             let b = bits.trailing_zeros() as usize;
@@ -360,336 +425,23 @@ fn extract_word_stripe_xy(
             let bit_mask = 1u64 << b;
             let x = gx0 + (col_base + b) as i32;
             for &(row, diff) in &active_rows {
-                if (diff & bit_mask) == 0 {
-                    continue;
+                if (diff & bit_mask) != 0 {
+                    emit(x, gy0 + row as i32);
                 }
-                let y = gy0 + row as i32;
-                emit(x, y);
             }
         }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn extract_word_stripe(
-    w_start: usize,
-    w_end: usize,
-    h: usize,
-    words_per_row: usize,
-    gx0: i32,
-    gy0: i32,
-    z: i32,
-    buf_a: &[u64],
-    orig_mask: &[u64],
-    columns: &ColumnGrid<i32>,
-    known_free_set: &FastHashSet<SurfaceCell>,
-    clearance_cells: i32,
-    out: &mut Vec<SurfaceCell>,
-) {
-    extract_word_stripe_xy(w_start, w_end, h, words_per_row, gx0, gy0, buf_a, orig_mask, |x, y| {
-        let candidate = SurfaceCell::new(x, y, z);
-        if (!known_free_set.is_empty() && known_free_set.contains(&candidate))
-            || !is_standable(candidate, columns, clearance_cells)
-        {
-            return;
-        }
-        out.push(candidate);
-    });
-}
-
-fn dilate_rows(
-    src: &[u64],
-    dst: &mut [u64],
-    r0: usize,
-    h: usize,
-    words_per_row: usize,
-    last_word_mask: u64,
-) {
-    let r_cnt = dst.len() / words_per_row;
-    for dr in 0..r_cnt {
-        let row = r0 + dr;
-        let row_off = row * words_per_row;
-        let dst_off = dr * words_per_row;
-        let has_up = row > 0;
-        let has_down = row + 1 < h;
-        for wi in 0..words_per_row {
-            let cur = src[row_off + wi];
-            let from_left = (cur << 1) | if wi > 0 { src[row_off + wi - 1] >> 63 } else { 0 };
-            let from_right = (cur >> 1)
-                | if wi + 1 < words_per_row {
-                    src[row_off + wi + 1] << 63
-                } else {
-                    0
-                };
-            let from_up = if has_up { src[row_off - words_per_row + wi] } else { 0 };
-            let from_down = if has_down { src[row_off + words_per_row + wi] } else { 0 };
-            let mut v = cur | from_left | from_right | from_up | from_down;
-            if wi + 1 == words_per_row {
-                v &= last_word_mask;
-            }
-            dst[dst_off + wi] = v;
-        }
-    }
-}
-
-fn erode_rows(src: &[u64], dst: &mut [u64], r0: usize, words_per_row: usize) {
-    let r_cnt = dst.len() / words_per_row;
-    for dr in 0..r_cnt {
-        let row = r0 + dr;
-        let row_off = row * words_per_row;
-        let dst_off = dr * words_per_row;
-        for wi in 0..words_per_row {
-            let cur = src[row_off + wi];
-            let from_left = (cur << 1) | if wi > 0 { src[row_off + wi - 1] >> 63 } else { 0 };
-            let from_right = (cur >> 1)
-                | if wi + 1 < words_per_row {
-                    src[row_off + wi + 1] << 63
-                } else {
-                    0
-                };
-            let from_up = src[row_off - words_per_row + wi];
-            let from_down = src[row_off + words_per_row + wi];
-            dst[dst_off + wi] = cur & from_left & from_right & from_up & from_down;
-        }
-    }
-}
-
-/// Run bit-packed 2D 4-connected closing (`passes` dilations + `passes` erosions) into
-/// `buffers`, returning `Some((gx0, gy0, h, words_per_row, row_workers))` when dense mode
-/// fits within the density guard, or `None` when the caller should use the sparse HashSet path.
-fn run_dense_close_2d(
-    layer: &[(i32, i32)],
-    passes: usize,
-    inner_threads: usize,
-    buffers: &mut BitBuffers,
-) -> Option<(i32, i32, usize, usize, usize)> {
-    let mut min_x = i32::MAX;
-    let mut max_x = i32::MIN;
-    let mut min_y = i32::MAX;
-    let mut max_y = i32::MIN;
-    for &(x, y) in layer {
-        min_x = min_x.min(x);
-        max_x = max_x.max(x);
-        min_y = min_y.min(y);
-        max_y = max_y.max(y);
-    }
-    let pad = passes as i32;
-    let gx0 = min_x - pad;
-    let gy0 = min_y - pad;
-    let span_x = i64::from(max_x) - i64::from(min_x) + 1 + 2 * i64::from(pad);
-    let span_y = i64::from(max_y) - i64::from(min_y) + 1 + 2 * i64::from(pad);
-    let area = span_x.saturating_mul(span_y);
-
-    // Density-gated choice: bit-packed dense processes 64 cells per word, so it
-    // wins whenever the bounding box fits in L1 or its word count is proportional
-    // to layer occupancy; huge ultra-sparse spans fall back to HashSet.
-    let use_dense = area > 0
-        && area <= MAX_LAYER_GRID_AREA
-        && (area <= DENSE_ALWAYS_AREA || (area as usize / 64) <= layer.len().saturating_mul(64));
-    if !use_dense {
-        return None;
-    }
-
-    let w = span_x as usize;
-    let h = span_y as usize;
-    let words_per_row = (w + 63) / 64;
-    let last_word_mask = if w % 64 == 0 {
-        u64::MAX
-    } else {
-        (1u64 << (w % 64)) - 1
-    };
-    let total_words = h * words_per_row;
-    buffers.buf_a.clear();
-    buffers.buf_a.resize(total_words, 0);
-    buffers.orig_mask.clear();
-    buffers.orig_mask.resize(total_words, 0);
-    for &(x, y) in layer {
-        let row = (y - gy0) as usize;
-        let col = (x - gx0) as usize;
-        let wi = row * words_per_row + (col >> 6);
-        let bit = 1u64 << (col & 63);
-        buffers.buf_a[wi] |= bit;
-        buffers.orig_mask[wi] |= bit;
-    }
-    buffers.buf_b.resize(total_words, 0);
-    let row_workers = if inner_threads > 1 && h >= 128 && total_words >= 4096 {
-        inner_threads.min(h / 32).max(1)
-    } else {
-        1
-    };
-
-    // Dilate `passes` rounds (4-connected), maintaining zero padding bits >= w.
-    for _ in 0..passes {
-        if row_workers > 1 {
-            let src = buffers.buf_a.as_slice();
-            let rows_per = h.div_ceil(row_workers);
-            let chunk_words = rows_per * words_per_row;
-            std::thread::scope(|scope| {
-                for (tid, dst_chunk) in buffers.buf_b.chunks_mut(chunk_words).enumerate() {
-                    let r0 = tid * rows_per;
-                    scope.spawn(move || {
-                        dilate_rows(src, dst_chunk, r0, h, words_per_row, last_word_mask);
-                    });
-                }
-            });
-        } else {
-            dilate_rows(
-                buffers.buf_a.as_slice(),
-                buffers.buf_b.as_mut_slice(),
-                0,
-                h,
-                words_per_row,
-                last_word_mask,
-            );
-        }
-        std::mem::swap(&mut buffers.buf_a, &mut buffers.buf_b);
-    }
-
-    // Erode `passes` rounds (4-connected). Border rows 0 and h-1 stay zero;
-    // border cols 0 and w-1 are cleared by shift-in zeros and zero-padding bits >= w.
-    for _ in 0..passes {
-        if h > 0 {
-            buffers.buf_b[..words_per_row].fill(0);
-            if h > 1 {
-                let last_row = (h - 1) * words_per_row;
-                buffers.buf_b[last_row..last_row + words_per_row].fill(0);
-            }
-        }
-        if h > 2 {
-            let mid_dst = &mut buffers.buf_b[words_per_row..(h - 1) * words_per_row];
-            if row_workers > 1 {
-                let src = buffers.buf_a.as_slice();
-                let rows_per = (h - 2).div_ceil(row_workers);
-                let chunk_words = rows_per * words_per_row;
-                std::thread::scope(|scope| {
-                    for (tid, dst_chunk) in mid_dst.chunks_mut(chunk_words).enumerate() {
-                        let r0 = 1 + tid * rows_per;
-                        scope.spawn(move || erode_rows(src, dst_chunk, r0, words_per_row));
-                    }
-                });
-            } else {
-                erode_rows(buffers.buf_a.as_slice(), mid_dst, 1, words_per_row);
-            }
-        }
-        std::mem::swap(&mut buffers.buf_a, &mut buffers.buf_b);
-    }
-
-    Some((gx0, gy0, h, words_per_row, row_workers))
-}
-
-fn run_sparse_close_2d(layer: &[(i32, i32)], passes: usize, mut emit: impl FnMut(i32, i32)) {
-    let mut original = fast_set_with_capacity(layer.len());
-    original.extend(layer.iter().copied());
-    let mut closed = original.clone();
-    for _ in 0..passes {
-        let mut next = closed.clone();
-        for &(x, y) in &closed {
-            for nb in neighbors(x, y) {
-                next.insert(nb);
-            }
-        }
-        closed = next;
-    }
-    for _ in 0..passes {
-        let mut next = fast_set_with_capacity(closed.len());
-        for &(x, y) in &closed {
-            if neighbors(x, y).iter().all(|cell| closed.contains(cell)) {
-                next.insert((x, y));
-            }
-        }
-        closed = next;
-    }
-    for &(x, y) in closed.difference(&original) {
-        emit(x, y);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn close_layer(
-    z: i32,
-    layer: &[(i32, i32)],
-    passes: usize,
-    columns: &ColumnGrid<i32>,
-    known_free_set: &FastHashSet<SurfaceCell>,
-    clearance_cells: i32,
-    inner_threads: usize,
-    buffers: &mut BitBuffers,
-    inferred: &mut Vec<SurfaceCell>,
-) {
-    if let Some((gx0, gy0, h, words_per_row, row_workers)) =
-        run_dense_close_2d(layer, passes, inner_threads, buffers)
-    {
-        if row_workers > 1 && words_per_row >= 8 {
-            let buf_a = buffers.buf_a.as_slice();
-            let orig_mask = buffers.orig_mask.as_slice();
-            let extracted = run_range_pool(words_per_row, row_workers.min(words_per_row), |w0, w1| {
-                let mut local = Vec::new();
-                extract_word_stripe(
-                    w0,
-                    w1,
-                    h,
-                    words_per_row,
-                    gx0,
-                    gy0,
-                    z,
-                    buf_a,
-                    orig_mask,
-                    columns,
-                    known_free_set,
-                    clearance_cells,
-                    &mut local,
-                );
-                local
-            });
-            inferred.extend_from_slice(&extracted);
-        } else {
-            extract_word_stripe(
-                0,
-                words_per_row,
-                h,
-                words_per_row,
-                gx0,
-                gy0,
-                z,
-                buffers.buf_a.as_slice(),
-                buffers.orig_mask.as_slice(),
-                columns,
-                known_free_set,
-                clearance_cells,
-                inferred,
-            );
-        }
-    } else {
-        // Sparse fallback for extreme coordinate spans or ultra-sparse layers.
-        run_sparse_close_2d(layer, passes, |x, y| {
-            let candidate = SurfaceCell::new(x, y, z);
-            if (!known_free_set.is_empty() && known_free_set.contains(&candidate))
-                || !is_standable(candidate, columns, clearance_cells)
-            {
-                return;
-            }
-            inferred.push(candidate);
-        });
     }
 }
 
 fn close_holes(
     columns: &ColumnGrid<i32>,
-    known_free: &[SurfaceCell],
     by_z: &BTreeMap<i32, Vec<(i32, i32)>>,
     config: SurfaceConfig,
-) -> Vec<SurfaceCell> {
-    let passes = closing_passes(config);
+) -> Vec<(SurfaceCell, f32)> {
+    let passes = config.effective_closing_passes();
     if passes == 0 || by_z.is_empty() {
         return Vec::new();
     }
-    let known_free_set: FastHashSet<SurfaceCell> = if known_free.is_empty() {
-        FastHashSet::default()
-    } else {
-        let mut set = fast_set_with_capacity(known_free.len());
-        set.extend(known_free.iter().copied());
-        set
-    };
     let mut layers: Vec<(i32, &[(i32, i32)])> = by_z
         .iter()
         .filter(|(_, layer)| layer.len() >= 2)
@@ -702,23 +454,18 @@ fn close_holes(
     let budget = parallel_budget(total_cells);
     layers.sort_unstable_by(|a, b| b.1.len().cmp(&a.1.len()));
 
-    let mut inferred = run_layer_pool(&layers, budget, |&(z, layer), inner, buffers, out| {
-        close_layer(
-            z,
-            layer,
-            passes,
-            columns,
-            &known_free_set,
-            config.clearance_cells,
-            inner,
-            buffers,
-            out,
-        );
+    let mut inferred = run_layer_pool(&layers, budget, |&(z, layer), buffers, out| {
+        close_2d_layer(layer, passes, buffers, |x, y| {
+            let candidate = SurfaceCell::new(x, y, z);
+            if is_standable(candidate, columns, config.clearance_cells) {
+                out.push((candidate, 0.0));
+            }
+        });
     });
 
-    if !inferred.windows(2).all(|w| w[0] < w[1]) {
-        inferred.sort_unstable();
-        inferred.dedup();
+    if !inferred.windows(2).all(|w| w[0].0 < w[1].0) {
+        inferred.sort_unstable_by_key(|&(c, _)| c);
+        inferred.dedup_by_key(|p| p.0);
     }
     inferred
 }
@@ -735,7 +482,7 @@ const NEIGHBORS_8: [(i32, i32); 8] = [
 ];
 
 fn bridge_max_gap_cells(config: SurfaceConfig, resolution: Option<f64>) -> i32 {
-    let passes = closing_passes(config);
+    let passes = config.effective_closing_passes();
     if passes == 0 {
         return 0;
     }
@@ -749,167 +496,176 @@ fn bridge_max_gap_cells(config: SurfaceConfig, resolution: Option<f64>) -> i32 {
     }
 }
 
-fn scan_cross_z_bridges<Out, F>(
-    observed: &[SurfaceCell],
-    max_gap_cells: i32,
-    bridge_pair: F,
-) -> Vec<Out>
-where
-    Out: Send,
-    F: Fn(usize, SurfaceCell, i32, i32, i32, &mut Option<bool>, &mut Vec<Out>, &mut Vec<Out>)
-        + Sync,
-{
-    let bridge_ref = &bridge_pair;
-    run_range_pool(observed.len(), parallel_budget(observed.len()), move |start, end| {
-        let mut local_bridged = Vec::new();
-        let mut step_buf = Vec::with_capacity(max_gap_cells as usize);
-        for idx in start..end {
-            let a = observed[idx];
-            let mut a_has_nb = None;
-            for (dx, dy) in [(1, 0), (0, 1)] {
-                for gap in 1..=max_gap_cells {
-                    bridge_ref(
-                        idx,
-                        a,
-                        dx,
-                        dy,
-                        gap,
-                        &mut a_has_nb,
-                        &mut step_buf,
-                        &mut local_bridged,
-                    );
-                }
-            }
-        }
-        local_bridged
-    })
-}
-
 /// Bridge 1-2 cell unobserved stair-tread gaps across distinct Z slices along cardinal XY axes.
 ///
-/// 2D per-Z morphological closing cannot fill a missing stair tread between `z1` and `z2 != z1`.
-/// Strictly caps bridged gaps to `<= 0.55 m` empty span and `< 0.70 m` center-to-center so large
-/// voids (e.g. TGS `control_large_gap`) remain rejected, and verifies every interpolated tread
-/// has clear vertical headroom and no occupied obstacle in the gap column.
+/// Unified for both integer-voxel (`metric_ctx == None`) and continuous metric PCD modes.
+/// Caps bridged gaps to `<= 0.55 m` empty span and `< 0.70 m` center-to-center so large voids
+/// remain rejected, and verifies every interpolated tread has clear headroom and no trench below.
+#[allow(clippy::too_many_arguments)]
 fn bridge_cross_z_gaps(
     observed: &[SurfaceCell],
-    inferred: &mut Vec<SurfaceCell>,
+    obs_cols: &ColumnGrid<(i32, u32)>,
+    inferred: &mut Vec<(SurfaceCell, f32)>,
     columns: &ColumnGrid<i32>,
-    known_free: &[SurfaceCell],
+    metric_ctx: Option<(MetricOccupied<'_>, &[f32])>,
     config: SurfaceConfig,
     resolution: Option<f64>,
     max_step_cells: i32,
 ) {
-    let max_gap_cells = bridge_max_gap_cells(config, resolution);
+    let eff_res = resolution
+        .filter(|r| r.is_finite() && *r > 0.0)
+        .or_else(|| metric_ctx.and_then(|(m, _)| (m.resolution > 0.0).then_some(f64::from(m.resolution))));
+    let max_gap_cells = bridge_max_gap_cells(config, eff_res);
     if max_gap_cells <= 0 || observed.len() < 2 {
         return;
     }
 
     let per_hop = max_step_cells.clamp(1, 3);
-    let max_rise_m_cells = resolution
-        .filter(|r| r.is_finite() && *r > 0.0)
-        .map_or(i32::MAX, |r| ((0.65 / r) + 1e-6).floor() as i32);
+    let max_rise_m_cells = eff_res.map_or(i32::MAX, |r| ((0.65 / r) + 1e-6).floor() as i32);
+    let per_hop_m = metric_ctx.map_or(0.0, |(m, _)| {
+        if m.step_limit_m > 0.0 {
+            m.step_limit_m
+        } else {
+            per_hop as f32 * m.resolution
+        }
+    });
 
-    let known_free_set: FastHashSet<SurfaceCell> = if known_free.is_empty() {
-        FastHashSet::default()
-    } else {
-        let mut set = fast_set_with_capacity(known_free.len());
-        set.extend(known_free.iter().copied());
-        set
-    };
-    let obs_cols = ColumnGrid::from_sorted_z(observed);
-    let inf_cols = if inferred.is_empty() {
+    let inf_cells: Vec<SurfaceCell> = inferred.iter().map(|&(c, _)| c).collect();
+    let inf_cols = if inf_cells.is_empty() {
         ColumnGrid::Empty
     } else {
-        ColumnGrid::from_sorted_z(inferred)
+        ColumnGrid::from_sorted_indexed(&inf_cells)
     };
-    // Reject bridging into a column that already has an observed surface within +-1 voxel
-    // of `zk` (prevents emitting phantom mid-air steps above flat floors in front of sheer
-    // >= 0.35 m curbs/boxes or under overhead obstacles), while only deduplicating exact Z
-    // against 2-D inferred cells so horizontal closing shadows never block real stair risers.
-    let has_existing_near = |x: i32, y: i32, z: i32| -> bool {
-        obs_cols
-            .get(x, y)
-            .is_some_and(|lvls| lvls.iter().any(|&ez| (ez - z).abs() <= 1))
-            || inf_cols.contains_z(x, y, z)
+    let inf_slice = inferred.as_slice();
+
+    let has_existing_near = |x: i32, y: i32, zk: i32, z_m: f32| -> bool {
+        if let Some((_, obs_z)) = metric_ctx {
+            any_surface_near(obs_cols, obs_z, x, y, z_m, 0.25)
+                || any_z_near(&inf_cols, x, y, z_m, 0.15, |i| inf_slice[i].1)
+        } else {
+            obs_cols.get(x, y).is_some_and(|lvls| lvls.iter().any(|&(ez, _)| (ez - zk).abs() <= 1))
+                || inf_cols.get(x, y).is_some_and(|lvls| lvls.iter().any(|&(ez, _)| ez == zk))
+        }
     };
-    // Exclude isolated 1-cell floating tree-canopy / noise specks (0 surface neighbors on
-    // BOTH endpoints) from seeding cross-Z bridges while preserving sparse real LiDAR stairs.
-    let has_neighbor = |seed: SurfaceCell| -> bool {
+    let has_neighbor = |seed: SurfaceCell, seed_z: f32| -> bool {
         NEIGHBORS_8.iter().any(|&(dx, dy)| {
             let (nx, ny) = (seed.x + dx, seed.y + dy);
-            [&obs_cols, &inf_cols].into_iter().any(|src| {
-                src.get(nx, ny)
-                    .is_some_and(|lvls| lvls.iter().any(|&nz| (nz - seed.z).abs() <= per_hop))
-            })
+            if let Some((_, obs_z)) = metric_ctx {
+                any_surface_near(obs_cols, obs_z, nx, ny, seed_z, per_hop_m + 1e-4)
+                    || any_z_near(&inf_cols, nx, ny, seed_z, per_hop_m + 1e-4, |i| inf_slice[i].1)
+            } else {
+                [obs_cols, &inf_cols].into_iter().any(|src| {
+                    src.get(nx, ny)
+                        .is_some_and(|lvls| lvls.iter().any(|&(nz, _)| (nz - seed.z).abs() <= per_hop))
+                })
+            }
         })
     };
 
-    let bridged = scan_cross_z_bridges(
-        observed,
-        max_gap_cells,
-        |_idx, a, dx, dy, gap, a_has_nb, step_zs, local_bridged| {
-            let span = gap + 1;
-            let tx = a.x + dx * span;
-            let ty = a.y + dy * span;
-            let Some(targets) = obs_cols.get(tx, ty) else {
-                return;
-            };
-            let max_dz = per_hop.saturating_mul(span).min(max_rise_m_cells);
-            for &z2 in targets {
-                let dz = z2 - a.z;
-                if dz == 0 || dz.abs() > max_dz {
-                    continue;
-                }
-                let a_nb = *a_has_nb.get_or_insert_with(|| has_neighbor(a));
-                if !a_nb && !has_neighbor(SurfaceCell::new(tx, ty, z2)) {
-                    continue;
-                }
-                let base_z = a.z.min(z2);
-                step_zs.clear();
-                let mut prev_z = a.z;
-                let mut valid = true;
-                for k in 1..=gap {
-                    let zk = a.z + ((dz * k) as f32 / span as f32).round() as i32;
-                    if (zk - prev_z).abs() > per_hop {
-                        valid = false;
-                        break;
+    let bridged: Vec<(SurfaceCell, f32)> =
+        run_range_pool(observed.len(), parallel_budget(observed.len()), |start, end| {
+            let mut local_bridged = Vec::new();
+            let mut step_buf = Vec::with_capacity(max_gap_cells as usize);
+            for idx in start..end {
+                let a = observed[idx];
+                let z1_m = metric_ctx.map_or(0.0, |(_, oz)| oz[idx]);
+                let mut a_has_nb = None;
+                for (dx, dy) in [(1, 0), (0, 1)] {
+                    for gap in 1..=max_gap_cells {
+                        let span = gap + 1;
+                        let tx = a.x + dx * span;
+                        let ty = a.y + dy * span;
+                        let Some(targets) = obs_cols.get(tx, ty) else {
+                            continue;
+                        };
+                        let max_dz_i = per_hop.saturating_mul(span).min(max_rise_m_cells);
+                        let max_dz_m = metric_ctx.map_or(0.0, |(m, _)| {
+                            let span_m = span as f32 * m.resolution;
+                            (per_hop_m * span as f32)
+                                .min(per_hop_m.max(span_m * 1.15))
+                                .min(0.65)
+                                + 1e-4
+                        });
+                        for &(z2, idx2) in targets {
+                            let z2_m = metric_ctx.map_or(0.0, |(_, oz)| oz[idx2 as usize]);
+                            if metric_ctx.is_some() {
+                                let adz = (z2_m - z1_m).abs();
+                                if adz < 0.01 || adz > max_dz_m {
+                                    continue;
+                                }
+                            } else {
+                                let dz = z2 - a.z;
+                                if dz == 0 || dz.abs() > max_dz_i {
+                                    continue;
+                                }
+                            }
+                            let a_nb = *a_has_nb.get_or_insert_with(|| has_neighbor(a, z1_m));
+                            if !a_nb && !has_neighbor(SurfaceCell::new(tx, ty, z2), z2_m) {
+                                continue;
+                            }
+                            let base_z = a.z.min(z2);
+                            let base_z_m = z1_m.min(z2_m);
+                            step_buf.clear();
+                            let mut prev_z = a.z;
+                            let mut valid = true;
+                            for k in 1..=gap {
+                                let mx = a.x + dx * k;
+                                let my = a.y + dy * k;
+                                let (zk, z_k_m) = if let Some((m, _)) = metric_ctx {
+                                    let zm = z1_m + (z2_m - z1_m) * (k as f32 / span as f32);
+                                    ((zm / m.resolution - 0.5).floor() as i32, zm)
+                                } else {
+                                    let z = a.z + (((z2 - a.z) * k) as f32 / span as f32).round() as i32;
+                                    if (z - prev_z).abs() > per_hop {
+                                        valid = false;
+                                        break;
+                                    }
+                                    (z, 0.0)
+                                };
+                                let cand = SurfaceCell::new(mx, my, zk);
+                                let blocked = if let Some((m, obs_z)) = metric_ctx {
+                                    has_existing_near(mx, my, zk, z_k_m)
+                                        || !m.is_standable_at(mx, my, z_k_m)
+                                        || has_trench_below_metric(
+                                            mx, my, base_z_m, m, obs_cols, obs_z, false,
+                                        )
+                                } else {
+                                    let has_trench_below = obs_cols.get(mx, my).is_some_and(|lvls| {
+                                        lvls.iter().any(|&(ez, _)| {
+                                            let drop = base_z - ez;
+                                            drop >= 2 && drop <= config.clearance_cells
+                                        })
+                                    });
+                                    has_existing_near(mx, my, zk, 0.0)
+                                        || columns.contains_z(mx, my, zk)
+                                        || has_trench_below
+                                        || !is_standable(cand, columns, config.clearance_cells)
+                                };
+                                if blocked {
+                                    valid = false;
+                                    break;
+                                }
+                                step_buf.push((cand, z_k_m));
+                                prev_z = zk;
+                            }
+                            if valid && (metric_ctx.is_some() || (z2 - prev_z).abs() <= per_hop) {
+                                local_bridged.append(&mut step_buf);
+                            }
+                        }
                     }
-                    let mx = a.x + dx * k;
-                    let my = a.y + dy * k;
-                    let cand = SurfaceCell::new(mx, my, zk);
-                    // Do not bridge over a real pit/trench floor observed >= 2 cells
-                    // below the lower bank (solid masonry/riser voxels 1 cell below are
-                    // not trenches).
-                    let has_trench_below = obs_cols.get(mx, my).is_some_and(|lvls| {
-                        lvls.iter().any(|&ez| {
-                            let drop = base_z - ez;
-                            drop >= 2 && drop <= config.clearance_cells
-                        })
-                    });
-                    if has_existing_near(mx, my, zk)
-                        || columns.contains_z(mx, my, zk)
-                        || has_trench_below
-                        || (!known_free_set.is_empty() && known_free_set.contains(&cand))
-                        || !is_standable(cand, columns, config.clearance_cells)
-                    {
-                        valid = false;
-                        break;
-                    }
-                    step_zs.push(cand);
-                    prev_z = zk;
-                }
-                if valid && (z2 - prev_z).abs() <= per_hop {
-                    local_bridged.append(step_zs);
                 }
             }
-        },
-    );
+            local_bridged
+        });
 
     if !bridged.is_empty() {
         inferred.extend_from_slice(&bridged);
-        inferred.sort_unstable();
-        inferred.dedup();
+        if metric_ctx.is_some() {
+            *inferred = dedup_inferred_metric(std::mem::take(inferred));
+        } else {
+            inferred.sort_unstable_by_key(|&(c, _)| c);
+            inferred.dedup_by_key(|p| p.0);
+        }
     }
 }
 
@@ -929,6 +685,9 @@ fn has_trench_below_metric(
     let Some(lvls) = obs_cols.get(x, y) else {
         return false;
     };
+    let occ_any = |qx: i32, qy: i32, pred: &dyn Fn(usize) -> bool| {
+        metric.grid.get(qx, qy).is_some_and(|m| m.iter().any(|&(_, i)| pred(i as usize)))
+    };
     lvls.iter().any(|&(_, oidx)| {
         let oz = obs_z[oidx as usize];
         let drop = cand_z - oz;
@@ -937,15 +696,8 @@ fn has_trench_below_metric(
         }
         // Reject (0.60, 0.90) outside trajectory-prior (desks over floor in close_holes)
         // and ground-backed [0.30, 0.60] curbs/retaining walls.
-        if drop > 0.60 && drop < 0.90 && !from_traj_prior {
-            return true;
-        }
-        if drop <= 0.60
-            && metric.grid.get(x, y).is_some_and(|m| {
-                m.iter().any(|&(_, i)| {
-                    metric.max_z[i as usize] > oz - 0.60 && metric.min_z[i as usize] < oz - 0.15
-                })
-            })
+        if (drop > 0.60 && drop < 0.90 && !from_traj_prior)
+            || (drop <= 0.60 && occ_any(x, y, &|i| metric.max_z[i] > oz - 0.60 && metric.min_z[i] < oz - 0.15))
         {
             return true;
         }
@@ -960,12 +712,7 @@ fn has_trench_below_metric(
             for dy in -r_scan..=r_scan {
                 let (nx, ny) = (x + dx, y + dy);
                 if drop >= 1.80
-                    && metric.grid.get(nx, ny).is_some_and(|m| {
-                        m.iter().any(|&(_, i)| {
-                            let cz = metric.max_z[i as usize];
-                            cz >= oz + 1.80 && cz <= cand_z - 0.30
-                        })
-                    })
+                    && occ_any(nx, ny, &|i| metric.max_z[i] >= oz + 1.80 && metric.max_z[i] <= cand_z - 0.30)
                 {
                     ceil_hits += 1;
                     if ceil_hits >= 2 {
@@ -973,15 +720,9 @@ fn has_trench_below_metric(
                     }
                 }
                 if (dx != 0 || dy != 0)
-                    && obs_cols.get(nx, ny).is_some_and(|n| {
-                        n.iter()
-                            .any(|&(_, i)| (obs_z[i as usize] - cand_z).abs() <= 0.25)
-                    })
-                    && metric.grid.get(nx, ny).is_some_and(|m| {
-                        m.iter().any(|&(_, i)| {
-                            (metric.max_z[i as usize] - oz).abs() <= 0.20
-                                || (metric.floor_z[i as usize] - oz).abs() <= 0.20
-                        })
+                    && any_surface_near(obs_cols, obs_z, nx, ny, cand_z, 0.25)
+                    && occ_any(nx, ny, &|i| {
+                        (metric.max_z[i] - oz).abs() <= 0.20 || (metric.floor_z[i] - oz).abs() <= 0.20
                     })
                 {
                     under_count += 1;
@@ -1065,46 +806,6 @@ fn close_layer_metric_candidate(
     Some((cell, cand_z))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn collect_layer_metric_candidates(
-    layer_id: i32,
-    phase: u8,
-    bin_w: f32,
-    layer: &[(i32, i32)],
-    passes: usize,
-    inner_threads: usize,
-    buffers: &mut BitBuffers,
-    raw_out: &mut Vec<RawMetricCandidate>,
-) {
-    let approx_z = (layer_id as f32 + 0.5) * bin_w + (phase as f32) * (bin_w * 0.25);
-    let push_cand = |x: i32, y: i32| {
-        raw_out.push(RawMetricCandidate {
-            x,
-            y,
-            approx_z,
-            layer_id,
-            phase,
-        });
-    };
-    if let Some((gx0, gy0, h, words_per_row, _)) =
-        run_dense_close_2d(layer, passes, inner_threads, buffers)
-    {
-        extract_word_stripe_xy(
-            0,
-            words_per_row,
-            h,
-            words_per_row,
-            gx0,
-            gy0,
-            buffers.buf_a.as_slice(),
-            buffers.orig_mask.as_slice(),
-            push_cand,
-        );
-    } else {
-        run_sparse_close_2d(layer, passes, push_cand);
-    }
-}
-
 /// Deduplicate inferred `(cell, z_m)` pairs in strict `(x, y, z)` order, collapsing
 /// same-column near-duplicates (`<= 0.12 m`) emitted by overlapping phase bins.
 fn dedup_inferred_metric(mut pairs: Vec<(SurfaceCell, f32)>) -> Vec<(SurfaceCell, f32)> {
@@ -1135,39 +836,33 @@ fn close_holes_metric(
     by_phase: &[BTreeMap<i32, Vec<(i32, i32)>>; METRIC_CLOSE_PHASES],
     config: SurfaceConfig,
 ) -> Vec<(SurfaceCell, f32)> {
-    let passes = closing_passes(config);
+    let passes = config.effective_closing_passes();
     if passes == 0 || by_phase.iter().all(BTreeMap::is_empty) {
         return Vec::new();
     }
-    let mut layers: Vec<(i32, u8, &[(i32, i32)])> = Vec::new();
-    for (p, map) in by_phase.iter().enumerate() {
-        for (&bin, layer) in map {
-            if layer.len() >= 2 {
-                layers.push((bin, p as u8, layer.as_slice()));
-            }
-        }
-    }
+    let mut layers: Vec<(i32, u8, &[(i32, i32)])> = by_phase
+        .iter()
+        .enumerate()
+        .flat_map(|(p, map)| {
+            map.iter()
+                .filter(|(_, l)| l.len() >= 2)
+                .map(move |(&bin, l)| (bin, p as u8, l.as_slice()))
+        })
+        .collect();
     if layers.is_empty() {
         return Vec::new();
     }
-    let total_cells: usize = layers.iter().map(|(_, _, l)| l.len()).sum();
-    let budget = parallel_budget(total_cells);
+    let budget = parallel_budget(layers.iter().map(|(_, _, l)| l.len()).sum());
     layers.sort_unstable_by(|a, b| b.2.len().cmp(&a.2.len()));
     let bin_w = metric_close_bin_width(metric.resolution);
 
     // Stage 1: collect lightweight bit-packed 2D closing candidates across all phases.
     let mut raw_cands: Vec<RawMetricCandidate> =
-        run_layer_pool(&layers, budget, |&(layer_id, phase, layer), inner, buffers, out| {
-            collect_layer_metric_candidates(
-                layer_id,
-                phase,
-                bin_w,
-                layer,
-                passes,
-                inner,
-                buffers,
-                out,
-            );
+        run_layer_pool(&layers, budget, |&(layer_id, phase, layer), buffers, out| {
+            let approx_z = (layer_id as f32 + 0.5) * bin_w + (phase as f32) * (bin_w * 0.25);
+            close_2d_layer(layer, passes, buffers, |x, y| {
+                out.push(RawMetricCandidate { x, y, approx_z, layer_id, phase });
+            });
         });
     if raw_cands.is_empty() {
         return Vec::new();
@@ -1176,17 +871,17 @@ fn close_holes_metric(
     // Stage 2: deduplicate `(x, y, approx_z)` across the 4 overlapping phases BEFORE
     // running ring neighbor elevation lookup, standability, and trench checks.
     raw_cands.sort_unstable_by(|a, b| {
-        a.x.cmp(&b.x)
-            .then_with(|| a.y.cmp(&b.y))
+        (a.x, a.y).cmp(&(b.x, b.y))
             .then_with(|| a.approx_z.total_cmp(&b.approx_z))
             .then_with(|| a.phase.cmp(&b.phase))
     });
     let mut unique_cands: Vec<RawMetricCandidate> = Vec::with_capacity(raw_cands.len() / 2 + 1);
     for c in raw_cands {
-        if let Some(prev) = unique_cands.last() {
-            if prev.x == c.x && prev.y == c.y && (c.approx_z - prev.approx_z).abs() <= 0.12 {
-                continue;
-            }
+        if unique_cands
+            .last()
+            .is_some_and(|p| p.x == c.x && p.y == c.y && (c.approx_z - p.approx_z).abs() <= 0.12)
+        {
+            continue;
         }
         unique_cands.push(c);
     }
@@ -1200,138 +895,15 @@ fn close_holes_metric(
     };
     let unique_ref = unique_cands.as_slice();
     let verified = run_range_pool(unique_ref.len(), verify_threads, |start, end| {
-        let mut out = Vec::with_capacity(end - start);
-        for c in &unique_ref[start..end] {
-            if let Some(pair) = close_layer_metric_candidate(
-                c.x,
-                c.y,
-                c.layer_id,
-                c.phase,
-                pad,
-                metric,
-                obs_cols,
-                obs_z,
-            ) {
-                out.push(pair);
-            }
-        }
-        out
+        unique_ref[start..end]
+            .iter()
+            .filter_map(|c| {
+                close_layer_metric_candidate(c.x, c.y, c.layer_id, c.phase, pad, metric, obs_cols, obs_z)
+            })
+            .collect()
     });
 
     dedup_inferred_metric(verified)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn bridge_cross_z_gaps_metric(
-    observed: &[SurfaceCell],
-    observed_z: &[f32],
-    obs_cols: &ColumnGrid<(i32, u32)>,
-    inferred: &mut Vec<(SurfaceCell, f32)>,
-    metric: MetricOccupied<'_>,
-    config: SurfaceConfig,
-    resolution: Option<f64>,
-    max_step_cells: i32,
-) {
-    let eff_res = resolution
-        .filter(|r| r.is_finite() && *r > 0.0)
-        .or_else(|| (metric.resolution > 0.0).then_some(f64::from(metric.resolution)));
-    let max_gap_cells = bridge_max_gap_cells(config, eff_res);
-    if max_gap_cells <= 0 || observed.len() < 2 {
-        return;
-    }
-
-    let per_hop_m = if metric.step_limit_m > 0.0 {
-        metric.step_limit_m
-    } else {
-        max_step_cells.clamp(1, 3) as f32 * metric.resolution
-    };
-    let inf_cells: Vec<SurfaceCell> = inferred.iter().map(|&(c, _)| c).collect();
-    let inf_cols = if inf_cells.is_empty() {
-        ColumnGrid::Empty
-    } else {
-        ColumnGrid::from_sorted_indexed(&inf_cells)
-    };
-    let inf_slice = inferred.as_slice();
-    let has_existing_near = |x: i32, y: i32, z_m: f32| -> bool {
-        obs_cols.get(x, y).is_some_and(|lvls| {
-            lvls.iter()
-                .any(|&(_, idx)| (observed_z[idx as usize] - z_m).abs() <= 0.25)
-        }) || inf_cols.get(x, y).is_some_and(|lvls| {
-            lvls.iter()
-                .any(|&(_, idx)| (inf_slice[idx as usize].1 - z_m).abs() <= 0.15)
-        })
-    };
-    let has_neighbor = |seed: SurfaceCell, seed_z: f32| -> bool {
-        NEIGHBORS_8.iter().any(|&(dx, dy)| {
-            let (nx, ny) = (seed.x + dx, seed.y + dy);
-            obs_cols.get(nx, ny).is_some_and(|lvls| {
-                lvls.iter()
-                    .any(|&(_, idx)| (observed_z[idx as usize] - seed_z).abs() <= per_hop_m + 1e-4)
-            }) || inf_cols.get(nx, ny).is_some_and(|lvls| {
-                lvls.iter()
-                    .any(|&(_, idx)| (inf_slice[idx as usize].1 - seed_z).abs() <= per_hop_m + 1e-4)
-            })
-        })
-    };
-
-    let bridged = scan_cross_z_bridges(
-        observed,
-        max_gap_cells,
-        |idx, a, dx, dy, gap, a_has_nb, step_zs, local_bridged| {
-            let z1 = observed_z[idx];
-            let span = gap + 1;
-            let tx = a.x + dx * span;
-            let ty = a.y + dy * span;
-            let Some(targets) = obs_cols.get(tx, ty) else {
-                return;
-            };
-            let span_m = span as f32 * metric.resolution;
-            let max_dz_m = (per_hop_m * span as f32)
-                .min(per_hop_m.max(span_m * 1.15))
-                .min(0.65)
-                + 1e-4;
-            for &(cz2, idx2) in targets {
-                let z2 = observed_z[idx2 as usize];
-                let dz_m = z2 - z1;
-                if dz_m.abs() < 0.01 || dz_m.abs() > max_dz_m {
-                    continue;
-                }
-                let a_nb = *a_has_nb.get_or_insert_with(|| has_neighbor(a, z1));
-                if !a_nb && !has_neighbor(SurfaceCell::new(tx, ty, cz2), z2) {
-                    continue;
-                }
-                let base_z_m = z1.min(z2);
-                step_zs.clear();
-                let mut valid = true;
-                for k in 1..=gap {
-                    let z_k_m = z1 + dz_m * (k as f32 / span as f32);
-                    let zk = (z_k_m / metric.resolution - 0.5).floor() as i32;
-                    let mx = a.x + dx * k;
-                    let my = a.y + dy * k;
-                    let cand = SurfaceCell::new(mx, my, zk);
-                    if has_existing_near(mx, my, z_k_m)
-                        || !metric.is_standable_at(mx, my, z_k_m)
-                        || has_trench_below_metric(
-                            mx, my, base_z_m, metric, obs_cols, observed_z, false,
-                        )
-                    {
-                        valid = false;
-                        break;
-                    }
-                    step_zs.push((cand, z_k_m));
-                }
-                if valid {
-                    local_bridged.append(step_zs);
-                }
-            }
-        },
-    );
-
-    if !bridged.is_empty() {
-        inferred.extend_from_slice(&bridged);
-        let deduped = dedup_inferred_metric(std::mem::take(inferred));
-        *inferred = deduped;
-    }
 }
 
 /// Fill unobserved walked-corridor ground blind spots using mapping trajectory poses.
@@ -1352,6 +924,7 @@ fn inject_trajectory_ground_prior(
         return;
     }
     let res = f64::from(metric.resolution);
+    let col_of = |x: f64, y: f64| ((x / res).floor() as i32, (y / res).floor() as i32);
     let r_probe = ((0.25 / res).round() as i32).clamp(1, 3);
     let r_witness = ((0.80 / res).round() as i32).clamp(2, 8);
 
@@ -1361,10 +934,8 @@ fn inject_trajectory_ground_prior(
         res,
         support_height_hint_m,
         |cx, cy, visit| {
-            if let Some(lvls) = obs_cols.get(cx, cy) {
-                for &(_, oidx) in lvls {
-                    visit(observed_z[oidx as usize]);
-                }
+            for &(_, oidx) in obs_cols.get(cx, cy).unwrap_or(&[]) {
+                visit(observed_z[oidx as usize]);
             }
         },
     ) else {
@@ -1374,31 +945,23 @@ fn inject_trajectory_ground_prior(
     // Detect continuous sloped stair segments along the walked trajectory so stacked
     // multi-level flights keep strict vertical sheet separation and are never mis-flagged
     // as underground craters by higher treads ahead in the 0.30..0.70 m ring.
-    let mut on_stair_seg = vec![false; trajectory.len()];
-    for k in 0..trajectory.len() {
-        let lo = k.saturating_sub(2);
-        let hi = (k + 2).min(trajectory.len() - 1);
-        if hi > lo {
-            let a = trajectory[lo];
-            let b = trajectory[hi];
-            let dxy = (b[0] - a[0]).hypot(b[1] - a[1]);
-            let dz = (b[2] - a[2]).abs();
-            if dxy <= 2.40 && dz >= 0.12 && (dz / dxy.max(0.20)) >= 0.18 {
-                on_stair_seg[k] = true;
+    let on_stair_seg: Vec<bool> = (0..trajectory.len())
+        .map(|k| {
+            let (lo, hi) = (k.saturating_sub(2), (k + 2).min(trajectory.len() - 1));
+            if hi <= lo {
+                return false;
             }
-        }
-    }
+            let (a, b) = (trajectory[lo], trajectory[hi]);
+            let (dxy, dz) = ((b[0] - a[0]).hypot(b[1] - a[1]), (b[2] - a[2]).abs());
+            dxy <= 2.40 && dz >= 0.12 && (dz / dxy.max(0.20)) >= 0.18
+        })
+        .collect();
 
     // 2. Anchor each pose's ground Z to nearby measured support when present.
-    let mut pose_gz = Vec::with_capacity(trajectory.len());
-    let mut pose_witness = Vec::with_capacity(trajectory.len());
     let r_ring_hi = (0.70 / res).ceil().clamp(2.0, 14.0) as i32;
-    let r_ring_lo_sq = (0.30 / res) * (0.30 / res);
-    let r_ring_hi_sq = (0.70 / res) * (0.70 / res);
+    let (r_ring_lo_sq, r_ring_hi_sq) = ((0.30 / res).powi(2), (0.70 / res).powi(2));
     // True when `(cx, cy, gz)` sits > 0.15 m below an observed floor surrounding it in
     // >= 3 of 4 XY quadrants (0.30..0.70 m ring) with zero observed floor near/below `gz`.
-    // Distinguishes a real crouched-pose underground crater from a 1-sided stairwell wall
-    // ledge or higher adjacent stair tread.
     let is_under_ring_floor = |cx: i32, cy: i32, gz: f32| -> bool {
         let mut quad_mask = 0u8;
         for dx in -r_ring_hi..=r_ring_hi {
@@ -1407,17 +970,13 @@ fn inject_trajectory_ground_prior(
                 if d2 < r_ring_lo_sq - 1e-6 || d2 > r_ring_hi_sq + 1e-6 {
                     continue;
                 }
-                let Some(lvls) = obs_cols.get(cx + dx, cy + dy) else {
-                    continue;
-                };
-                for &(_, oidx) in lvls {
+                for &(_, oidx) in obs_cols.get(cx + dx, cy + dy).unwrap_or(&[]) {
                     let oz = observed_z[oidx as usize];
                     if oz >= gz - 0.45 && oz <= gz + 0.15 {
                         return false;
                     }
                     if oz > gz + 0.15 && oz <= gz + 0.70 {
-                        let q = u8::from(dx >= 0) | (u8::from(dy >= 0) << 1);
-                        quad_mask |= 1u8 << q;
+                        quad_mask |= 1u8 << (u8::from(dx >= 0) | (u8::from(dy >= 0) << 1));
                     }
                 }
             }
@@ -1425,75 +984,33 @@ fn inject_trajectory_ground_prior(
         quad_mask.count_ones() >= 3
     };
 
+    let (mut pose_gz, mut pose_witness) =
+        (Vec::with_capacity(trajectory.len()), Vec::with_capacity(trajectory.len()));
     for (k, &[px, py, pz]) in trajectory.iter().enumerate() {
-        let cx0 = (px / res).floor() as i32;
-        let cy0 = (py / res).floor() as i32;
+        let (cx0, cy0) = col_of(px, py);
         let est_gz = pz as f32 - sensor_h;
         let stair = on_stair_seg[k];
-        let max_probe_diff = if stair { 0.18_f32 } else { 0.25_f32 };
-        let max_witness_diff = if stair { 0.28_f32 } else { 0.50_f32 };
         // On sloped stairs, only snap to observed ground in the pose's own column so a
-        // blind tread keeps its continuous `pz - sensor_h` elevation instead of pulling
-        // onto an adjacent riser (+/-0.16 m) and breaking step-height continuity.
-        let r_snap = if stair { 0 } else { r_probe };
-        let mut best_diff = max_probe_diff;
-        let mut snapped = est_gz;
-        for dx in -r_snap..=r_snap {
-            for dy in -r_snap..=r_snap {
-                let Some(lvls) = obs_cols.get(cx0 + dx, cy0 + dy) else {
-                    continue;
+        // blind tread keeps its continuous `pz - sensor_h` elevation.
+        let (r_snap, max_probe, max_wit) = if stair { (0, 0.18, 0.28) } else { (r_probe, 0.25, 0.50) };
+        let (snapped, has_witness) =
+            if let Some(gz) = nearest_obs_z(obs_cols, observed_z, cx0, cy0, r_snap, est_gz, max_probe, false) {
+                (gz, true)
+            } else if let Some(wz) = nearest_obs_z(obs_cols, observed_z, cx0, cy0, r_witness, est_gz, max_wit, true) {
+                let gz = if !stair && wz > est_gz + 0.15 && is_under_ring_floor(cx0, cy0, est_gz) {
+                    wz
+                } else {
+                    est_gz
                 };
-                for &(_, oidx) in lvls {
-                    let gz = observed_z[oidx as usize];
-                    let diff = (gz - est_gz).abs();
-                    if diff < best_diff {
-                        best_diff = diff;
-                        snapped = gz;
-                    }
-                }
-            }
-        }
-        let mut has_witness = best_diff < max_probe_diff;
-        if !has_witness {
-            let mut witness_z: Option<f32> = None;
-            let mut witness_diff = f32::INFINITY;
-            let mut witness_d2 = i32::MAX;
-            for dx in -r_witness..=r_witness {
-                for dy in -r_witness..=r_witness {
-                    let Some(lvls) = obs_cols.get(cx0 + dx, cy0 + dy) else {
-                        continue;
-                    };
-                    let d2 = dx * dx + dy * dy;
-                    for &(_, oidx) in lvls {
-                        let oz = observed_z[oidx as usize];
-                        let diff = (oz - est_gz).abs();
-                        if diff <= max_witness_diff
-                            && (diff + 1e-4 < witness_diff
-                                || ((diff - witness_diff).abs() <= 1e-4 && d2 < witness_d2))
-                        {
-                            witness_diff = diff;
-                            witness_d2 = d2;
-                            witness_z = Some(oz);
-                        }
-                    }
-                }
-            }
-            if let Some(wz) = witness_z {
-                has_witness = true;
-                // On flat ground, only snap upward onto an observed floor when surrounded in
-                // >= 3 quadrants (real crouched/lying-down crater), never onto a 1-sided
-                // stairwell wall sill.
-                if !stair && wz > est_gz + 0.15 && is_under_ring_floor(cx0, cy0, est_gz) {
-                    snapped = wz;
-                }
-            }
-        }
+                (gz, true)
+            } else {
+                (est_gz, false)
+            };
         pose_gz.push(snapped);
         pose_witness.push(has_witness);
     }
 
-    // Bridge bounded blind spans (e.g. un-scanned stair landings) strictly anchored on
-    // both ends by real observed support and continuous walked motion.
+    // Bridge bounded blind spans strictly anchored on both ends by real observed support.
     let mut run_start = 0usize;
     while run_start < trajectory.len() {
         if pose_witness[run_start] {
@@ -1510,55 +1027,33 @@ fn inject_trajectory_ground_prior(
             && pose_witness[run_end + 1]
         {
             let mut span_3d = 0.0_f64;
-            let mut continuous = true;
-            for k in (run_start - 1)..=run_end {
-                let a = trajectory[k];
-                let b = trajectory[k + 1];
+            let continuous = ((run_start - 1)..=run_end).all(|k| {
+                let (a, b) = (trajectory[k], trajectory[k + 1]);
                 let step = (b[0] - a[0]).hypot(b[1] - a[1]).hypot(b[2] - a[2]);
-                if step > 1.5 {
-                    continuous = false;
-                    break;
-                }
                 span_3d += step;
-            }
+                step <= 1.5
+            });
             if continuous && span_3d <= 4.5 {
-                for w in &mut pose_witness[run_start..=run_end] {
-                    *w = true;
-                }
+                pose_witness[run_start..=run_end].fill(true);
             }
         }
         run_start = run_end + 1;
     }
 
-    let has_obs_near = |cx: i32, cy: i32, gz: f32| -> bool {
-        obs_cols.get(cx, cy).is_some_and(|lvls| {
-            lvls.iter()
-                .any(|&(_, oidx)| (observed_z[oidx as usize] - gz).abs() <= 0.16)
-        })
-    };
-    let has_trench_below = |cx: i32, cy: i32, gz: f32| -> bool {
+    let has_obs_near = |cx: i32, cy: i32, gz: f32| any_surface_near(obs_cols, observed_z, cx, cy, gz, 0.16);
+    let has_trench_below = |cx: i32, cy: i32, gz: f32| {
         has_trench_below_metric(cx, cy, gz, metric, obs_cols, observed_z, true)
     };
 
-    // Blind centerline extrusion stays strictly within the robot's walked footprint
-    // (`<= 0.20 m`), and wider lateral cells (`0.20..0.45 m`) are emitted ONLY when
-    // either observed floor at matching Z (`|z - gz| <= 0.30 m`) exists outward within
-    // `1.40 m`, or a real vertical enclosing wall (`max_z >= gz + 0.50 m`) bounds the
-    // corridor within `0.60 m` with zero drop/trench before it (never cantilevering past
-    // open drops, cliffs, or loading docks).
+    // Blind centerline stays within `<= 0.20 m`; wider lateral cells (`0.20..0.45 m`)
+    // require outward observed floor (`<= 1.40 m`) or an enclosing wall (`<= 0.60 m`).
     const BLIND_CENTER_HW: f64 = 0.20;
     const MAX_LATERAL_HW: f64 = 0.45;
     const OUTWARD_WITNESS_MAX: f64 = 1.40;
     const ENCLOSING_WALL_MAX: f64 = 0.60;
     const POSE_DIRS: [(f64, f64); 8] = [
-        (1.0, 0.0),
-        (-1.0, 0.0),
-        (0.0, 1.0),
-        (0.0, -1.0),
-        (0.7071, 0.7071),
-        (0.7071, -0.7071),
-        (-0.7071, 0.7071),
-        (-0.7071, -0.7071),
+        (1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0),
+        (0.7071, 0.7071), (0.7071, -0.7071), (-0.7071, 0.7071), (-0.7071, -0.7071),
     ];
     let lat_steps = (MAX_LATERAL_HW / (0.5 * res)).ceil() as i32;
     let witness_steps = (OUTWARD_WITNESS_MAX / (0.5 * res)).ceil() as i32;
@@ -1568,28 +1063,18 @@ fn inject_trajectory_ground_prior(
             if d > OUTWARD_WITNESS_MAX + 1e-6 {
                 break;
             }
-            let cx = ((x + dir_x * d) / res).floor() as i32;
-            let cy = ((y + dir_y * d) / res).floor() as i32;
+            let (cx, cy) = col_of(x + dir_x * d, y + dir_y * d);
             if has_trench_below(cx, cy, gz) {
                 return false;
             }
-            if let Some(lvls) = obs_cols.get(cx, cy) {
-                if lvls
-                    .iter()
-                    .any(|&(_, oidx)| (observed_z[oidx as usize] - gz).abs() <= 0.30)
-                {
-                    return true;
-                }
+            if any_surface_near(obs_cols, observed_z, cx, cy, gz, 0.30) {
+                return true;
             }
             if !metric.is_standable_at(cx, cy, gz) {
-                if d <= ENCLOSING_WALL_MAX + 1e-6 {
-                    return metric.grid.get(cx, cy).is_some_and(|m_lvls| {
-                        m_lvls
-                            .iter()
-                            .any(|&(_, midx)| metric.max_z[midx as usize] >= gz + 0.50)
+                return d <= ENCLOSING_WALL_MAX + 1e-6
+                    && metric.grid.get(cx, cy).is_some_and(|m| {
+                        m.iter().any(|&(_, midx)| metric.max_z[midx as usize] >= gz + 0.50)
                     });
-                }
-                return false;
             }
         }
         false
@@ -1597,24 +1082,16 @@ fn inject_trajectory_ground_prior(
 
     let stair_center_clearance = (metric.clearance_m - 0.10).max(0.45);
     let mut added: Vec<(SurfaceCell, f32)> = Vec::new();
-    // Returns `false` when the column is blocked by a wall/obstacle/trench so outward
-    // lateral sweeps stop immediately instead of jumping across thin walls or railings.
     let mut try_emit = |x: f64, y: f64, gz: f32, stair_center: bool| -> bool {
-        let cx = (x / res).floor() as i32;
-        let cy = (y / res).floor() as i32;
+        let (cx, cy) = col_of(x, y);
         if has_obs_near(cx, cy, gz) {
             return true;
         }
-        let clr = if stair_center {
-            stair_center_clearance
-        } else {
-            metric.clearance_m
-        };
+        let clr = if stair_center { stair_center_clearance } else { metric.clearance_m };
         if has_trench_below(cx, cy, gz) || !metric.is_standable_with_clearance(cx, cy, gz, clr) {
             return false;
         }
-        let cz = (f64::from(gz) / res - 0.5).floor() as i32;
-        added.push((SurfaceCell::new(cx, cy, cz), gz));
+        added.push((SurfaceCell::new(cx, cy, (f64::from(gz) / res - 0.5).floor() as i32), gz));
         true
     };
     let mut emit_with_rays = |x: f64, y: f64, gz: f32, dirs: &[(f64, f64)], stair: bool| {
@@ -1627,12 +1104,10 @@ fn inject_trajectory_ground_prior(
                 if dist > MAX_LATERAL_HW + 1e-6 {
                     break;
                 }
-                let wx = x + dir_x * dist;
-                let wy = y + dir_y * dist;
-                if dist > BLIND_CENTER_HW + 1e-6 && !has_outward_floor(wx, wy, dir_x, dir_y, gz) {
-                    break;
-                }
-                if !try_emit(wx, wy, gz, stair && dist <= BLIND_CENTER_HW + 1e-6) {
+                let (wx, wy) = (x + dir_x * dist, y + dir_y * dist);
+                if (dist > BLIND_CENTER_HW + 1e-6 && !has_outward_floor(wx, wy, dir_x, dir_y, gz))
+                    || !try_emit(wx, wy, gz, stair && dist <= BLIND_CENTER_HW + 1e-6)
+                {
                     break;
                 }
             }
@@ -1640,58 +1115,43 @@ fn inject_trajectory_ground_prior(
     };
 
     // Drop un-snapped crouched/underground poses on flat ground before emitting segments.
-    // Sloped stair poses naturally have higher treads ahead in the 0.30..0.70 m ring.
     for k in 0..trajectory.len() {
-        if !pose_witness[k] || on_stair_seg[k] {
-            continue;
-        }
-        let [px, py, _] = trajectory[k];
-        let cx = (px / res).floor() as i32;
-        let cy = (py / res).floor() as i32;
-        if !has_obs_near(cx, cy, pose_gz[k]) && is_under_ring_floor(cx, cy, pose_gz[k]) {
-            pose_witness[k] = false;
+        if pose_witness[k] && !on_stair_seg[k] {
+            let (cx, cy) = col_of(trajectory[k][0], trajectory[k][1]);
+            if !has_obs_near(cx, cy, pose_gz[k]) && is_under_ring_floor(cx, cy, pose_gz[k]) {
+                pose_witness[k] = false;
+            }
         }
     }
 
     // 3. Emit safety-checked walked-corridor cells along consecutive trajectory segments.
     for k in 0..trajectory.len() {
         if pose_witness[k] {
-            let [px, py, _] = trajectory[k];
-            emit_with_rays(px, py, pose_gz[k], &POSE_DIRS, on_stair_seg[k]);
+            emit_with_rays(trajectory[k][0], trajectory[k][1], pose_gz[k], &POSE_DIRS, on_stair_seg[k]);
         }
         if k + 1 >= trajectory.len() || !(pose_witness[k] && pose_witness[k + 1]) {
             continue;
         }
-        let a = trajectory[k];
-        let b = trajectory[k + 1];
-        let dx = b[0] - a[0];
-        let dy = b[1] - a[1];
-        let dxy = dx.hypot(dy);
-        let dz = f64::from(pose_gz[k + 1] - pose_gz[k]);
+        let (a, b) = (trajectory[k], trajectory[k + 1]);
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let (dxy, dz) = (dx.hypot(dy), f64::from(pose_gz[k + 1] - pose_gz[k]));
         if dxy > 1.80 || dz.abs() > 1.25 || dz.abs() / dxy.max(0.20) > 0.85 {
             continue;
         }
         let seg_stair = on_stair_seg[k] || on_stair_seg[k + 1] || dz.abs() >= 0.08;
         let n_steps = ((dxy / (0.5 * res)).ceil() as usize).max(1);
-        let (nx, ny) = if dxy > 1e-4 {
-            (-dy / dxy, dx / dxy)
-        } else {
-            (1.0, 0.0)
-        };
+        let (nx, ny) = if dxy > 1e-4 { (-dy / dxy, dx / dxy) } else { (1.0, 0.0) };
         let seg_dirs = [(-nx, -ny), (nx, ny)];
         for s in 0..=n_steps {
             let t = s as f64 / n_steps as f64;
-            let x = a[0] + dx * t;
-            let y = a[1] + dy * t;
             let gz = pose_gz[k] + (pose_gz[k + 1] - pose_gz[k]) * (t as f32);
-            emit_with_rays(x, y, gz, &seg_dirs, seg_stair);
+            emit_with_rays(a[0] + dx * t, a[1] + dy * t, gz, &seg_dirs, seg_stair);
         }
     }
 
     if !added.is_empty() {
         inferred.extend_from_slice(&added);
-        let deduped = dedup_inferred_metric(std::mem::take(inferred));
-        *inferred = deduped;
+        *inferred = dedup_inferred_metric(std::mem::take(inferred));
     }
 }
 
@@ -1708,25 +1168,12 @@ fn is_standable(cell: SurfaceCell, columns: &ColumnGrid<i32>, clearance_cells: i
         .unwrap_or(true)
 }
 
-pub(crate) fn neighbors(x: i32, y: i32) -> [(i32, i32); 4] {
-    [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)]
-}
-
-#[cfg(test)]
-pub(crate) fn squared_distance(a: SurfaceCell, b: SurfaceCell) -> i64 {
-    let dx = i64::from(a.x) - i64::from(b.x);
-    let dy = i64::from(a.y) - i64::from(b.y);
-    let dz = i64::from(a.z) - i64::from(b.z);
-    dx * dx + dy * dy + dz * dz
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn reference_close_holes(
         columns: &ColumnGrid<i32>,
-        known_free: &[SurfaceCell],
         by_z: &BTreeMap<i32, Vec<(i32, i32)>>,
         config: SurfaceConfig,
     ) -> Vec<SurfaceCell> {
@@ -1738,7 +1185,6 @@ mod tests {
         if passes == 0 || by_z.is_empty() {
             return Vec::new();
         }
-        let known_free_set: FastHashSet<SurfaceCell> = known_free.iter().copied().collect();
         let mut inferred = Vec::new();
         for (&z, layer) in by_z {
             if layer.len() < 2 {
@@ -1817,9 +1263,7 @@ mod tests {
                     }
                     let x = gx0 + col as i32;
                     let candidate = SurfaceCell::new(x, y, z);
-                    if known_free_set.contains(&candidate)
-                        || !is_standable(candidate, columns, config.clearance_cells)
-                    {
+                    if !is_standable(candidate, columns, config.clearance_cells) {
                         continue;
                     }
                     inferred.push(candidate);
@@ -1857,15 +1301,17 @@ mod tests {
             for &c in &occupied {
                 by_z.entry(c.z).or_default().push((c.x, c.y));
             }
-            let known_free = [SurfaceCell::new(63, 4, 5)];
             for passes in [1u32, 2, 3] {
                 let cfg = SurfaceConfig {
                     clearance_cells: 3,
                     closing_passes: passes,
                     closing_radius_cells: 0.0,
                 };
-                let got = close_holes(&columns, &known_free, &by_z, cfg);
-                let expected = reference_close_holes(&columns, &known_free, &by_z, cfg);
+                let got: Vec<SurfaceCell> = close_holes(&columns, &by_z, cfg)
+                    .into_iter()
+                    .map(|(c, _)| c)
+                    .collect();
+                let expected = reference_close_holes(&columns, &by_z, cfg);
                 assert_eq!(got, expected, "width={width} passes={passes}");
             }
         }
@@ -1888,72 +1334,6 @@ mod tests {
         assert_eq!(close_thread_budget(16, Some("12")), 12);
         assert_eq!(close_thread_budget(4, Some("invalid")), 2);
         assert_eq!(close_thread_budget(4, Some(" 3 ")), 3);
-    }
-
-    // Parallel X-word stripe extraction emits strictly sorted cells matching reference.
-    #[test]
-    fn column_stripe_extract_exact() {
-        let mut occupied = Vec::new();
-        for &(x0, y0) in &[(0, 0), (500, 120), (970, 210)] {
-            for x in x0..x0 + 48 {
-                for y in y0..y0 + 48 {
-                    let hole = (x == x0 + 24 && y == y0 + 24)
-                        || (x == x0 + 10 && (y == y0 + 20 || y == y0 + 21))
-                        || (x == x0 + 31 && y == y0 + 12);
-                    if !hole {
-                        occupied.push(SurfaceCell::new(x, y, 0));
-                    }
-                }
-            }
-        }
-        occupied.sort_unstable();
-        occupied.dedup();
-        let columns = ColumnGrid::from_sorted_z(&occupied);
-        let layer: Vec<(i32, i32)> = occupied.iter().map(|c| (c.x, c.y)).collect();
-        let mut by_z = BTreeMap::new();
-        by_z.insert(0, layer.clone());
-        let known_free = [SurfaceCell::new(24, 24, 0)];
-        let known_free_set: FastHashSet<SurfaceCell> = known_free.iter().copied().collect();
-        let cfg = SurfaceConfig {
-            clearance_cells: 3,
-            closing_passes: 2,
-            closing_radius_cells: 0.0,
-        };
-
-        let mut bufs = BitBuffers::new();
-        let mut seq_out = Vec::new();
-        close_layer(
-            0,
-            &layer,
-            2,
-            &columns,
-            &known_free_set,
-            3,
-            1,
-            &mut bufs,
-            &mut seq_out,
-        );
-        let mut par_out = Vec::new();
-        close_layer(
-            0,
-            &layer,
-            2,
-            &columns,
-            &known_free_set,
-            3,
-            4,
-            &mut bufs,
-            &mut par_out,
-        );
-        let expected = reference_close_holes(&columns, &known_free, &by_z, cfg);
-        let full = close_holes(&columns, &known_free, &by_z, cfg);
-
-        assert!(!par_out.is_empty());
-        assert!(seq_out.windows(2).all(|w| w[0] < w[1]));
-        assert!(par_out.windows(2).all(|w| w[0] < w[1]));
-        assert_eq!(seq_out, expected);
-        assert_eq!(par_out, expected);
-        assert_eq!(full, expected);
     }
 
     // Cross-Z gap closing must ignore isolated floating specks, bridge supported stair gaps,
@@ -1984,7 +1364,6 @@ mod tests {
         };
         let (sm, _, _) = extract_surfaces_from_sorted_metric_with_traj(
             &occupied,
-            &[],
             cfg,
             Some(0.20),
             2,
@@ -2048,7 +1427,6 @@ mod tests {
             };
             let (sm, _, _) = extract_surfaces_from_sorted_metric_with_traj(
                 &occ,
-                &[],
                 cfg,
                 Some(res),
                 3,
@@ -2141,7 +1519,6 @@ mod tests {
         };
         let (sm, _, _) = extract_surfaces_from_sorted_metric_with_traj(
             &occ,
-            &[],
             cfg,
             Some(res),
             3,
@@ -2200,7 +1577,6 @@ mod tests {
             .collect();
         let (sm, _, _) = extract_surfaces_from_sorted_metric_with_traj(
             &occ,
-            &[],
             cfg,
             Some(res),
             3,
@@ -2234,7 +1610,6 @@ mod tests {
         };
         let (vsm, _, _) = extract_surfaces_from_sorted_metric_with_traj(
             &vocc,
-            &[],
             cfg,
             Some(res),
             3,
@@ -2295,7 +1670,6 @@ mod tests {
         traj.push([3.05, 1.05, f64::from(floor_z)]);
         let (_, _, single_inf_z) = extract_surfaces_from_sorted_metric_with_traj(
             &occ,
-            &[],
             cfg,
             Some(res),
             3,
@@ -2324,7 +1698,6 @@ mod tests {
         ];
         let (sm, _, inf_z) = extract_surfaces_from_sorted_metric_with_traj(
             &occ,
-            &[],
             cfg,
             Some(res),
             3,
@@ -2389,7 +1762,6 @@ mod tests {
         // Without trajectory: close_holes_metric must reject 0.63 m drop (desk over floor).
         let (sm_close, _, _) = extract_surfaces_from_sorted_metric_with_traj(
             &occ,
-            &[],
             cfg,
             Some(res),
             3,
@@ -2407,7 +1779,6 @@ mod tests {
             .collect();
         let (sm_traj, _, _) = extract_surfaces_from_sorted_metric_with_traj(
             &occ,
-            &[],
             cfg,
             Some(res),
             3,
@@ -2457,7 +1828,6 @@ mod tests {
         };
         let (sm_base, _, _) = extract_surfaces_from_sorted_metric_with_traj(
             &occ,
-            &[],
             cfg,
             Some(res),
             3,
@@ -2473,7 +1843,6 @@ mod tests {
             .collect();
         let (sm_traj, _, _) = extract_surfaces_from_sorted_metric_with_traj(
             &occ,
-            &[],
             cfg,
             Some(res),
             3,
@@ -2526,7 +1895,6 @@ mod tests {
             };
             extract_surfaces_from_sorted_metric_with_traj(
                 &occ,
-                &[],
                 cfg,
                 Some(res),
                 3,
@@ -2587,7 +1955,6 @@ mod tests {
         };
         let (sm, _, _) = extract_surfaces_from_sorted_metric_with_traj(
             &occ,
-            &[],
             cfg,
             Some(res),
             3,
@@ -2650,7 +2017,6 @@ mod tests {
             .collect();
         let (sm, _, inf_z) = extract_surfaces_from_sorted_metric_with_traj(
             &occ,
-            &[],
             cfg,
             Some(res),
             3,

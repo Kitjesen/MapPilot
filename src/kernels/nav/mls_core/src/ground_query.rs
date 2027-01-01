@@ -46,6 +46,17 @@ impl Default for LtMlsGroundConfig {
     }
 }
 
+impl LtMlsGroundConfig {
+    #[inline]
+    fn effective_z_tol(&self) -> f64 {
+        if self.z_tolerance > 0.0 {
+            self.z_tolerance
+        } else {
+            self.max_step.max(self.resolution)
+        }
+    }
+}
+
 /// Failure details returned by [`query_ground`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GroundQueryFailure {
@@ -63,32 +74,16 @@ pub(crate) fn region_blocks_segment(
     radius: f64,
     body_height: f64,
 ) -> bool {
-    let mins = [
-        region.min.x - radius,
-        region.min.y - radius,
-        region.min.z - body_height,
-    ];
-    let maxs = [region.max.x + radius, region.max.y + radius, region.max.z];
-    let p0 = [a.x, a.y, a.z];
-    let dp = [b.x - a.x, b.y - a.y, b.z - a.z];
-    let (mut t0, mut t1) = (0.0_f64, 1.0_f64);
-    for axis in 0..3 {
-        if dp[axis].abs() <= 1e-12 {
-            if p0[axis] < mins[axis] || p0[axis] > maxs[axis] {
-                return false;
-            }
-        } else {
-            let inv = 1.0 / dp[axis];
-            let s0 = (mins[axis] - p0[axis]) * inv;
-            let s1 = (maxs[axis] - p0[axis]) * inv;
-            t0 = t0.max(s0.min(s1));
-            t1 = t1.min(s0.max(s1));
-            if t0 > t1 {
-                return false;
-            }
-        }
-    }
-    true
+    let box_reg = lingtu_map_io::no_go::LtMapNoGoBox {
+        min: [region.min.x, region.min.y, region.min.z - body_height],
+        max: [region.max.x, region.max.y, region.max.z],
+    };
+    lingtu_map_io::no_go::segment_intersects(
+        &box_reg,
+        [a.x, a.y, a.z],
+        [b.x, b.y, b.z],
+        [radius, radius, 0.0],
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -141,25 +136,12 @@ pub(crate) fn validate_config(
 ) -> bool {
     config.resolution.is_finite()
         && config.resolution > 0.0
-        && config.robot_radius.is_finite()
-        && config.robot_radius >= 0.0
-        && config.body_height.is_finite()
-        && config.body_height >= 0.0
-        && config.max_step.is_finite()
-        && config.max_step >= 0.0
-        && config.max_slope.is_finite()
-        && config.max_slope >= 0.0
-        && config.z_tolerance.is_finite()
-        && config.z_tolerance >= 0.0
+        && [config.robot_radius, config.body_height, config.max_step, config.max_slope, config.z_tolerance]
+            .into_iter()
+            .all(|v| v.is_finite() && v >= 0.0)
         && config.max_snap_cells >= 0
         && config.max_iterations >= 1
-        && blocked_regions.iter().all(|r| {
-            r.min.finite()
-                && r.max.finite()
-                && r.min.x <= r.max.x
-                && r.min.y <= r.max.y
-                && r.min.z <= r.max.z
-        })
+        && blocked_regions.iter().all(|r| r.is_valid())
 }
 
 #[inline]
@@ -176,6 +158,38 @@ fn floor_cell_z(z: f64, resolution: f64) -> i32 {
     (z / resolution - 0.5 + 1e-9).floor() as i32
 }
 
+/// Shared column surface lookup used by `ground_query` (point-to-top) and `planner` (voxel-band).
+#[inline]
+pub(crate) fn find_column_surface(
+    index: &Index,
+    surface: &query::Surface,
+    cx: i32,
+    cy: i32,
+    z: f64,
+    resolution: f64,
+    limit: f64,
+    voxel_band: bool,
+) -> Option<(SurfaceCell, usize, f64)> {
+    let entries = index.surface_entries(cx, cy)?;
+    let use_band = voxel_band && surface.surface_z().is_none();
+    let mut best: Option<(f64, i32, u32, f64)> = None;
+    for &(cz, idx) in entries {
+        let top = surface.cell_z_m(idx as usize, resolution);
+        let dist = if use_band {
+            (f64::from(cz) * resolution - z).max(0.0).max(z - top)
+        } else {
+            (top - z).abs()
+        };
+        if dist <= limit && best.is_none_or(|(bd, _, _, _)| dist < bd) {
+            best = Some((dist, cz, idx, top));
+            if voxel_band && dist <= 1e-7 {
+                break;
+            }
+        }
+    }
+    best.map(|(_, cz, idx, top)| (SurfaceCell::new(cx, cy, cz), idx as usize, top))
+}
+
 #[inline]
 fn column_ground_surface_at_col(
     index: &Index,
@@ -186,24 +200,8 @@ fn column_ground_surface_at_col(
     resolution: f64,
     z_tol: f64,
 ) -> Option<(SurfaceCell, usize)> {
-    let entries = index.surface_entries(cx, cy)?;
-    let limit = z_tol + EPS;
-    if entries.len() == 1 {
-        let (cz, idx) = entries[0];
-        let delta = (surface.cell_z_m(idx as usize, resolution) - z).abs();
-        return (delta <= limit).then_some((SurfaceCell::new(cx, cy, cz), idx as usize));
-    }
-    let mut best_delta = f64::INFINITY;
-    let mut best: Option<(i32, u32)> = None;
-    for &(cz, idx) in entries {
-        let top = surface.cell_z_m(idx as usize, resolution);
-        let delta = (top - z).abs();
-        if delta <= limit && delta < best_delta {
-            best_delta = delta;
-            best = Some((cz, idx));
-        }
-    }
-    best.map(|(cz, idx)| (SurfaceCell::new(cx, cy, cz), idx as usize))
+    find_column_surface(index, surface, cx, cy, z, resolution, z_tol + EPS, false)
+        .map(|(c, idx, _)| (c, idx))
 }
 
 #[inline]
@@ -219,14 +217,21 @@ fn column_ground_surface_indexed(
     column_ground_surface_at_col(index, surface, cx, cy, point.z, resolution, z_tol)
 }
 
-fn column_ground_surface(
+#[inline]
+fn ground_point_at(
     index: &Index,
     surface: &query::Surface,
     point: LtMlsPoint,
     resolution: f64,
     z_tol: f64,
-) -> Option<SurfaceCell> {
-    column_ground_surface_indexed(index, surface, point, resolution, z_tol).map(|(c, _)| c)
+) -> (Option<SurfaceCell>, LtMlsPoint) {
+    match column_ground_surface_indexed(index, surface, point, resolution, z_tol) {
+        Some((c, idx)) => (
+            Some(c),
+            LtMlsPoint { x: point.x, y: point.y, z: surface.cell_z_m(idx, resolution) },
+        ),
+        None => (None, point),
+    }
 }
 
 fn step_limits_for_surface(config: &LtMlsGroundConfig, has_metric_z: bool) -> (f64, i32) {
@@ -302,177 +307,51 @@ fn smooth_wall_penalty_idx(surface: &query::Surface, idx: usize) -> f64 {
     ))
 }
 
-/// 2D surface-adjacency connector check for off-surface / wall-adjacent start or goal snapping.
-///
-/// Walks the 2D DDA grid line from `raw_end` to `surface_pt`, rejecting intermediate gaps,
-/// unwalkable steps, or diagonal wall seams without sweeping a 3D occupied-voxel cylinder.
-#[allow(clippy::too_many_arguments)]
-fn endpoint_surface_line_clear(
-    state: &PlannerState,
-    index: &Index,
-    surface: &query::Surface,
-    raw_end: LtMlsPoint,
-    surface_pt: LtMlsPoint,
-    config: &LtMlsGroundConfig,
-    step_limit: f64,
-    step_cells: i32,
-    require_first: bool,
+#[inline]
+fn dda_axis(a: f64, b: f64, res: f64) -> (i32, i32, i32, f64, f64) {
+    let (ac, bc) = ((a / res).floor() as i32, (b / res).floor() as i32);
+    let step = (bc - ac).signum();
+    let d = b - a;
+    let (t_max, t_delta) = if step > 0 {
+        (((((ac + 1) as f64) * res - a) / d).max(0.0), res / d)
+    } else if step < 0 {
+        ((((ac as f64) * res - a) / d).max(0.0), -res / d)
+    } else {
+        (f64::INFINITY, f64::INFINITY)
+    };
+    (ac, bc, step, t_max, t_delta)
+}
+
+/// Exact Amanatides & Woo 2D grid traversal from `a` to `b` at resolution `res`.
+/// Calls `on_cell(cx, cy, t_cur, t_next, is_last)` for each cell and
+/// `on_tie(cx, cy, step_x, step_y, t_next)` on exact diagonal grid-corner crossings.
+fn walk_dda_2d(
+    a: LtMlsPoint,
+    b: LtMlsPoint,
+    res: f64,
+    mut on_cell: impl FnMut(i32, i32, f64, f64, bool) -> bool,
+    mut on_tie: impl FnMut(i32, i32, i32, i32, f64) -> bool,
 ) -> bool {
-    let res = config.resolution;
-    let dx = surface_pt.x - raw_end.x;
-    let dy = surface_pt.y - raw_end.y;
-    let dz = surface_pt.z - raw_end.z;
-    let run = dx.hypot(dy);
-    let has_surface_z = surface.surface_z().is_some();
-    if !slope_ok_for_segment(run, dz.abs(), res, config.max_slope, has_surface_z) {
-        return false;
-    }
-    let ax = (raw_end.x / res).floor() as i32;
-    let ay = (raw_end.y / res).floor() as i32;
-    let bx = (surface_pt.x / res).floor() as i32;
-    let by = (surface_pt.y / res).floor() as i32;
-    let dev_tol = step_limit + 0.5 * res;
-    let coarse_metric = has_surface_z && config.max_step > 0.0 && res > step_limit - EPS;
-
-    let step_x = (bx - ax).signum();
-    let step_y = (by - ay).signum();
-    let (mut t_max_x, t_delta_x) = if step_x > 0 {
-        (((((ax + 1) as f64) * res - raw_end.x) / dx).max(0.0), res / dx)
-    } else if step_x < 0 {
-        ((((ax as f64) * res - raw_end.x) / dx).max(0.0), -res / dx)
-    } else {
-        (f64::INFINITY, f64::INFINITY)
-    };
-    let (mut t_max_y, t_delta_y) = if step_y > 0 {
-        (((((ay + 1) as f64) * res - raw_end.y) / dy).max(0.0), res / dy)
-    } else if step_y < 0 {
-        ((((ay as f64) * res - raw_end.y) / dy).max(0.0), -res / dy)
-    } else {
-        (f64::INFINITY, f64::INFINITY)
-    };
-
-    let mut cx = ax;
-    let mut cy = ay;
+    let (mut cx, bx, step_x, mut t_max_x, t_delta_x) = dda_axis(a.x, b.x, res);
+    let (mut cy, by, step_y, mut t_max_y, t_delta_y) = dda_axis(a.y, b.y, res);
     let mut t_cur = 0.0_f64;
-    let mut prev: Option<(SurfaceCell, f64)> = None;
-    // Allow up to 2 unobstructed sparse-scan floor pinholes on endpoint snaps while still
-    // strictly rejecting any `body_blocked` obstacle/wall cell along the connector line.
-    let max_missing = if (bx - ax).abs().max((by - ay).abs()) <= 6 { 2 } else { 1 };
-    let mut missing = 0usize;
-
     loop {
-        let next_x = cx != bx;
-        let next_y = cy != by;
+        let (next_x, next_y) = (cx != bx, cy != by);
         let t_next = match (next_x, next_y) {
             (false, false) => 1.0,
             (true, false) => t_max_x.min(1.0),
             (false, true) => t_max_y.min(1.0),
             (true, true) => t_max_x.min(t_max_y).min(1.0),
         };
-        let is_first = cx == ax && cy == ay;
-        if !is_first || require_first {
-            let z_ref = raw_end.z + 0.5 * (t_cur + t_next) * dz;
-            if let Some((cell, idx)) =
-                column_ground_surface_at_col(index, surface, cx, cy, z_ref, res, dev_tol)
-            {
-                let z_m = surface.cell_z_m(idx, res);
-                if let Some((pc, pz_m)) = prev {
-                    if config.max_step > 0.0 {
-                        let diff = (cell.z - pc.z).abs();
-                        if diff > step_cells {
-                            return false;
-                        }
-                        if diff > 0 || coarse_metric {
-                            let rise_m = if has_surface_z {
-                                (z_m - pz_m).abs()
-                            } else {
-                                diff as f64 * res
-                            };
-                            if rise_m > step_limit + EPS {
-                                return false;
-                            }
-                        }
-                    }
-                } else if !require_first
-                    && config.max_step > 0.0
-                    && (z_m - raw_end.z).abs() > step_limit + EPS
-                {
-                    return false;
-                }
-                prev = Some((cell, z_m));
-            } else {
-                // Allow at most one unobstructed sparse-scan gap on a 1..2-cell landing snap.
-                let z_lo = z_ref + 0.05;
-                let z_hi = z_ref + config.body_height.max(res);
-                let top_zs = if state.occupied_max_z.len() == state.occupied.len() {
-                    &state.occupied_max_z
-                } else {
-                    &state.occupied_z
-                };
-                let body_blocked = if state.occupied_min_z.len() == state.occupied.len()
-                    && top_zs.len() == state.occupied.len()
-                    && !state.occupied_min_z.is_empty()
-                {
-                    let start = state
-                        .occupied
-                        .partition_point(|c| (c.x, c.y) < (cx, cy));
-                    let mut blocked = false;
-                    let mut k = start;
-                    while k < state.occupied.len()
-                        && state.occupied[k].x == cx
-                        && state.occupied[k].y == cy
-                    {
-                        let bot = f64::from(state.occupied_min_z[k]);
-                        let top = f64::from(top_zs[k]);
-                        if top > z_lo + EPS && bot < z_hi - EPS {
-                            blocked = true;
-                            break;
-                        }
-                        k += 1;
-                    }
-                    blocked
-                } else {
-                    index.occupied_levels(cx, cy).is_some_and(|lvls| {
-                        lvls.iter().any(|&oz| {
-                            let bot = oz as f64 * res;
-                            let top = (oz as f64 + 1.0) * res;
-                            top > z_lo + EPS && bot < z_hi - EPS
-                        })
-                    })
-                };
-                if body_blocked || !(next_x || next_y) || missing >= max_missing {
-                    return false;
-                }
-                missing += 1;
-            }
+        if !on_cell(cx, cy, t_cur, t_next, !next_x && !next_y) {
+            return false;
         }
         if !next_x && !next_y {
-            break;
+            return true;
         }
         t_cur = t_next;
         if next_x && next_y && (t_max_x - t_max_y).abs() <= 1e-9 {
-            // Exact grid-corner tie: require at least one orthogonal corner to carry a surface
-            // so off-surface snapping cannot tunnel through a diagonal wall seam.
-            let z_tie = raw_end.z + t_next * dz;
-            let c1 = column_ground_surface_at_col(
-                index,
-                surface,
-                cx + step_x,
-                cy,
-                z_tie,
-                res,
-                dev_tol,
-            );
-            let c2 = column_ground_surface_at_col(
-                index,
-                surface,
-                cx,
-                cy + step_y,
-                z_tie,
-                res,
-                dev_tol,
-            );
-            if c1.is_none() && c2.is_none() {
+            if !on_tie(cx, cy, step_x, step_y, t_next) {
                 return false;
             }
             cx += step_x;
@@ -487,7 +366,148 @@ fn endpoint_surface_line_clear(
             t_max_y += t_delta_y;
         }
     }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn step_transition_ok(
+    pc: SurfaceCell,
+    pz_m: f64,
+    cell: SurfaceCell,
+    z_m: f64,
+    max_step: f64,
+    step_cells: i32,
+    step_limit: f64,
+    res: f64,
+    has_surface_z: bool,
+    coarse_metric: bool,
+) -> bool {
+    if max_step <= 0.0 {
+        return true;
+    }
+    let diff = (cell.z - pc.z).abs();
+    if diff > step_cells {
+        return false;
+    }
+    if diff > 0 || coarse_metric {
+        let rise_m = if has_surface_z { (z_m - pz_m).abs() } else { diff as f64 * res };
+        if rise_m > step_limit + EPS {
+            return false;
+        }
+    }
     true
+}
+
+/// 2D surface-adjacency connector check for off-surface / wall-adjacent start or goal snapping
+/// and snap-elbow unpinning.
+///
+/// Walks the 2D DDA grid line from `raw_end` to `surface_pt`, rejecting intermediate gaps,
+/// unwalkable steps, or diagonal wall seams. When `allowed_beyond` is `Some(r)`, every cell
+/// past distance `r` must additionally satisfy `surface.allowed(idx)` with zero missing cells.
+#[allow(clippy::too_many_arguments)]
+fn endpoint_surface_line_clear(
+    state: &PlannerState,
+    index: &Index,
+    surface: &query::Surface,
+    raw_end: LtMlsPoint,
+    surface_pt: LtMlsPoint,
+    config: &LtMlsGroundConfig,
+    step_limit: f64,
+    step_cells: i32,
+    require_first: bool,
+    allowed_beyond: Option<f64>,
+) -> bool {
+    let res = config.resolution;
+    let dz = surface_pt.z - raw_end.z;
+    let run = raw_end.dist_xy(surface_pt);
+    let has_surface_z = surface.surface_z().is_some();
+    if !slope_ok_for_segment(run, dz.abs(), res, config.max_slope, has_surface_z) {
+        return false;
+    }
+    let ax = (raw_end.x / res).floor() as i32;
+    let ay = (raw_end.y / res).floor() as i32;
+    let bx = (surface_pt.x / res).floor() as i32;
+    let by = (surface_pt.y / res).floor() as i32;
+    let dev_tol = step_limit + 0.5 * res;
+    let coarse_metric = has_surface_z && config.max_step > 0.0 && res > step_limit - EPS;
+    let mut prev: Option<(SurfaceCell, f64)> = None;
+    let max_missing = if (bx - ax).abs().max((by - ay).abs()) <= 6 { 2 } else { 1 };
+    let mut missing = 0usize;
+
+    walk_dda_2d(
+        raw_end,
+        surface_pt,
+        res,
+        |cx, cy, t_cur, t_next, is_last| {
+            let is_first = cx == ax && cy == ay;
+            if is_first && !require_first {
+                return true;
+            }
+            let t_mid = 0.5 * (t_cur + t_next);
+            let must_be_allowed = allowed_beyond.is_some_and(|cr| t_mid * run > cr || (is_last && run > cr));
+            let z_ref = raw_end.z + t_mid * dz;
+            if let Some((cell, idx)) =
+                column_ground_surface_at_col(index, surface, cx, cy, z_ref, res, dev_tol)
+            {
+                if must_be_allowed && !surface.allowed(idx) {
+                    return false;
+                }
+                let z_m = surface.cell_z_m(idx, res);
+                if let Some((pc, pz_m)) = prev {
+                    if !step_transition_ok(
+                        pc, pz_m, cell, z_m, config.max_step, step_cells, step_limit, res,
+                        has_surface_z, coarse_metric,
+                    ) {
+                        return false;
+                    }
+                } else if !require_first
+                    && config.max_step > 0.0
+                    && (z_m - raw_end.z).abs() > step_limit + EPS
+                {
+                    return false;
+                }
+                prev = Some((cell, z_m));
+                return true;
+            }
+            if must_be_allowed || is_last || missing >= max_missing {
+                return false;
+            }
+            let z_lo = z_ref + 0.05;
+            let z_hi = z_ref + config.body_height.max(res);
+            let top_zs = if state.occupied_max_z.len() == state.occupied.len() {
+                &state.occupied_max_z
+            } else {
+                &state.occupied_z
+            };
+            let body_blocked = if state.occupied_min_z.len() == state.occupied.len()
+                && top_zs.len() == state.occupied.len()
+                && !state.occupied_min_z.is_empty()
+            {
+                let (s, e) = state.column_range(cx, cy);
+                (s..e).any(|k| {
+                    f64::from(top_zs[k]) > z_lo + EPS && f64::from(state.occupied_min_z[k]) < z_hi - EPS
+                })
+            } else {
+                index.occupied_levels(cx, cy).is_some_and(|lvls| {
+                    lvls.iter().any(|&oz| {
+                        (oz as f64 + 1.0) * res > z_lo + EPS && oz as f64 * res < z_hi - EPS
+                    })
+                })
+            };
+            if body_blocked {
+                return false;
+            }
+            missing += 1;
+            true
+        },
+        |cx, cy, step_x, step_y, t_next| {
+            let z_tie = raw_end.z + t_next * dz;
+            column_ground_surface_at_col(index, surface, cx + step_x, cy, z_tie, res, dev_tol)
+                .is_some()
+                || column_ground_surface_at_col(index, surface, cx, cy + step_y, z_tie, res, dev_tol)
+                    .is_some()
+        },
+    )
 }
 
 /// Evaluate a 2D surface chord `a -> b` via exact Amanatides & Woo grid traversal.
@@ -537,219 +557,135 @@ fn surface_chord_cost(
     let graph_max_slope = f64::from(gcfg.max_slope.max(0.0));
     let dev_tol = (step_tol + 0.5 * res).max(0.25);
 
-    let ax = (a.x / res).floor() as i32;
-    let ay = (a.y / res).floor() as i32;
-    let bx = (b.x / res).floor() as i32;
-    let by = (b.y / res).floor() as i32;
-    let step_x = (bx - ax).signum();
-    let step_y = (by - ay).signum();
-    let (mut t_max_x, t_delta_x) = if step_x > 0 {
-        (((((ax + 1) as f64) * res - a.x) / dx).max(0.0), res / dx)
-    } else if step_x < 0 {
-        ((((ax as f64) * res - a.x) / dx).max(0.0), -res / dx)
-    } else {
-        (f64::INFINITY, f64::INFINITY)
-    };
-    let (mut t_max_y, t_delta_y) = if step_y > 0 {
-        (((((ay + 1) as f64) * res - a.y) / dy).max(0.0), res / dy)
-    } else if step_y < 0 {
-        ((((ay as f64) * res - a.y) / dy).max(0.0), -res / dy)
-    } else {
-        (f64::INFINITY, f64::INFINITY)
-    };
-
-    let check_col = |cx: i32, cy: i32, z_ref: f64, prev: Option<(SurfaceCell, f64)>| -> Option<(SurfaceCell, usize, f64)> {
-        let (cell, idx) = column_ground_surface_at_col(index, surface, cx, cy, z_ref, res, dev_tol)?;
-        if !surface.allowed(idx) {
-            return None;
-        }
-        let w = surface.wall_at(idx);
-        if min_buf_wall >= 0.0 {
-            if min_buf_wall + 1e-4 >= clearance {
-                // Preserve wall buffer near corners (`<= clearance + 1.5`) without freezing
-                // straight chords down open ramps/corridors whose `wall` fluctuates above it.
-                let floor_w = (min_buf_wall.min(clearance + 1.5) - 0.35).max(clearance);
-                if w + 1e-4 < floor_w {
-                    return None;
-                }
-            } else if min_buf_wall + 1e-4 >= 1.0 {
-                // Inside stair_exempt, keep stair-centered routes from pulling toward railings.
-                let floor_w = (min_buf_wall - 0.25).max(1.0);
-                if w + 1e-4 < floor_w {
-                    return None;
-                }
-            } else if w + 1e-4 < min_buf_wall {
-                // Never reduce existing wall clearance inside narrow stair_exempt zones.
+    let check_col =
+        |cx: i32, cy: i32, z_ref: f64, prev: Option<(SurfaceCell, f64)>| -> Option<(SurfaceCell, usize, f64)> {
+            let (cell, idx) =
+                column_ground_surface_at_col(index, surface, cx, cy, z_ref, res, dev_tol)?;
+            if !surface.allowed(idx) {
                 return None;
             }
-        }
-        let z_m = surface.cell_z_m(idx, res);
-        if let Some((pc, pz_m)) = prev {
-            if config.max_step > 0.0 {
-                let diff = (cell.z - pc.z).abs();
-                if diff > step_cells {
-                    return None;
-                }
-                if has_surface_z
-                    && (diff > 0 || coarse_metric)
-                    && (z_m - pz_m).abs() > step_tol + EPS
-                {
+            let w = surface.wall_at(idx);
+            if min_buf_wall >= 0.0 {
+                let floor_w = if min_buf_wall + 1e-4 >= clearance {
+                    (min_buf_wall.min(clearance + 1.5) - 0.35).max(clearance)
+                } else if min_buf_wall + 1e-4 >= 1.0 {
+                    (min_buf_wall - 0.25).max(1.0)
+                } else {
+                    min_buf_wall
+                };
+                if w + 1e-4 < floor_w {
                     return None;
                 }
             }
+            let z_m = surface.cell_z_m(idx, res);
+            if let Some((pc, pz_m)) = prev {
+                if !step_transition_ok(
+                    pc, pz_m, cell, z_m, config.max_step, step_cells, step_tol, res,
+                    has_surface_z, coarse_metric,
+                ) {
+                    return None;
+                }
+            }
+            Some((cell, idx, z_m))
+        };
+
+    let riser_slope_ok = |dx_c: i32, dy_c: i32, abs_dz: f64| -> bool {
+        let r = (dx_c as f64).hypot(dy_c as f64);
+        if has_surface_z {
+            abs_dz <= graph_max_slope * (r * res).max(0.28) + 0.02 + EPS
+        } else {
+            abs_dz <= graph_max_slope * r + 0.5 + 1e-6
         }
-        Some((cell, idx, z_m))
     };
 
-    let mut cx = ax;
-    let mut cy = ay;
-    let mut t_cur = 0.0_f64;
-    let mut prev: Option<(SurfaceCell, f64)> = None;
-    let mut last_riser: Option<(i32, i32, i32, i32)> = None;
-    let mut prev_riser: Option<(i32, i32, i32)> = None;
-    let mut last_riser_m: Option<(i32, i32, f64, i32)> = None;
-    let mut prev_riser_m: Option<(i32, i32, f64)> = None;
-    let mut cost = 0.0_f64;
-    let mut total_rise = 0.0_f64;
-    let mut step_rise = 0.0_f64;
+    let prev = std::cell::Cell::<Option<(SurfaceCell, f64)>>::new(None);
+    let mut last_riser: Option<(i32, i32, f64, i32)> = None;
+    let mut prev_riser: Option<(i32, i32, f64)> = None;
+    let (mut cost, mut total_rise) = (0.0_f64, 0.0_f64);
 
-    loop {
-        let next_x = cx != bx;
-        let next_y = cy != by;
-        let t_next = match (next_x, next_y) {
-            (false, false) => 1.0,
-            (true, false) => t_max_x.min(1.0),
-            (false, true) => t_max_y.min(1.0),
-            (true, true) => t_max_x.min(t_max_y).min(1.0),
-        };
-        let t_mid = 0.5 * (t_cur + t_next);
-        let z_ref = a.z + t_mid * dz;
-        let (cell, idx, z_m) = check_col(cx, cy, z_ref, prev)?;
-
-        if let Some((pc, pz_m)) = prev {
-            let delta_z = cell.z - pc.z;
-            let diff = delta_z.abs();
-            if graph_max_slope > 0.0 {
-                if has_surface_z {
-                    // Metric-Z multi-riser slope aligned with `adjacency::allows_metric_slope`
-                    // so 16x28 cm stair treads pass cleanly while real steep cliffs reject.
-                    let dz_m = z_m - pz_m;
-                    let adz_m = dz_m.abs();
-                    if adz_m > 0.01 {
-                        let step_r_m = (((cx - pc.x) as f64).hypot((cy - pc.y) as f64) * res).max(0.28);
-                        if adz_m > graph_max_slope * step_r_m + 0.02 + EPS {
-                            return None;
-                        }
+    let ok = walk_dda_2d(
+        a,
+        b,
+        res,
+        |cx, cy, t_cur, t_next, _| {
+            let t_mid = 0.5 * (t_cur + t_next);
+            let z_ref = a.z + t_mid * dz;
+            let cur_prev = prev.get();
+            let Some((cell, idx, z_m)) = check_col(cx, cy, z_ref, cur_prev) else {
+                return false;
+            };
+            if let Some((pc, pz_m)) = cur_prev {
+                let diff = (cell.z - pc.z).abs();
+                if graph_max_slope > 0.0 {
+                    let (z_cur, step_dz, min_riser) = if has_surface_z {
+                        (z_m, z_m - pz_m, 0.04)
+                    } else {
+                        (f64::from(cell.z), f64::from(cell.z - pc.z), 0.5)
+                    };
+                    let abs_step = step_dz.abs();
+                    if has_surface_z && abs_step > 0.01 && !riser_slope_ok(cx - pc.x, cy - pc.y, abs_step) {
+                        return false;
                     }
-                    if adz_m >= 0.04 {
-                        let sign = if dz_m > 0.0 { 1 } else { -1 };
-                        match last_riser_m {
-                            Some((lx, ly, lz_m, lsign)) if lsign == sign => {
-                                let r1_m =
-                                    (((cx - lx) as f64).hypot((cy - ly) as f64) * res).max(0.28);
-                                if (z_m - lz_m).abs() > graph_max_slope * r1_m + 0.02 + EPS {
-                                    return None;
+                    if abs_step >= min_riser {
+                        let sign = if step_dz > 0.0 { 1 } else { -1 };
+                        match last_riser {
+                            Some((lx, ly, lz, lsign)) if lsign == sign => {
+                                let d1 = if has_surface_z { (z_cur - lz).abs() } else { abs_step };
+                                if !riser_slope_ok(cx - lx, cy - ly, d1)
+                                    || prev_riser.is_some_and(|(llx, lly, llz)| {
+                                        !riser_slope_ok(cx - llx, cy - lly, (z_cur - llz).abs())
+                                    })
+                                {
+                                    return false;
                                 }
-                                if let Some((llx, lly, llz_m)) = prev_riser_m {
-                                    let r2_m = (((cx - llx) as f64).hypot((cy - lly) as f64) * res)
-                                        .max(0.28);
-                                    if (z_m - llz_m).abs() > graph_max_slope * r2_m + 0.02 + EPS {
-                                        return None;
-                                    }
-                                }
-                                prev_riser_m = Some((lx, ly, lz_m));
-                                last_riser_m = Some((cx, cy, z_m, sign));
+                                prev_riser = Some((lx, ly, lz));
                             }
                             _ => {
-                                prev_riser_m = None;
-                                last_riser_m = Some((cx, cy, z_m, sign));
-                            }
-                        }
-                    }
-                } else if diff > 0 {
-                    let sign = delta_z.signum();
-                    match last_riser {
-                        Some((lx, ly, lz, lsign)) if lsign == sign => {
-                            let r1 = ((cx - lx) as f64).hypot((cy - ly) as f64);
-                            if (diff as f64) > graph_max_slope * r1 + 0.5 + 1e-6 {
-                                return None;
-                            }
-                            if let Some((llx, lly, llz)) = prev_riser {
-                                let r2 = ((cx - llx) as f64).hypot((cy - lly) as f64);
-                                if ((cell.z - llz).abs() as f64)
-                                    > graph_max_slope * r2 + 0.5 + 1e-6
+                                if !has_surface_z
+                                    && diff > 1
+                                    && (diff as f64) * res > graph_max_slope * run + 0.5 * res + EPS
                                 {
-                                    return None;
+                                    return false;
                                 }
+                                prev_riser = None;
                             }
-                            prev_riser = Some((lx, ly, lz));
-                            last_riser = Some((cx, cy, cell.z, sign));
                         }
-                        _ => {
-                            if diff > 1
-                                && (diff as f64) * res > graph_max_slope * run + 0.5 * res + EPS
-                            {
-                                return None;
-                            }
-                            prev_riser = None;
-                            last_riser = Some((cx, cy, cell.z, sign));
-                        }
+                        last_riser = Some((cx, cy, z_cur, sign));
                     }
                 }
-            }
-            if has_surface_z {
-                let dz_m = (z_m - pz_m).abs();
-                if dz_m >= f64::from(crate::edges::METRIC_STEP_NOISE_FLOOR_M) {
-                    total_rise += dz_m;
-                    step_rise += dz_m;
-                }
-            } else if diff > 0 {
-                let dz_m = diff as f64 * res;
+                let dz_m = if has_surface_z {
+                    let d = (z_m - pz_m).abs();
+                    if d >= f64::from(crate::edges::METRIC_STEP_NOISE_FLOOR_M) { d } else { 0.0 }
+                } else {
+                    diff as f64 * res
+                };
                 total_rise += dz_m;
-                step_rise += dz_m;
             }
-        }
-        prev = Some((cell, z_m));
+            prev.set(Some((cell, z_m)));
 
-        let seg_len = (t_next - t_cur) * len;
-        if seg_len > 0.0 {
-            let mut pen = smooth_wall_penalty_idx(surface, idx);
-            if !pen.is_finite() {
-                return None;
+            let seg_len = (t_next - t_cur) * len;
+            if seg_len > 0.0 {
+                let mut pen = smooth_wall_penalty_idx(surface, idx);
+                if !pen.is_finite() {
+                    return false;
+                }
+                if let Some(scale_fn) = cost_scale {
+                    pen *= f64::from(scale_fn([a.x + t_mid * dx, a.y + t_mid * dy, z_m]).max(1.0));
+                }
+                cost += pen * seg_len;
             }
-            if let Some(scale_fn) = cost_scale {
-                let mx = a.x + t_mid * dx;
-                let my = a.y + t_mid * dy;
-                pen *= f64::from(scale_fn([mx, my, z_m]).max(1.0));
-            }
-            cost += pen * seg_len;
-        }
-
-        if !next_x && !next_y {
-            break;
-        }
-        t_cur = t_next;
-        if next_x && next_y && (t_max_x - t_max_y).abs() <= 1e-9 {
+            true
+        },
+        |cx, cy, step_x, step_y, t_next| {
             // Symmetric corner guard: check both orthogonal tie-corners against `prev`
             // so diagonal chords never graze a wall corner or missing cell.
             let z_tie = a.z + t_next * dz;
-            check_col(cx + step_x, cy, z_tie, prev)?;
-            check_col(cx, cy + step_y, z_tie, prev)?;
-            cx += step_x;
-            cy += step_y;
-            t_max_x += t_delta_x;
-            t_max_y += t_delta_y;
-        } else if next_x && (!next_y || t_max_x <= t_max_y) {
-            cx += step_x;
-            t_max_x += t_delta_x;
-        } else {
-            cy += step_y;
-            t_max_y += t_delta_y;
-        }
-    }
-
-    let step_weight = f64::from(gcfg.step_penalty_weight.max(0.0));
-    Some((cost + step_weight * step_rise, total_rise))
+            let cur_prev = prev.get();
+            check_col(cx + step_x, cy, z_tie, cur_prev).is_some()
+                && check_col(cx, cy + step_y, z_tie, cur_prev).is_some()
+        },
+    );
+    ok.then(|| (cost + f64::from(gcfg.step_penalty_weight.max(0.0)) * total_rise, total_rise))
 }
 
 /// Surface-only string-puller over path vertices using 2D DDA grid checks.
@@ -774,67 +710,41 @@ fn string_pull_surface(
     let (step_tol, _) = step_limits_for_surface(config, surface.has_metric_z());
     let dev_tol = step_tol + 0.5 * res;
 
-    let mut vertex_buf_wall = Vec::with_capacity(n);
-    for pose in route {
-        let w = column_ground_surface_indexed(index, surface, pose.point, res, dev_tol)
-            .map_or(0.0, |(_, idx)| surface.wall_at(idx).min(outer_wall));
-        vertex_buf_wall.push(w);
-    }
+    let vertex_buf_wall: Vec<f32> = route
+        .iter()
+        .map(|pose| {
+            column_ground_surface_indexed(index, surface, pose.point, res, dev_tol)
+                .map_or(0.0, |(_, idx)| surface.wall_at(idx).min(outer_wall))
+        })
+        .collect();
 
-    let mut prefix_cost = vec![0.0_f64; n];
-    let mut prefix_rise = vec![0.0_f64; n];
+    let (mut prefix_cost, mut prefix_rise) = (vec![0.0_f64; n], vec![0.0_f64; n]);
     let step_w = f64::from(gcfg.step_penalty_weight.max(0.0));
     let fallback_w_pen = 1.0
         + f64::from(crate::edges::wall_penalty_per_unit(
-            0.0,
-            1.0,
-            0.0,
-            gcfg.wall_buffer_weight.max(0.0),
+            0.0, 1.0, 0.0, gcfg.wall_buffer_weight.max(0.0),
         ));
     for k in 1..n {
-        let a = route[k - 1].point;
-        let b = route[k].point;
-        let seg_len = (b.x - a.x).hypot(b.y - a.y).hypot(b.z - a.z);
-        if let Some((c, r)) = surface_chord_cost(
-            index,
-            surface,
-            a,
-            b,
-            -1.0,
-            config,
-            blocked,
-            cost_scale,
-        ) {
+        let (a, b) = (route[k - 1].point, route[k].point);
+        if let Some((c, r)) = surface_chord_cost(index, surface, a, b, -1.0, config, blocked, cost_scale) {
             prefix_cost[k] = prefix_cost[k - 1] + c;
             prefix_rise[k] = prefix_rise[k - 1] + r;
         } else {
             // Finite segment upper bound so semantic `cost_scale` is never bypassed.
             let dz = (b.z - a.z).abs();
-            let scale_est = match cost_scale {
-                Some(f) => {
-                    let mid = [0.5 * (a.x + b.x), 0.5 * (a.y + b.y), 0.5 * (a.z + b.z)];
-                    f64::from(
-                        f([a.x, a.y, a.z])
-                            .max(f(mid))
-                            .max(f([b.x, b.y, b.z]))
-                            .max(1.0),
-                    )
-                }
-                None => 1.0,
-            };
+            let scale_est = cost_scale.map_or(1.0, |f| {
+                let mid = [0.5 * (a.x + b.x), 0.5 * (a.y + b.y), 0.5 * (a.z + b.z)];
+                f64::from(f([a.x, a.y, a.z]).max(f(mid)).max(f([b.x, b.y, b.z])).max(1.0))
+            });
             prefix_cost[k] =
-                prefix_cost[k - 1] + seg_len * fallback_w_pen * scale_est + dz * step_w;
+                prefix_cost[k - 1] + a.dist_3d(b) * fallback_w_pen * scale_est + dz * step_w;
             prefix_rise[k] = prefix_rise[k - 1] + dz;
         }
     }
 
     // Match `edges::wall_penalty_per_unit`, which promotes any positive `wall_buffer_weight`
     // to `eff_weight >= 2.0` so string-pulling never spends slack to cut buffered corners.
-    let cost_slack = if gcfg.wall_buffer_weight > 0.0 {
-        1.0
-    } else {
-        1.03
-    };
+    let cost_slack = if gcfg.wall_buffer_weight > 0.0 { 1.0 } else { 1.03 };
 
     let mut out = vec![route[0]];
     let mut anchor = 0usize;
@@ -845,35 +755,17 @@ fn string_pull_surface(
         let a = route[anchor].point;
         let eval_chord = |j: usize| -> bool {
             let b = route[j].point;
-            let chord_len = (b.x - a.x).hypot(b.y - a.y).hypot(b.z - a.z);
             let base_cost = prefix_cost[j] - prefix_cost[anchor];
-            if chord_len > base_cost * cost_slack + 1e-3 {
+            if a.dist_3d(b) > base_cost * cost_slack + 1e-3 {
                 return false;
             }
-            let min_buf_wall = vertex_buf_wall[anchor..=j]
-                .iter()
-                .copied()
-                .fold(f32::INFINITY, f32::min);
+            let min_buf_wall = vertex_buf_wall[anchor..=j].iter().copied().fold(f32::INFINITY, f32::min);
             let net_dz = (b.z - a.z).abs();
-            let base_rise = prefix_rise[j] - prefix_rise[anchor];
-            let base_wasted = (base_rise - net_dz).max(0.0);
-            let Some((c, r)) = surface_chord_cost(
-                index,
-                surface,
-                a,
-                b,
-                min_buf_wall,
-                config,
-                blocked,
-                cost_scale,
-            ) else {
-                return false;
-            };
-            let chord_wasted = (r - net_dz).max(0.0);
-            if chord_wasted > base_wasted + 0.12 {
-                return false;
-            }
-            c <= base_cost * cost_slack + 1e-3
+            let base_wasted = (prefix_rise[j] - prefix_rise[anchor] - net_dz).max(0.0);
+            surface_chord_cost(index, surface, a, b, min_buf_wall, config, blocked, cost_scale)
+                .is_some_and(|(c, r)| {
+                    (r - net_dz).max(0.0) <= base_wasted + 0.12 && c <= base_cost * cost_slack + 1e-3
+                })
         };
 
         let mut best = anchor + 1;
@@ -897,90 +789,21 @@ fn string_pull_surface(
     Ok(out)
 }
 
-/// Check if an off-surface/wall-adjacent snap endpoint `raw_end` can connect directly
-/// to `target` (unpinning a redundant snap micro-elbow) while keeping all cells beyond
-/// `snap_dist` on `surface.allowed`.
-#[allow(clippy::too_many_arguments)]
-fn endpoint_unpin_clear(
-    state: &PlannerState,
-    index: &Index,
-    surface: &query::Surface,
-    raw_end: LtMlsPoint,
-    target: LtMlsPoint,
-    snap_dist: f64,
-    config: &LtMlsGroundConfig,
-    blocked: BlockedRegions<'_>,
-) -> bool {
-    let res = config.resolution;
-    let (step_limit, step_cells) = step_limits_for_surface(config, surface.has_metric_z());
-    let dev_tol = step_limit + 0.5 * res;
-    let require_first = column_ground_surface_indexed(index, surface, raw_end, res, dev_tol).is_some();
-    if blocked.blocks(raw_end, target, config.robot_radius, config.body_height) {
-        return false;
-    }
-    if !endpoint_surface_line_clear(
-        state,
-        index,
-        surface,
-        raw_end,
-        target,
-        config,
-        step_limit,
-        step_cells,
-        require_first,
-    ) {
-        return false;
-    }
-    // Verify interior cells outside the endpoint's original snap radius stay `surface.allowed`.
-    let dx = target.x - raw_end.x;
-    let dy = target.y - raw_end.y;
-    let dz = target.z - raw_end.z;
-    let run = dx.hypot(dy);
-    if run <= snap_dist + res {
-        return true;
-    }
-    let steps = ((run / (0.5 * res)).ceil() as usize).max(2);
-    let clear_r = snap_dist + 0.5 * res;
-    for s in 1..=steps {
-        let t = s as f64 / steps as f64;
-        if t * run <= clear_r {
-            continue;
-        }
-        let pt = LtMlsPoint {
-            x: raw_end.x + dx * t,
-            y: raw_end.y + dy * t,
-            z: raw_end.z + dz * t,
-        };
-        if !column_ground_surface_indexed(index, surface, pt, res, dev_tol)
-            .is_some_and(|(_, idx)| surface.allowed(idx))
-        {
-            return false;
-        }
-    }
-    true
-}
-
 #[inline]
 fn xy_turn_deg(a: LtMlsPoint, b: LtMlsPoint, c: LtMlsPoint) -> f64 {
-    let u1x = b.x - a.x;
-    let u1y = b.y - a.y;
-    let u2x = c.x - b.x;
-    let u2y = c.y - b.y;
-    let l1 = u1x.hypot(u1y);
-    let l2 = u2x.hypot(u2y);
+    let (u1x, u1y) = (b.x - a.x, b.y - a.y);
+    let (u2x, u2y) = (c.x - b.x, c.y - b.y);
+    let (l1, l2) = (u1x.hypot(u1y), u2x.hypot(u2y));
     if l1 <= 1e-4 || l2 <= 1e-4 {
         return 0.0;
     }
-    let dot = ((u1x * u2x + u1y * u2y) / (l1 * l2)).clamp(-1.0, 1.0);
-    dot.acos().to_degrees()
+    ((u1x * u2x + u1y * u2y) / (l1 * l2)).clamp(-1.0, 1.0).acos().to_degrees()
 }
 
 /// Continuous safety-verified post-pass:
 /// 1. Prune micro-segments (< 0.25 m) and near-collinear bends (< 6 deg).
 /// 2. Gently relax interior vertices toward neighbor midpoint + corridor-centering wall nudge.
 /// 3. Chamfer sharp interior corners (> 35 deg, both legs >= 0.50 m).
-/// Every candidate move is accepted ONLY when `surface_chord_cost` passes hard clearance,
-/// step/slope, blocked regions, wasted-Z, and semantic cost on all affected segments.
 #[allow(clippy::too_many_arguments)]
 fn refine_ground_route(
     index: &Index,
@@ -1004,9 +827,24 @@ fn refine_ground_route(
     } else {
         1.04
     };
-    let wall_at_pt = |p: LtMlsPoint| -> Option<(usize, f32)> {
+    let allowed_surface = |p: LtMlsPoint| -> Option<(f32, f64)> {
         let (_, idx) = column_ground_surface_indexed(index, surface, p, res, dev_tol)?;
-        surface.allowed(idx).then_some((idx, surface.wall_at(idx)))
+        surface
+            .allowed(idx)
+            .then_some((surface.wall_at(idx), surface.cell_z_m(idx, res)))
+    };
+    let chord = |p: LtMlsPoint, q: LtMlsPoint, min_w: f32| {
+        surface_chord_cost(index, surface, p, q, min_w, config, blocked, cost_scale)
+    };
+    // Evaluate `(a -> b -> c)` returning `(wb, min_w, old_cost, net_dz, old_wasted)`.
+    let eval_triplet = |a: LtMlsPoint, b: LtMlsPoint, c: LtMlsPoint| -> Option<(f32, f32, f64, f64, f64)> {
+        let ((wa, _), (wb, _), (wc, _)) = (allowed_surface(a)?, allowed_surface(b)?, allowed_surface(c)?);
+        let ((c1, r1), (c2, r2)) = (chord(a, b, -1.0)?, chord(b, c, -1.0)?);
+        let net_dz = (c.z - a.z).abs();
+        Some((wb, wa.min(wb).min(wc), c1 + c2, net_dz, (r1 + r2 - net_dz).max(0.0)))
+    };
+    let edit_ok = |new_c: f64, new_r: f64, old_c: f64, net_dz: f64, old_w: f64, slack: f64, rise_tol: f64| {
+        new_c <= old_c * slack + 1e-3 && (new_r - net_dz).max(0.0) <= old_w + rise_tol
     };
 
     // 1. Prune micro-segments (< 0.25 m) and near-collinear bends (< 6 deg).
@@ -1014,35 +852,17 @@ fn refine_ground_route(
         let mut i = 1usize;
         while i + 1 < pts.len() {
             let (a, b, c) = (pts[i - 1].point, pts[i].point, pts[i + 1].point);
-            let l1 = (b.x - a.x).hypot(b.y - a.y);
-            let l2 = (c.x - b.x).hypot(c.y - b.y);
-            if l1 >= 0.25 && l2 >= 0.25 && xy_turn_deg(a, b, c) >= 6.0 {
+            if a.dist_xy(b) >= 0.25 && b.dist_xy(c) >= 0.25 && xy_turn_deg(a, b, c) >= 6.0 {
                 i += 1;
                 continue;
             }
-            if let (Some((_, wa)), Some((_, wb)), Some((_, wc))) =
-                (wall_at_pt(a), wall_at_pt(b), wall_at_pt(c))
-            {
-                let min_w = wa.min(wb).min(wc);
-                if let (Some((c1, r1)), Some((c2, r2))) = (
-                    surface_chord_cost(index, surface, a, b, -1.0, config, blocked, cost_scale),
-                    surface_chord_cost(index, surface, b, c, -1.0, config, blocked, cost_scale),
-                ) {
-                    let net_dz = (c.z - a.z).abs();
-                    let base_wasted = (r1 + r2 - net_dz).max(0.0);
-                    if let Some((cn, rn)) = surface_chord_cost(
-                        index, surface, a, c, min_w, config, blocked, cost_scale,
-                    ) {
-                        if cn <= (c1 + c2) * cost_slack + 1e-3
-                            && (rn - net_dz).max(0.0) <= base_wasted + 0.12
-                        {
-                            pts.remove(i);
-                            if i > 1 {
-                                i -= 1;
-                            }
-                            continue;
-                        }
-                    }
+            if let Some((_, min_w, old_cost, net_dz, old_wasted)) = eval_triplet(a, b, c) {
+                if chord(a, c, min_w)
+                    .is_some_and(|(cn, rn)| edit_ok(cn, rn, old_cost, net_dz, old_wasted, cost_slack, 0.12))
+                {
+                    pts.remove(i);
+                    i = i.saturating_sub(1).max(1);
+                    continue;
                 }
             }
             i += 1;
@@ -1054,103 +874,57 @@ fn refine_ground_route(
     }
 
     // 2. Elastic-band interior vertex relaxation (6 passes) with corridor-centering wall nudge.
+    let relax_slack = if cost_scale.is_some() || gcfg.wall_buffer_weight > 0.0 { 1.0 } else { 1.02 };
     for _ in 0..6 {
         let mut moved_any = false;
         for i in 1..(pts.len() - 1) {
             let (a, cur, c) = (pts[i - 1].point, pts[i].point, pts[i + 1].point);
-            let (Some((_, wa)), Some((_, wb)), Some((_, wc))) =
-                (wall_at_pt(a), wall_at_pt(cur), wall_at_pt(c))
-            else {
+            let Some((wb, min_w, old_cost, net_dz, old_wasted)) = eval_triplet(a, cur, c) else {
                 continue;
             };
-            let (Some((c1_old, r1_old)), Some((c2_old, r2_old))) = (
-                surface_chord_cost(index, surface, a, cur, -1.0, config, blocked, cost_scale),
-                surface_chord_cost(index, surface, cur, c, -1.0, config, blocked, cost_scale),
-            ) else {
-                continue;
-            };
-            let min_w = wa.min(wb).min(wc);
-            let old_cost = c1_old + c2_old;
-            let old_wasted = (r1_old + r2_old - (c.z - a.z).abs()).max(0.0);
             let old_turn = xy_turn_deg(a, cur, c);
-            let mid_x = 0.5 * (a.x + c.x);
-            let mid_y = 0.5 * (a.y + c.y);
-            let mut tx = cur.x + 0.35 * (mid_x - cur.x);
-            let mut ty = cur.y + 0.35 * (mid_y - cur.y);
-            // Gentle corridor-centering nudge along positive `wall_at` gradient inside buffer.
+            let (mut tx, mut ty) = (
+                cur.x + 0.35 * (0.5 * (a.x + c.x) - cur.x),
+                cur.y + 0.35 * (0.5 * (a.y + c.y) - cur.y),
+            );
             if wb < outer_wall - 1e-3 {
-                let z_ref = cur.z;
                 let probe = |ox: f64, oy: f64| -> f32 {
                     column_ground_surface_indexed(
-                        index,
-                        surface,
-                        LtMlsPoint {
-                            x: tx + ox,
-                            y: ty + oy,
-                            z: z_ref,
-                        },
-                        res,
-                        dev_tol,
+                        index, surface, LtMlsPoint { x: tx + ox, y: ty + oy, z: cur.z }, res, dev_tol,
                     )
                     .map_or(0.0, |(_, idx)| surface.wall_at(idx).min(outer_wall))
                 };
-                let gx = f64::from(probe(res, 0.0) - probe(-res, 0.0));
-                let gy = f64::from(probe(0.0, res) - probe(0.0, -res));
+                let (gx, gy) = (
+                    f64::from(probe(res, 0.0) - probe(-res, 0.0)),
+                    f64::from(probe(0.0, res) - probe(0.0, -res)),
+                );
                 let gn = gx.hypot(gy);
                 if gn > 1e-3 {
                     tx += 0.35 * res * (gx / gn);
                     ty += 0.35 * res * (gy / gn);
                 }
             }
-            let min_cand_w = if wb + 1e-4 >= clearance {
-                (wb - 0.15).max(clearance)
-            } else {
-                wb
-            };
+            let min_cand_w = if wb + 1e-4 >= clearance { (wb - 0.15).max(clearance) } else { wb };
             for &scale in &[1.0_f64, 0.5] {
-                let cx = cur.x + scale * (tx - cur.x);
-                let cy = cur.y + scale * (ty - cur.y);
+                let (cx, cy) = (cur.x + scale * (tx - cur.x), cur.y + scale * (ty - cur.y));
                 if (cx - cur.x).hypot(cy - cur.y) < 0.015 {
                     continue;
                 }
-                let Some((_, cidx)) = column_ground_surface_indexed(
-                    index,
-                    surface,
-                    LtMlsPoint {
-                        x: cx,
-                        y: cy,
-                        z: 0.5 * (a.z + c.z),
-                    },
-                    res,
-                    dev_tol,
-                ) else {
+                let Some((cw, cz)) = allowed_surface(LtMlsPoint { x: cx, y: cy, z: 0.5 * (a.z + c.z) }) else {
                     continue;
                 };
-                if !surface.allowed(cidx) || surface.wall_at(cidx) + 1e-4 < min_cand_w {
+                if cw + 1e-4 < min_cand_w {
                     continue;
                 }
-                let cand = LtMlsPoint {
-                    x: cx,
-                    y: cy,
-                    z: surface.cell_z_m(cidx, res),
-                };
-                let (Some((c1_new, r1_new)), Some((c2_new, r2_new))) = (
-                    surface_chord_cost(index, surface, a, cand, min_w, config, blocked, cost_scale),
-                    surface_chord_cost(index, surface, cand, c, min_w, config, blocked, cost_scale),
-                ) else {
+                let cand = LtMlsPoint { x: cx, y: cy, z: cz };
+                let (Some((c1_new, r1_new)), Some((c2_new, r2_new))) =
+                    (chord(a, cand, min_w), chord(cand, c, min_w))
+                else {
                     continue;
                 };
                 let new_cost = c1_new + c2_new;
-                let new_wasted = (r1_new + r2_new - (c.z - a.z).abs()).max(0.0);
-                let new_turn = xy_turn_deg(a, cand, c);
-                let max_cost = if cost_scale.is_some() || gcfg.wall_buffer_weight > 0.0 {
-                    old_cost + 1e-3
-                } else {
-                    old_cost * 1.02 + 1e-3
-                };
-                if new_cost <= max_cost
-                    && new_wasted <= old_wasted + 0.04
-                    && (new_turn + 0.5 < old_turn || new_cost + 0.01 < old_cost)
+                if edit_ok(new_cost, r1_new + r2_new, old_cost, net_dz, old_wasted, relax_slack, 0.04)
+                    && (xy_turn_deg(a, cand, c) + 0.5 < old_turn || new_cost + 0.01 < old_cost)
                 {
                     pts[i].point = cand;
                     moved_any = true;
@@ -1167,88 +941,34 @@ fn refine_ground_route(
     let mut chamfered = Vec::with_capacity(pts.len() + 8);
     chamfered.push(pts[0]);
     for i in 1..(pts.len() - 1) {
-        let a = chamfered.last().unwrap().point;
-        let cur = pts[i].point;
-        let c = pts[i + 1].point;
-        let l1 = (cur.x - a.x).hypot(cur.y - a.y);
-        let l2 = (c.x - cur.x).hypot(c.y - cur.y);
-        let turn = xy_turn_deg(a, cur, c);
+        let (a, cur, c) = (chamfered.last().unwrap().point, pts[i].point, pts[i + 1].point);
+        let (l1, l2) = (a.dist_xy(cur), cur.dist_xy(c));
         let mut did_chamfer = false;
-        if turn > 35.0 && l1 >= 0.50 && l2 >= 0.50 {
-            if let (Some((_, wa)), Some((_, wb)), Some((_, wc))) =
-                (wall_at_pt(a), wall_at_pt(cur), wall_at_pt(c))
-            {
+        if xy_turn_deg(a, cur, c) > 35.0 && l1 >= 0.50 && l2 >= 0.50 {
+            if let Some((wb, min_w, old_cost, net_dz, old_wasted)) = eval_triplet(a, cur, c) {
                 if wb + 1e-4 >= clearance + 0.5 {
-                    if let (Some((c1_old, r1_old)), Some((c2_old, r2_old))) = (
-                        surface_chord_cost(
-                            index, surface, a, cur, -1.0, config, blocked, cost_scale,
-                        ),
-                        surface_chord_cost(
-                            index, surface, cur, c, -1.0, config, blocked, cost_scale,
-                        ),
-                    ) {
-                    let min_w = wa.min(wb).min(wc);
                     let d = (0.30 * l1.min(l2)).clamp(0.25, 0.50);
-                    let f1 = d / l1;
-                    let f2 = d / l2;
-                    let raw_in = LtMlsPoint {
-                        x: cur.x - f1 * (cur.x - a.x),
-                        y: cur.y - f1 * (cur.y - a.y),
-                        z: cur.z - f1 * (cur.z - a.z),
+                    let snap_lerp = |to: LtMlsPoint, f: f64| {
+                        let raw = LtMlsPoint {
+                            x: cur.x + f * (to.x - cur.x),
+                            y: cur.y + f * (to.y - cur.y),
+                            z: cur.z + f * (to.z - cur.z),
+                        };
+                        allowed_surface(raw).map(|(_, z)| LtMlsPoint { x: raw.x, y: raw.y, z })
                     };
-                    let raw_out = LtMlsPoint {
-                        x: cur.x + f2 * (c.x - cur.x),
-                        y: cur.y + f2 * (c.y - cur.y),
-                        z: cur.z + f2 * (c.z - cur.z),
-                    };
-                    if let (Some((_, idx_in)), Some((_, idx_out))) = (
-                        column_ground_surface_indexed(index, surface, raw_in, res, dev_tol),
-                        column_ground_surface_indexed(index, surface, raw_out, res, dev_tol),
-                    ) {
-                        if surface.allowed(idx_in) && surface.allowed(idx_out) {
-                            let p_in = LtMlsPoint {
-                                x: raw_in.x,
-                                y: raw_in.y,
-                                z: surface.cell_z_m(idx_in, res),
-                            };
-                            let p_out = LtMlsPoint {
-                                x: raw_out.x,
-                                y: raw_out.y,
-                                z: surface.cell_z_m(idx_out, res),
-                            };
-                            if let (Some((ca, ra)), Some((cb, rb)), Some((cc, rc))) = (
-                                surface_chord_cost(
-                                    index, surface, a, p_in, min_w, config, blocked, cost_scale,
-                                ),
-                                surface_chord_cost(
-                                    index, surface, p_in, p_out, min_w, config, blocked, cost_scale,
-                                ),
-                                surface_chord_cost(
-                                    index, surface, p_out, c, min_w, config, blocked, cost_scale,
-                                ),
-                            ) {
-                                let net_dz = (c.z - a.z).abs();
-                                let old_wasted = (r1_old + r2_old - net_dz).max(0.0);
-                                let new_wasted = (ra + rb + rc - net_dz).max(0.0);
-                                if ca + cb + cc <= (c1_old + c2_old) * cost_slack + 1e-3
-                                    && new_wasted <= old_wasted + 0.05
-                                {
-                                    chamfered.push(LtMlsPose {
-                                        point: p_in,
-                                        yaw: 0.0,
-                                        has_yaw: 0,
-                                    });
-                                    chamfered.push(LtMlsPose {
-                                        point: p_out,
-                                        yaw: 0.0,
-                                        has_yaw: 0,
-                                    });
-                                    did_chamfer = true;
-                                }
+                    if let (Some(p_in), Some(p_out)) = (snap_lerp(a, d / l1), snap_lerp(c, d / l2)) {
+                        if let (Some((ca, ra)), Some((cb, rb)), Some((cc, rc))) = (
+                            chord(a, p_in, min_w),
+                            chord(p_in, p_out, min_w),
+                            chord(p_out, c, min_w),
+                        ) {
+                            if edit_ok(ca + cb + cc, ra + rb + rc, old_cost, net_dz, old_wasted, cost_slack, 0.05) {
+                                chamfered.push(LtMlsPose { point: p_in, yaw: 0.0, has_yaw: 0 });
+                                chamfered.push(LtMlsPose { point: p_out, yaw: 0.0, has_yaw: 0 });
+                                did_chamfer = true;
                             }
                         }
                     }
-                }
                 }
             }
         }
@@ -1277,31 +997,15 @@ fn smooth_ground_route(
     if route.len() <= 2 {
         return Ok(route);
     }
-    // Keep an off-surface or wall-adjacent start connector anchored during string-pulling,
-    // then unpin its redundant snap elbow when the direct start sightline is clear.
-    let (step_tol, _) = step_limits_for_surface(config, surface.has_metric_z());
-    let dev_tol = step_tol + 0.5 * config.resolution;
-    let start_clear = column_ground_surface_indexed(
-        index,
-        surface,
-        route[0].point,
-        config.resolution,
-        dev_tol,
-    )
-    .is_some_and(|(_, idx)| surface.allowed(idx));
-    let begin = usize::from(!start_clear);
+    let res = config.resolution;
+    let (step_tol, step_cells) = step_limits_for_surface(config, surface.has_metric_z());
+    let dev_tol = step_tol + 0.5 * res;
+    let start_surface = column_ground_surface_indexed(index, surface, route[0].point, res, dev_tol);
+    let begin = usize::from(!start_surface.is_some_and(|(_, idx)| surface.allowed(idx)));
     let mut smoothed = if route.len() > begin + 2 {
         let mut s = string_pull_surface(
-            index,
-            surface,
-            &route[begin..],
-            config,
-            blocked,
-            cost_scale,
-            cancel,
+            index, surface, &route[begin..], config, blocked, cost_scale, cancel,
         )?;
-        // A reverse pass over the compact forward-pulled waypoints removes greedy forward
-        // corner doglegs without relaxing any safety or cost check.
         if s.len() > 2 && s.len() < route.len() - begin {
             s.reverse();
             s = string_pull_surface(index, surface, &s, config, blocked, cost_scale, cancel)?;
@@ -1314,18 +1018,23 @@ fn smooth_ground_route(
     if begin > 0 {
         smoothed.insert(0, route[0]);
         if smoothed.len() >= 3 && cost_scale.is_none() {
-            let snap_d = (smoothed[1].point.x - route[0].point.x)
-                .hypot(smoothed[1].point.y - route[0].point.y);
-            if endpoint_unpin_clear(
-                state,
-                index,
-                surface,
-                route[0].point,
-                smoothed[2].point,
-                snap_d,
-                config,
-                blocked,
-            ) {
+            let (raw_end, target) = (route[0].point, smoothed[2].point);
+            let snap_d = raw_end.dist_xy(smoothed[1].point);
+            let allowed_beyond = (raw_end.dist_xy(target) > snap_d + res).then_some(snap_d + 0.5 * res);
+            if !blocked.blocks(raw_end, target, config.robot_radius, config.body_height)
+                && endpoint_surface_line_clear(
+                    state,
+                    index,
+                    surface,
+                    raw_end,
+                    target,
+                    config,
+                    step_tol,
+                    step_cells,
+                    start_surface.is_some(),
+                    allowed_beyond,
+                )
+            {
                 smoothed.remove(1);
             }
         }
@@ -1346,26 +1055,11 @@ pub(crate) fn point_blocked_by_regions(
     if blocked_regions.is_empty() {
         return false;
     }
-    let res = config.resolution;
-    let z_tol = if config.z_tolerance > 0.0 {
-        config.z_tolerance
-    } else {
-        config.max_step.max(res)
-    };
     let surface = state.query_surface();
     let index = state.geometry_index.get_or_init(|| Index::new(state));
-    let ground = column_ground_surface(index, surface, point, res, z_tol)
-        .map(|c| LtMlsPoint {
-            x: point.x,
-            y: point.y,
-            z: surface.cell_z_m_by_cell(c, res),
-        })
-        .unwrap_or(point);
+    let (_, ground) = ground_point_at(index, surface, point, config.resolution, config.effective_z_tol());
     BlockedRegions::new(blocked_regions).blocks(
-        ground,
-        ground,
-        config.robot_radius,
-        config.body_height,
+        ground, ground, config.robot_radius, config.body_height,
     )
 }
 
@@ -1395,11 +1089,7 @@ pub(crate) fn query_ground_with_cost(
     mut cancel: impl FnMut() -> bool,
 ) -> Result<Vec<LtMlsPose>, GroundQueryFailure> {
     let res = config.resolution;
-    let z_tol = if config.z_tolerance > 0.0 {
-        config.z_tolerance
-    } else {
-        config.max_step.max(res)
-    };
+    let z_tol = config.effective_z_tol();
     let surface = state.query_surface();
     let index = state.geometry_index.get_or_init(|| Index::new(state));
     let has_surface_z = surface.surface_z().is_some();
@@ -1411,32 +1101,13 @@ pub(crate) fn query_ground_with_cost(
         )
     };
 
-    let start_attach = column_ground_surface(index, surface, start.point, res, z_tol);
-    let goal_attach = column_ground_surface(index, surface, goal.point, res, z_tol);
+    let (start_attach, start_ground) = ground_point_at(index, surface, start.point, res, z_tol);
+    let (goal_attach, goal_ground) = ground_point_at(index, surface, goal.point, res, z_tol);
     let start_cell = start_attach.unwrap_or_else(|| quantize(start.point));
     let goal_cell = goal_attach.unwrap_or_else(|| quantize(goal.point));
 
     let blocked = BlockedRegions::new(blocked_regions);
-    let start_ground = start_attach
-        .map(|c| LtMlsPoint {
-            x: start.point.x,
-            y: start.point.y,
-            z: surface.cell_z_m_by_cell(c, res),
-        })
-        .unwrap_or(start.point);
-    let goal_ground = goal_attach
-        .map(|c| LtMlsPoint {
-            x: goal.point.x,
-            y: goal.point.y,
-            z: surface.cell_z_m_by_cell(c, res),
-        })
-        .unwrap_or(goal.point);
-    if blocked.blocks(
-        start_ground,
-        start_ground,
-        config.robot_radius,
-        config.body_height,
-    ) {
+    if blocked.blocks(start_ground, start_ground, config.robot_radius, config.body_height) {
         return Err(GroundQueryFailure {
             error: QueryError::StartUnreachable,
             stage: QueryStage::StartAttach,
@@ -1444,37 +1115,32 @@ pub(crate) fn query_ground_with_cost(
         });
     }
 
-    let start_on_surface = start_attach.filter(|&c| {
-        let p = cell_surface_point(surface, c, res);
-        surface.is_cell_allowed(c)
-            && !blocked.blocks(start_ground, p, config.robot_radius, config.body_height)
-    });
-    let goal_on_surface = goal_attach.filter(|&c| {
-        let p = cell_surface_point(surface, c, res);
-        surface.is_cell_allowed(c)
-            && !blocked.blocks(p, goal_ground, config.robot_radius, config.body_height)
-    });
+    let on_surface = |attach: Option<SurfaceCell>, ground: LtMlsPoint, is_goal: bool| {
+        attach.filter(|&c| {
+            let p = cell_surface_point(surface, c, res);
+            let (u, v) = if is_goal { (p, ground) } else { (ground, p) };
+            surface.is_cell_allowed(c)
+                && !blocked.blocks(u, v, config.robot_radius, config.body_height)
+        })
+    };
+    let start_on_surface = on_surface(start_attach, start_ground, false);
+    let goal_on_surface = on_surface(goal_attach, goal_ground, true);
 
     let (step_limit, step_cells) = step_limits_for_surface(&config, surface.has_metric_z());
-    let blocked_aabbs: Vec<[i32; 6]> = if !blocked_regions.is_empty() {
-        let r = config.robot_radius;
-        let bh = config.body_height;
-        blocked_regions
-            .iter()
-            .map(|reg| {
-                [
-                    ((reg.min.x - r) / res - 0.5).floor() as i32 - 1,
-                    ((reg.max.x + r) / res - 0.5).ceil() as i32 + 1,
-                    ((reg.min.y - r) / res - 0.5).floor() as i32 - 1,
-                    ((reg.max.y + r) / res - 0.5).ceil() as i32 + 1,
-                    ((reg.min.z - bh) / res - 1.0).floor() as i32 - 1,
-                    (reg.max.z / res - 1.0).ceil() as i32 + 1,
-                ]
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let blocked_aabbs: Vec<[i32; 6]> = blocked_regions
+        .iter()
+        .map(|reg| {
+            let (r, bh) = (config.robot_radius, config.body_height);
+            [
+                ((reg.min.x - r) / res - 0.5).floor() as i32 - 1,
+                ((reg.max.x + r) / res - 0.5).ceil() as i32 + 1,
+                ((reg.min.y - r) / res - 0.5).floor() as i32 - 1,
+                ((reg.max.y + r) / res - 0.5).ceil() as i32 + 1,
+                ((reg.min.z - bh) / res - 1.0).floor() as i32 - 1,
+                (reg.max.z / res - 1.0).ceil() as i32 + 1,
+            ]
+        })
+        .collect();
 
     let node_count = state.artifact.graph.nodes.len();
     let max_iterations = if node_count >= 100_000 && config.max_iterations >= 1_000 {
@@ -1482,11 +1148,36 @@ pub(crate) fn query_ground_with_cost(
     } else {
         config.max_iterations as usize
     };
-    let mut budget = Budget {
-        remaining: max_iterations,
-    };
+    let mut budget = Budget { remaining: max_iterations };
     let mut stage = QueryStage::None;
-    let edge_scale = cost_scale.map(|f| (res, f));
+    let endpoint_snap_allowed = |cell: SurfaceCell,
+                                 raw_pt: LtMlsPoint,
+                                 on_surf: Option<SurfaceCell>,
+                                 attached: bool,
+                                 is_goal: bool|
+     -> bool {
+        if let Some(s) = on_surf {
+            return cell == s;
+        }
+        let sp = cell_surface_point(surface, cell, res);
+        let z_lim = if attached { z_tol + res } else { z_tol };
+        if (sp.z - raw_pt.z).abs() > z_lim + EPS {
+            return false;
+        }
+        if !attached && !step_and_slope_ok_limit(raw_pt, sp, &config, step_limit, has_surface_z) {
+            return false;
+        }
+        let hit = if is_goal {
+            blocked.blocks(sp, sp, config.robot_radius, config.body_height)
+                || blocked.blocks(sp, raw_pt, 0.0, config.body_height)
+        } else {
+            blocked.blocks(raw_pt, sp, config.robot_radius, config.body_height)
+        };
+        !hit && endpoint_surface_line_clear(
+            state, index, surface, raw_pt, sp, &config, step_limit, step_cells, attached, None,
+        )
+    };
+
     let path = query::plan_budgeted_with_cost(
         state,
         start_cell,
@@ -1494,7 +1185,7 @@ pub(crate) fn query_ground_with_cost(
         config.max_snap_cells,
         &mut budget,
         &blocked_aabbs,
-        edge_scale,
+        cost_scale.map(|f| (res, f)),
         &mut stage,
         |a, b, kind| {
             if cancel() {
@@ -1502,139 +1193,21 @@ pub(crate) fn query_ground_with_cost(
             }
             let allowed = match kind {
                 3 => true,
-                1 => match start_on_surface {
-                    Some(s) => b == s,
-                    None => {
-                        let pb = cell_surface_point(surface, b, res);
-                        match start_attach {
-                            Some(_) => {
-                                (pb.z - start_ground.z).abs() <= z_tol + res + EPS
-                                    && !blocked.blocks(
-                                        start_ground,
-                                        pb,
-                                        config.robot_radius,
-                                        config.body_height,
-                                    )
-                                    && endpoint_surface_line_clear(
-                                        state,
-                                        index,
-                                        surface,
-                                        start_ground,
-                                        pb,
-                                        &config,
-                                        step_limit,
-                                        step_cells,
-                                        true,
-                                    )
-                            }
-                            None => {
-                                (pb.z - start.point.z).abs() <= z_tol + EPS
-                                    && step_and_slope_ok_limit(
-                                        start.point,
-                                        pb,
-                                        &config,
-                                        step_limit,
-                                        has_surface_z,
-                                    )
-                                    && !blocked.blocks(
-                                        start.point,
-                                        pb,
-                                        config.robot_radius,
-                                        config.body_height,
-                                    )
-                                    && endpoint_surface_line_clear(
-                                        state,
-                                        index,
-                                        surface,
-                                        start.point,
-                                        pb,
-                                        &config,
-                                        step_limit,
-                                        step_cells,
-                                        false,
-                                    )
-                            }
-                        }
-                    }
-                },
-                2 => match goal_on_surface {
-                    Some(g) => a == g,
-                    None => {
-                        let pa = cell_surface_point(surface, a, res);
-                        match goal_attach {
-                            Some(_) => {
-                                (pa.z - goal_ground.z).abs() <= z_tol + res + EPS
-                                    && !blocked.blocks(
-                                        pa,
-                                        pa,
-                                        config.robot_radius,
-                                        config.body_height,
-                                    )
-                                    && !blocked.blocks(
-                                        pa,
-                                        goal_ground,
-                                        0.0,
-                                        config.body_height,
-                                    )
-                                    && endpoint_surface_line_clear(
-                                        state,
-                                        index,
-                                        surface,
-                                        goal_ground,
-                                        pa,
-                                        &config,
-                                        step_limit,
-                                        step_cells,
-                                        true,
-                                    )
-                            }
-                            None => {
-                                (pa.z - goal.point.z).abs() <= z_tol + EPS
-                                    && step_and_slope_ok_limit(
-                                        pa,
-                                        goal.point,
-                                        &config,
-                                        step_limit,
-                                        has_surface_z,
-                                    )
-                                    && !blocked.blocks(
-                                        pa,
-                                        pa,
-                                        config.robot_radius,
-                                        config.body_height,
-                                    )
-                                    && !blocked.blocks(
-                                        pa,
-                                        goal.point,
-                                        0.0,
-                                        config.body_height,
-                                    )
-                                    && endpoint_surface_line_clear(
-                                        state,
-                                        index,
-                                        surface,
-                                        goal.point,
-                                        pa,
-                                        &config,
-                                        step_limit,
-                                        step_cells,
-                                        false,
-                                    )
-                            }
-                        }
-                    }
-                },
+                1 => endpoint_snap_allowed(
+                    b, start_ground, start_on_surface, start_attach.is_some(), false,
+                ),
+                2 => endpoint_snap_allowed(
+                    a, goal_ground, goal_on_surface, goal_attach.is_some(), true,
+                ),
                 // Prepared graph edges already encode support, step, slope, and wall clearance;
                 // query-time edge policy checks only blocked_regions / no-go.
-                _ => {
-                    if blocked.is_empty() {
-                        true
-                    } else {
-                        let pa = cell_surface_point(surface, a, res);
-                        let pb = cell_surface_point(surface, b, res);
-                        !blocked.blocks(pa, pb, config.robot_radius, config.body_height)
-                    }
-                }
+                _ => blocked.is_empty()
+                    || !blocked.blocks(
+                        cell_surface_point(surface, a, res),
+                        cell_surface_point(surface, b, res),
+                        config.robot_radius,
+                        config.body_height,
+                    ),
             };
             i32::from(allowed)
         },
@@ -1642,28 +1215,15 @@ pub(crate) fn query_ground_with_cost(
     .map_err(|error| GroundQueryFailure {
         error,
         stage,
-        cell: if error == QueryError::GoalUnreachable {
-            goal_cell
-        } else {
-            start_cell
-        },
+        cell: if error == QueryError::GoalUnreachable { goal_cell } else { start_cell },
     })?;
 
     let mut poses = Vec::with_capacity(path.len() + 2);
-    poses.push(LtMlsPose {
-        point: start_ground,
-        yaw: start.yaw,
-        has_yaw: start.has_yaw,
-    });
+    poses.push(LtMlsPose { point: start_ground, yaw: start.yaw, has_yaw: start.has_yaw });
     for &cell in &path {
         let p = cell_surface_point(surface, cell, res);
-        let prev = poses.last().unwrap().point;
-        if (p.x - prev.x).hypot(p.y - prev.y).hypot(p.z - prev.z) > 1e-4 {
-            poses.push(LtMlsPose {
-                point: p,
-                yaw: 0.0,
-                has_yaw: 0,
-            });
+        if poses.last().unwrap().point.dist_3d(p) > 1e-4 {
+            poses.push(LtMlsPose { point: p, yaw: 0.0, has_yaw: 0 });
         }
     }
     let last_cell = *path.last().unwrap();
@@ -1671,20 +1231,12 @@ pub(crate) fn query_ground_with_cost(
     if goal_attach == Some(last_cell)
         && !blocked.blocks(last_p, goal_ground, config.robot_radius, config.body_height)
     {
-        if (goal_ground.x - last_p.x)
-            .hypot(goal_ground.y - last_p.y)
-            .hypot(goal_ground.z - last_p.z)
-            <= 1e-4
-        {
+        if last_p.dist_3d(goal_ground) <= 1e-4 {
             let tail = poses.last_mut().unwrap();
             tail.yaw = goal.yaw;
             tail.has_yaw = goal.has_yaw;
         } else {
-            poses.push(LtMlsPose {
-                point: goal_ground,
-                yaw: goal.yaw,
-                has_yaw: goal.has_yaw,
-            });
+            poses.push(LtMlsPose { point: goal_ground, yaw: goal.yaw, has_yaw: goal.has_yaw });
         }
     }
 
@@ -1734,9 +1286,8 @@ mod tests {
                 occupied.push(SurfaceCell::new(x, y, 0));
             }
         }
-        let state = PlannerState::new(
+        let state = PlannerState::from_occupied_test(
             occupied,
-            Vec::new(),
             SurfaceConfig {
                 clearance_cells: 3,
                 ..SurfaceConfig::default()
@@ -1775,9 +1326,8 @@ mod tests {
                 occupied.push(SurfaceCell::new(x, y, 15));
             }
         }
-        let state = PlannerState::new(
+        let state = PlannerState::from_occupied_test(
             occupied,
-            Vec::new(),
             SurfaceConfig {
                 clearance_cells: 3,
                 ..SurfaceConfig::default()
@@ -1883,7 +1433,7 @@ mod tests {
                 ));
             }
         }
-        let state = PlannerState::from_pcd_bytes(
+        let state = PlannerState::from_pcd_bytes_test(
             pcd.as_bytes(),
             0.20,
             SurfaceConfig {
@@ -1931,9 +1481,8 @@ mod tests {
                     }
                 }
             }
-            PlannerState::new(
+            PlannerState::from_occupied_test(
                 occupied,
-                Vec::new(),
                 SurfaceConfig {
                     clearance_cells: 3,
                     ..SurfaceConfig::default()
@@ -2008,9 +1557,8 @@ mod tests {
                 step_occ.push(SurfaceCell::new(x, y, if x < 5 { 0 } else { 3 }));
             }
         }
-        let step_state = PlannerState::new(
+        let step_state = PlannerState::from_occupied_test(
             step_occ,
-            Vec::new(),
             SurfaceConfig {
                 clearance_cells: 5,
                 ..SurfaceConfig::default()
@@ -2055,9 +1603,8 @@ mod tests {
                 occupied.push(SurfaceCell::new(x, y, 16));
             }
         }
-        let state = PlannerState::new(
+        let state = PlannerState::from_occupied_test(
             occupied,
-            Vec::new(),
             SurfaceConfig {
                 clearance_cells: 3,
                 ..SurfaceConfig::default()
@@ -2131,9 +1678,8 @@ mod tests {
                 occupied.push(SurfaceCell::new(14, y, z));
             }
         }
-        let state = PlannerState::new(
+        let state = PlannerState::from_occupied_test(
             occupied,
-            Vec::new(),
             SurfaceConfig {
                 clearance_cells: 3,
                 ..SurfaceConfig::default()
@@ -2192,9 +1738,8 @@ mod tests {
                 }
             }
         }
-        let state = PlannerState::new(
+        let state = PlannerState::from_occupied_test(
             occupied,
-            Vec::new(),
             SurfaceConfig {
                 closing_passes: 0,
                 clearance_cells: 2,
@@ -2251,9 +1796,8 @@ mod tests {
                 }
             }
         }
-        let state = PlannerState::new(
+        let state = PlannerState::from_occupied_test(
             occupied,
-            Vec::new(),
             SurfaceConfig {
                 clearance_cells: 10,
                 ..SurfaceConfig::default()
@@ -2320,9 +1864,8 @@ mod tests {
                 cliff_occ.push(SurfaceCell::new(ix, iy, iz));
             }
         }
-        let cliff_state = PlannerState::new(
+        let cliff_state = PlannerState::from_occupied_test(
             cliff_occ,
-            Vec::new(),
             SurfaceConfig {
                 clearance_cells: 5,
                 ..SurfaceConfig::default()
@@ -2368,9 +1911,8 @@ mod tests {
                 occupied.push(SurfaceCell::new(x, y, 0));
             }
         }
-        let state = PlannerState::new(
+        let state = PlannerState::from_occupied_test(
             occupied,
-            Vec::new(),
             SurfaceConfig {
                 clearance_cells: 3,
                 ..SurfaceConfig::default()
@@ -2445,7 +1987,7 @@ mod tests {
             pcd.push_str(&format!("0.30 {y:.2} 0.16\n"));
             pcd.push_str(&format!("0.50 {y:.2} 0.48\n"));
         }
-        let state = PlannerState::from_pcd_bytes_with_step_limit(
+        let state = PlannerState::from_pcd_bytes_with_metric_test(
             pcd.as_bytes(),
             0.20,
             SurfaceConfig {
@@ -2460,6 +2002,7 @@ mod tests {
                 ..GraphConfig::default()
             },
             0.28,
+            0.0,
         )
         .unwrap();
         let cfg = LtMlsGroundConfig {
@@ -2500,7 +2043,7 @@ mod tests {
                 pcd.push_str(&format!("{x:.4} {y:.4} {z:.4}\n"));
             }
         }
-        let state = PlannerState::from_pcd_bytes_with_step_limit(
+        let state = PlannerState::from_pcd_bytes_with_metric_test(
             pcd.as_bytes(),
             res,
             SurfaceConfig {
@@ -2519,6 +2062,7 @@ mod tests {
                 horizontal_hop_cells: 2,
             },
             0.28,
+            0.0,
         )
         .expect("build 20m smooth ramp PCD state");
         assert!(state.query_surface.get().unwrap().surface_z().is_some());
@@ -2569,7 +2113,7 @@ mod tests {
                 }
             }
         }
-        let state = PlannerState::from_pcd_bytes_with_step_limit(
+        let state = PlannerState::from_pcd_bytes_with_metric_test(
             pcd.as_bytes(),
             res,
             SurfaceConfig {
@@ -2588,6 +2132,7 @@ mod tests {
                 horizontal_hop_cells: 4,
             },
             0.265,
+            0.0,
         )
         .expect("build noisy 0.10 m corridor");
         let cfg = LtMlsGroundConfig {
@@ -2627,9 +2172,8 @@ mod tests {
                 occupied.push(SurfaceCell::new(x, y, 0));
             }
         }
-        let state = PlannerState::new(
+        let state = PlannerState::from_occupied_test(
             occupied,
-            Vec::new(),
             SurfaceConfig {
                 clearance_cells: 3,
                 ..SurfaceConfig::default()

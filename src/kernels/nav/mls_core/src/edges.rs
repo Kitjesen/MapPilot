@@ -3,7 +3,7 @@ use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 use crate::adjacency::{self, CsrAdjacency, MetricStep};
-use crate::fast_grid::{fast_map_with_capacity, ColumnGrid, FastHashMap, OrderedF32};
+use crate::fast_grid::{fast_map_with_capacity, ColumnGrid, OrderedF32};
 use crate::nodes;
 use crate::{Edge, GraphConfig, Node, SurfaceCell, SurfaceGraph};
 
@@ -18,31 +18,6 @@ pub(crate) struct BuiltGraphCache {
     pub(crate) metric_wall_clearance_cells: f32,
     pub(crate) check_flat_metric: bool,
     pub(crate) resolution: f64,
-}
-
-#[cfg(test)]
-pub(crate) fn build_graph(cells: &[SurfaceCell], config: GraphConfig) -> SurfaceGraph {
-    build_graph_with_cache(cells, config, &[]).0
-}
-
-pub(crate) fn build_graph_with_cache(
-    cells: &[SurfaceCell],
-    config: GraphConfig,
-    forced_nodes: &[SurfaceCell],
-) -> (SurfaceGraph, BuiltGraphCache) {
-    build_graph_with_cache_occupied_metric_cols(
-        cells.to_vec(),
-        None,
-        0.0,
-        0.0,
-        0.20,
-        config,
-        forced_nodes,
-        None,
-        None,
-        None,
-        None,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -69,416 +44,89 @@ pub(crate) fn build_graph_with_cache_occupied_metric_cols(
     if surface_z.as_ref().is_some_and(|sz| sz.len() != sorted.len()) {
         surface_z = None;
     }
-    let check_flat_metric = surface_z.is_some()
-        && metric_step_limit_m > 0.0
-        && resolution.is_finite()
-        && resolution > f64::from(metric_step_limit_m) - 1e-6;
+    let check_flat_metric =
+        surface_z.is_some() && MetricStep::check_flat_for(metric_step_limit_m, resolution);
+    let make_cache = |cells, columns, adjacency, wall, stair_exempt, surface_z| BuiltGraphCache {
+        cells,
+        columns,
+        adjacency: Some(adjacency),
+        wall,
+        stair_exempt: Some(stair_exempt),
+        surface_z,
+        metric_step_limit_m,
+        metric_wall_clearance_cells,
+        check_flat_metric,
+        resolution,
+    };
     if sorted.is_empty() {
         return (
             SurfaceGraph::default(),
-            BuiltGraphCache {
-                cells: Vec::new(),
-                columns: Arc::new(ColumnGrid::Empty),
-                adjacency: Some(CsrAdjacency::empty(0)),
-                wall: Vec::new(),
-                stair_exempt: Some(Vec::new()),
-                surface_z: None,
-                metric_step_limit_m,
-                metric_wall_clearance_cells,
-                check_flat_metric,
-                resolution,
-            },
+            make_cache(Vec::new(), Arc::new(ColumnGrid::Empty), CsrAdjacency::empty(0), Vec::new(), Vec::new(), None),
         );
     }
 
-    let step = if config.max_step_cells > 0 {
-        config.max_link_cells.max(1).min(config.max_step_cells)
-    } else {
-        config.max_link_cells.max(1)
-    };
+    let step = config.effective_max_step();
     let columns = precomputed_columns
         .unwrap_or_else(|| Arc::new(ColumnGrid::from_sorted_indexed(&sorted)));
-    let local_metric = surface_z
-        .as_deref()
-        .filter(|_| metric_step_limit_m > 0.0)
-        .map(|sz| (sz, metric_step_limit_m));
-    let local_adj_metric = surface_z
-        .as_deref()
-        .and_then(|sz| MetricStep::new(sz, metric_step_limit_m, resolution));
+    let local_metric = surface_z.as_deref().filter(|_| metric_step_limit_m > 0.0).map(|sz| (sz, metric_step_limit_m));
+    let local_adj_metric = surface_z.as_deref().and_then(|sz| MetricStep::new(sz, metric_step_limit_m, resolution));
     let adjacency = precomputed_adjacency.unwrap_or_else(|| {
         adjacency::build_adjacency_with_columns_metric(&sorted, &columns, config, local_adj_metric)
     });
     let wall = nodes::wall_distances_grid_with_occupied_metric(
-        &sorted,
-        &adjacency,
-        &columns,
-        step,
-        occupied_clearance,
-        metric_occ,
-        local_metric,
-        resolution,
+        &sorted, &adjacency, &columns, step, occupied_clearance, metric_occ, local_metric, resolution,
     );
     let clearance = nodes::effective_wall_clearance(config, metric_wall_clearance_cells);
     let stair_exempt = nodes::compute_stair_exempt(
-        &sorted,
-        &columns,
-        &wall,
-        config,
-        metric_wall_clearance_cells,
-        surface_z.as_deref(),
-        metric_step_limit_m,
-        resolution,
+        &sorted, &columns, &wall, config, metric_wall_clearance_cells, surface_z.as_deref(),
+        metric_step_limit_m, resolution,
     );
     let node_cells = nodes::place_nodes_with_forced_exempt(
-        &sorted,
-        &adjacency,
-        &columns,
-        &wall,
-        &stair_exempt,
-        config,
-        metric_wall_clearance_cells,
-        forced_nodes,
+        &sorted, &adjacency, &columns, &wall, &stair_exempt, config, metric_wall_clearance_cells, forced_nodes,
     );
     let nodes: Vec<Node> = node_cells
         .iter()
         .enumerate()
-        .map(|(id, &cell)| Node {
-            id: id as u32,
-            cell: sorted[cell],
-        })
+        .map(|(id, &cell)| Node { id: id as u32, cell: sorted[cell] })
         .collect();
     if nodes.len() <= 1 {
         return (
-            SurfaceGraph {
-                nodes,
-                edges: Vec::new(),
-                corridor_pool: Vec::new(),
-            },
-            BuiltGraphCache {
-                cells: sorted,
-                columns,
-                adjacency: Some(adjacency),
-                wall,
-                stair_exempt: Some(stair_exempt),
-                surface_z,
-                metric_step_limit_m,
-                metric_wall_clearance_cells,
-                check_flat_metric,
-                resolution,
-            },
+            SurfaceGraph { nodes, edges: Vec::new(), corridor_pool: Vec::new() },
+            make_cache(sorted, columns, adjacency, wall, stair_exempt, surface_z),
         );
     }
 
     let pen = PenaltyParams::new(config, clearance, surface_z.as_deref(), resolution);
-
-    // Fast path when `node_spacing_cells <= 1`: every eligible allowed cell is itself
-    // a node, so Voronoi ownership is identity (`distance == 0.0`). Because `node_cells`
-    // and each `adjacency.neighbors(u)` slice are already ascending, emitting `b > a`
-    // in parallel chunks produces strict `(a, b)` edge order with zero HashMap/sort.
-    if config.node_spacing_cells <= 1 {
-        let mut cell_to_node = vec![u32::MAX; sorted.len()];
-        for (id, &cell) in node_cells.iter().enumerate() {
-            if nodes::cell_allowed(cell, &wall, clearance, &stair_exempt) {
-                cell_to_node[cell] = id as u32;
-            }
-        }
-        let emit_range = |start: usize, end: usize| -> (Vec<(u32, u32, f32)>, Vec<(u32, u32, f32)>) {
-            let mut local: Vec<(u32, u32, f32)> = Vec::with_capacity((end - start).saturating_mul(4));
-            let mut extra: Vec<(u32, u32, f32)> = Vec::new();
-            for a_idx in start..end {
-                let current = node_cells[a_idx];
-                if cell_to_node[current] == u32::MAX {
-                    continue;
-                }
-                let a_u32 = a_idx as u32;
-                let cur_u32 = current as u32;
-                let ca = sorted[current];
-                let wa = wall[current];
-                let mut last_b = u32::MAX;
-                for &(next_u32, base) in adjacency.neighbors(current) {
-                    let next = next_u32 as usize;
-                    let b_u32 = cell_to_node[next];
-                    if b_u32 == u32::MAX || b_u32 == a_u32 {
-                        continue;
-                    }
-                    if b_u32 > a_u32 {
-                        if clearance > 0.0
-                            && !hop_clears_wall(
-                                ca,
-                                sorted[next],
-                                &columns,
-                                &wall,
-                                &stair_exempt,
-                                clearance,
-                            )
-                        {
-                            continue;
-                        }
-                        let cost = base
-                            + pen.eval(
-                                current,
-                                ca.z,
-                                next,
-                                sorted[next].z,
-                                wa.min(wall[next]),
-                                base,
-                            );
-                        if b_u32 == last_b {
-                            if let Some(prev) = local.last_mut() {
-                                if cost < prev.2 {
-                                    prev.2 = cost;
-                                }
-                            }
-                        } else {
-                            local.push((a_u32, b_u32, cost));
-                            last_b = b_u32;
-                        }
-                    } else if !adjacency
-                        .neighbors(next)
-                        .iter()
-                        .any(|&(nb, _)| nb == cur_u32)
-                    {
-                        if clearance > 0.0
-                            && !hop_clears_wall(
-                                ca,
-                                sorted[next],
-                                &columns,
-                                &wall,
-                                &stair_exempt,
-                                clearance,
-                            )
-                        {
-                            continue;
-                        }
-                        let cost = base
-                            + pen.eval(
-                                current,
-                                ca.z,
-                                next,
-                                sorted[next].z,
-                                wa.min(wall[next]),
-                                base,
-                            );
-                        extra.push((b_u32, a_u32, cost));
-                    }
-                }
-            }
-            (local, extra)
-        };
-
-        let threads = if node_cells.len() >= 131_072 {
-            std::thread::available_parallelism()
-                .map(|t| t.get())
-                .unwrap_or(1)
-                .clamp(1, 4)
-        } else {
-            1
-        };
-        let (parts, mut all_extra): (Vec<Vec<(u32, u32, f32)>>, Vec<(u32, u32, f32)>) =
-            if threads <= 1 {
-                let (l, e) = emit_range(0, node_cells.len());
-                (vec![l], e)
-            } else {
-                let chunk = node_cells.len().div_ceil(threads);
-                let emit_ref = &emit_range;
-                let res: Vec<_> = std::thread::scope(|scope| {
-                    let mut handles = Vec::with_capacity(threads);
-                    for t in 0..threads {
-                        let s = t * chunk;
-                        if s >= node_cells.len() {
-                            break;
-                        }
-                        let e = (s + chunk).min(node_cells.len());
-                        handles.push(scope.spawn(move || emit_ref(s, e)));
-                    }
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().expect("spacing=1 edge worker panicked"))
-                        .collect()
-                });
-                let mut ps = Vec::with_capacity(res.len());
-                let mut ex = Vec::new();
-                for (l, e) in res {
-                    ps.push(l);
-                    ex.extend_from_slice(&e);
-                }
-                (ps, ex)
-            };
-
-        let total_edges: usize = parts.iter().map(Vec::len).sum::<usize>() + all_extra.len();
-        let mut edges = Vec::with_capacity(total_edges);
-        let mut corridor_pool = Vec::with_capacity(total_edges.saturating_mul(2));
-        if all_extra.is_empty() {
-            for part in parts {
-                for (a, b, cost) in part {
-                    let offset = corridor_pool.len() as u32;
-                    corridor_pool.push(nodes[a as usize].cell);
-                    corridor_pool.push(nodes[b as usize].cell);
-                    edges.push(Edge {
-                        a,
-                        b,
-                        cost,
-                        corridor_offset: offset,
-                        corridor_len: 2,
-                    });
-                }
-            }
-        } else {
-            let mut merged = Vec::with_capacity(total_edges);
-            for part in parts {
-                merged.extend_from_slice(&part);
-            }
-            merged.append(&mut all_extra);
-            merged.sort_unstable_by(|x, y| (x.0, x.1).cmp(&(y.0, y.1)).then(x.2.total_cmp(&y.2)));
-            merged.dedup_by(|b, a| a.0 == b.0 && a.1 == b.1);
-            for (a, b, cost) in merged {
-                let offset = corridor_pool.len() as u32;
-                corridor_pool.push(nodes[a as usize].cell);
-                corridor_pool.push(nodes[b as usize].cell);
-                edges.push(Edge {
-                    a,
-                    b,
-                    cost,
-                    corridor_offset: offset,
-                    corridor_len: 2,
-                });
-            }
-        }
-        return (
-            SurfaceGraph {
-                nodes,
-                edges,
-                corridor_pool,
-            },
-            BuiltGraphCache {
-                cells: sorted,
-                columns,
-                adjacency: Some(adjacency),
-                wall,
-                stair_exempt: Some(stair_exempt),
-                surface_z,
-                metric_step_limit_m,
-                metric_wall_clearance_cells,
-                check_flat_metric,
-                resolution,
-            },
-        );
-    }
-
     let n = sorted.len();
     let (owner, distance, predecessor, is_source) = compute_voronoi(
-        &sorted,
-        &columns,
-        &adjacency,
-        &wall,
-        &stair_exempt,
-        &node_cells,
-        clearance,
-        pen,
+        &sorted, &columns, &adjacency, &wall, &stair_exempt, &node_cells, clearance, pen,
     );
 
-    let scan_boundaries = |start: usize, end: usize| -> FastHashMap<u64, (f32, u32, u32)> {
-        let mut local = fast_map_with_capacity::<u64, (f32, u32, u32)>(((end - start) / 2).max(16));
-        for current in start..end {
-            if !nodes::cell_allowed(current, &wall, clearance, &stair_exempt)
-                || owner[current] == u32::MAX
-            {
+    let mut boundaries = fast_map_with_capacity::<u64, (f32, u32, u32)>(nodes.len() * 4 + 16);
+    for current in 0..n {
+        if !nodes::cell_allowed(current, &wall, clearance, &stair_exempt) || owner[current] == u32::MAX {
+            continue;
+        }
+        let (a, cur_cell, cur_wall, cur_dist) = (owner[current], sorted[current], wall[current], distance[current]);
+        for &(next_u32, base) in adjacency.neighbors(current) {
+            let next = next_u32 as usize;
+            let b = owner[next];
+            if b == u32::MAX || a == b || !nodes::cell_allowed(next, &wall, clearance, &stair_exempt) {
                 continue;
             }
-            let a = owner[current];
-            let cur_cell = sorted[current];
-            let cur_wall = wall[current];
-            let cur_dist = distance[current];
-            let current_u32 = current as u32;
-            for &(next_u32, base) in adjacency.neighbors(current) {
-                let next = next_u32 as usize;
-                let b = owner[next];
-                if b == u32::MAX
-                    || a == b
-                    || !nodes::cell_allowed(next, &wall, clearance, &stair_exempt)
-                {
-                    continue;
-                }
-                let key = if a < b {
-                    (u64::from(a) << 32) | u64::from(b)
-                } else {
-                    (u64::from(b) << 32) | u64::from(a)
-                };
-                let crossing = base
-                    + pen.eval(
-                        current,
-                        cur_cell.z,
-                        next,
-                        sorted[next].z,
-                        cur_wall.min(wall[next]),
-                        base,
-                    );
-                let cost = cur_dist + crossing + distance[next];
-                if let Some(existing) = local.get(&key) {
-                    if cost >= existing.0 {
-                        continue;
-                    }
-                }
-                if clearance > 0.0
-                    && !hop_clears_wall(
-                        cur_cell,
-                        sorted[next],
-                        &columns,
-                        &wall,
-                        &stair_exempt,
-                        clearance,
-                    )
-                {
-                    continue;
-                }
-                local.insert(key, (cost, current_u32, next_u32));
+            let key = if a < b { (u64::from(a) << 32) | u64::from(b) } else { (u64::from(b) << 32) | u64::from(a) };
+            let crossing = base
+                + pen.eval(current, cur_cell.z, next, sorted[next].z, cur_wall.min(wall[next]), base);
+            let cost = cur_dist + crossing + distance[next];
+            if boundaries.get(&key).is_some_and(|e| cost >= e.0) {
+                continue;
             }
+            if clearance > 0.0 && !hop_clears_wall(cur_cell, sorted[next], &columns, &wall, &stair_exempt, clearance) {
+                continue;
+            }
+            boundaries.insert(key, (cost, current as u32, next_u32));
         }
-        local
-    };
-    let b_threads = if n >= 131_072 {
-        std::thread::available_parallelism()
-            .map(|t| t.get())
-            .unwrap_or(1)
-            .clamp(1, 4)
-    } else {
-        1
-    };
-    let boundaries = if b_threads <= 1 {
-        scan_boundaries(0, n)
-    } else {
-        let chunk = n.div_ceil(b_threads);
-        let scan_ref = &scan_boundaries;
-        let parts: Vec<FastHashMap<u64, (f32, u32, u32)>> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(b_threads);
-            for t in 0..b_threads {
-                let s = t * chunk;
-                if s >= n {
-                    break;
-                }
-                let e = (s + chunk).min(n);
-                handles.push(scope.spawn(move || scan_ref(s, e)));
-            }
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("boundary scan worker panicked"))
-                .collect()
-        });
-        let mut merged = fast_map_with_capacity::<u64, (f32, u32, u32)>(nodes.len() * 4 + 16);
-        for part in parts {
-            for (k, v) in part {
-                merged
-                    .entry(k)
-                    .and_modify(|e| {
-                        if v.0 < e.0 {
-                            *e = v;
-                        }
-                    })
-                    .or_insert(v);
-            }
-        }
-        merged
-    };
+    }
     let mut sorted_boundaries: Vec<(u64, (f32, u32, u32))> = boundaries.into_iter().collect();
     sorted_boundaries.sort_unstable_by_key(|&(key, _)| key);
 
@@ -527,23 +175,8 @@ pub(crate) fn build_graph_with_cache_occupied_metric_cols(
         });
     }
     (
-        SurfaceGraph {
-            nodes,
-            edges,
-            corridor_pool,
-        },
-        BuiltGraphCache {
-            cells: sorted,
-            columns,
-            adjacency: Some(adjacency),
-            wall,
-            stair_exempt: Some(stair_exempt),
-            surface_z,
-            metric_step_limit_m,
-            metric_wall_clearance_cells,
-            check_flat_metric,
-            resolution,
-        },
+        SurfaceGraph { nodes, edges, corridor_pool },
+        make_cache(sorted, columns, adjacency, wall, stair_exempt, surface_z),
     )
 }
 
@@ -663,117 +296,51 @@ pub(crate) fn hop_clears_wall(
     if clearance <= 0.0 {
         return true;
     }
-    let dx = b.x - a.x;
-    let dy = b.y - a.y;
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
     let steps = dx.abs().max(dy.abs());
-    let z_lo = a.z.min(b.z);
-    let z_hi = a.z.max(b.z);
+    let (z_lo, z_hi) = (a.z.min(b.z), a.z.max(b.z));
     // Diagonal corner guard: orthogonal corner cells lie up to 1/sqrt(2) (~0.71) cells
     // closer to a 45-degree wall than the diagonal chord, so allow
     // `(clearance - 0.85).max(0.15).min(clearance)` to pass 45-degree corridors
     // (`DIAG_CORNER_SEED ≈ 0.2071`) while still blocking `wall == 0.0` corners.
     let corner_min = (clearance - 0.85).max(0.15).min(clearance);
-    let diag_corners_ok = |px: i32, py: i32, pz: i32, nx: i32, ny: i32, nz: i32| -> bool {
-        let clo = pz.min(nz) - 1;
-        let chi = pz.max(nz) + 1;
-        let ok = |mx: i32, my: i32| {
-            columns.get(mx, my).is_some_and(|levels| {
-                levels.iter().any(|&(z, idx)| {
-                    z >= clo
-                        && z <= chi
-                        && nodes::cell_allowed(idx as usize, wall, corner_min, stair_exempt)
-                })
-            })
-        };
-        ok(nx, py) && ok(px, ny)
+    let col_clear = |mx: i32, my: i32, lo: i32, hi: i32, min_w: f32| {
+        columns.get(mx, my).is_some_and(|levels| {
+            levels
+                .iter()
+                .any(|&(z, idx)| z >= lo && z <= hi && nodes::cell_allowed(idx as usize, wall, min_w, stair_exempt))
+        })
+    };
+    let diag_corners_ok = |px: i32, py: i32, pz: i32, nx: i32, ny: i32, nz: i32| {
+        let (clo, chi) = (pz.min(nz) - 1, pz.max(nz) + 1);
+        col_clear(nx, py, clo, chi, corner_min) && col_clear(px, ny, clo, chi, corner_min)
     };
     if steps <= 1 {
-        if dx != 0 && dy != 0 {
-            return diag_corners_ok(a.x, a.y, a.z, b.x, b.y, b.z);
-        }
-        return true;
+        return dx == 0 || dy == 0 || diag_corners_ok(a.x, a.y, a.z, b.x, b.y, b.z);
     }
     let dz = b.z - a.z;
-    if steps == 2 {
-        // Integer fast path for 2-cell hops (exact match to k=1..=3 of samples=4).
-        let check_pt = |mx: i32, my: i32, z_mid: i32| -> bool {
-            let band_lo = z_lo.max(z_mid - 1);
-            let band_hi = z_hi.min(z_mid + 1);
-            columns.get(mx, my).is_some_and(|levels| {
-                levels.iter().any(|&(z, idx)| {
-                    z >= band_lo
-                        && z <= band_hi
-                        && nodes::cell_allowed(idx as usize, wall, clearance, stair_exempt)
-                })
-            })
-        };
-        let sx = dx.signum();
-        let sy = dy.signum();
-        let mx1 = a.x + if dx.abs() == 2 { sx } else { 0 };
-        let my1 = a.y + if dy.abs() == 2 { sy } else { 0 };
-        let z1 = a.z + (dz + dz.signum() * 2) / 4;
-        if mx1 != a.x && my1 != a.y && !diag_corners_ok(a.x, a.y, a.z, mx1, my1, z1) {
-            return false;
-        }
-        if !check_pt(mx1, my1, z1) {
-            return false;
-        }
-        let mx2 = a.x + sx;
-        let my2 = a.y + sy;
-        let z2 = a.z + (dz + dz.signum()) / 2;
-        if (mx2, my2, z2) != (mx1, my1, z1) {
-            if mx2 != mx1 && my2 != my1 && !diag_corners_ok(mx1, my1, z1, mx2, my2, z2) {
-                return false;
-            }
-            if !check_pt(mx2, my2, z2) {
-                return false;
-            }
-        }
-        if b.x != mx2 && b.y != my2 && !diag_corners_ok(mx2, my2, z2, b.x, b.y, b.z) {
-            return false;
-        }
-        return true;
-    }
     let samples = steps * 2;
-    let mut last_sample = (a.x, a.y, a.z);
+    let mut last = (a.x, a.y, a.z);
     for k in 1..samples {
         let t = k as f32 / samples as f32;
         let mx = a.x + (dx as f32 * t).round() as i32;
         let my = a.y + (dy as f32 * t).round() as i32;
         let z_mid = a.z + (dz as f32 * t).round() as i32;
-        if (mx, my, z_mid) == last_sample {
+        if (mx, my, z_mid) == last {
             continue;
         }
-        if mx != last_sample.0
-            && my != last_sample.1
-            && !diag_corners_ok(last_sample.0, last_sample.1, last_sample.2, mx, my, z_mid)
-        {
+        if mx != last.0 && my != last.1 && !diag_corners_ok(last.0, last.1, last.2, mx, my, z_mid) {
             return false;
         }
-        last_sample = (mx, my, z_mid);
+        last = (mx, my, z_mid);
         if (mx == a.x && my == a.y) || (mx == b.x && my == b.y) {
             continue;
         }
-        let band_lo = z_lo.max(z_mid - 1);
-        let band_hi = z_hi.min(z_mid + 1);
-        let clear = columns.get(mx, my).is_some_and(|levels| {
-            levels.iter().any(|&(z, idx)| {
-                z >= band_lo
-                    && z <= band_hi
-                    && nodes::cell_allowed(idx as usize, wall, clearance, stair_exempt)
-            })
-        });
-        if !clear {
+        if !col_clear(mx, my, z_lo.max(z_mid - 1), z_hi.min(z_mid + 1), clearance) {
             return false;
         }
     }
-    if b.x != last_sample.0
-        && b.y != last_sample.1
-        && !diag_corners_ok(last_sample.0, last_sample.1, last_sample.2, b.x, b.y, b.z)
-    {
-        return false;
-    }
-    true
+    b.x == last.0 || b.y == last.1 || diag_corners_ok(last.0, last.1, last.2, b.x, b.y, b.z)
 }
 
 /// Minimum vertical delta (meters) treated as a real step rather than LiDAR floor jitter.
@@ -875,6 +442,20 @@ impl<'a> PenaltyParams<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(crate) fn build_graph(cells: &[SurfaceCell], config: GraphConfig) -> SurfaceGraph {
+        build_graph_with_cache(cells, config, &[]).0
+    }
+
+    pub(crate) fn build_graph_with_cache(
+        cells: &[SurfaceCell],
+        config: GraphConfig,
+        forced_nodes: &[SurfaceCell],
+    ) -> (SurfaceGraph, BuiltGraphCache) {
+        build_graph_with_cache_occupied_metric_cols(
+            cells.to_vec(), None, 0.0, 0.0, 0.20, config, forced_nodes, None, None, None, None,
+        )
+    }
 
     #[test]
     fn boundary_cost_keeps_step_and_wall_penalties() {
@@ -1122,3 +703,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+pub(crate) use tests::{build_graph, build_graph_with_cache};

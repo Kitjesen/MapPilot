@@ -1,17 +1,14 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::adjacency::{self, CsrAdjacency, MetricStep};
 use crate::fast_grid::ColumnGrid;
 use crate::ground_query::{self, GroundQueryFailure};
 use crate::nodes::{MetricOccClearance, MIN_COMPONENT_CELLS};
-use crate::pcd::{self, MetricBounds, PcdError};
+use crate::pcd::{self, MetricBounds};
 use crate::surfaces::MetricOccupied;
-#[cfg(test)]
-use crate::SurfaceGraph;
 use crate::{
     edges, query, route_check, surfaces, GraphConfig, LtMlsGroundConfig, LtMlsMetricRegion,
-    LtMlsPose, PlannerArtifact, RegionBounds, RegionUpdateReport, SurfaceCell, SurfaceConfig,
-    SurfaceMap,
+    LtMlsPose, PlannerArtifact, SurfaceCell, SurfaceConfig, SurfaceMap,
 };
 
 /// Persistent Rust-side planner state for map updates.
@@ -40,7 +37,6 @@ pub struct PlannerState {
     pub(crate) surface_config: SurfaceConfig,
     pub(crate) graph_config: GraphConfig,
     pub(crate) artifact: PlannerArtifact,
-    pub(crate) surface_source: bool,
     pub(crate) bounds: Option<MetricBounds>,
     pub(crate) resolution: Option<f64>,
     pub(crate) query_surface: std::sync::OnceLock<query::Surface>,
@@ -158,14 +154,7 @@ fn build_prepared(
     trajectory: &[[f64; 3]],
     support_height_hint_m: f64,
 ) -> (PlannerArtifact, query::Surface, route_check::Index) {
-    let step_cells = if graph_config.max_step_cells > 0 {
-        graph_config
-            .max_link_cells
-            .max(1)
-            .min(graph_config.max_step_cells)
-    } else {
-        graph_config.max_link_cells.max(1)
-    };
+    let step_cells = graph_config.effective_max_step();
     let res = resolution.unwrap_or(0.20);
     let max_z_slice = if occupied_max_z.len() == occupied.len() {
         occupied_max_z
@@ -189,7 +178,6 @@ fn build_prepared(
     let (mut surface, occupied_grid, inferred_z) =
         surfaces::extract_surfaces_from_sorted_metric_with_traj(
             occupied,
-            &[],
             surface_config,
             resolution,
             step_cells,
@@ -251,7 +239,7 @@ fn build_prepared(
 
 impl PlannerState {
     #[allow(clippy::too_many_arguments)]
-    fn from_sorted_evidence_with_traj(
+    fn from_sorted_evidence(
         occupied: Vec<SurfaceCell>,
         occupied_z: Vec<f32>,
         occupied_min_z: Vec<f32>,
@@ -266,25 +254,7 @@ impl PlannerState {
         trajectory: &[[f64; 3]],
         support_height_hint_m: f64,
     ) -> Self {
-        let (artifact, built_query, built_index) = build_prepared(
-            &occupied,
-            &occupied_z,
-            &occupied_min_z,
-            &occupied_max_z,
-            metric_step_limit_m,
-            metric_clearance_m,
-            metric_wall_clearance_cells,
-            surface_config,
-            graph_config,
-            resolution,
-            trajectory,
-            support_height_hint_m,
-        );
-        let query_surface = std::sync::OnceLock::new();
-        let _ = query_surface.set(built_query);
-        let geometry_index = std::sync::OnceLock::new();
-        let _ = geometry_index.set(built_index);
-        Self {
+        let mut state = Self {
             occupied,
             occupied_z,
             occupied_min_z,
@@ -296,128 +266,14 @@ impl PlannerState {
             support_height_hint_m,
             surface_config,
             graph_config,
-            artifact,
-            surface_source: false,
+            artifact: PlannerArtifact::default(),
             bounds,
             resolution,
-            query_surface,
-            geometry_index,
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn from_sorted_evidence(
-        occupied: Vec<SurfaceCell>,
-        occupied_z: Vec<f32>,
-        occupied_min_z: Vec<f32>,
-        occupied_max_z: Vec<f32>,
-        metric_step_limit_m: f32,
-        metric_clearance_m: f32,
-        surface_config: SurfaceConfig,
-        graph_config: GraphConfig,
-        resolution: Option<f64>,
-        bounds: Option<MetricBounds>,
-    ) -> Self {
-        Self::from_sorted_evidence_with_traj(
-            occupied,
-            occupied_z,
-            occupied_min_z,
-            occupied_max_z,
-            metric_step_limit_m,
-            metric_clearance_m,
-            0.0,
-            surface_config,
-            graph_config,
-            resolution,
-            bounds,
-            &[],
-            0.0,
-        )
-    }
-
-    pub fn new(
-        mut occupied: Vec<SurfaceCell>,
-        _known_free: Vec<SurfaceCell>,
-        surface_config: SurfaceConfig,
-        graph_config: GraphConfig,
-    ) -> Self {
-        occupied.sort_unstable();
-        occupied.dedup();
-        Self::from_sorted_evidence(
-            occupied,
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            0.0,
-            0.0,
-            surface_config,
-            graph_config,
-            None,
-            None,
-        )
-    }
-
-    /// Build a complete planner state directly from PCD bytes without OctoMap.
-    pub fn from_pcd_bytes(
-        bytes: &[u8],
-        resolution: f64,
-        surface_config: SurfaceConfig,
-        graph_config: GraphConfig,
-    ) -> Result<Self, PcdError> {
-        Self::from_pcd_bytes_with_metric(bytes, resolution, surface_config, graph_config, 0.0, 0.0)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn from_pcd_bytes_with_step_limit(
-        bytes: &[u8],
-        resolution: f64,
-        surface_config: SurfaceConfig,
-        graph_config: GraphConfig,
-        metric_step_limit_m: f32,
-    ) -> Result<Self, PcdError> {
-        Self::from_pcd_bytes_with_metric(
-            bytes,
-            resolution,
-            surface_config,
-            graph_config,
-            metric_step_limit_m,
-            0.0,
-        )
-    }
-
-    pub(crate) fn from_pcd_bytes_with_metric(
-        bytes: &[u8],
-        resolution: f64,
-        surface_config: SurfaceConfig,
-        graph_config: GraphConfig,
-        metric_step_limit_m: f32,
-        metric_clearance_m: f32,
-    ) -> Result<Self, PcdError> {
-        let voxel_map = pcd::load_pcd_voxels_from_bytes(bytes, resolution)?;
-        let bounds = (voxel_map.point_count > 0).then_some(voxel_map.bounds);
-        // `load_pcd_voxels_from_bytes` returns strictly sorted unique cells.
-        Ok(Self::from_sorted_evidence(
-            voxel_map.occupied,
-            voxel_map.occupied_z,
-            voxel_map.occupied_min_z,
-            voxel_map.occupied_max_z,
-            metric_step_limit_m,
-            metric_clearance_m,
-            surface_config,
-            graph_config,
-            Some(resolution),
-            bounds,
-        ))
-    }
-
-    /// Build a complete planner state directly from a `map.pcd` file on disk.
-    pub fn from_pcd_path(
-        path: impl AsRef<std::path::Path>,
-        resolution: f64,
-        surface_config: SurfaceConfig,
-        graph_config: GraphConfig,
-    ) -> Result<Self, PcdError> {
-        Self::from_pcd_path_with_metric(path, resolution, surface_config, graph_config, 0.0, 0.0)
+            query_surface: OnceLock::new(),
+            geometry_index: OnceLock::new(),
+        };
+        state.rebuild_prepared();
+        state
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -433,7 +289,7 @@ impl PlannerState {
         support_height_hint_m: f64,
     ) -> Self {
         let bounds = (voxel_map.point_count > 0).then_some(voxel_map.bounds);
-        Self::from_sorted_evidence_with_traj(
+        Self::from_sorted_evidence(
             voxel_map.occupied,
             voxel_map.occupied_z,
             voxel_map.occupied_min_z,
@@ -448,28 +304,6 @@ impl PlannerState {
             trajectory,
             support_height_hint_m,
         )
-    }
-
-    pub(crate) fn from_pcd_path_with_metric(
-        path: impl AsRef<std::path::Path>,
-        resolution: f64,
-        surface_config: SurfaceConfig,
-        graph_config: GraphConfig,
-        metric_step_limit_m: f32,
-        metric_clearance_m: f32,
-    ) -> Result<Self, PcdError> {
-        let voxel_map = pcd::load_pcd_voxels_from_path(path.as_ref(), resolution)?;
-        Ok(Self::from_voxel_map_with_metric_and_traj(
-            voxel_map,
-            resolution,
-            surface_config,
-            graph_config,
-            metric_step_limit_m,
-            metric_clearance_m,
-            0.0,
-            &[],
-            0.0,
-        ))
     }
 
     /// Metric bounds of the finite points when constructed from a PCD source.
@@ -517,83 +351,6 @@ impl PlannerState {
         )
     }
 
-    /// Prepare a graph from an already extracted surface map.
-    ///
-    /// The native adapter owns OctoMap extraction. This constructor keeps the
-    /// Rust graph authoritative without re-interpreting the same voxels with a
-    /// second surface extractor.
-    pub fn from_surface(
-        observed: Vec<SurfaceCell>,
-        inferred: Vec<SurfaceCell>,
-        graph_config: GraphConfig,
-    ) -> Self {
-        let mut surface = SurfaceMap { observed, inferred };
-        surface.observed.sort_unstable();
-        surface.observed.dedup();
-        surface.inferred.sort_unstable();
-        surface.inferred.dedup();
-        let cells = sorted_graph_cells(&surface);
-        let (graph, cache) = edges::build_graph_with_cache(&cells, graph_config, &[]);
-        let built_query = query::Surface::from_built(cache, &graph, graph_config, true);
-        let query_surface = std::sync::OnceLock::new();
-        let _ = query_surface.set(built_query);
-        Self {
-            occupied: Vec::new(),
-            occupied_z: Vec::new(),
-            occupied_min_z: Vec::new(),
-            occupied_max_z: Vec::new(),
-            metric_step_limit_m: 0.0,
-            metric_clearance_m: 0.0,
-            metric_wall_clearance_cells: 0.0,
-            trajectory: Vec::new(),
-            support_height_hint_m: 0.0,
-            surface_config: SurfaceConfig::default(),
-            graph_config,
-            artifact: PlannerArtifact { surface, graph },
-            surface_source: true,
-            bounds: None,
-            resolution: None,
-            query_surface,
-            geometry_index: std::sync::OnceLock::new(),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn from_graph(
-        observed: Vec<SurfaceCell>,
-        inferred: Vec<SurfaceCell>,
-        graph: SurfaceGraph,
-        graph_config: GraphConfig,
-    ) -> Self {
-        let mut surface = SurfaceMap { observed, inferred };
-        surface.observed.sort_unstable();
-        surface.observed.dedup();
-        surface.inferred.sort_unstable();
-        surface.inferred.dedup();
-        let built_query = query::Surface::from_test_graph(&surface, &graph, graph_config);
-        let query_surface = std::sync::OnceLock::new();
-        let _ = query_surface.set(built_query);
-        Self {
-            occupied: Vec::new(),
-            occupied_z: Vec::new(),
-            occupied_min_z: Vec::new(),
-            occupied_max_z: Vec::new(),
-            metric_step_limit_m: 0.0,
-            metric_clearance_m: 0.0,
-            metric_wall_clearance_cells: 0.0,
-            trajectory: Vec::new(),
-            support_height_hint_m: 0.0,
-            surface_config: SurfaceConfig::default(),
-            graph_config,
-            artifact: PlannerArtifact { surface, graph },
-            surface_source: true,
-            bounds: None,
-            resolution: None,
-            query_surface,
-            geometry_index: std::sync::OnceLock::new(),
-        }
-    }
-
     #[inline]
     pub(crate) fn query_surface(&self) -> &query::Surface {
         self.query_surface
@@ -609,17 +366,7 @@ impl PlannerState {
         &self.occupied
     }
 
-    /// Replace occupied/free source evidence. Extracted-surface artifacts reject source updates.
-    pub fn update_region(
-        &mut self,
-        region: RegionBounds,
-        replacement_occupied: &[SurfaceCell],
-        replacement_known_free: &[SurfaceCell],
-    ) -> Result<RegionUpdateReport, &'static str> {
-        self.update_region_with_z(region, replacement_occupied, None, replacement_known_free)
-    }
-
-    fn column_range(&self, x: i32, y: i32) -> (usize, usize) {
+    pub(crate) fn column_range(&self, x: i32, y: i32) -> (usize, usize) {
         let start = self.occupied.partition_point(|o| (o.x, o.y) < (x, y));
         let mut end = start;
         while end < self.occupied.len() && self.occupied[end].x == x && self.occupied[end].y == y {
@@ -633,12 +380,7 @@ impl PlannerState {
     fn pure_removal_affects_prepared(&self, removed: &[SurfaceCell]) -> bool {
         let qs = self.query_surface();
         let clr = self.surface_config.clearance_cells.max(1);
-        let close_r = if self.surface_config.closing_radius_cells > 0.0 {
-            self.surface_config.closing_radius_cells.ceil() as i32
-        } else {
-            self.surface_config.closing_passes as i32
-        };
-        let scan_r = close_r.max(1);
+        let scan_r = (self.surface_config.effective_closing_passes() as i32).max(1);
         if scan_r > 8 {
             return true;
         }
@@ -708,39 +450,7 @@ impl PlannerState {
         false
     }
 
-    fn no_rebuild_report(
-        &self,
-        expanded_region: RegionBounds,
-        replaced_occupied: usize,
-        replaced_known_free: usize,
-    ) -> RegionUpdateReport {
-        RegionUpdateReport {
-            expanded_region,
-            replaced_occupied,
-            replaced_known_free,
-            surface_cells_rebuilt: 0,
-            affected_nodes: 0,
-            affected_edges: 0,
-            preserved_nodes: self.artifact.graph.nodes.len(),
-            preserved_edges: self.artifact.graph.edges.len(),
-            reused_nodes: self.artifact.graph.nodes.len(),
-            new_nodes: 0,
-            removed_nodes: 0,
-            reused_edges: self.artifact.graph.edges.len(),
-            rebuilt_edges: 0,
-            route_replan_required: false,
-            graph_rebuilt_globally: false,
-        }
-    }
-
-    fn rebuild_prepared(
-        &mut self,
-        expanded_region: RegionBounds,
-        replaced_occupied: usize,
-        replaced_known_free: usize,
-    ) -> RegionUpdateReport {
-        let old_nodes = self.artifact.graph.nodes.len();
-        let old_edges = self.artifact.graph.edges.len();
+    fn rebuild_prepared(&mut self) {
         // Drop stale prepared structures before rebuilding to avoid 2x peak RAM on large maps.
         self.artifact = PlannerArtifact::default();
         self.query_surface = std::sync::OnceLock::new();
@@ -759,115 +469,19 @@ impl PlannerState {
             &self.trajectory,
             self.support_height_hint_m,
         );
-        let surface_cells_rebuilt =
-            artifact.surface.observed.len() + artifact.surface.inferred.len();
-        let new_nodes = artifact.graph.nodes.len();
-        let new_edges = artifact.graph.edges.len();
         self.artifact = artifact;
-        let _ = self.query_surface.set(built_query);
-        let _ = self.geometry_index.set(built_index);
-        RegionUpdateReport {
-            expanded_region,
-            replaced_occupied,
-            replaced_known_free,
-            surface_cells_rebuilt,
-            affected_nodes: old_nodes,
-            affected_edges: old_edges,
-            preserved_nodes: 0,
-            preserved_edges: 0,
-            reused_nodes: 0,
-            new_nodes,
-            removed_nodes: old_nodes,
-            reused_edges: 0,
-            rebuilt_edges: new_edges,
-            route_replan_required: true,
-            graph_rebuilt_globally: true,
-        }
-    }
-
-    pub(crate) fn update_region_with_z(
-        &mut self,
-        region: RegionBounds,
-        replacement_occupied: &[SurfaceCell],
-        replacement_z: Option<&[f32]>,
-        replacement_known_free: &[SurfaceCell],
-    ) -> Result<RegionUpdateReport, &'static str> {
-        if self.surface_source {
-            return Err("source updates require an occupied/free artifact");
-        }
-        debug_assert!(replacement_occupied
-            .iter()
-            .all(|cell| region.contains(*cell)));
-        debug_assert!(replacement_known_free
-            .iter()
-            .all(|cell| region.contains(*cell)));
-
-        let res = self.resolution.unwrap_or(0.20);
-        let occ_dirty = replace_region_cells(
-            &mut self.occupied,
-            Some(&mut self.occupied_z),
-            Some(&mut self.occupied_min_z),
-            Some(&mut self.occupied_max_z),
-            region,
-            replacement_occupied,
-            replacement_z,
-            res,
-        );
-
-        let Some(occ_dirty) = occ_dirty else {
-            return Ok(self.no_rebuild_report(
-                region,
-                replacement_occupied.len(),
-                replacement_known_free.len(),
-            ));
-        };
-
-        if !occ_dirty.has_add_or_z_change
-            && !occ_dirty.removed.is_empty()
-            && !self.pure_removal_affects_prepared(&occ_dirty.removed)
-        {
-            let surface_cols = Arc::clone(self.query_surface().columns_arc());
-            self.geometry_index = std::sync::OnceLock::new();
-            let _ = self.geometry_index.set(route_check::Index::from_grids(
-                ColumnGrid::from_sorted_z(&self.occupied),
-                surface_cols,
-            ));
-            return Ok(self.no_rebuild_report(
-                occ_dirty.bounds,
-                replacement_occupied.len(),
-                replacement_known_free.len(),
-            ));
-        }
-
-        Ok(self.rebuild_prepared(
-            occ_dirty.bounds,
-            replacement_occupied.len(),
-            replacement_known_free.len(),
-        ))
+        self.query_surface = OnceLock::from(built_query);
+        self.geometry_index = OnceLock::from(built_index);
     }
 
     /// Remove confirmed-cleared obstacle voxels above `floor_z` and ensure live
-    /// observed floor support at `floor_z`, repairing only the touched region.
-    pub fn clear_observed_columns(
-        &mut self,
-        columns: &[(i32, i32, i32, i32, i32)],
-    ) -> Result<(usize, Option<RegionUpdateReport>), &'static str> {
-        let with_z: Vec<(i32, i32, i32, f32, i32, i32)> = columns
-            .iter()
-            .map(|&(x, y, fz, cmin, cmax)| (x, y, fz, f32::NAN, cmin, cmax))
-            .collect();
-        self.clear_observed_columns_with_z(&with_z)
-    }
-
+    /// observed floor support at `floor_z`, returning `(cleared_count, rebuilt)`.
     pub(crate) fn clear_observed_columns_with_z(
         &mut self,
         columns: &[(i32, i32, i32, f32, i32, i32)],
-    ) -> Result<(usize, Option<RegionUpdateReport>), &'static str> {
-        if self.surface_source {
-            return Err("source updates require an occupied/free artifact");
-        }
+    ) -> (usize, bool) {
         if columns.is_empty() || self.occupied.is_empty() {
-            return Ok((0, None));
+            return (0, false);
         }
 
         let mut reqs: Vec<(i32, i32, i32, f32, i32, i32)> = columns
@@ -876,7 +490,7 @@ impl PlannerState {
             .filter(|&(_, _, _, _, cmin, cmax)| cmin <= cmax)
             .collect();
         if reqs.is_empty() {
-            return Ok((0, None));
+            return (0, false);
         }
         reqs.sort_unstable_by_key(|&(x, y, _, _, _, _)| (x, y));
         let mut merged: Vec<(i32, i32, i32, f32, i32, i32)> = Vec::with_capacity(reqs.len());
@@ -903,7 +517,6 @@ impl PlannerState {
         let mut rm_indices: Vec<usize> = Vec::new();
         let mut removed_cells: Vec<SurfaceCell> = Vec::new();
         let mut inserted_floors: Vec<(SurfaceCell, f32)> = Vec::new();
-        let mut dirty_bounds: Option<RegionBounds> = None;
         let mut occ_cursor = 0usize;
 
         for (x, y, floor_z, floor_z_m, clear_min_z, clear_max_z) in merged {
@@ -939,39 +552,17 @@ impl PlannerState {
             }
             // Pick the static floor closest to `floor_z` (preferring `<= floor_z` so an
             // obstacle bottom voxel at `floor_z + 1` never masquerades as the floor), or
-            // the highest voxel within `max_floor_gap` below `eff_clear_min_z` when live
-            // floor Z is unavailable.
-            let mut base_floor_z: Option<i32> = None;
-            if floor_z != i32::MIN {
-                for c in &self.occupied[start..end] {
-                    if c.z >= eff_clear_min_z {
-                        break;
-                    }
-                    if (c.z - floor_z).abs() <= 1 {
-                        let better = match base_floor_z {
-                            None => true,
-                            Some(prev) => {
-                                let d_new = (c.z - floor_z).abs();
-                                let d_old = (prev - floor_z).abs();
-                                d_new < d_old || (d_new == d_old && c.z < prev)
-                            }
-                        };
-                        if better {
-                            base_floor_z = Some(c.z);
-                        }
-                    }
-                }
+            // the highest voxel within `max_floor_gap` below `eff_clear_min_z`.
+            let col_below = self.occupied[start..end].iter().take_while(|c| c.z < eff_clear_min_z);
+            let base_floor_z: Option<i32> = if floor_z != i32::MIN {
+                col_below
+                    .filter(|c| (c.z - floor_z).abs() <= 1)
+                    .min_by_key(|c| ((c.z - floor_z).abs(), c.z))
+                    .map(|c| c.z)
             } else {
                 let min_floor_z = eff_clear_min_z.saturating_sub(max_floor_gap);
-                for c in &self.occupied[start..end] {
-                    if c.z >= eff_clear_min_z {
-                        break;
-                    }
-                    if c.z >= min_floor_z {
-                        base_floor_z = Some(c.z);
-                    }
-                }
-            }
+                col_below.filter(|c| c.z >= min_floor_z).last().map(|c| c.z)
+            };
             let has_surviving_floor = base_floor_z.is_some();
             if !has_surviving_floor && floor_z == i32::MIN {
                 continue;
@@ -1010,67 +601,52 @@ impl PlannerState {
                 continue;
             }
             // Preserve static walkable steps and connected stair/ramp treads even when
-            // grazing rays miss thin risers near the lower floor.
+            // grazing rays miss thin risers near the lower floor (O(1) via query columns).
+            let cols = self.query_surface().columns_arc();
             let top_cell = SurfaceCell::new(x, y, stack_top_z);
-            if self.artifact.surface.observed.binary_search(&top_cell).is_ok() {
+            if cols.find_index(top_cell).is_some() {
                 let step_lim = self.graph_config.max_step_cells.max(1);
                 if stack_top_z.saturating_sub(stack_base_z) <= step_lim {
                     rm_indices.truncate(rm_mark);
                     continue;
                 }
-                // Require an 8-connected lower tread/floor step so a flat-topped movable box
-                // beside noisy clutter or a taller wall still clears cleanly.
-                let mut part_of_stair = false;
-                'stair_nb: for dx in -1..=1 {
-                    for dy in -1..=1 {
-                        if dx == 0 && dy == 0 {
-                            continue;
-                        }
-                        for step in 1..=step_lim {
-                            let nb =
-                                SurfaceCell::new(x + dx, y + dy, stack_top_z.saturating_sub(step));
-                            if self.artifact.surface.observed.binary_search(&nb).is_ok() {
-                                part_of_stair = true;
-                                break 'stair_nb;
-                            }
-                        }
-                    }
-                }
+                let lo_z = stack_top_z.saturating_sub(step_lim);
+                let hi_z = stack_top_z.saturating_sub(1);
+                let part_of_stair = (-1..=1).any(|dx| {
+                    (-1..=1).any(|dy| {
+                        (dx != 0 || dy != 0)
+                            && cols
+                                .get(x + dx, y + dy)
+                                .is_some_and(|lvls| lvls.iter().any(|&(z, _)| z >= lo_z && z <= hi_z))
+                    })
+                });
                 if part_of_stair {
                     rm_indices.truncate(rm_mark);
                     continue;
                 }
             }
             for &idx in &rm_indices[rm_mark..] {
-                let c = self.occupied[idx];
-                removed_cells.push(c);
-                extend_bounds(&mut dirty_bounds, c);
+                removed_cells.push(self.occupied[idx]);
             }
             if !has_surviving_floor {
-                let fcell = SurfaceCell::new(x, y, floor_z);
-                extend_bounds(&mut dirty_bounds, fcell);
-                inserted_floors.push((fcell, floor_z_m));
+                inserted_floors.push((SurfaceCell::new(x, y, floor_z), floor_z_m));
             }
         }
 
-        let Some(bounds) = dirty_bounds else {
-            return Ok((0, None));
-        };
+        if removed_cells.is_empty() {
+            return (0, false);
+        }
         let cleared_count = removed_cells.len();
 
         compact_without_indices(
             &mut self.occupied,
-            &mut self.occupied_z,
-            &mut self.occupied_min_z,
-            &mut self.occupied_max_z,
+            [&mut self.occupied_z, &mut self.occupied_min_z, &mut self.occupied_max_z],
             &rm_indices,
         );
         if !inserted_floors.is_empty() {
             insert_sorted_floors(
                 &mut self.occupied,
-                &mut self.occupied_z,
-                &mut self.occupied_min_z,
-                &mut self.occupied_max_z,
+                [&mut self.occupied_z, &mut self.occupied_min_z, &mut self.occupied_max_z],
                 &inserted_floors,
                 res,
             );
@@ -1078,83 +654,62 @@ impl PlannerState {
 
         if inserted_floors.is_empty() && !self.pure_removal_affects_prepared(&removed_cells) {
             let surface_cols = Arc::clone(self.query_surface().columns_arc());
-            self.geometry_index = std::sync::OnceLock::new();
-            let _ = self.geometry_index.set(route_check::Index::from_grids(
+            self.geometry_index = OnceLock::from(route_check::Index::from_grids(
                 ColumnGrid::from_sorted_z(&self.occupied),
                 surface_cols,
             ));
-            return Ok((cleared_count, Some(self.no_rebuild_report(bounds, 0, 0))));
+            return (cleared_count, false);
         }
 
-        let report = self.rebuild_prepared(bounds, inserted_floors.len(), 0);
-        Ok((cleared_count, Some(report)))
+        self.rebuild_prepared();
+        (cleared_count, true)
     }
 }
 
+fn compact_vec_indices<T: Copy>(v: &mut Vec<T>, rm_indices: &[usize]) {
+    let mut write = rm_indices[0];
+    let mut rm_pos = 0usize;
+    for read in write..v.len() {
+        if rm_pos < rm_indices.len() && rm_indices[rm_pos] == read {
+            rm_pos += 1;
+            continue;
+        }
+        v[write] = v[read];
+        write += 1;
+    }
+    v.truncate(write);
+}
+
 /// Remove strictly increasing `rm_indices` from `occupied` and aligned Z vectors in-place.
-fn compact_without_indices(
+pub(crate) fn compact_without_indices(
     occupied: &mut Vec<SurfaceCell>,
-    occ_z: &mut Vec<f32>,
-    occ_min_z: &mut Vec<f32>,
-    occ_max_z: &mut Vec<f32>,
+    z_vecs: [&mut Vec<f32>; 3],
     rm_indices: &[usize],
 ) {
     if rm_indices.is_empty() {
         return;
     }
     let n = occupied.len();
-    let has_z = occ_z.len() == n;
-    let has_min = occ_min_z.len() == n;
-    let has_max = occ_max_z.len() == n;
-    let mut write = rm_indices[0];
-    let mut rm_pos = 0usize;
-    for read in write..n {
-        if rm_pos < rm_indices.len() && rm_indices[rm_pos] == read {
-            rm_pos += 1;
-            continue;
+    compact_vec_indices(occupied, rm_indices);
+    for zv in z_vecs {
+        if zv.len() == n {
+            compact_vec_indices(zv, rm_indices);
         }
-        occupied[write] = occupied[read];
-        if has_z {
-            occ_z[write] = occ_z[read];
-        }
-        if has_min {
-            occ_min_z[write] = occ_min_z[read];
-        }
-        if has_max {
-            occ_max_z[write] = occ_max_z[read];
-        }
-        write += 1;
-    }
-    occupied.truncate(write);
-    if has_z {
-        occ_z.truncate(write);
-    }
-    if has_min {
-        occ_min_z.truncate(write);
-    }
-    if has_max {
-        occ_max_z.truncate(write);
     }
 }
 
 /// Merge a small sorted list of newly observed floor cells into `occupied` and aligned Z vectors.
 fn insert_sorted_floors(
     occupied: &mut Vec<SurfaceCell>,
-    occ_z: &mut Vec<f32>,
-    occ_min_z: &mut Vec<f32>,
-    occ_max_z: &mut Vec<f32>,
+    z_vecs: [&mut Vec<f32>; 3],
     floors: &[(SurfaceCell, f32)],
     res: f64,
 ) {
     let n = occupied.len();
-    let has_z = occ_z.len() == n && !occ_z.is_empty();
-    let has_min = occ_min_z.len() == n && !occ_min_z.is_empty();
-    let has_max = occ_max_z.len() == n && !occ_max_z.is_empty();
     let cap = n + floors.len();
     let mut out = Vec::with_capacity(cap);
-    let mut out_z = has_z.then(|| Vec::with_capacity(cap));
-    let mut out_min = has_min.then(|| Vec::with_capacity(cap));
-    let mut out_max = has_max.then(|| Vec::with_capacity(cap));
+    let mut out_z: [Option<Vec<f32>>; 3] =
+        std::array::from_fn(|k| (z_vecs[k].len() == n && !z_vecs[k].is_empty()).then(|| Vec::with_capacity(cap)));
     let (mut i, mut j) = (0usize, 0usize);
     while i < n || j < floors.len() {
         let take_old = j >= floors.len() || (i < n && occupied[i] <= floors[j].0);
@@ -1164,53 +719,56 @@ fn insert_sorted_floors(
                 j += 1;
             }
             out.push(c);
-            if let Some(v) = out_z.as_mut() {
-                v.push(occ_z[i]);
-            }
-            if let Some(v) = out_min.as_mut() {
-                v.push(occ_min_z[i]);
-            }
-            if let Some(v) = out_max.as_mut() {
-                v.push(occ_max_z[i]);
+            for k in 0..3 {
+                if let Some(v) = out_z[k].as_mut() {
+                    v.push(z_vecs[k][i]);
+                }
             }
             i += 1;
         } else {
             let (c, fz_m) = floors[j];
-            let z = if fz_m.is_finite() {
-                fz_m
-            } else {
-                ((c.z as f64 + 1.0) * res) as f32
-            };
+            let z = if fz_m.is_finite() { fz_m } else { ((c.z as f64 + 1.0) * res) as f32 };
             if out.last() != Some(&c) {
                 out.push(c);
-                if let Some(v) = out_z.as_mut() {
-                    v.push(z);
-                }
-                if let Some(v) = out_min.as_mut() {
-                    v.push(z);
-                }
-                if let Some(v) = out_max.as_mut() {
-                    v.push(z);
+                for slot in &mut out_z {
+                    if let Some(v) = slot.as_mut() {
+                        v.push(z);
+                    }
                 }
             }
             j += 1;
         }
     }
     *occupied = out;
-    if let Some(v) = out_z {
-        *occ_z = v;
-    }
-    if let Some(v) = out_min {
-        *occ_min_z = v;
-    }
-    if let Some(v) = out_max {
-        *occ_max_z = v;
+    for (dst, src) in z_vecs.into_iter().zip(out_z) {
+        if let Some(v) = src {
+            *dst = v;
+        }
     }
 }
 
 /// Linear-time sorted, deduplicated merge of `observed` and `inferred`.
 pub(crate) fn sorted_graph_cells(surface: &SurfaceMap) -> Vec<SurfaceCell> {
     merge_sorted_dedup(&surface.observed, &surface.inferred)
+}
+
+#[inline]
+fn advance_lookup(
+    cells: &[SurfaceCell],
+    vals: &[f32],
+    cursor: &mut usize,
+    target: SurfaceCell,
+) -> Option<f32> {
+    if *cursor < cells.len() && cells[*cursor] < target {
+        *cursor += cells[*cursor..].partition_point(|o| *o < target);
+    }
+    if *cursor < cells.len() && cells[*cursor] == target {
+        let v = vals[*cursor];
+        *cursor += 1;
+        Some(v)
+    } else {
+        None
+    }
 }
 
 /// Align per-voxel mean elevation (`occupied_z`) from `occupied` (and optional exact
@@ -1230,31 +788,15 @@ fn compute_surface_z_with_inferred(
     }
     let inf_z = inferred_z.filter(|iz| iz.len() == inferred.len());
     let mut sz = vec![f32::NAN; all_cells.len()];
-    let mut j = 0usize;
-    let mut k = 0usize;
-    let mut has_unresolved = false;
+    let (mut j, mut k, mut has_unresolved) = (0usize, 0usize, false);
     for (i, &c) in all_cells.iter().enumerate() {
-        if j < occupied.len() && occupied[j] < c {
-            let skip = occupied[j..].partition_point(|o| *o < c);
-            j += skip;
+        if let Some(v) = advance_lookup(occupied, occupied_z, &mut j, c)
+            .or_else(|| inf_z.and_then(|iz| advance_lookup(inferred, iz, &mut k, c)))
+        {
+            sz[i] = v;
+        } else {
+            has_unresolved = true;
         }
-        if j < occupied.len() && occupied[j] == c {
-            sz[i] = occupied_z[j];
-            j += 1;
-            continue;
-        }
-        if let Some(iz) = inf_z {
-            if k < inferred.len() && inferred[k] < c {
-                let skip = inferred[k..].partition_point(|o| *o < c);
-                k += skip;
-            }
-            if k < inferred.len() && inferred[k] == c {
-                sz[i] = iz[k];
-                k += 1;
-                continue;
-            }
-        }
-        has_unresolved = true;
     }
     if has_unresolved {
         let res_f = res as f32;
@@ -1302,37 +844,28 @@ fn compute_surface_z_with_inferred(
     for _ in 0..2 {
         for (i, &c) in all_cells.iter().enumerate() {
             let z = sz[i];
-            let mut sum = 0.0_f32;
-            let mut cnt = 0u32;
-            for (nx, ny) in [
-                (c.x - 1, c.y),
-                (c.x + 1, c.y),
-                (c.x, c.y - 1),
-                (c.x, c.y + 1),
-            ] {
-                if let Some(levels) = columns.get(nx, ny) {
-                    let mut best_diff = 0.06_f32 + 1e-5;
-                    let mut best_z = f32::NAN;
-                    for &(_, nb_idx) in levels {
+            let (mut sum, mut cnt) = (0.0_f32, 0u32);
+            for (nx, ny) in [(c.x - 1, c.y), (c.x + 1, c.y), (c.x, c.y - 1), (c.x, c.y + 1)] {
+                if let Some((_, nz)) = columns
+                    .get(nx, ny)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|&(_, nb_idx)| {
                         let nz = sz[nb_idx as usize];
-                        let diff = (nz - z).abs();
-                        if diff <= best_diff {
-                            best_diff = diff;
-                            best_z = nz;
-                        }
-                    }
-                    if !best_z.is_nan() {
-                        sum += best_z;
-                        cnt += 1;
-                    }
+                        ((nz - z).abs(), nz)
+                    })
+                    .filter(|&(d, _)| d <= 0.06_f32 + 1e-5)
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                {
+                    sum += nz;
+                    cnt += 1;
                 }
             }
-            if cnt > 0 {
-                let smoothed = 0.5 * z + 0.5 * (sum / cnt as f32);
-                next_z[i] = smoothed.clamp(orig_z[i] - 0.04, orig_z[i] + 0.04);
+            next_z[i] = if cnt > 0 {
+                (0.5 * z + 0.5 * (sum / cnt as f32)).clamp(orig_z[i] - 0.04, orig_z[i] + 0.04)
             } else {
-                next_z[i] = z;
-            }
+                z
+            };
         }
         std::mem::swap(&mut sz, &mut next_z);
     }
@@ -1342,10 +875,10 @@ fn compute_surface_z_with_inferred(
 pub(crate) fn merge_sorted_dedup(a: &[SurfaceCell], b: &[SurfaceCell]) -> Vec<SurfaceCell> {
     let mut out = Vec::with_capacity(a.len() + b.len());
     let (mut i, mut j) = (0usize, 0usize);
-    while i < a.len() && j < b.len() {
-        let next = if a[i] <= b[j] {
+    while i < a.len() || j < b.len() {
+        let next = if j >= b.len() || (i < a.len() && a[i] <= b[j]) {
             let v = a[i];
-            if a[i] == b[j] {
+            if j < b.len() && b[j] == v {
                 j += 1;
             }
             i += 1;
@@ -1359,202 +892,96 @@ pub(crate) fn merge_sorted_dedup(a: &[SurfaceCell], b: &[SurfaceCell]) -> Vec<Su
             out.push(next);
         }
     }
-    for &v in &a[i..] {
-        if out.last() != Some(&v) {
-            out.push(v);
-        }
-    }
-    for &v in &b[j..] {
-        if out.last() != Some(&v) {
-            out.push(v);
-        }
-    }
     out
-}
-
-#[inline]
-fn extend_bounds(acc: &mut Option<RegionBounds>, cell: SurfaceCell) {
-    match acc {
-        Some(b) => {
-            b.min_x = b.min_x.min(cell.x);
-            b.max_x = b.max_x.max(cell.x);
-            b.min_y = b.min_y.min(cell.y);
-            b.max_y = b.max_y.max(cell.y);
-            b.min_z = b.min_z.min(cell.z);
-            b.max_z = b.max_z.max(cell.z);
-        }
-        None => {
-            *acc = Some(RegionBounds::new(
-                cell.x, cell.x, cell.y, cell.y, cell.z, cell.z,
-            ));
-        }
-    }
-}
-
-struct RegionDiff {
-    bounds: RegionBounds,
-    has_add_or_z_change: bool,
-    removed: Vec<SurfaceCell>,
-}
-
-/// Replaces all cells inside `region` in a strictly sorted `Vec<SurfaceCell>`
-/// (and optional 1:1 `cell_z` / `cell_min_z` / `cell_max_z` slices). Returns the tight diff
-/// of cells actually added, removed, or whose elevation changed, or `None` if unchanged.
-#[allow(clippy::too_many_arguments)]
-fn replace_region_cells(
-    cells: &mut Vec<SurfaceCell>,
-    cell_z: Option<&mut Vec<f32>>,
-    cell_min_z: Option<&mut Vec<f32>>,
-    cell_max_z: Option<&mut Vec<f32>>,
-    region: RegionBounds,
-    replacement: &[SurfaceCell],
-    replacement_z: Option<&[f32]>,
-    res: f64,
-) -> Option<RegionDiff> {
-    let mut z_vecs = [cell_z, cell_min_z, cell_max_z];
-    for slot in &mut z_vecs {
-        if !slot
-            .as_deref()
-            .is_some_and(|cz| !cz.is_empty() && cz.len() == cells.len())
-        {
-            *slot = None;
-        }
-    }
-    let lo = cells.partition_point(|c| (c.x, c.y) < (region.min_x, region.min_y));
-    let hi = cells.partition_point(|c| (c.x, c.y) <= (region.max_x, region.max_y));
-    if lo == hi && replacement.is_empty() {
-        return None;
-    }
-    let replacement_z = if z_vecs.iter().any(Option::is_some) {
-        replacement_z.filter(|rz| rz.len() == replacement.len())
-    } else {
-        None
-    };
-    let mut rep_owned: Vec<SurfaceCell>;
-    let mut rep_z_owned: Vec<f32>;
-    let (rep, rep_z): (&[SurfaceCell], Option<&[f32]>) =
-        if replacement.windows(2).all(|w| w[0] < w[1]) {
-            (replacement, replacement_z)
-        } else if let Some(rz) = replacement_z {
-            let mut pairs: Vec<(SurfaceCell, f32)> = replacement
-                .iter()
-                .enumerate()
-                .map(|(k, &c)| (c, rz[k]))
-                .collect();
-            pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-            rep_owned = Vec::with_capacity(pairs.len());
-            rep_z_owned = Vec::with_capacity(pairs.len());
-            for (c, z_m) in pairs {
-                if rep_owned.last() == Some(&c) {
-                    if z_m.is_finite() {
-                        let prev = rep_z_owned.last_mut().unwrap();
-                        if !prev.is_finite() || z_m > *prev {
-                            *prev = z_m;
-                        }
-                    }
-                } else {
-                    rep_owned.push(c);
-                    rep_z_owned.push(z_m);
-                }
-            }
-            (&rep_owned, Some(rep_z_owned.as_slice()))
-        } else {
-            rep_owned = replacement.to_vec();
-            rep_owned.sort_unstable();
-            rep_owned.dedup();
-            (&rep_owned, None)
-        };
-    if rep.is_empty() && !cells[lo..hi].iter().any(|c| region.contains(*c)) {
-        return None;
-    }
-
-    let (band, band_zs, dirty, has_add_or_z_change, removed) = {
-        let old_slice = &cells[lo..hi];
-        let old_zs: [Option<&[f32]>; 3] = [
-            z_vecs[0].as_deref().map(|cz| &cz[lo..hi]),
-            z_vecs[1].as_deref().map(|cz| &cz[lo..hi]),
-            z_vecs[2].as_deref().map(|cz| &cz[lo..hi]),
-        ];
-        let cap = old_slice.len() + rep.len();
-        let mut band = Vec::with_capacity(cap);
-        let mut band_zs: [Vec<f32>; 3] = std::array::from_fn(|k| {
-            if old_zs[k].is_some() {
-                Vec::with_capacity(cap)
-            } else {
-                Vec::new()
-            }
-        });
-        let mut dirty: Option<RegionBounds> = None;
-        let mut has_add_or_z_change = false;
-        let mut removed = Vec::new();
-        let mut push_cell = |c: SurfaceCell, old_idx: Option<usize>, z_override: Option<f32>| {
-            if band.last() == Some(&c) {
-                return;
-            }
-            band.push(c);
-            for (old_k, band_k) in old_zs.iter().zip(&mut band_zs) {
-                if let Some(old_k) = *old_k {
-                    let v = z_override
-                        .or_else(|| old_idx.map(|idx| old_k[idx]))
-                        .unwrap_or(((c.z as f64 + 1.0) * res) as f32);
-                    band_k.push(v);
-                }
-            }
-        };
-        let (mut i, mut j) = (0usize, 0usize);
-        while i < old_slice.len() || j < rep.len() {
-            let take_old = j >= rep.len() || (i < old_slice.len() && old_slice[i] < rep[j]);
-            let take_new = i >= old_slice.len() || (j < rep.len() && rep[j] < old_slice[i]);
-            if take_old {
-                let a = old_slice[i];
-                if region.contains(a) {
-                    extend_bounds(&mut dirty, a);
-                    removed.push(a);
-                } else {
-                    push_cell(a, Some(i), None);
-                }
-                i += 1;
-            } else if take_new {
-                let b = rep[j];
-                extend_bounds(&mut dirty, b);
-                has_add_or_z_change = true;
-                let z_ov = rep_z.and_then(|rz| rz[j].is_finite().then_some(rz[j]));
-                push_cell(b, None, z_ov);
-                j += 1;
-            } else {
-                let a = old_slice[i];
-                let z_ov = rep_z.and_then(|rz| rz[j].is_finite().then_some(rz[j]));
-                if let (Some(oz), Some(nz)) = (old_zs[0], z_ov) {
-                    if (nz - oz[i]).abs() > 1e-6 {
-                        extend_bounds(&mut dirty, a);
-                        has_add_or_z_change = true;
-                    }
-                }
-                push_cell(a, Some(i), z_ov);
-                i += 1;
-                j += 1;
-            }
-        }
-        (band, band_zs, dirty, has_add_or_z_change, removed)
-    };
-
-    let bounds = dirty?;
-    cells.splice(lo..hi, band);
-    for (slot, band_k) in z_vecs.into_iter().zip(band_zs) {
-        if let Some(cz) = slot {
-            cz.splice(lo..hi, band_k);
-        }
-    }
-    Some(RegionDiff {
-        bounds,
-        has_add_or_z_change,
-        removed,
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pcd::PcdError;
+    use crate::SurfaceGraph;
+
+    impl PlannerState {
+        pub(crate) fn from_occupied_test(
+            mut occupied: Vec<SurfaceCell>,
+            surface_config: SurfaceConfig,
+            graph_config: GraphConfig,
+        ) -> Self {
+            occupied.sort_unstable();
+            occupied.dedup();
+            Self::from_sorted_evidence(
+                occupied, Vec::new(), Vec::new(), Vec::new(), 0.0, 0.0, 0.0,
+                surface_config, graph_config, None, None, &[], 0.0,
+            )
+        }
+
+        pub(crate) fn from_pcd_bytes_test(
+            bytes: &[u8],
+            resolution: f64,
+            surface_config: SurfaceConfig,
+            graph_config: GraphConfig,
+        ) -> Result<Self, PcdError> {
+            Self::from_pcd_bytes_with_metric_test(bytes, resolution, surface_config, graph_config, 0.0, 0.0)
+        }
+
+        pub(crate) fn from_pcd_bytes_with_metric_test(
+            bytes: &[u8],
+            resolution: f64,
+            surface_config: SurfaceConfig,
+            graph_config: GraphConfig,
+            metric_step_limit_m: f32,
+            metric_clearance_m: f32,
+        ) -> Result<Self, PcdError> {
+            let voxel_map = pcd::load_pcd_voxels_from_bytes(bytes, resolution)?;
+            Ok(Self::from_voxel_map_with_metric_and_traj(
+                voxel_map, resolution, surface_config, graph_config,
+                metric_step_limit_m, metric_clearance_m, 0.0, &[], 0.0,
+            ))
+        }
+
+        pub(crate) fn from_graph(
+            observed: Vec<SurfaceCell>,
+            inferred: Vec<SurfaceCell>,
+            graph: SurfaceGraph,
+            graph_config: GraphConfig,
+        ) -> Self {
+            let mut surface = SurfaceMap { observed, inferred };
+            surface.observed.sort_unstable();
+            surface.observed.dedup();
+            surface.inferred.sort_unstable();
+            surface.inferred.dedup();
+            let built_query = query::Surface::from_test_graph(&surface, &graph, graph_config);
+            Self {
+                occupied: Vec::new(),
+                occupied_z: Vec::new(),
+                occupied_min_z: Vec::new(),
+                occupied_max_z: Vec::new(),
+                metric_step_limit_m: 0.0,
+                metric_clearance_m: 0.0,
+                metric_wall_clearance_cells: 0.0,
+                trajectory: Vec::new(),
+                support_height_hint_m: 0.0,
+                surface_config: SurfaceConfig::default(),
+                graph_config,
+                artifact: PlannerArtifact { surface, graph },
+                bounds: None,
+                resolution: None,
+                query_surface: OnceLock::from(built_query),
+                geometry_index: OnceLock::new(),
+            }
+        }
+
+        pub(crate) fn clear_observed_columns_test(
+            &mut self,
+            columns: &[(i32, i32, i32, i32, i32)],
+        ) -> (usize, bool) {
+            let with_z: Vec<(i32, i32, i32, f32, i32, i32)> = columns
+                .iter()
+                .map(|&(x, y, fz, cmin, cmax)| (x, y, fz, f32::NAN, cmin, cmax))
+                .collect();
+            self.clear_observed_columns_with_z(&with_z)
+        }
+    }
 
     // Clearing grazing lower wall voxels that leave clearance blocked skips full graph rebuild.
     #[test]
@@ -1570,9 +997,8 @@ mod tests {
                 }
             }
         }
-        let mut state = PlannerState::new(
+        let mut state = PlannerState::from_occupied_test(
             occupied,
-            Vec::new(),
             SurfaceConfig {
                 clearance_cells: 4,
                 closing_passes: 0,
@@ -1589,27 +1015,14 @@ mod tests {
         );
 
         // Grazing bottom 2 voxels (z=1..=2) of an 8-cell wall leaves z=3..=8 blocking clearance.
-        let (cleared, rep) = state
-            .clear_observed_columns(&[(5, 3, 0, 1, 2)])
-            .expect("grazing clear");
+        let (cleared, rebuilt) = state.clear_observed_columns_test(&[(5, 3, 0, 1, 2)]);
         assert_eq!(cleared, 2);
-        let rep = rep.expect("report returned");
-        assert!(!rep.graph_rebuilt_globally, "inert clear must skip global rebuild");
-        assert!(!rep.route_replan_required);
+        assert!(!rebuilt, "inert clear must skip global rebuild");
 
-        // Removing an irrelevant interior wall voxel (z=4) via update_region also skips rebuild.
-        let rep2 = state
-            .update_region(RegionBounds::new(5, 5, 3, 3, 4, 4), &[], &[])
-            .expect("interior wall clear");
-        assert!(!rep2.graph_rebuilt_globally);
-        assert!(!rep2.route_replan_required);
-
-        // Removing the whole wall column (z=1..=8) uncovers floor & clears wall -> rebuilds.
-        let rep3 = state
-            .update_region(RegionBounds::new(5, 5, 3, 3, 1, 8), &[], &[])
-            .expect("full column clear");
-        assert!(rep3.graph_rebuilt_globally);
-        assert!(rep3.route_replan_required);
+        // Removing a full wall column (z=1..=8) uncovers floor & clears wall -> rebuilds.
+        let (cleared2, rebuilt2) = state.clear_observed_columns_test(&[(5, 4, 0, 1, 8)]);
+        assert_eq!(cleared2, 8);
+        assert!(rebuilt2, "full column clear must trigger rebuild");
     }
 
     // Live ClearObserved rebuilds must preserve persisted trajectory-prior blind landings,
@@ -1689,12 +1102,10 @@ mod tests {
             spike_z < 1.03,
             "Laplacian smoothing should attenuate +0.05 m spike, got {spike_z}"
         );
-        // Clear the pillar at (8, 5): triggers full rebuild via update_region_with_z.
-        let (cleared, rep) = state
-            .clear_observed_columns(&[(8, 5, 9, 10, 18)])
-            .expect("clear pillar");
+        // Clear the pillar at (8, 5): triggers full rebuild.
+        let (cleared, rebuilt) = state.clear_observed_columns_test(&[(8, 5, 9, 10, 18)]);
         assert!(cleared >= 5);
-        assert!(rep.expect("rebuilt").graph_rebuilt_globally);
+        assert!(rebuilt);
         assert!(
             state.artifact.surface.inferred.iter().any(|c| c.x == 27 && c.y == 6),
             "live ClearObserved rebuild must retain trajectory-prior blind landing"
@@ -1723,9 +1134,8 @@ mod tests {
         for z in 1..=3 {
             occupied.push(SurfaceCell::new(4, 5, z));
         }
-        let mut state = PlannerState::new(
+        let mut state = PlannerState::from_occupied_test(
             occupied,
-            Vec::new(),
             SurfaceConfig {
                 clearance_cells: 4,
                 closing_passes: 0,
@@ -1740,11 +1150,9 @@ mod tests {
                 ..GraphConfig::default()
             },
         );
-        let (cleared, rep) = state
-            .clear_observed_columns(&[(4, 4, 0, 1, 5)])
-            .expect("clear movable box");
+        let (cleared, rebuilt) = state.clear_observed_columns_test(&[(4, 4, 0, 1, 5)]);
         assert_eq!(cleared, 2, "movable box must clear despite 40 cm clutter and adjacent wall");
-        assert!(rep.is_some());
+        assert!(rebuilt);
     }
 
     // 0.10 m map with real `local_map` clear band (`clear_min_z = ground_z + 0.22..0.30 m`)
@@ -1824,13 +1232,10 @@ mod tests {
             (5, 4, -1, 0.0_f32, 1, 6),
             (5, 5, -1, 0.0_f32, 1, 6),
         ];
-        let (cleared, rep) = state
-            .clear_observed_columns_with_z(&cols)
-            .expect("clear 0.10m door under lintel");
+        let (cleared, rebuilt) = state.clear_observed_columns_with_z(&cols);
         assert_eq!(cleared, 29, "4*6 + 5 voxels must clear across 0.10 m local_map band");
-        let rep = rep.expect("report returned");
         assert!(
-            rep.graph_rebuilt_globally,
+            rebuilt,
             "metric-passable 0.76 m lintel must trigger rebuild after door clears"
         );
     }

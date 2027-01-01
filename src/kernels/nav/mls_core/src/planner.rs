@@ -9,47 +9,10 @@ use crate::ground_query::{self, LtMlsGroundConfig};
 use crate::query::{QueryError, QueryStage};
 use crate::route_check::{self, LtMlsMetricRegion, LtMlsPoint, LtMlsPose};
 use crate::{
-    LtMlsCell, LtMlsConfig, LtMlsGraphConfig, PlannerState, LT_MLS_QUERY_BUDGET,
+    GraphConfig, PlannerState, SurfaceCell, SurfaceConfig, LT_MLS_QUERY_BUDGET,
     LT_MLS_QUERY_CANCELLED, LT_MLS_QUERY_EDGE_SEARCH, LT_MLS_QUERY_ENDPOINT_ATTACH,
     LT_MLS_QUERY_GOAL_ATTACH, LT_MLS_QUERY_NONE, LT_MLS_QUERY_START_ATTACH,
 };
-
-fn surface_height_at(
-    index: &route_check::Index,
-    surface: &crate::query::Surface,
-    x: i32,
-    y: i32,
-    expected_z: f64,
-    tolerance: f64,
-    resolution: f64,
-) -> Option<f64> {
-    let entries = index.surface_entries(x, y)?;
-    let mut best = None;
-    let use_metric = surface.surface_z().is_some();
-    for &(cz, idx) in entries {
-        let value = if use_metric {
-            surface.cell_z_m(idx as usize, resolution)
-        } else {
-            f64::from(cz + 1) * resolution
-        };
-        let distance = if use_metric {
-            (expected_z - value).abs()
-        } else {
-            let bottom = f64::from(cz) * resolution;
-            (bottom - expected_z).max(0.0).max(expected_z - value)
-        };
-        if distance > tolerance + 1e-7 {
-            continue;
-        }
-        if distance <= 1e-7 {
-            return Some(value);
-        }
-        if best.is_none_or(|(current, _)| distance < current) {
-            best = Some((distance, value));
-        }
-    }
-    best.map(|(_, value)| value)
-}
 
 const METRIC_EPS: f64 = 1e-6;
 
@@ -71,6 +34,33 @@ pub struct LtMlsExternalBlockedRegion {
     pub radius_xy_m: f64,
     pub min_z: f64,
     pub max_z: f64,
+}
+
+impl LtMlsExternalBlockedRegion {
+    #[inline]
+    pub(crate) fn to_metric_region(self) -> Option<LtMlsMetricRegion> {
+        if !self.radius_xy_m.is_finite() || self.radius_xy_m <= 0.0 {
+            return None;
+        }
+        let reg = LtMlsMetricRegion {
+            min: LtMlsPoint {
+                x: self.center.x - self.radius_xy_m,
+                y: self.center.y - self.radius_xy_m,
+                z: self.min_z,
+            },
+            max: LtMlsPoint {
+                x: self.center.x + self.radius_xy_m,
+                y: self.center.y + self.radius_xy_m,
+                z: self.max_z,
+            },
+        };
+        reg.is_valid().then_some(reg)
+    }
+}
+
+#[inline]
+fn fine_cell_scale(resolution: f64) -> i32 {
+    if resolution < 0.20 { ((0.20 / resolution).round() as i32).max(1) } else { 1 }
 }
 
 #[repr(C)]
@@ -109,7 +99,7 @@ pub struct LtMlsPlanMeta {
     pub start_failure: u32,
     pub failure_stage: u32,
     pub failure_segment: i32,
-    pub failure_cell: LtMlsCell,
+    pub failure_cell: SurfaceCell,
     pub start_raw_outside_bounds: u8,
     pub goal_raw_outside_bounds: u8,
     pub used_surface_graph: u8,
@@ -180,18 +170,10 @@ pub(crate) fn step_cells_for_surface(max_step: f64, resolution: f64, has_metric_
     }
 }
 
-#[cfg(test)]
-pub(crate) fn derive_surface_and_graph_config(
-    cfg: &LtMlsPlannerConfig,
-    resolution: f64,
-) -> Result<(LtMlsConfig, LtMlsGraphConfig), i32> {
-    derive_surface_and_graph_config_inner(cfg, resolution, false).map(|(s, g, _, _, _)| (s, g))
-}
-
 pub(crate) fn derive_pcd_surface_and_graph_config(
     cfg: &LtMlsPlannerConfig,
     resolution: f64,
-) -> Result<(LtMlsConfig, LtMlsGraphConfig, f32, f32, f32), i32> {
+) -> Result<(SurfaceConfig, GraphConfig, f32, f32, f32), i32> {
     derive_surface_and_graph_config_inner(cfg, resolution, true)
 }
 
@@ -199,7 +181,7 @@ fn derive_surface_and_graph_config_inner(
     cfg: &LtMlsPlannerConfig,
     resolution: f64,
     has_metric_z: bool,
-) -> Result<(LtMlsConfig, LtMlsGraphConfig, f32, f32, f32), i32> {
+) -> Result<(SurfaceConfig, GraphConfig, f32, f32, f32), i32> {
     if !resolution.is_finite() || resolution <= 0.0 {
         return Err(-2);
     }
@@ -210,7 +192,7 @@ fn derive_surface_and_graph_config_inner(
     } else {
         0.0
     };
-    let surface = LtMlsConfig {
+    let surface = SurfaceConfig {
         clearance_cells: clearance,
         closing_passes: ((closing / resolution - 1e-9).ceil().max(0.0)) as u32,
         closing_radius_cells: (closing / resolution) as f32,
@@ -242,32 +224,19 @@ fn derive_surface_and_graph_config_inner(
     } else {
         0.0
     };
-    let cell_scale = if resolution < 0.20 {
-        ((0.20 / resolution).round() as i32).max(1)
-    } else {
-        1
-    };
-    let graph = LtMlsGraphConfig {
+    let cell_scale = fine_cell_scale(resolution);
+    let graph = GraphConfig {
         node_spacing_cells: stride,
         max_link_cells: height_stride.max(step_cells),
         wall_clearance_cells,
-        wall_buffer_cells: cfg
-            .obstacle_clearance_radius_cells
-            .saturating_mul(cell_scale)
-            .max(1),
+        wall_buffer_cells: cfg.obstacle_clearance_radius_cells.saturating_mul(cell_scale).max(1),
         wall_buffer_weight: cfg.obstacle_clearance_weight.max(0.0) as f32,
         step_penalty_weight: cfg.floor_change_penalty.max(0.0) as f32,
         max_slope: cfg.max_slope.max(0.0) as f32,
         max_step_cells: step_cells,
         horizontal_hop_cells: height_stride,
     };
-    Ok((
-        surface,
-        graph,
-        step_limit_m,
-        bh as f32,
-        metric_wall_clearance_cells,
-    ))
+    Ok((surface, graph, step_limit_m, bh as f32, metric_wall_clearance_cells))
 }
 
 pub(crate) fn compute_metric_bounds(
@@ -279,49 +248,22 @@ pub(crate) fn compute_metric_bounds(
         return None;
     }
     let bh = body_height(cfg, resolution);
-    if let Some(bounds) = state.bounds() {
-        // Match pcd.rs voxelization: floor(x/r), floor(y/r), floor(z/r - 0.5).
-        let snap_min = |v: f64| (v / resolution).floor() * resolution;
-        let snap_max = |v: f64| ((v / resolution).floor() + 1.0) * resolution;
-        let min_z = (bounds.min.z / resolution - 0.5).floor() * resolution;
-        let max_z = ((bounds.max.z / resolution - 0.5).floor() + 1.5) * resolution + bh;
-        return Some(LtMlsMetricRegion {
-            min: LtMlsPoint {
-                x: snap_min(bounds.min.x),
-                y: snap_min(bounds.min.y),
-                z: min_z,
-            },
-            max: LtMlsPoint {
-                x: snap_max(bounds.max.x),
-                y: snap_max(bounds.max.y),
-                z: max_z,
-            },
-        });
-    }
-    let occupied = state.occupied();
-    if occupied.is_empty() {
-        return None;
-    }
-    let (mut min_x, mut min_y, mut min_z) = (i32::MAX, i32::MAX, i32::MAX);
-    let (mut max_x, mut max_y, mut max_z) = (i32::MIN, i32::MIN, i32::MIN);
-    for cell in occupied {
-        min_x = min_x.min(cell.x);
-        max_x = max_x.max(cell.x);
-        min_y = min_y.min(cell.y);
-        max_y = max_y.max(cell.y);
-        min_z = min_z.min(cell.z);
-        max_z = max_z.max(cell.z);
-    }
+    let bounds = state.bounds()?;
+    // Match pcd.rs voxelization: floor(x/r), floor(y/r), floor(z/r - 0.5).
+    let snap_min = |v: f64| (v / resolution).floor() * resolution;
+    let snap_max = |v: f64| ((v / resolution).floor() + 1.0) * resolution;
+    let min_z = (bounds.min.z / resolution - 0.5).floor() * resolution;
+    let max_z = ((bounds.max.z / resolution - 0.5).floor() + 1.5) * resolution + bh;
     Some(LtMlsMetricRegion {
         min: LtMlsPoint {
-            x: f64::from(min_x) * resolution,
-            y: f64::from(min_y) * resolution,
-            z: f64::from(min_z) * resolution,
+            x: snap_min(bounds.min.x),
+            y: snap_min(bounds.min.y),
+            z: min_z,
         },
         max: LtMlsPoint {
-            x: f64::from(max_x + 1) * resolution,
-            y: f64::from(max_y + 1) * resolution,
-            z: f64::from(max_z + 1) * resolution + bh,
+            x: snap_max(bounds.max.x),
+            y: snap_max(bounds.max.y),
+            z: max_z,
         },
     })
 }
@@ -346,7 +288,16 @@ pub(crate) fn query_column_surface(
     let index = state
         .geometry_index
         .get_or_init(|| route_check::Index::new(state));
-    let ground = surface_height_at(index, surface, cell_x, cell_y, expected_z, window, resolution)?;
+    let (_, _, ground) = ground_query::find_column_surface(
+        index,
+        surface,
+        cell_x,
+        cell_y,
+        expected_z,
+        resolution,
+        window + 1e-7,
+        true,
+    )?;
     if cfg.support_height_m > 0.0 {
         if ground >= point.z - METRIC_EPS {
             return None;
@@ -423,35 +374,8 @@ pub(crate) fn metric_connection_within_limits(
 }
 
 /// Complete `OctoPlanner3D::startPlan` route query over `state`: bounds check,
-/// unified no-go + external-preblocked region filtering, ground-hugging sparse
+/// unified no-go + live + external-preblocked region filtering, ground-hugging sparse
 /// A* search with smoothing, standing-height lift, and terminal endpoint Z clamp.
-#[allow(clippy::too_many_arguments)]
-pub fn plan_route(
-    state: &PlannerState,
-    cfg: &LtMlsPlannerConfig,
-    resolution: f64,
-    bounds: Option<LtMlsMetricRegion>,
-    start: LtMlsPose,
-    goal: LtMlsPose,
-    no_go_regions: &[LtMlsMetricRegion],
-    ext_regions: &[LtMlsExternalBlockedRegion],
-    cancel: impl FnMut() -> bool,
-) -> Result<(Vec<LtMlsPose>, LtMlsPlanMeta), i32> {
-    plan_route_with_live_and_cost(
-        state,
-        cfg,
-        resolution,
-        bounds,
-        start,
-        goal,
-        no_go_regions,
-        &[],
-        ext_regions,
-        None,
-        cancel,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn plan_route_with_live_and_cost(
     state: &PlannerState,
@@ -489,21 +413,11 @@ pub fn plan_route_with_live_and_cost(
         return Ok((Vec::new(), meta));
     }
 
-    let lift_z = if cfg.support_height_m > 0.0 {
-        cfg.support_height_m
-    } else {
-        0.0
-    };
-    let mut query_start = start;
-    let mut query_goal = goal;
+    let lift_z = cfg.support_height_m.max(0.0);
+    let (mut query_start, mut query_goal) = (start, goal);
     query_start.point.z -= lift_z;
     query_goal.point.z -= lift_z;
 
-    let snap_scale = if resolution < 0.20 {
-        ((0.20 / resolution).round() as i32).max(1)
-    } else {
-        1
-    };
     let ground_cfg = LtMlsGroundConfig {
         resolution,
         robot_radius: cfg.robot_radius,
@@ -514,7 +428,7 @@ pub fn plan_route_with_live_and_cost(
             .support_height_tolerance_m
             .max(cfg.max_step_height)
             .max(lift_z + resolution),
-        max_snap_cells: cfg.snap_search_radius_cells.saturating_mul(snap_scale),
+        max_snap_cells: cfg.snap_search_radius_cells.saturating_mul(fine_cell_scale(resolution)),
         max_iterations: cfg.max_iterations.max(1),
         smooth: 1,
     };
@@ -530,62 +444,16 @@ pub fn plan_route_with_live_and_cost(
     // `ScanGrid::no_go_pose` (`robot_radius + body_offset_m`) without narrowing physical doorways
     // or axial live blockages (`live_regions` / `ext_regions`).
     for &reg in no_go_regions {
-        if !reg.min.finite()
-            || !reg.max.finite()
-            || reg.min.x > reg.max.x
-            || reg.min.y > reg.max.y
-            || reg.min.z > reg.max.z
-        {
+        if !reg.is_valid() {
             return Err(-2);
         }
         blocked_regions.push(LtMlsMetricRegion {
-            min: LtMlsPoint {
-                x: reg.min.x - body_pad,
-                y: reg.min.y - body_pad,
-                z: reg.min.z,
-            },
-            max: LtMlsPoint {
-                x: reg.max.x + body_pad,
-                y: reg.max.y + body_pad,
-                z: reg.max.z,
-            },
+            min: LtMlsPoint { x: reg.min.x - body_pad, y: reg.min.y - body_pad, z: reg.min.z },
+            max: LtMlsPoint { x: reg.max.x + body_pad, y: reg.max.y + body_pad, z: reg.max.z },
         });
     }
-    for &reg in live_regions {
-        if !reg.min.finite()
-            || !reg.max.finite()
-            || reg.min.x > reg.max.x
-            || reg.min.y > reg.max.y
-            || reg.min.z > reg.max.z
-        {
-            continue;
-        }
-        blocked_regions.push(reg);
-    }
-    for reg in ext_regions {
-        if !reg.center.x.is_finite()
-            || !reg.center.y.is_finite()
-            || !reg.radius_xy_m.is_finite()
-            || !reg.min_z.is_finite()
-            || !reg.max_z.is_finite()
-            || reg.radius_xy_m <= 0.0
-            || reg.min_z > reg.max_z
-        {
-            continue;
-        }
-        blocked_regions.push(LtMlsMetricRegion {
-            min: LtMlsPoint {
-                x: reg.center.x - reg.radius_xy_m,
-                y: reg.center.y - reg.radius_xy_m,
-                z: reg.min_z,
-            },
-            max: LtMlsPoint {
-                x: reg.center.x + reg.radius_xy_m,
-                y: reg.center.y + reg.radius_xy_m,
-                z: reg.max_z,
-            },
-        });
-    }
+    blocked_regions.extend(live_regions.iter().copied().filter(|r| r.is_valid()));
+    blocked_regions.extend(ext_regions.iter().filter_map(|r| r.to_metric_region()));
     if !ground_query::validate_config(&ground_cfg, &blocked_regions) {
         return Err(-2);
     }
@@ -599,54 +467,40 @@ pub fn plan_route_with_live_and_cost(
         cancel,
     ) {
         Err(fail) => {
-            meta.failure_stage = match fail.stage {
-                QueryStage::StartAttach => LT_MLS_QUERY_START_ATTACH,
-                QueryStage::GoalAttach => LT_MLS_QUERY_GOAL_ATTACH,
-                QueryStage::EndpointAttach => LT_MLS_QUERY_ENDPOINT_ATTACH,
-                QueryStage::EdgeSearch => LT_MLS_QUERY_EDGE_SEARCH,
-                QueryStage::None => LT_MLS_QUERY_NONE,
+            meta.failure_cell = fail.cell;
+            meta.failure_stage = match fail.error {
+                QueryError::Cancelled => LT_MLS_QUERY_CANCELLED,
+                QueryError::Budget => LT_MLS_QUERY_BUDGET,
+                QueryError::StartUnreachable => LT_MLS_QUERY_START_ATTACH,
+                QueryError::GoalUnreachable => LT_MLS_QUERY_GOAL_ATTACH,
+                QueryError::Exhausted => match fail.stage {
+                    QueryStage::StartAttach => LT_MLS_QUERY_START_ATTACH,
+                    QueryStage::GoalAttach => LT_MLS_QUERY_GOAL_ATTACH,
+                    QueryStage::EndpointAttach => LT_MLS_QUERY_ENDPOINT_ATTACH,
+                    QueryStage::EdgeSearch => LT_MLS_QUERY_EDGE_SEARCH,
+                    QueryStage::None => LT_MLS_QUERY_NONE,
+                },
             };
-            meta.failure_cell = LtMlsCell {
-                x: fail.cell.x,
-                y: fail.cell.y,
-                z: fail.cell.z,
+            meta.outcome = match fail.error {
+                QueryError::Cancelled => LT_MLS_OUTCOME_CANCELLED,
+                QueryError::Budget => LT_MLS_OUTCOME_ITERATION_LIMIT,
+                _ => LT_MLS_OUTCOME_EXHAUSTED,
             };
-            match fail.error {
-                QueryError::Cancelled => {
-                    meta.outcome = LT_MLS_OUTCOME_CANCELLED;
-                    meta.failure_stage = LT_MLS_QUERY_CANCELLED;
-                }
-                QueryError::Budget => {
-                    meta.outcome = LT_MLS_OUTCOME_ITERATION_LIMIT;
-                    meta.failure_stage = LT_MLS_QUERY_BUDGET;
-                }
-                QueryError::StartUnreachable
-                | QueryError::GoalUnreachable
-                | QueryError::Exhausted => {
-                    let no_start = fail.error == QueryError::StartUnreachable;
-                    let no_goal = fail.error == QueryError::GoalUnreachable;
-                    meta.outcome = LT_MLS_OUTCOME_EXHAUSTED;
-                    if no_start {
-                        meta.failure_stage = LT_MLS_QUERY_START_ATTACH;
+            if meta.outcome == LT_MLS_OUTCOME_EXHAUSTED {
+                if meta.failure_stage == LT_MLS_QUERY_START_ATTACH {
+                    meta.endpoint_failure = LT_MLS_ENDPOINT_FAIL_START_SNAP;
+                    if meta.start_raw_outside_bounds == 0
+                        && ground_query::point_blocked_by_regions(
+                            state,
+                            query_start.point,
+                            &ground_cfg,
+                            &blocked_regions,
+                        )
+                    {
+                        meta.start_failure = LT_MLS_TRAV_FAIL_EXTERNAL_PREBLOCKED_BODY;
                     }
-                    if no_goal {
-                        meta.failure_stage = LT_MLS_QUERY_GOAL_ATTACH;
-                    }
-                    if no_start || meta.failure_stage == LT_MLS_QUERY_START_ATTACH {
-                        meta.endpoint_failure = LT_MLS_ENDPOINT_FAIL_START_SNAP;
-                        if meta.start_raw_outside_bounds == 0
-                            && ground_query::point_blocked_by_regions(
-                                state,
-                                query_start.point,
-                                &ground_cfg,
-                                &blocked_regions,
-                            )
-                        {
-                            meta.start_failure = LT_MLS_TRAV_FAIL_EXTERNAL_PREBLOCKED_BODY;
-                        }
-                    } else if no_goal || meta.failure_stage == LT_MLS_QUERY_GOAL_ATTACH {
-                        meta.endpoint_failure = LT_MLS_ENDPOINT_FAIL_GOAL_SNAP;
-                    }
+                } else if meta.failure_stage == LT_MLS_QUERY_GOAL_ATTACH {
+                    meta.endpoint_failure = LT_MLS_ENDPOINT_FAIL_GOAL_SNAP;
                 }
             }
             Ok((Vec::new(), meta))
@@ -709,7 +563,13 @@ pub fn plan_route_with_live_and_cost(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{GraphConfig, SurfaceCell, SurfaceConfig};
+
+    pub(crate) fn derive_surface_and_graph_config(
+        cfg: &LtMlsPlannerConfig,
+        resolution: f64,
+    ) -> Result<(SurfaceConfig, GraphConfig), i32> {
+        derive_surface_and_graph_config_inner(cfg, resolution, false).map(|(s, g, _, _, _)| (s, g))
+    }
 
     fn default_planner_cfg() -> LtMlsPlannerConfig {
         LtMlsPlannerConfig {
@@ -760,34 +620,21 @@ mod tests {
 
     #[test]
     fn plan_route_lift_nogo_and_start_preblocked_failure() {
-        let mut occupied = Vec::new();
+        let mut pcd = String::from(
+            "VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nDATA ascii\n",
+        );
         for x in -10..=10 {
             for y in -6..=6 {
-                occupied.push(SurfaceCell::new(x, y, -1));
+                pcd.push_str(&format!(
+                    "{:.2} {:.2} 0.00\n",
+                    (x as f64 + 0.5) * 0.20,
+                    (y as f64 + 0.5) * 0.20
+                ));
             }
         }
         let cfg = default_planner_cfg();
         let (sc, gc) = derive_surface_and_graph_config(&cfg, 0.20).unwrap();
-        let state = PlannerState::new(
-            occupied,
-            Vec::new(),
-            SurfaceConfig {
-                clearance_cells: sc.clearance_cells,
-                closing_passes: sc.closing_passes,
-                closing_radius_cells: sc.closing_radius_cells,
-            },
-            GraphConfig {
-                node_spacing_cells: gc.node_spacing_cells,
-                max_link_cells: gc.max_link_cells,
-                wall_clearance_cells: gc.wall_clearance_cells,
-                wall_buffer_cells: gc.wall_buffer_cells,
-                wall_buffer_weight: gc.wall_buffer_weight,
-                step_penalty_weight: gc.step_penalty_weight,
-                max_slope: gc.max_slope,
-                max_step_cells: gc.max_step_cells,
-                horizontal_hop_cells: gc.horizontal_hop_cells,
-            },
-        );
+        let state = PlannerState::from_pcd_bytes_test(pcd.as_bytes(), 0.20, sc, gc).unwrap();
         let bounds = compute_metric_bounds(&state, &cfg, 0.20).unwrap();
         let start = LtMlsPose {
             point: LtMlsPoint { x: -1.5, y: 0.1, z: 0.35 },
@@ -799,8 +646,20 @@ mod tests {
             yaw: 0.5,
             has_yaw: 1,
         };
-        let (poses, meta) =
-            plan_route(&state, &cfg, 0.20, Some(bounds), start, goal, &[], &[], || false).unwrap();
+        let (poses, meta) = plan_route_with_live_and_cost(
+            &state,
+            &cfg,
+            0.20,
+            Some(bounds),
+            start,
+            goal,
+            &[],
+            &[],
+            &[],
+            None,
+            || false,
+        )
+        .unwrap();
         assert_eq!(meta.outcome, LT_MLS_OUTCOME_FOUND);
         assert!(poses.len() >= 2);
         assert!((poses[0].point.z - 0.35).abs() < 1e-6);
@@ -813,8 +672,20 @@ mod tests {
             min_z: -0.2,
             max_z: 1.0,
         }];
-        let (blocked_poses, blocked_meta) =
-            plan_route(&state, &cfg, 0.20, Some(bounds), start, goal, &[], &ext, || false).unwrap();
+        let (blocked_poses, blocked_meta) = plan_route_with_live_and_cost(
+            &state,
+            &cfg,
+            0.20,
+            Some(bounds),
+            start,
+            goal,
+            &[],
+            &[],
+            &ext,
+            None,
+            || false,
+        )
+        .unwrap();
         assert!(blocked_poses.is_empty());
         assert_eq!(blocked_meta.outcome, LT_MLS_OUTCOME_EXHAUSTED);
         assert_eq!(blocked_meta.endpoint_failure, LT_MLS_ENDPOINT_FAIL_START_SNAP);
@@ -826,9 +697,20 @@ mod tests {
             min: LtMlsPoint { x: -1.32, y: 0.28, z: 0.0 },
             max: LtMlsPoint { x: -0.90, y: 0.70, z: 1.0 },
         }];
-        let (_, corner_meta) =
-            plan_route(&state, &cfg, 0.20, Some(bounds), start, goal, &corner_nogo, &[], || false)
-                .unwrap();
+        let (_, corner_meta) = plan_route_with_live_and_cost(
+            &state,
+            &cfg,
+            0.20,
+            Some(bounds),
+            start,
+            goal,
+            &corner_nogo,
+            &[],
+            &[],
+            None,
+            || false,
+        )
+        .unwrap();
         assert_eq!(corner_meta.start_failure, LT_MLS_TRAV_FAIL_EXTERNAL_PREBLOCKED_BODY);
 
         let low_band = [LtMlsExternalBlockedRegion {
@@ -837,9 +719,20 @@ mod tests {
             min_z: 0.0,
             max_z: 0.15,
         }];
-        let (_, low_meta) =
-            plan_route(&state, &cfg, 0.20, Some(bounds), start, goal, &[], &low_band, || false)
-                .unwrap();
+        let (_, low_meta) = plan_route_with_live_and_cost(
+            &state,
+            &cfg,
+            0.20,
+            Some(bounds),
+            start,
+            goal,
+            &[],
+            &[],
+            &low_band,
+            None,
+            || false,
+        )
+        .unwrap();
         assert_eq!(low_meta.start_failure, LT_MLS_TRAV_FAIL_EXTERNAL_PREBLOCKED_BODY);
     }
 
@@ -857,27 +750,7 @@ mod tests {
                 0.0 0.0 0.0\n1.0 0.0 0.0\n0.0 1.0 0.0\n1.0 1.0 {top_z:.3}\n"
             );
             let (sc, gc) = derive_surface_and_graph_config(&cfg, res).unwrap();
-            let state = PlannerState::from_pcd_bytes(
-                pcd.as_bytes(),
-                res,
-                SurfaceConfig {
-                    clearance_cells: sc.clearance_cells,
-                    closing_passes: sc.closing_passes,
-                    closing_radius_cells: sc.closing_radius_cells,
-                },
-                GraphConfig {
-                    node_spacing_cells: gc.node_spacing_cells,
-                    max_link_cells: gc.max_link_cells,
-                    wall_clearance_cells: gc.wall_clearance_cells,
-                    wall_buffer_cells: gc.wall_buffer_cells,
-                    wall_buffer_weight: gc.wall_buffer_weight,
-                    step_penalty_weight: gc.step_penalty_weight,
-                    max_slope: gc.max_slope,
-                    max_step_cells: gc.max_step_cells,
-                    horizontal_hop_cells: gc.horizontal_hop_cells,
-                },
-            )
-            .unwrap();
+            let state = PlannerState::from_pcd_bytes_test(pcd.as_bytes(), res, sc, gc).unwrap();
             let raw_max_z = state.bounds().unwrap().max.z;
             let bh = body_height(&cfg, res);
             let bounds = compute_metric_bounds(&state, &cfg, res).unwrap();
@@ -907,3 +780,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) use tests::derive_surface_and_graph_config;

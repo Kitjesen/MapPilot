@@ -1,10 +1,9 @@
 use std::path::Path;
 use std::time::Instant;
 
-use lingtu_mls_core::{
-    GraphConfig, LtMlsGroundConfig, LtMlsMetricRegion, LtMlsPoint, LtMlsPose, PlannerState,
-    SurfaceConfig,
-};
+use lingtu_mls_core::offline::build_state_from_pcd;
+use lingtu_mls_core::session::{default_planner_config, sanitize_planner_config};
+use lingtu_mls_core::{LtMlsGroundConfig, LtMlsMetricRegion, LtMlsPoint, LtMlsPose};
 
 fn pose(x: f64, y: f64, z: f64) -> LtMlsPose {
     LtMlsPose {
@@ -35,32 +34,25 @@ fn run_map(
         eprintln!("[skip] {label}: {} not found", pcd_path.display());
         return Vec::new();
     }
-    let res = 0.20;
-    let surface_cfg = SurfaceConfig {
-        clearance_cells: 3,
-        closing_passes: 0,
-        closing_radius_cells: 1.5,
-    };
-    let graph_cfg = GraphConfig {
-        node_spacing_cells: 2,
-        max_link_cells: 3,
-        wall_clearance_cells: 0,
-        wall_buffer_cells: 2,
-        wall_buffer_weight: 0.5,
-        step_penalty_weight: 0.0,
-        max_slope: 0.57735,
-        max_step_cells: 2,
-        horizontal_hop_cells: 2,
-    };
+    let mut cfg = default_planner_config();
+    cfg.robot_radius = 0.155;
+    cfg.surface_closing_radius_m = 0.30;
+    cfg.search_resolution_m = 0.40;
+    cfg.max_step_height = 0.45;
+    cfg.max_slope = 0.57735;
+    cfg.floor_change_penalty = 0.0;
+    cfg.obstacle_clearance_radius_cells = 2;
+    cfg.obstacle_clearance_weight = 0.5;
+    let sanitized = sanitize_planner_config(&cfg);
 
     let t0 = Instant::now();
-    let state = PlannerState::from_pcd_path(pcd_path, res, surface_cfg, graph_cfg)
-        .expect("direct PCD load + graph build");
+    let (state, res) =
+        build_state_from_pcd(pcd_path, &sanitized).expect("direct PCD load + graph build");
     let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let art = state.artifact();
     let bounds = state.bounds().unwrap();
     println!(
-        "\n=== {label} ({}) ===\n  direct PCD load+build: {build_ms:.1} ms | occupied={} observed={} inferred={} nodes={} edges={}\n  bounds: ({:.2},{:.2},{:.2})..({:.2},{:.2},{:.2})",
+        "\n=== {label} ({}) ===\n  direct PCD load+build: {build_ms:.1} ms | res={res:.2} | occupied={} observed={} inferred={} nodes={} edges={}\n  bounds: ({:.2},{:.2},{:.2})..({:.2},{:.2},{:.2})",
         pcd_path.display(),
         state.occupied().len(),
         art.surface.observed.len(),

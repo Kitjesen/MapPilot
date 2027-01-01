@@ -1,9 +1,6 @@
 use crate::fast_grid::{fast_map_with_capacity, ColumnGrid};
 use crate::{GraphConfig, SurfaceCell};
 
-const PARALLEL_THRESHOLD_CELLS: usize = 131_072;
-const MAX_THREADS: usize = 4;
-
 #[derive(Clone, Copy)]
 pub(crate) struct MetricStep<'a> {
     pub(crate) surface_z: &'a [f32],
@@ -14,22 +11,13 @@ pub(crate) struct MetricStep<'a> {
 
 impl<'a> MetricStep<'a> {
     #[inline]
+    pub(crate) fn check_flat_for(limit: f32, resolution: f64) -> bool {
+        limit > 0.0 && resolution.is_finite() && resolution > f64::from(limit) - 1e-6
+    }
+
+    #[inline]
     pub(crate) fn new(surface_z: &'a [f32], limit: f32, resolution: f64) -> Option<Self> {
-        if limit <= 0.0 || surface_z.is_empty() {
-            return None;
-        }
-        let check_flat = resolution.is_finite() && resolution > f64::from(limit) - 1e-6;
-        let res = if resolution.is_finite() && resolution > 1e-4 {
-            resolution as f32
-        } else {
-            0.20
-        };
-        Some(Self {
-            surface_z,
-            limit,
-            check_flat,
-            resolution: res,
-        })
+        Self::from_flag(surface_z, limit, Self::check_flat_for(limit, resolution), resolution)
     }
 
     #[inline(always)]
@@ -42,17 +30,8 @@ impl<'a> MetricStep<'a> {
         if limit <= 0.0 || surface_z.is_empty() {
             return None;
         }
-        let res = if resolution.is_finite() && resolution > 1e-4 {
-            resolution as f32
-        } else {
-            0.20
-        };
-        Some(Self {
-            surface_z,
-            limit,
-            check_flat,
-            resolution: res,
-        })
+        let res = if resolution.is_finite() && resolution > 1e-4 { resolution as f32 } else { 0.20 };
+        Some(Self { surface_z, limit, check_flat, resolution: res })
     }
 
     #[inline(always)]
@@ -99,12 +78,6 @@ impl CsrAdjacency {
         }
     }
 
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn len(&self) -> usize {
-        self.offsets.len().saturating_sub(1)
-    }
-
     #[inline]
     pub(crate) fn edge_count(&self) -> usize {
         self.edges.len()
@@ -115,17 +88,6 @@ impl CsrAdjacency {
         let start = self.offsets[index] as usize;
         let end = self.offsets[index + 1] as usize;
         &self.edges[start..end]
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn has_edge(&self, from: usize, to: u32) -> bool {
-        let links = self.neighbors(from);
-        if links.len() <= 16 {
-            links.iter().any(|&(nb, _)| nb == to)
-        } else {
-            links.binary_search_by_key(&to, |&(nb, _)| nb).is_ok()
-        }
     }
 }
 
@@ -333,77 +295,30 @@ fn eval_stencil(
 ) -> bool {
     let pair = (cell_idx, other);
     for &s in steps {
-        let band_lo = cell.z + s.dlo;
-        let band_hi = cell.z + s.dhi;
-        let band = (band_lo, band_hi);
+        let band = (cell.z + s.dlo, cell.z + s.dhi);
         if s.ox != i32::MIN
-            && !has_level_metric(
-                columns,
-                cell.x + s.ox,
-                cell.y + s.oy,
-                band,
-                pair,
-                metric,
-            )
+            && !has_level_metric(columns, cell.x + s.ox, cell.y + s.oy, band, pair, metric)
         {
             return false;
         }
-        match s.diag_mode {
-            1 => {
-                if !(has_level_metric(
-                    columns,
-                    cell.x + s.diag_ax,
-                    cell.y + s.diag_ay,
-                    band,
-                    pair,
-                    metric,
-                ) || has_level_metric(
-                    columns,
-                    cell.x + s.diag_bx,
-                    cell.y + s.diag_by,
-                    band,
-                    pair,
-                    metric,
-                )) {
-                    return false;
+        let corner_ok = |ox: i32, oy: i32, mode2: bool| -> bool {
+            let (cx, cy) = (cell.x + ox, cell.y + oy);
+            if mode2 {
+                match metric {
+                    Some(m) => has_metric_corner(columns, cx, cy, cell_idx, other, m),
+                    None => has_level(columns, cx, cy, band.0, band.1),
                 }
+            } else {
+                has_level_metric(columns, cx, cy, band, pair, metric)
             }
-            2 => {
-                if let Some(m) = metric {
-                    if !(has_metric_corner(
-                        columns,
-                        cell.x + s.diag_ax,
-                        cell.y + s.diag_ay,
-                        cell_idx,
-                        other,
-                        m,
-                    ) && has_metric_corner(
-                        columns,
-                        cell.x + s.diag_bx,
-                        cell.y + s.diag_by,
-                        cell_idx,
-                        other,
-                        m,
-                    )) {
-                        return false;
-                    }
-                } else if !(has_level(
-                    columns,
-                    cell.x + s.diag_ax,
-                    cell.y + s.diag_ay,
-                    band_lo,
-                    band_hi,
-                ) && has_level(
-                    columns,
-                    cell.x + s.diag_bx,
-                    cell.y + s.diag_by,
-                    band_lo,
-                    band_hi,
-                )) {
-                    return false;
-                }
-            }
-            _ => {}
+        };
+        let ok = match s.diag_mode {
+            1 => corner_ok(s.diag_ax, s.diag_ay, false) || corner_ok(s.diag_bx, s.diag_by, false),
+            2 => corner_ok(s.diag_ax, s.diag_ay, true) && corner_ok(s.diag_bx, s.diag_by, true),
+            _ => true,
+        };
+        if !ok {
+            return false;
         }
     }
     true
@@ -411,13 +326,8 @@ fn eval_stencil(
 
 impl AdjacencySpec {
     pub(crate) fn new(config: GraphConfig) -> Self {
-        let vertical = config.max_link_cells.max(1);
         let horizontal = config.horizontal_hop_cells.max(1);
-        let max_rise = if config.max_step_cells > 0 {
-            vertical.min(config.max_step_cells)
-        } else {
-            vertical
-        };
+        let max_rise = config.effective_max_step();
 
         let mut stencils = Vec::new();
 
@@ -511,21 +421,6 @@ impl AdjacencySpec {
         &self.stencils[s..s + len as usize]
     }
 
-    #[inline]
-    fn find_z(columns: &ColumnGrid<(i32, u32)>, x: i32, y: i32, z: i32) -> Option<u32> {
-        let targets = columns.get(x, y)?;
-        if targets.len() <= 8 {
-            targets
-                .iter()
-                .find_map(|&(tz, other)| (tz == z).then_some(other))
-        } else {
-            targets
-                .binary_search_by_key(&z, |&(tz, _)| tz)
-                .ok()
-                .map(|pos| targets[pos].1)
-        }
-    }
-
     /// Push exact flat (`dz == 0`) 8-neighbors in ascending `(x, y)` order.
     /// Since `base_hop == 1`, cardinal neighbors directly determine diagonal corner
     /// continuity without calling `eval_stencil`.
@@ -540,47 +435,42 @@ impl AdjacencySpec {
     ) {
         let (x, y, z) = (cell.x, cell.y, cell.z);
         let flat = metric.filter(|m| m.check_flat);
-        let filter_nb =
-            |nb: Option<u32>| nb.filter(|&o| flat.is_none_or(|m| m.ok(cell_idx, o)));
-        let xm = filter_nb(Self::find_z(columns, x - 1, y, z));
-        let xp = filter_nb(Self::find_z(columns, x + 1, y, z));
-        let ym = filter_nb(Self::find_z(columns, x, y - 1, z));
-        let yp = filter_nb(Self::find_z(columns, x, y + 1, z));
+        let find_z = |qx, qy| columns.find_index(SurfaceCell::new(qx, qy, z)).map(|i| i as u32);
+        let filter_nb = |nb: Option<u32>| nb.filter(|&o| flat.is_none_or(|m| m.ok(cell_idx, o)));
+        let xm = filter_nb(find_z(x - 1, y));
+        let xp = filter_nb(find_z(x + 1, y));
+        let ym = filter_nb(find_z(x, y - 1));
+        let yp = filter_nb(find_z(x, y + 1));
         let diag = self.diag_cost;
         let push_diag =
             |out: &mut Vec<(u32, f32)>, dx: i32, dy: i32, c1: Option<u32>, c2: Option<u32>| {
-                if let (Some(c1), Some(c2)) = (c1, c2) {
-                    if let Some(o) = Self::find_z(columns, x + dx, y + dy, z) {
-                        if diag_flat_ok(cell_idx, o, c1, c2, flat) {
-                            out.push((o, diag));
-                        }
-                    }
-                } else if let Some(m) = metric {
-                    if let Some(o) = Self::find_z(columns, x + dx, y + dy, z) {
-                        if (!m.check_flat || m.ok(cell_idx, o))
+                let Some(o) = find_z(x + dx, y + dy) else {
+                    return;
+                };
+                let ok = match (c1, c2) {
+                    (Some(c1), Some(c2)) => diag_flat_ok(cell_idx, o, c1, c2, flat),
+                    _ => metric.is_some_and(|m| {
+                        (!m.check_flat || m.ok(cell_idx, o))
                             && has_metric_corner(columns, x + dx, y, cell_idx, o, m)
                             && has_metric_corner(columns, x, y + dy, cell_idx, o, m)
-                        {
-                            out.push((o, diag));
-                        }
-                    }
+                    }),
+                };
+                if ok {
+                    out.push((o, diag));
                 }
             };
+        let push_card = |out: &mut Vec<(u32, f32)>, nb: Option<u32>| {
+            if let Some(o) = nb {
+                out.push((o, 1.0));
+            }
+        };
         push_diag(out, -1, -1, xm, ym);
-        if let Some(o) = xm {
-            out.push((o, 1.0));
-        }
+        push_card(out, xm);
         push_diag(out, -1, 1, xm, yp);
-        if let Some(o) = ym {
-            out.push((o, 1.0));
-        }
-        if let Some(o) = yp {
-            out.push((o, 1.0));
-        }
+        push_card(out, ym);
+        push_card(out, yp);
         push_diag(out, 1, -1, xp, ym);
-        if let Some(o) = xp {
-            out.push((o, 1.0));
-        }
+        push_card(out, xp);
         push_diag(out, 1, 1, xp, yp);
     }
 
@@ -601,34 +491,23 @@ impl AdjacencySpec {
             [col.entry_start as usize..(col.entry_start as usize + col.entry_len as usize)];
         for &(tz, other) in targets {
             let dz = tz - cell.z;
-            if dz == 0 {
-                continue;
-            }
             let rise = dz.abs();
-            if rise > self.max_rise || !metric_step_ok(cell_idx, other, metric) {
+            if dz == 0 || rise > self.max_rise || !metric_step_ok(cell_idx, other, metric) {
                 continue;
             }
-            for entry in entries {
-                if entry.rise == rise {
-                    if !entry.allows_metric_slope(cell_idx, other, metric) {
-                        break;
-                    }
-                    let (s_start, s_len) = if dz > 0 {
-                        (entry.pos_start, entry.pos_len)
-                    } else {
-                        (entry.neg_start, entry.neg_len)
-                    };
-                    if eval_stencil(
-                        cell_idx,
-                        other,
-                        cell,
-                        self.stencil_slice(s_start, s_len),
-                        columns,
-                        metric,
-                    ) {
-                        out.push((other, entry.cost));
-                    }
-                    break;
+            if let Some(entry) = entries.iter().find(|e| e.rise == rise) {
+                if !entry.allows_metric_slope(cell_idx, other, metric) {
+                    continue;
+                }
+                let (s_start, s_len) = if dz > 0 {
+                    (entry.pos_start, entry.pos_len)
+                } else {
+                    (entry.neg_start, entry.neg_len)
+                };
+                if eval_stencil(
+                    cell_idx, other, cell, self.stencil_slice(s_start, s_len), columns, metric,
+                ) {
+                    out.push((other, entry.cost));
                 }
             }
         }
@@ -659,17 +538,6 @@ impl AdjacencySpec {
         }
     }
 
-    /// Compute the exact sorted neighbor list for one surface cell on-the-fly.
-    #[cfg(test)]
-    pub(crate) fn neighbors_for_cell(
-        &self,
-        cell: SurfaceCell,
-        columns: &ColumnGrid<(i32, u32)>,
-        out: &mut Vec<(u32, f32)>,
-    ) {
-        self.neighbors_for_cell_metric(0, cell, columns, None, out);
-    }
-
     pub(crate) fn neighbors_for_cell_metric(
         &self,
         cell_idx: usize,
@@ -680,111 +548,6 @@ impl AdjacencySpec {
     ) {
         self.fill_neighbors(cell_idx, cell, columns, false, false, metric, out);
     }
-
-    /// Exact O(1) adjacency predicate between two existing surface cells without
-    /// materializing the full-map CSR table.
-    #[cfg(test)]
-    pub(crate) fn are_adjacent(
-        &self,
-        a: SurfaceCell,
-        b: SurfaceCell,
-        columns: &ColumnGrid<(i32, u32)>,
-    ) -> bool {
-        self.are_adjacent_metric(0, 0, a, b, columns, None)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn are_adjacent_metric(
-        &self,
-        a_idx: usize,
-        b_idx: usize,
-        a: SurfaceCell,
-        b: SurfaceCell,
-        columns: &ColumnGrid<(i32, u32)>,
-        metric: Option<MetricStep<'_>>,
-    ) -> bool {
-        let dx = b.x - a.x;
-        let dy = b.y - a.y;
-        let dz = b.z - a.z;
-        if dx == 0 && dy == 0 {
-            return false;
-        }
-        if dz == 0 {
-            let adx = dx.abs();
-            let ady = dy.abs();
-            if adx > 1 || ady > 1 {
-                return false;
-            }
-            let flat = metric.filter(|m| m.check_flat);
-            if let Some(m) = flat {
-                if !m.ok(a_idx, b_idx as u32) {
-                    return false;
-                }
-            }
-            if adx == 0 || ady == 0 {
-                return true;
-            }
-            if let Some(m) = metric {
-                return has_metric_corner(columns, a.x + dx, a.y, a_idx, b_idx as u32, m)
-                    && has_metric_corner(columns, a.x, a.y + dy, a_idx, b_idx as u32, m);
-            }
-            return has_level(columns, a.x + dx, a.y, a.z, a.z)
-                && has_level(columns, a.x, a.y + dy, a.z, a.z);
-        }
-        let rise = dz.abs();
-        if rise > self.max_rise || !metric_step_ok(a_idx, b_idx as u32, metric) {
-            return false;
-        }
-        let Ok(col_idx) = self
-            .rise_columns
-            .binary_search_by_key(&(dy, dx), |c| (c.dy, c.dx))
-        else {
-            return false;
-        };
-        let col = self.rise_columns[col_idx];
-        let entries = &self.rise_entries
-            [col.entry_start as usize..(col.entry_start as usize + col.entry_len as usize)];
-        let Some(off) = entries.iter().find(|e| e.rise == rise) else {
-            return false;
-        };
-        if !off.allows_metric_slope(a_idx, b_idx as u32, metric) {
-            return false;
-        }
-        if dz > 0 {
-            eval_stencil(
-                a_idx,
-                b_idx as u32,
-                a,
-                self.stencil_slice(off.pos_start, off.pos_len),
-                columns,
-                metric,
-            )
-        } else {
-            eval_stencil(
-                a_idx,
-                b_idx as u32,
-                a,
-                self.stencil_slice(off.neg_start, off.neg_len),
-                columns,
-                metric,
-            )
-        }
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn build_adjacency(cells: &[SurfaceCell], config: GraphConfig) -> CsrAdjacency {
-    let columns = ColumnGrid::from_sorted_indexed(cells);
-    build_adjacency_with_columns(cells, &columns, config)
-}
-
-#[cfg(test)]
-pub(crate) fn build_adjacency_with_columns(
-    cells: &[SurfaceCell],
-    columns: &ColumnGrid<(i32, u32)>,
-    config: GraphConfig,
-) -> CsrAdjacency {
-    build_adjacency_with_columns_metric(cells, columns, config, None)
 }
 
 pub(crate) fn build_adjacency_with_columns_metric(
@@ -799,8 +562,6 @@ pub(crate) fn build_adjacency_with_columns_metric(
     let spec = AdjacencySpec::new(config);
     build_adjacency_with_spec_metric(cells, columns, &spec, metric)
 }
-
-type AdjChunk = (Vec<u32>, Vec<(u32, f32)>);
 
 pub(crate) fn build_adjacency_with_spec_metric(
     cells: &[SurfaceCell],
@@ -817,79 +578,22 @@ pub(crate) fn build_adjacency_with_spec_metric(
     let all_flat = spec.rise_columns.is_empty() || cells.iter().all(|c| c.z == z0);
     let sorted_cells = cells.windows(2).all(|w| w[0] < w[1]);
 
-    let threads = if n >= PARALLEL_THRESHOLD_CELLS {
-        std::thread::available_parallelism()
-            .map_or(1, |p| p.get())
-            .min(MAX_THREADS)
-            .min(n / 2048)
-            .max(1)
-    } else {
-        1
-    };
-
-    if threads <= 1 {
-        let mut offsets = Vec::with_capacity(n + 1);
-        let mut edges = Vec::with_capacity(n.saturating_mul(10));
-        let mut scratch = Vec::with_capacity(32);
-        offsets.push(0u32);
-        for (cell_idx, &cell) in cells.iter().enumerate() {
-            spec.fill_neighbors(
-                cell_idx,
-                cell,
-                columns,
-                all_flat,
-                sorted_cells,
-                metric,
-                &mut scratch,
-            );
-            edges.extend_from_slice(&scratch);
-            offsets.push(edges.len() as u32);
-        }
-        return CsrAdjacency { offsets, edges };
-    }
-
-    let chunk_size = n.div_ceil(threads);
-    let chunk_results: Vec<AdjChunk> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(threads);
-        for (chunk_i, chunk) in cells.chunks(chunk_size).enumerate() {
-            let base_idx = chunk_i * chunk_size;
-            handles.push(scope.spawn(move || {
-                let mut counts = Vec::with_capacity(chunk.len());
-                let mut local_edges = Vec::with_capacity(chunk.len().saturating_mul(10));
-                let mut scratch = Vec::with_capacity(32);
-                for (offset, &cell) in chunk.iter().enumerate() {
-                    spec.fill_neighbors(
-                        base_idx + offset,
-                        cell,
-                        columns,
-                        all_flat,
-                        sorted_cells,
-                        metric,
-                        &mut scratch,
-                    );
-                    local_edges.extend_from_slice(&scratch);
-                    counts.push(scratch.len() as u32);
-                }
-                (counts, local_edges)
-            }));
-        }
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("adjacency worker panicked"))
-            .collect()
-    });
-
-    let total_edges: usize = chunk_results.iter().map(|(_, e)| e.len()).sum();
     let mut offsets = Vec::with_capacity(n + 1);
-    let mut edges = Vec::with_capacity(total_edges);
+    let mut edges = Vec::with_capacity(n.saturating_mul(10));
+    let mut scratch = Vec::with_capacity(32);
     offsets.push(0u32);
-    let mut running = 0u32;
-    for (counts, local_edges) in chunk_results {
-        for c in counts {
-            running += c;
-            offsets.push(running);
-        }
-        edges.extend_from_slice(&local_edges);
+    for (cell_idx, &cell) in cells.iter().enumerate() {
+        spec.fill_neighbors(
+            cell_idx,
+            cell,
+            columns,
+            all_flat,
+            sorted_cells,
+            metric,
+            &mut scratch,
+        );
+        edges.extend_from_slice(&scratch);
+        offsets.push(edges.len() as u32);
     }
     CsrAdjacency { offsets, edges }
 }
@@ -897,6 +601,111 @@ pub(crate) fn build_adjacency_with_spec_metric(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl CsrAdjacency {
+        #[inline]
+        pub(crate) fn len(&self) -> usize {
+            self.offsets.len().saturating_sub(1)
+        }
+
+        #[inline]
+        pub(crate) fn has_edge(&self, from: usize, to: u32) -> bool {
+            let links = self.neighbors(from);
+            if links.len() <= 16 {
+                links.iter().any(|&(nb, _)| nb == to)
+            } else {
+                links.binary_search_by_key(&to, |&(nb, _)| nb).is_ok()
+            }
+        }
+    }
+
+    impl AdjacencySpec {
+        fn neighbors_for_cell(
+            &self,
+            cell: SurfaceCell,
+            columns: &ColumnGrid<(i32, u32)>,
+            out: &mut Vec<(u32, f32)>,
+        ) {
+            self.neighbors_for_cell_metric(0, cell, columns, None, out);
+        }
+
+        fn are_adjacent(
+            &self,
+            a: SurfaceCell,
+            b: SurfaceCell,
+            columns: &ColumnGrid<(i32, u32)>,
+        ) -> bool {
+            self.are_adjacent_metric(0, 0, a, b, columns, None)
+        }
+
+        fn are_adjacent_metric(
+            &self,
+            a_idx: usize,
+            b_idx: usize,
+            a: SurfaceCell,
+            b: SurfaceCell,
+            columns: &ColumnGrid<(i32, u32)>,
+            metric: Option<MetricStep<'_>>,
+        ) -> bool {
+            let (dx, dy, dz) = (b.x - a.x, b.y - a.y, b.z - a.z);
+            if dx == 0 && dy == 0 {
+                return false;
+            }
+            if dz == 0 {
+                let (adx, ady) = (dx.abs(), dy.abs());
+                if adx > 1 || ady > 1 {
+                    return false;
+                }
+                if metric.filter(|m| m.check_flat).is_some_and(|m| !m.ok(a_idx, b_idx as u32)) {
+                    return false;
+                }
+                if adx == 0 || ady == 0 {
+                    return true;
+                }
+                return match metric {
+                    Some(m) => {
+                        has_metric_corner(columns, a.x + dx, a.y, a_idx, b_idx as u32, m)
+                            && has_metric_corner(columns, a.x, a.y + dy, a_idx, b_idx as u32, m)
+                    }
+                    None => {
+                        has_level(columns, a.x + dx, a.y, a.z, a.z)
+                            && has_level(columns, a.x, a.y + dy, a.z, a.z)
+                    }
+                };
+            }
+            let rise = dz.abs();
+            if rise > self.max_rise || !metric_step_ok(a_idx, b_idx as u32, metric) {
+                return false;
+            }
+            let Ok(col_idx) = self.rise_columns.binary_search_by_key(&(dy, dx), |c| (c.dy, c.dx)) else {
+                return false;
+            };
+            let col = self.rise_columns[col_idx];
+            let entries = &self.rise_entries
+                [col.entry_start as usize..(col.entry_start as usize + col.entry_len as usize)];
+            let Some(off) = entries.iter().find(|e| e.rise == rise) else {
+                return false;
+            };
+            if !off.allows_metric_slope(a_idx, b_idx as u32, metric) {
+                return false;
+            }
+            let (start, len) = if dz > 0 { (off.pos_start, off.pos_len) } else { (off.neg_start, off.neg_len) };
+            eval_stencil(a_idx, b_idx as u32, a, self.stencil_slice(start, len), columns, metric)
+        }
+    }
+
+    pub(crate) fn build_adjacency(cells: &[SurfaceCell], config: GraphConfig) -> CsrAdjacency {
+        let columns = ColumnGrid::from_sorted_indexed(cells);
+        build_adjacency_with_columns(cells, &columns, config)
+    }
+
+    pub(crate) fn build_adjacency_with_columns(
+        cells: &[SurfaceCell],
+        columns: &ColumnGrid<(i32, u32)>,
+        config: GraphConfig,
+    ) -> CsrAdjacency {
+        build_adjacency_with_columns_metric(cells, columns, config, None)
+    }
 
     const FLAT_DIRS: [(i32, i32); 8] = [
         (-1, 0),
@@ -1260,3 +1069,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+pub(crate) use tests::{build_adjacency, build_adjacency_with_columns};
