@@ -1,0 +1,36 @@
+[package]
+name = "lingtu_explore_rt"
+version.workspace = true
+edition.workspace = true
+description = "Pure-Rust Zenoh exploration runtime daemon (lingtu_explore_dds) and control state machine"
+license = "Apache-2.0"
+
+[lib]
+name = "lingtu_explore_rt"
+path = "src/lib.rs"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "lingtu_explore_dds"
+path = "src/bin/lingtu_explore_dds.rs"
+
+[dependencies]
+lingtu_explore_core_rs = { path = "../explore_core" }
+lingtu_map_core_rs = { path = "../../maps/map_core" }
+lingtu_nav_client = { path = "../../nav/nav_client" }
+lingtu_nav_sensors = { path = "../../nav/nav_sensors" }
+lingtu_zenoh_bus = { path = "../../transport/zenoh_bus" }
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+lingtu_nav_rt = { path = "../../nav/nav_rt" }
+
+[lints.clippy]
+field_reassign_with_default = "allow"
+neg_cmp_op_on_partial_ord = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
