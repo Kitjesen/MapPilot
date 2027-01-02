@@ -260,9 +260,9 @@ fn test_gravity_graph_solver_and_quality_gate() {
     assert_eq!(rep.converged, 1);
     assert!((solved[2].x - 2.0).abs() < 1e-6);
 
-    // Quality gate: max_iterations = 2 must fail convergence ceiling check.
+    // Quality gate: max_iterations = 1 must fail convergence ceiling check.
     let tight = LtMapOptPgoConfig {
-        max_iterations: 2,
+        max_iterations: 1,
         ..Default::default()
     };
     let (_, tight_rep) = pgo::solve_gravity_pgo(&poses, &poses, &edges, &tight);

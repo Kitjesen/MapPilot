@@ -55,6 +55,26 @@ pub use pgo::{
 };
 pub use se3::{LtMapOptPoint, LtMapOptPose};
 
+pub(crate) fn map_opt_worker_threads(default: usize, max: usize) -> usize {
+    let hw = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .max(1);
+    let cap = max.max(1).min(hw);
+    std::env::var("LINGTU_MAP_OPT_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .or_else(|| {
+            std::env::var("LINGTU_MAP_THREADS")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|&v| v > 0)
+        })
+        .map(|v| v.clamp(1, cap))
+        .unwrap_or_else(|| default.clamp(1, cap))
+}
+
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

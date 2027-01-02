@@ -213,11 +213,8 @@ fn ba_worker_threads(work_items: usize, parallel: bool) -> usize {
     if !parallel || work_items < 512 {
         return 1;
     }
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .clamp(1, 8)
-        .min((work_items / 128).max(1))
+    let cap = crate::map_opt_worker_threads(8, 8);
+    cap.min((work_items / 128).max(1))
 }
 
 fn validate_inputs(
@@ -1685,7 +1682,7 @@ impl BlockCsr6 {
         }
 
         let tol_sq = rel_tol * rel_tol * rz_old;
-        let max_cg = (n / 2).clamp(40, 120);
+        let max_cg = (n / 2).clamp(40, 400);
         let mut cg_iters = 0usize;
 
         for iter in 0..max_cg {
@@ -2427,7 +2424,7 @@ pub fn run_hba(
 ) -> Result<(Vec<Keyframe>, LidarBaReport), String> {
     validate_inputs(keyframes, clouds_local, &cfg.ba)?;
     let n = keyframes.len();
-    let win = cfg.window_size.max(4);
+    let win = cfg.window_size.max((n / 80).clamp(10, 64));
     if n <= win * 2 {
         return run_lidar_ba(keyframes, clouds_local, &cfg.ba);
     }
@@ -2523,7 +2520,8 @@ pub fn run_hba(
     global_cfg.outer_rounds = cfg.global_outer_rounds.max(1);
     global_cfg.max_iterations = cfg.global_max_iterations.max(1);
     // Random-walk odometry drift over `win` frames scales by `sqrt(win)`, while `win`
-    // merged frames carry `win` gravity priors so combined gravity sigma scales by `1 / sqrt(win)`.
+    // merged frames carry `win` gravity priors and `win` plane observations, so both
+    // gravity and plane sigmas scale by `1 / sqrt(win)` to keep their stiffness ratio invariant.
     let step_scale = (win as f64).sqrt();
     if global_cfg.odom_trans_sigma_m > 0.0 {
         global_cfg.odom_trans_sigma_m *= step_scale;
@@ -2534,7 +2532,11 @@ pub fn run_hba(
     if global_cfg.gravity_prior_sigma_rad > 0.0 {
         global_cfg.gravity_prior_sigma_rad /= step_scale;
     }
+    if global_cfg.plane_sigma_m > 0.0 {
+        global_cfg.plane_sigma_m /= step_scale;
+    }
     let (opt_super, global_rep) = run_lidar_ba(&super_kfs, &super_clouds, &global_cfg)?;
+    drop(super_clouds);
 
     // Stage 3: Smooth geodesic SE(3) propagation from M super-keyframes back to all N keyframes.
     let deltas: Vec<crate::se3::LtMapOptPose> = opt_super
@@ -2542,6 +2544,8 @@ pub fn run_hba(
         .zip(super_kfs.iter())
         .map(|(new_kf, old_kf)| compose_pose(new_kf.pose, inverse_pose(old_kf.pose)))
         .collect();
+    drop(super_kfs);
+    drop(opt_super);
 
     let mut states: Vec<(Mat3, [f64; 3])> = Vec::with_capacity(n);
     for (w, &(lo, hi)) in windows.iter().enumerate() {
@@ -2571,6 +2575,8 @@ pub fn run_hba(
             states.push((tf.r, tf.t));
         }
     }
+    drop(deltas);
+    drop(local_kfs);
 
     // Stage 4: Optional short fine global BALM2 polish anchored to original sequential odometry.
     let initial_states: Vec<(Mat3, [f64; 3])> = keyframes
@@ -2602,8 +2608,46 @@ pub fn run_hba(
         })
         .collect();
 
-    let final_voxels =
-        build_planar_voxels(&states, clouds_local, &cfg.ba, cfg.ba.eigen_ratio_thresh, true);
+    // Bound Stage 4 voxelizer RAM on large maps (>5M pts) by parallel 0.12 m downsampling.
+    let total_pts: usize = clouds_local.iter().map(Vec::len).sum();
+    let downsampled_clouds: Option<Vec<Vec<LtMapOptPoint>>> = if total_pts > 5_000_000 {
+        let ds_threads = ba_worker_threads(total_pts / 256, true).min(n.max(1));
+        if ds_threads <= 1 {
+            Some(
+                clouds_local
+                    .iter()
+                    .map(|c| voxel_downsample(c, 0.12, usize::MAX))
+                    .collect(),
+            )
+        } else {
+            let chunk = (n + ds_threads - 1) / ds_threads;
+            Some(std::thread::scope(|s| {
+                let handles: Vec<_> = clouds_local
+                    .chunks(chunk)
+                    .map(|slice| {
+                        s.spawn(move || {
+                            slice
+                                .iter()
+                                .map(|c| voxel_downsample(c, 0.12, usize::MAX))
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .flat_map(|h| h.join().unwrap())
+                    .collect()
+            }))
+        }
+    } else {
+        None
+    };
+    let final_voxels = {
+        let stage4_clouds: &[Vec<LtMapOptPoint>] =
+            downsampled_clouds.as_deref().unwrap_or(clouds_local);
+        build_planar_voxels(&states, stage4_clouds, &cfg.ba, cfg.ba.eigen_ratio_thresh, true)
+    };
+    drop(downsampled_clouds);
     let mut polish_iters = 0usize;
     let mut converged = global_rep.converged;
     if cfg.fine_polish_iterations > 0 && !final_voxels.is_empty() {

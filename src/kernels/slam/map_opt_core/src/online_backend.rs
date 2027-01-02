@@ -592,6 +592,10 @@ impl OnlineBackend {
         self.loops
     }
 
+    pub fn frame_filtered(&self, index: usize) -> Option<&[LtMapOptPoint]> {
+        self.frames.get(index).map(|f| f.filtered.as_slice())
+    }
+
     pub fn record_target_frames(&self, record_index: usize) -> Option<&[usize]> {
         self.records
             .get(record_index)

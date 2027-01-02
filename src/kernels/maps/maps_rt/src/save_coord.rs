@@ -42,7 +42,8 @@ use lingtu_map_opt_core::constraints::read_constraints;
 use lingtu_map_opt_core::loop_icp::LtMapOptLoopOptions;
 use lingtu_map_opt_core::map as opt_map;
 use lingtu_map_opt_core::pipeline::{
-    assemble_pose_graph_constraints, level_map_bundle_in_place_if_tilted, pgo,
+    assemble_pose_graph_constraints, level_keyframes_if_tilted,
+    level_map_bundle_in_place_if_tilted, pgo_with_floor_leveling_report, FloorLevelSummary,
 };
 use lingtu_zenoh_bus::generated::messages as msg;
 use serde_json::{json, Value};
@@ -1379,6 +1380,7 @@ struct PgoOutcome {
     pose_count: usize,
     sequential_count: usize,
     loop_count: usize,
+    floor_leveling: Option<FloorLevelSummary>,
 }
 
 impl PgoOutcome {
@@ -1390,6 +1392,7 @@ impl PgoOutcome {
             pose_count,
             sequential_count: 0,
             loop_count: 0,
+            floor_leveling: None,
         }
     }
 }
@@ -1435,10 +1438,188 @@ fn is_empty_poses_file(path: &Path) -> Result<bool, String> {
     }))
 }
 
+fn map_opt_worker_threads(default_min: usize, default_max: usize) -> usize {
+    let hw = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(default_min)
+        .max(1);
+    std::env::var("LINGTU_MAP_OPT_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .or_else(|| {
+            std::env::var("LINGTU_MAP_THREADS")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|&v| v > 0)
+        })
+        .map(|v| v.clamp(1, hw))
+        .unwrap_or_else(|| hw.clamp(default_min, default_max))
+}
+
+fn try_hba_refine_online_snapshot(
+    source_work: &Path,
+    optimized_work: &Path,
+    existing_report: &Value,
+    loop_count: usize,
+    allow_floor_leveling: bool,
+) -> Option<PgoOutcome> {
+    let patches_dir = source_work.join("patches");
+    let poses_path = source_work.join("poses.txt");
+    let mut keyframes = read_poses(&poses_path).ok()?;
+    if keyframes.len() < 24 {
+        return None;
+    }
+    if keyframes.iter().any(|kf| {
+        !lingtu_map_opt_core::cloud_io::is_valid_patch_basename(&kf.patch_name)
+            || !patches_dir.join(&kf.patch_name).is_file()
+    }) {
+        return None;
+    }
+
+    // Level tilted multi-floor indoor slabs in memory BEFORE HBA so BA tightens horizontal
+    // floor planes once instead of forcing a second HBA + map.pcd write in Step 1b.
+    let mut floor_leveled_in_mem: Option<FloorLevelSummary> = None;
+    if allow_floor_leveling && save_env_bool("LINGTU_SAVE_AUTO_LEVEL_FLOORS", true) {
+        if let Some((leveled_kfs, summary)) = level_keyframes_if_tilted(&keyframes, 1.2) {
+            keyframes = leveled_kfs;
+            floor_leveled_in_mem = Some(summary);
+        }
+    }
+
+    let n = keyframes.len();
+    let workers = map_opt_worker_threads(1, 8).min(n.max(1));
+    let loaded: Vec<Result<Vec<lingtu_map_opt_core::LtMapOptPoint>, String>> = if workers <= 1 {
+        keyframes
+            .iter()
+            .map(|kf| {
+                lingtu_map_opt_core::cloud_io::read_point_cloud(&patches_dir.join(&kf.patch_name))
+            })
+            .collect()
+    } else {
+        let chunk = n.div_ceil(workers);
+        let patches_ref = &patches_dir;
+        std::thread::scope(|s| {
+            let handles: Vec<_> = keyframes
+                .chunks(chunk)
+                .map(|slice| {
+                    s.spawn(move || {
+                        slice
+                            .iter()
+                            .map(|kf| {
+                                lingtu_map_opt_core::cloud_io::read_point_cloud(
+                                    &patches_ref.join(&kf.patch_name),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap())
+                .collect()
+        })
+    };
+    let mut clouds_local = Vec::with_capacity(n);
+    for res in loaded {
+        clouds_local.push(res.ok()?);
+    }
+
+    let mut hba_cfg = lingtu_map_opt_core::HbaConfig::default();
+    if floor_leveled_in_mem.is_some() && hba_cfg.ba.gravity_prior_sigma_rad > 0.0 {
+        hba_cfg.ba.gravity_prior_sigma_rad = hba_cfg.ba.gravity_prior_sigma_rad.min(0.008);
+    }
+    let (ba_kfs, ba_rep) =
+        lingtu_map_opt_core::run_hba(&keyframes, &clouds_local, &hba_cfg).ok()?;
+    if !ba_rep.converged
+        || !ba_rep.initial_plane_cost.is_finite()
+        || !ba_rep.final_plane_cost.is_finite()
+        || ba_rep.final_plane_cost > ba_rep.initial_plane_cost
+    {
+        return None;
+    }
+
+    if optimized_work.exists() {
+        let _ = fs::remove_dir_all(optimized_work);
+    }
+    let stage_res: Result<(), String> = (|| {
+        let opt_patches = optimized_work.join("patches");
+        fs::create_dir_all(&opt_patches)
+            .map_err(|e| format!("failed to create optimized patches dir: {e}"))?;
+        let pairs: Vec<(
+            &[lingtu_map_opt_core::LtMapOptPoint],
+            lingtu_map_opt_core::LtMapOptPose,
+        )> = clouds_local
+            .iter()
+            .zip(ba_kfs.iter())
+            .map(|(pts, kf)| (pts.as_slice(), kf.pose))
+            .collect();
+        lingtu_map_opt_core::cloud_io::write_transformed_clouds_pcd(
+            &optimized_work.join("map.pcd"),
+            &pairs,
+        )?;
+        lingtu_map_opt_core::cloud_io::write_poses(&optimized_work.join("poses.txt"), &ba_kfs)?;
+        for kf in &ba_kfs {
+            let src = patches_dir.join(&kf.patch_name);
+            let dst = opt_patches.join(&kf.patch_name);
+            fs::hard_link(&src, &dst)
+                .or_else(|_| fs::copy(&src, &dst).map(|_| ()))
+                .map_err(|e| format!("failed to stage patch {}: {e}", kf.patch_name))?;
+        }
+        for name in [
+            "patch_bundle.manifest",
+            "poses.raw.txt",
+            "trajectory.raw.txt",
+            "scan_origin.txt",
+        ] {
+            let src = source_work.join(name);
+            if src.is_file() {
+                let dst = optimized_work.join(name);
+                fs::hard_link(&src, &dst)
+                    .or_else(|_| fs::copy(&src, &dst).map(|_| ()))
+                    .map_err(|e| format!("failed to stage {name}: {e}"))?;
+            }
+        }
+        let mut report_val = existing_report.clone();
+        report_val["hba"] = json!({
+            "performed": true,
+            "converged": ba_rep.converged,
+            "iterations": ba_rep.iterations,
+            "voxel_count": ba_rep.voxel_count,
+            "ground_voxel_count": ba_rep.ground_voxel_count,
+            "initial_plane_cost": ba_rep.initial_plane_cost,
+            "final_plane_cost": ba_rep.final_plane_cost,
+            "mean_plane_rmse_before_m": ba_rep.mean_plane_rmse_before_m,
+            "mean_plane_rmse_after_m": ba_rep.mean_plane_rmse_after_m,
+        });
+        write_text_atomic(
+            &optimized_work.join("map_optimization.json"),
+            &format!("{report_val}\n"),
+        )?;
+        Ok(())
+    })();
+    if stage_res.is_err() {
+        let _ = fs::remove_dir_all(optimized_work);
+        return None;
+    }
+
+    Some(PgoOutcome {
+        source_dir: optimized_work.to_path_buf(),
+        performed: true,
+        code: "online_graph_snapshot".into(),
+        pose_count: ba_kfs.len(),
+        sequential_count: ba_kfs.len().saturating_sub(1),
+        loop_count,
+        floor_leveling: floor_leveled_in_mem,
+    })
+}
+
 fn run_pgo_stage(
     source_work: &Path,
     optimized_work: &Path,
     force_reoptimize: bool,
+    allow_floor_leveling: bool,
 ) -> Result<PgoOutcome, String> {
     let patches_dir = source_work.join("patches");
     let poses_path = source_work.join("poses.txt");
@@ -1466,6 +1647,10 @@ fn run_pgo_stage(
     let constraints_path = source_work.join("pose_graph.constraints");
     let has_explicit_constraints = !force_reoptimize && constraints_path.is_file();
     let manifest_path = source_work.join("patch_bundle.manifest");
+    let gnss_priors_path = source_work.join(lingtu_map_opt_core::GNSS_PRIORS_FILENAME);
+    let has_gnss_priors = gnss_priors_path.is_file()
+        && lingtu_map_opt_core::read_gnss_priors_txt(&gnss_priors_path)
+            .is_ok_and(|priors| priors.len() >= 2);
 
     if let Some(ref rep) = existing_report {
         let backend = rep.get("backend").and_then(Value::as_str);
@@ -1506,6 +1691,7 @@ fn run_pgo_stage(
                 pose_count,
                 sequential_count: 0,
                 loop_count,
+                floor_leveling: None,
             });
         }
         if backend == Some("online_pgo")
@@ -1520,17 +1706,36 @@ fn run_pgo_stage(
             let max_healthy_error = (pose_count as f64 * 2.0).max(50.0);
             let healthy_online =
                 graph_error.is_finite() && graph_error >= 0.0 && graph_error <= max_healthy_error;
-            if healthy_online {
-                let mut bundle_complete = true;
-                if manifest_path.exists() {
-                    let m = opt_map::read_patch_bundle_manifest(&manifest_path)
-                        .map_err(|c| format!("invalid patch_bundle.manifest: {c}"))?;
-                    if !m.complete || m.dropped_count != 0 {
+            let mut bundle_complete = true;
+            if manifest_path.exists() {
+                let m = opt_map::read_patch_bundle_manifest(&manifest_path)
+                    .map_err(|c| format!("invalid patch_bundle.manifest: {c}"))?;
+                if !m.complete || m.dropped_count != 0 {
+                    bundle_complete = false;
+                } else if let Some(rep_poses) = rep.get("pose_count").and_then(Value::as_u64) {
+                    if rep_poses as usize != m.patch_count {
                         bundle_complete = false;
-                    } else if let Some(rep_poses) = rep.get("pose_count").and_then(Value::as_u64) {
-                        if rep_poses as usize != m.patch_count {
-                            bundle_complete = false;
-                        }
+                    }
+                }
+            }
+            // Never short-circuit complete outdoor RTK bundles: fall through to offline
+            // 6-DoF GNSS-gravity PGO + HBA + georef.json refinement.
+            if healthy_online && !(has_gnss_priors && bundle_complete) {
+                let has_georef = source_work
+                    .join(lingtu_map_opt_core::GEOREF_FILENAME)
+                    .is_file();
+                if bundle_complete
+                    && !has_georef
+                    && save_env_bool("LINGTU_SAVE_ENABLE_HBA", true)
+                {
+                    if let Some(hba_outcome) = try_hba_refine_online_snapshot(
+                        source_work,
+                        optimized_work,
+                        rep,
+                        loop_count,
+                        allow_floor_leveling,
+                    ) {
+                        return Ok(hba_outcome);
                     }
                 }
                 return Ok(PgoOutcome {
@@ -1544,13 +1749,16 @@ fn run_pgo_stage(
                     pose_count,
                     sequential_count: pose_count.saturating_sub(1),
                     loop_count,
+                    floor_leveling: None,
                 });
             }
-            // Online PGO graph_error exploded (false-loop warp): reset poses.txt from
-            // poses.raw.txt inside the disposable work copy so offline PGO runs cleanly.
-            let raw_poses_path = source_work.join("poses.raw.txt");
-            if raw_poses_path.is_file() {
-                let _ = fs::copy(&raw_poses_path, &poses_path);
+            if !healthy_online {
+                // Online PGO graph_error exploded (false-loop warp): reset poses.txt from
+                // poses.raw.txt inside the disposable work copy so offline PGO runs cleanly.
+                let raw_poses_path = source_work.join("poses.raw.txt");
+                if raw_poses_path.is_file() {
+                    let _ = fs::copy(&raw_poses_path, &poses_path);
+                }
             }
         }
         if success && performed && code == Some("optimized") && !force_reoptimize && !has_explicit_constraints {
@@ -1610,7 +1818,8 @@ fn run_pgo_stage(
             }
         }
         let map_files = opt_map::files(source_work, Some(optimized_work));
-        let res = pgo(&map_files, constraints);
+        let (res, floor_leveling) =
+            pgo_with_floor_leveling_report(&map_files, constraints, allow_floor_leveling);
         if !res.ok || !res.changed {
             return Err(format!("PGO optimization failed ({}): {}", res.code, res.message));
         }
@@ -1624,6 +1833,7 @@ fn run_pgo_stage(
             pose_count: res.pose_count,
             sequential_count,
             loop_count,
+            floor_leveling,
         });
     }
 
@@ -1671,11 +1881,6 @@ fn run_pgo_stage(
 
     let map_files = opt_map::files(source_work, Some(optimized_work));
     let assembly = assemble_pose_graph_constraints(&map_files, &LtMapOptLoopOptions::default());
-    let has_gnss_priors = source_work.join(lingtu_map_opt_core::GNSS_PRIORS_FILENAME).is_file()
-        && lingtu_map_opt_core::read_gnss_priors_txt(
-            &source_work.join(lingtu_map_opt_core::GNSS_PRIORS_FILENAME),
-        )
-        .is_ok_and(|priors| priors.len() >= 2);
     if !assembly.ready && !(has_gnss_priors && keyframes.len() >= 2) {
         if assembly.evidence_insufficient && !force_reoptimize {
             write_pgo_skip_report(
@@ -1693,6 +1898,7 @@ fn run_pgo_stage(
                 pose_count: assembly.pose_count,
                 sequential_count: assembly.sequential_count,
                 loop_count: assembly.loop_count,
+                floor_leveling: None,
             });
         }
         return Err(format!(
@@ -1744,7 +1950,8 @@ fn run_pgo_stage(
     if !manifest_path.exists() {
         write_synthetic_manifest(source_work, keyframes.len())?;
     }
-    let res = pgo(&map_files, pgo_constraints);
+    let (res, floor_leveling) =
+        pgo_with_floor_leveling_report(&map_files, pgo_constraints, allow_floor_leveling);
     if !res.ok || !res.changed {
         return Err(format!("PGO optimization failed ({}): {}", res.code, res.message));
     }
@@ -1758,6 +1965,7 @@ fn run_pgo_stage(
         pose_count: res.pose_count,
         sequential_count: assembly.sequential_count,
         loop_count: assembly.loop_count,
+        floor_leveling,
     })
 }
 
@@ -2412,11 +2620,12 @@ pub(crate) fn prune_points_to_trajectory_envelope_in_place(
         w
     };
     let orig_len = pts.len();
-    let total_kept = if orig_len >= 100_000 {
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(2)
-            .clamp(2, 8);
+    let workers = if orig_len >= 100_000 {
+        map_opt_worker_threads(2, 8)
+    } else {
+        1
+    };
+    let total_kept = if workers > 1 {
         let chunk_len = orig_len.div_ceil(workers);
         let mut spans: Vec<(usize, usize)> = Vec::with_capacity(workers);
         let counts: Vec<usize> = std::thread::scope(|s| {
@@ -2492,6 +2701,10 @@ fn resolve_toponav_prebuild_binary() -> Result<Option<PathBuf>, &'static str> {
                 if sibling.is_file() {
                     return Ok(Some(sibling));
                 }
+                let nav_ep = parent.join("nav_endpoint").join(&bin_name);
+                if nav_ep.is_file() {
+                    return Ok(Some(nav_ep));
+                }
             }
         }
     }
@@ -2527,8 +2740,8 @@ fn prebuild_toponav_cache(
     };
 
     let cache_dir = staging_dir.join(".nav");
-    let mut child = match Command::new(&bin)
-        .arg("--prebuild")
+    let mut cmd = Command::new(&bin);
+    cmd.arg("--prebuild")
         .arg(&map_pcd)
         .arg("--cache-dir")
         .arg(&cache_dir)
@@ -2539,9 +2752,14 @@ fn prebuild_toponav_cache(
         .arg("--force")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stderr(Stdio::piped());
+    if std::env::var("LINGTU_TOPO_THREADS")
+        .ok()
+        .is_none_or(|v| v.trim().is_empty())
     {
+        cmd.env("LINGTU_TOPO_THREADS", map_opt_worker_threads(2, 4).to_string());
+    }
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return json!({ "performed": false, "skipped_reason": "binary_not_found" });
@@ -2749,7 +2967,14 @@ where
     }
     // 1. Auto/explicit PGO loop-closure optimization BEFORE DUFO dynamic pruning.
     on_phase("OPTIMIZE_SOURCE", 0.35, "optimizing pose graph");
-    let pgo_outcome = run_pgo_stage(&source_work, &optimized_work, force_reoptimize)?;
+    let allow_floor_leveling =
+        scene_type != SceneType::Outdoor && save_env_bool("LINGTU_SAVE_AUTO_LEVEL_FLOORS", true);
+    let pgo_outcome = run_pgo_stage(
+        &source_work,
+        &optimized_work,
+        force_reoptimize,
+        allow_floor_leveling,
+    )?;
     let processed_dir = pgo_outcome.source_dir.as_path();
     if is_cancelled() {
         return Err("cancelled".into());
@@ -2757,8 +2982,27 @@ where
 
     // 1b. Automatic 6-DoF floor leveling when a 2D floor segment exceeds 1.2 deg pitch drift
     // (e.g. switchback stair descent with no cross-floor loop closure), before DUFO and 2D grids.
+    // Never flatten outdoor or RTK/georeferenced maps with real terrain slopes.
     let mut floor_leveled = false;
-    let floor_leveling = if save_env_bool("LINGTU_SAVE_AUTO_LEVEL_FLOORS", true) {
+    let is_outdoor_or_georef = scene_type == SceneType::Outdoor
+        || processed_dir.join("gnss_priors.txt").is_file()
+        || processed_dir.join("georef.json").is_file()
+        || source_work.join("gnss_priors.txt").is_file()
+        || source_work.join("georef.json").is_file();
+    let floor_leveling = if let Some(sum) = pgo_outcome.floor_leveling {
+        floor_leveled = true;
+        let r2 = |v: f64| (v * 100.0).round() / 100.0;
+        json!({
+            "performed": true,
+            "before_max_tilt_deg": r2(sum.before_max_tilt_deg),
+            "after_max_tilt_deg": r2(sum.after_max_tilt_deg),
+            "priors": sum.priors,
+            "revisits": sum.revisits,
+            "iterations": sum.iterations,
+        })
+    } else if is_outdoor_or_georef {
+        json!({ "performed": false, "skipped": "outdoor_or_georef" })
+    } else if save_env_bool("LINGTU_SAVE_AUTO_LEVEL_FLOORS", true) {
         match level_map_bundle_in_place_if_tilted(processed_dir, 1.2) {
             Ok(Some(sum)) => {
                 floor_leveled = true;
@@ -3056,6 +3300,7 @@ where
         });
     }
     let orientation = estimate_map_orientation_json(&pts, &staging_dir.join("poses.txt"));
+    drop(pts);
     on_phase("PREBUILD", 0.88, "prebuilding 3D navigation cache");
     let toponav_prebuild = prebuild_toponav_cache(&staging_dir, &id, &frame, &is_cancelled);
     if is_cancelled() {
@@ -3121,6 +3366,18 @@ where
     });
     if let Some(ref err) = occ_err {
         metadata["grid_build_error"] = json!(err);
+    }
+    let opt_report_staged = staging_dir.join("map_optimization.json");
+    let hba_metrics = if opt_report_staged.is_file() {
+        fs::read_to_string(&opt_report_staged)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|val| val.get("hba").filter(|v| v.is_object()).cloned())
+    } else {
+        None
+    };
+    if let Some(ref hba) = hba_metrics {
+        metadata["hba"] = hba.clone();
     }
     let georef_staged = staging_dir.join("georef.json");
     if georef_staged.is_file() {
@@ -3226,6 +3483,9 @@ where
     if let Some(err) = occ_err {
         source_report["grid_build_error"] = json!(err);
     }
+    if let Some(hba) = hba_metrics {
+        source_report["hba"] = hba;
+    }
     Ok(SaveCommitSummary {
         content_epoch: epoch,
         point_count,
@@ -3255,12 +3515,7 @@ pub fn build_2d_artifacts_with_cancel(
         return Err("cannot build 2D grids from empty point cloud".into());
     }
     let resolution = 0.1_f64;
-    let pool_workers = || {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(2)
-            .clamp(2, 8)
-    };
+    let pool_workers = || map_opt_worker_threads(2, 8);
     let bbox_chunk = |chunk: &[LtMapPointXyz]| {
         let (mut lx0, mut ly0) = (f64::INFINITY, f64::INFINITY);
         let (mut lx1, mut ly1) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -3889,7 +4144,24 @@ fn write_file_atomic(
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    replace_file_atomic(&tmp, target)
+    if let Err(e) = fs::OpenOptions::new()
+        .write(true)
+        .open(&tmp)
+        .or_else(|_| File::open(&tmp))
+        .and_then(|f| f.sync_data())
+    {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("failed to sync {}: {e}", tmp.display()));
+    }
+    replace_file_atomic(&tmp, target)?;
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(dir) = File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+    }
+    Ok(())
 }
 
 fn replace_file_atomic(tmp_path: &Path, final_path: &Path) -> Result<(), String> {
@@ -4129,12 +4401,8 @@ fn prewarm_spatial_chunks_inner(
     fs::create_dir_all(&chunks_dir)
         .map_err(|e| format!("failed to create .chunks dir: {e}"))?;
 
-    if plan.tiles.len() >= 4 {
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .clamp(1, 8)
-            .min(plan.tiles.len());
+    let workers = map_opt_worker_threads(1, 8).min(plan.tiles.len());
+    if plan.tiles.len() >= 4 && workers > 1 {
         let chunk_len = plan.tiles.len().div_ceil(workers);
         let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
         std::thread::scope(|s| {
@@ -5940,7 +6208,7 @@ mod tests {
         )
         .unwrap();
 
-        let kept = run_pgo_stage(&src_ok, &opt_ok, false).expect("preserve online_pgo snapshot");
+        let kept = run_pgo_stage(&src_ok, &opt_ok, false, true).expect("preserve online_pgo snapshot");
         assert_eq!(kept.source_dir, src_ok);
         assert!(kept.performed);
         assert_eq!(kept.code, "online_graph_snapshot");
@@ -5955,10 +6223,10 @@ mod tests {
             "LINGTU_PATCH_BUNDLE_V1\ncomplete 0\ndropped_count 1\nfirst_sequence 0\nlast_sequence 2\npatch_count 3\n",
         )
         .unwrap();
-        let sub = run_pgo_stage(&src_ok, &opt_ok, false).expect("preserve subsampled online_pgo");
+        let sub = run_pgo_stage(&src_ok, &opt_ok, false, true).expect("preserve subsampled online_pgo");
         assert_eq!(sub.code, "online_graph_snapshot_subsampled");
         assert!(sub.performed);
-        assert!(run_pgo_stage(&src_ok, &opt_ok, true).is_err());
+        assert!(run_pgo_stage(&src_ok, &opt_ok, true, true).is_err());
 
         // performed: false (online_no_loops) falls through cleanly to offline PGO.
         let src_no = tmp.join("src_no");
@@ -5980,7 +6248,7 @@ mod tests {
         )
         .unwrap();
 
-        let fallback = run_pgo_stage(&src_no, &opt_no, false).expect("online_no_loops fallthrough");
+        let fallback = run_pgo_stage(&src_no, &opt_no, false, true).expect("online_no_loops fallthrough");
         assert!(!fallback.performed);
         assert_ne!(fallback.code, "online_graph_snapshot");
         assert!(
@@ -6014,13 +6282,139 @@ mod tests {
             r#"{"schema":"lingtu.map_optimization.v1","backend":"online_pgo","success":true,"performed":true,"code":"online_graph_snapshot","pose_count":2,"loop_count":41,"graph_error":1861.44}"#,
         )
         .unwrap();
-        let bad = run_pgo_stage(&src_bad, &opt_bad, false).expect("poisoned online_pgo fallback");
+        let bad = run_pgo_stage(&src_bad, &opt_bad, false, true).expect("poisoned online_pgo fallback");
         assert_ne!(bad.code, "online_graph_snapshot");
         assert_eq!(
             fs::read_to_string(src_bad.join("poses.txt")).unwrap(),
             raw_poses_str,
             "poisoned online_pgo snapshot must restore poses.txt from poses.raw.txt"
         );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // Complete online_pgo bundle with >=2 GNSS priors must NOT take the online_graph_snapshot
+    // fast-path and must run offline GNSS-gravity PGO + georef refinement instead.
+    #[test]
+    fn online_pgo_with_gnss_runs_offline_pgo() {
+        let tmp = temp_root("online_pgo_gnss");
+        let src = tmp.join("src");
+        let opt = tmp.join("opt");
+        fs::create_dir_all(src.join("patches")).unwrap();
+
+        let n = 6usize;
+        let mut poses_txt = String::new();
+        let mut priors = Vec::with_capacity(n);
+        for idx in 0..n {
+            let name = format!("{idx}.pcd");
+            let true_x = idx as f64;
+            let est_x = true_x + 0.02 * (idx as f64);
+            let est_y = 0.01 * (idx as f64);
+            poses_txt.push_str(&format!("{name} {est_x} {est_y} 0 1 0 0 0\n"));
+            write_pcd_binary(
+                &src.join("patches").join(&name),
+                &small_scene_patch(true_x, idx as f32 * 0.2),
+            )
+            .unwrap();
+            priors.push(lingtu_map_opt_core::GnssKeyframePrior {
+                node_index: idx,
+                enu_xyz: [true_x, 0.0, 0.0],
+                pos_info: [400.0, 400.0, 100.0],
+                has_yaw: true,
+                yaw_enu_rad: 0.0,
+                yaw_info: 1000.0,
+                fix_type: 4,
+            });
+        }
+        write_pcd_binary(&src.join("map.pcd"), &small_scene_patch(0.0, 0.0)).unwrap();
+        fs::write(src.join("poses.txt"), &poses_txt).unwrap();
+        fs::write(src.join("poses.raw.txt"), &poses_txt).unwrap();
+        write_synthetic_manifest(&src, n).unwrap();
+        lingtu_map_opt_core::write_gnss_priors_txt(
+            &src.join(lingtu_map_opt_core::GNSS_PRIORS_FILENAME),
+            &priors,
+        )
+        .unwrap();
+        lingtu_map_opt_core::write_georef_json(
+            &src.join(lingtu_map_opt_core::GEOREF_FILENAME),
+            &lingtu_map_opt_core::MapGeoRef {
+                origin_lat_deg: 31.23,
+                origin_lon_deg: 121.47,
+                origin_alt_m: 10.0,
+                source: "dual_rtk".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        fs::write(
+            src.join("map_optimization.json"),
+            r#"{"schema":"lingtu.map_optimization.v1","backend":"online_pgo","success":true,"performed":true,"code":"online_graph_snapshot","pose_count":6,"loop_count":2,"graph_error":0.5}"#,
+        )
+        .unwrap();
+
+        let out = run_pgo_stage(&src, &opt, false, false)
+            .expect("online_pgo with GNSS priors must run offline PGO");
+        assert!(out.performed);
+        assert_eq!(out.code, "optimized");
+        assert_ne!(out.code, "online_graph_snapshot");
+        assert_eq!(out.source_dir, opt);
+        assert!(opt.join(lingtu_map_opt_core::GEOREF_FILENAME).is_file());
+        let rep: Value = serde_json::from_str(
+            &fs::read_to_string(opt.join("map_optimization.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rep["backend"], "gtsam_gravity_lm");
+        assert_eq!(rep["code"], "optimized");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // 24-keyframe indoor online_pgo snapshot runs try_hba_refine_online_snapshot and emits
+    // map_optimization.json["hba"]["performed"] == true.
+    #[test]
+    fn online_pgo_indoor_runs_hba() {
+        let tmp = temp_root("online_pgo_hba");
+        let src = tmp.join("src");
+        let opt = tmp.join("opt");
+        fs::create_dir_all(src.join("patches")).unwrap();
+
+        let n = 24usize;
+        let mut poses_txt = String::new();
+        for idx in 0..n {
+            let name = format!("{idx}.pcd");
+            let true_x = if idx < 12 {
+                (idx as f64) * 0.15
+            } else {
+                (n - 1 - idx) as f64 * 0.15
+            };
+            let est_x = true_x + 0.002 * (idx as f64);
+            let est_z = 0.0015 * (idx as f64);
+            poses_txt.push_str(&format!("{name} {est_x} 0 {est_z} 1 0 0 0\n"));
+            write_pcd_binary(
+                &src.join("patches").join(&name),
+                &small_scene_patch(true_x, idx as f32 * 0.17),
+            )
+            .unwrap();
+        }
+        write_pcd_binary(&src.join("map.pcd"), &small_scene_patch(0.0, 0.0)).unwrap();
+        fs::write(src.join("poses.txt"), &poses_txt).unwrap();
+        write_synthetic_manifest(&src, n).unwrap();
+        fs::write(
+            src.join("map_optimization.json"),
+            r#"{"schema":"lingtu.map_optimization.v1","backend":"online_pgo","success":true,"performed":true,"code":"online_graph_snapshot","pose_count":24,"loop_count":3,"graph_error":0.2}"#,
+        )
+        .unwrap();
+
+        let out = run_pgo_stage(&src, &opt, false, true)
+            .expect("24-keyframe indoor online_pgo should run HBA");
+        assert!(out.performed);
+        assert_eq!(out.code, "online_graph_snapshot");
+        assert_eq!(out.source_dir, opt);
+        let rep: Value = serde_json::from_str(
+            &fs::read_to_string(opt.join("map_optimization.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rep["hba"]["performed"], true, "rep={rep}");
+        assert_eq!(rep["hba"]["converged"], true, "rep={rep}");
+        assert!(rep["hba"]["voxel_count"].as_u64().unwrap_or(0) > 0, "rep={rep}");
         let _ = fs::remove_dir_all(&tmp);
     }
 

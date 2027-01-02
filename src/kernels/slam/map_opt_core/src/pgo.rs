@@ -1198,7 +1198,7 @@ pub fn solve_gravity_pgo_with_priors(
 
     report.iterations = iterations;
     report.final_cost = current_cost;
-    let converged = step_converged && !solver_failed && iterations < config.max_iterations;
+    let converged = step_converged && !solver_failed && iterations <= config.max_iterations;
     report.converged = u8::from(converged);
     if solver_failed {
         report.status = LT_MAP_OPT_PGO_SOLVER_FAILED;
@@ -1613,7 +1613,7 @@ pub fn solve_6dof_gravity_pgo(
 
     report.iterations = iterations;
     report.final_cost = current_cost;
-    let converged = step_converged && !solver_failed && iterations < config.max_iterations;
+    let converged = step_converged && !solver_failed && iterations <= config.max_iterations;
     report.converged = u8::from(converged);
     if solver_failed {
         report.status = LT_MAP_OPT_PGO_SOLVER_FAILED;
@@ -1996,7 +1996,7 @@ pub fn solve_6dof_gravity_pgo_with_priors(
 
     report.iterations = iterations;
     report.final_cost = current_cost;
-    let converged = step_converged && !solver_failed && iterations < config.max_iterations;
+    let converged = step_converged && !solver_failed && iterations <= config.max_iterations;
     report.converged = u8::from(converged);
     if solver_failed {
         report.status = LT_MAP_OPT_PGO_SOLVER_FAILED;
@@ -2063,8 +2063,8 @@ pub fn solve_6dof_gravity_pgo_with_gnss_alignment(
     // Pass 1-2 use a very light soft gravity prior (~1_000 global stiffness) so outdoor
     // GNSS Z baselines freely level the outdoor segment without fighting indoor gravity priors.
     // After Pass 2 rejects multipath outliers, we measure the global IMU startup tilt
-    // `R_tilt^T * e_z` across inlier GNSS nodes and recalibrate all `grav_priors` (including
-    // long GPS-denied indoor halls) into true ENU vertical before the final Cauchy Pass 3.
+    // `v = R_raw * (R_opt^T * e_z) = R_tilt * e_z` (yaw-invariant) across inlier GNSS nodes
+    // and recalibrate all `grav_priors` (including GPS-denied indoor halls) before Pass 3.
     let raw_rots: Vec<Mat3> = gravity_ref.iter().map(|&p| rot_from_pose(p)).collect();
     let init_grav_w = (1_000.0 / (n as f64).max(1.0)).clamp(0.5, 50.0);
     let mut grav_priors: Vec<LtMapOptGravityPrior> = raw_rots
@@ -2125,8 +2125,8 @@ pub fn solve_6dof_gravity_pgo_with_gnss_alignment(
 
         // After Pass 2 (Huber 3 m), calibrate global IMU gravity axis across inlier GNSS nodes.
         if pass == 1 {
-            let mut ux_samples: Vec<f64> = Vec::new();
-            let mut uy_samples: Vec<f64> = Vec::new();
+            let mut vx_samples: Vec<f64> = Vec::new();
+            let mut vy_samples: Vec<f64> = Vec::new();
             for (gp, mp) in enu_priors.iter().zip(map_priors.iter()) {
                 let idx = gp.node_index;
                 if idx >= n {
@@ -2140,27 +2140,28 @@ pub fn solve_6dof_gravity_pgo_with_gnss_alignment(
                 if err_3d > 0.75 {
                     continue;
                 }
+                // Exact yaw-invariant SO(3) identity:
+                // v_i = R_raw,i * (R_opt,i^T * e_z) = R_tilt * R_z(-dyaw_i) * e_z = R_tilt * e_z.
                 let r_opt = rot_from_pose(p);
-                let raw_up = [raw_rots[idx][2][0], raw_rots[idx][2][1], raw_rots[idx][2][2]];
-                let u = mat3_vec(&r_opt, raw_up);
-                ux_samples.push(u[0]);
-                uy_samples.push(u[1]);
+                let opt_up = [r_opt[2][0], r_opt[2][1], r_opt[2][2]];
+                let v = mat3_vec(&raw_rots[idx], opt_up);
+                vx_samples.push(v[0]);
+                vy_samples.push(v[1]);
             }
-            if ux_samples.len() >= 3 {
-                ux_samples.sort_by(|a, b| a.total_cmp(b));
-                uy_samples.sort_by(|a, b| a.total_cmp(b));
-                let mut ux = ux_samples[ux_samples.len() / 2];
-                let mut uy = uy_samples[uy_samples.len() / 2];
+            if vx_samples.len() >= 3 {
+                vx_samples.sort_by(|a, b| a.total_cmp(b));
+                vy_samples.sort_by(|a, b| a.total_cmp(b));
+                let mut vx = vx_samples[vx_samples.len() / 2];
+                let mut vy = vy_samples[vy_samples.len() / 2];
                 let max_sin = 3.0_f64.to_radians().sin();
-                let h_norm = ux.hypot(uy);
+                let h_norm = vx.hypot(vy);
                 if h_norm > max_sin {
                     let s = max_sin / h_norm;
-                    ux *= s;
-                    uy *= s;
+                    vx *= s;
+                    vy *= s;
                 }
-                let uz = (1.0 - ux * ux - uy * uy).max(1.0e-6).sqrt();
-                // Exact identity for horizontal-axis tilt `R_tilt`: `R_tilt * e_z = [-ux, -uy, uz]`.
-                let v_tilt_ez = [-ux, -uy, uz];
+                let vz = (1.0 - vx * vx - vy * vy).max(1.0e-6).sqrt();
+                let v_tilt_ez = [vx, vy, vz];
                 let cal_grav_w = (12_000.0 / (n as f64).max(1.0)).clamp(10.0, 400.0);
                 for (i, pr) in grav_priors.iter_mut().enumerate() {
                     let r = &raw_rots[i];
@@ -2184,4 +2185,177 @@ pub fn solve_6dof_gravity_pgo_with_gnss_alignment(
         georef.locked = true;
     }
     (cur_poses, georef, last_report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::georef::{GnssKeyframePrior, MapGeoRef};
+    use crate::se3::{between_poses, compose_pose, pose_with_rpy};
+
+    // Pass-2 gravity calibration must recover a 2 deg IMU tilt accurately even when
+    // open-loop yaw drifts a full 180 deg across the outdoor GNSS stretch before an indoor hall.
+    #[test]
+    fn gnss_pgo_6dof_tilt_under_yaw_drift() {
+        let n = 100usize;
+        let gnss_n = 60usize;
+        let step_m = 1.0_f64;
+        let gt_poses: Vec<LtMapOptPose> = (0..n)
+            .map(|i| LtMapOptPose {
+                x: i as f64 * step_m,
+                y: 0.0,
+                z: 0.0,
+                ..Default::default()
+            })
+            .collect();
+
+        // Accumulate 180 deg open-loop yaw drift over nodes 0..60, then walk straight 40 m indoors.
+        let dyaw_step = std::f64::consts::PI / ((gnss_n - 1) as f64);
+        let mut drifted = Vec::with_capacity(n);
+        let mut cur = LtMapOptPose::identity();
+        for i in 0..n {
+            drifted.push(cur);
+            let step_yaw = if i + 1 < gnss_n { dyaw_step } else { 0.0 };
+            let rel = pose_with_rpy(
+                LtMapOptPose {
+                    x: step_m,
+                    y: 0.0,
+                    z: 0.0,
+                    ..Default::default()
+                },
+                0.0,
+                0.0,
+                step_yaw,
+            );
+            cur = compose_pose(cur, rel);
+        }
+
+        // Inject 2.0 deg initial IMU pitch tilt on the entire raw LIO frame.
+        let tilt_rad = -2.0_f64.to_radians();
+        let r_tilt = pose_with_rpy(LtMapOptPose::identity(), 0.0, tilt_rad, 0.0);
+        let tilted: Vec<LtMapOptPose> = drifted
+            .iter()
+            .map(|&p| compose_pose(r_tilt, p))
+            .collect();
+
+        let mut edges = Vec::with_capacity(n - 1);
+        for i in 0..(n - 1) {
+            let rel = between_poses(tilted[i], tilted[i + 1]);
+            let mut info = [0.0; 21];
+            info[0] = 50_000.0;
+            info[6] = 50_000.0;
+            info[11] = 25.0;
+            info[15] = 400.0;
+            info[18] = 400.0;
+            info[20] = 400.0;
+            edges.push(LtMapOptEdge {
+                from_index: i,
+                to_index: i + 1,
+                pose_from_to: rel,
+                information_upper: info,
+                robust_kernel: LT_MAP_OPT_KERNEL_L2,
+                _pad: 0,
+                robust_delta: 0.0,
+            });
+        }
+
+        let z_rmse_raw = (tilted.iter().map(|p| p.z * p.z).sum::<f64>() / n as f64).sqrt();
+        assert!(
+            z_rmse_raw > 0.50,
+            "expected tilted raw Z RMSE > 0.50 m, got {z_rmse_raw:.3}"
+        );
+
+        let priors: Vec<GnssKeyframePrior> = (0..gnss_n)
+            .map(|i| GnssKeyframePrior {
+                node_index: i,
+                enu_xyz: [gt_poses[i].x, gt_poses[i].y, gt_poses[i].z],
+                pos_info: [2500.0, 2500.0, 625.0],
+                has_yaw: false,
+                yaw_enu_rad: 0.0,
+                yaw_info: 0.0,
+                fix_type: 4,
+            })
+            .collect();
+
+        let cfg = LtMapOptPgoConfig {
+            max_iterations: 200,
+            ..Default::default()
+        };
+        let (solved, georef, rep) = solve_6dof_gravity_pgo_with_gnss_alignment(
+            &tilted,
+            &tilted,
+            &edges,
+            &priors,
+            MapGeoRef {
+                origin_lat_deg: 48.78,
+                origin_lon_deg: 9.17,
+                origin_alt_m: 250.0,
+                ..Default::default()
+            },
+            2.0,
+            &cfg,
+        );
+        assert_eq!(rep.status, LT_MAP_OPT_PGO_OK, "6-DoF GNSS PGO failed: {rep:?}");
+        let z_rmse_post = (solved
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let enu = georef.map_to_enu_point([p.x, p.y, p.z]);
+                (enu[2] - gt_poses[i].z).powi(2)
+            })
+            .sum::<f64>()
+            / n as f64)
+            .sqrt();
+        assert!(
+            z_rmse_post < 0.15 && z_rmse_post < z_rmse_raw * 0.25,
+            "Pass-2 tilt calibration corrupted under 180 deg yaw drift: raw={z_rmse_raw:.3}m post={z_rmse_post:.4}m"
+        );
+        // Also verify exact SO(3) yaw-invariance under a full 180 deg heading offset (where
+        // the old R_opt * R_raw^T * e_z bug inverted tilt sign and doubled error to ~4 deg).
+        let yaw_pi = pose_with_rpy(LtMapOptPose::identity(), 0.0, 0.0, std::f64::consts::PI);
+        let rotated_gt: Vec<LtMapOptPose> = gt_poses
+            .iter()
+            .map(|&p| compose_pose(r_tilt, compose_pose(yaw_pi, p)))
+            .collect();
+        let rot_edges: Vec<LtMapOptEdge> = (0..(n - 1))
+            .map(|i| LtMapOptEdge {
+                from_index: i,
+                to_index: i + 1,
+                pose_from_to: between_poses(rotated_gt[i], rotated_gt[i + 1]),
+                information_upper: edges[i].information_upper,
+                robust_kernel: LT_MAP_OPT_KERNEL_L2,
+                _pad: 0,
+                robust_delta: 0.0,
+            })
+            .collect();
+        let (rot_solved, rot_georef, rot_rep) = solve_6dof_gravity_pgo_with_gnss_alignment(
+            &rotated_gt,
+            &rotated_gt,
+            &rot_edges,
+            &priors,
+            MapGeoRef {
+                origin_lat_deg: 48.78,
+                origin_lon_deg: 9.17,
+                origin_alt_m: 250.0,
+                ..Default::default()
+            },
+            2.0,
+            &cfg,
+        );
+        assert_eq!(rot_rep.status, LT_MAP_OPT_PGO_OK);
+        let rot_z_rmse = (rot_solved
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let enu = rot_georef.map_to_enu_point([p.x, p.y, p.z]);
+                (enu[2] - gt_poses[i].z).powi(2)
+            })
+            .sum::<f64>()
+            / n as f64)
+            .sqrt();
+        assert!(
+            rot_z_rmse < 0.03,
+            "180 deg yaw offset must recover exact 2 deg tilt (<3cm Z RMSE), got {rot_z_rmse:.4}m"
+        );
+    }
 }

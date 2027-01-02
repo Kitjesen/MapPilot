@@ -1246,14 +1246,12 @@ fn compute_normals_parallel(
     support_points: &[LtMapOptPoint],
     grid: &VoxelRadiusGrid,
     options: &LtMapOptLoopOptions,
+    max_threads: usize,
 ) -> Vec<NormalEstimate> {
     let mut normals = vec![NormalEstimate::default(); query_points.len()];
     let radius_sq = options.normal_radius_m * options.normal_radius_m;
     let threads = if query_points.len() >= 2048 {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .clamp(1, 6)
+        max_threads.max(1)
     } else {
         1
     };
@@ -1294,19 +1292,28 @@ impl PreparedCloud {
         points: Vec<LtMapOptPoint>,
         support: Option<&[LtMapOptPoint]>,
         options: &LtMapOptLoopOptions,
+        nested_threads: usize,
     ) -> Self {
         let support_pts = support.unwrap_or(&points);
+        let budget = nested_threads.max(1);
         if let Some(grid) = VoxelRadiusGrid::build(support_pts, options.normal_radius_m) {
-            let (match_index, normals) = if points.len() >= 2048 {
+            let (match_index, normals) = if points.len() >= 2048 && budget > 1 {
+                let normal_threads = (budget - 1).max(1);
                 std::thread::scope(|s| {
                     let kd_handle = s.spawn(|| FlatKdTree::build(&points));
-                    let normals = compute_normals_parallel(&points, support_pts, &grid, options);
+                    let normals = compute_normals_parallel(
+                        &points,
+                        support_pts,
+                        &grid,
+                        options,
+                        normal_threads,
+                    );
                     let match_index = kd_handle.join().expect("kd-tree builder panicked");
                     (match_index, normals)
                 })
             } else {
                 let match_index = FlatKdTree::build(&points);
-                let normals = compute_normals_parallel(&points, support_pts, &grid, options);
+                let normals = compute_normals_parallel(&points, support_pts, &grid, options, 1);
                 (match_index, normals)
             };
             return Self {
@@ -1334,7 +1341,7 @@ impl PreparedCloud {
     }
 
     pub fn build(points: Vec<LtMapOptPoint>, options: &LtMapOptLoopOptions) -> Self {
-        Self::build_with_support_inner(points, None, options)
+        Self::build_with_support_inner(points, None, options, crate::map_opt_worker_threads(6, 6))
     }
 
     /// Builds KD-tree on `points` (bounded ICP cloud) while estimating PCA normals against
@@ -1344,7 +1351,12 @@ impl PreparedCloud {
         support: &[LtMapOptPoint],
         options: &LtMapOptLoopOptions,
     ) -> Self {
-        Self::build_with_support_inner(points, Some(support), options)
+        Self::build_with_support_inner(
+            points,
+            Some(support),
+            options,
+            crate::map_opt_worker_threads(6, 6),
+        )
     }
 
     pub fn from_body_patch(
@@ -1361,12 +1373,26 @@ impl PreparedCloud {
         map_body_pose: LtMapOptPose,
         options: &LtMapOptLoopOptions,
     ) -> Self {
+        Self::from_body_patch_with_budget_threads(
+            unstrided_body_cloud,
+            map_body_pose,
+            options,
+            crate::map_opt_worker_threads(6, 6),
+        )
+    }
+
+    pub(crate) fn from_body_patch_with_budget_threads(
+        unstrided_body_cloud: &[LtMapOptPoint],
+        map_body_pose: LtMapOptPose,
+        options: &LtMapOptLoopOptions,
+        nested_threads: usize,
+    ) -> Self {
         let dense_grav = gravity_aligned_cloud(unstrided_body_cloud, map_body_pose);
         if dense_grav.len() <= options.max_points_per_submap {
-            Self::build(dense_grav, options)
+            Self::build_with_support_inner(dense_grav, None, options, nested_threads)
         } else {
             let sampled = stride_points(&dense_grav, options.max_points_per_submap);
-            Self::build_with_support(sampled, &dense_grav, options)
+            Self::build_with_support_inner(sampled, Some(&dense_grav), options, nested_threads)
         }
     }
 }
@@ -1995,11 +2021,7 @@ fn parallel_fill<T: Send, F: Fn(usize) -> T + Sync>(count: usize, f: F) -> Vec<T
     if count == 0 {
         return Vec::new();
     }
-    let hw = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .clamp(1, 8);
-    let workers = hw.min(count);
+    let workers = crate::map_opt_worker_threads(8, 8).min(count);
     if workers <= 1 {
         return (0..count).map(f).collect();
     }
@@ -2142,37 +2164,55 @@ fn score_spatial_queries(
             .then_with(|| lhs.0.cmp(&rhs.0))
     });
 
-    let limit = options.max_total_candidates;
+    let limit = options.max_total_candidates.max((poses.len() / 8).min(512));
+    let batch = if options.require_consensus != 0 {
+        options.min_consistent_matches.max(2)
+    } else {
+        1
+    };
+    let quota = MAX_CANDIDATES_PER_REGION.max(batch);
     let mut candidates = Vec::with_capacity(limit);
-    for round in 0..MAX_CANDIDATES_PER_REGION {
-        for (_, bin) in &regions {
-            if candidates.len() >= limit {
-                break;
-            }
-            if round < bin.len() {
-                candidates.push(bin[round].clone());
-            }
-        }
-        if candidates.len() >= limit {
-            break;
-        }
-    }
-    let mut round = MAX_CANDIDATES_PER_REGION;
-    while candidates.len() < limit {
+    let mut round = 0usize;
+    while round < quota && candidates.len() < limit {
         let mut added = false;
         for (_, bin) in &regions {
             if candidates.len() >= limit {
                 break;
             }
-            if round < bin.len() {
-                candidates.push(bin[round].clone());
+            let end = (round + batch).min(quota).min(bin.len());
+            for item in bin.iter().take(end).skip(round) {
+                if candidates.len() >= limit {
+                    break;
+                }
+                candidates.push(item.clone());
                 added = true;
             }
         }
         if !added {
             break;
         }
-        round += 1;
+        round = (round + batch).min(quota);
+    }
+    let mut round = quota;
+    while candidates.len() < limit {
+        let mut added = false;
+        for (_, bin) in &regions {
+            if candidates.len() >= limit {
+                break;
+            }
+            let end = (round + batch).min(bin.len());
+            for item in bin.iter().take(end).skip(round) {
+                if candidates.len() >= limit {
+                    break;
+                }
+                candidates.push(item.clone());
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+        round += batch;
     }
 
     candidates.sort_by(|lhs, rhs| {
@@ -2845,9 +2885,23 @@ fn verify_candidate_inner<'a, F: Fn() -> &'a PreparedCloud>(
         return None;
     }
 
+    let is_loop = candidate.from_index.abs_diff(candidate.to_index) >= options.min_index_separation;
+    // Normalize raw point-summed Fisher info to bounded effective independent planar observations
+    // and floor sigma so loop (Cauchy 4.74) and sequential ICP edges stay properly balanced.
+    let (max_eff_n, min_sigma) = if is_loop { (25.0, 0.03) } else { (40.0, 0.025) };
+    let planar_n = best_reg.planar_inliers.max(1) as f64;
+    let eff_n = planar_n.clamp(1.0, max_eff_n);
+    let scale = eff_n / planar_n;
+    let mut scaled_hessian = best_reg.information_hessian;
+    for row in &mut scaled_hessian {
+        for val in row.iter_mut() {
+            *val *= scale;
+        }
+    }
+    let sigma = best_reg.information_sigma.max(min_sigma);
     let info_upper = body_right_information_upper(
-        &best_reg.information_hessian,
-        best_reg.information_sigma,
+        &scaled_hessian,
+        sigma,
         best_reg.transform,
         gravity_body_pose(map_body_to),
     );
@@ -2856,7 +2910,6 @@ fn verify_candidate_inner<'a, F: Fn() -> &'a PreparedCloud>(
         return None;
     }
 
-    let is_loop = candidate.from_index.abs_diff(candidate.to_index) >= options.min_index_separation;
     let constraint = LtMapOptEdge {
         from_index: candidate.from_index,
         to_index: candidate.to_index,
@@ -3068,6 +3121,17 @@ pub fn verify_loop_constraints_cached(
     let candidates = score_spatial_queries(&queries, poses, options, &descriptors);
     let candidate_count = candidates.len();
 
+    let workers = if candidate_count > 0 {
+        crate::map_opt_worker_threads(8, 8).min(candidate_count)
+    } else {
+        1
+    };
+    let nested_threads = if workers > 1 {
+        1
+    } else {
+        crate::map_opt_worker_threads(6, 6)
+    };
+
     let prepared_submaps: Vec<OnceLock<PreparedCloud>> =
         (0..poses.len()).map(|_| OnceLock::new()).collect();
     let get_prepared = |index: usize| -> &PreparedCloud {
@@ -3077,13 +3141,19 @@ pub fn verify_loop_constraints_cached(
                     &build_submap_unstrided(body_clouds, poses, index, options),
                     poses[index],
                 );
-                PreparedCloud::build_with_support(
+                PreparedCloud::build_with_support_inner(
                     gravity_submaps[index].clone(),
-                    &dense_grav,
+                    Some(&dense_grav),
                     options,
+                    nested_threads,
                 )
             } else {
-                PreparedCloud::build(gravity_submaps[index].clone(), options)
+                PreparedCloud::build_with_support_inner(
+                    gravity_submaps[index].clone(),
+                    None,
+                    options,
+                    nested_threads,
+                )
             }
         })
     };
@@ -3094,12 +3164,7 @@ pub fn verify_loop_constraints_cached(
         (0..candidate_count).map(|_| None).collect();
 
     if candidate_count > 0 {
-        let hw = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .clamp(1, 8)
-            .min(candidate_count);
-        if hw <= 1 {
+        if workers <= 1 {
             for k in 0..candidate_count {
                 let c = &candidates[k];
                 let tgt = get_prepared(c.from_index);
@@ -3123,8 +3188,8 @@ pub fn verify_loop_constraints_cached(
             let get_prep_ref = &get_prepared;
             let results: Vec<(usize, LtMapOptCandidateDiag, Option<VerifiedCandidate>)> =
                 std::thread::scope(|scope| {
-                    let mut handles = Vec::with_capacity(hw);
-                    for _ in 0..hw {
+                    let mut handles = Vec::with_capacity(workers);
+                    for _ in 0..workers {
                         handles.push(scope.spawn(|| {
                             let mut local = Vec::new();
                             loop {
@@ -3285,10 +3350,7 @@ pub fn register_6dof_p2plane(
 
     // Spawn persistent scoped helpers once across all ICP iterations when cloud size amortizes spawn.
     let icp_workers = if finite_src.len() >= 32_768 {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .clamp(1, 4)
+        crate::map_opt_worker_threads(4, 4)
             .min(finite_src.len() / 8_192)
             .max(1)
     } else {

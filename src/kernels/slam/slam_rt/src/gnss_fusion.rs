@@ -1738,6 +1738,7 @@ fn solve_sliding_window_map_odom(
     let mut mz = cur_mz;
     let mut dyaw = cur_yaw;
     let delta2 = (cauchy_delta_m.max(0.05)).powi(2);
+    let delta_z2 = (1.5 * cauchy_delta_m).max(0.15).powi(2);
 
     let has_yaw_obs = window.iter().any(|s| s.target_map_yaw.is_some());
     let mut win_span_sq = 0.0_f64;
@@ -1784,8 +1785,9 @@ fn solve_sliding_window_map_odom(
             let ez = (mz + pz) - sample.target_map_pos[2];
 
             let w_cauchy = 1.0 / (1.0 + (ex * ex + ey * ey) / delta2);
+            let w_cauchy_z = 1.0 / (1.0 + (ez * ez) / delta_z2);
             let w_xy = w_cauchy / sample.var_xy.max(1.0e-4);
-            let w_z = w_cauchy / sample.var_z.max(1.0e-3);
+            let w_z = (w_cauchy * w_cauchy_z) / sample.var_z.max(1.0e-3);
 
             h[0][0] += w_xy;
             g[0] += w_xy * ex;

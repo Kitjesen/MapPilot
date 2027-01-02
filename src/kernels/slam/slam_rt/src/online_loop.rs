@@ -314,7 +314,6 @@ struct KeyframeRecord {
     patch_name: String,
     raw_odom: LtMapOptPose,
     body_cloud: PatchCloud,
-    filtered_cloud: Arc<[LtMapOptPoint]>,
 }
 
 fn keyframe_motion_due(
@@ -332,14 +331,6 @@ fn keyframe_motion_due(
     let stationary = dist < STATIONARY_TRANSLATION_M && yaw < STATIONARY_YAW_RAD;
     let time_due = !stationary && cfg.keyframe_max_time_s > 0.0 && dt >= cfg.keyframe_max_time_s;
     dist >= cfg.keyframe_distance_m || yaw >= cfg.keyframe_angle_rad || time_due
-}
-
-fn preview_filter_cloud(
-    cloud: &[LtMapOptPoint],
-    cfg: &OnlineMappingConfig,
-) -> Arc<[LtMapOptPoint]> {
-    let leaf = cfg.online_config.voxel_m.max(0.4);
-    voxel_downsample(cloud, leaf, cfg.preview_max_points).into()
 }
 
 /// Owned snapshot of keyframe archive state so background save workers can
@@ -713,14 +704,12 @@ impl OnlineLoopCore {
         let patch_num = self.next_patch_idx.max(index);
         self.next_patch_idx = patch_num + 1;
         let patch_name = format!("patch_{patch_num:06}.pcd");
-        let filtered_cloud = preview_filter_cloud(&body_cloud, &self.cfg);
         let stored_cloud = self.store_patch_cloud(index, Arc::clone(&body_cloud));
         self.keyframes.push(KeyframeRecord {
             stamp_s: adj_stamp_s,
             patch_name,
             raw_odom: odom_opt,
             body_cloud: stored_cloud,
-            filtered_cloud,
         });
         self.spill_excess_ram_clouds();
 
@@ -746,9 +735,9 @@ impl OnlineLoopCore {
         let voxel_m = self.preview.resolution_m().max(self.cfg.preview_voxel_m);
         let _ = self.preview.reset(voxel_m, self.cfg.preview_max_points);
         let poses = self.backend.poses();
-        for (kf, &pose) in self.keyframes.iter().zip(poses.iter()) {
-            if !kf.filtered_cloud.is_empty() {
-                self.preview.add_transformed_points(&kf.filtered_cloud, pose);
+        for (idx, (kf, &pose)) in self.keyframes.iter().zip(poses.iter()).enumerate() {
+            if let Some(filtered) = self.backend.frame_filtered(idx).filter(|c| !c.is_empty()) {
+                self.preview.add_transformed_points(filtered, pose);
             } else if let Ok(cloud) = kf.body_cloud.load(self.spill.as_deref()) {
                 if !cloud.is_empty() {
                     self.preview.add_transformed_points(&cloud, pose);
@@ -901,14 +890,12 @@ impl OnlineLoopCore {
             if let Some(num) = parse_patch_number(&kf.patch_name) {
                 self.next_patch_idx = self.next_patch_idx.max(num + 1);
             }
-            let filtered_cloud = preview_filter_cloud(&cloud, &self.cfg);
             let stored_cloud = self.store_patch_cloud(restored_idx, cloud.into());
             self.keyframes.push(KeyframeRecord {
                 stamp_s,
                 patch_name: kf.patch_name.clone(),
                 raw_odom,
                 body_cloud: stored_cloud,
-                filtered_cloud,
             });
             self.spill_excess_ram_clouds();
             self.loop_results.push((res, target_frames));
@@ -1603,58 +1590,86 @@ fn write_archive_parts(
         } else {
             Vec::new()
         };
-        std::thread::scope(|s| {
-            let map_h = (!any_spilled)
-                .then(|| s.spawn(|| write_transformed_clouds_pcd(&map_pcd_path, &in_mem_clouds)));
-            let patches_ref = &patches_dir;
-            let err_ref = &first_err;
-            let write_patches = move |slice: &[&KeyframeRecord]| {
-                for kf in slice {
-                    if err_ref.lock().map(|g| g.is_some()).unwrap_or(true) {
-                        return;
-                    }
-                    let res = kf
-                        .body_cloud
-                        .load(spill)
-                        .and_then(|pts| write_pcd_binary(&patches_ref.join(&kf.patch_name), &pts));
-                    if let Err(e) = res {
-                        if let Ok(mut g) = err_ref.lock() {
-                            if g.is_none() {
-                                *g = Some(e);
-                            }
-                        }
-                        return;
-                    }
+        let hw = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .max(1);
+        let cap = 6usize.min(hw).max(1);
+        let budget = std::env::var("LINGTU_MAP_OPT_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .or_else(|| {
+                std::env::var("LINGTU_MAP_THREADS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .filter(|&v| v > 0)
+            })
+            .map(|v| v.clamp(1, cap))
+            .unwrap_or_else(|| 2usize.clamp(1, cap));
+        let patches_ref = &patches_dir;
+        let err_ref = &first_err;
+        let write_patches = move |slice: &[&KeyframeRecord]| {
+            for kf in slice {
+                if err_ref.lock().map(|g| g.is_some()).unwrap_or(true) {
+                    return;
                 }
-            };
-            if saved_records.len() >= 4 {
-                let workers = thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(1)
-                    .clamp(1, 6)
-                    .min(saved_records.len());
-                let chunk_len = saved_records.len().div_ceil(workers);
-                for slice in saved_records.chunks(chunk_len) {
-                    s.spawn(move || write_patches(slice));
-                }
-            } else {
-                write_patches(&saved_records);
-            }
-            if let Some(h) = map_h {
-                if let Err(e) = h
-                    .join()
-                    .unwrap_or_else(|_| Err("map.pcd write panicked".to_owned()))
-                {
-                    if let Ok(mut g) = first_err.lock() {
+                let res = kf
+                    .body_cloud
+                    .load(spill)
+                    .and_then(|pts| write_pcd_binary(&patches_ref.join(&kf.patch_name), &pts));
+                if let Err(e) = res {
+                    if let Ok(mut g) = err_ref.lock() {
                         if g.is_none() {
                             *g = Some(e);
                         }
                     }
+                    return;
                 }
             }
-        });
-        if let Some(err) = first_err.into_inner().ok().flatten() {
-            return Err(err);
+        };
+        if budget <= 1 {
+            write_patches(&saved_records);
+            if let Some(err) = first_err.into_inner().ok().flatten() {
+                return Err(err);
+            }
+            if !any_spilled {
+                write_transformed_clouds_pcd(&map_pcd_path, &in_mem_clouds)?;
+            }
+        } else {
+            std::thread::scope(|s| {
+                let map_h = (!any_spilled)
+                    .then(|| s.spawn(|| write_transformed_clouds_pcd(&map_pcd_path, &in_mem_clouds)));
+                let patch_budget = if map_h.is_some() { budget - 1 } else { budget };
+                if saved_records.len() >= 4 && patch_budget > 1 {
+                    let workers = patch_budget.min(saved_records.len());
+                    let chunk_len = saved_records.len().div_ceil(workers);
+                    let mut chunks = saved_records.chunks(chunk_len);
+                    if let Some(first) = chunks.next() {
+                        for slice in chunks {
+                            s.spawn(move || write_patches(slice));
+                        }
+                        write_patches(first);
+                    }
+                } else {
+                    write_patches(&saved_records);
+                }
+                if let Some(h) = map_h {
+                    if let Err(e) = h
+                        .join()
+                        .unwrap_or_else(|_| Err("map.pcd write panicked".to_owned()))
+                    {
+                        if let Ok(mut g) = first_err.lock() {
+                            if g.is_none() {
+                                *g = Some(e);
+                            }
+                        }
+                    }
+                }
+            });
+            if let Some(err) = first_err.into_inner().ok().flatten() {
+                return Err(err);
+            }
         }
         if any_spilled {
             write_transformed_map_pcd(&map_pcd_path, &patches_dir, &opt_keyframes)?;

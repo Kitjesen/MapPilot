@@ -30,7 +30,7 @@ use crate::georef::{
 use crate::gnss_adaptive::{
     adapt_gnss_priors_by_lio_consistency, GnssAdaptiveConfig, GnssAdaptiveReport,
 };
-use crate::lidar_ba::{run_hba, HbaConfig, LidarBaConfig};
+use crate::lidar_ba::{run_hba, HbaConfig, LidarBaConfig, LidarBaReport};
 use crate::pgo::{
     connected_pose_indices, solve_6dof_gravity_pgo, solve_6dof_gravity_pgo_with_gnss_alignment,
     solve_gravity_pgo, solve_gravity_pgo_with_gnss_alignment, valid_information_upper,
@@ -58,6 +58,7 @@ pub struct OptimizeOptions {
     pub gnss_cauchy_delta: f64,
     pub enable_lidar_ba: bool,
     pub lidar_ba: LidarBaConfig,
+    pub allow_floor_leveling: bool,
 }
 
 impl Default for OptimizeOptions {
@@ -73,6 +74,7 @@ impl Default for OptimizeOptions {
             gnss_cauchy_delta: 2.5,
             enable_lidar_ba: false,
             lidar_ba: LidarBaConfig::default(),
+            allow_floor_leveling: true,
         }
     }
 }
@@ -114,11 +116,7 @@ where
     if count == 0 {
         return Vec::new();
     }
-    let hw = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .clamp(1, 8)
-        .min(count);
+    let hw = crate::map_opt_worker_threads(8, 8).min(count);
     if hw <= 1 {
         return (0..count).map(f).collect();
     }
@@ -215,22 +213,30 @@ fn gnss_supports_6dof_leveling(
 /// Validates poses, constraints, connectivity, and gravity reference, then solves
 /// the fixed-gravity 4-DoF LM pose graph.
 pub fn optimize_graph(keyframes: &[Keyframe], options: &OptimizeOptions) -> GraphSolution {
+    optimize_graph_inner(keyframes, options, None).0
+}
+
+fn optimize_graph_inner(
+    keyframes: &[Keyframe],
+    options: &OptimizeOptions,
+    pre_adapted_gnss: Option<&[GnssKeyframePrior]>,
+) -> (GraphSolution, Vec<GnssKeyframePrior>) {
     let mut result = GraphSolution::default();
     if keyframes.is_empty() || options.max_iterations == 0 {
         result.code = "invalid_graph_input".to_string();
         result.message = "graph requires poses and a positive iteration bound".to_string();
-        return result;
+        return (result, Vec::new());
     }
     if options.geometric_constraints.is_empty() {
         result.code = "no_independent_constraints".to_string();
         result.message = "pose estimates alone do not define graph measurements".to_string();
-        return result;
+        return (result, Vec::new());
     }
     for kf in keyframes {
         if !is_valid_pose(kf.pose) {
             result.code = "invalid_graph_pose".to_string();
             result.message = "graph poses must be finite with unit quaternions".to_string();
-            return result;
+            return (result, Vec::new());
         }
     }
     let mut edge_pairs = Vec::with_capacity(options.geometric_constraints.len());
@@ -238,7 +244,7 @@ pub fn optimize_graph(keyframes: &[Keyframe], options: &OptimizeOptions) -> Grap
         if !is_valid_pose(c.pose_from_to) {
             result.code = "geometric_constraint_invalid".to_string();
             result.message = "constraint transform must be finite with a unit quaternion".to_string();
-            return result;
+            return (result, Vec::new());
         }
         if c.from_index >= keyframes.len()
             || c.to_index >= keyframes.len()
@@ -249,7 +255,7 @@ pub fn optimize_graph(keyframes: &[Keyframe], options: &OptimizeOptions) -> Grap
             result.message =
                 "independent geometric constraint has invalid indices or information matrix"
                     .to_string();
-            return result;
+            return (result, Vec::new());
         }
         edge_pairs.push((c.from_index, c.to_index));
     }
@@ -259,22 +265,22 @@ pub fn optimize_graph(keyframes: &[Keyframe], options: &OptimizeOptions) -> Grap
             result.code = "graph_disconnected".to_string();
             result.message =
                 "measured edges do not connect every pose to the fixed first pose".to_string();
-            return result;
+            return (result, Vec::new());
         }
     }
     if !options.max_gravity_error_rad.is_finite() || options.max_gravity_error_rad <= 0.0 {
         result.code = "invalid_gravity_reference".to_string();
-        return result;
+        return (result, Vec::new());
     }
     if !options.gravity_reference.is_empty() {
         if options.gravity_reference.len() != keyframes.len() {
             result.code = "invalid_gravity_reference".to_string();
-            return result;
+            return (result, Vec::new());
         }
         for (kf, rf) in keyframes.iter().zip(options.gravity_reference.iter()) {
             if !is_valid_pose(rf.pose) || rf.patch_name != kf.patch_name {
                 result.code = "invalid_gravity_reference".to_string();
-                return result;
+                return (result, Vec::new());
             }
         }
     }
@@ -317,7 +323,9 @@ pub fn optimize_graph(keyframes: &[Keyframe], options: &OptimizeOptions) -> Grap
         pcg_tolerance: 1e-10,
     };
 
-    let (adapted_gnss, gnss_adapt_report) = if !options.gnss_priors.is_empty() {
+    let (adapted_gnss, gnss_adapt_report) = if let Some(pre) = pre_adapted_gnss {
+        (pre.to_vec(), None)
+    } else if !options.gnss_priors.is_empty() {
         let (priors, rep) = adapt_gnss_priors_by_lio_consistency(
             &init_poses,
             &options.gnss_priors,
@@ -393,22 +401,22 @@ pub fn optimize_graph(keyframes: &[Keyframe], options: &OptimizeOptions) -> Grap
             result.code = "optimizer_gravity_inconsistent".to_string();
             result.message =
                 "measured rotation conflicts with the original gravity observations".to_string();
-            return result;
+            return (result, adapted_gnss);
         }
         LT_MAP_OPT_PGO_QUALITY_FAILED => {
             result.code = "optimizer_quality_failed".to_string();
             result.message = "fixed-gravity solve did not meet the convergence gate".to_string();
-            return result;
+            return (result, adapted_gnss);
         }
         LT_MAP_OPT_PGO_INVALID_GRAVITY_REF => {
             result.code = "invalid_gravity_reference".to_string();
             result.message = "invalid gravity reference".to_string();
-            return result;
+            return (result, adapted_gnss);
         }
         other => {
             result.code = "optimizer_failed".to_string();
             result.message = format!("fixed-gravity PGO kernel returned status {other}");
-            return result;
+            return (result, adapted_gnss);
         }
     }
 
@@ -423,7 +431,7 @@ pub fn optimize_graph(keyframes: &[Keyframe], options: &OptimizeOptions) -> Grap
     result.ok = true;
     result.code = "optimized".to_string();
     result.message = "optimized XYZ and yaw while preserving observed gravity".to_string();
-    result
+    (result, adapted_gnss)
 }
 
 fn write_json_number<W: Write>(out: &mut W, value: f64) -> std::io::Result<()> {
@@ -439,6 +447,7 @@ fn write_optimization_report(
     options: &OptimizeOptions,
     result: &MapResult,
     report: &LtMapOptPgoReport,
+    hba_report: Option<&LidarBaReport>,
 ) -> Result<(), String> {
     let file =
         File::create(path).map_err(|_| "failed to write optimization report".to_string())?;
@@ -486,6 +495,31 @@ fn write_optimization_report(
         write_json_number(&mut out, report.initial_cost)?;
         out.write_all(b",\n  \"final_cost\": ")?;
         write_json_number(&mut out, report.final_cost)?;
+        if let Some(hba) = hba_report {
+            out.write_all(b",\n  \"hba\": {\n")?;
+            writeln!(out, "    \"performed\": true,")?;
+            writeln!(
+                out,
+                "    \"converged\": {},",
+                if hba.converged { "true" } else { "false" }
+            )?;
+            writeln!(out, "    \"iterations\": {},", hba.iterations)?;
+            writeln!(out, "    \"voxel_count\": {},", hba.voxel_count)?;
+            writeln!(
+                out,
+                "    \"ground_voxel_count\": {},",
+                hba.ground_voxel_count
+            )?;
+            out.write_all(b"    \"initial_plane_cost\": ")?;
+            write_json_number(&mut out, hba.initial_plane_cost)?;
+            out.write_all(b",\n    \"final_plane_cost\": ")?;
+            write_json_number(&mut out, hba.final_plane_cost)?;
+            out.write_all(b",\n    \"mean_plane_rmse_before_m\": ")?;
+            write_json_number(&mut out, hba.mean_plane_rmse_before_m)?;
+            out.write_all(b",\n    \"mean_plane_rmse_after_m\": ")?;
+            write_json_number(&mut out, hba.mean_plane_rmse_after_m)?;
+            out.write_all(b"\n  }")?;
+        }
         out.write_all(b"\n}\n")?;
         out.flush()
     })();
@@ -495,13 +529,20 @@ fn write_optimization_report(
 /// Validates a saved map bundle, optimizes its pose graph, and atomically publishes
 /// a self-contained optimized bundle to `map.output_dir`.
 pub fn optimize_map(map: &MapArtifacts, options: &OptimizeOptions) -> MapResult {
+    optimize_map_inner(map, options).0
+}
+
+fn optimize_map_inner(
+    map: &MapArtifacts,
+    options: &OptimizeOptions,
+) -> (MapResult, Option<FloorLevelSummary>) {
     let mut result = check(map);
     if !result.ok {
-        return result;
+        return (result, None);
     }
 
     let mut staging: Option<PathBuf> = None;
-    let outcome: Result<MapResult, String> = (|| {
+    let outcome: Result<(MapResult, Option<FloorLevelSummary>), String> = (|| {
         let mut keyframes = read_poses(&map.poses_txt)?;
         let patches = sorted_point_cloud_files(&map.patches_dir);
 
@@ -521,7 +562,7 @@ pub fn optimize_map(map: &MapArtifacts, options: &OptimizeOptions) -> MapResult 
             if existing_report.is_file() {
                 result.report_path = existing_report;
             }
-            return Ok(result.clone());
+            return Ok((result.clone(), None));
         }
 
         let manifest = match read_patch_bundle_manifest(&map.patch_bundle_manifest) {
@@ -530,7 +571,7 @@ pub fn optimize_map(map: &MapArtifacts, options: &OptimizeOptions) -> MapResult 
                 result.ok = false;
                 result.code = reason.to_string();
                 result.message = "PGO requires a valid patch_bundle.manifest".to_string();
-                return Ok(result.clone());
+                return Ok((result.clone(), None));
             }
         };
         if !manifest.complete || manifest.dropped_count != 0 {
@@ -538,7 +579,7 @@ pub fn optimize_map(map: &MapArtifacts, options: &OptimizeOptions) -> MapResult 
             result.code = "patch_bundle_incomplete".to_string();
             result.message =
                 "PGO refuses a patch bundle whose in-memory history was truncated".to_string();
-            return Ok(result.clone());
+            return Ok((result.clone(), None));
         }
         if manifest.patch_count != patches.len()
             || manifest.patch_count != keyframes.len()
@@ -550,7 +591,7 @@ pub fn optimize_map(map: &MapArtifacts, options: &OptimizeOptions) -> MapResult 
             result.code = "patch_bundle_manifest_mismatch".to_string();
             result.message =
                 "patch bundle manifest does not match its poses and patches".to_string();
-            return Ok(result.clone());
+            return Ok((result.clone(), None));
         }
 
         let mut pose_patch_names = HashSet::with_capacity(keyframes.len());
@@ -559,7 +600,7 @@ pub fn optimize_map(map: &MapArtifacts, options: &OptimizeOptions) -> MapResult 
                 result.ok = false;
                 result.code = "duplicate_patch_name".to_string();
                 result.message = "poses.txt contains a duplicate patch name".to_string();
-                return Ok(result.clone());
+                return Ok((result.clone(), None));
             }
         }
         let mut disk_patch_names = HashSet::with_capacity(patches.len());
@@ -572,7 +613,7 @@ pub fn optimize_map(map: &MapArtifacts, options: &OptimizeOptions) -> MapResult 
             result.ok = false;
             result.code = "patch_pose_mismatch".to_string();
             result.message = "patch files and poses.txt patch names are not identical".to_string();
-            return Ok(result.clone());
+            return Ok((result.clone(), None));
         }
 
         if path_is_within(&map.output_dir, &map.map_dir)? {
@@ -580,13 +621,13 @@ pub fn optimize_map(map: &MapArtifacts, options: &OptimizeOptions) -> MapResult 
             result.code = "output_inside_input".to_string();
             result.message =
                 "optimization output must be outside the source map directory".to_string();
-            return Ok(result.clone());
+            return Ok((result.clone(), None));
         }
         if map.output_dir.exists() {
             result.ok = false;
             result.code = "output_exists".to_string();
             result.message = "optimization output directory already exists".to_string();
-            return Ok(result.clone());
+            return Ok((result.clone(), None));
         }
 
         let mut measured_options = options.clone();
@@ -614,7 +655,7 @@ pub fn optimize_map(map: &MapArtifacts, options: &OptimizeOptions) -> MapResult 
                 keyframes.clone()
             };
         }
-        let solution = optimize_graph(&keyframes, &measured_options);
+        let (solution, pass1_adapted_gnss) = optimize_graph_inner(&keyframes, &measured_options, None);
         if !solution.ok {
             result.ok = false;
             result.code = solution.code;
@@ -622,7 +663,7 @@ pub fn optimize_map(map: &MapArtifacts, options: &OptimizeOptions) -> MapResult 
             result.pose_count = keyframes.len();
             result.factor_count = options.geometric_constraints.len();
             result.iterations = solution.report.iterations;
-            return Ok(result.clone());
+            return Ok((result.clone(), None));
         }
         keyframes = solution.keyframes;
         let report = solution.report;
@@ -630,15 +671,21 @@ pub fn optimize_map(map: &MapArtifacts, options: &OptimizeOptions) -> MapResult 
 
         // Level tilted multi-floor indoor trajectories in memory before HBA and the single
         // map.pcd write so floor slabs are already horizontal when BA tightens planes.
-        let mut floor_leveled_in_mem = false;
-        if measured_options.gnss_priors.is_empty() && keyframes.len() >= 24 {
-            if let Some((leveled_kfs, _)) = level_keyframes_in_memory_if_tilted(&keyframes, 1.2) {
+        let mut floor_leveling: Option<FloorLevelSummary> = None;
+        if measured_options.allow_floor_leveling
+            && measured_options.gnss_priors.is_empty()
+            && measured_options.georef.is_none()
+            && solved_georef.is_none()
+            && keyframes.len() >= 24
+        {
+            if let Some((leveled_kfs, summary)) = level_keyframes_in_memory_if_tilted(&keyframes, 1.2) {
                 keyframes = leveled_kfs;
-                floor_leveled_in_mem = true;
+                floor_leveling = Some(summary);
             }
         }
 
         let mut preloaded_clouds: Option<Vec<Vec<LtMapOptPoint>>> = None;
+        let mut hba_report: Option<LidarBaReport> = None;
         if measured_options.enable_lidar_ba && keyframes.len() >= 2 {
             let loaded: Vec<Result<Vec<LtMapOptPoint>, String>> =
                 parallel_map(keyframes.len(), |i| {
@@ -660,18 +707,31 @@ pub fn optimize_map(map: &MapArtifacts, options: &OptimizeOptions) -> MapResult 
                     ba: measured_options.lidar_ba.clone(),
                     ..HbaConfig::default()
                 };
-                if floor_leveled_in_mem && hba_cfg.ba.gravity_prior_sigma_rad > 0.0 {
+                if floor_leveling.is_some() && hba_cfg.ba.gravity_prior_sigma_rad > 0.0 {
                     // Hold leveled floor slabs horizontal while allowing fine local roll/pitch polish.
                     hba_cfg.ba.gravity_prior_sigma_rad =
                         hba_cfg.ba.gravity_prior_sigma_rad.min(0.008);
                 }
                 if let Ok((ba_kfs, ba_rep)) = run_hba(&keyframes, &clouds_local, &hba_cfg) {
-                    if ba_rep.converged && ba_rep.final_plane_cost <= ba_rep.initial_plane_cost {
+                    if ba_rep.converged
+                        && ba_rep.initial_plane_cost.is_finite()
+                        && ba_rep.final_plane_cost.is_finite()
+                        && ba_rep.final_plane_cost <= ba_rep.initial_plane_cost
+                    {
                         keyframes = ba_kfs;
-                        // Re-anchor BA-refined geometry back onto GNSS ENU so BALM2's improved
-                        // internal planarity does not carry a keyframe-0 datum shift.
-                        if !measured_options.gnss_priors.is_empty() {
-                            let mut seq_edges = Vec::with_capacity(keyframes.len().saturating_sub(1));
+                        hba_report = Some(ba_rep);
+                        // Re-anchor BA-refined geometry back onto GNSS ENU while preserving all
+                        // verified non-sequential loop edges and Pass-1 adapted GNSS covariances.
+                        if !pass1_adapted_gnss.is_empty() {
+                            let loop_edges: Vec<LtMapOptEdge> = measured_options
+                                .geometric_constraints
+                                .iter()
+                                .copied()
+                                .filter(|e| e.from_index.abs_diff(e.to_index) > 1)
+                                .collect();
+                            let mut reanchor_edges = Vec::with_capacity(
+                                keyframes.len().saturating_sub(1) + loop_edges.len(),
+                            );
                             let mut info = [0.0_f64; 21];
                             info[0] = 200_000.0;
                             info[6] = 200_000.0;
@@ -680,7 +740,7 @@ pub fn optimize_map(map: &MapArtifacts, options: &OptimizeOptions) -> MapResult 
                             info[18] = 2_500.0;
                             info[20] = 2_500.0;
                             for i in 0..keyframes.len().saturating_sub(1) {
-                                seq_edges.push(LtMapOptEdge {
+                                reanchor_edges.push(LtMapOptEdge {
                                     from_index: i,
                                     to_index: i + 1,
                                     pose_from_to: between_poses(keyframes[i].pose, keyframes[i + 1].pose),
@@ -688,12 +748,19 @@ pub fn optimize_map(map: &MapArtifacts, options: &OptimizeOptions) -> MapResult 
                                     ..Default::default()
                                 });
                             }
+                            reanchor_edges.extend(loop_edges);
                             let mut reanchor_opts = measured_options.clone();
-                            reanchor_opts.geometric_constraints = seq_edges;
+                            reanchor_opts.geometric_constraints = reanchor_edges;
                             reanchor_opts.gravity_reference = keyframes.clone();
                             reanchor_opts.georef = solved_georef.clone();
+                            reanchor_opts.max_gravity_error_rad =
+                                measured_options.max_gravity_error_rad.max(0.08);
                             reanchor_opts.enable_lidar_ba = false;
-                            let reanchored = optimize_graph(&keyframes, &reanchor_opts);
+                            let (reanchored, _) = optimize_graph_inner(
+                                &keyframes,
+                                &reanchor_opts,
+                                Some(&pass1_adapted_gnss),
+                            );
                             if reanchored.ok {
                                 keyframes = reanchored.keyframes;
                                 solved_georef = reanchored.georef;
@@ -711,7 +778,7 @@ pub fn optimize_map(map: &MapArtifacts, options: &OptimizeOptions) -> MapResult 
                 result.ok = false;
                 result.code = "patch_missing".to_string();
                 result.message = format!("patch file missing: {}", patch_path.display());
-                return Ok(result.clone());
+                return Ok((result.clone(), None));
             }
         }
 
@@ -720,7 +787,7 @@ pub fn optimize_map(map: &MapArtifacts, options: &OptimizeOptions) -> MapResult 
             result.ok = false;
             result.code = "output_staging_exists".to_string();
             result.message = "optimization staging directory already exists".to_string();
-            return Ok(result.clone());
+            return Ok((result.clone(), None));
         }
         staging = Some(staging_dir.clone());
         fs::create_dir_all(staging_dir.join("patches"))
@@ -746,7 +813,9 @@ pub fn optimize_map(map: &MapArtifacts, options: &OptimizeOptions) -> MapResult 
             let fname = patch
                 .file_name()
                 .ok_or_else(|| "invalid patch filename".to_string())?;
-            fs::copy(patch, staging_dir.join("patches").join(fname))
+            let dst = staging_dir.join("patches").join(fname);
+            fs::hard_link(patch, &dst)
+                .or_else(|_| fs::copy(patch, &dst).map(|_| ()))
                 .map_err(|e| format!("failed to copy patch: {e}"))?;
         }
         fs::copy(
@@ -781,11 +850,12 @@ pub fn optimize_map(map: &MapArtifacts, options: &OptimizeOptions) -> MapResult 
             options,
             &result,
             &report,
+            hba_report.as_ref(),
         )?;
         fs::rename(&staging_dir, &map.output_dir)
             .map_err(|e| format!("failed to publish optimized bundle: {e}"))?;
         staging = None;
-        Ok(result.clone())
+        Ok((result.clone(), floor_leveling))
     })();
 
     match outcome {
@@ -797,21 +867,40 @@ pub fn optimize_map(map: &MapArtifacts, options: &OptimizeOptions) -> MapResult 
             result.ok = false;
             result.code = "optimizer_io_failed".to_string();
             result.message = msg;
-            result
+            (result, None)
         }
     }
 }
 
 /// Runs save-time PGO + in-memory floor leveling + 2-level HBA with a 200-iteration PGO budget.
 pub fn pgo(map: &MapArtifacts, constraints: Vec<LtMapOptEdge>) -> MapResult {
+    pgo_with_floor_leveling(map, constraints, true)
+}
+
+/// Runs save-time PGO + optional in-memory floor leveling + 2-level HBA with a 200-iteration budget.
+pub fn pgo_with_floor_leveling(
+    map: &MapArtifacts,
+    constraints: Vec<LtMapOptEdge>,
+    allow_floor_leveling: bool,
+) -> MapResult {
+    pgo_with_floor_leveling_report(map, constraints, allow_floor_leveling).0
+}
+
+/// Same as `pgo_with_floor_leveling`, also returning any Step-1 in-memory floor-leveling summary.
+pub fn pgo_with_floor_leveling_report(
+    map: &MapArtifacts,
+    constraints: Vec<LtMapOptEdge>,
+    allow_floor_leveling: bool,
+) -> (MapResult, Option<FloorLevelSummary>) {
     let options = OptimizeOptions {
         strategy: "pgo".to_string(),
         max_iterations: 200,
         geometric_constraints: constraints,
         enable_lidar_ba: true,
+        allow_floor_leveling,
         ..OptimizeOptions::default()
     };
-    optimize_map(map, &options)
+    optimize_map_inner(map, &options)
 }
 
 // ============================================================================
@@ -1002,13 +1091,24 @@ pub fn assemble_pose_graph_constraints(
             let prep_begin = if chunk_begin == 0 { 0 } else { chunk_begin + 1 };
             let prep_end = chunk_end + 1;
 
-            let loaded = parallel_map(prep_end - prep_begin, |offset| {
+            let prep_count = prep_end - prep_begin;
+            let outer_workers = crate::map_opt_worker_threads(8, 8).min(prep_count);
+            let nested_threads = if outer_workers > 1 {
+                1
+            } else {
+                crate::map_opt_worker_threads(6, 6)
+            };
+            let loaded = parallel_map(prep_count, |offset| {
                 let idx = prep_begin + offset;
                 match read_point_cloud(&referenced_patches[idx]) {
                     Ok(raw) => {
                         let voxelized = voxel_downsample(&raw, options.voxel_size_m, usize::MAX);
-                        let prep =
-                            PreparedCloud::from_body_patch_with_budget(&voxelized, poses[idx], options);
+                        let prep = PreparedCloud::from_body_patch_with_budget_threads(
+                            &voxelized,
+                            poses[idx],
+                            options,
+                            nested_threads,
+                        );
                         Ok((voxelized, prep))
                     }
                     Err(err) => Err(err),
@@ -1589,11 +1689,14 @@ fn build_same_floor_revisit_edges(poses: &[LtMapOptPose]) -> Vec<LtMapOptEdge> {
     let n = poses.len();
     for i in (0..n).step_by(4) {
         let mut best_j = None;
-        let mut best_d = 1.5_f64;
+        let mut best_xy = 1.2_f64;
         for j in (i + 25)..n {
-            let d = pose_translation_distance(poses[i], poses[j]);
-            if d < best_d {
-                best_d = d;
+            if !((poses[i].z - poses[j].z).abs() < 0.35) {
+                continue;
+            }
+            let xy_dist = (poses[i].x - poses[j].x).hypot(poses[i].y - poses[j].y);
+            if xy_dist < best_xy {
+                best_xy = xy_dist;
                 best_j = Some(j);
             }
         }
@@ -1603,9 +1706,9 @@ fn build_same_floor_revisit_edges(poses: &[LtMapOptPose]) -> Vec<LtMapOptEdge> {
                 to_index: j,
                 pose_from_to: between_poses(poses[i], poses[j]),
                 information_upper: info,
-                robust_kernel: LT_MAP_OPT_KERNEL_L2,
+                robust_kernel: LT_MAP_OPT_KERNEL_HUBER,
                 _pad: 0,
-                robust_delta: 0.0,
+                robust_delta: 2.0,
             });
         }
     }
@@ -1660,6 +1763,15 @@ fn level_keyframes_in_memory_if_tilted(
     ))
 }
 
+/// Levels tilted indoor keyframes in memory via 6-DoF floor-normal PGO when a 2D floor
+/// segment exceeds `min_tilt_deg` (up to 8 deg). Returns `None` if already level or <24 frames.
+pub fn level_keyframes_if_tilted(
+    keyframes: &[Keyframe],
+    min_tilt_deg: f64,
+) -> Option<(Vec<Keyframe>, FloorLevelSummary)> {
+    level_keyframes_in_memory_if_tilted(keyframes, min_tilt_deg)
+}
+
 /// Automatically levels a disposable map work directory in place when a 2D floor segment
 /// exceeds `min_tilt_deg` (and stays below 8 deg) and every keyframe patch is present,
 /// following with 2-level HBA so leveled walls and floors tighten before the single map write.
@@ -1668,6 +1780,10 @@ pub fn level_map_bundle_in_place_if_tilted(
     map_dir: &Path,
     min_tilt_deg: f64,
 ) -> Result<Option<FloorLevelSummary>, String> {
+    // Never flatten real outdoor RTK/georeferenced slopes.
+    if map_dir.join(GNSS_PRIORS_FILENAME).is_file() || map_dir.join(GEOREF_FILENAME).is_file() {
+        return Ok(None);
+    }
     let poses_path = map_dir.join("poses.txt");
     let patches_dir = map_dir.join("patches");
     if !poses_path.is_file() || !patches_dir.is_dir() {
@@ -2014,6 +2130,97 @@ mod tests {
         assert!(!dir.join("poses.txt.level_tmp").exists(), "orphan poses tmp left behind");
         assert!(!dir.join("map.pcd.level_tmp").exists(), "orphan map.pcd tmp left behind");
         assert_eq!(fs::read_to_string(dir.join("poses.txt")).unwrap(), tilted_txt);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Step-1 PGO must return its in-memory FloorLevelSummary so SaveMap metadata records
+    // `floor_leveling.performed == true` without needing a redundant Step-1b pass.
+    #[test]
+    fn step1_pgo_reports_leveling() {
+        use crate::se3::{compose_pose, pose_with_rpy};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "lingtu-pipe-step1-level-{}-{nonce}",
+            std::process::id()
+        ));
+        let map_dir = dir.join("map");
+        let out_dir = dir.join("out");
+        let patches = map_dir.join("patches");
+        fs::create_dir_all(&patches).unwrap();
+
+        let mut poses = Vec::new();
+        let mut cur = LtMapOptPose::identity();
+        let dirs = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)];
+        for &(dx, dy) in &dirs {
+            for _ in 0..8 {
+                cur = compose_pose(cur, LtMapOptPose { x: dx, y: dy, z: 0.0, ..Default::default() });
+                poses.push(cur);
+            }
+        }
+        for _ in 0..8 {
+            let rel = pose_with_rpy(
+                LtMapOptPose { x: 0.5, y: 0.0, z: -0.4, ..Default::default() },
+                0.0,
+                (3.0_f64 / 8.0).to_radians(),
+                0.0,
+            );
+            cur = compose_pose(cur, rel);
+            poses.push(cur);
+        }
+        for &(dx, dy) in &dirs {
+            for _ in 0..8 {
+                cur = compose_pose(cur, LtMapOptPose { x: dx, y: dy, z: 0.0, ..Default::default() });
+                poses.push(cur);
+            }
+        }
+
+        let mut poses_txt = String::new();
+        for (i, p) in poses.iter().enumerate() {
+            let name = format!("p_{i:04}.pcd");
+            write_pcd_binary(&patches.join(&name), &flat_outdoor_patch()).unwrap();
+            poses_txt.push_str(&format!(
+                "{name} {:.6} {:.6} {:.6} {:.6} {:.6} {:.6} {:.6}\n",
+                p.x, p.y, p.z, p.qw, p.qx, p.qy, p.qz
+            ));
+        }
+        fs::write(map_dir.join("poses.txt"), &poses_txt).unwrap();
+        write_pcd_binary(&map_dir.join("map.pcd"), &flat_outdoor_patch()).unwrap();
+        fs::write(
+            map_dir.join("patch_bundle.manifest"),
+            format!(
+                "LINGTU_PATCH_BUNDLE_V1\ncomplete 1\ndropped_count 0\nfirst_sequence 0\n\
+                 last_sequence {}\npatch_count {}\n",
+                poses.len() - 1,
+                poses.len()
+            ),
+        )
+        .unwrap();
+
+        let mut info = [0.0_f64; 21];
+        for idx in [0usize, 6, 11, 15, 18, 20] {
+            info[idx] = 100.0;
+        }
+        let edges: Vec<LtMapOptEdge> = (0..(poses.len() - 1))
+            .map(|i| LtMapOptEdge {
+                from_index: i,
+                to_index: i + 1,
+                pose_from_to: between_poses(poses[i], poses[i + 1]),
+                information_upper: info,
+                ..Default::default()
+            })
+            .collect();
+
+        let artifacts = files(&map_dir, Some(&out_dir));
+        let (res, summary) = pgo_with_floor_leveling_report(&artifacts, edges, true);
+        assert!(res.ok && res.changed, "PGO failed: {} {}", res.code, res.message);
+        let sum = summary.expect("expected Step-1 FloorLevelSummary");
+        assert!(sum.before_max_tilt_deg > 2.5, "before={}", sum.before_max_tilt_deg);
+        assert!(sum.after_max_tilt_deg < 0.5, "after={}", sum.after_max_tilt_deg);
 
         let _ = fs::remove_dir_all(&dir);
     }
