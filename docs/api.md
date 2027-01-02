@@ -627,6 +627,15 @@ _SemanticPlannerModule mixin: ownership._
 | `decompose_task` | `_OwnershipMixin` | `instruction: str` | `str` | Parse an instruction into a symbolic task plan without grounding or motion. status=parsed returns task_plan.v1; status=needs_llm returns a prompt, not a completed model request. A parsed plan still needs scene grounding with resolve_task_step and explicit execution. |
 | `resolve_task_step` | `_OwnershipMixin` | `task_plan: str` | `str` | Ground the active symbolic task step against the current scene and map identity. Pass JSON from decompose_task or a validated task_plan.v1. This returns a candidate only; it neither checks an executable route nor publishes motion. Waiting, invalid or needs_llm results are not successful execution. |
 
+## src/decision/pilot/module.py
+_PilotModule — managed Host Module wrapping LingTu NavPilot (RUA)._
+
+| Tool | Module | Parameters | Returns | Description |
+| --- | --- | --- | --- | --- |
+| `start_pilot` | `PilotModule` | `instruction: str` | `str` | Start an open-world visual navigation run with NavPilot. |
+| `stop_pilot` | `PilotModule` | `reason: str` | `str` | Stop the active NavPilot navigation run. |
+| `get_pilot_status` | `PilotModule` | — | `str` | Return current NavPilot run and sensor status. |
+
 ## src/gateway/mcp_server.py
 _LingTu MCP Server -Model Context Protocol for AI agent control._
 
@@ -794,6 +803,9 @@ Each source file has one complete table; the rows are the route contract.
 | `POST /api/v1/agent/conversations/{conversation_id}/turns/{turn_id}/cancel` | — | `—` | `cancel_conversation_turn` |
 | `GET /api/v1/agent/memory` | — | `—` | `review_memory` |
 | `GET /api/v1/agent/options` | — | `—` | `get_conversation_options` |
+| `POST /api/v1/agent/pilot/start` | Start LingTu NavPilot open-world navigation run | `—` | `post_pilot_start` |
+| `GET /api/v1/agent/pilot/status` | Inspect active LingTu NavPilot navigation state | `—` | `get_pilot_status` |
+| `POST /api/v1/agent/pilot/stop` | Stop active LingTu NavPilot navigation run | `—` | `post_pilot_stop` |
 | `GET /api/v1/agent/providers` | — | `—` | `get_agent_providers` |
 | `GET /api/v1/agent/runs/{run_id}` | Read the current Agent run by identity | `—` | `get_agent_run` |
 | `POST /api/v1/agent/runs/{run_id}/cancel` | Cancel only the referenced Agent run | `ControlCommandResponse` | `cancel_agent_run` |
@@ -808,9 +820,9 @@ Each source file has one complete table; the rows are the route contract.
 | `POST /api/v1/instruction` | Natural language navigation instruction | `ControlCommandResponse` | `post_instruction` |
 | `POST /api/v1/lease` | Acquire/release/renew control lease | `LeaseResponse` | `post_lease` |
 | `POST /api/v1/mode` | Switch operating mode | `ControlCommandResponse` | `post_mode` |
-| `POST /api/v1/openxnav/start` | Start OpenXNav open-world navigation run | `—` | `post_openxnav_start` |
-| `GET /api/v1/openxnav/status` | Inspect active OpenXNav navigation state | `—` | `get_openxnav_status` |
-| `POST /api/v1/openxnav/stop` | Stop active OpenXNav navigation run | `—` | `post_openxnav_stop` |
+| `POST /api/v1/openxnav/start` | Start OpenXNav open-world navigation run (legacy alias) | `—` | `post_openxnav_start` |
+| `GET /api/v1/openxnav/status` | Inspect active OpenXNav navigation state (legacy alias) | `—` | `get_openxnav_status` |
+| `POST /api/v1/openxnav/stop` | Stop active OpenXNav navigation run (legacy alias) | `—` | `post_openxnav_stop` |
 | `POST /api/v1/stop` | Emergency stop | `ControlCommandResponse` | `post_stop` |
 
 ### src/gateway/routes/health.py
