@@ -201,17 +201,73 @@ fn filter_voxel_runs(
     (occupied, occupied_z, occupied_min_z, occupied_max_z)
 }
 
-fn voxelize_points(points: &[LtMapPointXyz], resolution: f64) -> PcdVoxelMap {
-    if points.is_empty() {
-        return PcdVoxelMap {
-            occupied: Vec::new(),
-            occupied_z: Vec::new(),
-            occupied_min_z: Vec::new(),
-            occupied_max_z: Vec::new(),
-            bounds: MetricBounds::default(),
-            point_count: 0,
-        };
+const PARALLEL_VOXEL_MIN_POINTS: usize = 32_768;
+const VOXEL_L1_SLOTS: usize = 16_384;
+const VOXEL_L1_MASK: usize = VOXEL_L1_SLOTS - 1;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VoxelEntry {
+    cell: SurfaceCell,
+    count: u32,
+    min_z: f32,
+    max_z: f32,
+    sum_z: f64,
+}
+
+impl VoxelEntry {
+    const EMPTY: Self = Self {
+        cell: SurfaceCell { x: 0, y: 0, z: 0 },
+        count: 0,
+        min_z: 0.0,
+        max_z: 0.0,
+        sum_z: 0.0,
+    };
+
+    #[inline(always)]
+    fn single(cell: SurfaceCell, z: f32) -> Self {
+        Self {
+            cell,
+            count: 1,
+            min_z: z,
+            max_z: z,
+            sum_z: f64::from(z),
+        }
     }
+
+    #[inline(always)]
+    fn add_point(&mut self, z: f32) {
+        self.count = self.count.saturating_add(1);
+        self.min_z = self.min_z.min(z);
+        self.max_z = self.max_z.max(z);
+        self.sum_z += f64::from(z);
+    }
+
+    #[inline(always)]
+    fn stats(self) -> VoxelStats {
+        VoxelStats {
+            count: self.count,
+            min_z: self.min_z,
+            max_z: self.max_z,
+            sum_z: self.sum_z,
+        }
+    }
+}
+
+#[inline(always)]
+fn voxel_l1_slot(c: SurfaceCell) -> usize {
+    let h = (c.x as u32 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (c.y as u32 as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        ^ (c.z as u32 as u64).wrapping_mul(0x94d0_49bb_1331_11eb);
+    ((h ^ (h >> 32)) as usize) & VOXEL_L1_MASK
+}
+
+#[inline(always)]
+fn shard_of_cx(cx: i32, splitters: &[i32]) -> usize {
+    splitters.partition_point(|&s| cx >= s)
+}
+
+fn voxelize_points_serial(points: &[LtMapPointXyz], resolution: f64) -> PcdVoxelMap {
     let mut counts: FastHashMap<SurfaceCell, VoxelStats> =
         fast_map_with_capacity((points.len() / 8).clamp(64, 4_000_000));
     let (mut min, mut max, mut point_count) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3], 0usize);
@@ -253,6 +309,196 @@ fn voxelize_points(points: &[LtMapPointXyz], resolution: f64) -> PcdVoxelMap {
     runs.sort_unstable_by_key(|&(cell, _)| cell);
     let (occupied, occupied_z, occupied_min_z, occupied_max_z) =
         filter_voxel_runs(&runs, resolution);
+    PcdVoxelMap {
+        occupied,
+        occupied_z,
+        occupied_min_z,
+        occupied_max_z,
+        bounds: metric_bounds(point_count, min, max),
+        point_count,
+    }
+}
+
+fn voxelize_points(points: &[LtMapPointXyz], resolution: f64) -> PcdVoxelMap {
+    if points.is_empty() {
+        return PcdVoxelMap {
+            occupied: Vec::new(),
+            occupied_z: Vec::new(),
+            occupied_min_z: Vec::new(),
+            occupied_max_z: Vec::new(),
+            bounds: MetricBounds::default(),
+            point_count: 0,
+        };
+    }
+    // Physical-core count avoids SMT L2 thrashing of the 256 KB per-worker combiner.
+    let workers = if points.len() >= PARALLEL_VOXEL_MIN_POINTS {
+        crate::fast_grid::compute_workers().min(8)
+    } else {
+        1
+    };
+    if workers <= 1 {
+        return voxelize_points_serial(points, resolution);
+    }
+
+    // Build balanced cx quantile splitters so every (cx, cy) column stays within one shard
+    // and shards are strictly ordered by cx (eliminating any global sort or merge).
+    let target_shards = (workers * 3).clamp(16, 24);
+    let mut sample_cx = Vec::with_capacity(512);
+    let sample_step = (points.len() / 512).max(1);
+    let mut si = 0usize;
+    while si < points.len() {
+        let p = points[si];
+        let (x, y, z) = (f64::from(p.x), f64::from(p.y), f64::from(p.z));
+        if coord_in_range(x, y, z) {
+            sample_cx.push((x / resolution).floor() as i32);
+        }
+        si += sample_step;
+    }
+    sample_cx.sort_unstable();
+    let mut splitters = Vec::with_capacity(target_shards);
+    if sample_cx.len() >= 2 {
+        for k in 1..target_shards {
+            let v = sample_cx[(k * sample_cx.len()) / target_shards];
+            if splitters.last() != Some(&v) {
+                splitters.push(v);
+            }
+        }
+    }
+    let num_shards = splitters.len() + 1;
+    let splitters_ref = splitters.as_slice();
+
+    // Phase 1: parallel chunk scan with a 32-byte x 16384 (512 KB) L2-resident combiner per worker.
+    let chunk_len = points.len().div_ceil(workers);
+    let pre_cap = (chunk_len / (num_shards * 4)).clamp(128, 16_384);
+    let phase1: Vec<(Vec<Vec<VoxelEntry>>, [f64; 3], [f64; 3], usize)> =
+        crate::fast_grid::parallel_map_workers(workers, |tid, _| {
+            let start = tid * chunk_len;
+            let end = (start + chunk_len).min(points.len());
+            let slice = if start < end { &points[start..end] } else { &[] };
+            let mut cache = vec![VoxelEntry::EMPTY; VOXEL_L1_SLOTS];
+            let mut shards: Vec<Vec<VoxelEntry>> = (0..num_shards)
+                .map(|_| Vec::with_capacity(pre_cap))
+                .collect();
+            let (mut min, mut max, mut count) =
+                ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3], 0usize);
+            for p in slice {
+                let coords = [f64::from(p.x), f64::from(p.y), f64::from(p.z)];
+                if !coord_in_range(coords[0], coords[1], coords[2]) {
+                    continue;
+                }
+                count += 1;
+                min[0] = min[0].min(coords[0]);
+                max[0] = max[0].max(coords[0]);
+                min[1] = min[1].min(coords[1]);
+                max[1] = max[1].max(coords[1]);
+                min[2] = min[2].min(coords[2]);
+                max[2] = max[2].max(coords[2]);
+                let cell = SurfaceCell::new(
+                    (coords[0] / resolution).floor() as i32,
+                    (coords[1] / resolution).floor() as i32,
+                    (coords[2] / resolution - 0.5).floor() as i32,
+                );
+                let slot = voxel_l1_slot(cell);
+                let entry = &mut cache[slot];
+                if entry.count == 0 {
+                    *entry = VoxelEntry::single(cell, p.z);
+                } else if entry.cell == cell {
+                    entry.add_point(p.z);
+                } else {
+                    let s = shard_of_cx(entry.cell.x, splitters_ref);
+                    shards[s].push(*entry);
+                    *entry = VoxelEntry::single(cell, p.z);
+                }
+            }
+            for entry in cache {
+                if entry.count != 0 {
+                    let s = shard_of_cx(entry.cell.x, splitters_ref);
+                    shards[s].push(entry);
+                }
+            }
+            (shards, min, max, count)
+        });
+
+    let (mut min, mut max, mut point_count) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3], 0usize);
+    for (_, tmin, tmax, tc) in &phase1 {
+        point_count += *tc;
+        for k in 0..3 {
+            min[k] = min[k].min(tmin[k]);
+            max[k] = max[k].max(tmax[k]);
+        }
+    }
+
+    // Phase 2: parallel per-shard L2-hot reduction, sort, and column noise filtering.
+    // Move shard buckets into per-shard Mutex slots so workers consume and drop Phase 1 buffers
+    // in parallel instead of sequentially freeing 40+ MB on the main thread.
+    let mut shard_inputs: Vec<Vec<Vec<VoxelEntry>>> =
+        (0..num_shards).map(|_| Vec::with_capacity(workers)).collect();
+    for (mut sh, _, _, _) in phase1 {
+        for (s, bucket) in sh.drain(..).enumerate() {
+            if !bucket.is_empty() {
+                shard_inputs[s].push(bucket);
+            }
+        }
+    }
+    let shard_slots: Vec<std::sync::Mutex<Option<Vec<Vec<VoxelEntry>>>>> = shard_inputs
+        .into_iter()
+        .map(|v| std::sync::Mutex::new(Some(v)))
+        .collect();
+    let next_shard = std::sync::atomic::AtomicUsize::new(0);
+    let slots_ref = shard_slots.as_slice();
+    let next_ref = &next_shard;
+    let shard_workers = workers.min(num_shards);
+    let per_worker_out: Vec<Vec<(usize, Vec<SurfaceCell>, Vec<f32>, Vec<f32>, Vec<f32>)>> =
+        crate::fast_grid::parallel_map_workers(shard_workers, |_, _| {
+            let mut out = Vec::new();
+            loop {
+                let s = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if s >= num_shards {
+                    break;
+                }
+                let buckets = slots_ref[s]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .unwrap_or_default();
+                let est: usize = buckets.iter().map(Vec::len).sum();
+                if est == 0 {
+                    continue;
+                }
+                let mut counts: FastHashMap<SurfaceCell, VoxelStats> =
+                    fast_map_with_capacity((est / 2).max(64));
+                for bucket in buckets {
+                    for e in bucket {
+                        let st = e.stats();
+                        counts
+                            .entry(e.cell)
+                            .and_modify(|cur| cur.merge(st))
+                            .or_insert(st);
+                    }
+                }
+                let mut runs: Vec<(SurfaceCell, VoxelStats)> = counts.into_iter().collect();
+                runs.sort_unstable_by_key(|&(cell, _)| cell);
+                let (occ, occ_z, occ_min_z, occ_max_z) = filter_voxel_runs(&runs, resolution);
+                out.push((s, occ, occ_z, occ_min_z, occ_max_z));
+            }
+            out
+        });
+
+    let mut ordered: Vec<(usize, Vec<SurfaceCell>, Vec<f32>, Vec<f32>, Vec<f32>)> =
+        per_worker_out.into_iter().flatten().collect();
+    ordered.sort_unstable_by_key(|e| e.0);
+    let total_occ: usize = ordered.iter().map(|e| e.1.len()).sum();
+    let mut occupied = Vec::with_capacity(total_occ);
+    let mut occupied_z = Vec::with_capacity(total_occ);
+    let mut occupied_min_z = Vec::with_capacity(total_occ);
+    let mut occupied_max_z = Vec::with_capacity(total_occ);
+    for (_, occ, oz, omin, omax) in ordered {
+        occupied.extend_from_slice(&occ);
+        occupied_z.extend_from_slice(&oz);
+        occupied_min_z.extend_from_slice(&omin);
+        occupied_max_z.extend_from_slice(&omax);
+    }
+
     PcdVoxelMap {
         occupied,
         occupied_z,

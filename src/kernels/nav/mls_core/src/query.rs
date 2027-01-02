@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 use crate::adjacency::{self, AdjacencySpec, CsrAdjacency, MetricStep};
 use crate::fast_grid::{
     fast_map_with_capacity, fast_set_with_capacity, parallel_collect, ColumnGrid, FastHashMap,
-    FastHashSet, OrderedF32,
+    FastHashSet, OrderedF32, RadixHeap,
 };
 use crate::{edges, nodes, GraphConfig, PlannerState, SurfaceCell, SurfaceGraph};
 
@@ -226,13 +226,13 @@ impl LandmarkTable {
         offsets: &[u32],
         edges: &[(u32, u32)],
         dist: &mut [u32],
-        heap: &mut BinaryHeap<Reverse<(u32, u32)>>,
+        heap: &mut RadixHeap,
     ) {
         dist.fill(u32::MAX);
         heap.clear();
         dist[src] = 0;
-        heap.push(Reverse((0, src as u32)));
-        while let Some(Reverse((d, u_u32))) = heap.pop() {
+        heap.push(0, src as u32);
+        while let Some((d, u_u32)) = heap.pop() {
             let u = u_u32 as usize;
             if d > dist[u] {
                 continue;
@@ -244,7 +244,7 @@ impl LandmarkTable {
                 let nd = d.saturating_add(wq);
                 if nd < dist[v] {
                     dist[v] = nd;
-                    heap.push(Reverse((nd, v_u32)));
+                    heap.push(nd, v_u32);
                 }
             }
         }
@@ -296,7 +296,7 @@ impl LandmarkTable {
         };
         if workers <= 1 {
             let mut dist = vec![u32::MAX; m];
-            let mut heap = BinaryHeap::new();
+            let mut heap = RadixHeap::new();
             for (k, &src) in seeds[..count].iter().enumerate() {
                 Self::run_dijkstra(src, offsets, edges, &mut dist, &mut heap);
                 Self::store_wave_col(col_offset + k, &dist, dists, &mut min_d);
@@ -311,7 +311,7 @@ impl LandmarkTable {
                 return Vec::new();
             }
             let seed_chunk = &seeds[base_k..(base_k + chunk).min(count)];
-            let mut heap = BinaryHeap::new();
+            let mut heap = RadixHeap::new();
             let mut out = Vec::with_capacity(seed_chunk.len());
             for (off, &src) in seed_chunk.iter().enumerate() {
                 let mut dist = vec![u32::MAX; m];
@@ -513,6 +513,7 @@ pub(crate) struct Surface {
     columns: Arc<ColumnGrid<(i32, u32)>>,
     adj_spec: AdjacencySpec,
     adjacency: OnceLock<CsrAdjacency>,
+    allowed_adjacency: Option<CsrAdjacency>,
     landmarks: Option<LandmarkTable>,
     wall: Vec<f32>,
     stair_exempt: OnceLock<Vec<u8>>,
@@ -541,6 +542,7 @@ impl Surface {
             cells,
             columns,
             adjacency: built_adjacency,
+            allowed_adjacency,
             wall,
             stair_exempt: built_stair_exempt,
             surface_z,
@@ -608,6 +610,7 @@ impl Surface {
             columns,
             adj_spec,
             adjacency,
+            allowed_adjacency,
             landmarks,
             wall,
             stair_exempt,
@@ -689,6 +692,15 @@ impl Surface {
         self.columns
             .find_index(cell)
             .map_or_else(|| (cell.z as f64 + 1.0) * res, |idx| self.cell_z_m(idx, res))
+    }
+
+    #[inline]
+    pub(crate) fn stair_exempt_slice_pub(&self) -> &[u8] {
+        if self.wall_clearance() > 0.0 {
+            self.stair_exempt_slice()
+        } else {
+            &[]
+        }
     }
 
     #[inline]
@@ -1193,7 +1205,10 @@ fn surface_search_with_scratch(
     };
     let has_multi_goals = !scratch.goal_cells.is_empty();
 
-    let csr_adj = if let Some(existing) = surface.adjacency.get() {
+    let allowed_csr = surface.allowed_adjacency.as_ref();
+    let csr_adj = if allowed_csr.is_some() {
+        None
+    } else if let Some(existing) = surface.adjacency.get() {
         Some(existing)
     } else if centers.is_empty() && surface.cells.len() <= MAX_LAZY_CSR_CELLS {
         Some(surface.adjacency())
@@ -1266,8 +1281,11 @@ fn surface_search_with_scratch(
         if let Some(extra) = goal_extra(current) {
             best_goal = best_goal.min(cost + extra);
         }
-        let links: &[(u32, f32)] = if let Some(csr) = csr_adj {
-            csr.neighbors(current)
+        let prefiltered = allowed_csr.is_some();
+        let (csr_targets, csr_costs): (&[u32], &[f32]) = if let Some(a_csr) = allowed_csr {
+            a_csr.neighbors_slices(current)
+        } else if let Some(csr) = csr_adj {
+            csr.neighbors_slices(current)
         } else {
             surface.adj_spec.neighbors_for_cell_metric(
                 current,
@@ -1276,31 +1294,49 @@ fn surface_search_with_scratch(
                 surface.metric_step(),
                 scratch_links,
             );
-            scratch_links.as_slice()
+            (&[], &[])
         };
-        for &(next_u32, base) in links {
+        let n_links = if !csr_targets.is_empty() || allowed_csr.is_some() || csr_adj.is_some() {
+            csr_targets.len()
+        } else {
+            scratch_links.len()
+        };
+        let use_csr = allowed_csr.is_some() || csr_adj.is_some();
+        for li in 0..n_links {
+            let (next_u32, edge_w) = if use_csr {
+                (csr_targets[li], csr_costs[li])
+            } else {
+                scratch_links[li]
+            };
             let next = next_u32 as usize;
-            if !surface.allowed(next)
-                || (has_centers
-                    && !centers.iter().any(|&(point, radius)| {
-                        point.dist_sq(surface.cells[next])
-                            <= i64::from(radius) * i64::from(radius)
-                    }))
-                || (clearance > 0.0
-                    && !edges::hop_clears_wall(
-                        surface.cells[current],
-                        surface.cells[next],
-                        &surface.columns,
-                        &surface.wall,
-                        stair_exempt,
-                        clearance,
-                    ))
+            if has_centers
+                && !centers.iter().any(|&(point, radius)| {
+                    point.dist_sq(surface.cells[next])
+                        <= i64::from(radius) * i64::from(radius)
+                })
             {
                 continue;
             }
+            let step_cost = if prefiltered {
+                edge_w
+            } else {
+                if !surface.allowed(next)
+                    || (clearance > 0.0
+                        && !edges::hop_clears_wall(
+                            surface.cells[current],
+                            surface.cells[next],
+                            &surface.columns,
+                            &surface.wall,
+                            stair_exempt,
+                            clearance,
+                        ))
+                {
+                    continue;
+                }
+                surface.cost(current, next, edge_w)
+            };
             let next_cost = cost
-                + surface.cost(current, next, base)
-                    * edge_scale(surface.cells[current], surface.cells[next]);
+                + step_cost * edge_scale(surface.cells[current], surface.cells[next]);
             let cur_dist = entries.get(&next).map_or(f32::INFINITY, |&(d, _)| d);
             if next_cost + 1e-6 >= cur_dist {
                 continue;
@@ -1993,6 +2029,7 @@ mod tests {
                     cells,
                     columns,
                     adjacency: Some(adjacency),
+                    allowed_adjacency: None,
                     wall,
                     stair_exempt: Some(stair_exempt),
                     surface_z: None,

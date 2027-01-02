@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 
-use crate::fast_grid::{parallel_collect, ColumnGrid};
+use crate::fast_grid::{parallel_collect, parallel_map_workers, ColumnGrid};
 use crate::{SurfaceCell, SurfaceConfig, SurfaceMap};
 
 const MAX_LAYER_GRID_AREA: i64 = 64_000_000;
-const PARALLEL_CLOSE_CELLS: usize = 131_072;
+const PARALLEL_CLOSE_CELLS: usize = 8_192;
 const MAX_CLOSE_THREADS: usize = 8;
 const MLS_THREADS_ENV: &str = "LINGTU_MLS_THREADS";
 
@@ -36,11 +36,18 @@ where
     F: Fn(&L, &mut BitBuffers, &mut Vec<Out>) + Sync,
 {
     let workers = budget.min(layers.len()).max(1);
-    parallel_collect(workers, |tid, n| {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let next_ref = &next;
+    let proc_ref = &process;
+    parallel_collect(workers, |_, _| {
         let mut buffers = BitBuffers::new();
         let mut out = Vec::new();
-        for item in layers[tid..].iter().step_by(n) {
-            process(item, &mut buffers, &mut out);
+        loop {
+            let i = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if i >= layers.len() {
+                break;
+            }
+            proc_ref(&layers[i], &mut buffers, &mut out);
         }
         out
     })
@@ -55,14 +62,28 @@ where
         return Vec::new();
     }
     let workers = threads.min(len).max(1);
-    let chunk = len.div_ceil(workers);
-    parallel_collect(workers, |tid, _| {
-        let start = tid * chunk;
-        if start >= len {
-            Vec::new()
-        } else {
-            scan(start, (start + chunk).min(len))
+    if workers <= 1 {
+        return scan(0, len);
+    }
+    let num_chunks = (workers * 4).min(len.div_ceil(256)).max(workers);
+    let chunk = len.div_ceil(num_chunks);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let next_ref = &next;
+    let scan_ref = &scan;
+    parallel_collect(workers, |_, _| {
+        let mut out = Vec::new();
+        loop {
+            let cid = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if cid >= num_chunks {
+                break;
+            }
+            let start = cid * chunk;
+            if start >= len {
+                break;
+            }
+            out.extend(scan_ref(start, (start + chunk).min(len)));
         }
+        out
     })
 }
 
@@ -159,8 +180,8 @@ pub(crate) fn extract_surfaces_from_sorted_metric_with_traj(
         Vec::new()
     };
     let mut by_z: BTreeMap<i32, Vec<(i32, i32)>> = BTreeMap::new();
-    let mut by_phase: [BTreeMap<i32, Vec<(i32, i32)>>; METRIC_CLOSE_PHASES] =
-        std::array::from_fn(|_| BTreeMap::new());
+    let mut z_min = f32::INFINITY;
+    let mut z_max = f32::NEG_INFINITY;
 
     let mut i = 0usize;
     while i < occupied_sorted.len() {
@@ -185,11 +206,8 @@ pub(crate) fn extract_surfaces_from_sorted_metric_with_traj(
                 if let Some(m) = metric_occ {
                     let zm = m.floor_z[k];
                     observed_z.push(zm);
-                    let bin_w = metric_close_bin_width(m.resolution);
-                    for (p, map) in by_phase.iter_mut().enumerate() {
-                        let bin = metric_close_bin(zm, bin_w, p as u8);
-                        map.entry(bin).or_default().push((cx, cy));
-                    }
+                    z_min = z_min.min(zm);
+                    z_max = z_max.max(zm);
                 } else {
                     by_z.entry(z).or_default().push((cx, cy));
                 }
@@ -200,7 +218,7 @@ pub(crate) fn extract_surfaces_from_sorted_metric_with_traj(
     // `occupied_sorted` is already in strict `(x, y, z)` order, so `observed` is already sorted.
     let obs_cols = ColumnGrid::from_sorted_indexed(&observed);
     let mut inferred_pairs = if let Some(m) = metric_occ {
-        close_holes_metric(m, &obs_cols, &observed_z, &by_phase, config)
+        close_holes_metric_from_obs(m, &obs_cols, &observed, &observed_z, z_min, z_max, config)
     } else {
         close_holes(&columns, &by_z, config)
     };
@@ -293,8 +311,8 @@ fn nearest_obs_z(
     tie_by_dist: bool,
 ) -> Option<f32> {
     let mut best: Option<(f32, i32, f32)> = None;
-    for dx in -radius..=radius {
-        for dy in -radius..=radius {
+    for dy in -radius..=radius {
+        for dx in -radius..=radius {
             let Some(lvls) = obs_cols.get(cx0 + dx, cy0 + dy) else {
                 continue;
             };
@@ -322,14 +340,13 @@ fn nearest_obs_z(
     best.map(|(_, _, z)| z)
 }
 
-/// Run bit-packed 2D 4-connected morphological closing (`passes` dilations + `passes` erosions)
-/// on `layer` and emit newly closed `(x, y)` coordinates in strict lexicographic order.
-fn close_2d_layer(
+/// Core bit-packed 2D 4-connected morphological closing returning grid dimensions
+/// `(gx0, gy0, w, h, words_per_row)` with closed mask left in `buffers.buf_a`.
+fn close_2d_layer_bitmap(
     layer: &[(i32, i32)],
     passes: usize,
     buffers: &mut BitBuffers,
-    mut emit: impl FnMut(i32, i32),
-) {
+) -> Option<(i32, i32, usize, usize, usize)> {
     let (mut min_x, mut max_x, mut min_y, mut max_y) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
     for &(x, y) in layer {
         min_x = min_x.min(x);
@@ -343,7 +360,7 @@ fn close_2d_layer(
     let span_y = i64::from(max_y) - i64::from(min_y) + 1 + 2 * i64::from(pad);
     let area = span_x.saturating_mul(span_y);
     if area <= 0 || area > MAX_LAYER_GRID_AREA {
-        return;
+        return None;
     }
 
     let (w, h) = (span_x as usize, span_y as usize);
@@ -400,6 +417,20 @@ fn close_2d_layer(
         }
         std::mem::swap(&mut buffers.buf_a, &mut buffers.buf_b);
     }
+    Some((gx0, gy0, w, h, words_per_row))
+}
+
+/// Run bit-packed 2D 4-connected morphological closing (`passes` dilations + `passes` erosions)
+/// on `layer` and emit newly closed `(x, y)` coordinates in strict lexicographic order.
+fn close_2d_layer(
+    layer: &[(i32, i32)],
+    passes: usize,
+    buffers: &mut BitBuffers,
+    mut emit: impl FnMut(i32, i32),
+) {
+    let Some((gx0, gy0, _w, h, words_per_row)) = close_2d_layer_bitmap(layer, passes, buffers) else {
+        return;
+    };
 
     let mut active_rows: Vec<(usize, u64)> = Vec::new();
     for wi in 0..words_per_row {
@@ -428,6 +459,35 @@ fn close_2d_layer(
                 if (diff & bit_mask) != 0 {
                     emit(x, gy0 + row as i32);
                 }
+            }
+        }
+    }
+}
+
+/// Sequential row-major emission variant of [`close_2d_layer`] for callers that sort
+/// emitted candidates in Stage 2 (100% L1-sequential word scan, zero strided column reads).
+fn close_2d_layer_row_major(
+    layer: &[(i32, i32)],
+    passes: usize,
+    buffers: &mut BitBuffers,
+    mut emit: impl FnMut(i32, i32),
+) {
+    let Some((gx0, gy0, _w, h, words_per_row)) = close_2d_layer_bitmap(layer, passes, buffers) else {
+        return;
+    };
+    for row in 0..h {
+        let row_off = row * words_per_row;
+        let y = gy0 + row as i32;
+        for wi in 0..words_per_row {
+            let mut diff = buffers.buf_a[row_off + wi] & !buffers.orig_mask[row_off + wi];
+            if diff == 0 {
+                continue;
+            }
+            let x_base = gx0 + (wi << 6) as i32;
+            while diff != 0 {
+                let b = diff.trailing_zeros() as i32;
+                diff &= diff - 1;
+                emit(x_base + b, y);
             }
         }
     }
@@ -562,8 +622,13 @@ fn bridge_cross_z_gaps(
         })
     };
 
+    let bridge_threads = if observed.len() >= 32_768 {
+        crate::fast_grid::compute_workers_smt()
+    } else {
+        parallel_budget(observed.len())
+    };
     let bridged: Vec<(SurfaceCell, f32)> =
-        run_range_pool(observed.len(), parallel_budget(observed.len()), |start, end| {
+        run_range_pool(observed.len(), bridge_threads, |start, end| {
             let mut local_bridged = Vec::new();
             let mut step_buf = Vec::with_capacity(max_gap_cells as usize);
             for idx in start..end {
@@ -721,8 +786,8 @@ fn has_trench_below_metric(
         };
         let min_under = if drop > 0.60 && drop < 0.90 { 4 } else { 2 };
         let (mut ceil_hits, mut under_count) = (0usize, 0usize);
-        for dx in -r_scan..=r_scan {
-            for dy in -r_scan..=r_scan {
+        for dy in -r_scan..=r_scan {
+            for dx in -r_scan..=r_scan {
                 let (nx, ny) = (x + dx, y + dy);
                 if drop >= 1.80
                     && occ_any(nx, ny, &|i| metric.max_z[i] >= oz + 1.80 && metric.max_z[i] <= cand_z - 0.30)
@@ -763,6 +828,7 @@ struct RawMetricCandidate {
 fn close_layer_metric_candidate(
     x: i32,
     y: i32,
+    approx_z: f32,
     layer_id: i32,
     phase: u8,
     passes: i32,
@@ -772,43 +838,158 @@ fn close_layer_metric_candidate(
 ) -> Option<(SurfaceCell, f32)> {
     let res = metric.resolution;
     let bin_w = metric_close_bin_width(res);
+    // Any exact `cand_z` computed from bin `(layer_id, phase)` lies within `±0.5 * bin_w`
+    // of `approx_z`. Fast-reject candidates guaranteed to collide with an existing same-column
+    // observed floor or solid wall BEFORE running the 1..=6 neighbor ring scan.
+    let half_bin = 0.5 * bin_w + 1e-4;
+    let obs_margin = 0.30 - half_bin;
+    if obs_margin > 0.0
+        && obs_cols.any_entry(x, y, |_, idx| (approx_z - obs_z[idx as usize]).abs() < obs_margin)
+    {
+        return None;
+    }
+    let lo_sure = approx_z + half_bin - 0.05;
+    let hi_sure = approx_z - half_bin + metric.clearance_m - 1e-4;
+    if hi_sure > lo_sure
+        && metric.grid.any_entry(x, y, |_, idx| {
+            let i = idx as usize;
+            metric.max_z[i] > lo_sure && metric.min_z[i] < hi_sure
+        })
+    {
+        return None;
+    }
+
     let max_r = passes.clamp(1, 6);
+    let offset = (phase as f32) * (bin_w * 0.25);
+    let bin_z_lo = offset + (layer_id as f32) * bin_w;
+    let bin_z_hi = offset + ((layer_id + 1) as f32) * bin_w;
+    let fast_lo = bin_z_lo - 1e-4;
+    let fast_hi = bin_z_hi + 1e-4;
+    let safe_lo = bin_z_lo + 1e-4;
+    let safe_hi = bin_z_hi - 1e-4;
     let mut sum = 0.0_f32;
     let mut cnt = 0u32;
-    for r in 1..=max_r {
-        for dx in -r..=r {
-            for dy in -r..=r {
-                if dx.abs().max(dy.abs()) != r {
-                    continue;
+
+    let match_idx = |idx: u32| -> Option<f32> {
+        let zm = obs_z[idx as usize];
+        if zm < fast_lo || zm > fast_hi {
+            return None;
+        }
+        ((zm >= safe_lo && zm <= safe_hi) || metric_close_bin(zm, bin_w, phase) == layer_id)
+            .then_some(zm)
+    };
+
+    if let Some((min_x, min_y, width, height, slots, values)) = obs_cols.dense_parts() {
+        let lx = x - min_x;
+        let ly = y - min_y;
+        let w_i = width as i32;
+        let h_i = height as i32;
+        let visit_slot = |slot_idx: usize, sum: &mut f32, cnt: &mut u32| {
+            let s = slots[slot_idx];
+            if s.len == 0 {
+                return;
+            }
+            if s.inline_z != i16::MIN {
+                if let Some(zm) = match_idx(s.start) {
+                    *sum += zm;
+                    *cnt += 1;
                 }
-                let Some(lvls) = obs_cols.get(x + dx, y + dy) else {
-                    continue;
-                };
-                for &(_, idx) in lvls {
-                    let zm = obs_z[idx as usize];
-                    if metric_close_bin(zm, bin_w, phase) == layer_id {
-                        sum += zm;
-                        cnt += 1;
+            } else {
+                let st = s.start as usize;
+                for &(_, idx) in &values[st..st + s.len as usize] {
+                    if let Some(zm) = match_idx(idx) {
+                        *sum += zm;
+                        *cnt += 1;
                     }
                 }
             }
+        };
+        for r in 1..=max_r {
+            if lx >= r && lx + r < w_i && ly >= r && ly + r < h_i {
+                let base = (ly as usize) * width + (lx as usize);
+                let ru = r as usize;
+                let top_row = base - ru * width;
+                let bot_row = base + ru * width;
+                for dx in (top_row - ru)..=(top_row + ru) {
+                    visit_slot(dx, &mut sum, &mut cnt);
+                }
+                for dx in (bot_row - ru)..=(bot_row + ru) {
+                    visit_slot(dx, &mut sum, &mut cnt);
+                }
+                let mut row_ptr = top_row + width;
+                while row_ptr < bot_row {
+                    visit_slot(row_ptr - ru, &mut sum, &mut cnt);
+                    visit_slot(row_ptr + ru, &mut sum, &mut cnt);
+                    row_ptr += width;
+                }
+            } else {
+                for dx in -r..=r {
+                    for &dy in &[-r, r] {
+                        let qx = lx + dx;
+                        let qy = ly + dy;
+                        if qx >= 0 && qx < w_i && qy >= 0 && qy < h_i {
+                            visit_slot((qy as usize) * width + (qx as usize), &mut sum, &mut cnt);
+                        }
+                    }
+                }
+                for dy in (-r + 1)..=(r - 1) {
+                    let qy = ly + dy;
+                    if qy < 0 || qy >= h_i {
+                        continue;
+                    }
+                    let row = (qy as usize) * width;
+                    for &dx in &[-r, r] {
+                        let qx = lx + dx;
+                        if qx >= 0 && qx < w_i {
+                            visit_slot(row + (qx as usize), &mut sum, &mut cnt);
+                        }
+                    }
+                }
+            }
+            if cnt > 0 {
+                break;
+            }
         }
-        if cnt > 0 {
-            break;
+    } else {
+        for r in 1..=max_r {
+            for dx in -r..=r {
+                for &dy in &[-r, r] {
+                    obs_cols.any_entry(x + dx, y + dy, |_, idx| {
+                        if let Some(zm) = match_idx(idx) {
+                            sum += zm;
+                            cnt += 1;
+                        }
+                        false
+                    });
+                }
+            }
+            for dy in (-r + 1)..=(r - 1) {
+                for &dx in &[-r, r] {
+                    obs_cols.any_entry(x + dx, y + dy, |_, idx| {
+                        if let Some(zm) = match_idx(idx) {
+                            sum += zm;
+                            cnt += 1;
+                        }
+                        false
+                    });
+                }
+            }
+            if cnt > 0 {
+                break;
+            }
         }
     }
     let cand_z = if cnt > 0 {
         sum / cnt as f32
     } else {
-        (layer_id as f32 + 0.5) * bin_w + (phase as f32) * (bin_w * 0.25)
+        approx_z
     };
     let cz = (cand_z / res - 0.5).floor() as i32;
     let cell = SurfaceCell::new(x, y, cz);
     // Reject stacking near an existing observed floor in the same column before checking
     // standability and the bounded trench neighborhood scan.
-    let has_nearby_obs = obs_cols.get(x, y).is_some_and(|lvls| {
-        lvls.iter()
-            .any(|&(oz_cell, idx)| oz_cell == cz || (cand_z - obs_z[idx as usize]).abs() < 0.30)
+    let has_nearby_obs = obs_cols.any_entry(x, y, |oz_cell, idx| {
+        oz_cell == cz || (cand_z - obs_z[idx as usize]).abs() < 0.30
     });
     if has_nearby_obs
         || !metric.is_standable_at(x, y, cand_z)
@@ -842,80 +1023,235 @@ fn dedup_inferred_metric(mut pairs: Vec<(SurfaceCell, f32)>) -> Vec<(SurfaceCell
 /// bin regardless of world Z shift, while curbs >= 0.25 m remain strictly separated.
 /// Deduplicates `(x, y, approx_z)` candidates across all 4 phases BEFORE running the
 /// neighbor ring & bounded trench verification.
-fn close_holes_metric(
+fn close_holes_metric_from_obs(
     metric: MetricOccupied<'_>,
     obs_cols: &ColumnGrid<(i32, u32)>,
+    observed: &[SurfaceCell],
     obs_z: &[f32],
-    by_phase: &[BTreeMap<i32, Vec<(i32, i32)>>; METRIC_CLOSE_PHASES],
+    z_min: f32,
+    z_max: f32,
     config: SurfaceConfig,
 ) -> Vec<(SurfaceCell, f32)> {
     let passes = config.effective_closing_passes();
-    if passes == 0 || by_phase.iter().all(BTreeMap::is_empty) {
+    if passes == 0 || observed.len() < 2 || !z_min.is_finite() || !z_max.is_finite() {
         return Vec::new();
     }
-    let mut layers: Vec<(i32, u8, &[(i32, i32)])> = by_phase
-        .iter()
-        .enumerate()
-        .flat_map(|(p, map)| {
-            map.iter()
-                .filter(|(_, l)| l.len() >= 2)
-                .map(move |(&bin, l)| (bin, p as u8, l.as_slice()))
-        })
-        .collect();
-    if layers.is_empty() {
-        return Vec::new();
-    }
-    let budget = parallel_budget(layers.iter().map(|(_, _, l)| l.len()).sum());
-    layers.sort_unstable_by(|a, b| b.2.len().cmp(&a.2.len()));
     let bin_w = metric_close_bin_width(metric.resolution);
+    let min_bin = metric_close_bin(z_min, bin_w, (METRIC_CLOSE_PHASES - 1) as u8);
+    let max_bin = metric_close_bin(z_max, bin_w, 0);
+    let span = i64::from(max_bin) - i64::from(min_bin) + 1;
 
-    // Stage 1: collect lightweight bit-packed 2D closing candidates across all phases.
+    let mut owned_layers: Vec<(i32, u8, Vec<(i32, i32)>)> = Vec::new();
+    if span > 0 && span <= 4096 {
+        let span_u = span as usize;
+        // Flat L1-hot bucket arrays eliminate 4x BTreeMap lookups per observed surface cell.
+        let mut buckets: [Vec<Vec<(i32, i32)>>; METRIC_CLOSE_PHASES] =
+            std::array::from_fn(|_| vec![Vec::new(); span_u]);
+        for (c, &zm) in observed.iter().zip(obs_z) {
+            let xy = (c.x, c.y);
+            for (p, phase_bins) in buckets.iter_mut().enumerate() {
+                let b = metric_close_bin(zm, bin_w, p as u8);
+                let idx = (b - min_bin) as usize;
+                phase_bins[idx].push(xy);
+            }
+        }
+        for (p, phase_bins) in buckets.into_iter().enumerate() {
+            for (off, layer) in phase_bins.into_iter().enumerate() {
+                if layer.len() >= 2 {
+                    owned_layers.push((min_bin + off as i32, p as u8, layer));
+                }
+            }
+        }
+    } else {
+        let mut by_phase: [crate::fast_grid::FastHashMap<i32, Vec<(i32, i32)>>; METRIC_CLOSE_PHASES] =
+            std::array::from_fn(|_| crate::fast_grid::FastHashMap::default());
+        for (c, &zm) in observed.iter().zip(obs_z) {
+            let xy = (c.x, c.y);
+            for (p, map) in by_phase.iter_mut().enumerate() {
+                map.entry(metric_close_bin(zm, bin_w, p as u8))
+                    .or_default()
+                    .push(xy);
+            }
+        }
+        for (p, map) in by_phase.into_iter().enumerate() {
+            for (bin, layer) in map {
+                if layer.len() >= 2 {
+                    owned_layers.push((bin, p as u8, layer));
+                }
+            }
+        }
+    }
+    if owned_layers.is_empty() {
+        return Vec::new();
+    }
+    let budget = parallel_budget(owned_layers.iter().map(|(_, _, l)| l.len()).sum());
+    owned_layers.sort_unstable_by(|a, b| b.2.len().cmp(&a.2.len()));
+
+    // Stage 1 + Stage 2: collect 2D closing candidates in L1 row-major order and deduplicate
+    // across the 4 overlapping phases BEFORE running ring lookup, standability, and trench checks.
+    // When coordinate & phase-bin spans fit in 21+21+22 bits (always true for maps < 200 km),
+    // pack `(x, y, q = layer_id * 4 + phase)` into a single 8-byte `u64` sorted directly per
+    // disjoint X-bin across workers (zero single-threaded scatter pass, pure integer sort).
+    let (mut obs_min_x, mut obs_max_x, mut obs_min_y, mut obs_max_y) =
+        (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+    for c in observed {
+        obs_min_x = obs_min_x.min(c.x);
+        obs_max_x = obs_max_x.max(c.x);
+        obs_min_y = obs_min_y.min(c.y);
+        obs_max_y = obs_max_y.max(c.y);
+    }
+    let pad = passes as i32;
+    let bx0 = i64::from(obs_min_x) - i64::from(pad);
+    let bx1 = i64::from(obs_max_x) + i64::from(pad);
+    let by0 = i64::from(obs_min_y) - i64::from(pad);
+    let by1 = i64::from(obs_max_y) + i64::from(pad);
+    let min_q = i64::from(min_bin) * 4;
+    let max_q = i64::from(max_bin) * 4 + (METRIC_CLOSE_PHASES as i64 - 1);
+    let span_x_i = (bx1 - bx0 + 1).max(1);
+    let span_y_i = (by1 - by0 + 1).max(1);
+    let span_q_i = (max_q - min_q + 1).max(1);
+    let can_pack_u64 =
+        span_x_i <= (1 << 21) && span_y_i <= (1 << 21) && span_q_i <= (1 << 22);
+
+    if can_pack_u64 {
+        // Fuse Stage 2 (u64 sort + phase dedup) + Stage 3 (ring/trench verify + per-bin final dedup)
+        // per disjoint X-bin across SMT workers: zero intermediate merge copy and zero global final sort.
+        let verify_workers = if observed.len() >= 32_768 {
+            crate::fast_grid::compute_workers_smt()
+        } else {
+            budget
+        };
+        let n_bins = if verify_workers <= 1 {
+            1
+        } else {
+            (verify_workers * 2).clamp(8, 32)
+        };
+        let bin_width_x = ((span_x_i as usize).div_ceil(n_bins)).max(1);
+        let layers_ref = owned_layers.as_slice();
+        let next_layer = std::sync::atomic::AtomicUsize::new(0);
+        let next_l_ref = &next_layer;
+        let stage1_workers = budget.min(owned_layers.len()).max(1);
+        let worker_bins: Vec<Vec<Vec<u64>>> = parallel_map_workers(stage1_workers, |_, _| {
+            let mut buffers = BitBuffers::new();
+            let mut local_bins: Vec<Vec<u64>> = (0..n_bins).map(|_| Vec::new()).collect();
+            loop {
+                let i = next_l_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= layers_ref.len() {
+                    break;
+                }
+                let (layer_id, phase, ref layer) = layers_ref[i];
+                let q_off = (i64::from(layer_id) * 4 + i64::from(phase) - min_q) as u64;
+                close_2d_layer_row_major(layer, passes, &mut buffers, |x, y| {
+                    let dx = (i64::from(x) - bx0) as u64;
+                    let dy = (i64::from(y) - by0) as u64;
+                    let key = (dx << 43) | (dy << 22) | q_off;
+                    let b = ((dx as usize) / bin_width_x).min(n_bins - 1);
+                    local_bins[b].push(key);
+                });
+            }
+            local_bins
+        });
+        let step_q = bin_w * 0.25;
+        let wb_ref = worker_bins.as_slice();
+        let next_bin = std::sync::atomic::AtomicUsize::new(0);
+        let next_b_ref = &next_bin;
+        let mut bin_parts: Vec<(usize, Vec<(SurfaceCell, f32)>)> =
+            parallel_map_workers(verify_workers.min(n_bins).max(1), |_, _| {
+                let mut out = Vec::new();
+                loop {
+                    let b = next_b_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if b >= n_bins {
+                        break;
+                    }
+                    let total_b: usize = wb_ref.iter().map(|wb| wb[b].len()).sum();
+                    if total_b == 0 {
+                        continue;
+                    }
+                    let mut keys = Vec::with_capacity(total_b);
+                    for wb in wb_ref {
+                        keys.extend_from_slice(&wb[b]);
+                    }
+                    keys.sort_unstable();
+                    let mut verified_b: Vec<(SurfaceCell, f32)> = Vec::new();
+                    let mut last_xy = u64::MAX;
+                    let mut last_z = f32::NEG_INFINITY;
+                    for key in keys {
+                        let xy = key >> 22;
+                        let q = min_q + (key & ((1u64 << 22) - 1)) as i64;
+                        let layer_id = q.div_euclid(4) as i32;
+                        let phase = q.rem_euclid(4) as u8;
+                        let approx_z = (layer_id as f32 + 0.5) * bin_w + (phase as f32) * step_q;
+                        if xy == last_xy && (approx_z - last_z).abs() <= 0.12 {
+                            continue;
+                        }
+                        last_xy = xy;
+                        last_z = approx_z;
+                        let x = (bx0 + ((key >> 43) as i64)) as i32;
+                        let y = (by0 + (((key >> 22) & ((1u64 << 21) - 1)) as i64)) as i32;
+                        if let Some(pair) = close_layer_metric_candidate(
+                            x, y, approx_z, layer_id, phase, pad, metric, obs_cols, obs_z,
+                        ) {
+                            verified_b.push(pair);
+                        }
+                    }
+                    let deduped_b = dedup_inferred_metric(verified_b);
+                    out.push((b, deduped_b));
+                }
+                out
+            })
+            .into_iter()
+            .flatten()
+            .collect();
+        bin_parts.sort_unstable_by_key(|p| p.0);
+        let total: usize = bin_parts.iter().map(|p| p.1.len()).sum();
+        let mut merged = Vec::with_capacity(total);
+        for (_, part) in bin_parts {
+            merged.extend_from_slice(&part);
+        }
+        return merged;
+    }
+
     let mut raw_cands: Vec<RawMetricCandidate> =
-        run_layer_pool(&layers, budget, |&(layer_id, phase, layer), buffers, out| {
+        run_layer_pool(&owned_layers, budget, |&(layer_id, phase, ref layer), buffers, out| {
             let approx_z = (layer_id as f32 + 0.5) * bin_w + (phase as f32) * (bin_w * 0.25);
-            close_2d_layer(layer, passes, buffers, |x, y| {
+            close_2d_layer_row_major(layer, passes, buffers, |x, y| {
                 out.push(RawMetricCandidate { x, y, approx_z, layer_id, phase });
             });
         });
     if raw_cands.is_empty() {
         return Vec::new();
     }
-
-    // Stage 2: deduplicate `(x, y, approx_z)` across the 4 overlapping phases BEFORE
-    // running ring neighbor elevation lookup, standability, and trench checks.
     raw_cands.sort_unstable_by(|a, b| {
-        (a.x, a.y).cmp(&(b.x, b.y))
+        (a.x, a.y)
+            .cmp(&(b.x, b.y))
             .then_with(|| a.approx_z.total_cmp(&b.approx_z))
             .then_with(|| a.phase.cmp(&b.phase))
     });
-    let mut unique_cands: Vec<RawMetricCandidate> = Vec::with_capacity(raw_cands.len() / 2 + 1);
+    let mut unique_cands = Vec::with_capacity(raw_cands.len() / 2 + 1);
     for c in raw_cands {
-        if unique_cands
-            .last()
-            .is_some_and(|p| p.x == c.x && p.y == c.y && (c.approx_z - p.approx_z).abs() <= 0.12)
-        {
+        if unique_cands.last().is_some_and(|p: &RawMetricCandidate| {
+            p.x == c.x && p.y == c.y && (c.approx_z - p.approx_z).abs() <= 0.12
+        }) {
             continue;
         }
         unique_cands.push(c);
     }
-
-    // Stage 3: verify deduplicated candidates (in parallel when large).
-    let pad = passes as i32;
-    let verify_threads = if budget <= 1 || unique_cands.len() < 4096 {
+    let verify_threads = if budget <= 1 || unique_cands.len() < 1_024 {
         1
     } else {
-        budget.min(unique_cands.len() / 1024).max(1)
+        budget.min(unique_cands.len() / 512).max(1)
     };
     let unique_ref = unique_cands.as_slice();
     let verified = run_range_pool(unique_ref.len(), verify_threads, |start, end| {
         unique_ref[start..end]
             .iter()
             .filter_map(|c| {
-                close_layer_metric_candidate(c.x, c.y, c.layer_id, c.phase, pad, metric, obs_cols, obs_z)
+                close_layer_metric_candidate(
+                    c.x, c.y, c.approx_z, c.layer_id, c.phase, pad, metric, obs_cols, obs_z,
+                )
             })
             .collect()
     });
-
     dedup_inferred_metric(verified)
 }
 

@@ -68,35 +68,46 @@ fn prune_small_surface_components(
     if n < MIN_COMPONENT_CELLS {
         return;
     }
-    let mut seen = vec![false; n];
-    let mut keep = vec![false; n];
-    let mut stack = Vec::with_capacity(64);
-    let mut comp = Vec::with_capacity(64);
+    let mut state_flag = vec![0u8; n]; // 0 = unseen, 1 = seen, 2 = keep
+    let mut stack = Vec::with_capacity(256);
+    let mut small_comp = [0usize; MIN_COMPONENT_CELLS];
     let mut kept_count = 0usize;
     for seed in 0..n {
-        if seen[seed] {
+        if state_flag[seed] != 0 {
             continue;
         }
-        seen[seed] = true;
+        state_flag[seed] = 1;
         stack.clear();
-        comp.clear();
         stack.push(seed);
-        comp.push(seed);
+        small_comp[0] = seed;
+        let mut comp_len = 1usize;
+        let mut promoted = false;
         while let Some(u) = stack.pop() {
-            for &(v_u32, _) in adjacency.neighbors(u) {
+            for &v_u32 in adjacency.targets(u) {
                 let v = v_u32 as usize;
-                if !seen[v] {
-                    seen[v] = true;
+                if state_flag[v] == 0 {
                     stack.push(v);
-                    comp.push(v);
+                    if promoted {
+                        state_flag[v] = 2;
+                        comp_len += 1;
+                    } else {
+                        state_flag[v] = 1;
+                        if comp_len < MIN_COMPONENT_CELLS {
+                            small_comp[comp_len] = v;
+                        }
+                        comp_len += 1;
+                        if comp_len == MIN_COMPONENT_CELLS {
+                            promoted = true;
+                            for &idx in &small_comp {
+                                state_flag[idx] = 2;
+                            }
+                        }
+                    }
                 }
             }
         }
-        if comp.len() >= MIN_COMPONENT_CELLS {
-            kept_count += comp.len();
-            for &idx in &comp {
-                keep[idx] = true;
-            }
+        if promoted {
+            kept_count += comp_len;
         }
     }
     if kept_count == 0 || kept_count == n {
@@ -104,39 +115,25 @@ fn prune_small_surface_components(
     }
 
     let mut old_to_new = vec![u32::MAX; n];
+    let mut new_to_old = Vec::with_capacity(kept_count);
     let mut new_cells = Vec::with_capacity(kept_count);
     let mut new_z = surface_z.as_ref().map(|_| Vec::with_capacity(kept_count));
     for i in 0..n {
-        if keep[i] {
+        if state_flag[i] == 2 {
             old_to_new[i] = new_cells.len() as u32;
+            new_to_old.push(i as u32);
             new_cells.push(all_cells[i]);
             if let (Some(dst), Some(src)) = (new_z.as_mut(), surface_z.as_ref()) {
                 dst.push(src[i]);
             }
         }
     }
-    let mut offsets = Vec::with_capacity(kept_count + 1);
-    let mut edges_out = Vec::with_capacity(adjacency.edge_count().min(kept_count.saturating_mul(16)));
-    offsets.push(0u32);
-    for old_i in 0..n {
-        if !keep[old_i] {
-            continue;
-        }
-        for &(nb_u32, cost) in adjacency.neighbors(old_i) {
-            let new_nb = old_to_new[nb_u32 as usize];
-            if new_nb != u32::MAX {
-                edges_out.push((new_nb, cost));
-            }
-        }
-        offsets.push(edges_out.len() as u32);
-    }
-
+    adjacency.compact_remap_in_place(&new_to_old, &old_to_new);
     retain_in_sorted(&mut surface.observed, &new_cells);
     retain_in_sorted(&mut surface.inferred, &new_cells);
     *all_cells = new_cells;
     *surface_z = new_z;
     *columns = Arc::new(ColumnGrid::from_sorted_indexed(all_cells));
-    *adjacency = CsrAdjacency::from_parts(offsets, edges_out);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -841,31 +838,109 @@ fn compute_surface_z_with_inferred(
     // and ramps without blurring >= 0.065 m recessed surfaces or stair risers.
     let orig_z = sz.clone();
     let mut next_z = vec![0.0_f32; sz.len()];
+    let workers = if all_cells.len() >= 24_576 {
+        crate::fast_grid::compute_workers()
+    } else {
+        1
+    };
+    let dense = columns.dense_parts();
     for _ in 0..2 {
-        for (i, &c) in all_cells.iter().enumerate() {
-            let z = sz[i];
-            let (mut sum, mut cnt) = (0.0_f32, 0u32);
-            for (nx, ny) in [(c.x - 1, c.y), (c.x + 1, c.y), (c.x, c.y - 1), (c.x, c.y + 1)] {
-                if let Some((_, nz)) = columns
-                    .get(nx, ny)
-                    .unwrap_or(&[])
-                    .iter()
-                    .map(|&(_, nb_idx)| {
-                        let nz = sz[nb_idx as usize];
-                        ((nz - z).abs(), nz)
-                    })
-                    .filter(|&(d, _)| d <= 0.06_f32 + 1e-5)
-                    .min_by(|a, b| a.0.total_cmp(&b.0))
-                {
-                    sum += nz;
-                    cnt += 1;
+        let sz_ref = sz.as_slice();
+        let orig_ref = orig_z.as_slice();
+        let smooth_chunk = |start: usize, dst: &mut [f32]| {
+            for (off, out_slot) in dst.iter_mut().enumerate() {
+                let i = start + off;
+                let c = all_cells[i];
+                let z = sz_ref[i];
+                let (mut sum, mut cnt) = (0.0_f32, 0u32);
+                if let Some((min_x, min_y, width, height, slots, values)) = dense {
+                    let lx = c.x - min_x;
+                    let ly = c.y - min_y;
+                    if lx > 0 && lx + 1 < width as i32 && ly > 0 && ly + 1 < height as i32 {
+                        let base = (ly as usize) * width + (lx as usize);
+                        for nb_slot in [base - 1, base + 1, base - width, base + width] {
+                            let s = slots[nb_slot];
+                            if s.len == 0 {
+                                continue;
+                            }
+                            if s.inline_z != i16::MIN {
+                                let nz = sz_ref[s.start as usize];
+                                if (nz - z).abs() <= 0.06_f32 + 1e-5 {
+                                    sum += nz;
+                                    cnt += 1;
+                                }
+                            } else {
+                                let mut best_d = f32::INFINITY;
+                                let mut best_nz = 0.0_f32;
+                                let st = s.start as usize;
+                                for &(_, nb_idx) in &values[st..st + s.len as usize] {
+                                    let nz = sz_ref[nb_idx as usize];
+                                    let d = (nz - z).abs();
+                                    if d <= 0.06_f32 + 1e-5 && d < best_d {
+                                        best_d = d;
+                                        best_nz = nz;
+                                    }
+                                }
+                                if best_d.is_finite() {
+                                    sum += best_nz;
+                                    cnt += 1;
+                                }
+                            }
+                        }
+                        *out_slot = if cnt > 0 {
+                            (0.5 * z + 0.5 * (sum / cnt as f32))
+                                .clamp(orig_ref[i] - 0.04, orig_ref[i] + 0.04)
+                        } else {
+                            z
+                        };
+                        continue;
+                    }
                 }
+                for (nx, ny) in [(c.x - 1, c.y), (c.x + 1, c.y), (c.x, c.y - 1), (c.x, c.y + 1)] {
+                    if let Some((_, nz)) = columns
+                        .get(nx, ny)
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(|&(_, nb_idx)| {
+                            let nz = sz_ref[nb_idx as usize];
+                            ((nz - z).abs(), nz)
+                        })
+                        .filter(|&(d, _)| d <= 0.06_f32 + 1e-5)
+                        .min_by(|a, b| a.0.total_cmp(&b.0))
+                    {
+                        sum += nz;
+                        cnt += 1;
+                    }
+                }
+                *out_slot = if cnt > 0 {
+                    (0.5 * z + 0.5 * (sum / cnt as f32))
+                        .clamp(orig_ref[i] - 0.04, orig_ref[i] + 0.04)
+                } else {
+                    z
+                };
             }
-            next_z[i] = if cnt > 0 {
-                (0.5 * z + 0.5 * (sum / cnt as f32)).clamp(orig_z[i] - 0.04, orig_z[i] + 0.04)
-            } else {
-                z
-            };
+        };
+        if workers <= 1 {
+            smooth_chunk(0, &mut next_z);
+        } else {
+            let len = next_z.len();
+            let chunk = len.div_ceil(workers);
+            let parts: Vec<Vec<f32>> =
+                crate::fast_grid::parallel_map_workers(workers, |tid, _| {
+                    let start = tid * chunk;
+                    let end = (start + chunk).min(len);
+                    if start >= end {
+                        return Vec::new();
+                    }
+                    let mut local = vec![0.0_f32; end - start];
+                    smooth_chunk(start, &mut local);
+                    local
+                });
+            let mut off = 0usize;
+            for part in parts {
+                next_z[off..off + part.len()].copy_from_slice(&part);
+                off += part.len();
+            }
         }
         std::mem::swap(&mut sz, &mut next_z);
     }

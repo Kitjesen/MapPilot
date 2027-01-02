@@ -369,8 +369,8 @@ fn graph_respects_slope_with_a_longer_hop() {
         ..GraphConfig::default()
     };
     let links = adjacency::build_adjacency(&cells, graph_config);
-    assert!(links.neighbors(0).iter().all(|(index, _)| *index != 1));
-    assert!(links.neighbors(0).iter().any(|(index, _)| *index == 2));
+    assert!(links.targets(0).iter().all(|&index| index != 1));
+    assert!(links.targets(0).contains(&2));
 }
 
 #[test]
@@ -383,8 +383,8 @@ fn graph_longer_hop_does_not_jump_a_wall_or_gap() {
         ..GraphConfig::default()
     };
     let links = adjacency::build_adjacency(&cells, graph_config);
-    assert!(links.neighbors(0).is_empty());
-    assert!(links.neighbors(1).is_empty());
+    assert!(links.targets(0).is_empty());
+    assert!(links.targets(1).is_empty());
 }
 
 #[test]

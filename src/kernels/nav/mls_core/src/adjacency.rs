@@ -1,4 +1,7 @@
-use crate::fast_grid::{fast_map_with_capacity, ColumnGrid};
+use crate::fast_grid::{
+    compute_workers, compute_workers_smt, fast_map_with_capacity, parallel_map_workers, ColumnGrid,
+    DenseSlot,
+};
 use crate::{GraphConfig, SurfaceCell};
 
 #[derive(Clone, Copy)]
@@ -59,35 +62,80 @@ fn diag_flat_ok(
     m.ok(cell_idx, diag_idx) && m.ok(diag_idx as usize, c1) && m.ok(diag_idx as usize, c2)
 }
 
-/// Compact CSR adjacency storing `(neighbor_cell_idx, base_cost)` per surface cell.
+/// Compact SoA CSR adjacency storing separate `targets: Vec<u32>` and `costs: Vec<f32>`
+/// arrays so topology-only traversals (`prune`, `eligible`, `mark_blocked`, `coverage`,
+/// non-boundary edges) touch half the cache bandwidth.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CsrAdjacency {
     offsets: Vec<u32>,
-    edges: Vec<(u32, f32)>,
+    targets: Vec<u32>,
+    costs: Vec<f32>,
 }
 
 impl CsrAdjacency {
-    pub(crate) fn from_parts(offsets: Vec<u32>, edges: Vec<(u32, f32)>) -> Self {
-        Self { offsets, edges }
+    pub(crate) fn from_parts_soa(offsets: Vec<u32>, targets: Vec<u32>, costs: Vec<f32>) -> Self {
+        debug_assert_eq!(targets.len(), costs.len());
+        Self {
+            offsets,
+            targets,
+            costs,
+        }
     }
 
     pub(crate) fn empty(num_cells: usize) -> Self {
         Self {
             offsets: vec![0; num_cells + 1],
-            edges: Vec::new(),
+            targets: Vec::new(),
+            costs: Vec::new(),
         }
     }
 
     #[inline]
     pub(crate) fn edge_count(&self) -> usize {
-        self.edges.len()
+        self.targets.len()
     }
 
-    #[inline]
-    pub(crate) fn neighbors(&self, index: usize) -> &[(u32, f32)] {
+    #[inline(always)]
+    pub(crate) fn targets(&self, index: usize) -> &[u32] {
         let start = self.offsets[index] as usize;
         let end = self.offsets[index + 1] as usize;
-        &self.edges[start..end]
+        &self.targets[start..end]
+    }
+
+    #[inline(always)]
+    pub(crate) fn neighbors_slices(&self, index: usize) -> (&[u32], &[f32]) {
+        let start = self.offsets[index] as usize;
+        let end = self.offsets[index + 1] as usize;
+        (&self.targets[start..end], &self.costs[start..end])
+    }
+
+    /// Compact and remap CSR edges in-place for a strictly increasing subset `new_to_old`
+    /// (`new_start <= old_start` always holds, avoiding multi-MB allocations and page faults).
+    pub(crate) fn compact_remap_in_place(&mut self, new_to_old: &[u32], old_to_new: &[u32]) {
+        let kept = new_to_old.len();
+        let mut new_offsets = Vec::with_capacity(kept + 1);
+        new_offsets.push(0u32);
+        let mut write = 0usize;
+        for &old_u32 in new_to_old {
+            let old = old_u32 as usize;
+            let start = self.offsets[old] as usize;
+            let end = self.offsets[old + 1] as usize;
+            let len = end - start;
+            debug_assert!(write <= start);
+            if len > 0 {
+                if write != start {
+                    self.costs.copy_within(start..end, write);
+                }
+                for k in 0..len {
+                    self.targets[write + k] = old_to_new[self.targets[start + k] as usize];
+                }
+                write += len;
+            }
+            new_offsets.push(write as u32);
+        }
+        self.targets.truncate(write);
+        self.costs.truncate(write);
+        self.offsets = new_offsets;
     }
 }
 
@@ -143,6 +191,8 @@ struct RiseColumn {
     dy: i32,
     entry_start: u32,
     entry_len: u16,
+    /// Direct O(1) index into `rise_entries` for `rise in 1..=4` (`u32::MAX` if absent).
+    rise_idx: [u32; 4],
 }
 
 /// Precompiled offsets and integer continuity stencils shared by eager CSR build
@@ -234,20 +284,12 @@ fn compile_stencil(
     (start, (pool.len() as u32 - start) as u16)
 }
 
-#[inline]
+#[inline(always)]
 fn has_level(columns: &ColumnGrid<(i32, u32)>, x: i32, y: i32, z_lo: i32, z_hi: i32) -> bool {
-    let Some(levels) = columns.get(x, y) else {
-        return false;
-    };
-    if levels.len() <= 8 {
-        levels.iter().any(|&(z, _)| z >= z_lo && z <= z_hi)
-    } else {
-        let pos = levels.partition_point(|&(z, _)| z < z_lo);
-        pos < levels.len() && levels[pos].0 <= z_hi
-    }
+    columns.has_level_in_band(x, y, z_lo, z_hi)
 }
 
-#[inline]
+#[inline(always)]
 fn has_metric_corner(
     columns: &ColumnGrid<(i32, u32)>,
     x: i32,
@@ -256,15 +298,10 @@ fn has_metric_corner(
     b_idx: u32,
     m: MetricStep<'_>,
 ) -> bool {
-    let Some(levels) = columns.get(x, y) else {
-        return false;
-    };
-    levels
-        .iter()
-        .any(|&(_, c)| m.ok(a_idx, c) && m.ok(b_idx as usize, c))
+    columns.any_entry(x, y, |_, c| m.ok(a_idx, c) && m.ok(b_idx as usize, c))
 }
 
-#[inline]
+#[inline(always)]
 fn has_level_metric(
     columns: &ColumnGrid<(i32, u32)>,
     x: i32,
@@ -276,12 +313,211 @@ fn has_level_metric(
     let Some(m) = metric else {
         return has_level(columns, x, y, band.0, band.1);
     };
-    let Some(levels) = columns.get(x, y) else {
+    columns.any_entry(x, y, |z, c| {
+        z >= band.0 && z <= band.1 && m.ok(pair.0, c) && m.ok(pair.1 as usize, c)
+    })
+}
+
+#[inline(always)]
+fn dense_has_level(
+    slots: &[DenseSlot],
+    values: &[(i32, u32)],
+    slot_idx: usize,
+    z_lo: i32,
+    z_hi: i32,
+) -> bool {
+    let s = slots[slot_idx];
+    if s.len == 0 {
         return false;
-    };
-    levels
-        .iter()
-        .any(|&(z, c)| z >= band.0 && z <= band.1 && m.ok(pair.0, c) && m.ok(pair.1 as usize, c))
+    }
+    if s.inline_z != i16::MIN {
+        let z = i32::from(s.inline_z);
+        return z >= z_lo && z <= z_hi;
+    }
+    let levels = &values[s.start as usize..s.start as usize + s.len as usize];
+    if levels.len() <= 8 {
+        levels.iter().any(|&(z, _)| z >= z_lo && z <= z_hi)
+    } else {
+        let pos = levels.partition_point(|&(z, _)| z < z_lo);
+        pos < levels.len() && levels[pos].0 <= z_hi
+    }
+}
+
+#[inline(always)]
+fn dense_has_metric_corner_bounds(
+    slots: &[DenseSlot],
+    values: &[(i32, u32)],
+    slot_idx: usize,
+    surface_z: &[f32],
+    z_m_lo: f32,
+    z_m_hi: f32,
+) -> bool {
+    let s = slots[slot_idx];
+    if s.len == 0 {
+        return false;
+    }
+    if s.inline_z != i16::MIN {
+        let zc = surface_z[s.start as usize];
+        return zc >= z_m_lo && zc <= z_m_hi;
+    }
+    let start = s.start as usize;
+    values[start..start + s.len as usize].iter().any(|&(_, c)| {
+        let zc = surface_z[c as usize];
+        zc >= z_m_lo && zc <= z_m_hi
+    })
+}
+
+#[inline(always)]
+fn dense_has_level_metric_bounds(
+    slots: &[DenseSlot],
+    values: &[(i32, u32)],
+    slot_idx: usize,
+    z_lo: i32,
+    z_hi: i32,
+    surface_z: &[f32],
+    z_m_lo: f32,
+    z_m_hi: f32,
+) -> bool {
+    let s = slots[slot_idx];
+    if s.len == 0 {
+        return false;
+    }
+    if s.inline_z != i16::MIN {
+        let z = i32::from(s.inline_z);
+        if z < z_lo || z > z_hi {
+            return false;
+        }
+        let zc = surface_z[s.start as usize];
+        return zc >= z_m_lo && zc <= z_m_hi;
+    }
+    let start = s.start as usize;
+    values[start..start + s.len as usize].iter().any(|&(z, c)| {
+        if z < z_lo || z > z_hi {
+            return false;
+        }
+        let zc = surface_z[c as usize];
+        zc >= z_m_lo && zc <= z_m_hi
+    })
+}
+
+/// Dense grid pre-resolved stencil step with flat slot offsets (zero multiplies in hot loop).
+#[derive(Clone, Copy, Debug)]
+struct DenseStencilStep {
+    /// Primary flat slot offset relative to `base`; `isize::MIN` skips primary.
+    primary_off: isize,
+    dlo: i32,
+    dhi: i32,
+    diag_mode: u8,
+    diag_a_off: isize,
+    diag_b_off: isize,
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn eval_stencil_dense_metric(
+    cell_z: i32,
+    base: usize,
+    slots: &[DenseSlot],
+    values: &[(i32, u32)],
+    steps: &[DenseStencilStep],
+    surface_z: &[f32],
+    z_m_lo: f32,
+    z_m_hi: f32,
+) -> bool {
+    let base_i = base as isize;
+    for &s in steps {
+        let z_lo = cell_z + s.dlo;
+        let z_hi = cell_z + s.dhi;
+        if s.primary_off != isize::MIN {
+            let slot_idx = (base_i + s.primary_off) as usize;
+            if !dense_has_level_metric_bounds(
+                slots, values, slot_idx, z_lo, z_hi, surface_z, z_m_lo, z_m_hi,
+            ) {
+                return false;
+            }
+        }
+        let ok = match s.diag_mode {
+            1 => {
+                dense_has_level_metric_bounds(
+                    slots,
+                    values,
+                    (base_i + s.diag_a_off) as usize,
+                    z_lo,
+                    z_hi,
+                    surface_z,
+                    z_m_lo,
+                    z_m_hi,
+                ) || dense_has_level_metric_bounds(
+                    slots,
+                    values,
+                    (base_i + s.diag_b_off) as usize,
+                    z_lo,
+                    z_hi,
+                    surface_z,
+                    z_m_lo,
+                    z_m_hi,
+                )
+            }
+            2 => {
+                dense_has_metric_corner_bounds(
+                    slots,
+                    values,
+                    (base_i + s.diag_a_off) as usize,
+                    surface_z,
+                    z_m_lo,
+                    z_m_hi,
+                ) && dense_has_metric_corner_bounds(
+                    slots,
+                    values,
+                    (base_i + s.diag_b_off) as usize,
+                    surface_z,
+                    z_m_lo,
+                    z_m_hi,
+                )
+            }
+            _ => true,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline(always)]
+fn eval_stencil_dense_grid(
+    cell_z: i32,
+    base: usize,
+    slots: &[DenseSlot],
+    values: &[(i32, u32)],
+    steps: &[DenseStencilStep],
+) -> bool {
+    let base_i = base as isize;
+    for &s in steps {
+        let z_lo = cell_z + s.dlo;
+        let z_hi = cell_z + s.dhi;
+        if s.primary_off != isize::MIN {
+            let slot_idx = (base_i + s.primary_off) as usize;
+            if !dense_has_level(slots, values, slot_idx, z_lo, z_hi) {
+                return false;
+            }
+        }
+        let ok = match s.diag_mode {
+            1 => {
+                dense_has_level(slots, values, (base_i + s.diag_a_off) as usize, z_lo, z_hi)
+                    || dense_has_level(slots, values, (base_i + s.diag_b_off) as usize, z_lo, z_hi)
+            }
+            2 => {
+                dense_has_level(slots, values, (base_i + s.diag_a_off) as usize, z_lo, z_hi)
+                    && dense_has_level(slots, values, (base_i + s.diag_b_off) as usize, z_lo, z_hi)
+            }
+            _ => true,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
 }
 
 #[inline]
@@ -397,12 +633,19 @@ impl AdjacencySpec {
         for ((dx, dy), entries) in by_col {
             let entry_start = rise_entries.len() as u32;
             let entry_len = entries.len() as u16;
+            let mut rise_idx = [u32::MAX; 4];
+            for (off, e) in entries.iter().enumerate() {
+                if (1..=4).contains(&e.rise) {
+                    rise_idx[(e.rise - 1) as usize] = entry_start + off as u32;
+                }
+            }
             rise_entries.extend(entries);
             rise_columns.push(RiseColumn {
                 dx,
                 dy,
                 entry_start,
                 entry_len,
+                rise_idx,
             });
         }
 
@@ -474,6 +717,117 @@ impl AdjacencySpec {
         push_diag(out, 1, 1, xp, yp);
     }
 
+    #[inline(always)]
+    fn find_rise_entry(&self, col: RiseColumn, rise: i32) -> Option<RiseEntry> {
+        if (1..=4).contains(&rise) {
+            let idx = col.rise_idx[(rise - 1) as usize];
+            return (idx != u32::MAX).then(|| self.rise_entries[idx as usize]);
+        }
+        let entries = &self.rise_entries
+            [col.entry_start as usize..(col.entry_start as usize + col.entry_len as usize)];
+        entries.iter().copied().find(|e| e.rise == rise)
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn push_rise_target_dense(
+        &self,
+        cell_idx: usize,
+        cell_z: i32,
+        src_z_m: f32,
+        base: usize,
+        slots: &[DenseSlot],
+        values: &[(i32, u32)],
+        dense_stencils: &[DenseStencilStep],
+        col: RiseColumn,
+        dz: i32,
+        rise: i32,
+        other: u32,
+        metric: Option<MetricStep<'_>>,
+        out: &mut Vec<(u32, f32)>,
+    ) {
+        let Some(entry) = self.find_rise_entry(col, rise) else {
+            return;
+        };
+        let (s_start, s_len) = if dz > 0 {
+            (entry.pos_start as usize, entry.pos_len as usize)
+        } else {
+            (entry.neg_start as usize, entry.neg_len as usize)
+        };
+        let steps = &dense_stencils[s_start..s_start + s_len];
+        let ok = if let Some(m) = metric {
+            let dst_z_m = m.surface_z[other as usize];
+            let dz_m = (dst_z_m - src_z_m).abs();
+            if dz_m > m.limit + 1e-4 {
+                return;
+            }
+            if entry.metric_max_slope > 0.0
+                && dz_m > entry.metric_max_slope * (entry.run * m.resolution).max(0.28) + 0.02
+            {
+                return;
+            }
+            let tol = m.limit + 1e-4;
+            let z_m_lo = src_z_m.max(dst_z_m) - tol;
+            let z_m_hi = src_z_m.min(dst_z_m) + tol;
+            eval_stencil_dense_metric(
+                cell_z,
+                base,
+                slots,
+                values,
+                steps,
+                m.surface_z,
+                z_m_lo,
+                z_m_hi,
+            )
+        } else {
+            if entry.metric_max_slope > 0.0 {
+                return;
+            }
+            let _ = cell_idx;
+            eval_stencil_dense_grid(cell_z, base, slots, values, steps)
+        };
+        if ok {
+            out.push((other, entry.cost));
+        }
+    }
+
+    #[inline(always)]
+    fn push_rise_target(
+        &self,
+        cell_idx: usize,
+        cell: SurfaceCell,
+        col: RiseColumn,
+        dz: i32,
+        rise: i32,
+        other: u32,
+        columns: &ColumnGrid<(i32, u32)>,
+        metric: Option<MetricStep<'_>>,
+        out: &mut Vec<(u32, f32)>,
+    ) {
+        let entries = &self.rise_entries
+            [col.entry_start as usize..(col.entry_start as usize + col.entry_len as usize)];
+        if let Some(entry) = entries.iter().find(|e| e.rise == rise) {
+            if !entry.allows_metric_slope(cell_idx, other, metric) {
+                return;
+            }
+            let (s_start, s_len) = if dz > 0 {
+                (entry.pos_start, entry.pos_len)
+            } else {
+                (entry.neg_start, entry.neg_len)
+            };
+            if eval_stencil(
+                cell_idx,
+                other,
+                cell,
+                self.stencil_slice(s_start, s_len),
+                columns,
+                metric,
+            ) {
+                out.push((other, entry.cost));
+            }
+        }
+    }
+
     #[inline]
     fn push_rise_for_col(
         &self,
@@ -487,29 +841,174 @@ impl AdjacencySpec {
         let Some(targets) = columns.get(cell.x + col.dx, cell.y + col.dy) else {
             return;
         };
-        let entries = &self.rise_entries
-            [col.entry_start as usize..(col.entry_start as usize + col.entry_len as usize)];
         for &(tz, other) in targets {
             let dz = tz - cell.z;
             let rise = dz.abs();
             if dz == 0 || rise > self.max_rise || !metric_step_ok(cell_idx, other, metric) {
                 continue;
             }
-            if let Some(entry) = entries.iter().find(|e| e.rise == rise) {
-                if !entry.allows_metric_slope(cell_idx, other, metric) {
+            self.push_rise_target(cell_idx, cell, col, dz, rise, other, columns, metric, out);
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn push_flat_neighbors_dense(
+        &self,
+        cell_idx: usize,
+        cell: SurfaceCell,
+        base: usize,
+        width: usize,
+        slots: &[DenseSlot],
+        values: &[(i32, u32)],
+        columns: &ColumnGrid<(i32, u32)>,
+        metric: Option<MetricStep<'_>>,
+        out: &mut Vec<(u32, f32)>,
+    ) {
+        let (x, y, z) = (cell.x, cell.y, cell.z);
+        let flat = metric.filter(|m| m.check_flat);
+        let find_slot_z = |slot_idx: usize| -> Option<u32> {
+            let s = slots[slot_idx];
+            if s.len == 0 {
+                return None;
+            }
+            if s.inline_z != i16::MIN {
+                return (i32::from(s.inline_z) == z).then_some(s.start);
+            }
+            let levels = &values[s.start as usize..s.start as usize + s.len as usize];
+            if levels.len() <= 8 {
+                levels.iter().find_map(|&(lz, idx)| (lz == z).then_some(idx))
+            } else {
+                levels
+                    .binary_search_by_key(&z, |&(lz, _)| lz)
+                    .ok()
+                    .map(|pos| levels[pos].1)
+            }
+        };
+        let filter_nb = |nb: Option<u32>| nb.filter(|&o| flat.is_none_or(|m| m.ok(cell_idx, o)));
+        let xm = filter_nb(find_slot_z(base - 1));
+        let xp = filter_nb(find_slot_z(base + 1));
+        let ym = filter_nb(find_slot_z(base - width));
+        let yp = filter_nb(find_slot_z(base + width));
+        let diag = self.diag_cost;
+        let push_diag = |out: &mut Vec<(u32, f32)>,
+                         slot_idx: usize,
+                         dx: i32,
+                         dy: i32,
+                         c1: Option<u32>,
+                         c2: Option<u32>| {
+            let Some(o) = find_slot_z(slot_idx) else {
+                return;
+            };
+            let ok = match (c1, c2) {
+                (Some(c1), Some(c2)) => diag_flat_ok(cell_idx, o, c1, c2, flat),
+                _ => metric.is_some_and(|m| {
+                    (!m.check_flat || m.ok(cell_idx, o))
+                        && has_metric_corner(columns, x + dx, y, cell_idx, o, m)
+                        && has_metric_corner(columns, x, y + dy, cell_idx, o, m)
+                }),
+            };
+            if ok {
+                out.push((o, diag));
+            }
+        };
+        let push_card = |out: &mut Vec<(u32, f32)>, nb: Option<u32>| {
+            if let Some(o) = nb {
+                out.push((o, 1.0));
+            }
+        };
+        push_diag(out, base - width - 1, -1, -1, xm, ym);
+        push_card(out, xm);
+        push_diag(out, base + width - 1, -1, 1, xm, yp);
+        push_card(out, ym);
+        push_card(out, yp);
+        push_diag(out, base - width + 1, 1, -1, xp, ym);
+        push_card(out, xp);
+        push_diag(out, base + width + 1, 1, 1, xp, yp);
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn fill_neighbors_dense(
+        &self,
+        cell_idx: usize,
+        cell: SurfaceCell,
+        base: usize,
+        width: usize,
+        slots: &[DenseSlot],
+        values: &[(i32, u32)],
+        rise_offsets: &[isize],
+        dense_stencils: &[DenseStencilStep],
+        columns: &ColumnGrid<(i32, u32)>,
+        all_flat: bool,
+        sorted_cells: bool,
+        metric: Option<MetricStep<'_>>,
+        out: &mut Vec<(u32, f32)>,
+    ) {
+        out.clear();
+        self.push_flat_neighbors_dense(
+            cell_idx, cell, base, width, slots, values, columns, metric, out,
+        );
+        let flat_len = out.len();
+        if !all_flat {
+            let max_rise = self.max_rise;
+            let src_z_m = metric.map_or(0.0_f32, |m| m.surface_z[cell_idx]);
+            for (&col, &off) in self.rise_columns.iter().zip(rise_offsets) {
+                let s = slots[(base as isize + off) as usize];
+                if s.len == 0 {
                     continue;
                 }
-                let (s_start, s_len) = if dz > 0 {
-                    (entry.pos_start, entry.pos_len)
+                if s.inline_z != i16::MIN {
+                    let dz = i32::from(s.inline_z) - cell.z;
+                    let rise = dz.abs();
+                    if dz == 0 || rise > max_rise {
+                        continue;
+                    }
+                    self.push_rise_target_dense(
+                        cell_idx,
+                        cell.z,
+                        src_z_m,
+                        base,
+                        slots,
+                        values,
+                        dense_stencils,
+                        col,
+                        dz,
+                        rise,
+                        s.start,
+                        metric,
+                        out,
+                    );
                 } else {
-                    (entry.neg_start, entry.neg_len)
-                };
-                if eval_stencil(
-                    cell_idx, other, cell, self.stencil_slice(s_start, s_len), columns, metric,
-                ) {
-                    out.push((other, entry.cost));
+                    let start = s.start as usize;
+                    let targets = &values[start..start + s.len as usize];
+                    for &(tz, other) in targets {
+                        let dz = tz - cell.z;
+                        let rise = dz.abs();
+                        if dz == 0 || rise > max_rise {
+                            continue;
+                        }
+                        self.push_rise_target_dense(
+                            cell_idx,
+                            cell.z,
+                            src_z_m,
+                            base,
+                            slots,
+                            values,
+                            dense_stencils,
+                            col,
+                            dz,
+                            rise,
+                            other,
+                            metric,
+                            out,
+                        );
+                    }
                 }
             }
+        }
+        if !sorted_cells || out.len() > flat_len {
+            out.sort_unstable_by_key(|&(other, cost)| (other, cost.to_bits()));
         }
     }
 
@@ -578,24 +1077,176 @@ pub(crate) fn build_adjacency_with_spec_metric(
     let all_flat = spec.rise_columns.is_empty() || cells.iter().all(|c| c.z == z0);
     let sorted_cells = cells.windows(2).all(|w| w[0] < w[1]);
 
-    let mut offsets = Vec::with_capacity(n + 1);
-    let mut edges = Vec::with_capacity(n.saturating_mul(10));
-    let mut scratch = Vec::with_capacity(32);
-    offsets.push(0u32);
-    for (cell_idx, &cell) in cells.iter().enumerate() {
-        spec.fill_neighbors(
-            cell_idx,
-            cell,
-            columns,
-            all_flat,
-            sorted_cells,
-            metric,
-            &mut scratch,
-        );
-        edges.extend_from_slice(&scratch);
-        offsets.push(edges.len() as u32);
+    let dense = columns.dense_parts();
+    let max_reach = spec
+        .rise_columns
+        .iter()
+        .map(|c| c.dx.abs().max(c.dy.abs()))
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let rise_offsets: Vec<isize> = dense.map_or_else(Vec::new, |(_, _, width, _, _, _)| {
+        spec.rise_columns
+            .iter()
+            .map(|c| (c.dy as isize) * (width as isize) + (c.dx as isize))
+            .collect()
+    });
+    let dense_stencils: Vec<DenseStencilStep> = dense.map_or_else(Vec::new, |(_, _, width, _, _, _)| {
+        let w = width as isize;
+        spec.stencils
+            .iter()
+            .map(|s| DenseStencilStep {
+                primary_off: if s.ox != i32::MIN {
+                    (s.oy as isize) * w + (s.ox as isize)
+                } else {
+                    isize::MIN
+                },
+                dlo: s.dlo,
+                dhi: s.dhi,
+                diag_mode: s.diag_mode,
+                diag_a_off: (s.diag_ay as isize) * w + (s.diag_ax as isize),
+                diag_b_off: (s.diag_by as isize) * w + (s.diag_bx as isize),
+            })
+            .collect()
+    });
+    let rise_offsets_ref = rise_offsets.as_slice();
+    let dense_stencils_ref = dense_stencils.as_slice();
+
+    let fill_range = |start: usize,
+                      end: usize,
+                      degs: &mut Vec<u32>,
+                      targets: &mut Vec<u32>,
+                      costs: &mut Vec<f32>| {
+        let mut scratch = Vec::with_capacity(32);
+        if let Some((min_x, min_y, width, height, slots, values)) = dense {
+            let x_hi = width as i32 - max_reach;
+            let y_hi = height as i32 - max_reach;
+            for cell_idx in start..end {
+                let cell = cells[cell_idx];
+                let lx = cell.x - min_x;
+                let ly = cell.y - min_y;
+                if lx >= max_reach && lx < x_hi && ly >= max_reach && ly < y_hi {
+                    let base = (ly as usize) * width + (lx as usize);
+                    spec.fill_neighbors_dense(
+                        cell_idx,
+                        cell,
+                        base,
+                        width,
+                        slots,
+                        values,
+                        rise_offsets_ref,
+                        dense_stencils_ref,
+                        columns,
+                        all_flat,
+                        sorted_cells,
+                        metric,
+                        &mut scratch,
+                    );
+                } else {
+                    spec.fill_neighbors(
+                        cell_idx,
+                        cell,
+                        columns,
+                        all_flat,
+                        sorted_cells,
+                        metric,
+                        &mut scratch,
+                    );
+                }
+                for &(nb, cost) in &scratch {
+                    targets.push(nb);
+                    costs.push(cost);
+                }
+                degs.push(scratch.len() as u32);
+            }
+        } else {
+            for cell_idx in start..end {
+                spec.fill_neighbors(
+                    cell_idx,
+                    cells[cell_idx],
+                    columns,
+                    all_flat,
+                    sorted_cells,
+                    metric,
+                    &mut scratch,
+                );
+                for &(nb, cost) in &scratch {
+                    targets.push(nb);
+                    costs.push(cost);
+                }
+                degs.push(scratch.len() as u32);
+            }
+        }
+    };
+
+    let workers = if n >= 32_768 {
+        compute_workers_smt()
+    } else if n >= 4_096 {
+        compute_workers()
+    } else {
+        1
+    };
+    if workers <= 1 {
+        let mut offsets = Vec::with_capacity(n + 1);
+        let mut targets = Vec::with_capacity(n.saturating_mul(10));
+        let mut costs = Vec::with_capacity(n.saturating_mul(10));
+        let mut degs = Vec::with_capacity(n);
+        fill_range(0, n, &mut degs, &mut targets, &mut costs);
+        offsets.push(0u32);
+        let mut acc = 0u32;
+        for d in degs {
+            acc += d;
+            offsets.push(acc);
+        }
+        return CsrAdjacency { offsets, targets, costs };
     }
-    CsrAdjacency { offsets, edges }
+
+    let num_chunks = (workers * 4).min(n.div_ceil(512)).max(workers);
+    let chunk_size = n.div_ceil(num_chunks);
+    let next_chunk = std::sync::atomic::AtomicUsize::new(0);
+    let next_ref = &next_chunk;
+    let fill_ref = &fill_range;
+    let mut parts: Vec<(usize, Vec<u32>, Vec<u32>, Vec<f32>)> =
+        parallel_map_workers(workers, |_, _| {
+            let mut local = Vec::new();
+            loop {
+                let cid = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if cid >= num_chunks {
+                    break;
+                }
+                let start = cid * chunk_size;
+                if start >= n {
+                    break;
+                }
+                let end = (start + chunk_size).min(n);
+                let len = end - start;
+                let mut degs = Vec::with_capacity(len);
+                let mut targets = Vec::with_capacity(len.saturating_mul(10));
+                let mut costs = Vec::with_capacity(len.saturating_mul(10));
+                fill_ref(start, end, &mut degs, &mut targets, &mut costs);
+                local.push((cid, degs, targets, costs));
+            }
+            local
+        })
+        .into_iter()
+        .flatten()
+        .collect();
+    parts.sort_unstable_by_key(|p| p.0);
+    let total_edges: usize = parts.iter().map(|p| p.2.len()).sum();
+    let mut offsets = Vec::with_capacity(n + 1);
+    let mut targets = Vec::with_capacity(total_edges);
+    let mut costs = Vec::with_capacity(total_edges);
+    offsets.push(0u32);
+    let mut acc = 0u32;
+    for (_, degs, part_targets, part_costs) in parts {
+        for d in degs {
+            acc += d;
+            offsets.push(acc);
+        }
+        targets.extend_from_slice(&part_targets);
+        costs.extend_from_slice(&part_costs);
+    }
+    CsrAdjacency { offsets, targets, costs }
 }
 
 #[cfg(test)]
@@ -610,11 +1261,11 @@ mod tests {
 
         #[inline]
         pub(crate) fn has_edge(&self, from: usize, to: u32) -> bool {
-            let links = self.neighbors(from);
+            let links = self.targets(from);
             if links.len() <= 16 {
-                links.iter().any(|&(nb, _)| nb == to)
+                links.contains(&to)
             } else {
-                links.binary_search_by_key(&to, |&(nb, _)| nb).is_ok()
+                links.binary_search(&to).is_ok()
             }
         }
     }
@@ -909,10 +1560,11 @@ mod tests {
             let mut scratch = Vec::new();
             assert_eq!(csr.len(), expected.len());
             for (i, &cell) in cells.iter().enumerate() {
-                let got_bits: Vec<(u32, u32)> = csr
-                    .neighbors(i)
+                let (tgs, cs) = csr.neighbors_slices(i);
+                let got_bits: Vec<(u32, u32)> = tgs
                     .iter()
-                    .map(|&(nb, c)| (nb, c.to_bits()))
+                    .zip(cs)
+                    .map(|(&nb, &c)| (nb, c.to_bits()))
                     .collect();
                 let exp_bits: Vec<(u32, u32)> = expected[i]
                     .iter()
@@ -959,10 +1611,11 @@ mod tests {
             let expected = reference_build_adjacency(&cells, &columns, GraphConfig::default());
             let csr = build_adjacency_with_columns(&cells, &columns, GraphConfig::default());
             for (i, exp) in expected.iter().enumerate() {
-                let got_bits: Vec<(u32, u32)> = csr
-                    .neighbors(i)
+                let (tgs, cs) = csr.neighbors_slices(i);
+                let got_bits: Vec<(u32, u32)> = tgs
                     .iter()
-                    .map(|&(nb, c)| (nb, c.to_bits()))
+                    .zip(cs)
+                    .map(|(&nb, &c)| (nb, c.to_bits()))
                     .collect();
                 let exp_bits: Vec<(u32, u32)> =
                     exp.iter().map(|&(nb, c)| (nb, c.to_bits())).collect();

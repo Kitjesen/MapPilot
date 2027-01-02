@@ -15,6 +15,3 @@ path = "src/bin/headless.rs"
 
 [dependencies]
 lingtu_map_io = { path = "../../maps/map_io" }
-
-[features]
-default = []

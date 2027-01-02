@@ -77,6 +77,16 @@ impl Index {
         self.surface.get(x, y)
     }
 
+    #[inline(always)]
+    pub(crate) fn any_surface_entry(
+        &self,
+        x: i32,
+        y: i32,
+        f: impl FnMut(i32, u32) -> bool,
+    ) -> bool {
+        self.surface.any_entry(x, y, f)
+    }
+
     #[inline]
     pub(crate) fn occupied_levels(&self, x: i32, y: i32) -> Option<&[i32]> {
         self.occupied.get(x, y)

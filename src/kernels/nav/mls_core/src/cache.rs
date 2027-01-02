@@ -574,7 +574,7 @@ pub(crate) fn load_from_file(
         && resolution.is_some_and(|rv| crate::adjacency::MetricStep::check_flat_for(s.metric_step_limit_m, rv));
     let built_query = query::Surface::from_built(
         edges::BuiltGraphCache {
-            cells: all_cells, columns, adjacency: None, wall, stair_exempt: None,
+            cells: all_cells, columns, adjacency: None, allowed_adjacency: None, wall, stair_exempt: None,
             surface_z: (!surface_z.is_empty()).then_some(surface_z),
             metric_step_limit_m: s.metric_step_limit_m,
             metric_wall_clearance_cells: s.metric_wall_clearance_cells,

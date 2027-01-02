@@ -1,8 +1,10 @@
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
 use crate::adjacency::CsrAdjacency;
-use crate::fast_grid::{ColumnGrid, OrderedF32};
+use crate::fast_grid::{
+    compute_workers, compute_workers_smt, f32_to_radix_key, parallel_map_workers, ColumnGrid,
+    DenseSlot,
+};
 use crate::{GraphConfig, SurfaceCell};
 
 pub(crate) const MIN_COMPONENT_CELLS: usize = 4;
@@ -18,31 +20,143 @@ const DIRS_8: [(i32, i32, f32); 8] = [
     (-1, -1, std::f32::consts::SQRT_2),
 ];
 
-type MinQueue = BinaryHeap<Reverse<(OrderedF32, u32)>>;
-
-fn finish_wall_dijkstra(
-    mut distance: Vec<f32>,
-    mut queue: MinQueue,
+/// Exact parallel Δ=0.5 bucketed Dijkstra for wall distances.
+///
+/// Every edge in `CsrAdjacency` has `cost >= 1.0`, so relaxing any vertex in bucket `b`
+/// (`0.5*b <= d < 0.5*(b+1)`) strictly lands in bucket `>= b + 2`. Every vertex in bucket `b`
+/// is therefore already finalized when `b` opens, allowing lock-free parallel relaxation via
+/// `AtomicU32::fetch_min` on non-negative IEEE-754 `f32::to_bits()`.
+fn finish_wall_dijkstra_buckets(
+    n: usize,
+    seeds: &[(u32, f32)],
     adjacency: &CsrAdjacency,
 ) -> Vec<f32> {
-    if queue.is_empty() {
-        return vec![0.0; distance.len()];
+    if seeds.is_empty() {
+        return vec![0.0; n];
     }
-    while let Some(Reverse((OrderedF32(cost), current_u32))) = queue.pop() {
-        let current = current_u32 as usize;
-        if cost > distance[current] + 1e-6 {
-            continue;
-        }
-        for &(next_u32, edge_cost) in adjacency.neighbors(current) {
-            let next = next_u32 as usize;
-            let next_cost = cost + edge_cost;
-            if next_cost + 1e-6 < distance[next] {
-                distance[next] = next_cost;
-                queue.push(Reverse((OrderedF32(next_cost), next_u32)));
+    let inf_bits = f32::INFINITY.to_bits();
+    let dist: Vec<AtomicU32> = (0..n).map(|_| AtomicU32::new(inf_bits)).collect();
+    let mut in_bucket = vec![u32::MAX; n];
+    let mut buckets: Vec<Vec<u32>> = Vec::with_capacity(64);
+    let mut remaining = 0usize;
+
+    for &(idx_u32, sd) in seeds {
+        let idx = idx_u32 as usize;
+        let bits = if sd <= 0.0 { 0u32 } else { sd.to_bits() };
+        let prev = dist[idx].fetch_min(bits, Ordering::Relaxed);
+        if bits < prev {
+            let b = ((f32::from_bits(bits) * 2.0) as usize).min(1_000_000);
+            if b >= buckets.len() {
+                buckets.resize_with(b + 1, Vec::new);
+            }
+            if in_bucket[idx] != b as u32 {
+                in_bucket[idx] = b as u32;
+                buckets[b].push(idx_u32);
+                remaining += 1;
             }
         }
     }
-    distance
+
+    let workers = if n >= 8_192 { compute_workers() } else { 1 };
+    let dist_ref = dist.as_slice();
+    let mut b = 0usize;
+    while remaining > 0 && b < buckets.len() {
+        let cur = std::mem::take(&mut buckets[b]);
+        if cur.is_empty() {
+            b += 1;
+            continue;
+        }
+        remaining -= cur.len();
+        let b_u32 = b as u32;
+        if workers <= 1 || cur.len() < 2_048 {
+            for &u_u32 in &cur {
+                let u = u_u32 as usize;
+                let cost = f32::from_bits(dist_ref[u].load(Ordering::Relaxed));
+                if ((cost * 2.0) as u32) != b_u32 {
+                    continue;
+                }
+                let (tgs, cs) = adjacency.neighbors_slices(u);
+                for i in 0..tgs.len() {
+                    let v_u32 = tgs[i];
+                    let v = v_u32 as usize;
+                    let next_cost = cost + cs[i];
+                    let next_bits = next_cost.to_bits();
+                    let old_bits = dist_ref[v].load(Ordering::Relaxed);
+                    if next_bits >= old_bits {
+                        continue;
+                    }
+                    dist_ref[v].store(next_bits, Ordering::Relaxed);
+                    let nb = ((next_cost * 2.0) as usize).min(1_000_000);
+                    if in_bucket[v] != nb as u32 {
+                        in_bucket[v] = nb as u32;
+                        if nb >= buckets.len() {
+                            buckets.resize_with(nb + 1, Vec::new);
+                        }
+                        buckets[nb].push(v_u32);
+                        remaining += 1;
+                    }
+                }
+            }
+        } else {
+            let cur_ref = cur.as_slice();
+            let active_w = if cur_ref.len() < 8_192 {
+                workers.min(4)
+            } else {
+                workers
+            };
+            let chunk = cur_ref.len().div_ceil(active_w);
+            let updates: Vec<Vec<(u32, u32)>> = parallel_map_workers(active_w, |tid, _| {
+                let start = tid * chunk;
+                let end = (start + chunk).min(cur_ref.len());
+                if start >= end {
+                    return Vec::new();
+                }
+                let mut local = Vec::with_capacity((end - start).saturating_mul(2));
+                for &u_u32 in &cur_ref[start..end] {
+                    let u = u_u32 as usize;
+                    let cost = f32::from_bits(dist_ref[u].load(Ordering::Relaxed));
+                    if ((cost * 2.0) as u32) != b_u32 {
+                        continue;
+                    }
+                    let (tgs, cs) = adjacency.neighbors_slices(u);
+                    for i in 0..tgs.len() {
+                        let v_u32 = tgs[i];
+                        let v = v_u32 as usize;
+                        let next_cost = cost + cs[i];
+                        let next_bits = next_cost.to_bits();
+                        if next_bits >= dist_ref[v].load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        let prev = dist_ref[v].fetch_min(next_bits, Ordering::Relaxed);
+                        if next_bits < prev {
+                            let nb = ((next_cost * 2.0) as u32).min(1_000_000);
+                            local.push((nb, v_u32));
+                        }
+                    }
+                }
+                local
+            });
+            for part in updates {
+                for (nb_u32, v_u32) in part {
+                    let v = v_u32 as usize;
+                    if in_bucket[v] != nb_u32 {
+                        in_bucket[v] = nb_u32;
+                        let nb = nb_u32 as usize;
+                        if nb >= buckets.len() {
+                            buckets.resize_with(nb + 1, Vec::new);
+                        }
+                        buckets[nb].push(v_u32);
+                        remaining += 1;
+                    }
+                }
+            }
+        }
+        b += 1;
+    }
+
+    dist.into_iter()
+        .map(|a| f32::from_bits(a.into_inner()))
+        .collect()
 }
 
 /// Metric occupied-voxel clearance context for Z-phase-invariant wall detection.
@@ -143,17 +257,65 @@ pub(crate) fn wall_distances_grid_with_occupied_metric(
         .map(OccCheck::Metric)
         .or_else(|| occupied_clearance.map(|(g, c)| OccCheck::Grid(g, c)));
 
-    let mut distance = vec![f32::INFINITY; cells.len()];
-    let mut queue = MinQueue::new();
-    for (idx, &cell) in cells.iter().enumerate() {
-        if let Some(sd) = wall_seed_distance(idx, cell, columns, step_cells, occ, metric_step, resolution) {
-            if sd + 1e-6 < distance[idx] {
-                distance[idx] = sd;
-                queue.push(Reverse((OrderedF32(sd), idx as u32)));
+    let n = cells.len();
+    let workers = if n >= 32_768 {
+        compute_workers_smt()
+    } else if n >= 8_192 {
+        compute_workers()
+    } else {
+        1
+    };
+    let seeds: Vec<(u32, f32)> = if workers <= 1 {
+        let mut out = Vec::new();
+        for (idx, &cell) in cells.iter().enumerate() {
+            if let Some(sd) =
+                wall_seed_distance(idx, cell, columns, step_cells, occ, metric_step, resolution)
+            {
+                out.push((idx as u32, sd));
             }
         }
-    }
-    finish_wall_dijkstra(distance, queue, adjacency)
+        out
+    } else {
+        let num_chunks = (workers * 4).min(n.div_ceil(512)).max(workers);
+        let chunk_size = n.div_ceil(num_chunks);
+        let next_chunk = std::sync::atomic::AtomicUsize::new(0);
+        let next_ref = &next_chunk;
+        let parts = parallel_map_workers(workers, |_, _| {
+            let mut local = Vec::new();
+            loop {
+                let cid = next_ref.fetch_add(1, Ordering::Relaxed);
+                if cid >= num_chunks {
+                    break;
+                }
+                let start = cid * chunk_size;
+                if start >= n {
+                    break;
+                }
+                let end = (start + chunk_size).min(n);
+                for idx in start..end {
+                    if let Some(sd) = wall_seed_distance(
+                        idx,
+                        cells[idx],
+                        columns,
+                        step_cells,
+                        occ,
+                        metric_step,
+                        resolution,
+                    ) {
+                        local.push((idx as u32, sd));
+                    }
+                }
+            }
+            local
+        });
+        let total: usize = parts.iter().map(Vec::len).sum();
+        let mut merged = Vec::with_capacity(total);
+        for part in parts {
+            merged.extend_from_slice(&part);
+        }
+        merged
+    };
+    finish_wall_dijkstra_buckets(n, &seeds, adjacency)
 }
 
 #[inline(always)]
@@ -423,6 +585,24 @@ struct StairCtx<'a> {
     drop_thresh: f32,
 }
 
+#[inline(always)]
+fn dense_slot_has_band(s: DenseSlot, values: &[(i32, u32)], z_lo: i32, z_hi: i32) -> bool {
+    if s.len == 0 {
+        return false;
+    }
+    if s.inline_z != i16::MIN {
+        let z = i32::from(s.inline_z);
+        return z >= z_lo && z <= z_hi;
+    }
+    let levels = &values[s.start as usize..s.start as usize + s.len as usize];
+    if levels.len() <= 8 {
+        levels.iter().any(|&(z, _)| z >= z_lo && z <= z_hi)
+    } else {
+        let pos = levels.partition_point(|&(z, _)| z < z_lo);
+        pos < levels.len() && levels[pos].0 <= z_hi
+    }
+}
+
 impl StairCtx<'_> {
     #[inline(always)]
     fn z_of(self, idx: usize) -> f32 {
@@ -431,14 +611,12 @@ impl StairCtx<'_> {
 
     #[inline(always)]
     fn has_corner(self, x: i32, y: i32, z_lo: i32, z_hi: i32) -> bool {
-        self.columns.get(x, y).is_some_and(|lvls| {
-            lvls.iter()
-                .any(|&(tz, _)| tz >= z_lo - self.step_cells && tz <= z_hi + self.step_cells)
-        })
+        self.columns
+            .has_level_in_band(x, y, z_lo - self.step_cells, z_hi + self.step_cells)
     }
 
     #[inline(always)]
-    fn walkable_step(self, u: usize, cu: SurfaceCell, dx: i32, dy: i32, run: f32, tz: i32, v: usize) -> bool {
+    fn walkable_step_no_corner(self, u: usize, cu: SurfaceCell, run: f32, tz: i32, v: usize) -> bool {
         if (tz - cu.z).abs() > self.step_cells {
             return false;
         }
@@ -447,9 +625,20 @@ impl StairCtx<'_> {
             if self.metric_limit > 0.0 && dz_m > self.metric_limit + 1e-4 {
                 return false;
             }
-            if self.max_slope > 0.0 && dz_m > 0.01 && dz_m > self.max_slope * (run * self.res).max(0.28) + 0.02 {
+            if self.max_slope > 0.0
+                && dz_m > 0.01
+                && dz_m > self.max_slope * (run * self.res).max(0.28) + 0.02
+            {
                 return false;
             }
+        }
+        true
+    }
+
+    #[inline(always)]
+    fn walkable_step(self, u: usize, cu: SurfaceCell, dx: i32, dy: i32, run: f32, tz: i32, v: usize) -> bool {
+        if !self.walkable_step_no_corner(u, cu, run, tz, v) {
+            return false;
         }
         if dx != 0 && dy != 0 {
             let (zlo, zhi) = (cu.z.min(tz), cu.z.max(tz));
@@ -462,22 +651,150 @@ impl StairCtx<'_> {
         true
     }
 
-    /// Visit every 8-connected walkable neighbor of `u`, stopping early when `f` returns `false`.
+    /// Visit 8-connected walkable neighbors of `u` that satisfy cheap prefilter `keep(state, v)`
+    /// BEFORE evaluating `walkable_step` or diagonal corners. Preloads the 4 cardinal
+    /// `DenseSlot`s once so interior diagonal corner checks incur zero bounds checks or lookups.
     #[inline(always)]
-    fn for_each_walkable_nb(self, u: usize, mut f: impl FnMut(i32, i32, f32, usize) -> bool) -> bool {
+    fn for_each_walkable_nb_with<S>(
+        self,
+        u: usize,
+        state: &mut S,
+        mut keep: impl FnMut(&S, usize) -> bool,
+        mut f: impl FnMut(&mut S, i32, i32, f32, usize) -> bool,
+    ) -> bool {
         let cu = self.cells[u];
-        for &(dx, dy, run) in &DIRS_8 {
-            let Some(lvls) = self.columns.get(cu.x + dx, cu.y + dy) else {
-                continue;
-            };
-            for &(tz, v_u32) in lvls {
-                let v = v_u32 as usize;
-                if self.walkable_step(u, cu, dx, dy, run, tz, v) && !f(dx, dy, run, v) {
-                    return false;
+        if let Some((min_x, min_y, width, height, slots, values)) = self.columns.dense_parts() {
+            let lx = cu.x - min_x;
+            let ly = cu.y - min_y;
+            if lx >= 1 && lx + 1 < width as i32 && ly >= 1 && ly + 1 < height as i32 {
+                let base = (ly as usize) * width + (lx as usize);
+                let s_xp = slots[base + 1];
+                let s_xm = slots[base - 1];
+                let s_yp = slots[base + width];
+                let s_ym = slots[base - width];
+                let cardinals: [(i32, i32, DenseSlot); 4] = [
+                    (1, 0, s_xp),
+                    (-1, 0, s_xm),
+                    (0, 1, s_yp),
+                    (0, -1, s_ym),
+                ];
+                for (dx, dy, s) in cardinals {
+                    if s.len == 0 {
+                        continue;
+                    }
+                    if s.inline_z != i16::MIN {
+                        let v = s.start as usize;
+                        if keep(state, v)
+                            && self.walkable_step_no_corner(u, cu, 1.0, i32::from(s.inline_z), v)
+                            && !f(state, dx, dy, 1.0, v)
+                        {
+                            return false;
+                        }
+                    } else {
+                        let start = s.start as usize;
+                        for &(tz, v_u32) in &values[start..start + s.len as usize] {
+                            let v = v_u32 as usize;
+                            if keep(state, v)
+                                && self.walkable_step_no_corner(u, cu, 1.0, tz, v)
+                                && !f(state, dx, dy, 1.0, v)
+                            {
+                                return false;
+                            }
+                        }
+                    }
                 }
+                let diags: [(i32, i32, usize, DenseSlot, DenseSlot); 4] = [
+                    (1, 1, base + width + 1, s_xp, s_yp),
+                    (1, -1, base - width + 1, s_xp, s_ym),
+                    (-1, 1, base + width - 1, s_xm, s_yp),
+                    (-1, -1, base - width - 1, s_xm, s_ym),
+                ];
+                let step = self.step_cells;
+                for (dx, dy, d_idx, c1, c2) in diags {
+                    let s = slots[d_idx];
+                    if s.len == 0 || (c1.len == 0 && c2.len == 0) {
+                        continue;
+                    }
+                    if s.inline_z != i16::MIN {
+                        let v = s.start as usize;
+                        if !keep(state, v) {
+                            continue;
+                        }
+                        let tz = i32::from(s.inline_z);
+                        if !self.walkable_step_no_corner(u, cu, std::f32::consts::SQRT_2, tz, v) {
+                            continue;
+                        }
+                        let zlo = cu.z.min(tz) - step;
+                        let zhi = cu.z.max(tz) + step;
+                        if (dense_slot_has_band(c1, values, zlo, zhi)
+                            || dense_slot_has_band(c2, values, zlo, zhi))
+                            && !f(state, dx, dy, std::f32::consts::SQRT_2, v)
+                        {
+                            return false;
+                        }
+                    } else {
+                        let start = s.start as usize;
+                        for &(tz, v_u32) in &values[start..start + s.len as usize] {
+                            let v = v_u32 as usize;
+                            if !keep(state, v)
+                                || !self.walkable_step_no_corner(
+                                    u,
+                                    cu,
+                                    std::f32::consts::SQRT_2,
+                                    tz,
+                                    v,
+                                )
+                            {
+                                continue;
+                            }
+                            let zlo = cu.z.min(tz) - step;
+                            let zhi = cu.z.max(tz) + step;
+                            if (dense_slot_has_band(c1, values, zlo, zhi)
+                                || dense_slot_has_band(c2, values, zlo, zhi))
+                                && !f(state, dx, dy, std::f32::consts::SQRT_2, v)
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                return true;
+            }
+        }
+        for &(dx, dy, run) in &DIRS_8 {
+            let stop = self.columns.any_entry(cu.x + dx, cu.y + dy, |tz, v_u32| {
+                let v = v_u32 as usize;
+                keep(state, v)
+                    && self.walkable_step(u, cu, dx, dy, run, tz, v)
+                    && !f(state, dx, dy, run, v)
+            });
+            if stop {
+                return false;
             }
         }
         true
+    }
+
+    #[inline(always)]
+    fn for_each_walkable_nb_filtered(
+        self,
+        u: usize,
+        mut keep: impl FnMut(usize) -> bool,
+        mut f: impl FnMut(i32, i32, f32, usize) -> bool,
+    ) -> bool {
+        let mut unit = ();
+        self.for_each_walkable_nb_with(u, &mut unit, |_, v| keep(v), |_, dx, dy, run, v| {
+            f(dx, dy, run, v)
+        })
+    }
+
+    /// Visit every 8-connected walkable neighbor of `u`, stopping early when `f` returns `false`.
+    #[inline(always)]
+    fn for_each_walkable_nb(self, u: usize, mut f: impl FnMut(i32, i32, f32, usize) -> bool) -> bool {
+        let mut unit = ();
+        self.for_each_walkable_nb_with(u, &mut unit, |_, _| true, |_, dx, dy, run, v| {
+            f(dx, dy, run, v)
+        })
     }
 
     // Reject narrow elevated crests / balustrade tops (`wall < 0.8` with no adjacent
@@ -588,10 +905,11 @@ pub(crate) fn compute_stair_exempt(
 
     // Pass 1: seed `wall < clearance` non-crest cells with a walkable stepped neighbor
     // exceeding `min_step * run` (uniform >= 8 deg slope across cardinal & diagonal hops).
+    // Evaluate cheap neighbor slope BEFORE `is_narrow_elevated_crest` (skips 95%+ flat cells).
     let (mut mark, mut frontier, mut marked_list) = (vec![0u8; n], Vec::new(), Vec::new());
-    for u in 0..n {
-        if is_open(u) || wall[u] + 1e-4 < stair_min_wall || ctx.is_narrow_elevated_crest(u) {
-            continue;
+    let pass1_check = |u: usize| -> bool {
+        if is_open(u) || wall[u] + 1e-4 < stair_min_wall {
+            return false;
         }
         let zu = ctx.z_of(u);
         let (mut has_up, mut has_down, mut flat_on_open_floor) = (false, false, false);
@@ -607,10 +925,45 @@ pub(crate) fn compute_stair_exempt(
             }
             true
         });
-        if (has_up || has_down) && !(flat_on_open_floor && !(has_up && has_down)) {
-            mark[u] = 2;
-            frontier.push(u as u32);
-            marked_list.push(u as u32);
+        (has_up || has_down)
+            && !(flat_on_open_floor && !(has_up && has_down))
+            && !ctx.is_narrow_elevated_crest(u)
+    };
+    let workers = if n >= 32_768 {
+        compute_workers_smt()
+    } else if n >= 8_192 {
+        compute_workers()
+    } else {
+        1
+    };
+    if workers <= 1 {
+        for u in 0..n {
+            if pass1_check(u) {
+                mark[u] = 2;
+                frontier.push(u as u32);
+                marked_list.push(u as u32);
+            }
+        }
+    } else {
+        let chunk = n.div_ceil(workers);
+        let p1_ref = &pass1_check;
+        let parts: Vec<Vec<u32>> = parallel_map_workers(workers, |tid, _| {
+            let start = tid * chunk;
+            let end = (start + chunk).min(n);
+            let mut out = Vec::new();
+            for u in start..end {
+                if p1_ref(u) {
+                    out.push(u as u32);
+                }
+            }
+            out
+        });
+        for part in parts {
+            for u_u32 in part {
+                mark[u_u32 as usize] = 2;
+                frontier.push(u_u32);
+                marked_list.push(u_u32);
+            }
         }
     }
     if frontier.is_empty() {
@@ -618,28 +971,102 @@ pub(crate) fn compute_stair_exempt(
     }
 
     // Pass 2: resolution-scaled landing connectors (`wall >= landing_min_wall`).
+    // Parallel level-synchronous BFS when frontier is non-trivial.
     if landing_min_wall + 1e-4 < clearance {
-        let mut next_frontier = Vec::new();
-        for _ in 0..dilate_hops {
-            next_frontier.clear();
-            for &u_u32 in &frontier {
-                ctx.for_each_walkable_nb(u_u32 as usize, |_, _, _, v| {
-                    if mark[v] == 0
-                        && !is_open(v)
-                        && wall[v] + 1e-4 >= landing_min_wall
-                        && !ctx.is_narrow_elevated_crest(v)
-                    {
-                        mark[v] = 1;
-                        marked_list.push(v as u32);
-                        next_frontier.push(v as u32);
+        if workers <= 1 || n < 8_192 {
+            let mut next_frontier = Vec::new();
+            for _ in 0..dilate_hops {
+                next_frontier.clear();
+                for &u_u32 in &frontier {
+                    let mut st = (&mut mark, &mut marked_list, &mut next_frontier);
+                    ctx.for_each_walkable_nb_with(
+                        u_u32 as usize,
+                        &mut st,
+                        |s, v| s.0[v] == 0 && !is_open(v) && wall[v] + 1e-4 >= landing_min_wall,
+                        |s, _, _, _, v| {
+                            if !ctx.is_narrow_elevated_crest(v) {
+                                s.0[v] = 1;
+                                s.1.push(v as u32);
+                                s.2.push(v as u32);
+                            }
+                            true
+                        },
+                    );
+                }
+                if next_frontier.is_empty() {
+                    break;
+                }
+                std::mem::swap(&mut frontier, &mut next_frontier);
+            }
+        } else {
+            let mark_atomic: Vec<AtomicU8> = mark.iter().map(|&m| AtomicU8::new(m)).collect();
+            let ma_ref = mark_atomic.as_slice();
+            for _ in 0..dilate_hops {
+                let f_ref = frontier.as_slice();
+                let next_frontier: Vec<u32> = if f_ref.len() < 256 {
+                    let mut out = Vec::new();
+                    for &u_u32 in f_ref {
+                        ctx.for_each_walkable_nb_filtered(
+                            u_u32 as usize,
+                            |v| {
+                                ma_ref[v].load(Ordering::Relaxed) == 0
+                                    && !is_open(v)
+                                    && wall[v] + 1e-4 >= landing_min_wall
+                            },
+                            |_, _, _, v| {
+                                if !ctx.is_narrow_elevated_crest(v)
+                                    && ma_ref[v].swap(1, Ordering::Relaxed) == 0
+                                {
+                                    out.push(v as u32);
+                                }
+                                true
+                            },
+                        );
                     }
-                    true
-                });
+                    out
+                } else {
+                    let w_active = workers.min(f_ref.len().div_ceil(128)).max(1);
+                    let chunk = f_ref.len().div_ceil(w_active);
+                    let parts = parallel_map_workers(w_active, |tid, _| {
+                        let start = tid * chunk;
+                        let end = (start + chunk).min(f_ref.len());
+                        let mut out = Vec::new();
+                        for &u_u32 in &f_ref[start..end] {
+                            ctx.for_each_walkable_nb_filtered(
+                                u_u32 as usize,
+                                |v| {
+                                    ma_ref[v].load(Ordering::Relaxed) == 0
+                                        && !is_open(v)
+                                        && wall[v] + 1e-4 >= landing_min_wall
+                                },
+                                |_, _, _, v| {
+                                    if !ctx.is_narrow_elevated_crest(v)
+                                        && ma_ref[v].swap(1, Ordering::Relaxed) == 0
+                                    {
+                                        out.push(v as u32);
+                                    }
+                                    true
+                                },
+                            );
+                        }
+                        out
+                    });
+                    let total: usize = parts.iter().map(Vec::len).sum();
+                    let mut merged = Vec::with_capacity(total);
+                    for part in parts {
+                        merged.extend_from_slice(&part);
+                    }
+                    merged
+                };
+                if next_frontier.is_empty() {
+                    break;
+                }
+                marked_list.extend_from_slice(&next_frontier);
+                frontier = next_frontier;
             }
-            if next_frontier.is_empty() {
-                break;
+            for (dst, src) in mark.iter_mut().zip(mark_atomic) {
+                *dst = src.into_inner();
             }
-            std::mem::swap(&mut frontier, &mut next_frontier);
         }
     }
 
@@ -649,15 +1076,17 @@ pub(crate) fn compute_stair_exempt(
         for _ in 0..4 {
             let zc = ctx.z_of(cur);
             let mut best: Option<(usize, f32)> = None;
-            ctx.for_each_walkable_nb(cur, |_, _, run, q| {
-                if is_open(q) {
+            ctx.for_each_walkable_nb_filtered(
+                cur,
+                |q| is_open(q),
+                |_, _, run, q| {
                     let dz = (ctx.z_of(q) - zc) * sign;
                     if dz >= step_thresh(run) && best.is_none_or(|(_, bz)| dz > (bz - zc) * sign) {
                         best = Some((q, ctx.z_of(q)));
                     }
-                }
-                true
-            });
+                    true
+                },
+            );
             let Some((nq, _)) = best else { break };
             cur = nq;
         }
@@ -666,99 +1095,467 @@ pub(crate) fn compute_stair_exempt(
 
     // Pass 3: connected-component validation requiring walkable floor contact (direct or
     // via a 1-cell non-crest throat bridge) and vertical span `>= min_flight_span`.
-    let (mut exempt, mut visited) = (vec![0u8; n], vec![0u8; n]);
-    let (mut stack, mut comp) = (Vec::with_capacity(64), Vec::with_capacity(64));
-    let (mut throats, mut contacts) = (Vec::with_capacity(16), Vec::with_capacity(16));
+    const THROAT_UNKNOWN: u32 = u32::MAX;
+    const THROAT_NONE: u32 = u32::MAX - 1;
+    let mut exempt = vec![0u8; n];
     let mut any_kept = false;
-    for &seed_u32 in &marked_list {
-        let seed = seed_u32 as usize;
-        if visited[seed] != 0 {
-            continue;
-        }
-        visited[seed] = 1;
-        stack.clear();
-        comp.clear();
-        throats.clear();
-        contacts.clear();
-        stack.push(seed_u32);
-        comp.push(seed_u32);
-        let (mut z_min, mut z_max, mut touches_floor) = (f32::INFINITY, f32::NEG_INFINITY, false);
-        let mut track_z = |z: f32| {
-            z_min = z_min.min(z);
-            z_max = z_max.max(z);
-        };
 
-        while let Some(u_u32) = stack.pop() {
-            let u = u_u32 as usize;
-            let is_step = mark[u] == 2;
-            if is_step {
-                track_z(ctx.z_of(u));
-            }
-            let mut u_direct_floor = false;
-            ctx.for_each_walkable_nb(u, |_, _, _, v| {
-                if mark[v] != 0 {
-                    if visited[v] == 0 {
-                        visited[v] = 1;
-                        stack.push(v as u32);
-                        comp.push(v as u32);
-                    }
-                } else if is_open(v) {
-                    touches_floor = true;
-                    u_direct_floor = true;
-                    contacts.push(v as u32);
-                    if is_step {
-                        track_z(ctx.z_of(v));
-                    }
+    if workers > 1 && marked_list.len() >= 2_048 {
+        // Parallel Pass 3: precompute per-marked-cell walkable marked neighbors, direct
+        // floor contacts, and atomic-memoized throat resolutions across all workers, then
+        // run L2-resident DFS over only the compact `0..m` marked graph and parallelize
+        // `trace_ramp_z` for unique floor contacts of short components.
+        let m = marked_list.len();
+        let mut marked_pos = vec![u32::MAX; n];
+        for (mi, &u_u32) in marked_list.iter().enumerate() {
+            marked_pos[u_u32 as usize] = mi as u32;
+        }
+        let throat_cache: Vec<AtomicU32> = (0..n).map(|_| AtomicU32::new(THROAT_UNKNOWN)).collect();
+        let ml_ref = marked_list.as_slice();
+        let mark_ref = mark.as_slice();
+        let mp_ref = marked_pos.as_slice();
+        let tc_ref = throat_cache.as_slice();
+
+        #[derive(Clone, Copy)]
+        struct MarkedNodeInfo {
+            z_min: f32,
+            z_max: f32,
+            nb_off: u32,
+            contact_off: u32,
+            throat_off: u32,
+            nb_len: u16,
+            contact_len: u16,
+            throat_len: u16,
+            touches_floor: bool,
+        }
+
+        let chunk = m.div_ceil(workers);
+        let chunk_parts: Vec<(Vec<MarkedNodeInfo>, Vec<u32>, Vec<u32>, Vec<u32>)> =
+            parallel_map_workers(workers, |tid, _| {
+                let start = tid * chunk;
+                let end = (start + chunk).min(m);
+                if start >= end {
+                    return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
                 }
-                true
-            });
-            if is_step && !u_direct_floor {
-                ctx.for_each_walkable_nb(u, |_, _, _, t| {
-                    if mark[t] != 0
-                        || is_open(t)
-                        || wall[t] + 1e-4 < stair_min_wall
-                        || ctx.is_narrow_elevated_crest(t)
-                    {
-                        return true;
-                    }
-                    let mut floor_hit = None;
-                    ctx.for_each_walkable_nb(t, |_, _, _, w| {
-                        if is_open(w) {
-                            floor_hit = Some(w as u32);
-                            return false;
+                let len = end - start;
+                let mut infos = Vec::with_capacity(len);
+                let mut nbs_pool: Vec<u32> = Vec::with_capacity(len.saturating_mul(6));
+                let mut contacts_pool: Vec<u32> = Vec::with_capacity(len);
+                let mut throats_pool: Vec<u32> = Vec::with_capacity(len / 4);
+                let mut local_throats: Vec<usize> = Vec::with_capacity(8);
+                for &u_u32 in &ml_ref[start..end] {
+                    let u = u_u32 as usize;
+                    let is_step = mark_ref[u] == 2;
+                    let (mut z_min, mut z_max) = if is_step {
+                        let zu = ctx.z_of(u);
+                        (zu, zu)
+                    } else {
+                        (f32::INFINITY, f32::NEG_INFINITY)
+                    };
+                    let nb_off = nbs_pool.len() as u32;
+                    let mut u_direct_floor = false;
+                    let c_off = contacts_pool.len() as u32;
+                    let t_off = throats_pool.len() as u32;
+                    local_throats.clear();
+                    ctx.for_each_walkable_nb_filtered(
+                        u,
+                        |v| {
+                            mark_ref[v] != 0
+                                || is_open(v)
+                                || (is_step && wall[v] + 1e-4 >= stair_min_wall)
+                        },
+                        |_, _, _, v| {
+                            if mark_ref[v] != 0 {
+                                nbs_pool.push(mp_ref[v]);
+                            } else if is_open(v) {
+                                u_direct_floor = true;
+                                contacts_pool.push(v as u32);
+                                if is_step {
+                                    let zv = ctx.z_of(v);
+                                    z_min = z_min.min(zv);
+                                    z_max = z_max.max(zv);
+                                }
+                            } else {
+                                local_throats.push(v);
+                            }
+                            true
+                        },
+                    );
+                    let mut touches_floor = u_direct_floor;
+                    if is_step && !u_direct_floor {
+                        for &t in &local_throats {
+                            let cached = tc_ref[t].load(Ordering::Relaxed);
+                            let hit = if cached != THROAT_UNKNOWN {
+                                cached
+                            } else {
+                                let mut floor_hit = THROAT_NONE;
+                                ctx.for_each_walkable_nb_filtered(
+                                    t,
+                                    |w| is_open(w),
+                                    |_, _, _, w| {
+                                        floor_hit = w as u32;
+                                        false
+                                    },
+                                );
+                                if floor_hit != THROAT_NONE
+                                    && clearance + 1e-4 < 1.0
+                                    && ctx.is_narrow_elevated_crest(t)
+                                {
+                                    floor_hit = THROAT_NONE;
+                                }
+                                tc_ref[t].store(floor_hit, Ordering::Relaxed);
+                                floor_hit
+                            };
+                            if hit != THROAT_NONE {
+                                touches_floor = true;
+                                contacts_pool.push(hit);
+                                let zt = ctx.z_of(t);
+                                z_min = z_min.min(zt);
+                                z_max = z_max.max(zt);
+                                throats_pool.push(t as u32);
+                            }
                         }
-                        true
-                    });
-                    if let Some(w_u32) = floor_hit {
-                        touches_floor = true;
-                        contacts.push(w_u32);
-                        track_z(ctx.z_of(t));
-                        throats.push(t as u32);
                     }
-                    true
-                });
+                    infos.push(MarkedNodeInfo {
+                        z_min,
+                        z_max,
+                        nb_off,
+                        contact_off: c_off,
+                        throat_off: t_off,
+                        nb_len: (nbs_pool.len() as u32 - nb_off) as u16,
+                        contact_len: (contacts_pool.len() as u32 - c_off) as u16,
+                        throat_len: (throats_pool.len() as u32 - t_off) as u16,
+                        touches_floor,
+                    });
+                }
+                (infos, nbs_pool, contacts_pool, throats_pool)
+            });
+
+        let mut infos = Vec::with_capacity(m);
+        let total_nb: usize = chunk_parts.iter().map(|p| p.1.len()).sum();
+        let total_c: usize = chunk_parts.iter().map(|p| p.2.len()).sum();
+        let total_t: usize = chunk_parts.iter().map(|p| p.3.len()).sum();
+        let mut all_nbs = Vec::with_capacity(total_nb);
+        let mut all_contacts = Vec::with_capacity(total_c);
+        let mut all_throats = Vec::with_capacity(total_t);
+        for (part_infos, part_nb, part_c, part_t) in chunk_parts {
+            let nb_base = all_nbs.len() as u32;
+            let c_base = all_contacts.len() as u32;
+            let t_base = all_throats.len() as u32;
+            all_nbs.extend_from_slice(&part_nb);
+            all_contacts.extend_from_slice(&part_c);
+            all_throats.extend_from_slice(&part_t);
+            for mut info in part_infos {
+                info.nb_off += nb_base;
+                info.contact_off += c_base;
+                info.throat_off += t_base;
+                infos.push(info);
             }
         }
 
-        if touches_floor && z_max - z_min + 1e-4 < min_flight_span {
-            for &c_u32 in &contacts {
-                z_max = z_max.max(trace_ramp_z(c_u32 as usize, 1.0));
-                z_min = z_min.min(trace_ramp_z(c_u32 as usize, -1.0));
-                if z_max - z_min + 1e-4 >= min_flight_span {
-                    break;
+        // L2-resident DFS over `0..m` precomputed marked graph.
+        let mut visited_m = vec![0u8; m];
+        let mut contact_stamp = vec![0u32; n];
+        let mut contact_gen = 0u32;
+        let mut unique_ramp_contacts: Vec<u32> = Vec::new();
+        let mut ramp_idx_map = crate::fast_grid::fast_map_with_capacity::<u32, u32>(1024);
+        let mut pending_comps: Vec<(Vec<u32>, Vec<u32>, Vec<u32>, f32, f32)> = Vec::new();
+        let mut stack_m = Vec::with_capacity(64);
+        let mut comp_cells = Vec::with_capacity(64);
+        let mut comp_throats = Vec::with_capacity(16);
+        let mut comp_contacts = Vec::with_capacity(16);
+
+        for seed_m in 0..m {
+            if visited_m[seed_m] != 0 {
+                continue;
+            }
+            visited_m[seed_m] = 1;
+            contact_gen = contact_gen.wrapping_add(1);
+            if contact_gen == 0 {
+                contact_stamp.fill(0);
+                contact_gen = 1;
+            }
+            stack_m.clear();
+            comp_cells.clear();
+            comp_throats.clear();
+            comp_contacts.clear();
+            stack_m.push(seed_m as u32);
+            comp_cells.push(marked_list[seed_m]);
+            let (mut z_min, mut z_max, mut touches_floor) =
+                (f32::INFINITY, f32::NEG_INFINITY, false);
+            while let Some(cur_m) = stack_m.pop() {
+                let info = &infos[cur_m as usize];
+                z_min = z_min.min(info.z_min);
+                z_max = z_max.max(info.z_max);
+                touches_floor |= info.touches_floor;
+                let cs = info.contact_off as usize;
+                for &c_u32 in &all_contacts[cs..cs + info.contact_len as usize] {
+                    if contact_stamp[c_u32 as usize] != contact_gen {
+                        contact_stamp[c_u32 as usize] = contact_gen;
+                        comp_contacts.push(c_u32);
+                    }
+                }
+                let ts = info.throat_off as usize;
+                comp_throats.extend_from_slice(&all_throats[ts..ts + info.throat_len as usize]);
+                let ns = info.nb_off as usize;
+                for &nb_m in &all_nbs[ns..ns + info.nb_len as usize] {
+                    if visited_m[nb_m as usize] == 0 {
+                        visited_m[nb_m as usize] = 1;
+                        stack_m.push(nb_m);
+                        comp_cells.push(marked_list[nb_m as usize]);
+                    }
+                }
+            }
+            if !touches_floor {
+                continue;
+            }
+            if z_max - z_min + 1e-4 >= min_flight_span {
+                let valid_size = comp_cells.len() >= 2
+                    || (comp_cells.len() == 1 && {
+                        let z0 = ctx.z_of(comp_cells[0] as usize);
+                        z_min < z0 - 1e-4 && z_max > z0 + 1e-4
+                    });
+                if valid_size {
+                    any_kept = true;
+                    for &idx_u32 in comp_cells.iter().chain(&comp_throats) {
+                        exempt[idx_u32 as usize] = 1;
+                    }
+                }
+            } else if !comp_contacts.is_empty() {
+                let mut mapped_cts = Vec::with_capacity(comp_contacts.len());
+                for &c_u32 in &comp_contacts {
+                    let next_id = unique_ramp_contacts.len() as u32;
+                    let id = *ramp_idx_map.entry(c_u32).or_insert_with(|| {
+                        unique_ramp_contacts.push(c_u32);
+                        next_id
+                    });
+                    mapped_cts.push(id);
+                }
+                pending_comps.push((
+                    std::mem::take(&mut comp_cells),
+                    std::mem::take(&mut comp_throats),
+                    mapped_cts,
+                    z_min,
+                    z_max,
+                ));
+            }
+        }
+
+        if !pending_comps.is_empty() {
+            let urc_ref = unique_ramp_contacts.as_slice();
+            let tr_ref = &trace_ramp_z;
+            let ramp_res: Vec<(f32, f32)> = if urc_ref.len() < 256 {
+                urc_ref
+                    .iter()
+                    .map(|&c| (tr_ref(c as usize, 1.0), tr_ref(c as usize, -1.0)))
+                    .collect()
+            } else {
+                let w_r = workers.min(urc_ref.len().div_ceil(128)).max(1);
+                let r_chunk = urc_ref.len().div_ceil(w_r);
+                let parts = parallel_map_workers(w_r, |tid, _| {
+                    let start = tid * r_chunk;
+                    let end = (start + r_chunk).min(urc_ref.len());
+                    urc_ref[start..end]
+                        .iter()
+                        .map(|&c| (tr_ref(c as usize, 1.0), tr_ref(c as usize, -1.0)))
+                        .collect::<Vec<_>>()
+                });
+                let mut flat = Vec::with_capacity(urc_ref.len());
+                for p in parts {
+                    flat.extend_from_slice(&p);
+                }
+                flat
+            };
+            for (comp_c, comp_t, comp_cts, mut z_min, mut z_max) in pending_comps {
+                for id in comp_cts {
+                    let (up, dn) = ramp_res[id as usize];
+                    z_max = z_max.max(up);
+                    z_min = z_min.min(dn);
+                    if z_max - z_min + 1e-4 >= min_flight_span {
+                        break;
+                    }
+                }
+                let valid_size = comp_c.len() >= 2
+                    || (comp_c.len() == 1 && {
+                        let z0 = ctx.z_of(comp_c[0] as usize);
+                        z_min < z0 - 1e-4 && z_max > z0 + 1e-4
+                    });
+                if valid_size && z_max - z_min + 1e-4 >= min_flight_span {
+                    any_kept = true;
+                    for &idx_u32 in comp_c.iter().chain(&comp_t) {
+                        exempt[idx_u32 as usize] = 1;
+                    }
                 }
             }
         }
+    } else {
+        let mut visited = vec![0u8; n];
+        let mut throat_floor_cache = vec![THROAT_UNKNOWN; n];
+        let mut contact_stamp = vec![0u32; n];
+        let mut contact_gen = 0u32;
+        let mut ramp_up_cache: Vec<f32> = Vec::new();
+        let mut ramp_dn_cache: Vec<f32> = Vec::new();
+        let (mut stack, mut comp) = (Vec::with_capacity(64), Vec::with_capacity(64));
+        let (mut throats, mut contacts) = (Vec::with_capacity(16), Vec::with_capacity(16));
+        let mut throat_cands = Vec::with_capacity(16);
+        for &seed_u32 in &marked_list {
+            let seed = seed_u32 as usize;
+            if visited[seed] != 0 {
+                continue;
+            }
+            visited[seed] = 1;
+            contact_gen = contact_gen.wrapping_add(1);
+            if contact_gen == 0 {
+                contact_stamp.fill(0);
+                contact_gen = 1;
+            }
+            stack.clear();
+            comp.clear();
+            throats.clear();
+            contacts.clear();
+            stack.push(seed_u32);
+            comp.push(seed_u32);
+            let (mut z_min, mut z_max, mut touches_floor) =
+                (f32::INFINITY, f32::NEG_INFINITY, false);
 
-        let valid_size = comp.len() >= 2
-            || (comp.len() == 1 && {
-                let z0 = ctx.z_of(comp[0] as usize);
-                z_min < z0 - 1e-4 && z_max > z0 + 1e-4
-            });
-        if touches_floor && valid_size && z_max - z_min + 1e-4 >= min_flight_span {
-            any_kept = true;
-            for &idx_u32 in comp.iter().chain(&throats) {
-                exempt[idx_u32 as usize] = 1;
+            while let Some(u_u32) = stack.pop() {
+                let u = u_u32 as usize;
+                let is_step = mark[u] == 2;
+                if is_step {
+                    let zu = ctx.z_of(u);
+                    z_min = z_min.min(zu);
+                    z_max = z_max.max(zu);
+                }
+                let mut u_direct_floor = false;
+                throat_cands.clear();
+                {
+                    let mut dfs_st = (
+                        &mut visited,
+                        &mut stack,
+                        &mut comp,
+                        &mut touches_floor,
+                        &mut u_direct_floor,
+                        &mut contact_stamp,
+                        &mut contacts,
+                        &mut throat_cands,
+                        &mut z_min,
+                        &mut z_max,
+                    );
+                    ctx.for_each_walkable_nb_with(
+                        u,
+                        &mut dfs_st,
+                        |s, v| {
+                            if mark[v] != 0 {
+                                s.0[v] == 0
+                            } else if is_open(v) {
+                                true
+                            } else {
+                                is_step && wall[v] + 1e-4 >= stair_min_wall
+                            }
+                        },
+                        |s, _, _, _, v| {
+                            if mark[v] != 0 {
+                                s.0[v] = 1;
+                                s.1.push(v as u32);
+                                s.2.push(v as u32);
+                            } else if is_open(v) {
+                                *s.3 = true;
+                                *s.4 = true;
+                                if s.5[v] != contact_gen {
+                                    s.5[v] = contact_gen;
+                                    s.6.push(v as u32);
+                                }
+                                if is_step {
+                                    let zv = ctx.z_of(v);
+                                    *s.8 = s.8.min(zv);
+                                    *s.9 = s.9.max(zv);
+                                }
+                            } else {
+                                s.7.push(v);
+                            }
+                            true
+                        },
+                    );
+                }
+                if is_step && !u_direct_floor {
+                    for &t in &throat_cands {
+                        let cached = throat_floor_cache[t];
+                        let hit = if cached != THROAT_UNKNOWN {
+                            cached
+                        } else {
+                            let mut floor_hit = THROAT_NONE;
+                            ctx.for_each_walkable_nb_filtered(
+                                t,
+                                |w| is_open(w),
+                                |_, _, _, w| {
+                                    floor_hit = w as u32;
+                                    false
+                                },
+                            );
+                            if floor_hit != THROAT_NONE
+                                && clearance + 1e-4 < 1.0
+                                && ctx.is_narrow_elevated_crest(t)
+                            {
+                                floor_hit = THROAT_NONE;
+                            }
+                            throat_floor_cache[t] = floor_hit;
+                            floor_hit
+                        };
+                        if hit != THROAT_NONE {
+                            touches_floor = true;
+                            let hi = hit as usize;
+                            if contact_stamp[hi] != contact_gen {
+                                contact_stamp[hi] = contact_gen;
+                                contacts.push(hit);
+                            }
+                            let zt = ctx.z_of(t);
+                            z_min = z_min.min(zt);
+                            z_max = z_max.max(zt);
+                            throats.push(t as u32);
+                        }
+                    }
+                }
+            }
+
+            if touches_floor && z_max - z_min + 1e-4 < min_flight_span {
+                if ramp_up_cache.is_empty() {
+                    ramp_up_cache.resize(n, f32::NAN);
+                    ramp_dn_cache.resize(n, f32::NAN);
+                }
+                for &c_u32 in &contacts {
+                    let ci = c_u32 as usize;
+                    let up = if ramp_up_cache[ci].is_nan() {
+                        let v = trace_ramp_z(ci, 1.0);
+                        ramp_up_cache[ci] = v;
+                        v
+                    } else {
+                        ramp_up_cache[ci]
+                    };
+                    let dn = if ramp_dn_cache[ci].is_nan() {
+                        let v = trace_ramp_z(ci, -1.0);
+                        ramp_dn_cache[ci] = v;
+                        v
+                    } else {
+                        ramp_dn_cache[ci]
+                    };
+                    z_max = z_max.max(up);
+                    z_min = z_min.min(dn);
+                    if z_max - z_min + 1e-4 >= min_flight_span {
+                        break;
+                    }
+                }
+            }
+
+            let valid_size = comp.len() >= 2
+                || (comp.len() == 1 && {
+                    let z0 = ctx.z_of(comp[0] as usize);
+                    z_min < z0 - 1e-4 && z_max > z0 + 1e-4
+                });
+            if touches_floor && valid_size && z_max - z_min + 1e-4 >= min_flight_span {
+                any_kept = true;
+                for &idx_u32 in comp.iter().chain(&throats) {
+                    exempt[idx_u32 as usize] = 1;
+                }
             }
         }
     }
@@ -771,10 +1568,10 @@ pub(crate) fn compute_stair_exempt(
     // pinches sandwiched between verified wide (`wall >= 1.0`) stair treads and another
     // allowed stair/floor cell on the opposite side.
     if stair_min_wall > 0.0 {
-        let mut bridges = Vec::new();
-        for u in 0..n {
-            if exempt[u] != 0 || is_open(u) || wall[u] + 1e-4 >= stair_min_wall || ctx.is_narrow_elevated_crest(u) {
-                continue;
+        let exempt_ref = exempt.as_slice();
+        let pass4_check = |u: usize| -> bool {
+            if exempt_ref[u] != 0 || is_open(u) || wall[u] + 1e-4 >= stair_min_wall {
+                return false;
             }
             let zu = ctx.z_of(u);
             let mut nbs: [(i32, i32, f32, bool); 8] = [(0, 0, 0.0, false); 8];
@@ -783,26 +1580,46 @@ pub(crate) fn compute_stair_exempt(
                 if nb_len > 0 && nbs[nb_len - 1].0 == dx && nbs[nb_len - 1].1 == dy {
                     return true;
                 }
-                let is_wide_stair = exempt[v] != 0 && wall[v] + 1e-4 >= 1.0;
+                let is_wide_stair = exempt_ref[v] != 0 && wall[v] + 1e-4 >= 1.0;
                 if (is_wide_stair || is_open(v)) && nb_len < nbs.len() {
                     nbs[nb_len] = (dx, dy, ctx.z_of(v) - zu, is_wide_stair);
                     nb_len += 1;
                 }
                 true
             });
-            'pair: for i in 0..nb_len {
+            for i in 0..nb_len {
                 for j in (i + 1)..nb_len {
                     let ((ax, ay, adz, a_stair), (bx, by, bdz, b_stair)) = (nbs[i], nbs[j]);
                     if (a_stair || b_stair)
                         && ax * bx + ay * by <= 0
                         && (adz.abs() >= min_step || bdz.abs() >= min_step)
                     {
-                        bridges.push(u);
-                        break 'pair;
+                        return !ctx.is_narrow_elevated_crest(u);
                     }
                 }
             }
-        }
+            false
+        };
+        let bridges: Vec<usize> = if workers <= 1 {
+            (0..n).filter(|&u| pass4_check(u)).collect()
+        } else {
+            let chunk = n.div_ceil(workers);
+            let p4_ref = &pass4_check;
+            parallel_map_workers(workers, |tid, _| {
+                let start = tid * chunk;
+                let end = (start + chunk).min(n);
+                let mut out = Vec::new();
+                for u in start..end {
+                    if p4_ref(u) {
+                        out.push(u);
+                    }
+                }
+                out
+            })
+            .into_iter()
+            .flatten()
+            .collect()
+        };
         for u in bridges {
             exempt[u] = 1;
         }
@@ -811,6 +1628,7 @@ pub(crate) fn compute_stair_exempt(
     exempt
 }
 
+#[cfg(test)]
 #[inline(always)]
 fn hop_ok(
     check_hops: bool,
@@ -827,6 +1645,7 @@ fn hop_ok(
 /// Mark allowed cells that belong to a connected allowed component of at least
 /// `min_comp` cells (or containing a forced node), pruning isolated junk specks
 /// before Voronoi node placement.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn compute_eligible_mask(
     cells: &[SurfaceCell],
@@ -857,7 +1676,7 @@ fn compute_eligible_mask(
         let mut has_forced = is_forced[seed];
         while let Some(u) = stack.pop() {
             let cu = cells[u];
-            for &(v_u32, _) in adjacency.neighbors(u) {
+            for &v_u32 in adjacency.targets(u) {
                 let v = v_u32 as usize;
                 if seen[v]
                     || !cell_allowed(v, wall, clearance, stair_exempt)
@@ -905,20 +1724,302 @@ fn sort_candidates_by_wall(
     blocked: &[u64],
 ) -> Vec<u32> {
     let sorted_order = cells.windows(2).all(|w| w[0] < w[1]);
+    if sorted_order {
+        // Pack inverted non-negative IEEE-754 f32 bits + ascending cell index into one u64
+        // for branchless integer sorting (exact match to `wall.total_cmp` desc, `idx` asc).
+        let mut keys: Vec<u64> = (0..cells.len())
+            .filter(|&i| eligible[i] != 0 && !bit_is_set(blocked, i))
+            .map(|i| {
+                let w_inv = f32_to_radix_key(wall[i]) ^ u32::MAX;
+                (u64::from(w_inv) << 32) | (i as u64)
+            })
+            .collect();
+        keys.sort_unstable();
+        return keys.into_iter().map(|k| k as u32).collect();
+    }
     let mut candidates: Vec<(f32, u32)> = (0..cells.len())
         .filter(|&i| eligible[i] != 0 && !bit_is_set(blocked, i))
         .map(|i| (wall[i], i as u32))
         .collect();
-    if sorted_order {
-        candidates.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-    } else {
-        candidates.sort_unstable_by(|a, b| {
-            b.0.total_cmp(&a.0).then(cells[a.1 as usize].cmp(&cells[b.1 as usize]))
-        });
-    }
+    candidates.sort_unstable_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then(cells[a.1 as usize].cmp(&cells[b.1 as usize]))
+    });
     candidates.into_iter().map(|(_, idx)| idx).collect()
 }
 
+/// Fast node placement operating directly on a pre-filtered `allowed_adj` CSR whose edges
+/// already satisfy `cell_allowed(v)` and `hop_clears_wall(u, v)`, eliminating redundant
+/// multi-cell wall checks across eligible-mask, spacing BFS, and component coverage passes.
+pub(crate) fn place_nodes_with_allowed_adj(
+    cells: &[SurfaceCell],
+    allowed_adj: &CsrAdjacency,
+    allowed_mask: &[u8],
+    wall: &[f32],
+    config: GraphConfig,
+    forced_cells: &[SurfaceCell],
+) -> Vec<usize> {
+    let n = cells.len();
+    let spacing = config.node_spacing_cells.max(1) as i64;
+    let mut nodes = forced_cells
+        .iter()
+        .filter_map(|cell| cells.binary_search(cell).ok())
+        .collect::<Vec<_>>();
+    nodes.sort_unstable();
+    nodes.dedup();
+
+    let mut is_selected = vec![false; n];
+    for &idx in &nodes {
+        is_selected[idx] = true;
+    }
+
+    let min_comp = if n >= MIN_COMPONENT_CELLS {
+        MIN_COMPONENT_CELLS
+    } else {
+        1
+    };
+
+    // Eligible mask via pure flat CSR DFS over pre-filtered `allowed_adj`.
+    let mut eligible = vec![0u8; n];
+    let mut seen = vec![false; n];
+    let mut stack = Vec::with_capacity(64);
+    let mut comp = Vec::with_capacity(64);
+    let mut eligible_count = 0usize;
+    for seed in 0..n {
+        if seen[seed] || allowed_mask[seed] == 0 {
+            continue;
+        }
+        stack.clear();
+        comp.clear();
+        seen[seed] = true;
+        stack.push(seed);
+        comp.push(seed);
+        let mut has_forced = is_selected[seed];
+        while let Some(u) = stack.pop() {
+            for &v_u32 in allowed_adj.targets(u) {
+                let v = v_u32 as usize;
+                if !seen[v] {
+                    seen[v] = true;
+                    stack.push(v);
+                    comp.push(v);
+                    has_forced |= is_selected[v];
+                }
+            }
+        }
+        if comp.len() >= min_comp || has_forced {
+            eligible_count += comp.len();
+            for &idx in &comp {
+                eligible[idx] = 1;
+            }
+        }
+    }
+    if eligible_count == 0 && min_comp > 1 {
+        for i in 0..n {
+            if allowed_mask[i] != 0 {
+                eligible[i] = 1;
+            }
+        }
+    }
+
+    if spacing == 1 {
+        for index in 0..n {
+            if !is_selected[index] && eligible[index] != 0 {
+                nodes.push(index);
+            }
+        }
+        nodes.sort_unstable();
+        return nodes;
+    }
+
+    let min_dist_sq = spacing * spacing;
+    let max_depth = (spacing - 1) as usize;
+    let mut blocked = vec![0u64; (n + 63) >> 6];
+    let mut bfs_stamp = vec![0u32; n];
+    let mut bfs_gen = 0u32;
+    let mut bfs_queue: Vec<(u32, u32)> = Vec::with_capacity(64);
+    // Pack coordinates into 6-byte `[i16; 3]` (`~895 KB` for 149k cells -> L2-resident!) when
+    // all coordinates fit comfortably in `i16` (every map < 1.6 km at 0.10 m resolution).
+    let fits_i16 = min_dist_sq <= i64::from(i32::MAX / 4)
+        && cells.iter().all(|c| {
+            c.x >= -16_000
+                && c.x <= 16_000
+                && c.y >= -16_000
+                && c.y <= 16_000
+                && c.z >= -16_000
+                && c.z <= 16_000
+        });
+    let coords16: Vec<[i16; 3]> = if fits_i16 {
+        cells
+            .iter()
+            .map(|c| [c.x as i16, c.y as i16, c.z as i16])
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let min_dist_sq_i32 = min_dist_sq as i32;
+
+    let mut mark_blocked = |index: usize, blocked: &mut [u64]| {
+        bfs_gen = bfs_gen.wrapping_add(1);
+        if bfs_gen == 0 {
+            bfs_stamp.fill(0);
+            bfs_gen = 1;
+        }
+        bfs_queue.clear();
+        bfs_stamp[index] = bfs_gen;
+        bfs_queue.push((index as u32, 0));
+        let mut q_head = 0usize;
+        if !coords16.is_empty() {
+            let [cx, cy, cz] = coords16[index];
+            let (cxi, cyi, czi) = (i32::from(cx), i32::from(cy), i32::from(cz));
+            while q_head < bfs_queue.len() {
+                let (cur_u32, depth) = bfs_queue[q_head];
+                q_head += 1;
+                let next_depth = depth as usize + 1;
+                let at_leaf = next_depth >= max_depth;
+                if at_leaf {
+                    for &nb_u32 in allowed_adj.targets(cur_u32 as usize) {
+                        let nb = nb_u32 as usize;
+                        if bit_is_set(blocked, nb) {
+                            continue;
+                        }
+                        let [ox, oy, oz] = coords16[nb];
+                        let dx = i32::from(ox) - cxi;
+                        let dy = i32::from(oy) - cyi;
+                        let dz = i32::from(oz) - czi;
+                        if dx * dx + dy * dy + dz * dz < min_dist_sq_i32 && (dx != 0 || dy != 0) {
+                            bit_set(blocked, nb);
+                        }
+                    }
+                } else {
+                    for &nb_u32 in allowed_adj.targets(cur_u32 as usize) {
+                        let nb = nb_u32 as usize;
+                        if bfs_stamp[nb] == bfs_gen {
+                            continue;
+                        }
+                        bfs_stamp[nb] = bfs_gen;
+                        let [ox, oy, oz] = coords16[nb];
+                        let dx = i32::from(ox) - cxi;
+                        let dy = i32::from(oy) - cyi;
+                        let dz = i32::from(oz) - czi;
+                        if dx * dx + dy * dy + dz * dz >= min_dist_sq_i32 {
+                            continue;
+                        }
+                        if dx != 0 || dy != 0 {
+                            bit_set(blocked, nb);
+                        }
+                        bfs_queue.push((nb_u32, next_depth as u32));
+                    }
+                }
+            }
+        } else {
+            let c = cells[index];
+            while q_head < bfs_queue.len() {
+                let (cur_u32, depth) = bfs_queue[q_head];
+                q_head += 1;
+                let next_depth = depth as usize + 1;
+                let at_leaf = next_depth >= max_depth;
+                if at_leaf {
+                    for &nb_u32 in allowed_adj.targets(cur_u32 as usize) {
+                        let nb = nb_u32 as usize;
+                        if bit_is_set(blocked, nb) {
+                            continue;
+                        }
+                        let o = cells[nb];
+                        if c.dist_sq(o) < min_dist_sq && (c.x != o.x || c.y != o.y) {
+                            bit_set(blocked, nb);
+                        }
+                    }
+                } else {
+                    for &nb_u32 in allowed_adj.targets(cur_u32 as usize) {
+                        let nb = nb_u32 as usize;
+                        if bfs_stamp[nb] == bfs_gen {
+                            continue;
+                        }
+                        bfs_stamp[nb] = bfs_gen;
+                        let o = cells[nb];
+                        if c.dist_sq(o) >= min_dist_sq {
+                            continue;
+                        }
+                        if c.x != o.x || c.y != o.y {
+                            bit_set(blocked, nb);
+                        }
+                        bfs_queue.push((nb_u32, next_depth as u32));
+                    }
+                }
+            }
+        }
+    };
+    for &idx in &nodes {
+        bit_set(&mut blocked, idx);
+        mark_blocked(idx, &mut blocked);
+    }
+
+    let sorted_cands = sort_candidates_by_wall(cells, wall, &eligible, &blocked);
+    for index_u32 in sorted_cands {
+        let index = index_u32 as usize;
+        if bit_is_set(&blocked, index) {
+            continue;
+        }
+        nodes.push(index);
+        is_selected[index] = true;
+        bit_set(&mut blocked, index);
+        mark_blocked(index, &mut blocked);
+    }
+
+    // Guarantee every eligible (`>= MIN_COMPONENT_CELLS`) connected component has at least
+    // one allowed node (handles directed one-way edges and forced-node suppression).
+    let mut covered: Vec<u8> = (0..n)
+        .map(|i| u8::from(eligible[i] != 0 && is_selected[i]))
+        .collect();
+    seen.fill(false);
+    for seed in 0..n {
+        if eligible[seed] == 0 || covered[seed] != 0 || seen[seed] {
+            continue;
+        }
+        stack.clear();
+        comp.clear();
+        stack.push(seed);
+        comp.push(seed);
+        seen[seed] = true;
+        let mut has_selected = false;
+        let mut best = seed;
+        'dfs: while let Some(current) = stack.pop() {
+            if wall[current]
+                .total_cmp(&wall[best])
+                .then(cells[best].cmp(&cells[current]))
+                .is_gt()
+            {
+                best = current;
+            }
+            for &next_u32 in allowed_adj.targets(current) {
+                let next = next_u32 as usize;
+                if eligible[next] == 0 {
+                    continue;
+                }
+                if covered[next] != 0 {
+                    has_selected = true;
+                    break 'dfs;
+                }
+                if !seen[next] {
+                    seen[next] = true;
+                    stack.push(next);
+                    comp.push(next);
+                }
+            }
+        }
+        if has_selected {
+            for &idx in &comp {
+                covered[idx] = 1;
+            }
+        } else {
+            nodes.push(best);
+        }
+    }
+    nodes.sort_unstable();
+    nodes
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn place_nodes_with_forced_exempt(
     cells: &[SurfaceCell],
@@ -998,7 +2099,7 @@ pub(crate) fn place_nodes_with_forced_exempt(
                 q_head += 1;
                 let cur_cell = cells[cur];
                 let next_depth = depth + 1;
-                for &(nb_u32, _) in adjacency.neighbors(cur) {
+                for &nb_u32 in adjacency.targets(cur) {
                     let nb = nb_u32 as usize;
                     if bfs_stamp[nb] == bfs_gen
                         || !cell_allowed(nb, wall, clearance, stair_exempt)
@@ -1067,7 +2168,7 @@ pub(crate) fn place_nodes_with_forced_exempt(
                 best = current;
             }
             let ccur = cells[current];
-            for &(next_u32, _) in adjacency.neighbors(current) {
+            for &next_u32 in adjacency.targets(current) {
                 let next = next_u32 as usize;
                 if eligible[next] == 0
                     || !hop_ok(check_hops, ccur, cells[next], columns, wall, stair_exempt, clearance)
@@ -1175,7 +2276,7 @@ mod tests {
                 if depth >= max_depth {
                     continue;
                 }
-                for &(nb_u32, _) in adjacency.neighbors(cur) {
+                for &nb_u32 in adjacency.targets(cur) {
                     let nb = nb_u32 as usize;
                     if !cell_allowed(nb, wall, clearance, &[])
                         || c.dist_sq(cells[nb]) >= spacing * spacing
@@ -1254,7 +2355,7 @@ mod tests {
             seen[seed] = true;
             while let Some(current) = stack.pop() {
                 component.push(current);
-                for &(next_u32, _) in adjacency.neighbors(current) {
+                for &next_u32 in adjacency.targets(current) {
                     let next = next_u32 as usize;
                     if eligible[next] == 0 || seen[next] {
                         continue;

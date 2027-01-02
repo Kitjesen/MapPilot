@@ -159,7 +159,7 @@ fn floor_cell_z(z: f64, resolution: f64) -> i32 {
 }
 
 /// Shared column surface lookup used by `ground_query` (point-to-top) and `planner` (voxel-band).
-#[inline]
+#[inline(always)]
 pub(crate) fn find_column_surface(
     index: &Index,
     surface: &query::Surface,
@@ -170,10 +170,9 @@ pub(crate) fn find_column_surface(
     limit: f64,
     voxel_band: bool,
 ) -> Option<(SurfaceCell, usize, f64)> {
-    let entries = index.surface_entries(cx, cy)?;
     let use_band = voxel_band && surface.surface_z().is_none();
     let mut best: Option<(f64, i32, u32, f64)> = None;
-    for &(cz, idx) in entries {
+    index.any_surface_entry(cx, cy, |cz, idx| {
         let top = surface.cell_z_m(idx as usize, resolution);
         let dist = if use_band {
             (f64::from(cz) * resolution - z).max(0.0).max(z - top)
@@ -183,10 +182,11 @@ pub(crate) fn find_column_surface(
         if dist <= limit && best.is_none_or(|(bd, _, _, _)| dist < bd) {
             best = Some((dist, cz, idx, top));
             if voxel_band && dist <= 1e-7 {
-                break;
+                return true;
             }
         }
-    }
+        false
+    });
     best.map(|(_, cz, idx, top)| (SurfaceCell::new(cx, cy, cz), idx as usize, top))
 }
 
@@ -291,20 +291,6 @@ pub(crate) fn slope_ok_for_segment(
     } else {
         rise <= max_slope * run + EPS
     }
-}
-
-#[inline]
-fn smooth_wall_penalty_idx(surface: &query::Surface, idx: usize) -> f64 {
-    if !surface.allowed(idx) {
-        return f64::INFINITY;
-    }
-    let cfg = surface.graph_config();
-    1.0 + f64::from(crate::edges::wall_penalty_per_unit(
-        surface.wall_at(idx),
-        surface.wall_clearance(),
-        cfg.wall_buffer_cells.max(0) as f32,
-        cfg.wall_buffer_weight.max(0.0),
-    ))
 }
 
 #[inline]
@@ -554,33 +540,38 @@ fn surface_chord_cost(
 
     let gcfg = surface.graph_config();
     let clearance = surface.wall_clearance();
+    let wall_buf = gcfg.wall_buffer_cells.max(0) as f32;
+    let wall_w = gcfg.wall_buffer_weight.max(0.0);
+    let wall_slice = surface.wall_slice();
+    let stair_exempt = surface.stair_exempt_slice_pub();
     let graph_max_slope = f64::from(gcfg.max_slope.max(0.0));
     let dev_tol = (step_tol + 0.5 * res).max(0.25);
+    let floor_w = if min_buf_wall >= 0.0 {
+        if min_buf_wall + 1e-4 >= clearance {
+            (min_buf_wall.min(clearance + 1.5) - 0.35).max(clearance)
+        } else if min_buf_wall + 1e-4 >= 1.0 {
+            (min_buf_wall - 0.25).max(1.0)
+        } else {
+            min_buf_wall
+        }
+    } else {
+        -1.0
+    };
 
     let min_wall_seen = std::cell::Cell::<f32>::new(f32::INFINITY);
 
     let check_col =
-        |cx: i32, cy: i32, z_ref: f64, prev: Option<(SurfaceCell, f64)>| -> Option<(SurfaceCell, usize, f64)> {
-            let (cell, idx) =
-                column_ground_surface_at_col(index, surface, cx, cy, z_ref, res, dev_tol)?;
-            if !surface.allowed(idx) {
+        |cx: i32, cy: i32, z_ref: f64, prev: Option<(SurfaceCell, f64)>| -> Option<(SurfaceCell, usize, f64, f32)> {
+            let (cell, idx, z_m) =
+                find_column_surface(index, surface, cx, cy, z_ref, res, dev_tol + EPS, false)?;
+            let w = wall_slice[idx];
+            if w + 1e-6 < clearance && (clearance <= 0.0 || stair_exempt.get(idx).is_none_or(|&v| v == 0)) {
                 return None;
             }
-            let w = surface.wall_at(idx);
-            if min_buf_wall >= 0.0 {
-                let floor_w = if min_buf_wall + 1e-4 >= clearance {
-                    (min_buf_wall.min(clearance + 1.5) - 0.35).max(clearance)
-                } else if min_buf_wall + 1e-4 >= 1.0 {
-                    (min_buf_wall - 0.25).max(1.0)
-                } else {
-                    min_buf_wall
-                };
-                if w + 1e-4 < floor_w {
-                    return None;
-                }
+            if floor_w >= 0.0 && w + 1e-4 < floor_w {
+                return None;
             }
             min_wall_seen.set(min_wall_seen.get().min(w));
-            let z_m = surface.cell_z_m(idx, res);
             if let Some((pc, pz_m)) = prev {
                 if !step_transition_ok(
                     pc, pz_m, cell, z_m, config.max_step, step_cells, step_tol, res,
@@ -589,7 +580,7 @@ fn surface_chord_cost(
                     return None;
                 }
             }
-            Some((cell, idx, z_m))
+            Some((cell, idx, z_m, w))
         };
 
     let riser_slope_ok = |dx_c: i32, dy_c: i32, abs_dz: f64| -> bool {
@@ -614,7 +605,7 @@ fn surface_chord_cost(
             let t_mid = 0.5 * (t_cur + t_next);
             let z_ref = a.z + t_mid * dz;
             let cur_prev = prev.get();
-            let Some((cell, idx, z_m)) = check_col(cx, cy, z_ref, cur_prev) else {
+            let Some((cell, _idx, z_m, w)) = check_col(cx, cy, z_ref, cur_prev) else {
                 return false;
             };
             if let Some((pc, pz_m)) = cur_prev {
@@ -668,10 +659,10 @@ fn surface_chord_cost(
 
             let seg_len = (t_next - t_cur) * len;
             if seg_len > 0.0 {
-                let mut pen = smooth_wall_penalty_idx(surface, idx);
-                if !pen.is_finite() {
-                    return false;
-                }
+                let mut pen = 1.0
+                    + f64::from(crate::edges::wall_penalty_per_unit(
+                        w, clearance, wall_buf, wall_w,
+                    ));
                 if let Some(scale_fn) = cost_scale {
                     pen *= f64::from(scale_fn([a.x + t_mid * dx, a.y + t_mid * dy, z_m]).max(1.0));
                 }
@@ -915,14 +906,51 @@ fn refine_ground_route(
     }
 
     // 2. Elastic-band interior vertex relaxation (6 passes) with corridor-centering wall nudge.
+    // Cache current vertex wall/z and segment (cost, rise, min_wall) across passes and skip
+    // interior vertices whose local `(i-1, i, i+1)` neighborhood did not move on the prior pass.
     let relax_slack = if cost_scale.is_some() { 1.0 } else { 1.02 };
+    let seg_eval_raw = |u: LtMlsPoint, v: LtMlsPoint, wu: f32, wv: f32| -> Option<(f64, f64, f32)> {
+        if let Some(crw) = chord(u, v, -1.0) {
+            return Some(crw);
+        }
+        if cost_scale.is_some() {
+            return None;
+        }
+        let dz = (v.z - u.z).abs();
+        Some((u.dist_3d(v) * fallback_w_pen + dz * step_w, dz, wu.min(wv)))
+    };
+    let n_pts = pts.len();
+    let mut vert_cache: Vec<Option<(f32, f64)>> =
+        pts.iter().map(|p| allowed_surface(p.point)).collect();
+    let mut seg_cache: Vec<Option<(f64, f64, f32)>> = (0..(n_pts - 1))
+        .map(|k| {
+            let ((wa, _), (wb, _)) = (vert_cache[k]?, vert_cache[k + 1]?);
+            seg_eval_raw(pts[k].point, pts[k + 1].point, wa, wb)
+        })
+        .collect();
+    let mut active = vec![true; n_pts];
+    let mut next_active = vec![false; n_pts];
     for _ in 0..6 {
         let mut moved_any = false;
-        for i in 1..(pts.len() - 1) {
-            let (a, cur, c) = (pts[i - 1].point, pts[i].point, pts[i + 1].point);
-            let Some((wb, min_w, old_cost, net_dz, old_wasted)) = eval_triplet(a, cur, c) else {
+        next_active.fill(false);
+        for i in 1..(n_pts - 1) {
+            if !active[i] {
+                continue;
+            }
+            let (Some((wa, _)), Some((wb, _)), Some((wc, _))) =
+                (vert_cache[i - 1], vert_cache[i], vert_cache[i + 1])
+            else {
                 continue;
             };
+            let (Some((c1, r1, mw1)), Some((c2, r2, mw2))) = (seg_cache[i - 1], seg_cache[i])
+            else {
+                continue;
+            };
+            let (a, cur, c) = (pts[i - 1].point, pts[i].point, pts[i + 1].point);
+            let old_cost = c1 + c2;
+            let net_dz = (c.z - a.z).abs();
+            let old_wasted = (r1 + r2 - net_dz).max(0.0);
+            let min_w = wall_floor_for(wa.min(wb).min(wc).min(mw1).min(mw2), clearance);
             let old_turn = xy_turn_deg(a, cur, c);
             let old_len = a.dist_3d(cur) + cur.dist_3d(c);
             let (mut tx, mut ty) = (
@@ -966,7 +994,7 @@ fn refine_ground_route(
                     continue;
                 }
                 let cand = LtMlsPoint { x: cx, y: cy, z: cz };
-                let (Some((c1_new, r1_new, _)), Some((c2_new, r2_new, _))) =
+                let (Some((c1_new, r1_new, mw1_new)), Some((c2_new, r2_new, mw2_new))) =
                     (chord(a, cand, min_w), chord(cand, c, min_w))
                 else {
                     continue;
@@ -987,6 +1015,15 @@ fn refine_ground_route(
                     && (new_turn + 0.5 < old_turn || new_cost + 0.01 < old_cost)
                 {
                     pts[i].point = cand;
+                    vert_cache[i] = Some((cw, cz));
+                    seg_cache[i - 1] = Some((c1_new, r1_new, mw1_new));
+                    seg_cache[i] = Some((c2_new, r2_new, mw2_new));
+                    // Moving `i` invalidates `i-1`, `i`, and `i+1` for next pass, AND makes
+                    // `i+1` immediately active in this pass too.
+                    next_active[i - 1] = true;
+                    next_active[i] = true;
+                    next_active[i + 1] = true;
+                    active[i + 1] = true;
                     moved_any = true;
                     break;
                 }
@@ -995,6 +1032,7 @@ fn refine_ground_route(
         if !moved_any {
             break;
         }
+        std::mem::swap(&mut active, &mut next_active);
     }
     prune_pass(&mut pts);
     if pts.len() <= 2 {
