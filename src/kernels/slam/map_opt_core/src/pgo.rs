@@ -2504,21 +2504,26 @@ pub fn solve_6dof_gravity_pgo_with_gnss_alignment(
         }
         cur_poses = solved;
 
-        // After Pass 2 (Huber 3 m), calibrate global IMU gravity axis across inlier GNSS nodes.
+        // After Pass 2 (Huber 3 m), calibrate global IMU gravity axis across clean open-sky
+        // GNSS inliers only (filtering multipath-inflated priors so canopy false-fixes cannot
+        // tilt the calibrated gravity axis).
         if pass == 1 {
-            let mut vx_samples: Vec<f64> = Vec::new();
-            let mut vy_samples: Vec<f64> = Vec::new();
+            let mut strict_vx: Vec<f64> = Vec::new();
+            let mut strict_vy: Vec<f64> = Vec::new();
+            let mut loose_vx: Vec<f64> = Vec::new();
+            let mut loose_vy: Vec<f64> = Vec::new();
             for (gp, mp) in enu_priors.iter().zip(map_priors.iter()) {
                 let idx = gp.node_index;
                 if idx >= n {
                     continue;
                 }
                 let p = cur_poses[idx];
+                let dz_abs = (p.z - mp.position_xyz[2]).abs();
                 let err_3d = ((p.x - mp.position_xyz[0]).powi(2)
                     + (p.y - mp.position_xyz[1]).powi(2)
-                    + (p.z - mp.position_xyz[2]).powi(2))
+                    + dz_abs * dz_abs)
                 .sqrt();
-                if err_3d > 0.75 {
+                if err_3d > 0.50 {
                     continue;
                 }
                 // Exact yaw-invariant SO(3) identity:
@@ -2526,9 +2531,18 @@ pub fn solve_6dof_gravity_pgo_with_gnss_alignment(
                 let r_opt = rot_from_pose(p);
                 let opt_up = [r_opt[2][0], r_opt[2][1], r_opt[2][2]];
                 let v = mat3_vec(&raw_rots[idx], opt_up);
-                vx_samples.push(v[0]);
-                vy_samples.push(v[1]);
+                if gp.pos_info[2] >= 25.0 && err_3d <= 0.25 && dz_abs <= 0.15 {
+                    strict_vx.push(v[0]);
+                    strict_vy.push(v[1]);
+                }
+                loose_vx.push(v[0]);
+                loose_vy.push(v[1]);
             }
+            let (mut vx_samples, mut vy_samples) = if strict_vx.len() >= 3 {
+                (strict_vx, strict_vy)
+            } else {
+                (loose_vx, loose_vy)
+            };
             if vx_samples.len() >= 3 {
                 vx_samples.sort_by(|a, b| a.total_cmp(b));
                 vy_samples.sort_by(|a, b| a.total_cmp(b));
@@ -2543,7 +2557,10 @@ pub fn solve_6dof_gravity_pgo_with_gnss_alignment(
                 }
                 let vz = (1.0 - vx * vx - vy * vy).max(1.0e-6).sqrt();
                 let v_tilt_ez = [vx, vy, vz];
-                let cal_grav_w = (12_000.0 / (n as f64).max(1.0)).clamp(10.0, 400.0);
+                // Per-node IMU gravity stiffness is an intensive physical property (~4 deg/node
+                // once global startup tilt is calibrated), preventing local pitch hinging on
+                // long trajectories without over-constraining genuine slow IMU tilt drift.
+                let cal_grav_w = 200.0_f64;
                 for (i, pr) in grav_priors.iter_mut().enumerate() {
                     let r = &raw_rots[i];
                     pr.body_gravity = [

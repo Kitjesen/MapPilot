@@ -208,6 +208,90 @@ fn gnss_supports_6dof_leveling(
     max_outside <= 0.35 * gnss_diag
 }
 
+/// Ensures HBA + GNSS re-anchoring neither bows or twists GPS-denied indoor segments
+/// nor regresses clean open-sky RTK residuals relative to Pass-1 PGO.
+fn hba_preserves_gnss_and_vertical(
+    pgo_kfs: &[Keyframe],
+    pgo_georef: Option<&MapGeoRef>,
+    cand_kfs: &[Keyframe],
+    cand_georef: Option<&MapGeoRef>,
+    adapted_gnss: &[GnssKeyframePrior],
+) -> bool {
+    if pgo_kfs.len() != cand_kfs.len() || pgo_kfs.is_empty() {
+        return false;
+    }
+    // Check global vertical bow relative to Pass-1 PGO (after removing any constant Z shift).
+    let mut dz: Vec<f64> = pgo_kfs
+        .iter()
+        .zip(cand_kfs.iter())
+        .map(|(a, b)| b.pose.z - a.pose.z)
+        .collect();
+    dz.sort_by(|a, b| a.total_cmp(b));
+    let med_dz = dz[dz.len() / 2];
+    let max_z_bow = dz
+        .iter()
+        .map(|&v| (v - med_dz).abs())
+        .fold(0.0_f64, f64::max);
+    if max_z_bow > 0.12 {
+        return false;
+    }
+
+    let (Some(g_pgo), Some(g_cand)) = (pgo_georef, cand_georef) else {
+        return true;
+    };
+    // Reject HBA re-anchors that introduce global yaw swing or displace GPS-denied halls in ENU.
+    if crate::georef::wrap_pi(g_cand.yaw_enu_to_map_rad - g_pgo.yaw_enu_to_map_rad).abs()
+        > 0.10_f64.to_radians()
+    {
+        return false;
+    }
+    let mut max_enu_xy_dev = 0.0_f64;
+    let mut max_enu_z_dev = 0.0_f64;
+    for (pkf, ckf) in pgo_kfs.iter().zip(cand_kfs.iter()) {
+        let ep = g_pgo.map_to_enu_point([pkf.pose.x, pkf.pose.y, pkf.pose.z]);
+        let ec = g_cand.map_to_enu_point([ckf.pose.x, ckf.pose.y, ckf.pose.z]);
+        max_enu_xy_dev = max_enu_xy_dev.max((ec[0] - ep[0]).hypot(ec[1] - ep[1]));
+        max_enu_z_dev = max_enu_z_dev.max((ec[2] - ep[2]).abs());
+    }
+    if max_enu_xy_dev > 0.16 || max_enu_z_dev > 0.12 {
+        return false;
+    }
+
+    let mut sum_pgo_3d = 0.0_f64;
+    let mut sum_cand_3d = 0.0_f64;
+    let mut sum_pgo_z = 0.0_f64;
+    let mut sum_cand_z = 0.0_f64;
+    let mut clean_n = 0usize;
+    for gp in adapted_gnss {
+        // Evaluate only un-inflated open-sky RTK priors (sigma_xy <= 0.20 m, sigma_z <= 0.32 m).
+        if gp.node_index >= pgo_kfs.len() || gp.pos_info[0] < 25.0 || gp.pos_info[2] < 10.0 {
+            continue;
+        }
+        let target_pgo = g_pgo.enu_to_map_point(gp.enu_xyz);
+        let target_cand = g_cand.enu_to_map_point(gp.enu_xyz);
+        let pp = pgo_kfs[gp.node_index].pose;
+        let cp = cand_kfs[gp.node_index].pose;
+        let p_dz = pp.z - target_pgo[2];
+        let c_dz = cp.z - target_cand[2];
+        sum_pgo_3d +=
+            (pp.x - target_pgo[0]).powi(2) + (pp.y - target_pgo[1]).powi(2) + p_dz * p_dz;
+        sum_cand_3d +=
+            (cp.x - target_cand[0]).powi(2) + (cp.y - target_cand[1]).powi(2) + c_dz * c_dz;
+        sum_pgo_z += p_dz * p_dz;
+        sum_cand_z += c_dz * c_dz;
+        clean_n += 1;
+    }
+    if clean_n < 3 {
+        return true;
+    }
+    let inv = 1.0 / (clean_n as f64);
+    let pgo_3d = (sum_pgo_3d * inv).sqrt();
+    let cand_3d = (sum_cand_3d * inv).sqrt();
+    let pgo_z = (sum_pgo_z * inv).sqrt();
+    let cand_z = (sum_cand_z * inv).sqrt();
+    cand_3d <= pgo_3d * 1.05 + 0.003 && cand_z <= pgo_z * 1.08 + 0.003
+}
+
 // ============================================================================
 // Graph & Map Optimization (`graph.cpp` / `pgo.cpp`)
 // ============================================================================
@@ -328,8 +412,10 @@ fn optimize_graph_inner(
     let (adapted_gnss, gnss_adapt_report) = if let Some(pre) = pre_adapted_gnss {
         (pre.to_vec(), None)
     } else if !options.gnss_priors.is_empty() {
+        // Always compare GNSS against clean independent LIO (`ref_poses` from `poses.raw.txt`),
+        // never against `init_poses` (`poses.txt`) which may already be warped by online RTK PGO.
         let (priors, rep) = adapt_gnss_priors_by_lio_consistency(
-            &init_poses,
+            &ref_poses,
             &options.gnss_priors,
             &GnssAdaptiveConfig::default(),
         );
@@ -339,10 +425,17 @@ fn optimize_graph_inner(
     };
     result.gnss_adaptive_report = gnss_adapt_report;
 
-    let (solved, refined_georef, report) = if gnss_supports_6dof_leveling(&init_poses, &adapted_gnss) {
+    // Pass-1 GNSS PGO starts from clean LIO (`ref_poses`) matching sequential `poses.raw.txt` edges;
+    // Pass-2 post-HBA re-anchoring (`pre_adapted_gnss.is_some()`) starts from HBA `init_poses`.
+    let gnss_init = if pre_adapted_gnss.is_none() {
+        &ref_poses
+    } else {
+        &init_poses
+    };
+    let (solved, refined_georef, report) = if gnss_supports_6dof_leveling(gnss_init, &adapted_gnss) {
         let base_georef = options.georef.clone().unwrap_or_default();
         let (s, g, r) = solve_6dof_gravity_pgo_with_gnss_alignment(
-            &init_poses,
+            gnss_init,
             &ref_poses,
             &edges,
             &adapted_gnss,
@@ -354,7 +447,7 @@ fn optimize_graph_inner(
     } else if !adapted_gnss.is_empty() {
         let base_georef = options.georef.clone().unwrap_or_default();
         let (s, g, r) = solve_gravity_pgo_with_gnss_alignment(
-            &init_poses,
+            gnss_init,
             &ref_poses,
             &edges,
             &adapted_gnss,
@@ -689,34 +782,49 @@ fn optimize_map_inner(
 
         let mut hba_report: Option<LidarBaReport> = None;
         if measured_options.enable_lidar_ba && keyframes.len() >= 2 {
+            let pgo_keyframes = keyframes.clone();
+            let pgo_georef = solved_georef.clone();
             let mut hba_cfg = HbaConfig {
                 ba: measured_options.lidar_ba.clone(),
                 ..HbaConfig::default()
             };
-            if floor_leveling.is_some() && hba_cfg.ba.gravity_prior_sigma_rad > 0.0 {
+            if !pass1_adapted_gnss.is_empty() {
+                // Hold GNSS-calibrated leveling and inter-keyframe heading stiff so HBA sharpens
+                // local planar walls/floors without swinging or bowing long GPS-denied halls.
+                if hba_cfg.ba.gravity_prior_sigma_rad > 0.0 {
+                    hba_cfg.ba.gravity_prior_sigma_rad =
+                        hba_cfg.ba.gravity_prior_sigma_rad.min(0.004);
+                }
+                if hba_cfg.ba.odom_rot_sigma_rad > 0.0 {
+                    hba_cfg.ba.odom_rot_sigma_rad =
+                        hba_cfg.ba.odom_rot_sigma_rad.min(0.003);
+                }
+                if hba_cfg.ba.odom_trans_sigma_m > 0.0 {
+                    hba_cfg.ba.odom_trans_sigma_m =
+                        hba_cfg.ba.odom_trans_sigma_m.min(0.025);
+                }
+            } else if floor_leveling.is_some() && hba_cfg.ba.gravity_prior_sigma_rad > 0.0 {
                 // Hold leveled floor slabs horizontal while allowing fine local roll/pitch polish.
                 hba_cfg.ba.gravity_prior_sigma_rad =
                     hba_cfg.ba.gravity_prior_sigma_rad.min(0.008);
             }
             if let Ok((ba_kfs, ba_rep)) = run_hba_streaming(
-                &keyframes,
-                |i| read_point_cloud(&map.patches_dir.join(&keyframes[i].patch_name)),
+                &pgo_keyframes,
+                |i| read_point_cloud(&map.patches_dir.join(&pgo_keyframes[i].patch_name)),
                 &hba_cfg,
                 cancel,
             ) {
                 if hba_passes_safety_gate(
-                    &keyframes,
+                    &pgo_keyframes,
                     &ba_kfs,
                     &measured_options.geometric_constraints,
                     &ba_rep,
                 )
                 .is_ok()
                 {
-                    keyframes = ba_kfs;
-                    hba_report = Some(ba_rep);
-                    // Re-anchor BA-refined geometry back onto GNSS ENU while preserving all
-                    // verified non-sequential loop edges and Pass-1 adapted GNSS covariances.
                     if !pass1_adapted_gnss.is_empty() {
+                        // Re-anchor BA-refined local geometry back onto GNSS ENU while preserving
+                        // Pass-1 GNSS-leveled gravity reference and verified loop edges.
                         let loop_edges: Vec<LtMapOptEdge> = measured_options
                             .geometric_constraints
                             .iter()
@@ -724,20 +832,20 @@ fn optimize_map_inner(
                             .filter(|e| e.from_index.abs_diff(e.to_index) > 1)
                             .collect();
                         let mut reanchor_edges = Vec::with_capacity(
-                            keyframes.len().saturating_sub(1) + loop_edges.len(),
+                            ba_kfs.len().saturating_sub(1) + loop_edges.len(),
                         );
                         let mut info = [0.0_f64; 21];
-                        info[0] = 200_000.0;
-                        info[6] = 200_000.0;
-                        info[11] = 200_000.0;
-                        info[15] = 2_500.0;
-                        info[18] = 2_500.0;
-                        info[20] = 2_500.0;
-                        for i in 0..keyframes.len().saturating_sub(1) {
+                        info[0] = 100_000.0;
+                        info[6] = 100_000.0;
+                        info[11] = 100_000.0;
+                        info[15] = 1_600.0;
+                        info[18] = 1_600.0;
+                        info[20] = 1_600.0;
+                        for i in 0..ba_kfs.len().saturating_sub(1) {
                             reanchor_edges.push(LtMapOptEdge {
                                 from_index: i,
                                 to_index: i + 1,
-                                pose_from_to: between_poses(keyframes[i].pose, keyframes[i + 1].pose),
+                                pose_from_to: between_poses(ba_kfs[i].pose, ba_kfs[i + 1].pose),
                                 information_upper: info,
                                 ..Default::default()
                             });
@@ -745,20 +853,32 @@ fn optimize_map_inner(
                         reanchor_edges.extend(loop_edges);
                         let mut reanchor_opts = measured_options.clone();
                         reanchor_opts.geometric_constraints = reanchor_edges;
-                        reanchor_opts.gravity_reference = keyframes.clone();
-                        reanchor_opts.georef = solved_georef.clone();
+                        reanchor_opts.gravity_reference = pgo_keyframes.clone();
+                        reanchor_opts.georef = pgo_georef.clone();
                         reanchor_opts.max_gravity_error_rad =
                             measured_options.max_gravity_error_rad.max(0.08);
                         reanchor_opts.enable_lidar_ba = false;
                         let (reanchored, _) = optimize_graph_inner(
-                            &keyframes,
+                            &ba_kfs,
                             &reanchor_opts,
                             Some(&pass1_adapted_gnss),
                         );
-                        if reanchored.ok {
+                        if reanchored.ok
+                            && hba_preserves_gnss_and_vertical(
+                                &pgo_keyframes,
+                                pgo_georef.as_ref(),
+                                &reanchored.keyframes,
+                                reanchored.georef.as_ref(),
+                                &pass1_adapted_gnss,
+                            )
+                        {
                             keyframes = reanchored.keyframes;
                             solved_georef = reanchored.georef;
+                            hba_report = Some(ba_rep);
                         }
+                    } else {
+                        keyframes = ba_kfs;
+                        hba_report = Some(ba_rep);
                     }
                 }
             }
@@ -2117,6 +2237,96 @@ mod tests {
 
     // Step-1 PGO must return its in-memory FloorLevelSummary so SaveMap metadata records
     // `floor_leveling.performed == true` without needing a redundant Step-1b pass.
+    // HBA gate must accept bounded local polish while rejecting hall yaw swings and Z bows.
+    #[test]
+    fn hba_gate_blocks_hall_yaw_swing() {
+        let n = 60usize;
+        let pgo_kfs: Vec<Keyframe> = (0..n)
+            .map(|i| Keyframe {
+                patch_name: format!("p_{i:04}.pcd"),
+                pose: LtMapOptPose {
+                    x: i as f64,
+                    y: 0.0,
+                    z: 0.0,
+                    ..Default::default()
+                },
+            })
+            .collect();
+        let g_pgo = MapGeoRef {
+            origin_lat_deg: 48.8,
+            origin_lon_deg: 9.3,
+            origin_alt_m: 300.0,
+            t_enu_to_map_m: [0.0, 0.0, 0.0],
+            yaw_enu_to_map_rad: 0.0,
+            locked: true,
+            ..Default::default()
+        };
+        let gnss: Vec<GnssKeyframePrior> = (0..10)
+            .map(|i| GnssKeyframePrior {
+                node_index: i,
+                enu_xyz: [i as f64, 0.0, 0.0],
+                pos_info: [400.0, 400.0, 100.0],
+                has_yaw: false,
+                yaw_enu_rad: 0.0,
+                yaw_info: 0.0,
+                fix_type: 4,
+            })
+            .collect();
+
+        // Bounded local polish (0.03 deg yaw, 0.06 m far-end XY, 0.04 m Z) passes.
+        let mut polish_kfs = pgo_kfs.clone();
+        for (i, kf) in polish_kfs.iter_mut().enumerate() {
+            if i >= 10 {
+                let frac = (i - 10) as f64 / 50.0;
+                kf.pose.y += 0.06 * frac;
+                kf.pose.z += 0.04 * frac;
+            }
+        }
+        let mut g_polish = g_pgo.clone();
+        g_polish.yaw_enu_to_map_rad = 0.03_f64.to_radians();
+        assert!(hba_preserves_gnss_and_vertical(
+            &pgo_kfs,
+            Some(&g_pgo),
+            &polish_kfs,
+            Some(&g_polish),
+            &gnss
+        ));
+
+        // Cantilevered hall yaw swing (0.25 deg / 0.30 m lateral swing) is rejected.
+        let mut swing_kfs = pgo_kfs.clone();
+        for (i, kf) in swing_kfs.iter_mut().enumerate() {
+            if i >= 10 {
+                let frac = (i - 10) as f64 / 50.0;
+                kf.pose.y -= 0.30 * frac;
+            }
+        }
+        let mut g_swing = g_pgo.clone();
+        g_swing.yaw_enu_to_map_rad = 0.25_f64.to_radians();
+        assert!(!hba_preserves_gnss_and_vertical(
+            &pgo_kfs,
+            Some(&g_pgo),
+            &swing_kfs,
+            Some(&g_swing),
+            &gnss
+        ));
+
+        // Vertical bow (0.18 m at far end) is rejected even with zero yaw change.
+        let mut bow_kfs = pgo_kfs.clone();
+        for (i, kf) in bow_kfs.iter_mut().enumerate() {
+            if i >= 10 {
+                let frac = (i - 10) as f64 / 50.0;
+                kf.pose.z += 0.18 * frac;
+            }
+        }
+        assert!(!hba_preserves_gnss_and_vertical(
+            &pgo_kfs,
+            Some(&g_pgo),
+            &bow_kfs,
+            Some(&g_pgo),
+            &gnss
+        ));
+    }
+
     #[test]
     fn step1_pgo_reports_leveling() {
         use crate::se3::{compose_pose, pose_with_rpy};

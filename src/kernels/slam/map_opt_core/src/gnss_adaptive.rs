@@ -441,8 +441,12 @@ fn window_range(
         hi += 1;
     }
     while (hi - lo + 1) < min_count {
-        let can_left = lo > 0 && (s0 - samples[lo - 1].path_s) <= max_expand_m;
-        let can_right = hi + 1 < n && (samples[hi + 1].path_s - s0) <= max_expand_m;
+        let can_left = lo > 0
+            && (s0 - samples[lo - 1].path_s) <= max_expand_m
+            && ((hi - lo + 1) < 3 || (samples[lo].path_s - samples[lo - 1].path_s) <= 15.0);
+        let can_right = hi + 1 < n
+            && (samples[hi + 1].path_s - s0) <= max_expand_m
+            && ((hi - lo + 1) < 3 || (samples[hi + 1].path_s - samples[hi].path_s) <= 15.0);
         match (can_left, can_right) {
             (true, true) => {
                 if (s0 - samples[lo - 1].path_s) <= (samples[hi + 1].path_s - s0) {
@@ -846,8 +850,19 @@ pub fn adapt_gnss_priors_by_lio_consistency(
         local_yaw[u] = yaw_s.or(yaw_m);
     }
 
+    let mut sorted_raw_sigma: Vec<f64> = samples.iter().map(|s| s.sigma_xy).collect();
+    let med_raw_sigma_xy = median_of(&mut sorted_raw_sigma);
+    let mut sorted_raw_sigma_z: Vec<f64> = samples
+        .iter()
+        .filter(|s| s.sigma_z > 0.0)
+        .map(|s| s.sigma_z)
+        .collect();
+    let med_raw_sigma_z = median_of(&mut sorted_raw_sigma_z);
+
     // Stage 2: global non-yaw-explained sustained-bias detection (catches long parallel
     // multipath plateaus without touching real smooth or piecewise LIO yaw drift).
+    // Cap per-prior gate sigma near the clean open-sky mission floor so degraded canopy
+    // priors never get a wider free pass to contradict LIO.
     let mut excess_xy = vec![0.0_f64; v];
     for u in 0..v {
         let yaw_env = match local_yaw[u] {
@@ -855,9 +870,12 @@ pub fn adapt_gnss_priors_by_lio_consistency(
             None => 0.0,
         };
         let r_unexplained = (r_unbent_xy[u] - 1.5 * yaw_env).max(0.0);
-        let sigma_exp_glob = samples[u]
-            .sigma_xy
-            .hypot(cfg.lio_noise_floor_m + 0.0015 * d_cent[u]);
+        let eff_sxy = if med_raw_sigma_xy > 0.0 {
+            samples[u].sigma_xy.min(med_raw_sigma_xy * 1.15)
+        } else {
+            samples[u].sigma_xy
+        };
+        let sigma_exp_glob = eff_sxy.hypot(cfg.lio_noise_floor_m + 0.0015 * d_cent[u]);
         let glob_excess = (r_unexplained - cfg.gate_sigma * sigma_exp_glob).max(0.0);
         excess_xy[u] = local_excess_xy[u].max(glob_excess);
     }
@@ -873,9 +891,6 @@ pub fn adapt_gnss_priors_by_lio_consistency(
     sorted_unbent.sort_by(|a, b| a.total_cmp(b));
     let med_unbent_xy = percentile_sorted(&sorted_unbent, 0.50);
     report.median_unbent_residual_xy_m = med_unbent_xy;
-
-    let mut sorted_raw_sigma: Vec<f64> = samples.iter().map(|s| s.sigma_xy).collect();
-    let med_raw_sigma_xy = median_of(&mut sorted_raw_sigma);
 
     // Apply a conservative mission-wide XY sigma floor only when widespread multipath
     // shows the receiver's reported h_std is systematically overconfident across the mission.
@@ -899,6 +914,11 @@ pub fn adapt_gnss_priors_by_lio_consistency(
         if samples[u].sigma_z <= 0.0 {
             continue;
         }
+        let eff_sz_u = if med_raw_sigma_z > 0.0 {
+            samples[u].sigma_z.min(med_raw_sigma_z * 1.15)
+        } else {
+            samples[u].sigma_z
+        };
         let (lo, hi) = short_ranges[u];
         let win = subsample_window(lo, hi, u, 32);
         let mut pair_res = Vec::with_capacity(win.len());
@@ -907,29 +927,174 @@ pub fn adapt_gnss_priors_by_lio_consistency(
             if nb == u || samples[nb].sigma_z <= 0.0 {
                 continue;
             }
-            let l_lio = (samples[nb].lio_xy[0] - samples[u].lio_xy[0])
-                .hypot(samples[nb].lio_xy[1] - samples[u].lio_xy[1]);
-            if l_lio < cfg.min_window_span_m {
-                continue;
-            }
+            let eff_sz_nb = if med_raw_sigma_z > 0.0 {
+                samples[nb].sigma_z.min(med_raw_sigma_z * 1.15)
+            } else {
+                samples[nb].sigma_z
+            };
             let ds = (samples[nb].path_s - samples[u].path_s).abs();
             let rz = (detilted_dz[u] - detilted_dz[nb]).abs();
             let lio_z = cfg.lio_noise_floor_m + cfg.lio_rel_drift_rate * ds;
-            let sz_exp = (samples[u].sigma_z * samples[u].sigma_z
-                + samples[nb].sigma_z * samples[nb].sigma_z
-                + lio_z * lio_z)
-                .sqrt();
+            let sz_exp =
+                (eff_sz_u * eff_sz_u + eff_sz_nb * eff_sz_nb + lio_z * lio_z).sqrt();
             pair_res.push(rz);
             pair_ex.push((rz - cfg.gate_sigma * sz_exp).max(0.0));
         }
         let med_pair_res = median_of(&mut pair_res);
         let med_pair_ex = median_of(&mut pair_ex);
-        let sz_glob = samples[u]
-            .sigma_z
-            .hypot(cfg.lio_noise_floor_m + 0.0015 * d_cent[u]);
+        let sz_glob = eff_sz_u.hypot(cfg.lio_noise_floor_m + 0.0008 * d_cent[u]);
         let glob_ex = (detilted_dz[u].abs() - cfg.gate_sigma * sz_glob).max(0.0);
         local_rel_res_z[u] = med_pair_res.max(detilted_dz[u].abs());
         excess_z[u] = med_pair_ex.max(glob_ex);
+    }
+
+    // Stage 3.5: isolated short-span canopy/multipath burst detection.
+    // Brief GNSS bursts (< 15 m span) separated by > 15 m outages cannot form reliable local
+    // yaw chords; if a degraded burst exhibits severe internal Z/XY instability or jumps away
+    // from an adjacent cleaner cluster, inflate the entire correlated burst together.
+    let mut bad_burst_size = vec![0usize; v];
+    if v >= 8 {
+        let mut clusters: Vec<(usize, usize)> = Vec::new();
+        let mut c_start = 0usize;
+        for i in 1..v {
+            if samples[i].path_s - samples[i - 1].path_s > 15.0 {
+                clusters.push((c_start, i));
+                c_start = i;
+            }
+        }
+        clusters.push((c_start, v));
+
+        for (ci, &(c0, c1)) in clusters.iter().enumerate() {
+            let m = c1 - c0;
+            if m < 2 || m * 4 >= v {
+                continue;
+            }
+            let span_s = (samples[c1 - 1].path_s - samples[c0].path_s).max(0.0);
+            if span_s >= 15.0 {
+                continue;
+            }
+            let mut c_sxy: Vec<f64> = (c0..c1).map(|i| samples[i].sigma_xy).collect();
+            let mut c_sz: Vec<f64> = (c0..c1)
+                .filter(|&i| samples[i].sigma_z > 0.0)
+                .map(|i| samples[i].sigma_z)
+                .collect();
+            let med_c_sxy = median_of(&mut c_sxy);
+            let med_c_sz = median_of(&mut c_sz);
+            let sigma_degraded = (med_raw_sigma_xy > 0.0 && med_c_sxy > 1.25 * med_raw_sigma_xy)
+                || (med_raw_sigma_z > 0.0 && med_c_sz > 1.25 * med_raw_sigma_z);
+
+            let (mut z_min, mut z_max) = (f64::INFINITY, f64::NEG_INFINITY);
+            for i in c0..c1 {
+                if samples[i].sigma_z > 0.0 {
+                    z_min = z_min.min(detilted_dz[i]);
+                    z_max = z_max.max(detilted_dz[i]);
+                }
+            }
+            let z_spread = if z_max >= z_min { z_max - z_min } else { 0.0 };
+            let z_exp_rng = 3.0
+                * med_raw_sigma_z
+                    .max(0.02)
+                    .hypot(cfg.lio_noise_floor_m + cfg.lio_rel_drift_rate * span_s);
+            let z_jitter_ex = (z_spread - z_exp_rng).max(0.0);
+
+            let mut xy_max_ex = 0.0_f64;
+            for a in c0..c1 {
+                for b in (a + 1)..c1 {
+                    let dl = (samples[b].lio_xy[0] - samples[a].lio_xy[0])
+                        .hypot(samples[b].lio_xy[1] - samples[a].lio_xy[1]);
+                    let dg = (enu_xy[b][0] - enu_xy[a][0]).hypot(enu_xy[b][1] - enu_xy[a][1]);
+                    let ds = (samples[b].path_s - samples[a].path_s).abs();
+                    let xy_exp = 3.0
+                        * (std::f64::consts::SQRT_2 * med_raw_sigma_xy.max(0.015))
+                            .hypot(cfg.lio_noise_floor_m + cfg.lio_rel_drift_rate * ds);
+                    xy_max_ex = xy_max_ex.max(((dg - dl).abs() - xy_exp).max(0.0));
+                }
+            }
+
+            // Compare against nearest cleaner neighboring cluster within 60 m path gap.
+            let mut cross_xy_ex = 0.0_f64;
+            let mut cross_z_ex = 0.0_f64;
+            let (s_y, c_y) = tf_glob.yaw.sin_cos();
+            let centroid = |a: usize, b: usize| -> ([f64; 2], [f64; 2], f64) {
+                let cnt = (b - a) as f64;
+                let (mut ex, mut ey, mut lx, mut ly) = (0.0, 0.0, 0.0, 0.0);
+                let mut dzs = Vec::with_capacity(b - a);
+                for k in a..b {
+                    ex += enu_xy[k][0];
+                    ey += enu_xy[k][1];
+                    lx += unbent_xy[k][0];
+                    ly += unbent_xy[k][1];
+                    dzs.push(detilted_dz[k]);
+                }
+                ([ex / cnt, ey / cnt], [lx / cnt, ly / cnt], median_of(&mut dzs))
+            };
+            let (c_enu, c_lio, c_dz) = centroid(c0, c1);
+            for nb_ci in [ci.checked_sub(1), (ci + 1 < clusters.len()).then_some(ci + 1)]
+                .into_iter()
+                .flatten()
+            {
+                let (n0, n1) = clusters[nb_ci];
+                let gap = if nb_ci < ci {
+                    samples[c0].path_s - samples[n1 - 1].path_s
+                } else {
+                    samples[n0].path_s - samples[c1 - 1].path_s
+                };
+                if gap > 60.0 {
+                    continue;
+                }
+                let mut nb_sxy: Vec<f64> = (n0..n1).map(|i| samples[i].sigma_xy).collect();
+                let nb_cleaner = (n1 - n0) >= 2 * m || median_of(&mut nb_sxy) < 0.85 * med_c_sxy;
+                if !nb_cleaner {
+                    continue;
+                }
+                let (sub0, sub1) = if nb_ci < ci {
+                    (n1.saturating_sub(10).max(n0), n1)
+                } else {
+                    (n0, (n0 + 10).min(n1))
+                };
+                let (n_enu, n_lio, n_dz) = centroid(sub0, sub1);
+                let de = [c_enu[0] - n_enu[0], c_enu[1] - n_enu[1]];
+                let dl = [c_lio[0] - n_lio[0], c_lio[1] - n_lio[1]];
+                let r_de = [c_y * de[0] - s_y * de[1], s_y * de[0] + c_y * de[1]];
+                let vec_d = (r_de[0] - dl[0]).hypot(r_de[1] - dl[1]);
+                let xy_tol = cfg.gate_sigma
+                    * med_raw_sigma_xy
+                        .max(0.015)
+                        .hypot(cfg.lio_noise_floor_m + 0.004 * gap);
+                cross_xy_ex = cross_xy_ex.max((vec_d - xy_tol).max(0.0));
+
+                if med_raw_sigma_z > 0.0 {
+                    let dz_d = (c_dz - n_dz).abs();
+                    let z_tol = cfg.gate_sigma
+                        * med_raw_sigma_z
+                            .hypot(cfg.lio_noise_floor_m + 0.003 * gap);
+                    cross_z_ex = cross_z_ex.max((dz_d - z_tol).max(0.0));
+                }
+            }
+
+            let burst_unstable =
+                z_jitter_ex > 0.0 || (sigma_degraded && (xy_max_ex > 0.0 || cross_xy_ex > 0.0 || cross_z_ex > 0.0));
+            if burst_unstable {
+                let burst_xy = xy_max_ex
+                    .max(cross_xy_ex)
+                    .max(if sigma_degraded { 0.25 } else { 0.0 });
+                let burst_z = z_jitter_ex
+                    .max(cross_z_ex)
+                    .max(if sigma_degraded { 0.25 } else { 0.0 });
+                for i in c0..c1 {
+                    bad_burst_size[i] = m;
+                    excess_xy[i] = excess_xy[i].max(burst_xy);
+                    if samples[i].sigma_z > 0.0 {
+                        excess_z[i] = excess_z[i].max(burst_z);
+                    }
+                }
+            }
+        }
+    }
+
+    // Recompute bad-prior prefix sums after Stage 3.5 burst flagging.
+    for u in 0..v {
+        bad_xy_prefix[u + 1] = bad_xy_prefix[u] + usize::from(excess_xy[u] > 0.0);
     }
 
     let mut bad_z_prefix = vec![0usize; v + 1];
@@ -949,7 +1114,7 @@ pub fn adapt_gnss_priors_by_lio_consistency(
         let mut sigma_xy_eff = s.sigma_xy;
         if excess_xy[u] > 0.0 {
             let n_bad = bad_xy_prefix[mhi + 1] - bad_xy_prefix[mlo];
-            let corr_boost = if n_bad >= 3 {
+            let mut corr_boost = if n_bad >= 3 {
                 let bad_frac = (n_bad as f64) / win_len;
                 ((n_bad as f64) * bad_frac)
                     .sqrt()
@@ -957,6 +1122,10 @@ pub fn adapt_gnss_priors_by_lio_consistency(
             } else {
                 1.0
             };
+            if bad_burst_size[u] >= 2 {
+                corr_boost = corr_boost
+                    .max((bad_burst_size[u] as f64).sqrt().clamp(1.0, cfg.max_correlation_boost));
+            }
             let sigma_add = cfg.inflation_scale * excess_xy[u] * corr_boost;
             sigma_xy_eff = s.sigma_xy.hypot(sigma_add).min(cfg.max_sigma_m);
         }
@@ -977,7 +1146,7 @@ pub fn adapt_gnss_priors_by_lio_consistency(
         let mut scale_z = 1.0_f64;
         if s.sigma_z > 0.0 && excess_z[u] > 0.0 {
             let n_bad_z = bad_z_prefix[mhi + 1] - bad_z_prefix[mlo];
-            let corr_boost_z = if n_bad_z >= 3 {
+            let mut corr_boost_z = if n_bad_z >= 3 {
                 let bad_frac = (n_bad_z as f64) / win_len;
                 ((n_bad_z as f64) * bad_frac)
                     .sqrt()
@@ -985,6 +1154,10 @@ pub fn adapt_gnss_priors_by_lio_consistency(
             } else {
                 1.0
             };
+            if bad_burst_size[u] >= 2 {
+                corr_boost_z = corr_boost_z
+                    .max((bad_burst_size[u] as f64).sqrt().clamp(1.0, cfg.max_correlation_boost));
+            }
             let sigma_add_z = cfg.inflation_scale * excess_z[u] * corr_boost_z;
             let sigma_z_eff = s.sigma_z.hypot(sigma_add_z).min(cfg.max_sigma_m);
             scale_z = (sigma_z_eff / s.sigma_z).max(1.0);
@@ -1471,6 +1644,89 @@ mod tests {
             canopy_inflated >= 16,
             "expected strong canopy inflation, got {canopy_inflated}/24 (rep={rep:?})"
         );
+    }
+
+    // Short post-outage degraded canopy burst with internal Z/XY jitter must be inflated
+    // across all correlated priors while an adjacent clean short cluster stays untouched.
+    #[test]
+    fn isolated_canopy_burst_inflated() {
+        let mut poses = Vec::with_capacity(200);
+        for i in 0..200usize {
+            let x = if i < 165 {
+                i as f64
+            } else {
+                165.0 + (i - 165) as f64 * 0.2
+            };
+            poses.push(LtMapOptPose {
+                x,
+                y: 0.0,
+                z: 0.0,
+                ..Default::default()
+            });
+        }
+        let clean_info = [1.0 / (0.045_f64.powi(2)), 1.0 / (0.045_f64.powi(2)), 1.0 / (0.09_f64.powi(2))];
+        let canopy_info = [1.0 / (0.072_f64.powi(2)), 1.0 / (0.072_f64.powi(2)), 1.0 / (0.145_f64.powi(2))];
+
+        let mut priors = Vec::new();
+        for i in 0..100usize {
+            priors.push(GnssKeyframePrior {
+                node_index: i,
+                enu_xyz: [poses[i].x, 0.0, 0.0],
+                pos_info: clean_info,
+                has_yaw: false,
+                yaw_enu_rad: 0.0,
+                yaw_info: 0.0,
+                fix_type: 4,
+            });
+        }
+        // Clean short cluster after a 30 m outage (must stay untouched).
+        for i in 130..135usize {
+            priors.push(GnssKeyframePrior {
+                node_index: i,
+                enu_xyz: [poses[i].x, 0.01, 0.01],
+                pos_info: clean_info,
+                has_yaw: false,
+                yaw_enu_rad: 0.0,
+                yaw_info: 0.0,
+                fix_type: 4,
+            });
+        }
+        // Degraded short canopy burst 30 m later spanning 1.6 m with internal Z jitter + XY jump.
+        let z_jitter = [0.22, 0.19, 0.16, 0.24, 0.28, 0.31, 0.42, 0.56, 0.38];
+        for (k, i) in (165..174usize).enumerate() {
+            priors.push(GnssKeyframePrior {
+                node_index: i,
+                enu_xyz: [poses[i].x + 0.32, 0.18, z_jitter[k]],
+                pos_info: canopy_info,
+                has_yaw: false,
+                yaw_enu_rad: 0.0,
+                yaw_info: 0.0,
+                fix_type: 4,
+            });
+        }
+
+        let (adapted, rep) =
+            adapt_gnss_priors_by_lio_consistency(&poses, &priors, &GnssAdaptiveConfig::default());
+        for i in 0..100usize {
+            assert_eq!(adapted[i].pos_info, priors[i].pos_info, "open-sky {i} modified");
+        }
+        for i in 100..105usize {
+            assert_eq!(adapted[i].pos_info, priors[i].pos_info, "clean short cluster {i} modified");
+        }
+        for i in 105..114usize {
+            assert!(
+                adapted[i].pos_info[0] < priors[i].pos_info[0] * 0.05,
+                "canopy burst prior {i} XY not strongly inflated: {:?} vs {:?} (rep={rep:?})",
+                adapted[i].pos_info,
+                priors[i].pos_info
+            );
+            assert!(
+                adapted[i].pos_info[2] < priors[i].pos_info[2] * 0.05,
+                "canopy burst prior {i} Z not strongly inflated: {:?} vs {:?} (rep={rep:?})",
+                adapted[i].pos_info,
+                priors[i].pos_info
+            );
+        }
     }
 
     // Degenerate / unsorted / invalid inputs never panic and preserve original ordering.
