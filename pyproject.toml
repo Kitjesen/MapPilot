@@ -42,7 +42,6 @@ all = ["lingtu[gateway,vision,ml,llm,nlp,agent,perception,vector]"]
 
 [project.scripts]
 lingtu = "lingtu.control:main"
-lingtu-drive = "lingtu.operator_drive:main"
 lingtu-sdk = "lingtu.sdk.cli:main"
 
 [tool.uv]

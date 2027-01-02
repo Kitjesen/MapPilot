@@ -11,9 +11,8 @@ Exit codes:
 
 Validation scope:
     1. src/message/topics/*.yaml as source of truth
-    2. src/remote_monitoring/config/grpc_gateway.yaml values when present
-    3. launch/**/*.launch.py remappings
-    4. critical runtime adapter/factory source files
+    2. non-contract YAML configuration under config/
+    3. configured simulation/runtime source scan trees (SOURCE_SCAN_PATHS)
 """
 
 from __future__ import annotations
@@ -29,19 +28,9 @@ from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT_DIR = os.path.normpath(os.path.join(SCRIPT_DIR, "..", ".."))
 
-GATEWAY_PATH = os.path.join(
-    ROOT_DIR,
-    "src",
-    "remote_monitoring",
-    "config",
-    "grpc_gateway.yaml",
-)
-LAUNCH_DIR = os.path.join(ROOT_DIR, "launch")
 CONFIG_DIR = os.path.join(ROOT_DIR, "config")
 SOURCE_SCAN_PATHS = (
-    os.path.join(ROOT_DIR, "sim", "engine", "bridge"),
     os.path.join(ROOT_DIR, "sim", "scripts"),
-    os.path.join(ROOT_DIR, "sim", "planning"),
 )
 SOURCE_SCAN_EXTENSIONS = (".py", ".launch.py", ".service", ".sh")
 CONFIG_SCAN_EXTENSIONS = (".yaml", ".yml")
@@ -311,6 +300,8 @@ def extract_nav_topics_from_yaml(path: str) -> dict[str, list[str]]:
 def _candidate_source_files(paths: tuple[str, ...]) -> list[str]:
     files: list[str] = []
     for root in paths:
+        if not os.path.exists(root):
+            raise FileNotFoundError(f"Configured topic scan path does not exist: {root}")
         if os.path.isfile(root):
             files.append(root)
             continue
@@ -426,32 +417,6 @@ def main() -> int:
             print(err)
     else:
         info("  OK: topic payload formats declared for contract endpoints")
-
-    print("\nChecking: grpc_gateway.yaml")
-    if os.path.exists(GATEWAY_PATH):
-        gateway_topics = extract_nav_topics_from_yaml(GATEWAY_PATH)
-        _check_topic_locations(
-            label="grpc_gateway.yaml",
-            found=gateway_topics,
-            contract_topics=contract_topics,
-            used_topics=used_topics,
-            errors=errors,
-        )
-    else:
-        print(f"  SKIP: {GATEWAY_PATH} not found")
-
-    if os.path.isdir(LAUNCH_DIR):
-        launch_topics = extract_nav_topics_from_launch(LAUNCH_DIR)
-        _check_topic_locations(
-            label="launch/**/*.launch.py",
-            found=launch_topics,
-            contract_topics=contract_topics,
-            used_topics=used_topics,
-            errors=errors,
-        )
-    else:
-        print("\nChecking: launch/**/*.launch.py")
-        print(f"  SKIP: {LAUNCH_DIR} not found")
 
     config_topics = extract_nav_topics_from_config(CONFIG_DIR)
     _check_topic_locations(

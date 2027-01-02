@@ -6,7 +6,7 @@ Pure-Rust LiDAR-inertial SLAM frontend, pose-graph optimization, and field daemo
 
 | Crate | Path | Binaries / Artifacts | Owns |
 | --- | --- | --- | --- |
-| `lingtu_slam_core` | [`lidar_frontend/`](lidar_frontend/Cargo.toml) | `rlib` | Zero-dep LTLIO ESKF, deskew, ikd-tree / VoxelMap, 1° M-detector dynamic filter, localizability, 3D-BBS, planar ICP |
+| `lingtu_slam_core` | [`lidar_frontend/`](lidar_frontend/Cargo.toml) | `rlib` | Zero-dep LTLIO ESKF, deskew, `VoxelMap` (`IkdMap` facade), 1° M-detector dynamic filter, localizability, 3D-BBS, planar ICP |
 | `lingtu_map_opt_core` | [`map_opt_core/`](map_opt_core/Cargo.toml) | `rlib` | Zero-dep keyframe pose-graph optimization, loop-closure ICP verification, map-bundle optimization & PCD/pose I/O |
 | `lingtu_slam_rt` | [`slam_rt/`](slam_rt/Cargo.toml) | `slamd`, `slamctl` | Resident Zenoh SLAM daemon (`slamd`) and control CLI (`slamctl`) |
 

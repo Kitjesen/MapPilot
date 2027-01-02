@@ -20,7 +20,7 @@ compute kernels and native field daemons live here.
 | [`gateway/`](gateway/README.md) | `gateway_rt`, `pointcloud_codec` | `lingtu_gateway`, `lingtu`, `cdylib` codec |
 | [`maps/`](maps/README.md) | `map_io`, `map_dufo`, `map_occ`, `map_core`, `maps_rt` | `mapd`, `lingtu-mapctl`, `prune` |
 | [`media/`](media/README.md) | `camera_rt`, `whep_server` | `lingtu_camera_dds`, `lingtu_video_enc`, `lingtu_camera_webrtc`, `lingtu_whep` |
-| [`nav/`](nav/README.md) | `toponav`, `nav_sensors`, `nav_geom`, `nav_local`, `nav_ctrl`, `nav_core`, `nav_mission`, `inspection_core`, `nav_client`, `nav_rt`, `traversability_rt`, `operator_keyboard` | `navd` (`nav_rt`), `lingtu_traversability_dds` (`traversability_rt`), `lingtu_nav_control` + C ABI (`nav_client`), `lingtu_operator_keyboard`, `toponav3d_headless` |
+| [`nav/`](nav/README.md) | `toponav`, `nav_sensors`, `nav_geom`, `nav_local`, `nav_ctrl`, `nav_core`, `nav_mission`, `inspection_core`, `nav_client`, `nav_rt`, `traversability_rt`, `operator_keyboard` | `navd` (`nav_rt`), `lingtu_traversability_dds` (`traversability_rt`), `lingtu_nav_control` + C ABI (`nav_client`), C ABI (`inspection_core`), `lingtu_operator_keyboard`, `toponav3d_headless` |
 | [`perception/`](perception/README.md) | `follow_core`, `follow_rt`, `surface_rt`, `vision_core` | `surfaced`, PyO3 `lingtu_vision_core` |
 | [`recording/`](recording/README.md) | `recording_core`, `recording_cli` | `lingtu_recorder`, `lingtu_dds_player`, `ltplay` |
 | [`sim/`](sim/README.md) | `sim_adapters` | 8 MuJoCo/mock Zenoh binaries (incl. `lingtu_motion_mock_dds`) |
@@ -57,8 +57,8 @@ cargo build --profile field
   of `src/kernels/`. Cross-process boundaries use typed Zenoh/XCDR1 contracts;
   in-process Python boundaries use C ABI (`cdylib`) or PyO3 (`vision_core`,
   which retains a small Python loader seam beside its Rust source).
-- Most workspace crates inherit `version`, `edition`, and shared external crates
-  from `[workspace.package]` and `[workspace.dependencies]` in root
-  [`Cargo.toml`](../../Cargo.toml). `transport/zenoh_bus/Cargo.toml` pins its
-  own `version`/`edition`/`zenoh` dependency block to unify feature flags across
-  Zenoh consumers.
+- All 39 workspace crates inherit `version` and `edition` from
+  `[workspace.package]` in root [`Cargo.toml`](../../Cargo.toml), and most
+  inherit shared external crates from `[workspace.dependencies]`
+  (`transport/zenoh_bus/Cargo.toml` keeps its own Zenoh feature-unification
+  dependency block).

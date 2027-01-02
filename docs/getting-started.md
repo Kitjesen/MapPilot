@@ -11,7 +11,8 @@ system is intended to deliver and what still needs qualification.
 
 ## Prerequisites
 
-- Git, Python 3.10 or newer, and [uv](https://docs.astral.sh/uv/).
+- Git + Git LFS (`git lfs install && git lfs pull` to fetch MuJoCo meshes and ONNX models on Linux, macOS, and Windows).
+- Python 3.10+ and [uv](https://docs.astral.sh/uv/) (**Python 3.11+ required** for `--extra sim-mujoco`, `--extra sim-recording`, and `onnxruntime`).
 - Rust/Cargo as the primary native build toolchain for `src/kernels/` services.
 - CMake and the platform's C++ toolchain when building retained camera capture adapters.
 - Node.js 24 and npm when building the Web application.
@@ -79,33 +80,29 @@ branch into the integration checkout so Git retains the relationship.
 
 ## Select the robot and mode
 
-The shared delivery workflow uses two Products:
+Startup profiles (`standard`, `camera`, `semantic`) stay resident via
+`lingtu up`, while the five online modes (`teleop`, `teleop_avoid`, `map`,
+`nav`, `explore`) switch via `lingtu mode` (`tracking` and `inspection` run as
+tasks/skills inside `nav`). Full mode specs live in
+[`docs/runtime.md`](runtime.md) and [`config/system/`](../config/system/README.md).
 
-| Product | Role | Saved map required |
-| --- | --- | --- |
-| `map` | Build the live map and expose durable save | No |
-| `nav` | Reload a selected map, localize, plan, and navigate | Yes |
-
-Other declared Products are `teleop`, `teleop_avoid`, and `explore` (five total
-with `map` and `nav`); `tracking` and `inspection` run as tasks/skills inside
-`nav` rather than separate top-level Products. A declared mode is not a field
-acceptance claim. Their
-capabilities and process roles live in
-[`config/system/`](../config/system/README.md); delivery boundaries live in
-[Product scope](product.md).
-
-Public environment values are exactly `real` and `sim`. A Product is
-independent of the environment; ProductControl is the single entry that
-resolves the selected mode, robot, and environment before starting anything.
-Select the robot configuration under `config/robots/<vendor>/<model>/robot.yaml`.
-It supplies geometry, devices, network interfaces, and calibration.
-The examples use `doso/thunder_v4` in simulation and `unitree/go2` on a robot;
-they do not establish qualification for every robot or narrow support to Go2.
-Internal assembly and the execution snapshot need no separate operator action.
+Public environment values are exactly `real` and `sim`. Select the robot
+configuration under `config/robots/<vendor>/<model>/robot.yaml` (examples use
+`doso/thunder_v4` in simulation and `unitree/go2` on a robot; a declared config
+or mode is not a field qualification claim).
 
 ## Preview startup
 
-Resolve the simulation startup plan before starting any processes:
+Zero-build resolution check (works on a fresh clone without compiled binaries):
+
+```bash
+uv run --locked python -m lingtu.control up \
+  --robot unitree/go2 --env real --profile standard --dry-run --json
+```
+
+For simulation (`--env sim`), first stage the 4 native build scripts
+(`build_mujoco_native_dds`, `build_slam_core`, `build_mapd`,
+`build_nav_endpoint` — see [`sim/README.md`](../sim/README.md)), then preview:
 
 ```bash
 uv run --locked python -m lingtu.control up \
@@ -161,8 +158,11 @@ sequence. The installer and ProductControl handle the declared lifecycle.
 
 The persistent stack (`lt-stack.target`) launches once with the selected hardware
 profile (`standard`, `camera`, or `semantic`) and stays resident. `lt-host.service`
-serves the operator Web UI, Gateway API, and online mode switching directly on port
-`5050` (`/api/v1/mode`), while `lt-agent.service` serves gRPC on port `5053`.
+(defaulting to pure-Rust `lingtu_gateway` via `LINGTU_GATEWAY_IMPL=rust`) serves
+the operator Web UI, Gateway API, and online mode switching directly on port
+`5050` (`/api/v1/mode`). External public gRPC (when enabled) uses port `5052`,
+while the optional Python AI sidecar (`lt-agent.service`) listens locally on
+HTTP `5051` and gRPC `5053`.
 
 After the release and Python runtime are installed:
 

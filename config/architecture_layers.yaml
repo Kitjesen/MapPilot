@@ -50,7 +50,7 @@ layers:
     intent: Native DDS, simulator, replay, runtime shims, and external protocol conversion.
     owns:
       - src/transport/
-      - src/runtime/endpoints/dds/adapters.py
+      - src/runtime/endpoints/
       - src/runtime/adapters/
       - src/nav/adapters/
       - src/localization/adapters/
@@ -95,12 +95,16 @@ layers:
 
 import_boundaries:
   package_forbidden_roots:
-    message: [runtime, lingtu, diagnostics, gateway, nav, drivers, perception, decision, localization, memory]
-    gateway: [nav, perception, decision, drivers, slam]
+    message: [runtime, lingtu, diagnostics, gateway, nav, drivers, perception, decision, localization, memory, transport, kernels]
+    # Note: forbidding localization from gateway requires moving Localization/RelocalizationService
+    # contracts out of src/localization/service.py into src/runtime/contracts/ (phased migration).
+    gateway: [nav, perception, decision, drivers]
     nav: [perception, decision, drivers, gateway]
     perception: [nav, decision, drivers, gateway]
     decision: [nav, drivers, gateway, localization]
     drivers: [nav, perception, decision, gateway]
+    transport: [lingtu, gateway, nav, drivers, perception, decision, localization, memory, diagnostics]
+    kernels: [lingtu, gateway, nav, drivers, perception, decision, localization, memory, diagnostics]
     runtime:
       - diagnostics
       - nav
@@ -108,10 +112,10 @@ import_boundaries:
       - decision
       - drivers
       - gateway
-      - slam
+      - localization
       - memory
       - lingtu
-    slam:
+    localization:
       - nav
       - perception
       - decision
@@ -125,7 +129,7 @@ import_boundaries:
       - decision
       - drivers
       - gateway
-      - slam
+      - localization
       - lingtu
     lingtu:
       - nav
@@ -133,13 +137,11 @@ import_boundaries:
       - decision
       - drivers
       - gateway
-      - slam
+      - localization
       - memory
   composition_exceptions:
     - lingtu/assembly/
-    - lingtu/assembly/host/native_state_bridge.py
-    - runtime/msgs/scene.py
-    - gateway/maps/routes.py
+    - localization/slam_control.py
   hardware_compat_forbidden_import_roots:
     - runtime.adapters.ros2
   hardware_compat_forbidden_dirs:

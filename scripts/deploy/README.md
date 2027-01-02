@@ -22,7 +22,7 @@ Native system libraries and a complete offline bundle remain separate requiremen
 # Product-scoped checkout build and activation; not a release-package input
 bash scripts/deploy/deploy_robot.sh teleop_avoid
 
-# Install current Thunder services
+# Install field systemd units (`field-cpp` is the retained legacy catalog alias for the pure-Rust field stack)
 bash scripts/deploy/thunder/install_services.sh field-cpp
 
 # Build the complete native release set, then package it.
@@ -185,10 +185,12 @@ python3 scripts/deploy/thunder/verify_gateway_grpc_preflight.py \
 compiles the pure-Rust `lingtu_driver` via `scripts/build/build_driver.sh`; see
 [the real drivers guide](../../src/drivers/real/README.md).
 
-`bash scripts/deploy/thunder/install_services.sh field-cpp` installs
-`lt-host.service` and leaves boot enablement disabled. That unit has no
-`[Install]` section. ProductControl writes `/run/lingtu/session.env` before
-Host starts.
+`bash scripts/deploy/thunder/install_services.sh field-cpp` (`field-cpp` is the
+retained legacy catalog alias for the pure-Rust field stack) installs
+`lt-stack.target`, `lt-host.service` (defaulting to pure-Rust `lingtu_gateway`
+via `LINGTU_GATEWAY_IMPL=rust` on port `5050`), optional `lt-agent.service`
+(Python AI sidecar on HTTP `5051` / gRPC `5053`), and the resident native
+field units. ProductControl stages `/run/lingtu/session.env` before launch.
 
 On a prepared target, extract the archive and inspect it before installation:
 
@@ -266,21 +268,15 @@ supervised scenario as defined in [Testing](../../docs/testing.md).
 
 By default, the packager installs the complete `build/` input set into
 `install/linux-<arch>/<config>/{bin,lib,etc,share}` before assembling the
-archive. Set `LINGTU_NATIVE_RELEASE_INSTALL_SOURCE` only when CI provides an
-equivalent pre-staged prefix. A Product-scoped `deploy_robot.sh` build is not a
-complete packager input. Phase-one releases also carry the former `build/`
-layout for rollback compatibility, but current services use
-`/opt/lingtu/current/bin` and `/opt/lingtu/current/lib`.
-
-Roll out the path change in order: activate one dual-layout release while the
-old units are still installed; activate the next dual-layout release so the
-first becomes its rollback target; then run `install_services.sh` to install
-the canonical units. The installer accepts only a dual-layout `current` tree.
-Remove the packaged `build/` copy only after that rollback window closes.
+archive (set `LINGTU_NATIVE_RELEASE_INSTALL_SOURCE` only for pre-staged CI
+prefixes). Canonical services execute `/opt/lingtu/current/bin` and
+`/opt/lingtu/current/lib`; legacy dual-layout `build/` copies are retained only
+for rollback compatibility with older units.
 
 `package_native_release.sh` is the Linux field-release packager. Windows x64
-uses the same CMake install rules with a prefix such as
-`install/windows-x64/Release`; it is not assembled by this Linux OTA script.
+native development/simulation binaries build directly via Cargo
+(`scripts/build/*_windows.ps1`); they are not assembled by this Linux OTA
+script.
 
 For a Go2 real target, `deploy_robot.sh` first applies the
 `driver.network_interface` and `driver.network_address` from RobotConfig through
@@ -307,7 +303,8 @@ LINGTU_DEPLOY_PLAN_ONLY=1 bash scripts/deploy/deploy_robot.sh teleop_avoid
 - `runtime-env.sh` and `lt-stack.target`: shared runtime setup and persistent stack target.
 
 The native field units are `lt-lidar`, `lt-slam`, `lt-maps`, `lt-terrain`,
-`lt-nav`, `lt-driver`, `lt-camera`, `lt-explore`, `lt-gnss`, and `lt-host`.
+`lt-nav`, `lt-driver`, `lt-camera`, `lt-video`, `lt-explore`, `lt-gnss`,
+`lt-host`, and optional `lt-agent` (when `semantic` profile is active).
 Installing services does not start a Product.
 
 `99-lingtu-orbbec-gemini335.rules` is the minimal USB permission rule installed

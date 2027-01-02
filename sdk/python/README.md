@@ -1,81 +1,47 @@
-# LingTu Python SDK distribution
+# LingTu Python SDK (`sdk/python/`)
 
-This package provides the synchronous and asynchronous `lingtu.sdk` clients and
-the `lingtu-sdk` command. It supports Python 3.10 or newer. HTTP, downloads and
-SSE use the Python standard library. Live WebSocket sessions use the optional
-`websocket` extra.
+Synchronous (`LingTuClient`) and asynchronous (`AsyncLingTuClient`) Python
+clients plus the `lingtu-sdk` CLI targeting Gateway (`port 5050`). Requires
+Python 3.10+. HTTP, downloads, and SSE use the standard library; live
+WebSocket previews and teleop use the optional `websocket` extra.
 
-Build the wheel and source archive from the LingTu repository root with the
-installed `setuptools>=77` development tool.
+Shared domain semantics, authentication, TLS/WSS trust, online mode control
+(`/api/v1/mode*`: `mode_status`, `switch_mode`, `stop_mode`), SSE, teleop, and
+verification boundaries are owned by [`sdk/README.md`](../README.md).
+
+## Build and install
+
+Build from the repository root (`setuptools>=77`):
 
 ```sh
 python tools/sdk/package_python.py
-```
-
-The build stages the current authoritative `src/lingtu/sdk` implementation and
-the minimal `lingtu` package initializer into `build/sdk/python`. It reads the
-version from the repository's main `pyproject.toml`. Distribution metadata lives
-in the `sdk/python/pyproject.toml.in` template. Use the packaging script to
-prepare the complete installable project.
-
-The resulting wheel and source archive are in `build/sdk/dist`. Both contain the
-SDK sources and can be installed outside the repository.
-
-```sh
 python -m pip install --force-reinstall --no-deps build/sdk/dist/lingtu_sdk-*.whl
+# Add live WebSocket cloud/camera/teleop sessions:
+python -m pip install --force-reinstall "build/sdk/dist/lingtu_sdk-*.whl[websocket]"
 lingtu-sdk --help
 ```
 
-Install the extra when using live point clouds, camera frames or teleoperation.
+The packaging script stages `src/lingtu/sdk` into `build/sdk/python` using
+`sdk/python/pyproject.toml.in` and the root `pyproject.toml` version. Because
+it shares the `lingtu` namespace with the full runtime distribution, install the
+standalone wheel into the external application's own virtual environment.
 
-```sh
-python -m pip install --force-reinstall "build/sdk/dist/lingtu_sdk-*.whl[websocket]"
-```
+## Quick usage
 
 ```python
 from lingtu.sdk import AsyncLingTuClient, LingTuClient
 
 robot = LingTuClient(host="127.0.0.1", port=5050, api_key="your-key")
 print(robot.system.health())
-```
+print(robot.system.mode_status())
 
-Use `base_url="https://robot-host:7443"` for an HTTPS origin with either client.
-The CLI accepts the same origin through `--base-url`. HTTPS and WSS retain normal
-certificate verification. Python's standard trust configuration, including
-process-local `SSL_CERT_FILE`, applies to both transports.
-
-Session construction is lazy. Opening a context connects to the declared
-Gateway endpoint. Each received preview is the original binary message.
-
-```python
-with robot.watch_cloud() as frames:
-    frame = next(frames)
+# HTTPS origin (uses platform trust store / SSL_CERT_FILE):
+# robot = LingTuClient(base_url="https://robot-host:7443", api_key="your-key")
 
 with robot.watch_camera(viewer_token="viewer-token") as frames:
     jpeg = next(frames)
 ```
 
-`AsyncLingTuClient` exposes matching factories used with `async with` and
-`async for`. Camera HTTP methods also accept `viewer_token`. The media Bearer
-credential is separate from the Gateway API key.
-
-`robot.teleop()` creates an explicit operator session. `move()` requests a
-fresh input window and sends one velocity sample. It returns the original
-Gateway `ingress_ack` or rejection. `hold()` releases the deadman and returns
-the hold receipt. Closing or cancelling the session closes the WebSocket and
-lets the Gateway perform its existing disconnect hold and authority release.
-Observe native state for executed motion and physical stopping evidence.
-
-The package shares the `lingtu` import namespace with the full runtime
-distribution. Install the standalone SDK in the external application's own
-environment.
-
-The five domain views also cover ProductControl status/switch/operation lookup,
-saved recording lists, files and historical playback queries, and inspection
-route editing, evidence review and downloads. Synchronous and asynchronous
-clients expose the same operations. Product switching requires the expected
-session identity and retains the owning transaction's complete response.
-
-Local builds inherit the main project's version from root `pyproject.toml`. The install
-commands force replacement so that a newly built archive updates an existing
-local build with the same version.
+`AsyncLingTuClient` exposes matching async factories (`async with`, `async for`).
+Session construction is lazy; closing a `robot.teleop()` context tears down the
+WebSocket so Gateway triggers its disconnect hold/release path.

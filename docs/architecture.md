@@ -235,46 +235,46 @@ and the [native compute kernels](../src/kernels/README.md).
 
 ## Motion authority
 
-Native `navd` owns motion authority. Web, SDK, and CLI submit typed requests;
-they do not publish final robot velocity. Its operator source lease admits one
-external source, while its control state selects autonomous or operator motion.
-FinalControl applies shaping and safety to that source's candidate command.
-Only `lingtu-driver` forwards the resulting command through the selected robot
-adapter.
+Native `navd` owns motion authority (`src/kernels/nav/nav_rt/src/navd.rs`,
+`bin/navd/control_tick.rs`, `bin/navd/autonomy_step.rs`, `bin/navd/lifecycle.rs`).
+Web, SDK, and CLI submit typed requests; they do not publish final robot
+velocity. Its operator source lease admits one external source (physical RC
+`yunzhuo:*` at priority 2 unconditionally preempts software teleop at priority 1),
+while `FinalControl` applies velocity shaping and 3D pitched safety before
+publishing `/nav/cmd_vel`. Only `lingtu_driver` forwards the resulting command
+through the selected robot adapter.
 
-Claim reserves an operator source; it does not interrupt a task by itself.
-Deliberate operator motion pauses the ordinary single-goal task and retains its
-destination and task identity. After operator input is active, holding sends
-zero but retains the source lease. Releasing or expiring that lease leaves
-motion held. Closing an unused Claim by Hold, Release, or expiry releases only
-source permission; it does not publish velocity zero or interrupt autonomy.
-TaskResume
-is the explicit request to release that hold and continue the same task; the
-generic control-resume request only releases the hold and does not continue a
-paused task. Estop is latched and clearing it does not replay old commands.
+Current `navd` runtime behavior:
+
+- **Operator `CLAIM` & `HOLD`**: An active `CLAIM` immediately enters
+  `operator_takeover` (publishing zero velocity until a valid deadman sample
+  arrives and setting `operator_takeover_latched = true` while held). `HOLD`
+  retains the source lease with zero velocity.
+- **`RELEASE`, `RESUME_AUTONOMY`, and `lease_expired`**: Clearing or expiring
+  the operator lease ends `operator_takeover` and triggers a fresh `nav_fsm`
+  replan on any unpaused `active_goal`. Operators who want autonomy to remain
+  stopped after releasing takeover must send explicit `PAUSE`, `CANCEL`, or
+  `ESTOP` (latching a post-release/disconnect hold without explicit pause is an
+  open hardening item).
+- **`ESTOP`**: Latched persistently until explicit `CLEAR_ESTOP`; clearing it
+  never replays old commands.
+- **Driver gate**: `check_driver_motion_ready` (`bin/navd/lifecycle.rs`) blocks
+  `AUTONOMY` on `driver_hw_estop` or `driver_critical_fault` once
+  `/driver/control_state` has been observed; `driver_control_max_age_s = 1.0 s`
+  governs `StopEvidence` confirmation and status `driver_fresh`.
 
 The standalone `navd` operator sample age limit defaults to 0.35 s
 (`config/system/settings/teleop.yaml` configures `cmd_max_age_s: 0.60` for
 shared Products); native `navd` defaults `lease_ttl_ms` to 1500 ms and clamps
-explicit leases to `[100, 60_000]` ms (`src/kernels/nav/nav_rt/src/navd.rs`). Valid incoming samples renew the source
-lease. The web session requests 1 s and sends held input every 20 ms, so these
-limits do not cap the length of a teleoperation session. Lease expiry and
-command freshness are different facts.
+explicit leases to `[100, 60_000]` ms (`src/kernels/nav/nav_rt/src/navd.rs`).
+Valid incoming samples renew the source lease. The web session requests 1 s and
+sends held input every 20 ms, so these limits do not cap teleoperation length.
+Lease expiry and command freshness are separate facts.
 
-Once a task is paused, its coordinator does not publish steady velocity zeros.
-The endpoint owns the current operator output and its no-output zero fallback;
-stop confirmation still owns zero output while the handoff is pending. Explicit
-task continuation resets local tracking and reprojects the retained 3D route
-from the measured pose, preserving its goal and execution settings.
-
-Control source, task state, and stop evidence are separate facts. A safety veto
-can send zero while the source still owns control. Operator zero publication
-does not prove physical rest. The autonomous stop transaction also requires
-driver acknowledgement and measured stationary odometry; teleop uses its
-declared driver-acknowledgement policy. Stop confirmation advances on ordinary
-endpoint ticks: pending evidence keeps output zero while commands and sensors
-continue to be processed. A pause request acknowledgement is not a confirmed
-PAUSED event.
+Control source, task state, and stop evidence remain separate facts. A safety
+veto can output zero while the source still holds authority, and zero command
+publication alone does not prove physical rest. The autonomous stop transaction
+requires driver zero-output confirmation and measured stationary odometry.
 
 ## Directory names
 

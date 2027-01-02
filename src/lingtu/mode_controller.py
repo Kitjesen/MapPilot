@@ -31,6 +31,7 @@ from lingtu.switch_contracts import (
     pointcloud_artifact,
 )
 from message.generated.enums import NavigationControlMode
+from runtime.clock import monotonic_boottime_ns
 
 logger = logging.getLogger(__name__)
 
@@ -351,17 +352,6 @@ def load_desired_state(path: Path) -> dict[str, Any] | None:
     if mode not in MODES:
         return None
     return dict(payload)
-
-
-def monotonic_boottime_ns() -> int:
-    """Host monotonic boottime in nanoseconds matching native status snapshots."""
-
-    if hasattr(time, "CLOCK_BOOTTIME"):
-        return time.clock_gettime_ns(time.CLOCK_BOOTTIME)
-    if os.name == "nt":
-        # Matches QueryPerformanceCounter used by native Rust now_boottime_ns().
-        return time.perf_counter_ns()
-    return time.monotonic_ns()
 
 
 def _optional_int(value: Any) -> int | None:

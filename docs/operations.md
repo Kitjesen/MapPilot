@@ -28,8 +28,10 @@ bash /opt/lingtu/current/scripts/lingtu status --robot unitree/go2 --env real --
 ```
 
 There is no separate `contract` or `motion` preflight approval before ordinary
-use. ProductControl starts the services and completes map/localization handover;
-navigation owns goal admission and the inputs needed to plan and execute.
+use. `lingtu up` starts the resident stack (`lt-stack.target`, with
+`lt-host.service` defaulting to pure-Rust `lingtu_gateway` via
+`LINGTU_GATEWAY_IMPL=rust`) and `RuntimeModeController` handles online mode and
+map handover; navigation owns goal admission and motion gates.
 Endpoint startup does not clear a stop or authorize motion.
 The systemd Host probe uses `startup_state`, not aggregate data/motion readiness.
 Generic status-file probes preserve `ready` and `status` as observations; they
@@ -65,10 +67,8 @@ report does not mean the robot can move. The full diagnostic inventory can
 include services outside the selected Product; it is not a Product startup gate.
 
 `lingtu.control` owns `up`, `mode`, `status`, and `down`. Web submits the
-same mode and lifecycle requests; `systemctl` and `journalctl` are diagnostic tools,
-not an alternative startup sequence.
-
-现场生命周期与在线模式入口统一为 **up / mode / status / down**。Web、CLI 和诊断工具可按各自角色独立观测；当前 RunPlan 与 ProductControl 统一拥有启动编排、在线切模式（经由 `RuntimeModeController`）和回退结果。不要通过单独启动或重启某个 systemd unit 绕过这条边界。
+same mode and lifecycle requests via `RuntimeModeController`; `systemctl` and
+`journalctl` are diagnostic tools, not an alternative startup sequence.
 
 ### Navigation health issue codes
 
@@ -80,26 +80,26 @@ gates.
 
 | Code | Situation | Impact | Runtime consequence |
 | --- | --- | --- | --- |
-| `21001` | `motion_update_over_period`：最近一次异步障碍处理超过当前控制周期 | `diagnostic_only` | 保留已有快照，检查控制循环 overrun 和输入新鲜度 |
-| `21002` | `motion_processing_failed`：障碍处理线程某帧失败 | `motion_degrading` | 旧快照继续使用，输入过期后由门禁保持零速度 |
-| `21101` | `consecutive_deadline_misses`：控制循环连续超时 | `motion_degrading` | 发布控制循环告警，不单独触发急停 |
-| `21102` | `deadline_miss_ratio_high`：滚动超时比例超限 | `motion_degrading` | 运动验收或恢复检查可能拒绝当前窗口 |
-| `21103` | `p95_utilization_high`：控制循环 P95 工作利用率超限 | `motion_degrading` | 排查控制线程工作量和 CPU 争用 |
-| `21104` | `control_loop_unhealthy`：控制循环异常但原因未知 | `motion_degrading` | 查看 native timing history 和原始 reason |
-| `21201` | `input_gate_not_ready`：导航输入缺失、过期或无效 | `motion_hold` | 最终输出保持零速度，等待输入恢复 |
-| `21301` | `resume_required`：接管或恢复确认尚未完成 | `motion_hold` | 完成既有恢复事务后才能继续 |
-| `21401` | `estop_latched`：软件急停已锁定 | `motion_blocking` | 完成急停释放事务前阻止新运动 |
-| `22001` | `battery_low`：电量低于返航阈值（≤ 25%） | `mission_preempt` | 建议暂停或结束当前任务并返航充电 |
-| `22002` | `battery_critical`：电量极低（≤ 12%） | `motion_blocking` | 阻止继续自主任务，立即安全停稳充电 |
-| `22101` | `motor_temp_high`：最高电机温度偏高（≥ 70 °C） | `motion_degrading` | 降载或暂停等待散热 |
-| `22102` | `motor_temp_critical`：最高电机温度超限（≥ 85 °C） | `motion_blocking` | 立即停稳趴下冷却 |
-| `23001` | `disk_space_low`：数据/录包分区剩余空间偏低（< min(10 GiB, 20%)） | `diagnostic_only` | 清理或归档旧录包，防止长时巡检写满磁盘 |
-| `23002` | `disk_space_critical`：数据/录包分区剩余空间严重不足（< min(6 GiB, 15%)） | `motion_degrading` | 立即释放磁盘空间，避免录包与巡检日志写入失败 |
-| `24001` | `driver_hw_estop`：底盘物理急停激活 | `motion_blocking` | 复位物理急停并复核姿态前禁止运动 |
-| `24002` | `driver_tilt_fault`：机身滚转/俯仰角超限 | `motion_blocking` | 核查净空后再执行姿态恢复 |
-| `24003` | `driver_critical_fault`：底盘上报严重硬件故障 | `motion_blocking` | 排查并清除底盘硬件故障前禁止运动 |
-| `25001` | `runtime_drift_detected`：常驻守护进程状态漂移或重启 | `motion_hold` | 等待 Reconciler 收敛或触发 `/api/v1/mode/reconcile` |
-| `25002` | `runtime_reconcile_failed`：自动状态收敛失败 | `motion_degrading` | 检查收敛器错误与对应服务日志后再恢复自主 |
+| `21001` | `motion_update_over_period`: latest async obstacle job exceeded control period | `diagnostic_only` | Keeps existing snapshot; inspect overrun and input freshness |
+| `21002` | `motion_processing_failed`: obstacle worker frame failed | `motion_degrading` | Reuses prior snapshot; input gate holds zero once stale |
+| `21101` | `consecutive_deadline_misses`: consecutive control-loop overruns | `motion_degrading` | Emits loop warning without triggering E-stop alone |
+| `21102` | `deadline_miss_ratio_high`: rolling overrun ratio exceeded limit | `motion_degrading` | Admission or recovery checks may reject the current window |
+| `21103` | `p95_utilization_high`: control-loop P95 utilization exceeded limit | `motion_degrading` | Inspect control thread work and CPU contention |
+| `21104` | `control_loop_unhealthy`: control-loop fault with unspecified cause | `motion_degrading` | Check native timing history and raw `reason` |
+| `21201` | `input_gate_not_ready`: navigation input missing, stale, or invalid | `motion_hold` | Final output holds zero until inputs recover |
+| `21301` | `resume_required`: takeover or recovery confirmation incomplete | `motion_hold` | Complete the active recovery transaction before continuing |
+| `21401` | `estop_latched`: software E-stop latched | `motion_blocking` | Blocks new motion until E-stop release completes |
+| `22001` | `battery_low`: battery below return threshold (`<= 25%`) | `mission_preempt` | Pause or end mission and return to charge |
+| `22002` | `battery_critical`: battery critically low (`<= 12%`) | `motion_blocking` | Blocks autonomous tasks; stop safely and charge |
+| `22101` | `motor_temp_high`: peak motor temperature high (`>= 70 °C`) | `motion_degrading` | Reduce load or pause to cool |
+| `22102` | `motor_temp_critical`: peak motor temperature critical (`>= 85 °C`) | `motion_blocking` | Stop, sit down, and cool immediately |
+| `23001` | `disk_space_low`: data/recording free space low (`< min(10 GiB, 20%)`) | `diagnostic_only` | Clean or archive old recordings before disk fills |
+| `23002` | `disk_space_critical`: data/recording free space critical (`< min(6 GiB, 15%)`) | `motion_degrading` | Free disk space immediately to prevent write failures |
+| `24001` | `driver_hw_estop`: chassis hardware E-stop active | `motion_blocking` | Reset hardware E-stop and verify stance before moving |
+| `24002` | `driver_tilt_fault`: body roll/pitch limit exceeded | `motion_blocking` | Verify clearance before posture recovery |
+| `24003` | `driver_critical_fault`: chassis critical hardware fault | `motion_blocking` | Diagnose and clear hardware fault before moving |
+| `25001` | `runtime_drift_detected`: resident daemon state drifted or restarted | `motion_hold` | Wait for reconciler convergence or call `/api/v1/mode/reconcile` |
+| `25002` | `runtime_reconcile_failed`: automatic state reconciliation failed | `motion_degrading` | Check reconciler error and service logs before resuming |
 
 `motion_update_last` is a completed worker-job duration. It is not the current
 control-thread work duration and it does not directly set `overrun_ms`. A slow
@@ -216,54 +216,35 @@ check the navigation status file and the driver's zero-output feedback before
 retrying. This confirms driver output. Physical rest requires separate motion
 feedback from the robot.
 
-Current Product profiles resolve planar navigation to a **sqrt(2) m/s norm
-budget (about 1.414 m/s)** with independent **1.0 m/s x/y axis limits**. A
-lower single-goal speed applies to that goal; continuous routes use the active
-Product limit. Session overrides can lower these defaults, so inspect the
-active session rather than assuming an old deployment uses the new limit.
-Source changes take effect on the next ProductControl switch.
+Configured motion budgets live in [`config/system/settings/limits.yaml`](../config/system/settings/limits.yaml)
+and [`config/system/products/nav.yaml`](../config/system/products/nav.yaml) (inspect live
+effective bounds via `lingtu status` rather than assuming defaults):
+
+- Shared base (`limits.yaml`): `1.0 m/s` per X/Y axis (`sqrt(2) ≈ 1.414 m/s`
+  norm budget), `0.5 m/s²` ordinary translation acceleration, `4.0 rad/s²` yaw
+  acceleration, `4.0 m/s²` configured braking deceleration.
+- `nav` mode (`products/nav.yaml`): `1.0 m/s` max speed, `0.75 m/s²` translation
+  acceleration, `1.0 rad/s` max yaw rate.
+- Recovery (`recovery.yaml` / `navd/config.rs`): `0.50 m/s` translation and
+  `0.85 rad/s` rotation.
+
+These are configured command/trajectory bounds, not measured physical stopping
+distances; hardware driver limits remain in RobotConfig.
 
 ### Manual takeover during navigation
 
 Open **人工接管** from the fixed toolbar at the top right of the Scene map
-while the `nav` Product is active. In a teleoperation or mapping Product, the
-same visible entry is labelled **遥控**. It remains available when the top-left
-operation dock is collapsed. The opened control bar contains **遥控限速**;
-select the desired speed there before moving.
-All operator Products use the same per-axis contract. Holding forward and
-strafe together can request `(vx, vy) = (1, 1)` m/s, a total of approximately
-1.414 m/s. Planning and tracking derive that total-speed budget from the input
-limit; SCAN and the final command boundary still cap each output axis at 1.0
-m/s and check the actual command's 3D braking space. An explicit lower
-total-speed override still applies. Ordinary translation acceleration is now
-**4.0 m/s²** across Products, for SCAN planning and tracking. Direct
-teleoperation and mapping use it through their existing velocity smoother.
-Turning acceleration is **4.0 rad/s²**. Product
-motion defaults are resolved once rather than maintained separately in each
-backend. The configured braking deceleration is **4.0 m/s²** for the same
-contract; it remains a command/trajectory parameter and is not a measured
-robot stopping distance.
-Recovery translation and rotation candidates use **0.50 m/s** and **0.80
-rad/s** by default, with the same 4.0 m/s² linear acceleration contract.
-The web selector offers the backend limit as well as lower speed choices; it
-initially selects 1.0 m/s per axis, capped by the backend.
-Turning remains capped at 1 rad/s. These are configured command/trajectory
-limits, not measured robot acceleration or stopping performance. Existing
-robot sessions keep their resolved settings until the updated Product is
-installed and switched through ProductControl.
-Ordinary SCAN tracking and pure assisted rotation now use the existing motion
-acceleration settings for command continuity. Replanning retains the command
-history, while final braking reductions update that history before motion can
-speed up again. Releasing input and safety stops still request immediate zero;
-these changes do not establish measured stopping distance or hard jerk limits.
-Opening the panel only connects the input adapter. A fresh keyboard command or
-deliberate gamepad input pauses the current navigation task and uses the same
-native checked motion path; it does not switch Products or replace the goal.
-Release the input to request a Hold. Use the task card's **继续导航** to continue
-the retained target from the measured robot position. Closing the panel releases
-its manual authority and does not automatically resume the task.
-Closing the panel before any manual input was admitted leaves the current
-navigation running; it does not insert a stop merely to close the input source.
+while `nav` mode is active (labelled **遥控** in teleop/mapping modes; remains
+available when the top-left dock is collapsed). Select **遥控限速** inside the
+bar before moving (turning capped at `1.0 rad/s`).
+
+**Current `navd` authority behavior** (see [`docs/architecture.md`](architecture.md#motion-authority)):
+opening the panel and claiming operator authority immediately enters
+`operator_takeover` (publishing zero until deadman input). Holding stops motion
+while retaining the lease. Releasing the source or letting the lease expire
+ends `operator_takeover` and allows `navd` to replan/continue an unpaused
+autonomous goal — click **暂停**, **取消任务**, or **停止** explicitly if you
+want autonomy to remain stopped after closing takeover.
 
 For **键盘**, hold W/S to move forward/back, A/D to move sideways, or Q/E to
 turn. Shift requests slower motion; Space holds and Esc exits the panel. Fresh
@@ -298,8 +279,8 @@ Product are different operations:
 | Action | Effect and next step |
 | --- | --- |
 | Task **暂停** | Retains the task. Wait for paused/stop confirmation; **继续导航** resumes the single navigation task. |
-| Exit manual input | Holds motion and releases the manual source. It does not resume a paused task. |
-| **解除控制暂停** | Releases a control hold after robot confirmation. It does not continue a paused task. |
+| Exit manual input (`RELEASE`) | Releases the manual authority lease and ends `operator_takeover`. Current `navd` replans/continues an unpaused goal unless explicit **暂停** (`PAUSE`), **取消** (`CANCEL`), or **停止** (`ESTOP`) was issued. |
+| **解除控制暂停** (`RESUME_AUTONOMY`) | Clears `operator` authority / control hold after confirmation. Current `navd` resumes any unpaused goal (explicitly paused tasks still require **继续导航**). |
 | Cancel the task | Requests a terminal cancellation. Wait for the final cancelled state and stop confirmation. |
 | Web **停止** or SDK `stop` | Requests software emergency stop. **解除急停** releases its latch only after confirmation; it does not replay the old task. |
 | ProductControl `down` | Stops the resident stack and its managed processes. Save needed mapping data first. |
@@ -316,9 +297,9 @@ physical motion before treating it as stopped. A `HELD` command or a successful
 request alone does not confirm physical settling. Use task pause/cancel for normal task control;
 ending a completed task does not require shutting down the whole Product.
 
-If a switch fails, inspect ProductControl's report and current status first. It
-either restores the previous committed Product or leaves no committed Product;
-do not guess by starting individual units.
+If a mode switch fails, inspect `/api/v1/mode` and `lingtu status` first;
+`RuntimeModeController` falls back safely to stationary `teleop_avoid`. Do not
+guess by restarting individual systemd units.
 
 If navigation reports `motion.permission=HELD` with
 `localization_not_tracking`, the robot is withholding autonomous commands while
@@ -340,12 +321,12 @@ power loss and network loss.
 
 | Situation | Robot behavior | Reconnection behavior |
 | --- | --- | --- |
-| Active manual control disappears | Native sample freshness expires and the operator lease is reclaimed through the existing zero-output barrier. | Previous stick and key input is cleared. New physical input is required. |
-| A viewer closes during autonomous navigation or inspection | The robot retains the task. Its normal execution and motion checks continue. An unused manual connection releases only its own permission. | Read current robot and task status. Opening the interface sends no task-start command. |
-| Manual takeover has paused an autonomous task | Manual input expires and stops. The autonomous task remains paused. | Explicit task resume continues the retained task. |
-| A mode-switch request was accepted before the App closed | ProductControl completes or rolls back the operation and retains its result independently of the client. | Query the original request ID and then read the current Product. |
-| The previous request cannot be found | The client cannot infer whether it was never received, its receipt expired or the robot rebooted. | Read current state and present the missing result. A reconnect does not resubmit the request. |
-| The user explicitly pauses, cancels or stops | Execute the selected operation and retain its outcome. | Restore the actual task, mode and operation state. |
+| Active manual control disappears | Native sample freshness expires and the operator lease is reclaimed. In current `navd`, lease expiry clears `operator_takeover`; send explicit Pause/Cancel/E-stop if an autonomous task must stay paused after disconnect. | Previous stick and key input is cleared. New physical input is required. |
+| A viewer closes during autonomous navigation or inspection | The robot retains the task and continues normal execution and safety checks. | Read current robot and task status. Opening the interface sends no task-start command. |
+| A task was explicitly paused before disconnect | The autonomous task remains paused. | Explicit task resume continues the retained task. |
+| A mode-switch request was accepted before the App closed | `RuntimeModeController` completes or falls back to `teleop_avoid` independently of the client. | Query `/api/v1/mode` or `lingtu status` before retrying. |
+| The previous request cannot be found | Reconnecting does not resubmit the request. | Read current state first. |
+| The user explicitly pauses, cancels or stops | Execute the selected operation and retain its outcome. | Restore actual task, mode, and stop state. |
 
 On connection, the Web selects the workspace for the robot's current Product.
 An explicit saved-map or workspace link takes precedence on initial connection.
@@ -394,113 +375,21 @@ journalctl -u lt-nav.service -n 80 --no-pager
 journalctl -u lt-driver.service -n 80 --no-pager
 ```
 
-The selected Product declares the required services. For service owners and
-native dataflow, use [Runtime](runtime.md); do not start or restart individual
-services to bypass a failed Product switch.
+The selected mode and profile declare the required services. For service owners
+and native dataflow, use [Runtime](runtime.md); do not start or restart
+individual services to bypass a failed mode switch.
 
 ## Recording and replay
 
-In Web, open **操作 → 数据流与录制**. The same workbench has **实时 / 录制 /
-历史回看** tabs. Live view includes the current camera video and shows actual received frequency, serialized-payload
-throughput, sample age, selectable numeric-field curves and bounded latest fields. Inspecting
-a stream does not start recording. Its separate checkbox selects capture data;
-the topic/camera choices persist when the panel closes or tabs change.
-
-The live camera uses the existing WebRTC/JPEG stream and labels only fresh
-decoded frames as current video. An unloaded camera, an unavailable service and
-stopped frame updates have separate states. Viewing the camera does not start a
-Product, capture or motion. Saved-session media belongs to **历史回看** and is
-explicitly marked **录制回看 · 非实时**. A local recording-fixture page does not
-provide a robot camera unless it connects to a running robot Gateway.
-
-For an immediate numeric trend, select a stream in **实时**, then select a
-physical field such as `position_rad[0]`, `angular_velocity_rad_s.x` or
-`pose.position.x`. The browser samples distinct latest-message updates; this
-trend is not the full sensor-rate recording. When updates stop, retained
-history is marked as stale instead of being extended with repeated values.
-
-In **录制**, choose data groups and individual streams, set a duration/name,
-and start recording. The choices come
-from the installed native recorder; they are supported contracts, not a live
-publisher-discovery list. Color video is a separate option on Linux. Depth
-images and camera intrinsics are independent DDS choices.
-
-After stopping, select the session to compare selected topics with actual
-message counts, check the file/type/CDR envelope offline, download individual
-artifacts or export the complete declared data set as TAR. A quiet optional
-event stream may have zero samples without failing an ordinary capture. A
-missing required sensor, no received samples, or an invalid inspection evidence
-chain must remain visible as a failure. Retain failed recordings for diagnosis;
-starting another recording does not require deleting the previous evidence.
-
-A ProductControl-managed Gateway also keeps an always-on **黑匣子** (blackbox)
-with the `nav-debug-v1` stream set in a separate root. The **录制** tab shows its
-retained span; **保存刚才** saves the last two minutes. Navigation failure, goal
-failure, recovery failure, E-stop, driver fault/loss and SLAM drift save their
-own window automatically. Saved windows appear in **历史回看** as
-`incident_<UTC>_<kind>` sessions; detected events are marked on the timeline and
-can be clicked to jump there. `LINGTU_BLACKBOX_ENABLED=0` disables it. Details:
-[native recording](../src/kernels/recording/README.md#always-on-blackbox).
-
-For historical inspection, open a saved session under **历史回看** and use its
-shared timeline. Select the data stream and numeric field, click the chart or drag
-the playhead, then play/pause or change the viewing speed. The time-window
-controls zoom around the playhead and restore the full range. No DDS messages
-are published by these controls.
-
-Choose a second session in **对比 B** to compare the same field on a shared
-axis. Both recordings start at elapsed zero by default; their wall-clock dates
-do not have to match. A positive **B 偏移** moves B later, a negative offset
-moves it earlier, and **重置对齐** restores zero offset. The legend retains
-source A/B identity and source-local cursor times. The displayed `B − A`
-difference uses available retained samples, not interpolated ground truth.
-Missing spans and times outside either source remain empty. Numeric values
-are unchanged; matching units and coordinate/joint meanings are necessary
-before interpreting their difference. Full source timestamps remain available
-in the time-source details.
-
-Large historical curves use peak-preserving min/max reduction, identified
-below the chart. Zoom in to read a narrower range at greater detail. The
-underlying MCAP remains complete; the chart's selected samples and observed
-gaps do not establish lossless capture or exact sensor synchronization.
-
-Recorded camera, point-cloud frames and trajectory share this same playhead.
-Play, pause, rate, scrub and B offset affect all views together. Wide layouts
-can show A/B sources side by side; the embedded sidebar selects a source on
-the same shared timeline. The image and scene labels retain their actual
-sample time and age, so a reduced display rate is not mistaken for the full
-recorded sensor rate. Paused image seeks select the last indexed frame at or
-before the cursor. Time outside camera coverage remains empty.
-
-Camera reads run one at a time. During playback the next read follows the latest
-cursor instead of canceling a decoder that is still working. The last completed
-image remains visible with its actual time and age while updating. The viewport
-distinguishes the first read, an update, a failed read with retry, the next
-available segment and the end of a recording. A no-frame response does not stay
-in a loading state. Coverage ends are exclusive; the exact end of the source is
-shown as ended rather than extending its last image indefinitely.
-
-Cloud and odometry/path data keep their recorded coordinate frames. Only
-matching known frames overlay; otherwise choose a frame to inspect separately.
-The trajectory shows the past portion of the current buffered window. Stored
-planned paths are visually distinct and may extend into the future; they are
-recorded plans, not proof of actual movement. A later empty path clears the
-previous plan. No transform, motion or route is inferred by the viewer.
-
-New native color recordings retain each encoded frame's acquisition timestamp
-inside the segment index. Older segment-only indexes use an explicitly labelled
-frame-order time estimate. Recorded source timing and DDS receive/log timing
-remain distinct; the interface does not certify hardware synchronization.
-The native scene reader supplies bounded time windows with display-only cloud
-sampling, while the selected original CDR remains in the MCAP. Camera-only
-sessions also have a timeline without requiring a fabricated DDS stream.
-
-The compiled catalog includes robot joint states (position, velocity and
-estimated torque), sensor inputs, localization/TF/GNSS, navigation paths and
-states, control requests/acknowledgments, and inspection events. A platform
-must actually publish the selected contracts. Motor current/temperature,
-battery and foot-contact telemetry are not captured merely because the SDK
-could expose them. See the [native catalog](../src/kernels/recording/README.md).
+In Web, open **操作 → 数据流与录制** (**实时 / 录制 / 历史回看**) to inspect live
+stream rates/video, start/stop capture sessions, export TAR archives, or scrub
+saved timelines and A/B comparisons (read-only; historical media is labelled
+**录制回看 · 非实时**). An always-on **黑匣子** (blackbox, disabled via
+`LINGTU_BLACKBOX_ENABLED=0`) retains rolling `nav-debug-v1` windows and
+auto-saves `incident_<UTC>_<kind>` snapshots on nav/E-stop/driver/SLAM faults;
+click **保存刚才** to capture the last 2 minutes. Full stream catalog, depth
+codec, and MCAP format details live in
+[`src/kernels/recording/README.md`](../src/kernels/recording/README.md#always-on-blackbox).
 
 For terminal operation, record native DDS without a camera, then inspect or
 dry-run the result:

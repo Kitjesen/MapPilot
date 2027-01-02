@@ -390,13 +390,12 @@ class _ServiceInspector:
 
     def _dds(self, spec: ServiceSpec, blockers: list[str]) -> dict[str, Any]:
         topics = list(spec.dds_topics or spec.topics)
-        root = Path(__file__).resolve().parents[3]
         command = [
             self._environment.get(
                 "LINGTU_DDS_PROBE_BIN",
                 os.environ.get(
                     "LINGTU_DDS_PROBE_BIN",
-                    str(root / "build" / "dds_probe" / "lingtu_dds_probe"),
+                    "/opt/lingtu/current/bin/lingtu_dds_probe",
                 ),
             ),
             "--json",

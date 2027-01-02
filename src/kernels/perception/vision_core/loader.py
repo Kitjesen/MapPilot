@@ -47,6 +47,7 @@ def _extension_candidates() -> list[Path]:
     roots = (
         repo_root / "lib",
         repo_root / "build" / "kernels",
+        repo_root / "build" / "cargo-target" / "release",
         crate_dir / "target" / "release",
         crate_dir / "target" / "debug",
         repo_root / "target" / "release",

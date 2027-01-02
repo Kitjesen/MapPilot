@@ -9,49 +9,47 @@ navigation -> safe stop workflow without field hardware. Simulation evidence
 does not prove MID-360 timing, physical calibration, gait stability, or field
 motion safety. Windows-native and Linux/WSL results are separate evidence.
 
-Thunder V4 uses CTS MoE v39 for both ordinary terrain and stairs. Its robot
-package's `defaults.controller` selects the single CTS controller package;
-Catalog compiles the artifact, manifest and adapter into the RunPlan's
-`control_plan`. Both the compatibility MuJoCo feeder and plan-driven control
-runtime use the same CTS runner. Stair profile names refer to that same model.
+Thunder V4's single default controller package is `thunderv4_cts_moe@1.0.0`
+(`policy_locomotion_v0_0_14v_m1001.onnx`), which resolves both ordinary terrain
+and stair aliases without model switching.
 See [Thunder controller selection](../sim/packages/controllers/doso/thunder_v4/README.md)
-for the maintained configuration interface, source bundle and historical
-baseline boundaries. Earlier policy or navigation reports do not qualify a
-new run with this selection.
+for the maintained configuration interface and historical baselines (`4998`,
+`1119`, `v39 model61128`).
+
+## Prerequisites & environment setup
+
+Pull Git LFS assets (MuJoCo meshes and ONNX policies) and install the locked
+**Python 3.11+** environment first (`mujoco` and `onnxruntime` extras require
+`python_version >= 3.11`):
+
+```bash
+git lfs pull
+uv sync --locked --python 3.11 --extra dev --extra sim-recording
+```
 
 ## Offline semantic task-flow check
 
-Before starting MuJoCo, the LLM task-decomposition and SceneGraph grounding
-chain can be checked with a deterministic fixture:
+Verify the deterministic LLM task-decomposition and SceneGraph grounding chain
+without launching MuJoCo:
 
-```powershell
-.venv/Scripts/python.exe -m sim.evaluation.task_flow --json
+```bash
+uv run --locked python -m sim.evaluation.task_flow --json
 ```
 
-The fixture represents `先去会议室，然后找到桌子旁边的箱子` as two symbolic
-subgoals, binds them to a hierarchical `building` SceneGraph, and verifies map
-identity, the `box-1` relation target, and the absence of motion commands. The
-structured response is local test input; no remote LLM, Product process, or
-robot is started. A passing result is semantic evidence and does not qualify
-MuJoCo dynamics or field motion.
+The fixture grounds `先去会议室，然后找到桌子旁边的箱子` against a `building`
+SceneGraph without starting a remote LLM, Product process, or motion.
 
-## Click a navigation goal in MuJoCo (Windows)
+## Click a navigation goal in MuJoCo
 
-Install the locked project environment with the simulation recording extra:
+Stage the 4 native simulation/navigation binaries first (`build_mujoco_native_dds`,
+`build_slam_core`, `build_mapd`, `build_nav_endpoint` — see [`sim/README.md`](../sim/README.md)),
+then start mapping, save the map, and switch online to `nav`:
 
-```powershell
-uv sync --locked --extra dev --extra sim-recording
-```
-
-Start mapping, wait for its readiness, save the map through the Web or Gateway
-SDK, and wait for the durable save operation to reach `SUCCEEDED`. Then switch
-directly to `nav` with that exact saved-map identity:
-
-```powershell
-.venv/Scripts/python.exe -m lingtu.control up --robot doso/thunder_v4 --env sim --backend mujoco --profile standard --viewer
-.venv/Scripts/python.exe -m lingtu.control mode map
-.venv/Scripts/python.exe -m lingtu.control status --robot doso/thunder_v4 --env sim --json
-.venv/Scripts/python.exe -m lingtu.control mode nav --map MAP_NAME
+```bash
+uv run --locked python -m lingtu.control up --robot doso/thunder_v4 --env sim --backend mujoco --profile standard --viewer
+uv run --locked python -m lingtu.control mode map
+uv run --locked python -m lingtu.control status --robot doso/thunder_v4 --env sim --json
+uv run --locked python -m lingtu.control mode nav --map MAP_NAME
 ```
 
 Wait for the selected map, fresh localization, navigation inputs, and control
@@ -60,122 +58,56 @@ submits the map-space goal through the running Gateway; an orange marker or
 accepted request does not prove arrival. Missing surfaces, robot-body picks,
 stale localization, and mismatched Product sessions are rejected.
 
-Cancel a navigation task through the operator stop action. End or recover the
-whole Product through ProductControl, then verify terminal zero in the run
-evidence:
+Cancel a navigation task through the operator stop action. End the resident
+stack through `lingtu.control`, then verify terminal zero in the run evidence:
 
-```powershell
-.venv/Scripts/python.exe -m lingtu.sdk.cli --host 127.0.0.1 --port 5050 stop
-.venv/Scripts/python.exe -m lingtu.control down --robot doso/thunder_v4 --env sim
+```bash
+uv run --locked python -m lingtu.sdk.cli --host 127.0.0.1 --port 5050 stop
+uv run --locked python -m lingtu.control down --robot doso/thunder_v4 --env sim
 ```
 
-After a failed switch, inspect `status` before retrying; ProductControl either
-restores the previous committed Product or leaves no committed Product. Normal
+After a failed online mode switch, inspect `status` before retrying;
+`RuntimeModeController` falls back safely to stationary `teleop_avoid`. Normal
 MuJoCo navigation uses synthetic IMU and LiDAR with native LTLIO. Truth
 odometry remains evaluation evidence rather than estimator input. The
 interactive point-navigation viewer currently supports Windows; headless runs
 remain available on supported simulation hosts.
 
-### Short SCAN click acceptance
+### Headless MuJoCo acceptance runners
 
-This fixture exercises native LTLIO, Gateway goal submission, arrival,
-collision checks, terminal task state, final zero acknowledgement, and cleanup:
+All scenario manifests, flags, and result criteria live in
+[`sim/scripts/README.md`](../sim/scripts/README.md). Each run requires a fresh
+`--out-dir` and a saved map whose `source_profile` matches the scene:
 
-```powershell
-$env:PYTHONPATH = "$PWD/src;$PWD"
-$mapDir = 'D:\path\to\factory-workshop-saved-map'
-.venv/Scripts/python.exe -m sim.scripts.mujoco.native_navigation_acceptance --manifest config/acceptance/mujoco/scan_click.json --product-map $mapDir --out-dir build/scan-click-new-run --no-viewer
+| Runner / Manifest | Localization | What it verifies |
+| --- | --- | --- |
+| `native_navigation_acceptance` (`scan_click.json`) | Native LTLIO | Gateway goal submission, arrival, collision checks, terminal stop, cleanup |
+| `native_navigation_acceptance` (`scan_sequence.json`) | MuJoCo truth | Navigation chain isolation (`A → B → A` in one session; `goal` Z = 0.45 m, `goal_world` ground Z = 0.0 m) |
+| `rgbd_goal_acceptance` (`--case clear \| obstacle`) | MuJoCo truth | Rendered RGB-D depth projection into native navigation (`--prepare-only` skips motion) |
+| `rgbd_follow_acceptance` (`--engine trilock`) | MuJoCo truth | Continuous rendered RGB-D person following (requires `--extra perception` for `ultralytics`/`torch`) |
+
+```bash
+# Example: truth-odom A->B->A navigation sequence
+uv run --locked python -m sim.scripts.mujoco.native_navigation_acceptance \
+  --manifest config/acceptance/mujoco/scan_sequence.json \
+  --product-map <saved-factory-map-dir> --out-dir build/scan-sequence-new-run --no-viewer
+
+# Example: TriLock RGB-D person-following smoke & full run
+uv run --locked python -m sim.scripts.mujoco.rgbd_follow_acceptance --smoke --engine trilock --out-dir build/rgbd-follow-short-new
+uv run --locked python -m sim.scripts.mujoco.rgbd_follow_acceptance --engine trilock --out-dir build/rgbd-follow-long-new
 ```
 
-Use a fresh output directory and a saved map whose `source_profile` matches the
-fixture. This command does not exercise a physical mouse gesture or field
-hardware. Current scenarios, arguments, and result interpretation are owned by
-[`sim/scripts/README.md`](../sim/scripts/README.md).
-
-For navigation isolation, `scan_sequence.json` explicitly selects MuJoCo truth
-localization and submits A, B, then A again in one Product session. The native
-sensor publisher owns this truth fixture; it does not start `slamd`. Each leg
-must reach its exact task terminal, satisfy independent physical position
-evidence, and confirm native terminal stop before the next goal is sent.
-`goal` is the map-frame body reference used by the planner; in this factory
-fixture its Z is 0.45 m. `goal_world` is the independent world reference for
-physical XY error measurement, so its ground Z remains 0.0 m.
-
-```powershell
-.venv/Scripts/python.exe -m sim.scripts.mujoco.native_navigation_acceptance --manifest config/acceptance/mujoco/scan_sequence.json --product-map $mapDir --out-dir build/scan-sequence-new-run --no-viewer
-```
-
-This fixture verifies the navigation chain and repeated goal handoff. It does
-not qualify LTLIO or field localization. Keep the actual SLAM click run and
-truth sequence reports separate. The inspection component fixture likewise
-contains three points; it checks ordered native completion and one persisted
-RGB evidence record for each point, rather than inferring route completion
-from its last point alone.
-
-Full Gateway inspection is not currently qualified on Windows: while `mapd`
-now serves `rt/maps/query` over Zenoh `Queryable` (zero `mapd.sock` / AF_UNIX),
-native recording session control remains Linux-only. A direct typed-DDS inspection experiment can test the
-native executor and evidence capture, but does not qualify Gateway admission,
-task-bound recording, or MCAP. Preserve the public API failure alongside the
-component result.
-
-The truth fixture sends odometry directly to native navigation. It currently
-does not supply map-frame odometry to the Host inspection evidence worker;
-capture therefore reports `odometry_missing`. A separate three-point route
-with no capture actions can qualify native arrival, stop, and point progression,
-but its PASS must not qualify photo evidence. SDK `position()` consumes the
-current Gateway `localization.odometry` schema and reports unavailable pose
-instead of returning a default zero position.
-
-The headless factory sensor rig uses 640 × 480 RGB-D at 1 Hz to fit measured
-local rendering capacity; LiDAR remains 10 Hz and IMU remains 200 Hz. Camera
-rendering runs from independent state snapshots so it cannot hold the physics
-loop while drawing a frame. Report actual rates and dropped frames against the
-selected sensor rig, rather than assuming camera declaration implies delivery.
-
-MuJoCo LiDAR filters environment returns hidden by robot geometry: the nearest
-robot surface blocks the ray, while the robot hit itself is not published as
-an environment point. A body's visual mesh is used for optical shape when
-available; collision-only bodies use their physical geometry. The sensor
-housing is excluded for the supported sensor mounts. A collision-only bracket
-sharing a body with a visual mesh needs its own optical asset or body; a coarse
-contact proxy is not a reliable laser surface. Visual meshes, installed sensor
-extrinsics, sampled rays and simulated returns are approximations, not a field
-calibration. CPU MuJoCo-LiDAR is the validated path; other backends must be
-verified in their actual runtime before making equivalent claims.
-
-## Rendered RGB-D goal diagnostic
-
-`rgbd_goal_acceptance` computes a goal from a rendered RGB/depth region and
-passes it to native navigation. It isolates visual projection with explicit
-truth localization; it does not qualify object detection, LTLIO, a complete
-Product, or field hardware.
-
-```powershell
-$mapDir = 'D:\path\to\industrial-park-saved-map'
-.venv/Scripts/python.exe -m sim.scripts.mujoco.rgbd_goal_acceptance --map-dir $mapDir --out-dir build/rgbd-clear-new --case clear
-.venv/Scripts/python.exe -m sim.scripts.mujoco.rgbd_goal_acceptance --map-dir $mapDir --out-dir build/rgbd-obstacle-new --case obstacle
-```
-
-Each output directory must be new. `--prepare-only` records projection evidence
-without starting motion. The map's `source_profile` must match the industrial
-park fixture. A valid projection or reached state alone is not a pass; inspect
-projection, contact, arrival, and stop evidence together.
-
-## Continuous RGB-D follow diagnostic
-
-`rgbd_follow_acceptance` uses rendered RGB-D frames, the configured image
-detector, and production tracking and visual-servo modules to send successive
-native navigation goals. The default detector is YOLO-E:
-
-```powershell
-.venv/Scripts/python.exe -m sim.scripts.mujoco.rgbd_follow_acceptance --smoke --out-dir build/rgbd-follow-short-new
-.venv/Scripts/python.exe -m sim.scripts.mujoco.rgbd_follow_acceptance --out-dir build/rgbd-follow-long-new
-```
-
-Ground-truth actor state is used only for rendering and scoring. Keep terminal
-stop and collision checks when tuning goal update thresholds. Known limitations and command ownership remain in
-[`sim/scripts/README.md`](../sim/scripts/README.md) and Git history.
+**Component boundaries:**
+- Keep LTLIO click runs (`scan_click.json`) separate from truth-odom component
+  gates (`scan_sequence.json`, `rgbd_goal_acceptance`, `rgbd_follow_acceptance`);
+  truth fixtures do not qualify SLAM or field localization.
+- Full Gateway inspection is not qualified on Windows (`mapd` serves
+  `rt/maps/query` over Zenoh `Queryable` on all platforms, while native camera
+  recording control remains Linux-only).
+- CPU MuJoCo-LiDAR filters self-hits using visual meshes (excluding supported
+  sensor housings) and renders headless RGB-D snapshots asynchronously without
+  blocking the physics step; simulated returns are approximations, not field
+  calibration.
 
 ## Canonical chain
 
@@ -247,10 +179,11 @@ ProductControl request (Product + env=sim)
   -> ResolvedSessionBundle -> readiness / rollback / cleanup
 ```
 
-Preview resolution without starting processes:
+Preview resolution without starting processes (requires the 4 native simulation
+binaries staged under `build/`, see [`sim/README.md`](../sim/README.md)):
 
 ```bash
-python -m lingtu.control up \
+uv run --locked python -m lingtu.control up \
   --robot doso/thunder_v4 --env sim --backend mujoco --profile standard --dry-run --json
 ```
 
@@ -282,13 +215,16 @@ This is a **Physics smoke test with zero actuator output**; it does not load
 the selected policy. For policy execution, see the separate
 [controlled runner](../sim/runtime/coordinator/controlled_run.py).
 
-```powershell
-python -m sim.catalog resolve `
-  sim/sessions/examples/thunder_omni_contract/session.yaml `
+Build `lingtu_mujoco_headless` first (see [`sim/runtime/physics/README.md`](../sim/runtime/physics/README.md)),
+then resolve and run:
+
+```bash
+uv run --locked python -m sim.catalog resolve \
+  sim/sessions/examples/thunder_omni_contract/session.yaml \
   --repo-root . --output-dir build/runtime-session
-python -m sim.runtime.coordinator build/runtime-session `
-  --repo-root . --run-root build/runtime-runs `
-  --mujoco-host build/mujoco-runtime-win-dsdk/Release/lingtu_mujoco_headless.exe `
+uv run --locked python -m sim.runtime.coordinator build/runtime-session \
+  --repo-root . --run-root build/runtime-runs \
+  --mujoco-host <path-to-lingtu_mujoco_headless> \
   --steps 5 --reset
 ```
 

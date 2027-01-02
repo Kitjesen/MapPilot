@@ -23,7 +23,7 @@
   <a href="#key-capabilities">Capabilities</a> ·
   <a href="#mapping-and-navigation-interface">Demo</a> ·
   <a href="#global-planning-results">Planning</a> ·
-  <a href="#verification-status">Verification</a> ·
+  <a href="#verification--support-matrix">Verification</a> ·
   <a href="docs/README.md">Docs</a>
 </p>
 
@@ -51,16 +51,19 @@ local/simulation checks from physical robot qualification.
 
 ## Quick start
 
-Choose your track (see [Getting started](docs/getting-started.md) for full prerequisites):
+Choose your track (see [Getting started](docs/getting-started.md) for prerequisites; `git lfs pull` is required for MuJoCo meshes/ONNX models, and Python `3.11+` is required for `sim-mujoco`/`onnxruntime`):
 
-### 1. Python Host & MuJoCo simulation
+### 1. 60-second zero-build verification (works on a fresh clone)
 
 ```bash
-uv sync --locked --extra dev
+uv sync --locked --python 3.11 --extra dev
+uv run --locked python tools/validate/validate_docs.py
+uv run --locked python tools/validate/validate_architecture_boundaries.py
 uv run --locked python -m lingtu.control up \
-  --robot doso/thunder_v4 --env sim --backend mujoco --profile standard --dry-run --json
-# For interactive MuJoCo viewer, install `--extra sim-mujoco` and run with `--viewer` (see sim/README.md)
+  --robot unitree/go2 --env real --profile standard --dry-run --json
 ```
+
+For MuJoCo simulation (`--env sim`), pull LFS assets, install `--extra sim-mujoco`, and stage the 4 native build scripts (`build_mujoco_native_dds`, `build_slam_core`, `build_mapd`, `build_nav_endpoint`) before running `--env sim --dry-run` or `--viewer` — see [`sim/README.md`](sim/README.md).
 
 ### 2. Real robot lifecycle (resident stack on port `5050`)
 
@@ -77,8 +80,8 @@ scripts/lingtu down
 ```bash
 # Run core 3D navigation & planning unit tests
 cargo test --release -p lingtu_toponav -p lingtu_nav_sensors -p lingtu_nav_geom \
-  -p lingtu_nav_local -p lingtu_nav_ctrl -p lingtu_nav_mission -p lingtu_nav_rt \
-  -p lingtu_traversability_rt -p lingtu_explore_rt --lib --bins
+  -p lingtu_nav_local -p lingtu_nav_ctrl -p lingtu_nav_core -p lingtu_nav_mission \
+  -p lingtu_inspection_core_rs -p lingtu_nav_rt -p lingtu_traversability_rt -p lingtu_explore_rt
 
 # Run person-following unit tests & 16-scenario stress evaluation
 cargo test -p lingtu_follow_core -p lingtu_follow_rt
@@ -88,7 +91,8 @@ cargo run --release -p lingtu_follow_core --example follow_eval
 ### 4. Web operator console (`web/`)
 
 ```bash
-cd web && npm install && ROBOT_HOST=127.0.0.1:5050 npm run dev
+npm --prefix web ci && npm --prefix web run dev
+# Connects to localhost:5050 by default; set ROBOT_HOST=<ip>:5050 for a remote robot
 ```
 
 ## Repository map
@@ -153,9 +157,16 @@ Select a 3D goal, preview its route, toggle `glass.json` barriers, then start na
 
 ## Global planning results
 
-![Global planning pipeline: source PCD to 3D occupancy map, native search and path diagnostics](docs/assets/planning/pipeline.svg)
+![Historical 2026-10-16 offline global planning pipeline: source PCD to 0.2 m OctoMap, native search and path diagnostics](docs/assets/planning/pipeline.svg)
 
-Point clouds compile into a 3D multi-level surface graph (`toponav`, prebuilt under `.nav/` at `SaveMap` time) for native 3D ALT/A* search with body clearance, support, step, slope, and edge-sweep checks. Green: planned route; blue: start; magenta: goal. Click any figure for the vector PDF.
+Current production planning compiles point clouds into a multi-level 3D surface
+graph (`toponav`, prebuilt under `.nav/` at `SaveMap` time). The six figures
+below are the frozen **2026-10-16 0.2 m OctoMap `modeled_surface_free` offline
+geometry baseline** on pinned upstream PCDs (body-sweep checks pass on all
+returned segments; independent voxel-edge slope diagnostics still report
+`valid=false` — full methodology, coordinates, and caveats in
+[`docs/assets/planning/README.md`](docs/assets/planning/README.md)). Green:
+planned route; blue: start; magenta: goal. Click any figure for the vector PDF.
 
 | 3D point cloud and route | X–Z elevation |
 | --- | --- |
@@ -163,16 +174,18 @@ Point clouds compile into a 3D multi-level surface graph (`toponav`, prebuilt un
 | [![Building ascent route in 3D](docs/assets/planning/building-stairs-3d.png)](docs/assets/planning/building-stairs-3d.pdf)<br>**Building · ascent** | [![Building ascent route projected onto X–Z](docs/assets/planning/building-stairs-xz.png)](docs/assets/planning/building-stairs-xz.pdf)<br>38.37 m route · Z: 0.5–13.9 m |
 | [![Plaza crossing route in 3D](docs/assets/planning/plaza-3d.png)](docs/assets/planning/plaza-3d.pdf)<br>**Plaza · crossing** | [![Plaza crossing route projected onto X–Z](docs/assets/planning/plaza-xz.png)](docs/assets/planning/plaza-xz.pdf)<br>20.36 m route · Z: 0.4–0.6 m |
 
-## Verification status
+## Verification & support matrix
 
 Evidence levels follow [Testing](docs/testing.md#evidence-levels). Local or MuJoCo passes do not substitute for Linux/Jetson ARM64 or physical robot qualification.
 
-| Layer | Scope | Status & Source of Truth |
-| --- | --- | --- |
-| **Native Rust & Python CI** | Workspace crates, contract boundaries, Python Host/sim suites, Web lint & build | Tracked live in GitHub Actions badges above and [`tests/README.md`](tests/README.md) |
-| **Real-PCD 3D planner regression** | 7 pinned cases on `building2_9.pcd` & `plaza3_10.pcd` (incl. negative goals) | Passing on `main` (`toponav`) |
-| **Multi-process native + MuJoCo acceptance** | 7-process ray-cast Mid-360 navigation, stairs, 3D course, pedestrian, and RGB-D follow | Passing in MuJoCo (`config/acceptance/mujoco/`); see [`sim/ARCHITECTURE.md`](sim/ARCHITECTURE.md) |
-| **Linux / Jetson ARM64 & physical robots** | On-board release build, factory inspection, supervised field motion | Pending qualification — tracked in [Roadmap](docs/roadmap.md#current-delivery-cycle) |
+| Robot / Surface | Env & OS | Build / Verification Entry | Current Evidence Level |
+| --- | --- | --- | --- |
+| **Core Rust nav/map/explore & Python/Web CI** | Local Linux/Windows | GitHub Actions badges (`nav-core-tests.yml` covers 19 nav/map/explore crates; `test-python.yml`; `frontend-tests.yml`) & [`tests/README.md`](tests/README.md) | **Local contract** (passing on `main`) |
+| **Real-PCD 3D planner regression** | Offline Linux/Windows | [`tools/bench/official_global_planner.py`](tools/bench/README.md#reproduce-official-global-planner) (7 pinned cases on `building2_9.pcd` & `plaza3_10.pcd`) | **Local contract** (passing on `main`) |
+| **`doso/thunder_v4` (flat/obstacle/follow)** | `env=sim` (MuJoCo, Windows & Linux/WSL) | [`sim/scripts/README.md`](sim/scripts/README.md) (`local_scan.json`, `scan_sequence.json`, `rgbd_follow_acceptance.py` — truth-odom component gates) | **Native sim component** (separate from LTLIO Product & UE5 Cook gates in [`sim/ARCHITECTURE.md`](sim/ARCHITECTURE.md)) |
+| **`doso/thunder_v4` (stairs & full DDS Product)** | `env=sim` (MuJoCo) | [`docs/testing.md#mujoco-stair-regression`](docs/testing.md#mujoco-stair-regression) | **Unqualified / in progress** (tracked in [Roadmap](docs/roadmap.md#current-delivery-cycle)) |
+| **`unitree/go2` & `doso/thunder_v4` (hardware)** | `env=real` (Linux ARM64 / Orin NX) | [`docs/operations.md`](docs/operations.md) & [`docs/testing.md#field-no-motion-order`](docs/testing.md#field-no-motion-order) | **Field qualification pending** (tracked in [Roadmap](docs/roadmap.md#current-delivery-cycle)) |
+| **`paxini/tora_double_one_x`** | Config/envelope only | [`config/robots/`](config/robots/README.md) | **Config & URDF envelope only** |
 
 ## Documentation index
 
@@ -193,7 +206,7 @@ Evidence levels follow [Testing](docs/testing.md#evidence-levels). Local or MuJo
 | FAST-LIO2 | Reference for the LingTu LTLIO frontend; original notices are retained. |
 | Zenoh 1.x | Pure-Rust native cross-process transport (SHM + OMG XCDR1 via `lingtu_zenoh_bus`). |
 | M-detector / Dynablox | Spherical online dynamic filtering in `slamd` and ever-free / open-sky ghost clearing. |
-| TopoNav3D / OctoMap, DUFOMap | 3D planning benchmarks, occupancy maps, and save-time cleanup. |
+| TopoNav3D / OctoMap (legacy compat), DUFOMap | 3D planning benchmarks, legacy compatibility occupancy exports, and save-time cleanup. |
 | [pcd-map-surgeon](https://github.com/Kitjesen/pcd-map-surgeon) | Isolated stage-3 `.pcd` repair, depth back-projection fusion, and blind quality gate. |
 | Livox SDK2 / livox_ros_driver2, CycloneDDS | Sensor integration and Unitree `unitree_sdk2` (`go2`) compatibility. |
 | TARE / CMU exploration stack | Exploration reference and compatibility target. |

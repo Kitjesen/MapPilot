@@ -88,22 +88,12 @@ POINTCLOUD_CODEC_NOTES = (
 
 VISION_CORE_NOTES = (
     "Safe (`#![forbid(unsafe_code)]`) Rust PyO3 zero-copy `PyBuffer` extension "
-    "(`lingtu_vision_core`) consolidating 31 hot perception, tracking, "
-    "image-preprocessing, BPU/TRT post-processing, scene-graph, structural-mesh, "
-    "3DGS splat packing, goal-selection, and frontier compute kernels "
-    "(`pinhole_ray`, `voxel_first_indices`, `voxel_downsample_points`, "
-    "`match_box_3d`, `match_box_objects`, `mask_to_pointcloud`, "
-    "`bbox_depth_stats`, `bbox_depth_project`, `person_depth_sample`, "
-    "`build_structural_glb`, `build_structural_glb_from_pcd`, `ply_to_splat`, "
-    "`associate_boxes`, `byte_tracker_step`, `nms_by_class`, "
-    "`decode_yoloe_detections`, `decode_dfl_heads`, `decode_proto_masks`, "
-    "`laplacian_variance`, `letterbox_resize`, `letterbox_nv12`, "
-    "`letterbox_bgr_to_nv12`, `letterbox_bgr_to_nchw_f32`, "
-    "`extract_frontier_clusters`, `tsp_sort_order`, `score_frontiers_numeric`, "
-    "`select_next_target_index`, `geometric_similarity`, `match_detections_3d`, "
-    "`dbscan_regions_3d`, `compute_spatial_relations_3d`, "
-    "`compute_spatial_relations_objects`, plus `SpatialRelation`), discovered "
-    "via `kernels.perception.vision_core.loader` with "
+    "(`lingtu_vision_core`) consolidating hot perception, tracking, follow, "
+    "depth-grounding, image-preprocessing, BPU/TRT post-processing, scene-graph, "
+    "structural-mesh, 3DGS splat packing, vector-search, goal-selection, and "
+    "frontier compute kernels across 20 Rust modules (authoritative export list "
+    "in `src/kernels/perception/vision_core/src/lib.rs`), discovered via "
+    "`kernels.perception.vision_core.loader` with "
     "`LINGTU_VISION_CORE_DISABLE=1` pure-Python fallback."
 )
 
@@ -115,18 +105,17 @@ KERNEL_TARGETS: tuple[KernelTarget, ...] = (
         "Estimate camera-LiDAR extrinsics with ICP/GICP and CT interpolation factors",
         ("tools/calibration/camera_lidar/direct_visual_lidar_calibration",),
         "src/kernels/calibration/camera_lidar_optimizer",
-        "process_abi",
+        "c_abi",
         "rust_candidate",
         "contract_first",
         notes=CALIBRATION_NOTES,
     ),
     _target(
         "gateway_pointcloud_codec",
-        "L6 interface",
+        "L4 capability modules",
         "Encode/decode live PCLD v1/v2 websocket frames and accumulate/prune browser voxel scene cache",
         (
             "src/runtime/utils/binary_codec.py",
-            "src/gateway/services/cloud_scene_cache.py",
             "src/gateway/gateway_module.py",
         ),
         "src/kernels/gateway/pointcloud_codec",

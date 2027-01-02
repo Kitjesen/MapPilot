@@ -158,7 +158,7 @@ format:
 lint: py-lint
 
 py-lint:
-	@ruff check src/ tests/ docs/ tools/calibration/
+	@ruff check src/ tests/ docs/ tools/calibration/ tools/validate/ tools/sdk/ scripts/deploy/prepare_runtime.py
 
 py-format:
 	@ruff format src/ tests/

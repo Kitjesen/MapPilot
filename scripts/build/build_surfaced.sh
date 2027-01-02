@@ -4,6 +4,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+source "${ROOT}/scripts/build/cargo_fast.sh"
+lingtu_cargo_fast_env
 BUILD_DIR="${LINGTU_SURFACE_BUILD_DIR:-${ROOT}/build/surface}"
 BUILD_TYPE="${CMAKE_BUILD_TYPE:-Release}"
 BUILD_TESTS="${LINGTU_SURFACE_BUILD_TESTS:-ON}"
@@ -37,7 +39,7 @@ TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT}/build/cargo-target}"
 (
   cd "${ROOT}"
   CARGO_TARGET_DIR="${TARGET_DIR}" \
-    cargo build "${PROFILE_ARGS[@]}" -p lingtu_surface_rt --bin surfaced
+    cargo build "${PROFILE_ARGS[@]}" "${LINGTU_CARGO_COMMON_ARGS[@]}" -p lingtu_surface_rt --bin surfaced
 )
 
 OUT_BIN="${BUILD_DIR}/surfaced${EXT}"
@@ -52,7 +54,7 @@ case "${BUILD_TESTS,,}" in
     (
       cd "${ROOT}"
       CARGO_TARGET_DIR="${TARGET_DIR}" \
-        cargo test "${PROFILE_ARGS[@]}" -p lingtu_surface_rt
+        cargo test "${PROFILE_ARGS[@]}" "${LINGTU_CARGO_COMMON_ARGS[@]}" -p lingtu_surface_rt
     )
     ;;
 esac

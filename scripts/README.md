@@ -56,7 +56,7 @@ pwsh scripts/deploy/sync_robot.ps1 -TargetHost <host> -TargetUser <user>
 bash scripts/deploy/deploy_robot.sh teleop_avoid
 
 # Run explicit diagnostics and repository validators
-PYTHONPATH=src python -m diagnostics.field.dds_readiness --json
+PYTHONPATH=src python -m diagnostics.field.dds_readiness --topics rt/driver/odometry rt/slam/odometry --json artifacts/real_runtime/dds_readiness.json
 PYTHONPATH=src python -m diagnostics.field.runtime_evidence --duration-sec 20 --json
 python tools/validate/validate_architecture_boundaries.py
 python tools/validate/validate_topics.py

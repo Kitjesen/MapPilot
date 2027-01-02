@@ -22,6 +22,8 @@ def test_every_kernel_has_stable_boundary_and_target_path():
         assert target.target_path.startswith("src/kernels/")
         assert (ROOT / target.target_path).exists()
         assert target.current_paths
+        for rel_path in target.current_paths:
+            assert (ROOT / rel_path).exists(), f"missing catalog current_path: {rel_path}"
         assert target.responsibility
 
 
@@ -65,7 +67,7 @@ def test_vision_core_target_tracks_all_consumers():
 def test_camera_lidar_migration_surface_has_a_kernel_target():
     calibration = target_by_key("camera_lidar_calibration_optimizer")
 
-    assert calibration.boundary == "process_abi"
+    assert calibration.boundary == "c_abi"
     assert calibration.lane == "rust_candidate"
     assert calibration.status == "contract_first"
     assert calibration.first_wave is False

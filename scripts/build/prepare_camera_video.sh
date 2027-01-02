@@ -10,10 +10,10 @@ command -v rustc >/dev/null 2>&1 || {
   echo "ERROR: Rust compiler (rustc) is required to build native video binaries." >&2
   exit 2
 }
-command -v cmake >/dev/null 2>&1 || {
-  echo "ERROR: cmake is required to build lingtu_video_enc and lingtu_camera_webrtc." >&2
+if ! command -v c++ >/dev/null 2>&1 && ! command -v g++ >/dev/null 2>&1 && ! command -v clang++ >/dev/null 2>&1; then
+  echo "ERROR: a C++ compiler (c++/g++/clang++) is required by camera_rt/build.rs (cc crate)." >&2
   exit 2
-}
+fi
 
 if [[ -f /usr/hobot/include/hb_media_codec.h ]] && [[ -e /usr/hobot/lib/libmultimedia.so ]]; then
   echo "Detected RDK S100P Hobot MediaCodec hardware H.264 headers/libs (/usr/hobot)."

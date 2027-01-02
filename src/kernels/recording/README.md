@@ -1,15 +1,22 @@
-# Native recording
+# Native recording (`src/kernels/recording/`)
 
 All seven ROS-free native recording, replay, observation, and camera executables
-(`lingtu_recorder`, `lingtu_dds_recorder`, `lingtu_dds_player`, `ltplay`,
-`lingtu_dds_observer`, `lingtu_camera_recorder`, `lingtu_camera_player`) are
-implemented in pure Rust under `src/kernels/recording/recording_cli/` on top of
-the zero-dependency Rust core `src/kernels/recording/recording_core/`, built
-purely via Cargo with zero CMake, zero C++, and zero CycloneDDS (`libddsc`)
-dependencies.
+are implemented in pure Rust under `src/kernels/recording/`, built purely via
+Cargo with zero CMake, zero C++, and zero CycloneDDS (`libddsc`) dependencies.
 `lingtu_recorder` owns one observable recording session and supervises the
 specialized native Zenoh/DDS and camera recorders. It is an explicit field capability;
 it is not part of the default Product process graph.
+
+## Crates
+
+| Crate | Path | Binaries / Artifacts | Owns |
+| --- | --- | --- | --- |
+| `lingtu_recording_core_rs` | [`recording_core/`](recording_core/Cargo.toml) | `rlib` | Zero-dep MCAP v0 writer/reader, CDR/OMG-IDL framing, topic/replay allowlists, storage watermark & inspection timeline verifier |
+| `lingtu_recording_cli` | [`recording_cli/`](recording_cli/Cargo.toml) | `lingtu_recorder`, `lingtu_dds_recorder`, `lingtu_dds_player`, `ltplay`, `lingtu_dds_observer`, `lingtu_camera_recorder`, `lingtu_camera_player` | Session supervisor, blackbox incident ring, Zenoh DDS/SHM capture, and offline replay/verification CLIs |
+
+```bash
+cargo test -p lingtu_recording_core_rs -p lingtu_recording_cli
+```
 
 The same root-scoped controller also builds on Windows for native DDS recording
 in simulation. Use `--camera off`: the camera recorder still requires Linux
@@ -50,8 +57,9 @@ zero external MCAP or compression crates. LZ4 and Zstd remain disabled until
 measurements on a claimed target platform justify either dependency.
 
 Before creating a session or starting workers, the native manager checks free
-space on the target filesystem. `--min-free-gib` defaults to 5 GiB and is
-recorded with the observed startup capacity in `session.json`. While recording,
+space on the target filesystem. `--min-free-gib` defaults to 1 GiB in
+`lingtu_recorder` (`DEFAULT_MIN_FREE_BYTES`; 5 GiB is recommended for field
+sessions) and is recorded with the observed startup capacity in `session.json`. While recording,
 the manager checks free space at a one-second interval. Falling below the
 threshold, or losing the ability to query storage, stops the workers through
 the normal grace deadline and marks the session failed. `0` explicitly disables
@@ -354,13 +362,16 @@ platform motion-profile request/state, and relocalization request/response.
 Go2 already publishes joint telemetry from SDK LowState; a platform without a
 joint publisher contributes no samples. Battery, temperature, current, and foot
 contact are not fields of this existing joint contract and are not fabricated.
-Camera depth recording uses its actual typed DDS stream; it does not infer a
-depth stream from the color SHM video path. Color video remains segmented MKV
-plus `camera_color.mcap`, and committed segments are included in `session.json`
-when recording stops so exports include actual video pixels. Failed sessions
-retain a failed state and declare actual `.mcap.tmp` evidence rather than a
-missing final filename; worker stdout/stderr logs are also declared artifacts.
-These partial files remain incident evidence, not successful captures.
+Typed DDS depth messages (`/camera/depth/image_raw`) record on the DDS channel
+separately from the SHM video recorders. With `--camera on`, `lingtu_recorder`
+spawns both `camera_color` (segmented MKV + `camera_color.mcap`) and, by
+default, `camera_depth` on `/lingtu_camera_depth` SHM (lossless 16-bit
+`gray16le`/`ffv1` MKV + `camera_depth.mcap`; disable with `--no-depth-camera`).
+Committed segments are included in `session.json` when recording stops so
+exports include actual video pixels. Failed sessions retain a failed state and
+declare actual `.mcap.tmp` evidence rather than a missing final filename; worker
+stdout/stderr logs are also declared artifacts. These partial files remain
+incident evidence, not successful captures.
 
 `lingtu_dds_player --info FILE --json` provides per-topic sample counts, total
 count, time range, duration, type, and replay policy. `FILE --dry-run --json`
@@ -470,11 +481,13 @@ build/native-recording/lingtu_dds_recorder \
   --seconds 60
 ```
 
-The default generic set is `/lidar/raw_frame`, `/imu/raw`, `/slam/odometry`,
-and `/slam/registered_cloud`. Additional arguments must belong to the compiled
-recording allowlist. Product evidence topics such as task events, paths, final
-logical velocity, and driver state are record-only: they can be captured and
-validated but never enter the sensor replay allowlist.
+The default generic set (`DEFAULT_RECORDING_TOPICS`) covers 8 topics:
+`/lidar/raw_frame`, `/imu/raw`, `/slam/odometry`, `/slam/registered_cloud`,
+`/gnss/fix`, `/gnss/odom`, `/gnss/heading`, and `/gnss/status`. Additional
+arguments must belong to the compiled recording allowlist. Product evidence
+topics such as task events, paths, final logical velocity, and driver state are
+record-only: they can be captured and validated but never enter the sensor
+replay allowlist.
 
 An explicit `--idl` or `--dds-idl` path wins. Otherwise the tools resolve IDL
 from `LINGTU_RECORDING_IDL`, then `LINGTU_REPO/src/message/idl/messages.idl`,
@@ -497,6 +510,11 @@ Supported DDS channels are:
 | `/slam/map_cloud` | `rt/slam/map_cloud` | `lingtu.dds.PointCloud2` | replayable |
 | `/gnss/fix` | `rt/gnss/fix` | `lingtu.dds.GnssFix` | replayable |
 | `/gnss/odom` | `rt/gnss/odom` | `lingtu.dds.Odometry` | replayable |
+| `/gnss/heading` | `rt/gnss/heading` | `lingtu.dds.GnssHeading` | replayable |
+| `/gnss/status` | `rt/gnss/status` | `lingtu.dds.GnssStatus` | replayable |
+| `/robot/joint_states` | `rt/robot/joint_states` | `lingtu.dds.JointState` | replayable |
+| `/camera/depth/image_raw` | `rt/camera/depth` | `lingtu.dds.Image` | replayable |
+| `/camera/color/camera_info` | `rt/camera/info` | `lingtu.dds.CameraInfo` | replayable |
 | `/driver/control_state` | `rt/driver/control_state` | `lingtu.dds.DriverControlState` | record-only |
 | `/nav/goal/status` | `rt/nav/goal/status` | `lingtu.dds.NavigationGoalStatus` | record-only |
 | `/nav/state` | `rt/nav/state` | `lingtu.dds.NavigationState` | record-only |
@@ -506,7 +524,6 @@ Supported DDS channels are:
 | `/nav/cmd_vel` | `rt/nav/cmd_vel` | `lingtu.dds.FinalVelocityCommand` | record-only |
 | `/nav/inspection/task/event` | `rt/nav/inspection/task/event` | `lingtu.dds.InspectionTaskEvent` | record-only |
 | `/nav/inspection/evidence/result` | `rt/nav/inspection/evidence/result` | `lingtu.dds.InspectionEvidenceResult` | record-only |
-| `/gnss/status` | `rt/gnss/status` | `lingtu.dds.GnssStatus` | record-only |
 | `/slam/localization_health` | `rt/slam/localization_health` | `lingtu.dds.Text` | record-only |
 | `/slam/localization_quality` | `rt/slam/localization_quality` | `lingtu.dds.Float32` | record-only |
 | `/nav/command/request` | `rt/nav/command/request` | `lingtu.dds.NavigationCommandRequest` | record-only |
@@ -579,8 +596,13 @@ Extraction copies whole overlapping segments after size/CRC verification. It
 does not re-encode, decode, or inject frames into a live robot graph. Segment
 paths are constrained to the session tree, including after symlink resolution.
 
-On Linux, the explicit camera recorder reads the existing color SHM ring and
-feeds RGB8/BGR8 frames to a separately spawned FFmpeg process using an argv
+On Linux, `lingtu_camera_recorder` supports both color SHM (`--stream color`,
+default `/lingtu_camera_color`; note `lingtu_recorder` accepts
+`--camera-color-shm` to override its `/lingtu_cam_color_v1` CLI default) and
+lossless 16-bit depth
+SHM (`--stream depth`, `/lingtu_camera_depth`, `gray16le` encoded via lossless
+`ffv1`, `png`, or `rawvideo` preserving `depth_scale` — depth is never routed
+through lossy H.264). Both feed a separately spawned FFmpeg process via an argv
 vector and stdin pipe (never a shell command string):
 
 ```bash
@@ -590,10 +612,6 @@ build/native-recording/lingtu_camera_recorder \
   --segment-seconds 5 \
   --codec libx264
 ```
-
-The initial recorder is color-only. Depth16 is deliberately not sent through
-lossy H.264; a later depth lane must use a lossless rawpack/PNG/Zstd-style
-representation and preserve `depth_scale` per frame or chunk.
 
 The camera MCAP index is promoted only after a clean recorder stop. Completed
 MKV segments survive an interrupted run, but rebuilding their missing timeline
@@ -616,11 +634,9 @@ closed if the profile is unavailable. Any observed source-frame drop also gives
 the camera worker exit code `4`, so the session supervisor cannot mark that
 recording as clean.
 
-On Linux, `src/kernels/recording/recording_cli/tests/camera_recording_e2e.rs`
-runs `software_ffmpeg_writes_a_decodable_mkv_if_available` when `ffmpeg` with
-`libx264` is on `PATH`. That integration test feeds frames through the same
-encoder adapter, then uses FFmpeg to decode the completed MKV. It is
-intentionally an external runtime test rather than a linked media dependency.
+Camera encoding integration tests live under `src/kernels/recording/recording_cli/tests/`
+and exercise the `CameraSegmentEncoder` adapter when `ffmpeg` with `libx264` is
+available on `PATH`.
 
 ## Current boundary
 

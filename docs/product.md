@@ -70,7 +70,7 @@ RunPlan、Host 组装和进程排序属于内部实现，无需成为现场操�
 现有目录包含 `unitree/go2` 与 `doso/thunder_v4` 的真实配置；Thunder 有仿真配置，
 Go2 仿真资产与预设仍有缺口。配置存在不等于该组合已完成验收。
 
-真实部署使用声明的 Linux 原生 Zenoh 1.x + SHM（lingtu_zenoh_bus；CycloneDDS 仅用于 Go2 unitree_sdk2）合同及对应平台的整包。Windows 开发结果、
+真实部署使用声明的 Linux 原生跨进程传输合同（详见[系统架构](architecture.md)）及对应平台的整包。Windows 开发结果、
 Linux/WSL 结果和真实控制器结果分别记录。MuJoCo 适合验证任务与执行流程，不能
 替代真实传感器、网络、外参或步态验证。见[仿真](simulation.md)。
 

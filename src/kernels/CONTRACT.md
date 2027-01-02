@@ -70,10 +70,10 @@ Required lifecycle:
 - Legacy C++ compute kernels in `nav/`, `maps/`, `slam/`, and `recording/` have
   been retired; only thin vendor C/C++ shims remain where required by hardware
   SDKs (`drivers/motion_core/cpp/`, `media/camera_rt/cpp/`).
-- Most workspace crates inherit shared `version`, `edition`, and multi-crate
-  external dependencies from `[workspace.package]` and `[workspace.dependencies]`
-  in root [`Cargo.toml`](../../Cargo.toml) (with `transport/zenoh_bus` pinning
-  its own Zenoh feature-unification block).
+- All 39 workspace crates inherit shared `version` and `edition` from
+  `[workspace.package]` in root [`Cargo.toml`](../../Cargo.toml), and multi-crate
+  external dependencies inherit from `[workspace.dependencies]` (with
+  `transport/zenoh_bus` pinning its own Zenoh feature-unification block).
 - Python remains orchestration and fallback. Python fallback is useful for dev
   and smoke tests, but it is not the production hot path.
 

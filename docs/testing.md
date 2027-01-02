@@ -48,7 +48,7 @@ Qualify the [delivery workflow](product.md#完整交付流程) through one
 ProductControl transaction and its recorded identity:
 
 ```text
-ProductControl switch (Product + robot + env)
+lingtu up (Profile + robot + env) -> lingtu mode (Mode + map)
   -> product_session_id
   -> declared processes/streams -> readiness -> scenario
   -> terminal zero -> cleanup and rollback evidence
@@ -83,20 +83,21 @@ an explicit map, it inherits the synthetic saved-map builder from
 this is not a SLAM or real-robot test.
 
 The experimental `thunderv4_stairs` session reuses the twelve-step showcase
-geometry, with a 0.005 s physics step. Its controller binds 4998 for ordinary
-travel and the supplied CTS MoE v39 model 61128 for both stair directions;
-these bindings are test inputs, not qualified stair profiles for a real robot.
-Normal Product presets are unchanged. Select a different simulation session
-through ProductControl's `env_config.session` (CLI `--sim-session`), so the
-catalog is resolved once inside the usual RunPlan.
+geometry (0.005 s physics step). Thunder V4's current single default controller
+package is `thunderv4_cts_moe@1.0.0` (`policy_locomotion_v0_0_14v_m1001.onnx`;
+see [Thunder V4 controller selection](../sim/packages/controllers/doso/thunder_v4/README.md)),
+which resolves both flat and stair aliases without switching models; earlier
+`4998`/`1119` and `CTS MoE v39 model 61128` runs are historical baselines, not
+qualified field stair profiles. Select an alternate simulation session via
+`env_config.session` (CLI `--sim-session`).
 
-```powershell
-.venv/Scripts/python.exe -m sim.scripts.mujoco.stair_policy_probe --help
-.venv/Scripts/python.exe -m sim.scripts.mujoco.native_navigation_acceptance `
-  --manifest config/acceptance/mujoco/stairs.json `
+```bash
+uv run --locked python -m sim.scripts.mujoco.stair_policy_probe --help
+uv run --locked python -m sim.scripts.mujoco.native_navigation_acceptance \
+  --manifest config/acceptance/mujoco/stairs.json \
   --product-map <saved-stair-map-directory> --out-dir <new-evidence-directory>
-.venv/Scripts/python.exe -m sim.scripts.mujoco.native_navigation_acceptance `
-  --manifest config/acceptance/mujoco/stairs_down.json `
+uv run --locked python -m sim.scripts.mujoco.native_navigation_acceptance \
+  --manifest config/acceptance/mujoco/stairs_down.json \
   --product-map <saved-stair-map-directory> --out-dir <separate-descent-directory>
 ```
 
@@ -117,23 +118,11 @@ exit restoration cannot be combined into a claim that the entire stair route
 passed. MuJoCo policy swapping also does not validate a physical DOSO Grounded
 transition or a Unitree firmware mode API.
 
-The 2026-10-12 final diagnostic runs (`native-sequence-v14` ascent and
-`native-descent-v6` descent, separate 120 s manifests) both remain unqualified:
-they confirmed actual 4998-to-1119 entry changes, but reached neither exit nor
-original-model restoration. LiDAR scheduler drops and intermittent input readiness
-also failed. The earlier 90 s descent v5 made continuous progress near its deadline;
-retain that result separately. The final heading/collision contract tests pass,
-but do not establish physical traversal. `stop_verified` here records zero-command
-acknowledgment and process shutdown, not measured physical settling. The reports,
-source snapshot and task-window plots are under `build/stairs-mujoco-20261012/`.
-
-The current experimental
-[`thunderv4_cts_moe` controller](../sim/packages/controllers/doso/thunder_v4/cts_moe/README.md)
-selects v39 model 61128. Its adapter has been checked against the supplied
-runtime, but it has not yet qualified complete navigation and exit restoration.
-The earlier `student_80708.pt` observations under `build/cts-moe-20261012/`
-and the 1119 Product runs above are historical results, not tests of v39.
-These isolated locomotion probes do not replace native Product acceptance.
+Historical stair diagnostic runs (2026-10-12 `4998`/`1119` and earlier
+`CTS MoE v39 model 61128` / `student_80708.pt` probes) remain unqualified for
+complete ascent/descent + exit restoration; stair qualification stays open in
+[Roadmap](roadmap.md#current-delivery-cycle). Isolated locomotion probes do not
+replace native Product acceptance.
 
 ## Repeated inspection qualification
 
@@ -209,9 +198,9 @@ model, calibration, or referenced field result. See the
 
 ## Algorithm result comparisons
 
-As requested on 2026-10-21, present other algorithms alongside LingTu when
-reporting algorithm results. Include a matched previous LingTu version and an
-independently executed upstream or external baseline where evidence exists.
+Always present comparable baselines alongside LingTu when reporting algorithm
+results. Include a matched previous LingTu version and an independently
+executed upstream or external baseline where evidence exists.
 Mark missing external results as not run; do not silently omit them or substitute
 an internal adaptation for the author's implementation. Published paper numbers
 belong in a separate reference table, with their input and evaluation differences.
@@ -230,11 +219,10 @@ be shown as a historical system comparison, but not as a controlled algorithm
 ranking. Saved-ray maps and modeled-free PCD maps are distinct evidence sources.
 
 Retain the data tables, exact source reports and plotting program beside each
-figure. Failure and unmeasured cells remain visible. Paper figures use Arial
-10 pt. Install Arial before generating paper exports.
-The [current comparison record](../build/algorithm-comparison-20261021/README.md)
-separates official Elevator-LIO/GenZ-LIO, LingTu revisions, historical PCT and
-TopoNav3D results, and the missing same-condition planning baselines.
+figure. Failure and unmeasured cells remain visible. Historical baseline
+comparisons archived locally under `build/algorithm-comparison-20261021/README.md`
+(not tracked in Git) separate official Elevator-LIO/GenZ-LIO, LingTu revisions,
+PCT/TopoNav3D runs, and missing same-condition planning baselines.
 
 ## Current claim boundary
 

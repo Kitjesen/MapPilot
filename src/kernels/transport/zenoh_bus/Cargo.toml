@@ -1,7 +1,7 @@
 [package]
 name = "lingtu_zenoh_bus"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 description = "LingTu Zenoh 1.x + SHM + OMG XCDR1 transport core (Rust native + C ABI)"
 
 [lib]

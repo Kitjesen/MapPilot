@@ -10,8 +10,19 @@ Usage::
     clock.set_real_time()    # switch back to wall clock
 """
 
+import os
 import threading
 import time
+
+
+def monotonic_boottime_ns() -> int:
+    """Host monotonic boottime in nanoseconds matching native status snapshots."""
+    if hasattr(time, "CLOCK_BOOTTIME"):
+        return time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+    if os.name == "nt":
+        # Matches QueryPerformanceCounter used by native Rust now_boottime_ns().
+        return time.perf_counter_ns()
+    return time.monotonic_ns()
 
 
 class Clock:

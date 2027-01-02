@@ -201,7 +201,7 @@ def _read_fresh_status(
         return None
     raw_bt = payload.get("boottime_ns")
     if isinstance(raw_bt, int) and not isinstance(raw_bt, bool) and raw_bt > 0:
-        from lingtu.mode_controller import monotonic_boottime_ns
+        from runtime.clock import monotonic_boottime_ns
 
         age_s = (monotonic_boottime_ns() - raw_bt) / 1e9
         return payload if -0.5 <= age_s <= max_age_s else None

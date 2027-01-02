@@ -101,7 +101,6 @@ def validate(
     checked_files = {
         "src/lingtu/control.py",
         "src/lingtu/run_plan.py",
-        "src/lingtu/assembly/products/thunder.py",
         "src/message/topics.py",
     }
 

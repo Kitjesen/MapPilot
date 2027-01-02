@@ -57,7 +57,7 @@ With $G = \text{dino\_min\_similarity}$ (`0.65`), $M = \max(\text{dino\_margin},
 
 | Zone | Condition | Behavior |
 | :--- | :--- | :--- |
-| **Pre-exclude** | Reviewed `non_person`, `co_visible_ids`, non-increasing `ts`, synthetic `det_*`, or kinematic jump `> 0.20 m + 3.0 m/s * dt` | Dropped prior to identity scoring |
+| **Pre-exclude** | Reviewed `non_person`, `co_visible_ids`, non-increasing `ts`, synthetic `det_*`, or coarse kinematic jump `> 2.0 m + 3.0 m/s * max(dt - 0.3 s, 0)` (tight `0.20 m + 3.0 m/s * dt` enforced downstream in continuity/reacquire) | Dropped prior to identity scoring |
 | **Green** | Same ID continuity (`gap <= 1.0 s`, `T >= G`), or short-gap predicted continuation (`gap <= 0.5 s`, `T >= G`), or 3-frame local reacquire (`T >= G`, margin `>= M`) | Fast local lock; zero cloud call |
 | **Yellow** | Not Green and (`T >= Y`, or back-view exception `0.35 <= T < Y && L >= 0.85` with continuity and `!crowd_overlap`) after 3 confirming frames | Async `RunVlmVerify` escalation (when VLM enabled) |
 | **Red** | Below Yellow thresholds (including `0.20` single stranger) | **Zero** VLM calls, **zero** crop copies, **zero** search pause |
@@ -71,7 +71,7 @@ With $G = \text{dino\_min\_similarity}$ (`0.65`), $M = \max(\text{dino\_margin},
 | `local_views` | `<= 4` (`384`-D) | Stable ID `>= 3` hits, Green active, `A >= max(G, 0.65)`, `conf >= 0.75`, `!crowd_overlap` (`IoU <= 0.15`), novelty `< 0.95` | **Yellow back-view exception only** ($L$) |
 
 ### Stale-Proof Async VLM Flight
-- `VerifyFlight` binds `(request_id, intent_generation, candidate_id, source_ts, evidence_seq, sent_mono, deadline_mono)`, paired with a global `Semaphore(1)` slot, `AbortHandle` preemption, `>= 1.0 s` cooldown, `<= 0.25 s` evidence age, and `2.0 s` `tokio::time::timeout`.
+- `VerifyFlight` binds `(request_id, generation, candidate_id, source_ts, deadline_mono)`, paired with a global `Semaphore(1)` slot, `AbortHandle` preemption, `>= 1.0 s` cooldown, `<= 0.25 s` launch-time evidence age (`pending_identity_meta().created_mono`), and `2.0 s` `tokio::time::timeout`.
 - `VerifyOutcome::Timeout` / `Unavailable` immediately release the flight without inserting `OTHER` rejection backoff (`FollowEngine::expire_verification()` runs before early returns in both `on_observation` and `tick_watchdog`).
 
 ---
@@ -111,8 +111,10 @@ python -m sim.scripts.mujoco.rgbd_follow_acceptance --smoke --engine trilock --o
 On Windows PowerShell, build the PyO3 extension with:
 
 ```powershell
+.\scripts\build\build_vision_core_windows.ps1
+# Or manually:
 $env:PYO3_PYTHON = (Resolve-Path ".venv\Scripts\python.exe").Path
-cargo build -p lingtu_vision_core --release --offline
+cargo build -p lingtu_vision_core --release --offline --target-dir build/cargo-target
 Copy-Item -Force build\cargo-target\release\lingtu_vision_core.dll build\kernels\lingtu_vision_core.pyd
 ```
 

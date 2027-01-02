@@ -35,9 +35,12 @@ Those capabilities live in domain Module packages and are selected by
 `lingtu.assembly`; the internal Host module assembly mechanism remains in
 `runtime.host`.
 
-Host is still part of the formal Product runtime. The real entry
-[`real/host.py`](real/host.py) runs under `lt-host.service`; the simulation entry
-[`sim/host.py`](sim/host.py) runs as a direct child. Both load the RunPlan
+Host is still part of the formal Product runtime. On real hosts,
+`lt-host.service` defaults to pure-Rust `lingtu_gateway`
+(`LINGTU_GATEWAY_IMPL=rust`, with optional `lt-agent.service` on `5053`) and
+runs [`real/host.py`](real/host.py) when `LINGTU_GATEWAY_IMPL=python`; the
+simulation entry [`sim/host.py`](sim/host.py) runs as a direct child. Both load
+the RunPlan
 published by ProductControl, build and start the selected Module graph, and
 stop it on exit. Host carries Gateway, semantic/Agent tasks, and native-state
 adapters; native Rust services (`src/kernels/`) own field LiDAR, SLAM, map state,
@@ -49,126 +52,14 @@ precedence, and internal path changes.
 
 ## Remote Python SDK
 
-The external SDK distributions and shared protocol sources are documented in
-[SDK](../../sdk/README.md). Build the standalone Python wheel and source
-archive with `python tools/sdk/package_python.py`. The client distribution
-uses the `lingtu.sdk` import. Its base HTTP, download and SSE implementation has
-zero runtime dependencies. WebSocket sessions use the optional `websocket` extra.
+The standalone Python SDK (`LingTuClient`, `AsyncLingTuClient`, `lingtu-sdk`)
+lives in `src/lingtu/sdk/` and connects to Gateway (`port 5050`) over HTTP,
+SSE, and optional WebSockets — including online mode control (`system.mode_status`,
+`system.switch_mode`, `system.stop_mode` over `/api/v1/mode*`).
 
-`LingTuClient` configures one Gateway address, API key and request timeout. Its
-domain clients share that configuration and own their request construction and
-result handling. This is shared connection configuration, not a shared TCP
-session: constructing a client makes no network request, and the stdlib HTTP
-implementation opens each request through `urllib.request.urlopen`. The SDK
-does not acquire robot control or start a Product when it is constructed.
-`AsyncLingTuClient` exposes the same domains and method names;
-await its request methods and use `async for` with `events()`.
-HTTP, downloads and SSE use the Python standard library. Live WebSocket
-sessions use the optional `websocket` extra.
-
-| Property | Client | Responsibility |
-| --- | --- | --- |
-| `navigation` | `NavigationClient` | Goals, navigation status, paths, exploration, position and relocalization |
-| `map` | `MapClient` | Saved maps, durable operations, downloads, surfaces, 3D no-go regions and source/voxel editing |
-| `tasks` | `TaskClient` | Text instructions, Agent runs, Follow executions, inspection routes, task control and reports |
-| `observations` | `ObservationClient` | Scene graphs, camera snapshots, retained observations and native recordings |
-| `system` | `SystemClient` | State, health, session, readiness, diagnostics, stop, body commands and control leases |
-
-These five entry points group caller workflows. Localization prepares and
-observes live navigation; maps own durable spatial assets. Task methods keep
-their execution kind explicit, such as `get_agent_run`, `get_follow_task` and
-`inspection_task`, because those owners use different task identities.
-Observation methods cover reading and capturing evidence. System methods cover
-robot administration. Grouping clients does not combine backend task owners or
-change their execution and cancellation contracts.
-
-```python
-from lingtu.sdk import LingTuClient, Pose2D
-
-robot = LingTuClient("robot-host")
-print(robot.system.health())
-print(robot.map.list())
-print(robot.navigation.position())
-```
-
-Use the selected Product's declared capabilities. Interface availability does
-not mean that a model, calibration or physical motion has been qualified.
-Navigation remains safety-mediated by the native navigation owner:
-
-```python
-receipt = robot.navigation.go(2.0, 1.0, yaw=0.0)
-status = robot.navigation.status()
-if receipt.accepted and receipt.task_id:
-    task = robot.navigation.task(receipt.task_id)
-
-saved = robot.map.save_and_wait("mapping_capture")
-```
-
-`map.save_and_wait()` follows the durable operation identity until its actual
-result. Use `auto_process=False` to archive for later manual processing, or
-`wait_for_source=True` to return after archiving while processing continues.
-`process_operation()` starts processing an archived source, and
-`download_source()` retrieves its PCD even when later processing failed.
-Saving does not activate that map. After ProductControl selects the
-navigation map, relocalize on the current active map with a known pose seed:
-
-```python
-session = robot.system.session()
-if session.active_map:
-    seeded = robot.navigation.relocalize(
-        session.active_map, initial_pose=Pose2D(x=known_x, y=known_y, yaw=known_yaw)
-    )
-```
-
-A navigation or instruction receipt acknowledges admission, not arrival
-or physical motion. Keep Agent run identities when reading or cancelling a run:
-
-```python
-receipt = robot.tasks.send_instruction("现在在干什么", control_only=True)
-if receipt.run_id:
-    run = robot.tasks.get_agent_run(receipt.run_id)
-    # To cancel this exact run, use robot.tasks.cancel_agent_run(receipt.run_id).
-```
-
-`robot.navigation.cancel()` requests cancellation of navigation;
-`robot.system.emergency_stop()` invokes the software emergency stop. They have
-different semantics. Public SDK clients never send raw sport commands to the
-robot driver.
-Product switching and process lifecycle remain under `ProductControl`.
-
-Native recording belongs to the observation workflow:
-
-```python
-recording = robot.observations.start_recording(prefix="mapping_capture", duration=600)
-recording_status = robot.observations.recording_status()
-# To stop the active recording, use robot.observations.stop_recording().
-```
-
-```python
-from lingtu.sdk import AsyncLingTuClient
-
-async with AsyncLingTuClient("robot-host") as robot:
-    health = await robot.system.health()
-    maps = await robot.map.list()
-```
-
-Close the root client when finished, or use it as a context manager. Domain
-classes can also be constructed with an existing root client, for example
-`NavigationClient(robot)`. Existing flat methods such as `robot.go()`,
-`robot.save_map()` and `robot.start_follow()` remain supported delegates. The
-historical `robot.localization` entry also delegates its relocalization and map
-tracking methods to `navigation`; use the five domains above for new integrations.
-Audio has not been added to the public SDK.
-`robot.events()` provides SSE subscriptions in both clients. Use
-`contextlib.closing` or `aclosing` to release a subscription on early exit.
-`watch_cloud()`, `watch_scan()` and `watch_camera()` provide binary WebSocket
-subscriptions using explicit sync/async contexts. Camera reads accept an
-independent `viewer_token`. `teleop()` exposes an operator session whose
-`move()` obtains a fresh input window, and whose `hold()` releases the deadman.
-The returned ingress receipt preserves its queue stage and confirmation fields.
-`observations.search_memory_embedding()` takes a vector from the observation
-store's encoder. Text search reports the missing matching encoder explicitly.
-The complete external contract is documented in [API](../../docs/api.md).
+- Shared domain semantics, auth, SSE, WebSocket, and teleop guide: [`sdk/README.md`](../../sdk/README.md)
+- Standalone Python wheel packaging and usage: [`sdk/python/README.md`](../../sdk/python/README.md)
+- Complete generated HTTP and client method reference: [`docs/api.md`](../../docs/api.md)
 
 ## Layout
 

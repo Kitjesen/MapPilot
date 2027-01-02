@@ -35,23 +35,25 @@ python tools/validate/validate_topics.py
 python tools/validate/validate_docs.py
 python -m pytest tests/docs/ tests/contracts/ tests/runtime/test_runtime_graph_contract.py -q
 
-# Rust workspace unit & contract tests (38 default-members)
-CARGO_TARGET_DIR=build/cargo-target cargo test --offline
+# Rust workspace unit & contract tests (38 default-members; target-dir set in .cargo/config.toml)
+cargo test
 
-# Web lint, static dataflow contract, typecheck, and build
-cd web && npm run lint && npm run smoke:dataflow-ui && npx tsc -b --pretty false && npm run build
+# Web unit tests, lint, typecheck, and build
+npm --prefix web test && npm --prefix web run lint && npm --prefix web run build
 ```
 
 ## Field No-Motion & Gateway Diagnostics
 
-Field acceptance never requires inspecting `ros2 topic`; use `lingtu status`,
+Field acceptance never requires inspecting `ros2 topic`; use `scripts/lingtu status`,
 Gateway diagnostic routes, and read-only `diagnostics.field` modules:
 
 ```bash
 export LINGTU_GATEWAY_URL=http://ROBOT_IP_OR_HOSTNAME:5050
 curl "$LINGTU_GATEWAY_URL/api/v1/runtime/dataflow/topic?topic=odometry"
 
-PYTHONPATH=src python -m diagnostics.field.dds_readiness --json
+PYTHONPATH=src python -m diagnostics.field.dds_readiness \
+  --topics rt/driver/odometry rt/slam/odometry \
+  --json artifacts/real_runtime/dds_readiness.json
 PYTHONPATH=src python -m diagnostics.field.runtime_evidence \
   --duration-sec 20 \
   --json-out artifacts/real_runtime/report.json
@@ -64,8 +66,8 @@ evidence.
 ## Simulation & Script Checks
 
 ```bash
-python -m sim.diagnostics --required-only --strict
-python -m pytest tests/sim/test_sim_diagnostics.py -q
+uv run --locked python -m sim.diagnostics --host-preflight --json-out -
+uv run --locked python -m pytest tests/sim/test_sim_diagnostics.py -q
 ```
 
 - `tests/scripts/test_*.py`: pytest-collected script utility tests.

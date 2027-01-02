@@ -9,27 +9,44 @@ and render-sensor runtime that never writes transforms back as physics truth.
 Detailed architecture, authority matrix, and dated delivery-gate records live
 in [`ARCHITECTURE.md`](ARCHITECTURE.md). Claim boundaries live in
 [`docs/simulation.md`](../docs/simulation.md) and [`docs/testing.md`](../docs/testing.md).
-Thunder V4's default gait policy is CTS MoE v39; see
+Thunder V4's default gait controller package is `thunderv4_cts_moe@1.0.0`
+(`policy_locomotion_v0_0_14v_m1001.onnx`); see
 [`packages/controllers/doso/thunder_v4/README.md`](packages/controllers/doso/thunder_v4/README.md).
 
 ## Quick Start
 
-```bash
-# Dry-run ProductControl simulation plan (no simulator needed)
-python -m lingtu.control up --profile standard --robot doso/thunder_v4 --env sim --dry-run --json
+Prerequisites: Git LFS (`git lfs pull` for MuJoCo meshes and ONNX models),
+**Python 3.11+** (`mujoco` and `onnxruntime` extras require `>=3.11`), and the
+4 native simulation/navigation binaries staged under `build/`:
 
-# Interactive MuJoCo assisted teleop (hold Shift + W/A/S/D/Q/E, Space hold, Esc exit)
-python -m lingtu.control up --profile standard --env sim --robot doso/thunder_v4 --viewer
-python -m lingtu.control mode teleop_avoid
+```bash
+# 1. Pull LFS assets and install Python 3.11 simulation environment
+git lfs pull
+uv sync --locked --python 3.11 --extra dev --extra sim-mujoco
+
+# 2. Stage native Zenoh/MuJoCo + SLAM + mapd + navd binaries (Linux; use *_windows.ps1 on Windows)
+bash scripts/build/build_mujoco_native_dds.sh
+bash scripts/build/build_slam_core.sh
+bash scripts/build/build_mapd.sh
+bash scripts/build/build_nav_endpoint.sh
+
+# 3. Preview ProductControl simulation plan (requires staged native binaries above)
+uv run --locked python -m lingtu.control up \
+  --profile standard --robot doso/thunder_v4 --env sim --backend mujoco --dry-run --json
+
+# 4. Interactive MuJoCo assisted teleop (hold Shift + W/A/S/D/Q/E, Space hold, Esc exit)
+uv run --locked python -m lingtu.control up \
+  --profile standard --env sim --backend mujoco --robot doso/thunder_v4 --viewer
+uv run --locked python -m lingtu.control mode teleop_avoid
 
 # SCAN local-planner MuJoCo component acceptance (truth localization)
-PYTHONPATH=src:. python sim/scripts/mujoco/native_navigation_acceptance.py \
+PYTHONPATH=src:. uv run --locked python sim/scripts/mujoco/native_navigation_acceptance.py \
   --manifest config/acceptance/mujoco/local_scan.json \
   --mode motion \
   --out-dir artifacts/mujoco_local_scan
 
 # Fast simulation contract tests
-python -m pytest tests/sim/test_mujoco_saved_map_quality_gate.py \
+uv run --locked python -m pytest tests/sim/test_mujoco_saved_map_quality_gate.py \
   tests/sim/test_continuous_mapping_quality_gate.py \
   tests/sim/test_mujoco_native_navigation_acceptance.py -q
 ```

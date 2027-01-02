@@ -94,10 +94,14 @@ terms locally.
   and `lingtu mode <mode>` / `lingtu status` / `lingtu down`.
 - `tracking` and `inspection` are tasks/skills inside `nav` mode (enabled by
   the `camera` / `semantic` Profile), not separate top-level modes.
-- Every online mode switch preserves motion-safety gates: block while
-  `SaveMap` or `lingtu_recorder` is active, confirm `navd` zero-speed stop
-  before reconfiguring `mapd`/`slamd`/`navd`/`lingtu_explore_dds`, and fall
-  back safely to stationary `teleop_avoid` on failure.
+- Online mode transitions enforce motion-safety gates: block while `SaveMap`
+  or `lingtu_recorder` is active (Gateway injects `SaveMap` fail-closed checks
+  in `real`; the `lingtu_recorder` check requires the installed recorder binary
+  on `PATH` or `/opt/lingtu/current/bin`, and standalone `RuntimeModeController`
+  requires configured status probes), confirm `navd` zero-speed stop before
+  reconfiguring `mapd`/`slamd`/`navd`/`lingtu_explore_dds` (in-place `map`
+  `teleop_avoid` toggle reconfigures `navd` directly without restarting
+  `mapd`/`slamd`), and fall back safely to stationary `teleop_avoid` on failure.
 - `lingtu.assembly` resolves startup configuration without side effects.
 - Field lifecycle commands call `python -m lingtu.control` (`up`, `mode`,
   `status`, `down`) directly or via `scripts/lingtu`. Do not put mode policy

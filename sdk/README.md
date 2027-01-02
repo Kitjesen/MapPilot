@@ -1,9 +1,10 @@
 # LingTu SDK
 
 The external clients connect to the selected LingTu Gateway. HTTP and SSE use
-port 5050 by default. Public gRPC uses port 5052 and has its own credentials.
-Each command continues through its existing task, map, Product or native
-motion owner.
+port `5050` by default. Public external gRPC uses port `5052` (when enabled
+with its own credentials; the optional Python AI sidecar `lt-agent.service`
+uses local gRPC port `5053`). Each command continues through its existing task,
+map, mode, or native motion owner.
 
 | Distribution | Entry | Installation and examples |
 | --- | --- | --- |
@@ -118,21 +119,22 @@ only after the complete transfer succeeds.
 Source editing offers preview, crop and save-as. These calls use the map
 service's actual data and version rules.
 
-## Product, recording and inspection workflows
+## Online modes, recording, and inspection workflows
 
-`system.product_status()`, `switch_product()`, `stop_product()` and `product_operation()` use
-the existing ProductControl transport. Supply the expected Product session
-when switching and retain the returned operation identity. Its `state` and
-`result` describe the lifecycle transaction. The remote transport currently
-provides status, switch, stop and operation lookup. Stopping requires the exact
-expected Product session and runs the existing ProductControl stop transaction.
-Switch and stop operations share their durable request ledger and execution queue.
+Online mode control runs over `/api/v1/mode*` on the resident Gateway (`port 5050`)
+without restarting services:
 
-Stopping the Product can also stop its Gateway. Supply a stable `request_id`
-before submission. A disconnected response leaves the stop result unconfirmed.
-The independent control service retains the operation. Query it through the
-Gateway when that endpoint becomes available again, or through its local
-ProductControl transport.
+- `system.mode_status()` (`GET /api/v1/mode`): query active mode (`teleop`,
+  `teleop_avoid`, `map`, `nav`, `explore`), profile, and active map.
+- `system.switch_mode(mode, *, map_name=None, initial_pose=None, ...)`
+  (`POST /api/v1/mode/switch`): switch runtime modes online while preserving
+  native motion-stop confirmation and `SaveMap`/recorder safety gates.
+- `system.stop_mode()` (`POST /api/v1/mode/stop`): stop active task and return
+  to stationary `teleop_avoid`.
+
+(The older `/api/v1/product-control*` routes have been removed from both Python
+and Rust Gateways; Python `SystemClient` exposes only `/api/v1/mode*`, and any
+retained Rust/C++ `product_*` methods are legacy-deprecated.)
 
 `navigation.goal_status(request_id)` reconciles a goal whose submission reply
 was lost. `system.resume_motion()` releases the native motion hold. Its original

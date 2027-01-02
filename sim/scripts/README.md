@@ -38,11 +38,11 @@ the native MuJoCo entrypoints below, not in a second Python navigation stack.
 - `mujoco/rgbd_goal_acceptance.py` — select a rendered image region, recover its
   position with production RGB-D projection, and test the resulting visual goal
   through native navigation. See the scope and commands in
-  [`docs/simulation.md`](../../docs/simulation.md#rendered-rgb-d-goal-diagnostic).
+  [`docs/simulation.md`](../../docs/simulation.md#headless-mujoco-acceptance-runners).
 - `mujoco/rgbd_follow_acceptance.py` — moving pedestrian scene, live rendered
   RGB-D, configured image detection, production visual following and native
   physical navigation over a 26.5 m factory aisle. See
-  [`docs/simulation.md`](../../docs/simulation.md#continuous-rgb-d-follow-diagnostic)
+  [`docs/simulation.md`](../../docs/simulation.md#headless-mujoco-acceptance-runners)
   for the detector/localization limitations and measured acceptance gates.
 
 Offline navigation comparison lives at

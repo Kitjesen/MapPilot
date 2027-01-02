@@ -47,6 +47,7 @@ operator UI independently; see [Deployment](../deploy/README.md).
 | RealSense native stream | `bash scripts/build/build_realsense_native.sh` |
 | Camera DDS endpoint | `bash scripts/build/build_camera_dds.sh` |
 | Camera SHM → H.264 / native WebRTC | `bash scripts/build/build_camera_video.sh` (`video` Product role) |
+| Surface semantics daemon (`surfaced`) | `bash scripts/build/build_surfaced.sh` |
 | GNSS DDS endpoint | `bash scripts/build/build_gnss_dds.sh` |
 | Gateway point-cloud codec | `cargo build --manifest-path src/kernels/gateway/pointcloud_codec/Cargo.toml --release` |
 
@@ -76,12 +77,13 @@ dependencies.
 tests, and stages the executables.
 
 `build_mujoco_native_dds_windows.ps1` (Windows) and `build_mujoco_native_dds.sh`
-(Linux) build all 8 pure-Rust MuJoCo simulation adapter binaries from
+(Linux) build and stage the 7 MuJoCo simulation adapter binaries from
 `src/kernels/sim/sim_adapters/` (`lingtu_sim_adapters`, `lingtu_zenoh_bus`)
 via Cargo with no CMake or C++ compiler required, staging them into
 `build/windows-native-dds-adapter/Release/` and `build/mujoco_native_dds/`
-respectively. Preparing or building SLAM alone does not stage every native role
-required by a Product.
+respectively (the 8th crate binary, `lingtu_motion_mock_dds`, is staged by
+`build_nav_endpoint.{sh,ps1}`). Preparing or building SLAM alone does not stage
+every native role required by a Product.
 
 The files under `cmake/` and `provenance/` are inputs to native builds and
 release packaging. They are not Product runtime state.

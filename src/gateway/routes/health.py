@@ -72,7 +72,7 @@ def _probe_brainstem() -> dict[str, Any]:
         max_age_s = 1.5
     raw_bt = payload.get("boottime_ns")
     if isinstance(raw_bt, int) and not isinstance(raw_bt, bool) and raw_bt > 0:
-        from lingtu.mode_controller import monotonic_boottime_ns
+        from runtime.clock import monotonic_boottime_ns
 
         age_s = (monotonic_boottime_ns() - raw_bt) / 1e9
     else:

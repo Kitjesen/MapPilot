@@ -23,7 +23,7 @@ motion arbitration run natively inside `navd` over typed Zenoh/XCDR1 topics.
                    Mppi3dController   (sampled 3D rollout over ScanGrid + ESDF + MotionLayer)
                    TeleopAvoidPlanner (assisted obstacle/cliff avoidance in teleop_avoid)
                    NavFsm             (blockage tracking, backoff, background replan, budget)
-                   RotateRecovery     (2-phase turn-first + collision-checked escape)
+                   RotateRecovery     (atomic EscapeTranslate / Rotate with 0.50 m forward-open check)
                    LtNavSmoother + evaluate_final_safety_with_grid_pitched
                               │
                               ▼
@@ -49,9 +49,11 @@ nav_sensors ──┬───────────────────�
               ├──► traversability_rt (bin)    │
               └──► explore_rt (../explore/)   │
 nav_mission ──────────────────────────────────┤
-toponav ─────────────────────────────────────┤
+toponav ─────┬────────────────────────────────┤
+             └──► traversability_rt (bin)     │
 inspection_core ──────────────────────────────┤
-nav_client (CLI + C ABI) ─────────────────────┴──► operator_keyboard (bin)
+nav_client (CLI + C ABI) ──┬──────────────────┴──► operator_keyboard (bin)
+                           └──► explore_rt (../explore/)
 ```
 
 ## Crate Ownership
@@ -70,12 +72,12 @@ nav_client (CLI + C ABI) ──────────────────�
 | `lingtu_explore_rt` | [`../explore/explore_rt/`](../explore/explore_rt/Cargo.toml) | Standalone `lingtu_explore_dds` binary + Zenoh exploration control state machine | `navd` motion arbitration |
 | `lingtu_operator_keyboard` | [`operator_keyboard/`](operator_keyboard/Cargo.toml) | Standalone native Rust WASD keyboard teleop binary over direct Zenoh bus | Autonomy planning or safety gates |
 | `lingtu_nav_client` | [`nav_client/`](nav_client/Cargo.toml) | Pure-Rust Zenoh client, `lingtu_nav_control` CLI binary, and C ABI bridge for Host/Python adapters | Navigation state or arbitration |
-| `lingtu_inspection_core_rs` | [`inspection_core/`](inspection_core/Cargo.toml) | Inspection route state machine and persistence | Motion planning or safety |
+| `lingtu_inspection_core_rs` | [`inspection_core/`](inspection_core/Cargo.toml) | Inspection route state machine, persistence, and C ABI (`cdylib` `liblingtu_inspection`) | Motion planning or safety |
 
 ## Tick-by-Tick Execution Flow (`navd`)
 
 1. **Sensor Ingest (`nav_sensors` + `navd/scene/`)**: Ingest map-frame LiDAR clouds + optional depth supplement + glass barrier segments into `LocalObstacleMap`, update `MotionLayer` dynamic clusters, run `LocalSurfaceClassifier` directly over `u128` Z-columns (lazy inflation buffers stay 0 bytes on all classified 3D surface and empty scenes), and expose zero-copy `ScanGridView` + borrowed sub-voxel `hit_bounds`.
-2. **Authority & Gates (`navd/gates.rs`)**: Enforce E-STOP latch, physical RC preemption over Web/Autonomy, and input freshness (`odom`, `TF`, `cloud`, `localization`, `driver`). Fail closed to zero velocity on any stale or faulted gate.
+2. **Authority & Gates (`bin/navd/lifecycle.rs`, `navd/gates.rs`, `navd.rs`)**: Enforce E-STOP latch, physical RC preemption over Web/Autonomy (`navd.rs`), input freshness (`odom`, `TF`, `cloud`, `localization` via `LocalizationGate`), and `AUTONOMY` driver fault gating (`check_driver_motion_ready`: blocks on `driver_hw_estop`/`driver_critical_fault` once `/driver/control_state` has been observed; `navd/gates.rs` owns `StopEvidence`, `RequestIdCache`, and `LocalizationGate`, where `driver_control_max_age_s = 1.0 s` governs stop confirmation and status `driver_fresh`). Fail closed to zero velocity on any active E-STOP, geofence breach, or stale/faulted autonomy input gate.
 3. **Global Plan (`GlobalPlanWorker` -> `toponav`)**: Run asynchronously off the control tick; output a map-frame 3D polyline cached on disk under `.nav/` and re-planned on bounded `NavFsm` blockage triggers with temporary overlays.
 4. **Local Execution (`bin/navd/autonomy_step.rs`)**:
    - Normal following: update lazy Z-band `LocalEsdf3d` -> step `Mppi3dController` over `ScanGridView + LocalEsdf3d + MotionLayer`.
@@ -92,8 +94,8 @@ Tests in `src/kernels/nav/` target **invariant and motion-safety coverage** rath
 - **3D Geometry (`nav_geom`)**: no-go braking, stair vs obstacle box discrimination, stair-side dropoff rejection, pinhole vs cliff, overhang `hit_bounds`.
 - **3D Local (`nav_local`)**: floor/overhang/ray-clear invariants, rolling ring parity, sub-voxel `hit_bounds`, multi-level decks, 3D ESDF accuracy + overhang clearance, moving vs static separation.
 - **Control & Safety (`nav_ctrl`)**: MPPI determinism, static/dynamic obstacle evasion, overhang vs high lintel, multi-floor & stair tracking, actuator-lag braking safety, smoother zero-cross, final safety gates, FSM backoff & recovery, teleop cliff stop.
-- **Runtime (`nav_rt`, `traversability_rt`, `explore_rt`)**: E-STOP & RC preemption, driver readiness & disconnect timeout, stale-cloud hard stop, localization gate, and core `navd_e2e` / `traversability_e2e` full-stack smoke.
+- **Runtime (`nav_rt`, `traversability_rt`, `explore_rt`)**: E-STOP & RC preemption, driver fault/damping handling, stale-cloud hard stop, localization gate, `nav_invariants_fuzz` property checks, and `traversability_e2e` full-stack smoke.
 
 ```bash
-cargo test -p lingtu_toponav -p lingtu_nav_sensors -p lingtu_nav_geom -p lingtu_nav_local -p lingtu_nav_ctrl -p lingtu_nav_mission -p lingtu_nav_client -p lingtu_nav_rt -p lingtu_traversability_rt -p lingtu_explore_rt -p lingtu_operator_keyboard --lib --bins
+cargo test -p lingtu_toponav -p lingtu_nav_sensors -p lingtu_nav_geom -p lingtu_nav_local -p lingtu_nav_ctrl -p lingtu_nav_core -p lingtu_nav_mission -p lingtu_inspection_core_rs -p lingtu_nav_client -p lingtu_nav_rt -p lingtu_traversability_rt -p lingtu_explore_rt -p lingtu_operator_keyboard
 ```

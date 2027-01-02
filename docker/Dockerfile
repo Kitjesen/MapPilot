@@ -55,9 +55,14 @@ COPY . .
 RUN python3 -c "import sys; assert sys.version_info[:2] == (3, 10), sys.version" \
     && uv sync --locked --python /usr/bin/python3 --no-editable --extra dev --no-cache
 
+ARG LINGTU_DRIVER_BACKEND=doso
+ARG LINGTU_CAMERA_DRIVER=orbbec_native
+
 ENV CMAKE_BUILD_TYPE=Release \
     CARGO_TARGET_DIR=/tmp/lingtu-cargo-target \
     LINGTU_BUILD_JOBS=4 \
+    LINGTU_DRIVER_BACKEND=${LINGTU_DRIVER_BACKEND} \
+    LINGTU_CAMERA_DRIVER=${LINGTU_CAMERA_DRIVER} \
     LINGTU_NAV_CPP_BUILD_TESTS=ON \
     LINGTU_NAV_ENDPOINT_RUN_TESTS=ON \
     LINGTU_SLAM_BUILD_DDS_RUNTIME=ON \

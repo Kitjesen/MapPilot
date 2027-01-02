@@ -86,4 +86,4 @@ flowchart LR
 | 录制器无损深度流（阶段 1） | **已落地** | `lingtu_camera_recorder --stream depth` + `lingtu_recorder` 支持 `16UC1 → gray16le / ffv1 .mkv` + `camera_depth.mcap`，拒绝有损编码 |
 | `SaveMap` 自动盲审 `map_audit.json` + `/api/v1/maps` 透出（阶段 2） | **已落地** | 纯 Rust `0.2–0.6 s`，独立残影安全切除 + 越线整图回滚 |
 | `pcd-map-surgeon v1.1.0` 交接与深度融合（阶段 3） | **已落地并上线 GitHub** | `handoff <map_dir>`（冻结 `map.raw.pcd` + 按图 `--custom-script` + 盲审 `PASS/REJECT` 原子回写）+ `fuse-depth`（近场盲洞补全拒跨悬崖 + `glass_hints.json` 检测） |
-| 规划与楼梯控制（阶段 4） | **已落地并瘦身收口** | `toponav` 剥离纯 `.pcd` 启发式修图 `-1,365` 行，带轨迹保持双车型 `80/80 (100%)` + `118/118`（冷建图 `6.4–6.9 s`）；`mppi_3d` 微退 + 5 cm ESDF + 盲区后退支撑修复后 Wave-8 闭环 **`19/19 (100%)`** 零碰撞；`navd ↔ lingtu_driver` 楼梯步态切换 + `45°` 俯仰保护与坡度阈值已打通 |
+| 规划与楼梯控制（阶段 4） | **已落地** | `toponav` 支持离线 `.nav/` 预编译与在线多层 3D 搜路；`mppi_3d` 覆盖 5 cm ESDF、微退脱困与盲区支撑保护；`navd ↔ lingtu_driver` 接通 `flat ↔ stairs` 步态切换与 `45°` 俯仰保护（实测与回归数据见 [测试与证据](testing.md) / [路线图](roadmap.md)） |

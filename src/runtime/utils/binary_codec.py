@@ -391,6 +391,7 @@ def _native_library_candidates() -> list[Path]:
     roots = (
         repo / "lib",
         repo / "build" / "kernels",
+        repo / "build" / "cargo-target" / "release",
         kernel / "target" / "release",
         kernel / "target" / "debug",
         repo / "target" / "release",

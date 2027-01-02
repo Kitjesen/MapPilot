@@ -516,13 +516,10 @@ remains open. Commands and migration order live in
 [Deployment](../scripts/deploy/README.md), not in another lifecycle layer.
 
 - [ ] Prepare one reproducible Linux native dependency environment for each
-  claimed platform. The GTSAM 4.3.0 source preparation, SDK packaging and CI
-  entrypoints are implemented. WSL Ubuntu 24.04 x86_64 passed the native
-  SLAM/optimizer regressions and installed CLI/library-loading checks on
-  2026-10-15; see the [dependency guide](../scripts/build/README.md#gtsam-cpu-dependency-package)
-  and [localization status](../src/localization/README.md). Actual ARM
-  SDK/image builds, Windows SDK builds and the selected robot SDK remain open.
-  A locked Python dependency plan does not close them.
+  claimed platform. Native SLAM, maps, navigation, and Zenoh transport now build
+  purely via Cargo with zero GTSAM/PCL/CycloneDDS runtime dependencies (see
+  [Build](../scripts/build/README.md)); actual ARM64 target image builds,
+  Windows native parity, and selected hardware SDK packaging remain open.
 - [ ] Build a complete real release, extract it outside the source checkout,
   and verify Python imports, native library loading, CLI startup and API-only
   Gateway readiness without attaching devices or issuing motion. Use the
@@ -624,9 +621,11 @@ Consolidate repeated map queries and adapters before adding caches or stores.
 
 ## Semantic navigation integration
 
-Semantic planning is selected by `inspection`, not standard `nav`; `tracking`
-excludes `SemanticPlannerModule`. Existing local task/recovery/grounding tests
-do not establish physical target search or verification.
+Semantic planning runs inside `nav` mode when the `semantic` startup profile is
+active, not under the minimal `standard` profile; the `tracking` skill
+(`camera` profile) excludes `SemanticPlannerModule`. Existing local
+task/recovery/grounding tests do not establish physical target search or
+verification.
 
 | Remaining work | Owning reference |
 | --- | --- |
@@ -651,11 +650,12 @@ provides the route, recovery and observation-viewpoint scenarios.
 Remaining delivery work:
 
 - [ ] Run repeated native MuJoCo inspection through the complete supported
-  ProductControl/HTTP/recording path, with a fixed three-point route, separate
+  ProductControl/HTTP/recording path (under `nav` mode with the `camera`/`semantic`
+  profile), with a fixed three-point route, separate
   per-round evidence, native recovery, observation viewpoints, pause/resume,
   restart continuation and terminal stop. The Windows
   DDS recorder now has local start/stop/MCAP evidence; that component result
-  still needs the complete inspection Product run. Do not bypass recording and
+  still needs the complete inspection run. Do not bypass recording and
   call that complete Product acceptance.
 - [ ] Qualify indicator and door findings against labelled photographs of the
   actual equipment, including unreadable/occluded views. Measure incorrect
@@ -674,13 +674,14 @@ The Spot comparison and task interface notes
 provide references, not proof of LingTu capability. Local Follow ownership/API
 tests cover stable task/session references, scoped cancellation, state queries,
 typed native feedback and visual-waiting versus navigation-failure reporting.
-The complete `tracking` Product simulation and field qualification remain open;
-motion confirmation stays with native navigation.
+The complete `tracking` skill (`nav` mode + `camera` profile) simulation and
+field qualification remain open; motion confirmation stays with native
+navigation.
 
 | Queued work | Acceptance evidence still needed |
 | --- | --- |
 | Recorded-image/model acceptance through existing perception/decision interfaces | Local CLIP-consumer and six-image HTTP regressions pass; real models must select the intended person, reject different people and return UNKNOWN when evidence is insufficient. Stub service evidence proves transport, not recognition. |
-| Complete the Follow task lifecycle and align Web/SDK/MCP call/results | Correlate language intent, native execution and scoped stop/cancel results through the supported `tracking` Product; qualify simulation and then physical target following. Measure targeted transport changes only after this lifecycle works. |
+| Complete the Follow task lifecycle and align Web/SDK/MCP call/results | Correlate language intent, native execution and scoped stop/cancel results through the `tracking` skill (`nav` mode + `camera` profile); qualify simulation and then physical target following. Measure targeted transport changes only after this lifecycle works. |
 | Visual-target motion inputs | Verify YOLO/DINO output, D435i calibration, time-aligned target coordinates and rejection of occluding depth surfaces before admitting motion. |
 
 Schedule these through the [current delivery cycle](#current-delivery-cycle).
@@ -728,10 +729,11 @@ only at its stated evidence gate and update the owning contract. Local or
 simulation success does not qualify physical motion or authorize publication.
 
 
-### 2026-10-30 全局规划边界调整
+### 2026-10-30 全局规划边界调整（历史记录）
+
+> 注：该条为 2026-10-30 阶段性记录；当前主干已切换至纯 Rust 多层三维表面图 `toponav`（`.nav/` 缓存），详见 [架构](architecture.md) 与 [地图流程](map-pipeline.md)。
 
 用户要求撤除全局组合机身/独立 yaw 搜索/转身扫掠准入。当前全局返回 XYZ 候选，
 保留已有三维障碍、地面与高度约束；局部实时碰撞仍归 SCAN，终点朝向归 Executor。
 此前 XYZ+yaw 接入和分部全局扫掠条目保留为历史实验，不再描述生产默认。
-MLS 三维表面连通图、补面与跨层验证仍是后续工作，未切换生产算法。
 证据：2026-10-30 简化与表面调查（`build/xyz-global-20261030/README.md`）。

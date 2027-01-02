@@ -442,6 +442,17 @@ def validate_architecture_layer_manifest(
         violations.append(
             "config/architecture_layers.yaml: import_boundaries.package_forbidden_roots must not be empty"
         )
+    for package, roots in sorted(package_rules.items()):
+        if not (SRC_DIR / package).is_dir():
+            violations.append(
+                f"config/architecture_layers.yaml: package_forbidden_roots key does not exist under src/: {package}"
+            )
+        for root in sorted(roots):
+            if not (SRC_DIR / root).is_dir():
+                violations.append(
+                    "config/architecture_layers.yaml: "
+                    f"package_forbidden_roots.{package} references missing src/ package: {root}"
+                )
     try:
         composition_exceptions = _architecture_path_set(manifest, "composition_exceptions")
     except ValueError as exc:
@@ -449,6 +460,12 @@ def validate_architecture_layer_manifest(
         composition_exceptions = set()
     if not composition_exceptions:
         violations.append("config/architecture_layers.yaml: import_boundaries.composition_exceptions must not be empty")
+    for raw_exc in sorted(composition_exceptions):
+        rel_exc = _normalize_manifest_path(raw_exc).rstrip("/")
+        if not (SRC_DIR / rel_exc).exists():
+            violations.append(
+                f"config/architecture_layers.yaml: composition_exceptions path does not exist under src/: {raw_exc}"
+            )
     for key in (
         "hardware_compat_forbidden_import_roots",
         "core_compat_forbidden_import_roots",

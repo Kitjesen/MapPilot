@@ -2,7 +2,9 @@
 
 Safe (`#![forbid(unsafe_code)]`) Rust PyO3 zero-copy `PyBuffer` compute kernel consolidating LingTu's hot perception, tracking, BPU post-processing, and frontier extraction loops behind one compiled extension module.
 
-## Exported Functions
+## Exported Surface
+
+`lingtu_vision_core` exports 74 PyO3 functions and 7 PyO3 classes across **20 Rust modules** (authoritative registry: [`src/lib.rs`](src/lib.rs)). Core entrypoints include:
 
 | Module | Functions | Python Consumer |
 | --- | --- | --- |
@@ -51,10 +53,13 @@ Run the build once after changing the Rust sources. By default it builds for the
 ### Linux (x86_64 / aarch64)
 
 ```bash
+bash scripts/build/build_python_kernels.sh
+# Or manually from the workspace root:
 PYO3_PYTHON="$(pwd)/.venv/bin/python" \
-  cargo build --manifest-path src/kernels/perception/vision_core/Cargo.toml --release
-cp src/kernels/perception/vision_core/target/release/liblingtu_vision_core.so \
-   src/kernels/perception/vision_core/target/release/lingtu_vision_core.so
+  cargo build -p lingtu_vision_core --release
+mkdir -p build/kernels
+cp "${CARGO_TARGET_DIR:-target}/release/liblingtu_vision_core.so" \
+   build/kernels/lingtu_vision_core.so
 ```
 
 On macOS, pass `RUSTFLAGS="-C link-arg=-undefined -C link-arg=dynamic_lookup"` when building the `cdylib` and copy `liblingtu_vision_core.dylib` to `lingtu_vision_core.so`.
@@ -72,7 +77,7 @@ cargo test --manifest-path src/kernels/perception/vision_core/Cargo.toml --relea
 `kernels.perception.vision_core.loader` discovers the compiled extension automatically from:
 
 1. `LINGTU_VISION_CORE_LIB` (explicit library path override)
-2. Workspace `lib/` and `build/kernels/`
+2. Workspace `lib/`, `build/kernels/`, and `build/cargo-target/release/`
 3. Crate `target/{release,debug}/` and workspace `target/release/`
 4. Installed `lingtu_vision_core` module on `sys.path`
 
