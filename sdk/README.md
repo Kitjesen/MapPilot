@@ -45,7 +45,7 @@ println!("{}", robot.system().health()?);
 | Domain | Responsibilities |
 | --- | --- |
 | `navigation` | XYZ goals, task status, cancel/pause/resume, speed limits, paths, exploration and relocalization |
-| `map` | Save operations, archived PCD and OctoMap downloads, reoptimization, 3D no-go regions, support surfaces and map editing |
+| `map` | Save operations, archived PCD and `.nav/` cache downloads, reoptimization, 3D no-go regions, support surfaces and map editing |
 | `tasks` | Instructions, Agent runs, owned Follow executions and inspections |
 | `observations` | Scenes, JPEG snapshots, camera status, temporal observations, vector queries and recordings |
 | `system` | Health, session identity, readiness, leases, emergency stop and explicitly requested body commands |
@@ -65,7 +65,7 @@ Build from the repository root using the installed setuptools build backend.
 
 ```sh
 python tools/sdk/package_python.py
-python -m pip install --force-reinstall build/sdk/dist/lingtu_sdk-2.3.0-py3-none-any.whl
+python -m pip install --force-reinstall build/sdk/dist/lingtu_sdk-*.whl
 lingtu-sdk --host robot-host health
 ```
 
@@ -207,7 +207,7 @@ with robot.watch_camera(viewer_token="viewer-token") as frames:
 Install the optional Python sessions with the extra.
 
 ```sh
-python -m pip install --force-reinstall "build/sdk/dist/lingtu_sdk-2.3.0-py3-none-any.whl[websocket]"
+python -m pip install --force-reinstall "build/sdk/dist/lingtu_sdk-*.whl[websocket]"
 ```
 
 The WebSocket routes accept their configured preview sizes, including messages

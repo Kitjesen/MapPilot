@@ -25,12 +25,12 @@
 不得把这些图写成“机器人已稳定通过对应横坡或窄脊”。本轮修复的是保留输入
 已有站立高度的搜索问题，不包含自动抬升身体或足端控制。
 
-完整调查见 [研究记录](../../research/terrain-exploration-20261117.md)。
-原生地图和复测入口位于项目 `build/terrain-exploration-20261117/`。
+完整调查见 [实验汇总](../README.md)。
+原生地图和复测入口位于本地归档 `build/terrain-exploration-20261117/`。
 
-图像重绘使用现有 Python 环境中的 Matplotlib 和 NumPy：
+图像重绘使用现有 Python 环境中的 Matplotlib 和 NumPy（归档脚本已迁入本目录 `reproduce/`）：
 
 ```powershell
-uv run python docs/media/terrain-exploration-20261117/export.py
-uv run python docs/media/terrain-exploration-20261117/export_boundaries.py
+uv run python paper/terrain-exploration-20261117/reproduce/export.py
+uv run python paper/terrain-exploration-20261117/reproduce/export_boundaries.py
 ```

@@ -4,9 +4,10 @@
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-RECORDING = ROOT / "src" / "native" / "recording"
-RECORDING_CLI_RS = ROOT / "src" / "kernels" / "recording" / "recording_cli"
-RECORDING_CORE_RS = ROOT / "src" / "kernels" / "recording" / "recording_core" / "src"
+LEGACY_RECORDING = ROOT / "src" / "native" / "recording"
+RECORDING = ROOT / "src" / "kernels" / "recording"
+RECORDING_CLI_RS = RECORDING / "recording_cli"
+RECORDING_CORE_RS = RECORDING / "recording_core" / "src"
 
 
 def _read(path: Path) -> str:
@@ -28,8 +29,8 @@ def test_dds_recorder_is_pure_rust_with_dedicated_writer_thread() -> None:
     assert 'name = "lingtu_dds_recorder"' in cargo
     assert "let writer_handle = thread::spawn(" in cli_lib
     assert "BoundedMessageQueue::new(" in cli_lib
-    assert not (RECORDING / "CMakeLists.txt").exists()
-    assert not (RECORDING / "src").exists()
+    assert not (LEGACY_RECORDING / "CMakeLists.txt").exists()
+    assert not (LEGACY_RECORDING / "src").exists()
 
 
 def test_player_defaults_to_an_isolated_domain_and_requires_live_opt_in() -> None:
@@ -118,7 +119,7 @@ def test_native_format_is_raw_cdr_with_embedded_omg_idl() -> None:
 def test_pure_rust_mcap_core_has_no_vendor_cpp_or_compression_deps() -> None:
     core_cargo = _read(RECORDING_CORE_RS.parent / "Cargo.toml").lower()
     mcap = _read(RECORDING_CORE_RS / "mcap.rs")
-    assert not (RECORDING / "vendor" / "mcap").exists()
+    assert not (LEGACY_RECORDING / "vendor" / "mcap").exists()
     assert "lz4" not in core_cargo
     assert "zstd" not in core_cargo
     assert 'self.out.write_str("")?' in mcap

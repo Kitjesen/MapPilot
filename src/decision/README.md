@@ -302,7 +302,7 @@ Current memory boundaries are in [memory README](../memory/README.md), and archi
 Decision may depend on `runtime`, `memory`, and local `decision.*` strategies.
 It must not import `drivers`, `nav`, `gateway`, or `localization`
 implementations. Cross-layer communication uses typed Module ports and Host
-wires. Native C++ navigation owns the final geometric and motion decision.
+wires. Native Rust navigation owns the final geometric and motion decision.
 
 Functional Chinese strings remain in tokenizer data, bilingual labels, command
 rules, prompts, and tests. New comments and docstrings should be English.

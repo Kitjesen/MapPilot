@@ -67,7 +67,7 @@ Video encoding and WebRTC (`lingtu_camera_rt`, `lingtu_whep`) build via Cargo wi
 
 WSL is not required. Use PowerShell 7, Visual Studio 2022 C++ Build Tools
 with the Windows SDK, CMake 3.27+, Rust/Cargo (`cargo` on `PATH`), and Git.
-Native SLAM (`slamd`, `slamctl`), map optimization (`lt_pgo`, `lt_loop_verify`),
+Native SLAM (`slamd`, `slamctl`), map optimization (`lingtu_map_opt_core` `rlib`),
 maps (`mapd`, `prune`), navigation (`navd`), and transport (`lingtu_zenoh_bus`)
 build directly via Cargo with zero GTSAM, PCL, Eigen, or CycloneDDS SDK
 dependencies.
@@ -76,7 +76,7 @@ dependencies.
 tests, and stages the executables.
 
 `build_mujoco_native_dds_windows.ps1` (Windows) and `build_mujoco_native_dds.sh`
-(Linux) build all 7 pure-Rust MuJoCo simulation adapter binaries from
+(Linux) build all 8 pure-Rust MuJoCo simulation adapter binaries from
 `src/kernels/sim/sim_adapters/` (`lingtu_sim_adapters`, `lingtu_zenoh_bus`)
 via Cargo with no CMake or C++ compiler required, staging them into
 `build/windows-native-dds-adapter/Release/` and `build/mujoco_native_dds/`
@@ -86,11 +86,9 @@ required by a Product.
 The files under `cmake/` and `provenance/` are inputs to native builds and
 release packaging. They are not Product runtime state.
 
-## Optional research builds
+## Optional vendor SDK fetches
 
-- Optional map-cleaning experiments and their build/fetch entrypoints live in
-  [`research/maps/`](../../research/maps/README.md). `build_prune.sh` builds only
-  the production cleaner and does not configure ERASOR2, Patchwork++ or UFOMap.
+`build_prune.sh` builds only the production pure-Rust cleaner (`src/kernels/maps/map_core/`).
 
 `fetch_orbbec_sdk.sh` fetches the field-tested standalone Orbbec SDK v2.8.7
 into ignored `build/deps/orbbec-sdk/`; the native camera does not use a ROS2

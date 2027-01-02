@@ -1,16 +1,21 @@
-# Vision inference tools
+# Vision inference tools (`tools/inference/`)
 
-This directory contains the optional development inference service and the
-fixed-person model exporter used by person-follow work. Camera acquisition,
-depth projection, Host modules, and motion decisions belong to their runtime
-components under `src/`.
+Optional development inference service, VLM helper, and ONNX model exporters for
+person-following development. Camera acquisition, depth projection, Host
+modules, and motion decisions belong to their runtime owners under `src/`.
 
 | Tool | Purpose |
 | --- | --- |
-| [`follow_service.py`](follow_service.py) | FastAPI service with `/health`, `/observe`, `/embed`, and `/chat` endpoints. |
-| [`export_follow.py`](export_follow.py) | Export a fixed-person YOLO-World detector to ONNX and write its sibling `.contract.json`. |
+| [`follow_service.py`](follow_service.py) | FastAPI service with `/health`, `/observe`, `/embed`, and `/chat` endpoints (`uvicorn tools.inference.follow_service:app`). |
+| [`qwen_chat.py`](qwen_chat.py) | Local Qwen-VL image-chat helper consumed by `follow_service.py`. |
+| [`export_follow.py`](export_follow.py) | Export a fixed-person YOLO detector to ONNX and write its sibling `.contract.json`. |
+| [`export_dino.py`](export_dino.py) | Export DINOv2 appearance encoder to ONNX for TensorRT / ONNX Runtime inference. |
 
-The service reads explicit model paths from the environment:
+> **Compatibility note:** [`scripts/fast_vision_server.py`](../../scripts/fast_vision_server.py)
+> remains under `scripts/` because CI workflows and `vision_core` launchers
+> invoke that path directly.
+
+## Environment variables (`follow_service.py`)
 
 | Variable | Model |
 | --- | --- |
@@ -18,19 +23,15 @@ The service reads explicit model paths from the environment:
 | `LINGTU_FOLLOW_CLIP_MODEL` | CLIP encoder |
 | `LINGTU_FOLLOW_DINO_MODEL` | DINO encoder |
 | `LINGTU_FOLLOW_QWEN_MODEL` | Vision-language model |
-| `LINGTU_FOLLOW_DEVICE` | Inference device; defaults to `cuda`. |
+| `LINGTU_FOLLOW_DEVICE` | Inference device (default: `cuda`) |
 
-Use the existing model/runtime environment. The application is
-`tools.inference.follow_service:app`; run it from the repository root with
-`src/` on `PYTHONPATH`. Use one Uvicorn worker because the models and tracker
-are process-local state. Model loading occurs during application startup.
-
-Export a detector into an explicit output directory:
+Run `tools.inference.follow_service:app` from the repository root with `src/` on
+`PYTHONPATH` and a single Uvicorn worker (models and tracker state are
+process-local).
 
 ```bash
 python -m tools.inference.export_follow --model PATH_TO_MODEL --output build/follow-model/person.onnx
 ```
 
-Model deployment and hardware evidence are recorded in the
-[testing guide](../../docs/testing.md). Local
-HTTP contract tests do not demonstrate model accuracy or robot following.
+Model deployment and hardware evidence live in [`docs/testing.md`](../../docs/testing.md).
+Local HTTP contract tests do not prove model accuracy or field following.

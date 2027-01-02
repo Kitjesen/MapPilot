@@ -64,7 +64,6 @@ include = [
     "runtime*",
     "drivers*",
     "diagnostics*",
-    "explore*",
     "gateway*",
     "kernels*",
     "lingtu*",
@@ -73,7 +72,6 @@ include = [
     "perception*",
     "decision*",
     "localization*",
-    "maps*",
     "message*",
     "transport*",
 ]
@@ -124,17 +122,16 @@ known-first-party = [
     "runtime",
     "drivers",
     "diagnostics",
-    "explore",
     "gateway",
     "kernels",
     "lingtu",
-    "maps",
     "memory",
     "message",
     "nav",
     "perception",
     "decision",
     "localization",
+    "transport",
 ]
 
 [tool.ruff.lint.per-file-ignores]

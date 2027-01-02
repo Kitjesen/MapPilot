@@ -26,7 +26,6 @@ services:
 
     environment:
       LINGTU_DDS_DOMAIN_ID: ${LINGTU_DDS_DOMAIN_ID:-0}
-      CYCLONEDDS_URI: ${CYCLONEDDS_URI:-file:///ws/config/cyclonedds.xml}
       CMAKE_BUILD_TYPE: ${CMAKE_BUILD_TYPE:-RelWithDebInfo}
 
     volumes:

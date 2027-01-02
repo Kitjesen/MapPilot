@@ -23,7 +23,7 @@ import cv2
 import numpy as np
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
-from tools.datasets.qwen_chat import QwenChat
+from tools.inference.qwen_chat import QwenChat
 
 from perception.backends import DetectorSpec
 from perception.encoding.clip_encoder import CLIPEncoder

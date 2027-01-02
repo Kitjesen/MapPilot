@@ -13,7 +13,7 @@
   "schema_version": 1,
   "skill": "harness2",
   "profile_type": "agent-readable-context-not-executable-policy",
-  "project_root": "D:\\inovxio\\brain\\lingtu",
+  "project_root": ".",
   "refresh": "Read the latest user request, task artifacts and applicable instructions before each experiment. This profile does not authorize live actions or replace the current task owner.",
   "budget": "Normally one baseline and one candidate, using the active task budget; preserve existing Ralph/OMX state."
 }

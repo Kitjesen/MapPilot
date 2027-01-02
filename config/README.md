@@ -9,8 +9,10 @@ secrets, site overrides, generated maps, logs, and evidence belong elsewhere.
 Read configuration in this order:
 
 1. `robots/<vendor>/<model>/` describes one physical robot and its sensors.
-2. `system/products/` declares what the selected Product needs and composes shared
-   interfaces and tuning from `system/settings/`.
+2. `system/profiles/` declares startup hardware/perception assembly (`standard`,
+   `camera`, `semantic`); `system/modes/` declares online runtime mode contracts
+   (`teleop`..`explore`); `system/products/` composes shared interfaces and
+   tuning from `system/settings/`.
 3. `system/envs/` binds those needs to exactly one `real` or `sim` Env.
 4. `ProductControl` resolves the inputs once and starts the selected runtime;
    it stores an immutable execution snapshot internally (currently a
@@ -22,16 +24,23 @@ Read configuration in this order:
 config/
 ├── acceptance/
 │   └── mujoco/               # Local MuJoCo acceptance manifests
+├── audio/                    # Audio cues
 ├── robots/
 │   └── <vendor>/<model>/     # Model, physical config, and sensor calibration
+├── semantics/
+│   ├── scoring.yaml          # Decision scoring weights
+│   └── taxonomy.json         # Stable semantic class identifiers
 ├── system/
-│   ├── products/             # Env-independent operating modes
-│   ├── settings/             # Component tuning; also generates native defaults
-│   └── envs/                 # real/sim implementation bindings
+│   ├── profiles/             # Startup hardware/perception profiles (standard, camera, semantic)
+│   ├── modes/                # Online runtime mode contracts (teleop..explore)
+│   ├── products/             # Env-independent operating mode specs
+│   ├── settings/             # Shared component tuning
+│   ├── envs/                 # real/sim implementation bindings
+│   └── models.yaml           # Host LLM/VLM endpoint declarations
+├── upstream/                 # Upstream reference/integration configs
+├── amap.json.example         # Example geographic map/search config
 ├── architecture_layers.yaml  # Machine-enforced source/import ownership
-└── semantics/
-    ├── scoring.yaml           # Decision scoring weights
-    └── taxonomy.json          # Stable semantic class identifiers
+└── video.env.example         # Video encoder/WebRTC runtime template
 ```
 
 ## Ownership
@@ -41,16 +50,21 @@ config/
 | `robots/<vendor>/<model>/model.yaml` | Model identity and paths to model-specific sensor inputs. | Product or Env selection. |
 | `robots/<vendor>/<model>/robot.yaml` | Physical geometry, calibrated transforms, device endpoints, and hardware safety limits. | Gateway ports, planner policy, or Product lifecycle. |
 | `robots/<vendor>/<model>/sensors/` | Sensor and estimator calibration for that installation. | Product support policy. |
+| `system/profiles/*.yaml` | Startup hardware and perception assembly (`standard`, `camera`, `semantic`). | Online mode transitions or hardware calibration. |
+| `system/modes/*.yaml` | Online runtime mode contracts (`teleop`, `teleop_avoid`, `map`, `nav`, `explore`). | Hardware assembly or deployment targets. |
 | `system/products/*.yaml` | Immutable Product capabilities, topics, and logical process roles. | Hardware implementation or launch side effects. |
 | `system/settings/*.yaml` | Component interfaces and tuning shared by Product assembly and generated native defaults. | Runtime state, physical calibration, or another Product lifecycle. |
 | `system/envs/*.yaml` | Concrete `real`/`sim` processes, transports, and backend bindings. | Product intent. |
-| `../src/message/topics/*.yaml` | Canonical logical topic, DDS type, QoS profile, and ownership by domain. | Generated Python/C++ tables or per-site tuning. |
+| `system/models.yaml` | Named LLM/VLM endpoints and secret env-var references. | API keys or credentials. |
+| `../src/message/topics/*.yaml` | Canonical logical topic, DDS type, QoS profile, and ownership by domain. | Generated Python/Rust/IDL tables or per-site tuning. |
 | `acceptance/mujoco/*.json` | Reproducible local qualification orchestration and thresholds. | Runtime configuration or physical-target claims. |
 | `semantics/` | Shared scoring weights and stable class taxonomy. | Detector model files or Product policy. |
 | Root files | Cross-cutting configuration with one direct consumer family. | Component-private configuration. |
 
-The [system configuration reference](system/README.md) lists all twelve
-component settings files. For example, common LiDAR acquisition rates and
+The [system configuration reference](system/README.md) indexes the component
+settings files under `system/settings/` (`camera`, `control`, `explore`,
+`follower`, `global`, `lidar`, `limits`, `local`, `maps`, `recovery`, `slam`,
+`teleop`, plus simulation profiles). For example, common LiDAR acquisition rates and
 Livox SDK options live in `system/settings/lidar.yaml`. The robot file supplies
 addresses, NIC and calibrated transforms. Common camera acquisition lives in
 `system/settings/camera.yaml`, while the installed camera's intrinsics and
@@ -100,8 +114,9 @@ calibration session:
 Verification:
 
 ```bash
+python tools/validate/validate_config.py config/robots/unitree/go2/robot.yaml
 python tools/calibration/verify.py
-python -m lingtu.control status --robot unitree/go2 --env real --json
+python -m lingtu.control up --profile standard --robot doso/thunder_v4 --env sim --dry-run --json
 ```
 
 ## Editing rules
@@ -110,7 +125,7 @@ python -m lingtu.control status --robot unitree/go2 --env real --json
   passwords, TLS keys, local map paths, and runtime evidence out of committed
   configuration.
 - Define every logical Topic once in `../src/message/topics/*.yaml`. Generate the
-  Python and C++ views with `python tools/generate_topic_contracts.py`.
+  Python, Rust, and IDL views with `python tools/generate_topic_contracts.py`.
 - Change a DDS domain or interface only as a deployment-wide decision; every
   participant must agree.
 - Use ignored environment files or systemd drop-ins for site-local overrides.

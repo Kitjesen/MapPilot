@@ -7,9 +7,10 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
-RECORDING = ROOT / "src" / "native" / "recording"
-RECORDING_CLI_RS = ROOT / "src" / "kernels" / "recording" / "recording_cli"
-RECORDING_CORE_RS = ROOT / "src" / "kernels" / "recording" / "recording_core" / "src"
+LEGACY_RECORDING = ROOT / "src" / "native" / "recording"
+RECORDING = ROOT / "src" / "kernels" / "recording"
+RECORDING_CLI_RS = RECORDING / "recording_cli"
+RECORDING_CORE_RS = RECORDING / "recording_core" / "src"
 
 
 def _read(path: Path) -> str:
@@ -20,8 +21,8 @@ def test_camera_tools_are_separate_ros_free_native_entrypoints() -> None:
     cargo = _read(RECORDING_CLI_RS / "Cargo.toml")
     assert 'name = "lingtu_camera_recorder"' in cargo
     assert 'name = "lingtu_camera_player"' in cargo
-    assert not (RECORDING / "CMakeLists.txt").exists()
-    assert not (RECORDING / "src").exists()
+    assert not (LEGACY_RECORDING / "CMakeLists.txt").exists()
+    assert not (LEGACY_RECORDING / "src").exists()
 
     camera_sources = "\n".join(
         _read(path).lower()

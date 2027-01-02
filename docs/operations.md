@@ -41,12 +41,13 @@ activation and localization handover still use their owning lifecycle steps.
 Use diagnostics when investigating a problem, not as a required startup step:
 
 ```bash
-PYTHONPATH=/opt/lingtu/current/src "$LINGTU_PYTHON" -m diagnostics.field.field_check --json
+PYTHONPATH=/opt/lingtu/current/src "$LINGTU_PYTHON" -m diagnostics.field.dds_readiness --json
 ```
 
-Use `diagnostics.field.dds_readiness` when sampling live bus traffic. Neither
-tool acquires control or publishes motion. Engineering acceptance remains in
-[Testing](testing.md#field-no-motion-order).
+Use `diagnostics.field.dds_readiness` when sampling live bus traffic and
+`diagnostics.field.runtime_evidence` to capture bounded Gateway/runtime
+evidence. Neither tool acquires control or publishes motion. Engineering
+acceptance remains in [Testing](testing.md#field-no-motion-order).
 
 Choose reports by the question being investigated:
 
@@ -54,7 +55,7 @@ Choose reports by the question being investigated:
 | --- | --- |
 | Which Product and processes are running? | `lingtu status` |
 | Why did a task stop or reject a target? | Navigation status and the native command result |
-| Are services, files and communication available? | Optional `diagnostics.field.field_check` and `diagnostics.field.dds_readiness` reports |
+| Are services, files and communication available? | Optional `diagnostics.field.dds_readiness` and `diagnostics.field.runtime_evidence` reports |
 | Does this release/platform meet acceptance criteria? | The explicit procedures in `docs/testing.md` |
 
 In the diagnostic driver section, `ok` and `blockers` describe service/status
@@ -136,7 +137,7 @@ session running until the archive is confirmed; do not power off during file
 writes. Saving does not activate a map.
 
 The save transaction processes source data, builds navigation artifacts
-(including OctoMap), validates them, and commits the saved version. Dynamic
+(including `.nav/` navigation graph cache), validates them, and commits the saved version. Dynamic
 object cleanup is configured inside that transaction; there is no separate Web
 **清理地图** action. Check the save result's cleanup summary: missing trajectory
 data, an unavailable tool, or a cleanup failure can leave this step skipped or
@@ -147,13 +148,13 @@ Use **保存记录** to find previous saves after refreshing the page, inspect t
 stage/reason, download the archived PCD, or explicitly process/retry/cancel a task.
 Processing failure preserves the archive. Successful tasks also retain it;
 archives are separate from loadable maps. File names, pre-cleaning
-backups and retry retention belong to [Maps](../src/maps/README.md).
+backups and retry retention belong to [Maps](../src/kernels/maps/README.md).
 
 Use **查看完整地图** or **已存地图** to inspect the result. Cropping or editing a
 saved map is a separate maintenance operation and can invalidate derived
 navigation artifacts; rebuild and check readiness before using it. It is not
 an extra required step after every save. Map processing details belong to
-[Maps](../src/maps/README.md).
+[Maps](../src/kernels/maps/README.md).
 
 The saved artifact is the input for subsequent localization and planning.
 Display height filtering and layer visibility do not change that artifact or
@@ -439,7 +440,7 @@ failure, recovery failure, E-stop, driver fault/loss and SLAM drift save their
 own window automatically. Saved windows appear in **历史回看** as
 `incident_<UTC>_<kind>` sessions; detected events are marked on the timeline and
 can be clicked to jump there. `LINGTU_BLACKBOX_ENABLED=0` disables it. Details:
-[native recording](../src/native/recording/README.md#always-on-blackbox).
+[native recording](../src/kernels/recording/README.md#always-on-blackbox).
 
 For historical inspection, open a saved session under **历史回看** and use its
 shared timeline. Select the data stream and numeric field, click the chart or drag
@@ -499,7 +500,7 @@ estimated torque), sensor inputs, localization/TF/GNSS, navigation paths and
 states, control requests/acknowledgments, and inspection events. A platform
 must actually publish the selected contracts. Motor current/temperature,
 battery and foot-contact telemetry are not captured merely because the SDK
-could expose them. See the [native catalog](../src/native/recording/README.md).
+could expose them. See the [native catalog](../src/kernels/recording/README.md).
 
 For terminal operation, record native DDS without a camera, then inspect or
 dry-run the result:
@@ -548,7 +549,7 @@ automatic replacement of live Product inputs is separate from this interface.
 DDS recordings use MCAP profile `lingtu.dds.v1`; the final
 `.mcap` is published only after clean closure, while an interrupted session
 keeps its temporary file for inspection. Implementation details live in
-[`src/native/recording/README.md`](../src/native/recording/README.md).
+[`src/kernels/recording/README.md`](../src/kernels/recording/README.md).
 
 ## Robot and credential boundaries
 

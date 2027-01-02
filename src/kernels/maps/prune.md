@@ -81,6 +81,6 @@ cargo test --release -p lingtu_map_core_rs --bin prune
 ```
 
 测试覆盖实际 DUFOMap 分类、标定原点与位姿、只读、首次备份、重复应用、空结果拒绝、
-截断输入和原字段分流（核心实现见 [`map_core`](../../kernels/maps/map_core/Cargo.toml)）。
+截断输入和原字段分流（核心实现见 [`map_core`](map_core/Cargo.toml)）。
 本机运行不等于 NX 性能或全场景清理质量验收；玻璃与长期静止行人的保持/移除质量
 仍要用对应场景检查。清理结果不能代替独立定位精度或导航自由空间验收。

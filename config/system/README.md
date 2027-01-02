@@ -153,7 +153,7 @@ remain defined once in `src/message/topics/`. Variant whole-field replacement
 still applies: a variant with its own navigation topic list replaces the base
 list; use the existing `topics_add` for an incremental variant.
 
-`global.yaml` lists all 23 platform-independent TopoNav3D algorithm settings and the
+`global.yaml` lists platform-independent TopoNav3D algorithm settings and the
 selected planner, plus `/nav/global_path` and the existing preview request/result
 topics. `nav` and both `explore` variants load it.
 The `nav` Product explicitly keeps its existing 0.15 m terminal tolerances;
@@ -161,7 +161,7 @@ other Products retain the shared 0.5 / 0.35 / 0.75 m values. Robot radius,
 support height/tolerance, slope limit and upper/lower body clearance are documented there
 but continue to come from RobotConfig or the selected simulation geometry.
 Writing one fixed Go2 value into the shared file would override Thunder too.
-The planner reads its saved OctoMap through the map path; live local collision
+The planner reads its saved `.nav/` navigation graph cache alongside `map.pcd`; live local collision
 topics and final velocity outputs are not owned by the global planner.
 
 Common tuning stays short within its owner:
@@ -216,30 +216,22 @@ not SCAN algorithm parameters.
 
 ## Runtime Control Model
 
-The control plane has Product and Env declarations, one resolved plan, one
-ProductControl owner, and one Host-local graph:
-
-| Object | Owns | Must not own |
-| --- | --- | --- |
-| Product | One immutable operating mode: required capabilities, topics, Host Modules, and logical process roles. | Env selection, runtime side effects, or domain algorithms. |
-| Env | The outer `real` or `sim` implementation of hardware, process roles, and transports. | Product policy or domain algorithms. |
-| RunPlan | Internal immutable execution snapshot of one Product in one Env; it is the Host/systemd execution input, not a public lifecycle object. | Re-resolving Product or Env policy at execution time. |
-| Endpoint | A genuine communication access contract nested under an Env implementation. | Selecting a Product, Env, or simulation backend. |
-| ProductControl | Resolves and publishes the private execution snapshot, stages the transient session, applies systemd processes, checks readiness, and owns Product operations. | Domain algorithms or Module wiring. |
+Canonical control-plane vocabulary (`env`, `Profile`, `Mode`, `Product`,
+`RunPlan`, `Endpoint`, `ProductControl`) is defined once in
+[`docs/architecture.md#fixed-vocabulary`](../../docs/architecture.md#fixed-vocabulary).
 
 The machine path is:
 
 ```text
-products/<product>.yaml + envs/<real-or-sim>.yaml
-  -> ProductControl resolves one private execution snapshot
-  -> internal snapshot (identity, launch, host, checks)
+profiles/<profile>.yaml + modes/<mode>.yaml (and products/<product>.yaml) + envs/<real-or-sim>.yaml
+  -> ProductControl resolves one private immutable RunPlan snapshot
   -> ProductControl publishes that artifact and session.env
-  -> ProductControl.switch() -> internal SystemdRunner.apply(plan)
-  -> the Env implementation's declared process owner
+  -> lingtu up -> SystemdRunner (real) or direct-child runner (sim)
+  -> lingtu mode <mode> -> RuntimeModeController online mode transition
 ```
 
-`scripts/lingtu` and Gateway both invoke this same ProductControl operation.
-Neither one recompiles the Product or owns process ordering.
+`scripts/lingtu` and Gateway both invoke this same control boundary. Neither
+one recompiles a Product or owns process ordering.
 
 Each Product uses `lingtu.runtime_graph.product.v3`. Its top-level `topics` and
 `capabilities` are the complete environment-independent runtime boundary;
@@ -273,7 +265,7 @@ installed, become active within its declared timeout, and pass its role-specific
 readiness check. The internal execution snapshot also carries all mode-owned
 and conflicting targets, so switching Products removes stale process ownership
 before startup. ProductControl resolves topics, capabilities, code defaults,
-Env parameters, Product parameters, and the current `--set` values into one
+Env parameters, Product parameters, and session `parameter_overrides` into one
 private execution snapshot (currently serialized as RunPlan v11). Runners
 execute that final result and do not resolve Product policy a second time.
 
@@ -372,8 +364,8 @@ endpoints own DDS communication.
 
 ## Boundaries
 
-- Real and real-equivalent simulation data planes must use native DDS / C++
-  runtime contracts.
+- Real and real-equivalent simulation data planes must use native Zenoh/XCDR1
+  Rust runtime contracts (`lingtu_zenoh_bus`).
 - The physical field command sink is `endpoint_only + driver`: native nav
   publishes the canonical command, and `lt-driver.service` is the sole hardware
   bridge to the RobotConfig-selected Go2 or Thunder adapter.
@@ -394,8 +386,8 @@ layouts have no runtime meaning and are not tracked by Git.
 
 - `src/message/topics/*.yaml` (outside this directory): one file per domain. Each entry owns the logical name, DDS
   wire name, exact `lingtu.dds.*` message type, QoS profile, and optional
-  producer/consumer bindings. `message/topics.py` and
-  `message/generated/topics.hpp` are generated views, never edited by hand.
+  producer/consumer bindings. `src/message/topics.py` and
+  `src/kernels/transport/zenoh_bus/src/generated/` are generated views, never edited by hand.
 - `products/*.yaml`: product modes such as `map`, `nav`, `explore`, and
   `teleop_avoid`.
 - `envs/real.yaml`: the shared physical implementation; the selected robot model owns its RobotConfig,
@@ -420,7 +412,7 @@ SCAN.
 ## SCAN runtime parameters
 
 SCAN tuning uses the existing Product `parameters` mapping and session
-`parameter_overrides` / `--set` interface. Values come from the component YAML.
+`parameter_overrides` interface. Values come from the component YAML.
 The remaining `standalone` entries describe explicit mode choices for a bare
 endpoint; they do not define another motion budget.
 Python parameter specifications declare names, types, bounds and environment
@@ -452,9 +444,9 @@ Product command limit.
 
 `local_collision.max_age_s` is Endpoint input policy.
 Robot geometry still comes from RobotConfig. Map resolution and upstream FSM
-cadences remain part of the SCAN port contract. C++ parameter-struct initializers
-reference the generated YAML constants; Product runs receive resolved settings
-from the saved RunPlan. Plans created before these fields were recorded must be
+cadences remain part of the SCAN port contract. Native defaults derive from
+the component YAML settings; Product runs receive resolved settings from the
+saved RunPlan. Plans created before these fields were recorded must be
 recompiled before use with this runtime.
 
 Editing YAML does not mutate a running Product. Start a new Product run to apply
@@ -462,16 +454,16 @@ its runtime settings. Rebuild native code to update standalone generated default
 or settings consumed directly by a native library. Explicit CLI/session/platform
 overrides retain their documented precedence over the common defaults.
 
-Regeneration uses the normal `ProductControl.switch` entry: it compiles and
-publishes a new RunPlan from the current Product, Env, and session parameters.
-For example, a saved-map-free MuJoCo SCAN run starts with:
+Regeneration uses `lingtu.control`: it compiles and publishes a new RunPlan
+from the current Profile/Product, Env, and session parameters. For example, a
+dry-run MuJoCo simulation plan check and online mode transition:
 
 ```bash
-python -m lingtu.control switch teleop_avoid --robot doso/thunder_v4 --env sim --backend mujoco --local-planner scan
+python -m lingtu.control up --profile standard --robot doso/thunder_v4 --env sim --dry-run --json
+python -m lingtu.control mode teleop_avoid
 ```
 
-Use `--set scan_planner.planning_horizon_m=4.0` for a session override. Do not
-edit the old RunPlan JSON; retain it as the snapshot of its original run.
+Do not edit an old RunPlan JSON; retain it as the snapshot of its original run.
 
 ## Real-Equivalent Rule
 
@@ -509,7 +501,7 @@ contract topics that cross the process boundary:
 channel. Only its resolved goal enters native typed `/nav/command/request`;
 `/nav/command/ack` confirms business acceptance or rejection.
 
-Inspection route lifecycle has its own typed interface: the persistent C++
+Inspection route lifecycle has its own typed interface: the persistent native
 client publishes task-addressed start/pause/resume/cancel requests on
 `/nav/inspection/task/request`, waits for the matching business ACK on
 `/nav/inspection/task/ack`, and the native endpoint publishes current
@@ -524,10 +516,10 @@ Inspection evidence has a separate worker bridge:
 `/nav/inspection/evidence/result` carries the analysis result. These topics are
 inspection evidence exchange, not motion or route-control topics.
 
-The canonical `mujoco` backend runs the C++ typed-DDS chain. The old Gazebo and
-manual ROS2 localPlanner/pathFollower navigation stack is retired and is not a
-Product backend. MuJoCo component scripts remain development tools, not Product
-backends.
+The canonical `mujoco` backend runs the pure-Rust typed-Zenoh/DDS chain. The old
+Gazebo and manual ROS2 localPlanner/pathFollower navigation stack is retired and
+is not a Product backend. MuJoCo component scripts remain development tools, not
+Product backends.
 
 ## Validation
 

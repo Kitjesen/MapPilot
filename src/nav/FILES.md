@@ -10,11 +10,13 @@ This is a short index of the current navigation implementation.
 | Native client boundary | `adapters/native/`, `../kernels/nav/nav_client/` |
 | Inspection | `inspection/service.py`, `../kernels/nav/inspection_core/` |
 | Global planning (MLS / TopoNav3D) | `../kernels/nav/toponav/` |
-| Geometry & local map / SCAN | `../kernels/nav/nav_geom/`, `../kernels/nav/nav_local/` |
+| Sensors, geometry & local map / SCAN | `../kernels/nav/nav_sensors/`, `../kernels/nav/nav_geom/`, `../kernels/nav/nav_local/` |
 | Local control (ESDF-MPPI / FSM / tracking / recovery) | `../kernels/nav/nav_ctrl/`, `../kernels/nav/nav_core/` |
-| Exploration core & daemon | `../kernels/explore/explore_core/`, `../kernels/nav/nav_rt/src/bin/lingtu_explore_dds.rs` |
+| Waypoint missions | `../kernels/nav/nav_mission/` |
+| Traversability daemon & keyboard teleop | `../kernels/nav/traversability_rt/`, `../kernels/nav/operator_keyboard/` |
+| Exploration core & daemon | `../kernels/explore/explore_core/`, `../kernels/explore/explore_rt/` |
 | Navigation daemon & Zenoh/DDS boundary | `../kernels/nav/nav_rt/src/bin/navd.rs`, `../kernels/nav/nav_rt/src/bin/navd/` |
-| Tests | `../../tests/nav/`, `../../tests/runtime/`, `../../tests/contracts/` (plus Cargo tests under `../kernels/nav/` and `../kernels/explore/explore_core/`) |
+| Tests | `../../tests/nav/`, `../../tests/runtime/`, `../../tests/contracts/` (plus Cargo tests under `../kernels/nav/` and `../kernels/explore/`) |
 
 ## Runtime split
 

@@ -14,10 +14,12 @@ algorithms.
 | Host ports and runtime state | `gateway_module.py` |
 | HTTP app construction and registration | `app_factory.py` |
 | navigation commands, tasks, and status | `navigation/` |
-| other HTTP, WebSocket, SSE routes | `routes/` |
+| map HTTP routes, locations, and mapd transport | `maps/` |
+| other HTTP, mode, WebSocket, and status routes | `routes/` |
+| public gRPC server and generated handlers | `rpc/` |
 | MCP tool server | `mcp_server.py` |
 | request and response schemas | `schemas.py` |
-| shared transport, control receipts, and cross-domain snapshots | `services/` |
+| shared transport, SSE, control receipts, and cross-domain snapshots | `services/` |
 | inspection HTTP surface | `routes/inspection.py` plus native inspection/evidence service adapters |
 | separate MCP server authentication | `auth.py` |
 
@@ -111,7 +113,7 @@ deletes locations using HTTP DELETE with an encoded location name.
 | What does the latest cached navigation status suggest? | `navigation/status.py` |
 | How do those facts become task/admission/control/motion axes? | `navigation/projection.py` |
 | How is an exact task or request queried, including retained results? | `navigation/tasks.py` |
-| Where are planned paths and raw native execution evidence exposed? | `navigation/diagnostics.py` |
+| Where are online mode switch routes (`/api/v1/mode*`) registered? | `routes/mode.py` |
 
 `status.py` captures runtime facts, estimates readiness, and passes that evaluated
 snapshot to the pure projector. HTTP status, SSE callbacks, the full state
@@ -140,12 +142,10 @@ teleoperation, and other operator commands; they are not separate task owners.
 | --- | --- |
 | List, save, edit, download, or inspect a saved-map operation? | `maps/routes.py`: `/api/v1/slam/maps`, `/api/v1/map/save`, `/api/v1/maps/*` |
 | How does Gateway talk to mapd? | `maps/transport.py`: stateless request adaptation and artifact descriptors |
-| Which environment layers are available and fresh? | `maps/status.py`, exposed at `/api/v1/maps/environment/layers` |
 | Add a tagged navigation location bound to the active map? | `maps/locations.py`: `/api/v1/locations` |
-| Inspect aggregate state, scene, or localization? | `routes/status.py`: `/api/v1/state`, `/api/v1/scene_graph`, `/api/v1/localization/status` |
+| Inspect aggregate state, scene, localization, or runtime dataflow? | `routes/status.py`: `/api/v1/state`, `/api/v1/scene_graph`, `/api/v1/localization/status`, `/api/v1/runtime/dataflow*` |
 | Is the process live, ready, or healthy? | `routes/health.py`: `/health`, `/ready`, `/api/v1/health`, `/api/v1/readiness`, `/api/v1/metrics` |
-| Inspect topic observations and plan an SSE subscription? | `routes/diagnostics.py`: `/api/v1/runtime/dataflow*` |
-| Receive live updates? | `routes/realtime.py`: `/api/v1/events` and `/ws/*` |
+| Receive live SSE/WebSocket updates? | `services/sse.py` and `app_factory.py`: `/api/v1/events` and `/ws/*` |
 
 Native `mapd` owns
 map state, save jobs, and artifacts. ProductControl owns active-map switching.

@@ -36,7 +36,7 @@ acceptance criterion.
 | Product resolution and lifecycle | `src/lingtu/assembly/`, `src/lingtu/control.py` |
 | Host Modules, internal assembly, messages, registry | `src/runtime/` |
 | Planning and motion safety | `src/kernels/nav/` |
-| Maps, localization, drivers | Their matching `src/` package |
+| Maps, localization, drivers | Their matching `src/` or `src/kernels/` package |
 | Perception, decision, memory, Gateway | Their matching `src/` package |
 | Simulation packages and sessions | `sim/` |
 | Build/deploy commands and developer tools | `scripts/` and [tools](../tools/README.md) |
@@ -87,7 +87,7 @@ Record provenance, license, target, and use when adopting third-party code.
 ## Configuration and parameters
 
 Product behavior belongs in Product YAML, environment bindings in Env YAML,
-and physical devices/calibration in RobotConfig and `config/devices.yaml`.
+and physical devices/calibration in RobotConfig (`config/robots/<vendor>/<model>/robot.yaml`).
 Keep algorithm defaults with their owner and expose only bounded tuning knobs.
 Do not embed credentials, robot addresses, map choices, or env selection in a
 Product, or weaken field thresholds without representative evidence.

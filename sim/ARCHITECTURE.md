@@ -224,7 +224,6 @@ sim/
     qualification/                    Verdict and evidence construction
   adapters/
     shm/                              camera SHM Adapter
-    gazebo/                           explicit ROS/Gazebo compatibility
 # Pure-Rust native Zenoh/DDS MuJoCo adapters live in src/kernels/sim/sim_adapters/.
   compat/                             direct Python engine and reference assets
   diagnostics/                        simulation-only reports and Gazebo TF smoke

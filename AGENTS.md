@@ -77,19 +77,10 @@ Do not narrow robot support during this simplification. Preserve existing
 RobotConfig, calibration, and adapter boundaries; judge changes against the
 delivery scope in [`docs/roadmap.md`](docs/roadmap.md).
 
-Use the following terms with exactly one meaning:
-
-| Term | Owns | Does not own |
-| --- | --- | --- |
-| `env` | The outer runtime environment. Public values are exactly `real` and `sim`. | Product behavior or an endpoint. |
-| `Product` | Immutable, env-independent operating-mode declaration. | Deployment targets or runtime side effects. |
-| `RunPlan` | Resolved Product inside one env, including concrete processes and Host configuration. | User intent or mutable runtime state. |
-| `ProductControl` | The complete lifecycle transaction inside one fixed env. | Env switching or domain algorithms. |
-| `Host` | Managed Python application containing Gateway, Agent, adapters, and selected Modules. | Native process ownership. |
-| `Module` | Typed in-process Host runtime unit. | Cross-process lifecycle management. |
-| `DDS` | Native typed cross-process data plane (implemented over Zenoh 1.x + SHM + XCDR1 via `lingtu_zenoh_bus`; legacy `dds` names retained). | Product policy or process lifecycle. |
-| `RobotConfig` | Static physical robot, device, and calibration data used by `real`. | Runtime mode selection. |
-| `Endpoint` | Concrete HTTP, DDS, or native-service access point. | An env or Product identity. |
+Canonical system vocabulary (`env`, `Profile`, `Mode`, `Product`, `RunPlan`,
+`ProductControl`, `Host`, `Module`, `DDS`, `RobotConfig`, `Endpoint`) lives in
+[`docs/architecture.md`](docs/architecture.md#fixed-vocabulary) — do not redefine
+terms locally.
 
 ## Product And Process Ownership
 
@@ -114,41 +105,20 @@ Use the following terms with exactly one meaning:
 
 ## Dependency Direction
 
-High layers may depend on lower layers only. Waypoint/path dispatch is message
-flow, not a package dependency.
-
-```text
-All Modules -> core/ (Module, In/Out, Registry, utils, msgs)
-
-nav/        must not import perception/, decision/, drivers/, gateway/
-perception/ must not import nav/, decision/, drivers/, gateway/
-decision/   consumes perception through runtime messages, not nav/gateway imports
-drivers/    must not import nav/ or semantic code except lazy registration
-gateway/    must not import nav/, semantic/, or drivers/
-```
-
+High layers may depend on lower layers only; waypoint/path dispatch is message
+flow, not a package dependency. All Host Modules depend on `src/runtime/`.
 Use existing factories, registries, and `runtime.registry` before direct backend
-imports. Machine-enforced ownership lives in
-[`config/architecture_layers.yaml`](config/architecture_layers.yaml).
+imports. Machine-enforced package import rules live in
+[`config/architecture_layers.yaml`](config/architecture_layers.yaml) (verified
+by `python tools/validate/validate_architecture_boundaries.py`).
 
 ## Where Changes Belong
 
-| Change | Source of truth |
-| --- | --- |
-| Startup hardware profiles and runtime modes | `config/system/profiles/*.yaml`, `config/system/modes/*.yaml`, `src/lingtu/assembly/profiles.py` |
-| Online mode controller (shared real + sim) | `src/lingtu/mode_controller.py`, `src/gateway/routes/mode.py` |
-| Product capabilities, logical roles, topics | `config/system/products/*.yaml` |
-| Real or sim implementation mapping | `config/system/envs/*.yaml` |
-| Product resolution and immutable artifact | `src/lingtu/run_plan.py`, `src/lingtu/assembly/compile_plan.py`, `src/lingtu/assembly/config/` |
-| Public stack CLI (`up`/`mode`/`status`/`down`) | `src/lingtu/control.py` |
-| Shared switch values | `src/lingtu/switch_contracts.py` |
-| Real/systemd persistent stack start and stop | `src/lingtu/real/switch.py` |
-| Sim/subprocess stack start and stop | `src/lingtu/sim/switch.py` |
-| systemd process execution/readiness | `src/lingtu/real/systemd.py` |
-| Sim direct-child execution | `src/lingtu/sim/process.py`, `src/lingtu/sim/identity.py` |
-| Host Module graph | `src/lingtu/assembly/host/`, `src/runtime/host.py` |
-| Physical devices and calibration | `config/robots/<vendor>/<model>/robot.yaml`, `config/devices.yaml` |
-| Native algorithms/services | Their owning Rust crates under `src/kernels/` (and retained C++ seams under `src/`) |
+- Functional package ownership: [`src/README.md`](src/README.md) and [`docs/architecture.md`](docs/architecture.md#functional-ownership)
+- Rust workspace crates & native services: [`Cargo.toml`](Cargo.toml) and [`src/kernels/README.md`](src/kernels/README.md)
+- Startup `profiles/`, online `modes/`, `products/`, `settings/`, `envs/`: [`config/system/README.md`](config/system/README.md)
+- Robot geometry, device endpoints, and calibration: `config/robots/<vendor>/<model>/robot.yaml` ([`config/robots/README.md`](config/robots/README.md))
+- Lifecycle CLI (`up`/`mode`/`status`/`down`) and `RuntimeModeController`: [`src/lingtu/README.md`](src/lingtu/README.md) and `src/lingtu/mode_controller.py`
 
 ## Runtime Safety Boundaries
 

@@ -70,9 +70,10 @@ Required lifecycle:
 - Legacy C++ compute kernels in `nav/`, `maps/`, `slam/`, and `recording/` have
   been retired; only thin vendor C/C++ shims remain where required by hardware
   SDKs (`drivers/motion_core/cpp/`, `media/camera_rt/cpp/`).
-- Shared crate metadata (`version`, `edition`) and multi-crate external
-  dependencies are managed centrally via `[workspace.package]` and
-  `[workspace.dependencies]` in root [`Cargo.toml`](../../Cargo.toml).
+- Most workspace crates inherit shared `version`, `edition`, and multi-crate
+  external dependencies from `[workspace.package]` and `[workspace.dependencies]`
+  in root [`Cargo.toml`](../../Cargo.toml) (with `transport/zenoh_bus` pinning
+  its own Zenoh feature-unification block).
 - Python remains orchestration and fallback. Python fallback is useful for dev
   and smoke tests, but it is not the production hot path.
 
@@ -89,7 +90,8 @@ Each migrated kernel needs golden fixtures before replacement:
 ## Current Kernel Catalog
 
 The Python-facing kernel migration catalog is defined in
-[`catalog.py`](catalog.py), and the full 34-crate Rust workspace inventory is
-maintained in root [`Cargo.toml`](../../Cargo.toml) and [`FILES.md`](FILES.md).
+[`catalog.py`](catalog.py), and the authoritative Rust workspace inventory lives
+in root [`Cargo.toml`](../../Cargo.toml) (grouped by domain in
+[`README.md`](README.md)).
 
 Do not add placeholder target directories here for speculative rewrites.

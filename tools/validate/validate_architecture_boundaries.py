@@ -56,9 +56,7 @@ ROS_IMPORT_ROOTS: frozenset[str] = frozenset(
         "visualization_msgs",
     }
 )
-ROS_SCAN_EXCLUDED_PREFIXES: tuple[str, ...] = (
-    "sim/diagnostics/gap_report.py",
-)
+ROS_SCAN_EXCLUDED_PREFIXES: tuple[str, ...] = ()
 
 def load_architecture_layers(path: Path = ARCHITECTURE_LAYERS_PATH) -> dict:
     """Load the repository architecture layer manifest."""

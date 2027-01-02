@@ -95,14 +95,15 @@ Use a Web build tested with the intended robot release; independent packaging
 does not promise compatibility between arbitrary versions.
 
 For the existing same-machine Gateway deployment, extract the Web archive
-outside `/opt/lingtu/current`, for example into `/opt/lingtu/web/2.3.0`:
+outside `/opt/lingtu/current`, for example into `/opt/lingtu/web/<version>`:
 
 ```bash
-sudo mkdir -p /opt/lingtu/web/2.3.0
-sudo tar -xzf lingtu-2.3.0-web.tar.gz -C /opt/lingtu/web/2.3.0
+VERSION="$(cat VERSION)"
+sudo mkdir -p "/opt/lingtu/web/${VERSION}"
+sudo tar -xzf "lingtu-${VERSION}-web.tar.gz" -C "/opt/lingtu/web/${VERSION}"
 ```
 
-Set `LINGTU_WEB_DIST=/opt/lingtu/web/2.3.0` in the existing
+Set `LINGTU_WEB_DIST=/opt/lingtu/web/<version>` in the existing
 `/etc/lingtu/gateway.env` before activating the new robot release. The persistent
 `lt-host.service` Gateway (port `5050`) reads the directory at service startup. A robot release upgrade leaves this
 independent Web directory intact. For a Web-only update, prepare a new directory,
@@ -137,9 +138,10 @@ Prepare the dependencies described in [Build](../build/README.md), then run
 the complete build above. A mode-scoped checkout deployment is not a substitute
 for that build.
 
-The planning core is linked into `navd`; mapd builds and edits OctoMap in its
-own process. Standalone TopoNav3D PCD conversion tools remain offline
-developer tools and are not required inputs to the field release.
+The planning core is linked into `navd`; `mapd` builds and compiles `.nav/`
+navigation graph caches in its own process. Standalone TopoNav3D PCD conversion
+tools remain offline developer tools and are not required inputs to the field
+release.
 
 Package only after the required build trees are available. Use the release
 version from `VERSION`, including the `v` prefix expected by the packager:
@@ -149,13 +151,13 @@ bash scripts/deploy/sync_versions.sh --check
 bash scripts/deploy/package_native_release.sh "v$(cat VERSION)" dist
 ```
 
-For `VERSION=2.3.0` on ARM64, the outputs are:
+On ARM64, the outputs for `<version>` (`$(cat VERSION)`) are:
 
 ```text
-dist/lingtu-2.3.0-aarch64-native-release.tar.gz
-dist/lingtu-2.3.0-aarch64-native-release.sha256
-dist/lingtu-2.3.0-aarch64-native-release-manifest.json
-dist/lingtu-2.3.0-aarch64-native-release-system-manifest.json
+dist/lingtu-<version>-aarch64-native-release.tar.gz
+dist/lingtu-<version>-aarch64-native-release.sha256
+dist/lingtu-<version>-aarch64-native-release-manifest.json
+dist/lingtu-<version>-aarch64-native-release-system-manifest.json
 ```
 
 The preflight manifest is the outer `*-native-release-manifest.json`. The
@@ -191,8 +193,8 @@ Host starts.
 On a prepared target, extract the archive and inspect it before installation:
 
 ```bash
-tar -xzf lingtu-2.3.0-aarch64-native-release.tar.gz
-cd lingtu-2.3.0-aarch64-native-release
+tar -xzf lingtu-<version>-aarch64-native-release.tar.gz
+cd lingtu-<version>-aarch64-native-release
 bash ./install_nav.sh --dry-run
 sudo bash ./install_nav.sh
 ```
@@ -224,18 +226,17 @@ Python interpreter/virtual environment or an offline wheelhouse. The Python
 selection helper chooses an existing interpreter. The separate
 `prepare_runtime.py --apply` entry installs locked Host/Gateway/Agent dependencies into a new environment
 and verifies imports; it needs uv plus network access or a prepared uv cache.
-The target also needs native shared libraries
-not explicitly staged by the install rules, such as the matching SLAM and
-transport dependencies. Packaging success does not prove these are installed.
+The target also needs any platform-provided system libraries not explicitly
+staged by the install rules (for example glibc/libstdc++ and the selected robot
+or camera hardware SDK runtime). Packaging success does not prove these are installed.
 
-Python CI and the development/container entrypoints now use `uv sync --locked`
+Python CI and the development/container entrypoints use `uv sync --locked`
 with their declared extras. Docker installs non-editable packages into an
 independent environment so deleting a build-time source directory cannot break
-imports. Linux CI and the native image now call the pinned GTSAM CPU preparation
-entrypoint; its runtime libraries are included by CMake installation. The selected
-robot SDK still needs its matching preparation. Neither a lock dry-run nor the
-package fixture tests prove a full image builds. See the
-[GTSAM package instructions](../build/README.md#gtsam-cpu-dependency-package).
+imports. Native Rust SLAM, maps, navigation, and Zenoh transport compile via
+Cargo with zero GTSAM, PCL, Eigen, or CycloneDDS SDK dependencies; only the
+selected robot/camera hardware SDK needs matching preparation. See
+[Build](../build/README.md).
 
 Maps, recordings, per-unit calibration and optional perception/policy models
 are separate deployment inputs. Retain the selected machine configuration and

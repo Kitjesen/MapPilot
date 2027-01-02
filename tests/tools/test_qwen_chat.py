@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from PIL import Image
-from tools.datasets.qwen_chat import (
+from tools.inference.qwen_chat import (
     QwenChat,
     _stream_context,
     _stream_synchronize,
@@ -142,7 +142,7 @@ def test_generation_records_cpu_preparation_separately_from_input_transfer(monke
             return np.zeros((1, 7), dtype=np.int64)
 
     monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(inference_mode=nullcontext))
-    monkeypatch.setattr("tools.datasets.qwen_chat.time.perf_counter", now)
+    monkeypatch.setattr("tools.inference.qwen_chat.time.perf_counter", now)
     chat = QwenChat.__new__(QwenChat)
     chat.model_path = "test-model"
     chat.device = "cpu"

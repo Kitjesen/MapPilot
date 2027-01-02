@@ -14,4 +14,4 @@ Zero-dependency (`std`-only) Rust autonomous exploration compute kernel for Ling
 
 ## Primary Rust Consumers
 
-- `src/kernels/nav/nav_rt` (`lingtu_explore_dds`, `navd`)
+- `src/kernels/explore/explore_rt` (`lingtu_explore_dds`)

@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <strong>ROS-free pure-Rust 3D navigation for quadruped robots.</strong>
+  <strong>ROS-free pure-Rust 3D navigation stack with Python orchestration, Web console, and MuJoCo simulation for quadruped robots.</strong>
 </p>
 
 <p align="center">
@@ -17,49 +17,125 @@
 </p>
 
 <p align="center">
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#repository-map">Repo Map</a> ·
+  <a href="#architecture">Architecture</a> ·
   <a href="#key-capabilities">Capabilities</a> ·
   <a href="#mapping-and-navigation-interface">Demo</a> ·
   <a href="#global-planning-results">Planning</a> ·
   <a href="#verification-status">Verification</a> ·
-  <a href="#quick-start">Quick start</a> ·
-  <a href="#architecture">Architecture</a> ·
-  <a href="docs/roadmap.md#current-delivery-cycle">Roadmap</a>
+  <a href="docs/README.md">Docs</a>
 </p>
 
-LingTu runs LiDAR, SLAM, map services, terrain traversability, 3D planning,
-motion control, recording, media streaming, gateway, and robot drivers as
-**native Rust services (`src/kernels/`) over pure-Rust Zenoh 1.x + SHM
-(`lingtu_zenoh_bus`, OMG XCDR1), without a ROS runtime**. Python provides the
-Host orchestration layer, task reasoning, and external REST/MCP APIs; LingTu's
-Web console handles 3D maps, glass barriers, goals, and live telemetry. ROS
-adapters are retained for explicit compatibility and replay only.
+LingTu runs LiDAR, SLAM, map services, 3D traversability, global/local 3D
+planning, motion control, person following, recording, WebRTC streaming,
+gateway, and robot drivers as **native Rust services (`src/kernels/`) over
+pure-Rust Zenoh 1.x + SHM (`lingtu_zenoh_bus`, OMG XCDR1), without a ROS
+runtime**. Python owns `ProductControl`, Host module wiring, and Agent/MCP
+skills; the React/Three.js Web console (`web/`) owns operator 3D maps, goals,
+glass barriers, and live telemetry.
 
-The core product workflow is **mapping → save/audit/reload → localization →
+The shared product workflow is **mapping → save/audit/reload → localization →
 autonomous 3D navigation → safe stop**, with hardware-priority takeover and
-online zero-restart mode switching (`teleop`, `teleop_avoid`, `map`, `nav`,
-`explore`) over a single resident startup stack (`lingtu up` on port `5050`,
-profiles `standard` / `camera` / `semantic`). Multi-point waypoints,
-`tracking`, and `inspection` execute as tasks inside `nav` on the same native
-navigation core (`navd`).
+zero-restart online mode switching (`teleop`, `teleop_avoid`, `map`, `nav`,
+`explore`) over a single resident stack (`lingtu up` on port `5050`, startup
+profiles `standard` / `camera` / `semantic`). Supported robot models in
+[`config/robots/`](config/robots/README.md) are `doso/thunder_v4` (`real` &
+`sim`), `unitree/go2` (`real`), and `paxini/tora_double_one_x` (URDF &
+navigation envelope).
 
 Field qualification is in progress. [Product scope](docs/product.md),
 [Testing](docs/testing.md), and the
 [current roadmap](docs/roadmap.md#current-delivery-cycle) strictly separate
-local/simulation verification from physical robot qualification.
+local/simulation checks from physical robot qualification.
+
+## Quick start
+
+Choose your track (see [Getting started](docs/getting-started.md) for full prerequisites):
+
+### 1. Python Host & MuJoCo simulation
+
+```bash
+uv sync --locked --extra dev
+uv run --locked python -m lingtu.control up \
+  --robot doso/thunder_v4 --env sim --backend mujoco --profile standard --dry-run --json
+# For interactive MuJoCo viewer, install `--extra sim-mujoco` and run with `--viewer` (see sim/README.md)
+```
+
+### 2. Real robot lifecycle (resident stack on port `5050`)
+
+```bash
+# Uses the Python lifecycle CLI (`scripts/lingtu` or installed `lingtu` entrypoint)
+scripts/lingtu up --profile standard --robot unitree/go2 --env real
+scripts/lingtu status
+scripts/lingtu mode map          # teleop | teleop_avoid | map | nav | explore
+scripts/lingtu down
+```
+
+### 3. Native Rust workspace (`src/kernels/`)
+
+```bash
+# Run core 3D navigation & planning unit tests
+cargo test --release -p lingtu_toponav -p lingtu_nav_sensors -p lingtu_nav_geom \
+  -p lingtu_nav_local -p lingtu_nav_ctrl -p lingtu_nav_mission -p lingtu_nav_rt \
+  -p lingtu_traversability_rt -p lingtu_explore_rt --lib --bins
+
+# Run person-following unit tests & 16-scenario stress evaluation
+cargo test -p lingtu_follow_core -p lingtu_follow_rt
+cargo run --release -p lingtu_follow_core --example follow_eval
+```
+
+### 4. Web operator console (`web/`)
+
+```bash
+cd web && npm install && ROBOT_HOST=127.0.0.1:5050 npm run dev
+```
+
+## Repository map
+
+| Area | Directory | Purpose |
+| --- | --- | --- |
+| **Core runtime** | [`src/`](src/README.md) | Flat functional-owner layout: Python Host/ProductControl/Gateway/Agent/SDK + pure-Rust kernels |
+| **Native Rust** | [`src/kernels/`](src/kernels/README.md) | Root Cargo workspace ([`Cargo.toml`](Cargo.toml)) owning all real-time field hot paths |
+| **Configuration** | [`config/`](config/README.md) | Robot calibration (`robots/`), startup `profiles/`, online `modes/`, `products/`, `settings/`, `envs/`, `architecture_layers.yaml` |
+| **Simulation** | [`sim/`](sim/README.md) | Hardware-free MuJoCo physics + UE5 visual simulation workspace, asset packages, and acceptance runners |
+| **Operator UI** | [`web/`](web/README.md) | React + Three.js operator console (3D maps, routes, glass barriers, WHEP video, inspection) |
+| **External SDKs** | [`sdk/`](sdk/README.md) | Python, C++17, Rust, and gRPC (`proto/`) client libraries targeting Gateway |
+| **Build & Deploy** | [`scripts/`](scripts/README.md) · [`docker/`](docker/README.md) | Shell/PowerShell build, OTA release packaging, systemd installation, field gates, and Linux build containers |
+| **Tools & Tests** | [`tools/`](tools/README.md) · [`tests/`](tests/README.md) | Calibration, static contract validators, inference export, SimStudio, and Python/contract test suites |
+| **Docs & Assets** | [`docs/`](docs/README.md) · [`datasets/`](datasets/README.md) · [`paper/`](paper/README.md) · [`artifacts/`](artifacts/README.md) | Maintained handbook, operations/research notes, dataset manifests, archived experiment snapshots, and local output staging |
+
+## Architecture
+
+```text
+LiDAR / IMU / Depth (+ GNSS) ──► slamd (LTLIO + 1° M-detector) ──► mapd (live voxels + SaveMap/audit)
+                                             │                                    │
+                                             ▼                                    ▼
+Operator goal / Mode API ──► navd (TopoNav3D global + ScanGrid / ESDF / MotionLayer / Mppi3dController)
+                                             │
+                                             ▼
+                             Final 3D pitched safety + arbitration ──► lingtu_driver ──► Robot / MuJoCo
+```
+
+All real-time field services live in pure-Rust crates under [`src/kernels/`](src/kernels/README.md) (machine SSOT: [`Cargo.toml`](Cargo.toml)):
+
+| Domain | Group Index | Key Services / Crates |
+| --- | --- | --- |
+| **Transport** | [`src/kernels/transport/`](src/kernels/transport/README.md) | `lingtu_zenoh_bus` (Zenoh 1.x + SHM + OMG XCDR1), `lingtu_dds_probe` |
+| **SLAM & Maps** | [`slam/`](src/kernels/slam/README.md) · [`maps/`](src/kernels/maps/README.md) | `slamd`, `slamctl`, `mapd`, `lingtu-mapctl`, `prune` (DUFOMap) |
+| **3D Navigation & Explore** | [`nav/`](src/kernels/nav/README.md) · [`explore/`](src/kernels/explore/README.md) | `navd` (`toponav`, `nav_sensors`, `nav_geom`, `nav_local`, `nav_ctrl`, `nav_mission`), `lingtu_traversability_dds`, `lingtu_explore_dds`, `lingtu_nav_control`, `lingtu_operator_keyboard` |
+| **Perception & Follow** | [`perception/`](src/kernels/perception/README.md) | `lingtu_follow_core` + `lingtu_follow_rt` (TriLock + TensorRT), `surfaced`, `lingtu_vision_core` (PyO3) |
+| **Drivers, Media & Record** | [`drivers/`](src/kernels/drivers/README.md) · [`media/`](src/kernels/media/README.md) · [`recording/`](src/kernels/recording/README.md) | `lingtu_driver` (`doso` / `--features go2`), `livox_sdk2_stream`, `lingtu_gnss_dds`, `lingtu_camera_dds`, `lingtu_whep`, `lingtu_recorder` |
+| **Gateway, AI, Calib & Sim** | [`gateway/`](src/kernels/gateway/README.md) · [`decision/`](src/kernels/decision/README.md) · [`calibration/`](src/kernels/calibration/README.md) · [`sim/`](src/kernels/sim/README.md) | `lingtu_gateway`, `lingtu_pointcloud_codec`, `lingtu_cloud_ai`, `camera_lidar_optimizer`, `lingtu_sim_adapters` |
+
+Python (`src/lingtu/`, `src/gateway/`, `src/decision/`, `src/runtime/`) owns `ProductControl`, `RuntimeModeController`, Host module graphs, and Agent/MCP skills. Native `navd` owns final motion arbitration; `CycloneDDS` (`libddsc`) is linked only inside `lingtu_driver --features go2` for Unitree's `unitree_sdk2`. See [Architecture](docs/architecture.md) and [Runtime](docs/runtime.md).
 
 ## Key capabilities
 
-- **4-Stage Map Pipeline** ([Map pipeline](docs/map-pipeline.md)):
-  - *Capture*: `slamd` online `1°` spherical M-detector dynamic filtering + `mapd` live voxel ghost clearing; indoor/outdoor (`scene_type`) capture bundling `calibration.json`, lossless 16-bit TUM `depth/*.png` keyframes, and outdoor GNSS (`gnss.csv`, RFC 7946 `trajectory.geojson`, `georef.json` + PGO).
-  - *Save & Self-Audit*: `SaveMap` commits PGO-aligned maps, runs pure-Rust automatic audit (`map_audit.json`, isolated floating-ghost cleanup with safe rollback), and prebuilds offline `.nav/` multi-level surface caches.
-  - *Isolated Offline Repair*: Abnormal maps or depth-fusion / glass-labeling jobs hand off cleanly to [`pcd-map-surgeon`](https://github.com/Kitjesen/pcd-map-surgeon) without bloating online navigation code.
-- **Modular 5-Layer 3D Navigation (`src/kernels/nav/`)** ([Navigation stack](src/kernels/nav/README.md)):
-  - *Global*: `toponav` builds multi-level 3D surface graphs (floors, ramps, switchback stairs) with online ALT/A* routing, metric wall-clearance gating, and no-go / temporary-block overlays.
-  - *Local & Control*: `nav_geom` + `nav_local` + `nav_ctrl` run 3D `ScanGrid` + lazy Z-band `LocalEsdf3d` + `MotionLayer` + `Mppi3dController` with 2D XY scanline / Z-bitmask OBB pre-filtering (`2.3–3.7 ms` per step in `--release`), real Mid-360 grazing-floor support continuity, orthogonal cross-traffic yield, switchback landing escape recovery, and online `flat ↔ stairs` gait switching.
-- **Semantic Glass Barriers & Depth Supplement**:
-  - `glass.json` semantic layer with camera/depth/specular confirmation, openable door state tracking, and `wall ↔ door` switching in the 3D Web console, alongside optional near-field 16-bit depth supplementation.
-- **Native Gateway & Low-Latency Video**:
-  - Pure-Rust `lingtu_gateway` and `lingtu_whep` (`str0m` + Zenoh, zero GStreamer), plus lossless `gray16le / ffv1` depth recording and MCAP export (`lingtu_recorder`).
+- **4-Stage Map Pipeline** ([Map pipeline](docs/map-pipeline.md)): Online LTLIO + spherical dynamic filtering (`slamd`), live voxel ghost clearing & PGO save audit (`mapd`), automatic `.nav/` surface-graph prebuild, and isolated offline repair via [`pcd-map-surgeon`](https://github.com/Kitjesen/pcd-map-surgeon).
+- **Modular 3D Navigation (`src/kernels/nav/`)** ([Navigation stack](src/kernels/nav/README.md)): Multi-level 3D surface routing (`toponav`) paired with 3D `ScanGrid`, lazy `LocalEsdf3d`, `MotionLayer`, `Mppi3dController`, online `flat ↔ stairs` gait switching, and pitched final safety gates.
+- **TriLock Person Following & Glass Barriers** ([TriLock](src/kernels/perception/follow_core/README.md)): Pure-Rust 3D depth projection, ByteTrack+CMC, Tri-Zone DINOv2/VLM identity gating with batched TensorRT, plus `glass.json` semantic barriers and near-field depth supplementation.
+- **Pure-Rust Gateway, Video & Recording**: Native `lingtu_gateway`, `lingtu_whep` (`str0m` + Zenoh, zero GStreamer), and lossless depth/MCAP recording (`lingtu_recorder`).
 
 ## Mapping and navigation interface
 
@@ -67,39 +143,19 @@ local/simulation verification from physical robot qualification.
 
 ![903 room and corridor: 3,836,924 saved field points in the offline map viewer](docs/assets/demo/903-cloud.png)
 
-3,836,924 saved XYZ points, captured with the native mapping pipeline.
-The viewer clips display height to reveal the room and corridor structure.
+3,836,924 saved XYZ points captured with the native mapping pipeline (height-clipped in the viewer to reveal room and corridor structure).
 
 **LingTu navigation console · goal and route preview**
 
 ![LingTu navigation console with a selected 3D goal, route preview and start control](docs/assets/demo/navigation.png)
 
-Select a 3D goal, inspect its route, toggle `glass.json` barriers, then start
-navigation. This historical screenshot shows LingTu's Web components with a
-mock Gateway and synthetic test cloud.
-
-| Recorded UI & field-map check | Input | Result |
-| --- | --- | --- |
-| Field map save · Sep 30 | 903 native capture | 3,836,924 saved points from 605 patch/pose records |
-| Product map viewer · Oct 15 | Real 903 PCD through local Gateway routes; test MapClient | 8/8 browser cases; 500,000 display samples; no write requests |
-| Navigation UI · Oct 9 | Web components with mock Gateway | 4/4 interaction cases; preview/cancel sends no motion goal; Start sends one |
-
-[Screenshots and test records](docs/assets/demo/README.md)
+Select a 3D goal, preview its route, toggle `glass.json` barriers, then start navigation. See [Screenshots and test records](docs/assets/demo/README.md) for historical capture and UI test logs.
 
 ## Global planning results
 
 ![Global planning pipeline: source PCD to 3D occupancy map, native search and path diagnostics](docs/assets/planning/pipeline.svg)
 
-Point clouds are compiled into a 3D multi-level surface graph (`toponav`,
-supporting offline `.nav/` cache prebuild at `SaveMap` time). Start/goal
-coordinates and robot geometry feed native 3D ALT/A* search with body
-clearance, support, step, slope, and edge-sweep verification.
-
-Offline routes generated on the pinned upstream Building and Plaza sample point
-clouds (published gallery figures recorded 2026-10-16; all 7 official real-PCD
-regression cases including occupied/unsupported negative goal rejections pass
-on current `main`). Green: planned route; blue: start; magenta: goal. Click
-any figure for the vector PDF.
+Point clouds compile into a 3D multi-level surface graph (`toponav`, prebuilt under `.nav/` at `SaveMap` time) for native 3D ALT/A* search with body clearance, support, step, slope, and edge-sweep checks. Green: planned route; blue: start; magenta: goal. Click any figure for the vector PDF.
 
 | 3D point cloud and route | X–Z elevation |
 | --- | --- |
@@ -109,88 +165,26 @@ any figure for the vector PDF.
 
 ## Verification status
 
-Evidence levels follow [Testing](docs/testing.md#evidence-levels). Passing
-local or MuJoCo tests does not substitute for Linux/Jetson ARM64 or physical
-robot qualification.
+Evidence levels follow [Testing](docs/testing.md#evidence-levels). Local or MuJoCo passes do not substitute for Linux/Jetson ARM64 or physical robot qualification.
 
-| Layer | Scope | Latest verified status (`main`) |
+| Layer | Scope | Status & Source of Truth |
 | --- | --- | --- |
-| **Native Rust unit tests** (`--release`) | `lingtu_toponav`, `lingtu_nav_geom`, `lingtu_nav_local`, `lingtu_nav_ctrl`, `lingtu_nav_rt` | Pass (`176` + geom + `119` + `146` + `165` tests, 0 failures) |
-| **Official real-PCD planner benchmark** | 7 pinned cases on `building2_9.pcd` & `plaza3_10.pcd` (incl. negative goals) | Pass (`7/7`, `ok=true`) |
-| **Multi-process native + MuJoCo RL acceptance** (Windows `--release`, ray-cast Mid-360) | `navigation.json` (7-process LTLIO + `mapd` + traversability + `navd` + `driver_bridge` + RL), `stairs_pcd.json`, `nav_3d_course.json`, `local_scan_pedestrian.json` | Pass (`4/4`, `entity_contacts=0`, 3-core isolated 100 Hz `deadline_miss_ratio=0.39%`) |
-| **Python runtime & sim contracts** | `tests/sim/test_mujoco_native_navigation_acceptance.py` (`271`), `test_mujoco_runtime.py`, `test_native_dds_publisher_lifecycle.py` | Pass (0 failures) |
-| **Linux / Jetson ARM64 & physical robots** | On-board release build, end-to-end factory inspection, supervised field motion | Pending qualification (tracked in [Roadmap](docs/roadmap.md#current-delivery-cycle)) |
+| **Native Rust & Python CI** | Workspace crates, contract boundaries, Python Host/sim suites, Web lint & build | Tracked live in GitHub Actions badges above and [`tests/README.md`](tests/README.md) |
+| **Real-PCD 3D planner regression** | 7 pinned cases on `building2_9.pcd` & `plaza3_10.pcd` (incl. negative goals) | Passing on `main` (`toponav`) |
+| **Multi-process native + MuJoCo acceptance** | 7-process ray-cast Mid-360 navigation, stairs, 3D course, pedestrian, and RGB-D follow | Passing in MuJoCo (`config/acceptance/mujoco/`); see [`sim/ARCHITECTURE.md`](sim/ARCHITECTURE.md) |
+| **Linux / Jetson ARM64 & physical robots** | On-board release build, factory inspection, supervised field motion | Pending qualification — tracked in [Roadmap](docs/roadmap.md#current-delivery-cycle) |
 
-## Quick start
-
-Follow the [installation and first-run guide](docs/getting-started.md) for full
-Python, Rust, Web, and MuJoCo setup.
-
-```bash
-# 1. Install locked Python environment and inspect the lifecycle CLI (no hardware side effects)
-uv sync --locked --extra dev
-uv run --locked python -m lingtu.control --help
-
-# 2. Dry-run startup plan for simulation (profile: standard, default mode: teleop_avoid)
-uv run --locked python -m lingtu.control up \
-  --robot doso/thunder_v4 --env sim --backend mujoco --profile standard --dry-run --json
-
-# 3. Online runtime lifecycle (once resident stack is up on port 5050)
-lingtu status
-lingtu mode map          # teleop | teleop_avoid | map | nav | explore
-lingtu down
-
-# 4. Run core native Rust navigation tests
-cargo test --release -p lingtu_toponav -p lingtu_nav_geom -p lingtu_nav_local -p lingtu_nav_ctrl -p lingtu_nav_rt --lib
-```
+## Documentation index
 
 | Task | Guide |
 | --- | --- |
-| Map, save/reload, navigate, take over or stop | [Operations](docs/operations.md) |
-| Four-stage map acquisition, save audit, repair & fusion | [Map pipeline](docs/map-pipeline.md) |
-| Native 5-layer 3D navigation crate architecture | [Navigation stack](src/kernels/nav/README.md) |
-| Integrate REST / MCP / SDK clients or develop modules | [API](docs/api.md) · [Development](docs/development.md) |
-| Run MuJoCo simulation and interpret evidence levels | [Simulation](docs/simulation.md) · [Testing](docs/testing.md) |
-| Review current delivery queue and remaining field gates | [Roadmap](docs/roadmap.md#current-delivery-cycle) |
+| Map, save/reload, navigate, take over, or stop | [Operations](docs/operations.md) · [Map pipeline](docs/map-pipeline.md) |
+| Native 3D navigation & workspace crate maps | [Navigation stack](src/kernels/nav/README.md) · [Rust workspace](src/kernels/README.md) |
+| System boundaries, API, and development | [Architecture](docs/architecture.md) · [API](docs/api.md) · [Development](docs/development.md) |
+| MuJoCo simulation and evidence levels | [Simulation](docs/simulation.md) · [Testing](docs/testing.md) |
+| Active delivery queue and field gates | [Roadmap](docs/roadmap.md#current-delivery-cycle) |
 
-[All documentation](docs/README.md) · [System declarations](config/system/README.md) ·
-[Source layout](src/README.md) · [Robots](config/robots/README.md) ·
-[Build](scripts/build/README.md) · [Deploy](scripts/deploy/README.md)
-
-## Architecture
-
-```text
-LiDAR / IMU / Depth (+ GNSS) ──► slamd (LTLIO + 1° M-detector) ──► mapd (live voxels + SaveMap/audit)
-                                             │                                    │
-                                             ▼                                    ▼
-Operator goal / Mode API ──► navd (toponav global + ScanGrid / ESDF / MotionLayer / Mppi3dController)
-                                             │
-                                             ▼
-                             Final 3D pitched safety + arbitration ──► lingtu_driver ──► Robot / MuJoCo
-```
-
-Pure-Rust workspace crates under `src/kernels/` own the real-time field hot
-paths:
-
-| Domain | Crates / binaries (`src/kernels/`) |
-| --- | --- |
-| **Transport** | `transport/zenoh_bus` (`lingtu_zenoh_bus`: typed Zenoh 1.x + SHM + OMG XCDR1) |
-| **SLAM & Maps** | `slam/{lidar_frontend,map_opt_core,slam_rt}` (`slamd`), `maps/{map_core,map_dufo,map_io,map_occ,maps_rt}` (`mapd`, `lingtu-mapctl`) |
-| **3D Navigation** | `nav/{toponav,nav_geom,nav_local,nav_ctrl,nav_core,nav_rt,nav_client,inspection_core}` (`navd`, `toponav3d_headless`, `lingtu_traversability_dds`, `lingtu_nav_control`) |
-| **Explore & Record** | `explore/explore_core` (`lingtu_explore_dds`), `recording/{recording_core,recording_cli}` (`lingtu_recorder`) |
-| **Drivers, Media & Gateway** | `drivers/{livox_lidar,gnss,motion_core}`, `media/{camera_rt,whep_server}` (`lingtu_whep`), `gateway/{gateway_rt,pointcloud_codec}` (`lingtu_gateway`) |
-
-Python (`src/lingtu/`, `src/gateway/`, `src/decision/`, `src/runtime/`) owns
-`ProductControl`, `RuntimeModeController`, Host module graphs, Agent/MCP skills,
-and external APIs. Native navigation owns final motion arbitration. See
-[Architecture](docs/architecture.md) and [Runtime](docs/runtime.md).
-
-The public environments are `real` and `sim`; `RobotConfig` selects static
-hardware, devices, and calibration. The [robot catalog](config/robots/README.md)
-contains `doso/thunder_v4` (`real` & `sim`), `unitree/go2` (`real`), and
-`paxini/tora_double_one_x` (URDF & navigation envelope). Field releases target
-native Linux binaries over Zenoh/SHM (`CycloneDDS` / `libddsc` is linked only
-inside `lingtu_driver --features go2` for Unitree's external `unitree_sdk2`).
+[All documentation](docs/README.md) · [System declarations](config/system/README.md) · [Source layout](src/README.md) · [Robots](config/robots/README.md) · [Build](scripts/build/README.md) · [Deploy](scripts/deploy/README.md)
 
 ## References
 
@@ -204,7 +198,7 @@ inside `lingtu_driver --features go2` for Unitree's external `unitree_sdk2`).
 | Livox SDK2 / livox_ros_driver2, CycloneDDS | Sensor integration and Unitree `unitree_sdk2` (`go2`) compatibility. |
 | TARE / CMU exploration stack | Exploration reference and compatibility target. |
 | str0m | Pure-Rust WebRTC/WHEP server (`lingtu_whep`, zero GStreamer). |
-| MobileCLIP / CLIP, YOLO-World / YOLOE, Grounding DINO | Registry-selected semantic perception backends. |
+| MobileCLIP / CLIP, YOLO-World / YOLOE, DINOv2 | Registry-selected semantic perception and person-following backends. |
 | MuJoCo, ROS 2 Humble | Physics simulation; explicit ROS compatibility and replay paths. |
 
 ## Project License

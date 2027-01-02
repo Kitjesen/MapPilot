@@ -2,7 +2,7 @@
 
 `src/nav/` contains LingTu's navigation command surface, while native
 navigation, local/global planning, and exploration execution live in pure-Rust
-crates under `src/kernels/nav/` and `src/kernels/explore/explore_core/`.
+crates under `src/kernels/nav/` and `src/kernels/explore/`.
 Current `real` and `sim` Products use the same native endpoint shape.
 
 ```text
@@ -42,7 +42,7 @@ Native Rust `navd` (`src/kernels/nav/nav_rt/`) owns:
 - final velocity shaping (`LtNavSmoother`), pitched 3D final safety, motion
   authority, E-stop, and `/nav/cmd_vel` output.
 
-Map storage and live map state remain under `src/maps/`. SLAM,
+Map storage and live map state live under [`src/kernels/maps/`](../kernels/maps/README.md). SLAM,
 traversability, and the robot driver remain separate native processes connected
 to `navd` through typed DDS.
 
@@ -56,12 +56,11 @@ to `navd` through typed DDS.
 | `inspection/` | Python inspection facade; execution is native. |
 | `adapters/native/` | Native command, operator-motion, exploration, and inspection clients. |
 
-Native navigation crates live under `src/kernels/nav/` (`toponav`,
-`nav_geom`, `nav_local`, `nav_ctrl`, `nav_core`, `inspection_core`,
-`nav_client`, `nav_rt`) and exploration core under
-`src/kernels/explore/explore_core/`. See
-[`src/kernels/nav/README.md`](../kernels/nav/README.md) for the crate DAG,
-tick-by-tick pipeline, and lean safety-test contract.
+Native pure-Rust navigation and exploration crates live under
+[`src/kernels/nav/`](../kernels/nav/README.md) and
+[`src/kernels/explore/`](../kernels/explore/README.md). See
+[`src/kernels/nav/README.md`](../kernels/nav/README.md) for the acyclic crate
+DAG, tick-by-tick pipeline, and lean safety-test contract.
 
 Local motion execution uses `Mppi3dController` over `ScanGrid` + `LocalEsdf3d`
 + `MotionLayer`, with `RotateRecovery` for collision-checked escape and

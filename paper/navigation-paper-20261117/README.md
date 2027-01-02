@@ -63,12 +63,12 @@
 - 轴标签约 8 pt、刻度约 7 pt、子图标题约 9 pt；组合图画布约 7.2 inch 宽，独立图约 3.6 inch 宽。
 - PNG 按 600 dpi 导出；矢量图不受该像素分辨率限制。裁切边界包含留白以保留三维轴标签。
 
-## 重新生成
+## 重新生成（归档图包）
 
-在 LingTu 项目环境运行：
+本图包已从历史 `docs/media/navigation-paper-20261117/` 归档迁入 `paper/navigation-paper-20261117/`，可在仓库根目录执行：
 
 ```powershell
-uv run python docs/media/navigation-paper-20261117/export.py
+uv run python paper/navigation-paper-20261117/export.py
 ```
 
 脚本使用现有 `matplotlib` 和 `numpy`，没有新增项目依赖。修改数据后应重新核对结果范围；

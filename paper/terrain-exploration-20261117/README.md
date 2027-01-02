@@ -57,27 +57,18 @@
 - 生成与绘图源码快照：`reproduce/`
 - 运行日志：`logs/`
 
-## 复现
+## 复现（归档快照说明）
 
-在仓库根目录 PowerShell 执行：
-
-```powershell
-.\result\terrain-exploration-20261117\reproduce\run_reproduce.ps1
-```
-
-只重跑一个场景：
+本目录由原 `result/terrain-exploration-20261117/` 归档迁入 `paper/terrain-exploration-20261117/`，脚本位于本目录 `reproduce/` 下：
 
 ```powershell
-.\result\terrain-exploration-20261117\reproduce\run_reproduce.ps1 -Scene wave_35_120
+# 重跑归档场景（需本地已构建对应 Release 规划器；原脚本默认引用历史 build/terrain-exploration-20261117/ 输出路径）
+.\paper\terrain-exploration-20261117\reproduce\run_reproduce.ps1
+.\paper\terrain-exploration-20261117\reproduce\run_reproduce.ps1 -Scene wave_35_120
+uv run python paper/terrain-exploration-20261117/reproduce/slope_boundary.py
 ```
 
-横坡边界复测：
-
-```powershell
-uv run python result/terrain-exploration-20261117/reproduce/slope_boundary.py
-```
-
-脚本调用仓库正式的 `build/terrain-exploration-20261117/explore.py` 和现有 Release 原生规划器；不会使用图中虚构路线。它会更新 `build/terrain-exploration-20261117/` 与 `docs/media/terrain-exploration-20261117/` 的结果，再重新生成本目录前应重新复制冻结数据。
+脚本为 2026-11-17 实验冻结副本，依赖对应历史构建输出（原写入 `build/terrain-exploration-20261117/`），不用于当前主干自动 CI。
 
 ## 结果边界
 

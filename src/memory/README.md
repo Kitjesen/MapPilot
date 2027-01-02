@@ -13,8 +13,9 @@ and the local planner.
 
 The [episodic and spatial memory notes](../../docs/research/episodic-spatial-memory.md)
 trace a passing observation through later image recall and an explicit return
-visit. They describe the local replay, evidence limits and remaining work on
-long-term identity and persistence.
+visit; see [`GLOSSARY.md`](GLOSSARY.md) for the Chinese memory terminology
+(`目击`, `情景`, `空间记忆`, `任务记忆`, `现场确认`). They describe the local
+replay, evidence limits and remaining work on long-term identity and persistence.
 
 ## What is active today
 

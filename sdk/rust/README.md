@@ -1,6 +1,6 @@
 # LingTu Rust SDK
 
-Blocking external Rust client for the LingTu Gateway HTTP, SSE and WebSocket APIs, normally served on port 5050. This crate lives independently of the Python Host and native runtime. Its version follows the LingTu 2.3.0 release.
+Blocking external Rust client for the LingTu Gateway HTTP, SSE and WebSocket APIs, normally served on port 5050. This crate lives independently of the Python Host and native runtime. Its version tracks the root `VERSION` file (see `sdk/rust/Cargo.toml`).
 
 ## Build and use
 

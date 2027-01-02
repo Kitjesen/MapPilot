@@ -19,4 +19,4 @@ bash scripts/build/build_mapd.sh
 cargo test --release -p lingtu_maps_rt -p lingtu_map_core_rs
 ```
 
-See [prune/README.md](prune/README.md) for DUFOMap cleanup details.
+See [prune.md](prune.md) for DUFOMap cleanup details.

@@ -164,7 +164,7 @@ exposes `visual_servo` find/follow/stop; `find` and `follow`
 remain motion-capable commands guarded by Gateway safety policy, while `stop`
 only releases visual-servo ownership.
 
-The Inspection tab mounts `InspectionWorkbench`. It lists persisted routes and recently retained tasks, lets the operator explicitly select the task being inspected, loads route revisions, builds routes only from locations bound to the selected map revision, saves or deletes routes, submits a persisted revision as one `task_id`, and shows the bounded native event timeline for that exact task. SSE causes an immediate task refresh but does not itself become task authority. Route editing is no-motion; start and resume are motion-capable; pause and cancel are state-changing controls that reduce or stop motion.
+The Inspection surface (`MapInspectionPoints.tsx` and `InspectionCalendar.tsx`) lists persisted routes and recently retained tasks, lets the operator explicitly select the task being inspected, loads route revisions, builds routes only from locations bound to the selected map revision, saves or deletes routes, submits a persisted revision as one `task_id`, and shows the bounded native event timeline for that exact task. SSE causes an immediate task refresh but does not itself become task authority. Route editing is no-motion; start and resume are motion-capable; pause and cancel are state-changing controls that reduce or stop motion.
 
 **在地图中查看/编辑** brings a saved route on the active map into Scene. Save
 workbench edits before switching. Point actions, dwell, yaw, enabled state and
@@ -260,7 +260,7 @@ Faded points do not write
 depth, so a faint ceiling does not mask the points below it. Robot, path and
 goal overlays remain visible. Returning to **所有高度** restores normal point opacity
 and picking across the source cloud.
-Source PCD, OctoMap, SLAM, global planning and local collision inputs are
+Source PCD, `.nav/` navigation cache, SLAM, global planning and local collision inputs are
 unchanged. Blank, faint or hidden space is not a traversability statement.
 Ordinary goal picking still uses the actual robot-body height even when viewing
 another floor in **固定**; use explicit 3D surface picking for a different-height
@@ -388,11 +388,16 @@ npm run build
 | `src/services/api.ts` | centralized REST client and command receipt formatting |
 | `src/components/SceneView.tsx` | 3D scene, single-target and continuous-route controls, saved map drawer, map/SLAM actions |
 | `src/services/routeDraft.ts` | ordered continuous-route draft operations and one save-then-start submission |
-| `src/components/MapView.tsx` | saved map CRUD and point cloud preview |
-| `src/components/RobotStatusPanel.tsx` | current Product, environment, readiness, localization, and map status |
+| `src/components/MapView.tsx` | saved map CRUD and point cloud preview (`MapLibrary.tsx`, `MapEditor.tsx`, `PointCloudViewer.tsx`) |
+| `src/components/CurrentTaskCard.tsx` | current task progress, pause/resume/cancel, and active status |
+| `src/components/LocalizationCard.tsx` | localization status and relocalization controls |
 | `src/components/SlamStatusPanel.tsx` | read-only native SLAM metrics and relocalization action |
 | `src/components/RuntimeDataflowView.tsx` | read-only Product motion/topic observability |
-| `src/components/InspectionWorkbench.tsx` | persisted inspection route editing, native mission control, status, and verified evidence review |
+| `src/components/MapInspectionPoints.tsx` | map-bound inspection points and schedules (`InspectionCalendar.tsx`) |
+| `src/components/RecordingPanel.tsx` | live stream telemetry, recording control, and historical playback (`RecordingHistory.tsx`) |
+| `src/components/AgentConversation.tsx` | natural-language operator conversation & recipe UI |
+| `src/components/GeographicPlanner.tsx` | geographic map search and waypoint planning panel |
+| `src/components/TeleopPanel.tsx` | keyboard and gamepad manual takeover controls |
 | `scripts/gateway-smoke.mjs` | read-only Gateway contract smoke |
 
 ## Notes

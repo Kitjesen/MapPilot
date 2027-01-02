@@ -23,6 +23,6 @@ PLY为ASCII，字段顺序 `x y z nx ny nz intensity ring return label`；无逐
 全部文件完成ZIP解码/CRC、PLY头/字段、实际行数和落盘字节检查；数值/label/return完整解析限740帧、25949978点，含每种雷达12个时间等分代表帧。Livox样本有3个 `return=0` 点，含义未确认；最稀疏帧只有29点，保留源值并处理密度波动。
 
 - [下载清单](download-manifest.json)：来源、文件与精确字节。
-- [逐帧记录](metadata/cloud-files.jsonl) · [结构/数值检查范围](metadata/zip-inspection.json) · [时间与重复检查](metadata/sequence-audit.json)。
+- 本地未跟踪校验记录：`metadata/cloud-files.jsonl`、`metadata/zip-inspection.json`、`metadata/sequence-audit.json`。
 
 数据许可尚未确认；官网页脚许可仅能确认网站许可。

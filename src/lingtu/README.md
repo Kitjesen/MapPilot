@@ -191,7 +191,7 @@ The complete external contract is documented in [API](../../docs/api.md).
 Product behavior is declared in `config/system/products/*.yaml`.
 Assembly translates `host.capabilities` into Modules and contributes the
 Product's final topics, capabilities, and navigation values to the private
-execution snapshot. ProductControl applies `--set` during compilation;
+execution snapshot. ProductControl applies session `parameter_overrides` during compilation;
 runners execute that snapshot. `RunPlan` is its current internal file format,
 not a second public lifecycle API.
 

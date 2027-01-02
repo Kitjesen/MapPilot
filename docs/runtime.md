@@ -77,8 +77,8 @@ current run.
 | LiDAR/IMU | `src/kernels/drivers/livox_lidar/` | MID-360 / MID-360S ingestion and typed Zenoh publication |
 | SLAM | `src/kernels/slam/slam_rt/` | Mapping/localization, status, snapshot, and relocalization |
 | Maps | `src/kernels/maps/maps_rt/` | Live layers, scene, SaveMap, artifacts, and saved-map lifecycle |
-| Traversability | `src/kernels/nav/nav_rt/` | Unique `/nav/traversability` control-risk writer |
-| Navigation | `src/kernels/nav/nav_rt/` and `src/kernels/nav/nav_core/` | Goal lifecycle, planning, tracking, and final command arbitration |
+| Traversability | `src/kernels/nav/traversability_rt/` | Unique `/nav/traversability` control-risk writer (`lingtu_traversability_dds`) |
+| Navigation | `src/kernels/nav/nav_rt/` and `src/kernels/nav/toponav/` | Goal lifecycle, 3D planning, tracking, and final command arbitration (`navd`) |
 | Driver | `src/kernels/drivers/motion_core/` | Unique robot hardware writer |
 | Host | `src/runtime/` and `src/gateway/` | Gateway, Agent, MCP, semantic behavior, and low-rate adapters |
 
@@ -254,7 +254,7 @@ new map ID, or switch maps through ProductControl before modifying the old one.
 | Artifact | Role |
 | --- | --- |
 | `map.pcd`, `metadata.json` | Required canonical source and metadata |
-| `octomap.ot` | Current native navigation artifact |
+| `.nav/` | Prebuilt `toponav` multi-level 3D surface graph cache (generated at `SaveMap` commit; `octomap.ot` retained only for legacy/compat consumers) |
 | `poses.txt`, `scan_origin.txt`, `patches/` | Required for a saved-ray navigation artifact; optional only for preview/diagnostic maps |
 | `occupancy.npz` | Default save output; consumed by saved-map exploration |
 | `esdf.npz`, `traversability.npz` | Explicit offline build outputs; not required by default save or 3D navigation |

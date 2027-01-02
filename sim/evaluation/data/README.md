@@ -31,14 +31,7 @@ URLs, licenses, sensor topics, point-time capability, ground-truth type, and
 the intended regression use. Raw datasets remain outside git under
 `$LINGTU_DATASET_ROOT`.
 
-List the catalog:
-
-```bash
-python tools/datasets/public_slam_dataset.py list
-python tools/datasets/public_slam_dataset.py list --json
-```
-
-Recommended order:
+Recommended evaluation sequence:
 
 1. `aist-driving-mid360`: small transport/importer smoke only; its published
    PointCloud2 point-time fields have not been asserted by the catalog.
@@ -53,54 +46,26 @@ Recommended order:
 6. `aliw-farm-mid360`: off-road vibration and feature-sparse robustness; it
    has no independent absolute trajectory reference.
 
-Create a replay manifest after downloading a sequence:
-
-```bash
-python tools/datasets/public_slam_dataset.py manifest \
-  aist-hard-localization-mid360 \
-  "$LINGTU_DATASET_ROOT/aist-hard/outdoor_hard_01a" \
-  "$LINGTU_DATASET_ROOT/normalized/aist-hard" \
-  --sequence outdoor_hard_01a \
-  --write "$LINGTU_DATASET_ROOT/normalized/aist-hard/outdoor_hard_01a.replay.json"
-```
-
-Dataset-specific ROS readers run only in an offline compatibility environment.
-They must emit normalized JSONL and preserve source ordering and timestamps:
+Normalized offline replay inputs preserve source ordering and timestamps:
 
 ```json
 {"type":"imu","timestamp_ns":1000,"gyro":[0.1,-0.2,0.3],"acc":[0.0,0.0,9.80665]}
 {"type":"cloud","timestamp_ns":2000,"points":[{"x":1.0,"y":2.0,"z":3.0,"intensity":42.0,"offset_time_ns":17,"tag":0,"line":0,"flags":0}]}
 ```
 
-Convert normalized records to the existing native LTU1 replay format:
-
-```bash
-python tools/datasets/normalized_lidar_imu_to_ltu1.py \
-  normalized.jsonl sensors.ltu
-```
-
-Missing point-level time is rejected by default. For transport/runtime smoke
-only, it may be made explicit:
-
-```bash
-python tools/datasets/normalized_lidar_imu_to_ltu1.py \
-  --allow-undeskewed normalized.jsonl sensors.ltu
-```
-
-An output with nonzero `undeskewed_points` is not valid evidence for LTLIO
-frontend accuracy, time synchronization, or motion compensation.
-
-Validate and replay through the same native path used by MID-360 capture:
+Validate and replay prepared LTU1 `.ltu` streams through the same native path
+used by MID-360 capture:
 
 ```bash
 livox_sdk2_stream --validate-records < sensors.ltu
 livox_sdk2_stream --stdin-records --dds --replay-rate 1.0 < sensors.ltu
 ```
 
-The catalog's `conversion_adapter` field names the required source-specific
-offline adapter contract. The dependency-free normalized-JSONL-to-LTU1
-converter is implemented now; raw ROS bag readers remain host-side tooling and
-must not become a product runtime dependency.
+The catalog's `conversion_adapter` field names the source-specific offline
+adapter contract; raw ROS bag readers remain host-side offline tooling and must
+not become a product runtime dependency. Any replay stream with missing
+point-level timestamps (`undeskewed_points > 0`) is transport smoke only and is
+not valid evidence for LTLIO frontend accuracy or motion compensation.
 
 ## Cleanup Policy
 

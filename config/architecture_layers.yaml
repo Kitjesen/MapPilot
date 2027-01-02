@@ -67,7 +67,6 @@ layers:
       - src/decision/
       - src/memory/
       - src/localization/
-      - src/maps/
       - src/lingtu/__init__.py
       - src/lingtu/README.md
       - tests/lingtu/
@@ -77,7 +76,6 @@ layers:
     intent: Hot-path algorithm implementations and future Rust/FFI/native kernels, kept below Module adapters.
     owns:
       - src/kernels/
-      - src/native/
 
   - id: L6_cli_deploy
     title: Product Control And Deploy
@@ -97,13 +95,12 @@ layers:
 
 import_boundaries:
   package_forbidden_roots:
-    message: [runtime, lingtu, diagnostics, gateway, nav, drivers, perception, decision, localization, maps, memory]
+    message: [runtime, lingtu, diagnostics, gateway, nav, drivers, perception, decision, localization, memory]
     gateway: [nav, perception, decision, drivers, slam]
     nav: [perception, decision, drivers, gateway]
     perception: [nav, decision, drivers, gateway]
     decision: [nav, drivers, gateway, localization]
     drivers: [nav, perception, decision, gateway]
-    maps: [nav, perception, decision, drivers, gateway]
     runtime:
       - diagnostics
       - nav

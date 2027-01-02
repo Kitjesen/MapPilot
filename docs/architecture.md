@@ -25,14 +25,16 @@ model call paths and code-reading order, use the
 | Term | Exact meaning |
 | --- | --- |
 | `env` | Outer runtime environment; public values are exactly `real` and `sim` |
-| Product | Immutable, env-independent operating-mode declaration |
-| RunPlan | Internal immutable execution snapshot produced for ProductControl; not a public lifecycle object |
-| ProductControl | Only public owner of a complete Product lifecycle transaction in one fixed env |
-| Host | Managed Python process containing Gateway, Agent, adapters, and selected Modules |
-| Module | Typed in-process Host runtime unit |
-| DDS | Native typed cross-process data plane |
-| RobotConfig | Static physical robot, device, and calibration data used by `real` |
-| Endpoint | Concrete HTTP, DDS, or native-service access point |
+| `Profile` | Startup hardware assembly (`standard`, `camera`, `semantic` under `config/system/profiles/`) launched once via `lingtu up` |
+| `Mode` | Online zero-restart operating state (`teleop`, `teleop_avoid`, `map`, `nav`, `explore` under `config/system/modes/`) switched via `RuntimeModeController` |
+| `Product` | Immutable, env-independent operating-mode declaration (`config/system/products/`) |
+| `RunPlan` | Internal immutable execution snapshot produced for ProductControl; not a public lifecycle object |
+| `ProductControl` | Only public owner of a complete Product lifecycle transaction in one fixed env |
+| `Host` | Managed Python process containing Gateway, Agent, adapters, and selected Modules |
+| `Module` | Typed in-process Host runtime unit |
+| `DDS` | Native typed cross-process data plane (implemented over Zenoh 1.x + SHM + OMG XCDR1 via `lingtu_zenoh_bus`; legacy `dds` names retained) |
+| `RobotConfig` | Static physical robot, device, and calibration data (`config/robots/<vendor>/<model>/robot.yaml`) used by `real` |
+| `Endpoint` | Concrete HTTP, DDS/Zenoh, or native-service access point |
 
 Host module assembly is internal. DDS does not own Product policy.
 RobotConfig does not select a runtime mode. An Endpoint is not an env.
@@ -129,42 +131,39 @@ separate public-network, SFU, and board-performance qualification.
 
 ## Dependency direction
 
-```text
-All Modules -> runtime foundations, contracts, messages, registry, utilities
+High layers may depend on lower layers only; all Host Modules depend on
+`src/runtime/`. Waypoint and path dispatch are message flow, not package
+dependencies. Reuse existing factories, registries, and runtime messages before
+importing a concrete backend across an owner boundary.
 
-nav/        must not import perception/, decision/, drivers/, gateway/
-perception/ must not import nav/, decision/, drivers/, gateway/
-decision/   consumes perception through runtime messages
-drivers/    must not import nav/ or semantic code except lazy registration
-gateway/    must not import nav/, semantic/, or drivers/
-```
-
-Waypoint and path dispatch are message flow, not package dependencies. Reuse
-existing factories, registries, and runtime messages before importing a
-concrete backend across an owner boundary.
+Exact package-to-package forbidden import roots and composition exceptions are
+machine-enforced in [`config/architecture_layers.yaml`](../config/architecture_layers.yaml)
+and checked by `python tools/validate/validate_architecture_boundaries.py`.
 
 ## Functional ownership
 
 | Source owner | Responsibility |
 | --- | --- |
 | `src/runtime/` | Host Module framework, internal assembly, shared contracts, messages, and registry |
-| `src/lingtu/` | ProductControl lifecycle, internal resolution, and real/sim process control |
-| `src/nav/` | Navigation command surface and native planning, tracking, safety, and control |
-| `src/maps/` | Live map services, map packages, artifacts, and saved-map lifecycle |
-| `src/localization/` | SLAM, localization, relocalization, and normalized status |
-| `src/drivers/` | Physical and simulation device I/O |
-| `src/perception/` | Detection, tracking, reconstruction, and scene products |
-| `src/decision/` | Goal resolution, semantic planning, and visual-servo intent |
+| `src/lingtu/` | ProductControl lifecycle, `RuntimeModeController`, internal resolution, and real/sim process control |
+| `src/nav/` | Python navigation command/skill facade and native client adapters (planning/control live in `src/kernels/nav/`) |
+| `src/kernels/maps/` | Pure-Rust live map services (`mapd`), saved-map lifecycle (`lingtu-mapctl`), and DUFOMap `prune` |
+| `src/localization/` | Python localization status & `slamctl` adapters (LTLIO/PGO live in `src/kernels/slam/`) |
+| `src/drivers/` | Physical and simulation device I/O adapters (native drivers live in `src/kernels/drivers/`) |
+| `src/perception/` | Detection, TensorRT wrappers, tracking, scene graph, and reconstruction (hot kernels in `src/kernels/perception/`) |
+| `src/decision/` | Goal resolution, semantic planning, and agent task orchestration |
 | `src/memory/` | Semantic, episodic, spatial, and temporal memory |
-| `src/gateway/` | REST, SSE, WebSocket, MCP, validation, and status projection |
+| `src/gateway/` | Python Host REST, SSE, WebSocket, MCP, validation, and status projection (native field gateway in `src/kernels/gateway/`) |
+| `src/message/` · `src/transport/` · `src/diagnostics/` | Wire topic/IDL contracts, `lingtu_zenoh_bus` Python ctypes client, and field readiness checks |
+| `src/kernels/` | Pure-Rust workspace ([`Cargo.toml`](../Cargo.toml), [`src/kernels/README.md`](../src/kernels/README.md)) owning real-time field hot paths |
 
 Semantic memory is a read/query layer around native map identity. It may keep
 objects, places, relations, and observation history, but it does not duplicate
 occupancy, collision geometry, elevation, traversability, or saved-map
 lifecycle. Store details and current gaps live in [Memory](../src/memory/README.md).
 
-Hot-path native code lives in pure-Rust crates under `src/kernels/`.
-The package structure is described in [`src/README.md`](../src/README.md).
+See [`src/README.md`](../src/README.md) and [`src/kernels/README.md`](../src/kernels/README.md)
+for the complete directory and workspace crate maps.
 
 ### Localization layout
 
@@ -176,13 +175,12 @@ they are not competing estimators:
 | --- | --- | --- | --- |
 | `src/kernels/slam/lidar_frontend/` | Rust crate (`lingtu_slam_core`) | per `slamd` process | LTLIO ESKF, deskew, ikd-tree, localizability, 3D-BBS, planar ICP |
 | `src/kernels/slam/slam_rt/` | Rust runtime (`slamd`, `slamctl`) | resident field process | Zenoh transport, lifecycle, status, map/odom, save/load, relocalization |
-| `src/kernels/slam/map_opt_core/` | Rust crate + tools (`lt_pgo`, `lt_loop_verify`) | online worker / save-time job | keyframe graph, loop verification, PGO, map-bundle optimization and PCD/pose I/O |
+| `src/kernels/slam/map_opt_core/` | Rust crate (`rlib`, linked by `slamd`/`mapd`) | online worker / save-time job | keyframe graph, loop verification, PGO, map-bundle optimization and PCD/pose I/O |
 | `src/localization/adapters/` | Python adapter | Host process | normalized localization status and native `slamctl` calls |
 
 The production call path is `drivers -> slam_rt (slamd) -> lidar_frontend / map_opt_core`;
 `slam_rt` owns Zenoh I/O, relocalization, and Product lifecycle while `lidar_frontend`
-and `map_opt_core` own the pure-Rust numerical kernels. `ContractBackend` in
-`slam_rt/src/slam_session.rs` is a test seam; it is not a field estimator.
+and `map_opt_core` own the pure-Rust numerical kernels.
 
 Use [`src/localization/README.md`](../src/localization/README.md) for the
 directory-level contract and reading order. Do not add a second `slam2`,
@@ -255,10 +253,13 @@ is the explicit request to release that hold and continue the same task; the
 generic control-resume request only releases the hold and does not continue a
 paused task. Estop is latched and clearing it does not replay old commands.
 
-The default operator sample age limit is 0.35 s; the maximum source lease is
-2 s. Valid incoming samples renew the source lease. The web session requests
-1 s and sends held input every 20 ms, so these limits do not cap the length of
-a teleoperation session. Lease expiry and command freshness are different facts.
+The standalone `navd` operator sample age limit defaults to 0.35 s
+(`config/system/settings/teleop.yaml` configures `cmd_max_age_s: 0.60` for
+shared Products); native `navd` defaults `lease_ttl_ms` to 1500 ms and clamps
+explicit leases to `[100, 60_000]` ms (`src/kernels/nav/nav_rt/src/navd.rs`). Valid incoming samples renew the source
+lease. The web session requests 1 s and sends held input every 20 ms, so these
+limits do not cap the length of a teleoperation session. Lease expiry and
+command freshness are different facts.
 
 Once a task is paused, its coordinator does not publish steady velocity zeros.
 The endpoint owns the current operator output and its no-output zero fallback;
@@ -331,45 +332,14 @@ clock, pose, or configuration authority. See [Simulation](./simulation.md).
 
 ## Repository and install layout
 
-`src/` owns source, `sim/` owns simulation composition, and
-`config/system/envs/{real,sim}.yaml` owns environment mapping.
+`src/` owns source ([`src/README.md`](../src/README.md)), `sim/` owns simulation
+composition ([`sim/README.md`](../sim/README.md)), `config/system/` owns
+profiles/modes/products/env mappings ([`config/system/README.md`](../config/system/README.md)),
+and `config/robots/` owns robot calibration ([`config/robots/README.md`](../config/robots/README.md)).
+Build and install staging (`build/ -> install/ -> dist/` and `/opt/lingtu/current`)
+are documented in [`scripts/build/README.md`](../scripts/build/README.md) and
+[`scripts/deploy/README.md`](../scripts/deploy/README.md).
 
-| Path | Meaning |
-| --- | --- |
-| `src/` | Functional-owner source tree |
-| `sim/` | Simulation workspace; not a third public env |
-| `config/system/envs/` | `real` and `sim` implementation mappings |
-| `build/`, `install/`, `dist/` | Compile, install-stage, and release outputs |
-
-Generated artifacts move through:
-
-```text
-build/ -> install/<platform>-<arch>/<config>/ -> dist/
-```
-
-The install prefix contains `bin/`, `lib/`, `etc/lingtu/`, and
-`share/lingtu/`. The production root is
-`/opt/lingtu/current/{bin,lib,etc/lingtu,share/lingtu}`.
-
-Do not create a tracked root `bin/` or root `real/` tree. Repository placement
-details live in [`src/README.md`](../src/README.md),
-[`sim/README.md`](../sim/README.md), and
-[`scripts/README.md`](../scripts/README.md).
-
-## Sources of truth
-
-| Subject | Authority |
-| --- | --- |
-| Product and env | `config/system/` |
-| Product control | `src/lingtu/` |
-| Host graph | `src/runtime/` |
-| Robot, device, calibration | `config/robots/` and `config/devices.yaml` |
-| Native algorithms and services | Their owning crates under `src/kernels/` |
-| Simulation | `sim/` |
-| REST and MCP | `src/gateway/{navigation,maps,routes}/` and Module `@skill` methods |
-| Topics, payloads, wire enums | `src/message/topics/`, `src/message/idl/` |
-| Frames and physical calibration | `src/runtime/tf/frames.py`, RobotConfig |
-
-Current operational behavior is detailed in [Runtime](./runtime.md). Evidence
-and open work belong in [Testing](./testing.md) and [Roadmap](./roadmap.md),
-not in this contract.
+Do not create a tracked root `bin/` or root `real/` tree. Current operational
+behavior is detailed in [Runtime](./runtime.md); evidence and open work belong
+in [Testing](./testing.md) and [Roadmap](./roadmap.md).

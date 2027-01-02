@@ -1,6 +1,6 @@
 # Dynablox 室内动态物体与坡道数据
 
-本地目录：`D:\inovxio\brain\lingtu\datasets\slam\dynablox`。
+本地目录：`datasets/slam/dynablox/`（本仓库相对路径）。
 
 **已下载 2 个完整处理后序列并逐条读取验证，合计 4,209,484,064 bytes（约 4.21 GB）。** 用于补室内动态物体、低处残影、坡道及遮挡场景；未跑算法 benchmark。
 
@@ -24,7 +24,7 @@
 ## 真实验证范围
 
 - 从官方新 ETH Research Collection 公开文件端点，用 HTTP Range 读取 ZIP64 中央目录，只取上述两条完整 bag 的压缩成员；没有下载整个 ZIP。压缩流完整、展开字节数与中央目录相符、ROS bag V2.0 头正确。
-- 使用项目现有 `tools.datasets.elevator_bag_to_ltu1.Ros1Bag` 完整读取两个包的所有 chunk/消息；各话题 bag 时间无倒退；检查每帧 PointCloud2 数据长度和布局，统计所有点数。点云首帧为 128×1024、48 bytes/point、`os_lidar` 坐标系；字段含 XYZ、intensity、t、ring 等。
+- 历史检查记录：当时使用已归档的 `tools.datasets.elevator_bag_to_ltu1.Ros1Bag` 完整读取两个包的所有 chunk/消息；各话题 bag 时间无倒退；检查每帧 PointCloud2 数据长度和布局，统计所有点数。点云首帧为 128×1024、48 bytes/point、`os_lidar` 坐标系；字段含 XYZ、intensity、t、ring 等。
 - 具体来源 URL、Range、大小与状态见 `download-manifest.json`；所有官方文件地址见 `metadata/official-files.json`；逐包话题及首帧 TF/点云结构见 `metadata/indoor-inspection.json`、`metadata/ramp_2-inspection.json`。
 - 旧 ETH robotics 下载端点 HTTPS 握手 EOF；新端点曾 HTTP 429，等待后恢复 HTTP 206。此历史问题已恢复，不代表当前数据缺失。
 - 未转换 LTU、未跑算法、未修改生产代码或传感器标定。processed 点云已去畸变，后续接入不能当作未处理的 raw cloud 重复去畸变。

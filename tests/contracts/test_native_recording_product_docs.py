@@ -7,7 +7,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 GUIDE = ROOT / "docs" / "operations.md"
 API = ROOT / "docs" / "api.md"
-IMPLEMENTATION = ROOT / "src" / "native" / "recording" / "README.md"
+IMPLEMENTATION = ROOT / "src" / "kernels" / "recording" / "README.md"
 
 
 def _read(path: Path) -> str:

@@ -22,14 +22,14 @@ The resulting wheel and source archive are in `build/sdk/dist`. Both contain the
 SDK sources and can be installed outside the repository.
 
 ```sh
-python -m pip install --force-reinstall --no-deps build/sdk/dist/lingtu_sdk-2.3.0-py3-none-any.whl
+python -m pip install --force-reinstall --no-deps build/sdk/dist/lingtu_sdk-*.whl
 lingtu-sdk --help
 ```
 
 Install the extra when using live point clouds, camera frames or teleoperation.
 
 ```sh
-python -m pip install --force-reinstall "build/sdk/dist/lingtu_sdk-2.3.0-py3-none-any.whl[websocket]"
+python -m pip install --force-reinstall "build/sdk/dist/lingtu_sdk-*.whl[websocket]"
 ```
 
 ```python
@@ -76,6 +76,6 @@ route editing, evidence review and downloads. Synchronous and asynchronous
 clients expose the same operations. Product switching requires the expected
 session identity and retains the owning transaction's complete response.
 
-Local builds currently share the main project's 2.3.0 version. The install
+Local builds inherit the main project's version from root `pyproject.toml`. The install
 commands force replacement so that a newly built archive updates an existing
 local build with the same version.

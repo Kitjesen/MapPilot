@@ -13,14 +13,19 @@ from urllib.parse import unquote
 ROOT = Path(__file__).resolve().parents[2]
 SCAN_ROOTS = (
     ROOT,
+    ROOT / "artifacts",
+    ROOT / "config",
+    ROOT / "datasets",
+    ROOT / "docker",
     ROOT / "docs",
-    ROOT / "src",
-    ROOT / "sim",
+    ROOT / "paper",
     ROOT / "scripts",
+    ROOT / "sdk",
+    ROOT / "sim",
+    ROOT / "src",
+    ROOT / "tests",
     ROOT / "tools",
     ROOT / "web",
-    ROOT / "config",
-    ROOT / "cli",
 )
 SKIP_PARTS = {
     ".git",

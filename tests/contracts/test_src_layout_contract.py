@@ -10,10 +10,8 @@ FUNCTIONAL_ROOTS = {
     "kernels",
     "lingtu",
     "localization",
-    "maps",
     "memory",
     "message",
-    "native",
     "nav",
     "perception",
     "runtime",
@@ -25,14 +23,12 @@ SOURCE_FAMILIES = {
         "decision",
         "drivers",
         "localization",
-        "maps",
         "memory",
         "nav",
         "perception",
     },
     "Runtime platform": {"diagnostics", "gateway", "message", "runtime", "transport"},
     "Shared compute": {"kernels"},
-    "Shared native": {"native"},
 }
 
 

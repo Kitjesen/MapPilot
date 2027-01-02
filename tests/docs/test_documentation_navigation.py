@@ -6,24 +6,12 @@ import re
 from pathlib import Path
 from urllib.parse import unquote
 
-from tools.validate.validate_docs import _is_external_evidence_link
+from tools.validate.validate_docs import DOCS_MARKDOWN, _is_external_evidence_link
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 DOCS_ROOT = REPOSITORY_ROOT / "docs"
 
-DOCUMENT_NAMES = (
-    "README.md",
-    "product.md",
-    "getting-started.md",
-    "architecture.md",
-    "runtime.md",
-    "simulation.md",
-    "development.md",
-    "operations.md",
-    "api.md",
-    "testing.md",
-    "roadmap.md",
-)
+DOCUMENT_NAMES = tuple(sorted(DOCS_MARKDOWN))
 CURATED_PAGES = tuple(DOCS_ROOT / name for name in DOCUMENT_NAMES)
 
 MARKDOWN_LINK = re.compile(r"(?<!!)\[[^\]]*\]\(([^)]+)\)")

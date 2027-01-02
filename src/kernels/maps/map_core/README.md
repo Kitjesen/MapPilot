@@ -34,7 +34,8 @@ Compatibility facade crate (`std`-only) re-exporting LingTu's three acyclic map 
 
 - `src/kernels/maps/maps_rt` (`mapd`, `lingtu-mapctl`)
 - `src/kernels/slam/slam_rt` (`slamd`, `slamctl`)
-- `src/kernels/nav/nav_rt` (`navd`, `lingtu_traversability_dds`)
+- `src/kernels/nav/nav_rt` (`navd`)
+- `src/kernels/nav/traversability_rt` (`lingtu_traversability_dds`)
 - `src/kernels/maps/map_core/src/bin/prune.rs` (`prune`)
 
 ## Under-floor cleanup

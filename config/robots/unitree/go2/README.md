@@ -825,7 +825,7 @@ accumulated 层仍使用既有更新策略，不能把这项修改说成所有�
 > `prune.visibility_surface_v4`，第 2、3 项的 `isProtected`/body Z 保护已不再决定删点；
 > 报告中遗留的计数与第 4 项的静态阶段表也已删除。研究地面分割和 ERASOR2
 > 已归入 `research/maps/`。当前行为及未解决的玻璃反例见
-> [prune 说明](../../../../src/maps/prune/README.md) 和
+> [prune 说明](../../../../src/kernels/maps/prune.md) 和
 > 清理边界与对比详见保存前修剪契约。
 
 1. **雷达质量信息没有充分使用。** `src/localization/slam/cpp/fastlio.cpp::toPclCloud`

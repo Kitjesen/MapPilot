@@ -4,7 +4,7 @@ Pure-Rust, ROS-free 3D navigation and planning stack for quadruped robots. All
 online planning, 3D collision checking, trajectory optimization, recovery, and
 motion arbitration run natively inside `navd` over typed Zenoh/XCDR1 topics.
 
-## 5-Layer Architecture & Acyclic Crate DAG
+## 4-Layer Architecture & Acyclic Crate DAG
 
 ```text
   Saved map (.pcd + .nav cache)          Live LiDAR + Depth + Odom/TF + Glass
@@ -37,7 +37,7 @@ motion arbitration run natively inside `navd` over typed Zenoh/XCDR1 topics.
                    operator_keyboard:   low-latency native WASD Zenoh keyboard teleop
                               │
                               ▼
-                   /nav/cmd_vel  ──►  lingtu-driver  ──►  Robot Hardware
+                   /nav/cmd_vel  ──►  lingtu_driver  ──►  Robot Hardware
 ```
 
 Crate dependency direction (strictly acyclic — `nav_rt` has zero dependency on `explore_rt`, `traversability_rt`, `operator_keyboard`, or `sim_adapters`):
@@ -58,19 +58,19 @@ nav_client (CLI + C ABI) ──────────────────�
 
 | Crate | Path | Responsibility | Does Not Own |
 | --- | --- | --- | --- |
-| `lingtu_toponav` | `toponav/` | Split into `toponav::offline` (`.pcd` + `poses.txt` trajectory prior -> `.nav/` cache compiler, invoked by `toponav3d_headless --prebuild` and automatically on `SaveMap` commit in `maps_rt`) and `toponav::online` (`PlannerSession`, ALT/A* global route search, ground query, no-go & temporary blockage overlays) | Live sensor fusion, local velocity control, Zenoh I/O |
-| `lingtu_nav_sensors` | `nav_sensors/` | `transform` (`RigidTransform`, `TransformBuffer`, `is_tf_jump_at_body`, `is_tf_jump_thresh`), `depth_shm` (`DepthShmReader`), `depth_supplement` (`DepthSupplementFilter`, `DepthFrame`, `DepthIntrinsics`), `glass_barrier` (`GlassBarrierTracker`) | Voxel maps, planning, motion arbitration |
-| `lingtu_nav_geom` | `nav_geom/` | `BodyProfile3d` (quadruped upper/lower body, 4-wheel support, stair pitch) and `scan_grid/` (`LtScanGridConfig`, `grid`, `view`, `view_braking`, `support_cache`, `obb`: pure-Rust 3D occupancy, braking sweep, sub-voxel `hit_bounds`, dropoff checks) | Map lifecycle, trajectory optimization |
-| `lingtu_nav_local` | `nav_local/` | `local_map/` (`hit_bounds`, `bitops`, `raycast`, `roll`, `pack`: rolling 3D voxel ring + lazy inflation), `LocalSurfaceClassifier` (support/stairs/cliffs), `LocalEsdf3d` (lazy Z-band EDT), `MotionLayer` (dynamic velocity prediction), `DynAStar` | Global map storage, final command output |
-| `lingtu_nav_ctrl` | `nav_ctrl/` | `Mppi3dController` (3D trajectory rollout & actuator-lag-aware shaper), `teleop_avoid` (`TeleopAvoidPlanner` assisted obstacle/cliff avoidance), `control` (`LtNavSmoother` + final pitched 3D safety gate), `NavFsm`, `RotateRecovery`, `nav_gates` | Zenoh transport, operator leases |
-| `lingtu_nav_core` | `nav_core/` | Thin compatibility facade re-exporting `nav_geom`, `nav_local`, `nav_ctrl` | New logic |
-| `lingtu_nav_mission` | `nav_mission/` | Multi-point `WaypointMission` execution model, route ordering optimization, dwell/loop/return-home policies, and atomic checkpoint persistence | Live sensors, Zenoh runtime transport, velocity control |
-| `lingtu_nav_rt` | `nav_rt/` | Sole `navd` daemon (`bin/navd.rs` + `bin/navd/{active_goal,autonomy_step,commands,control_tick,goal_flow,lifecycle,loop_run,mapless,semantic_views,status,tests,waypoint_flow}`, `navd/{config,execution_grid,gates}`, `navd/scene/{mod,grid_cache,global_worker,async_scene}`), `GeofenceStore`, thin `teleop_avoid` scene adapter | Exploration/traversability daemons, CLI tools, mock simulators, sensor drivers, hardware motor framing (`lingtu-driver`) |
-| `lingtu_traversability_rt` | `traversability_rt/` | Standalone `lingtu_traversability_dds` binary + Zenoh 3D rolling traversability & exploration snapshot runtime | `navd` motion arbitration |
-| `lingtu_explore_rt` | `../explore/explore_rt/` | Standalone `lingtu_explore_dds` binary + Zenoh exploration control state machine | `navd` motion arbitration |
-| `lingtu_operator_keyboard` | `operator_keyboard/` | Standalone native Rust WASD keyboard teleop binary over direct Zenoh bus | Autonomy planning or safety gates |
-| `lingtu_nav_client` | `nav_client/` | Pure-Rust Zenoh client, `lingtu_nav_control` CLI binary, and C ABI bridge for Host/Python adapters | Navigation state or arbitration |
-| `lingtu_inspection_core_rs` | `inspection_core/` | Inspection route state machine and persistence | Motion planning or safety |
+| `lingtu_toponav` | [`toponav/`](toponav/Cargo.toml) | Split into `toponav::offline` (`.pcd` + `poses.txt` trajectory prior -> `.nav/` cache compiler, invoked by `toponav3d_headless --prebuild` and automatically on `SaveMap` commit in `maps_rt`) and online search (`toponav::planner`, `toponav::session`: ALT/A* global route search, ground query, no-go & temporary blockage overlays) | Live sensor fusion, local velocity control, Zenoh I/O |
+| `lingtu_nav_sensors` | [`nav_sensors/`](nav_sensors/Cargo.toml) | `transform` (`RigidTransform`, `TransformBuffer`, `is_tf_jump_at_body`, `is_tf_jump_thresh`), `depth_shm` (`DepthShmReader`), `depth_supplement` (`DepthSupplementFilter`, `DepthFrame`, `DepthIntrinsics`), `glass_barrier` (`GlassBarrierTracker`) | Voxel maps, planning, motion arbitration |
+| `lingtu_nav_geom` | [`nav_geom/`](nav_geom/Cargo.toml) | `BodyProfile3d` (quadruped upper/lower body, 4-wheel support, stair pitch) and `scan_grid/` (`LtScanGridConfig`, `grid`, `view`, `view_braking`, `support_cache`, `obb`: pure-Rust 3D occupancy, braking sweep, sub-voxel `hit_bounds`, dropoff checks) | Map lifecycle, trajectory optimization |
+| `lingtu_nav_local` | [`nav_local/`](nav_local/Cargo.toml) | `local_map/` (`hit_bounds`, `bitops`, `raycast`, `roll`, `pack`: rolling 3D voxel ring + lazy inflation), `LocalSurfaceClassifier` (support/stairs/cliffs), `LocalEsdf3d` (lazy Z-band EDT), `MotionLayer` (dynamic velocity prediction), `DynAStar` | Global map storage, final command output |
+| `lingtu_nav_ctrl` | [`nav_ctrl/`](nav_ctrl/Cargo.toml) | `Mppi3dController` (3D trajectory rollout & actuator-lag-aware shaper), `teleop_avoid` (`TeleopAvoidPlanner` assisted obstacle/cliff avoidance), `control` (`LtNavSmoother` + final pitched 3D safety gate), `NavFsm`, `RotateRecovery`, `nav_gates` | Zenoh transport, operator leases |
+| `lingtu_nav_core` | [`nav_core/`](nav_core/Cargo.toml) | Thin compatibility facade re-exporting `nav_geom`, `nav_local`, `nav_ctrl` | New logic |
+| `lingtu_nav_mission` | [`nav_mission/`](nav_mission/Cargo.toml) | Multi-point `WaypointMission` execution model, route ordering optimization, dwell/loop/return-home policies, and atomic checkpoint persistence | Live sensors, Zenoh runtime transport, velocity control |
+| `lingtu_nav_rt` | [`nav_rt/`](nav_rt/Cargo.toml) | Sole `navd` daemon (`bin/navd/` control loop, active goal, commands, lifecycle, mapless, status; `navd/` config, gates, execution grid, async scene), `GeofenceStore`, thin `teleop_avoid` scene adapter | Exploration/traversability daemons, CLI tools, mock simulators, sensor drivers, hardware motor framing (`lingtu_driver`) |
+| `lingtu_traversability_rt` | [`traversability_rt/`](traversability_rt/Cargo.toml) | Standalone `lingtu_traversability_dds` binary + Zenoh 3D rolling traversability & exploration snapshot runtime | `navd` motion arbitration |
+| `lingtu_explore_rt` | [`../explore/explore_rt/`](../explore/explore_rt/Cargo.toml) | Standalone `lingtu_explore_dds` binary + Zenoh exploration control state machine | `navd` motion arbitration |
+| `lingtu_operator_keyboard` | [`operator_keyboard/`](operator_keyboard/Cargo.toml) | Standalone native Rust WASD keyboard teleop binary over direct Zenoh bus | Autonomy planning or safety gates |
+| `lingtu_nav_client` | [`nav_client/`](nav_client/Cargo.toml) | Pure-Rust Zenoh client, `lingtu_nav_control` CLI binary, and C ABI bridge for Host/Python adapters | Navigation state or arbitration |
+| `lingtu_inspection_core_rs` | [`inspection_core/`](inspection_core/Cargo.toml) | Inspection route state machine and persistence | Motion planning or safety |
 
 ## Tick-by-Tick Execution Flow (`navd`)
 
