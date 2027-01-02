@@ -4,7 +4,9 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use crate::common::{fast_set_with_capacity, LtMapBounds, LtMapPointXyz, MapError, MapResult};
+use crate::common::{
+    fast_floor_i64, fast_set_with_capacity, LtMapBounds, LtMapPointXyz, MapError, MapResult,
+};
 
 const MAX_FIELDS: usize = 256;
 const MAX_SCALARS: usize = 65_536;
@@ -58,14 +60,10 @@ struct ScalarLayout {
     z_byte: usize,
 }
 
-#[inline]
+#[inline(always)]
 pub fn is_finite_point(p: LtMapPointXyz) -> bool {
-    p.x.is_finite()
-        && p.y.is_finite()
-        && p.z.is_finite()
-        && p.x.abs() < 1.0e7
-        && p.y.abs() < 1.0e7
-        && p.z.abs() < 1.0e7
+    // IEEE-754: `NaN.abs() < 1e7` and `(±Inf).abs() < 1e7` are all false.
+    (p.x.abs() < 1.0e7) & (p.y.abs() < 1.0e7) & (p.z.abs() < 1.0e7)
 }
 
 fn parse_positive_usize(s: &str) -> Option<usize> {
@@ -385,46 +383,85 @@ pub fn lzf_decompress(input: &[u8], out_size: usize) -> Option<Vec<u8>> {
     let mut out = vec![0u8; out_size];
     let mut ip = 0usize;
     let mut op = 0usize;
-    while ip < input.len() {
+    let in_len = input.len();
+    while ip < in_len {
         let control = input[ip] as usize;
         ip += 1;
         if control < 32 {
             let length = control + 1;
-            if ip.checked_add(length)? > input.len() || op.checked_add(length)? > out_size {
+            let ip_end = ip.checked_add(length)?;
+            let op_end = op.checked_add(length)?;
+            if ip_end > in_len || op_end > out_size {
                 return None;
             }
-            out[op..op + length].copy_from_slice(&input[ip..ip + length]);
-            ip += length;
-            op += length;
+            out[op..op_end].copy_from_slice(&input[ip..ip_end]);
+            ip = ip_end;
+            op = op_end;
             continue;
         }
         let mut length = control >> 5;
         if length == 7 {
-            if ip >= input.len() {
+            if ip >= in_len {
                 return None;
             }
             length += input[ip] as usize;
             ip += 1;
         }
-        if ip >= input.len() {
+        if ip >= in_len {
             return None;
         }
         let back = ((control & 0x1f) << 8) + (input[ip] as usize) + 1;
         ip += 1;
         length += 2;
-        if back > op || op.checked_add(length)? > out_size {
+        let op_end = op.checked_add(length)?;
+        if back > op || op_end > out_size {
             return None;
         }
         let src = op - back;
         if back >= length {
             out.copy_within(src..src + length, op);
-            op += length;
         } else if back == 1 {
             let byte = out[src];
-            out[op..op + length].fill(byte);
-            op += length;
+            out[op..op_end].fill(byte);
+        } else if back == 4 {
+            let p = [out[src], out[src + 1], out[src + 2], out[src + 3]];
+            let p8 = [p[0], p[1], p[2], p[3], p[0], p[1], p[2], p[3]];
+            let mut chunks = out[op..op_end].chunks_exact_mut(8);
+            for c in &mut chunks {
+                c.copy_from_slice(&p8);
+            }
+            let rem = chunks.into_remainder();
+            rem.copy_from_slice(&p8[..rem.len()]);
+        } else if back == 8 {
+            let mut p8 = [0u8; 8];
+            p8.copy_from_slice(&out[src..src + 8]);
+            let mut chunks = out[op..op_end].chunks_exact_mut(8);
+            for c in &mut chunks {
+                c.copy_from_slice(&p8);
+            }
+            let rem = chunks.into_remainder();
+            rem.copy_from_slice(&p8[..rem.len()]);
+        } else if back == 12 {
+            let mut p48 = [0u8; 48];
+            p48[..12].copy_from_slice(&out[src..src + 12]);
+            p48.copy_within(0..12, 12);
+            p48.copy_within(0..24, 24);
+            let mut chunks = out[op..op_end].chunks_exact_mut(48);
+            for c in &mut chunks {
+                c.copy_from_slice(&p48);
+            }
+            let rem = chunks.into_remainder();
+            rem.copy_from_slice(&p48[..rem.len()]);
+        } else if back <= 32 {
+            let mut pat = [0u8; 32];
+            pat[..back].copy_from_slice(&out[src..src + back]);
+            let mut chunks = out[op..op_end].chunks_exact_mut(back);
+            for c in &mut chunks {
+                c.copy_from_slice(&pat[..back]);
+            }
+            let rem = chunks.into_remainder();
+            rem.copy_from_slice(&pat[..rem.len()]);
         } else {
-            // Overlapping match: seed initial period then double via vectorized copy_within.
             let mut copied = back;
             out.copy_within(src..src + back, op);
             while copied < length {
@@ -432,8 +469,8 @@ pub fn lzf_decompress(input: &[u8], out_size: usize) -> Option<Vec<u8>> {
                 out.copy_within(op..op + step, op + copied);
                 copied += step;
             }
-            op += length;
         }
+        op = op_end;
     }
     (op == out_size).then_some(out)
 }
@@ -472,17 +509,57 @@ fn append_binary_points_from_slice(
     out: &mut Vec<LtMapPointXyz>,
 ) {
     let stride = layout.byte_stride;
-    let mut offset = 0usize;
-    for _ in 0..point_count {
+    let total_bytes = point_count * stride;
+    let slice = &payload[..total_bytes];
+    if stride == 12 && layout.x_byte == 0 && layout.y_byte == 4 && layout.z_byte == 8 {
+        const BATCH: usize = 64;
+        let mut batch = [LtMapPointXyz::default(); BATCH];
+        let mut chunks = slice.chunks_exact(BATCH * 12);
+        for chunk in &mut chunks {
+            let mut all_ok = true;
+            for (dst, rec) in batch.iter_mut().zip(chunk.chunks_exact(12)) {
+                let pt = LtMapPointXyz {
+                    x: f32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]),
+                    y: f32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]),
+                    z: f32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]),
+                };
+                all_ok &= is_finite_point(pt);
+                *dst = pt;
+            }
+            if all_ok {
+                out.extend_from_slice(&batch);
+            } else {
+                for &pt in &batch {
+                    if is_finite_point(pt) {
+                        out.push(pt);
+                    }
+                }
+            }
+        }
+        for rec in chunks.remainder().chunks_exact(12) {
+            let pt = LtMapPointXyz {
+                x: f32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]),
+                y: f32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]),
+                z: f32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]),
+            };
+            if is_finite_point(pt) {
+                out.push(pt);
+            }
+        }
+        return;
+    }
+    let xb = layout.x_byte;
+    let yb = layout.y_byte;
+    let zb = layout.z_byte;
+    for rec in slice.chunks_exact(stride) {
         let pt = LtMapPointXyz {
-            x: read_le_f32(payload, offset + layout.x_byte),
-            y: read_le_f32(payload, offset + layout.y_byte),
-            z: read_le_f32(payload, offset + layout.z_byte),
+            x: read_le_f32(rec, xb),
+            y: read_le_f32(rec, yb),
+            z: read_le_f32(rec, zb),
         };
         if is_finite_point(pt) {
             out.push(pt);
         }
-        offset += stride;
     }
 }
 
@@ -1144,9 +1221,9 @@ pub fn filter_pcd_points(
     let mut out = Vec::with_capacity(bounded.len());
     for pt in bounded {
         let key = (
-            ((pt.x as f64) * inv).floor() as i64,
-            ((pt.y as f64) * inv).floor() as i64,
-            ((pt.z as f64) * inv).floor() as i64,
+            fast_floor_i64((pt.x as f64) * inv),
+            fast_floor_i64((pt.y as f64) * inv),
+            fast_floor_i64((pt.z as f64) * inv),
         );
         if seen.insert(key) {
             out.push(pt);

@@ -162,6 +162,22 @@ pub fn fast_set_with_capacity<K>(cap: usize) -> FastHashSet<K> {
     HashSet::with_capacity_and_hasher(cap, BuildHasherDefault::<FastKeyHasher>::default())
 }
 
+/// Branchless inline floor to `i64`, avoiding CRT `floor()` calls on targets without SSE4.1.
+/// Exact for every finite `f64` in `[i64::MIN as f64, 9223372036854774784.0]`.
+#[inline(always)]
+pub fn fast_floor_i64(x: f64) -> i64 {
+    let i = x as i64;
+    i - i64::from(x < (i as f64))
+}
+
+/// Branchless inline floor to `i32`, avoiding CRT `floorf()` calls on targets without SSE4.1.
+/// Exact for every finite `f32` in `[i32::MIN as f32, 2147483520.0]`.
+#[inline(always)]
+pub fn fast_floor_i32(x: f32) -> i32 {
+    let i = x as i32;
+    i - i32::from(x < (i as f32))
+}
+
 /// Tightly packed 3D float32 point matching `lingtu::maps::PointXyz`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

@@ -12,7 +12,8 @@
 use std::collections::VecDeque;
 
 use lingtu_map_io::common::{
-    fast_map_with_capacity, fast_set_with_capacity, FastHashMap, FastHashSet, LtMapPointXyz,
+    fast_floor_i64, fast_map_with_capacity, fast_set_with_capacity, FastHashMap, FastHashSet,
+    LtMapPointXyz,
 };
 
 use crate::dufo::{LtMapDufoPointXyzi, LtMapDufoPose, PoseTransform};
@@ -73,11 +74,11 @@ fn cell_coord(v: f64) -> Option<i32> {
     if !v.is_finite() {
         return None;
     }
-    let c = (v / CELL_M).floor() as i64;
-    if c < -(MAX_CELL as i64) || c > MAX_CELL as i64 {
+    let q = v * (1.0 / CELL_M);
+    if q < -(MAX_CELL as f64) || q > MAX_CELL as f64 {
         return None;
     }
-    Some(c as i32)
+    Some(fast_floor_i64(q) as i32)
 }
 
 #[inline(always)]

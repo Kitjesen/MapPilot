@@ -35,7 +35,9 @@
 
 use std::collections::VecDeque;
 
-use lingtu_map_io::common::{fast_map_with_capacity, fast_set_with_capacity, FastHashMap};
+use lingtu_map_io::common::{
+    fast_floor_i64, fast_map_with_capacity, fast_set_with_capacity, FastHashMap,
+};
 use crate::dufo::{LtMapDufoPointXyzi, LtMapDufoPose, PoseTransform};
 
 /// Points at least this far below the local floor are candidates.
@@ -402,16 +404,16 @@ impl FloorEvidence {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn quant_cell(v: f64, step: f64) -> Option<i32> {
     if !v.is_finite() {
         return None;
     }
-    let q = (v / step).floor();
+    let q = v / step;
     if q.abs() > MAX_CELL as f64 {
         return None;
     }
-    Some(q as i32)
+    Some(fast_floor_i64(q) as i32)
 }
 
 #[inline]

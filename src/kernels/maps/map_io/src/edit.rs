@@ -4,8 +4,8 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
 use crate::common::{
-    fast_map_with_capacity, fast_set_with_capacity, FastHashMap, LtMapBounds, LtMapPointXyz,
-    MapError, MapResult,
+    fast_floor_i64, fast_map_with_capacity, fast_set_with_capacity, FastHashMap, LtMapBounds,
+    LtMapPointXyz, MapError, MapResult,
 };
 
 pub const LT_MAP_EDIT_UNKNOWN: u32 = 0;
@@ -578,9 +578,9 @@ fn filter_voxel(points: &PointStore<'_>, selected: &mut Vec<usize>, voxel_size: 
     selected.retain(|&i| {
         let p = points.get(i);
         let key = (
-            (p.x as f64 * inverse).floor() as i64,
-            (p.y as f64 * inverse).floor() as i64,
-            (p.z as f64 * inverse).floor() as i64,
+            fast_floor_i64(p.x as f64 * inverse),
+            fast_floor_i64(p.y as f64 * inverse),
+            fast_floor_i64(p.z as f64 * inverse),
         );
         seen.insert(key)
     });
@@ -621,12 +621,26 @@ fn filter_statistical(
     *selected = kept;
 }
 
+const EDIT_CELL_LIMIT: i64 = (1 << 20) - 2;
+const EDIT_CELL_BIAS: i64 = 1 << 20;
+
+#[inline(always)]
+fn pack_edit_cell(kx: i64, ky: i64, kz: i64) -> u64 {
+    let ux = (kx + EDIT_CELL_BIAS) as u64;
+    let uy = (ky + EDIT_CELL_BIAS) as u64;
+    let uz = (kz + EDIT_CELL_BIAS) as u64;
+    (ux << 42) | (uy << 21) | uz
+}
+
 /// Flat CSR 3D spatial hash grid for O(1) fixed-radius neighbor queries.
+/// Packs cell coordinates into `u64` keys and iterates cell-by-cell so each cell's
+/// `<= 26` neighbor buckets are looked up once per cell rather than once per point.
 struct RadiusHashGrid {
     radius_sq: f64,
     query_xyz: Vec<[f64; 3]>,
-    query_keys: Vec<(i64, i64, i64)>,
-    cell_map: FastHashMap<(i64, i64, i64), u32>,
+    pt_cell: Vec<u32>,
+    cell_coords: Vec<(i32, i32, i32)>,
+    cell_map: FastHashMap<u64, u32>,
     offsets: Vec<u32>,
     pt_xyz: Vec<[f64; 3]>,
     pt_idx: Vec<usize>,
@@ -639,42 +653,56 @@ impl RadiusHashGrid {
         }
         let inv_cell = 1.0 / radius;
         let n = selected.len();
+        let est_cells = (n / 4).max(16);
         let mut query_xyz = Vec::with_capacity(n);
-        let mut query_keys = Vec::with_capacity(n);
-        let mut cell_map: FastHashMap<(i64, i64, i64), u32> = fast_map_with_capacity(n / 4 + 16);
-        let mut counts: Vec<u32> = Vec::with_capacity(n / 4 + 16);
+        let mut cell_map: FastHashMap<u64, u32> = fast_map_with_capacity(est_cells);
+        let mut cell_coords: Vec<(i32, i32, i32)> = Vec::with_capacity(est_cells);
+        let mut counts: Vec<u32> = Vec::with_capacity(est_cells);
         let mut pt_cell: Vec<u32> = Vec::with_capacity(n);
+        let mut last_key = u64::MAX;
+        let mut last_cid = 0u32;
 
         for &src_idx in selected {
             let p = points.get(src_idx);
             let q = [p.x as f64, p.y as f64, p.z as f64];
-            let sx = (q[0] * inv_cell).floor();
-            let sy = (q[1] * inv_cell).floor();
-            let sz = (q[2] * inv_cell).floor();
-            if !sx.is_finite()
-                || !sy.is_finite()
-                || !sz.is_finite()
-                || sx.abs() > 1e15
-                || sy.abs() > 1e15
-                || sz.abs() > 1e15
+            let sx = q[0] * inv_cell;
+            let sy = q[1] * inv_cell;
+            let sz = q[2] * inv_cell;
+            if !sx.is_finite() || !sy.is_finite() || !sz.is_finite() {
+                return None;
+            }
+            let kx = fast_floor_i64(sx);
+            let ky = fast_floor_i64(sy);
+            let kz = fast_floor_i64(sz);
+            if kx.abs() >= EDIT_CELL_LIMIT
+                || ky.abs() >= EDIT_CELL_LIMIT
+                || kz.abs() >= EDIT_CELL_LIMIT
             {
                 return None;
             }
-            let key = (sx as i64, sy as i64, sz as i64);
-            let cid = match cell_map.get(&key) {
-                Some(&id) => {
-                    counts[id as usize] += 1;
-                    id
-                }
-                None => {
-                    let id = counts.len() as u32;
-                    cell_map.insert(key, id);
-                    counts.push(1);
-                    id
-                }
+            let key = pack_edit_cell(kx, ky, kz);
+            let cid = if key == last_key {
+                counts[last_cid as usize] += 1;
+                last_cid
+            } else {
+                let id = match cell_map.get(&key) {
+                    Some(&id) => {
+                        counts[id as usize] += 1;
+                        id
+                    }
+                    None => {
+                        let id = counts.len() as u32;
+                        cell_map.insert(key, id);
+                        cell_coords.push((kx as i32, ky as i32, kz as i32));
+                        counts.push(1);
+                        id
+                    }
+                };
+                last_key = key;
+                last_cid = id;
+                id
             };
             query_xyz.push(q);
-            query_keys.push(key);
             pt_cell.push(cid);
         }
 
@@ -699,7 +727,8 @@ impl RadiusHashGrid {
         Some(Self {
             radius_sq: radius * radius,
             query_xyz,
-            query_keys,
+            pt_cell,
+            cell_coords,
             cell_map,
             offsets,
             pt_xyz,
@@ -708,70 +737,215 @@ impl RadiusHashGrid {
     }
 
     #[inline]
-    fn has_at_least(&self, query: usize, min_count: usize) -> bool {
-        let q = self.query_xyz[query];
-        let (kx, ky, kz) = self.query_keys[query];
-        let r2 = self.radius_sq;
-        let mut count = 0usize;
-        // Check own voxel first for fast early exit on dense surfaces.
-        if let Some(&cid) = self.cell_map.get(&(kx, ky, kz)) {
-            let s = self.offsets[cid as usize] as usize;
-            let e = self.offsets[cid as usize + 1] as usize;
-            for p in &self.pt_xyz[s..e] {
-                if dist_sq(q, *p) <= r2 {
-                    count += 1;
-                    if count >= min_count {
-                        return true;
-                    }
-                }
-            }
-        }
+    fn collect_other_neighbors(&self, cid: usize, out: &mut [u32; 26]) -> usize {
+        let (kx, ky, kz) = self.cell_coords[cid];
+        let (kx, ky, kz) = (kx as i64, ky as i64, kz as i64);
+        let mut len = 0usize;
         for dx in -1..=1 {
             for dy in -1..=1 {
                 for dz in -1..=1 {
                     if dx == 0 && dy == 0 && dz == 0 {
                         continue;
                     }
-                    let Some(&cid) = self.cell_map.get(&(kx + dx, ky + dy, kz + dz)) else {
-                        continue;
-                    };
-                    let s = self.offsets[cid as usize] as usize;
-                    let e = self.offsets[cid as usize + 1] as usize;
-                    for p in &self.pt_xyz[s..e] {
-                        if dist_sq(q, *p) <= r2 {
-                            count += 1;
-                            if count >= min_count {
-                                return true;
+                    if let Some(&nb) = self.cell_map.get(&pack_edit_cell(kx + dx, ky + dy, kz + dz))
+                    {
+                        out[len] = nb;
+                        len += 1;
+                    }
+                }
+            }
+        }
+        len
+    }
+
+    /// Evaluates `count_within_radius >= min_count` for every point, iterating cell-by-cell
+    /// so each cell's `<= 26` neighbor buckets are looked up once per cell instead of per point.
+    fn mark_min_neighbors(&self, min_count: usize) -> Vec<u8> {
+        let n = self.query_xyz.len();
+        let num_cells = self.cell_coords.len();
+        let r2 = self.radius_sq;
+
+        let eval_cell = |cid: usize, nbs: &mut [u32; 26], out: &mut Vec<(usize, u8)>| {
+            let s0 = self.offsets[cid] as usize;
+            let e0 = self.offsets[cid + 1] as usize;
+            let own_slice = &self.pt_xyz[s0..e0];
+            let own_idx = &self.pt_idx[s0..e0];
+            let own_len = e0 - s0;
+
+            // Fast bounding-box diameter check: if every point in this cell is within `r` of
+            // every other point and `own_len >= min_count`, all points pass with zero checks.
+            if own_len >= min_count {
+                let mut bmin = own_slice[0];
+                let mut bmax = own_slice[0];
+                for &p in &own_slice[1..] {
+                    bmin[0] = bmin[0].min(p[0]);
+                    bmin[1] = bmin[1].min(p[1]);
+                    bmin[2] = bmin[2].min(p[2]);
+                    bmax[0] = bmax[0].max(p[0]);
+                    bmax[1] = bmax[1].max(p[1]);
+                    bmax[2] = bmax[2].max(p[2]);
+                }
+                let ex = bmax[0] - bmin[0];
+                let ey = bmax[1] - bmin[1];
+                let ez = bmax[2] - bmin[2];
+                if ex * ex + ey * ey + ez * ez <= r2 {
+                    for &qi in own_idx {
+                        out.push((qi, 1));
+                    }
+                    return;
+                }
+            }
+
+            let mut nbs_loaded = false;
+            let mut nb_len = 0usize;
+            for local in 0..own_len {
+                let q = own_slice[local];
+                let mut count = 0usize;
+                for &p in own_slice {
+                    if dist_sq(q, p) <= r2 {
+                        count += 1;
+                        if count >= min_count {
+                            break;
+                        }
+                    }
+                }
+                if count < min_count {
+                    if !nbs_loaded {
+                        nb_len = self.collect_other_neighbors(cid, nbs);
+                        nbs_loaded = true;
+                    }
+                    'nb_loop: for &nb_cid in &nbs[..nb_len] {
+                        let ns = self.offsets[nb_cid as usize] as usize;
+                        let ne = self.offsets[nb_cid as usize + 1] as usize;
+                        for &p in &self.pt_xyz[ns..ne] {
+                            if dist_sq(q, p) <= r2 {
+                                count += 1;
+                                if count >= min_count {
+                                    break 'nb_loop;
+                                }
                             }
                         }
                     }
                 }
+                if count >= min_count {
+                    out.push((own_idx[local], 1));
+                }
             }
-        }
-        false
-    }
+        };
 
-    #[inline]
-    fn for_each_within_radius(&self, query: usize, mut f: impl FnMut(usize)) {
-        let q = self.query_xyz[query];
-        let (kx, ky, kz) = self.query_keys[query];
-        let r2 = self.radius_sq;
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                for dz in -1..=1 {
-                    let Some(&cid) = self.cell_map.get(&(kx + dx, ky + dy, kz + dz)) else {
-                        continue;
-                    };
-                    let s = self.offsets[cid as usize] as usize;
-                    let e = self.offsets[cid as usize + 1] as usize;
-                    for slot in s..e {
-                        if dist_sq(q, self.pt_xyz[slot]) <= r2 {
-                            f(self.pt_idx[slot]);
+        let mut flags = vec![0u8; n];
+        if n < 100_000 || num_cells < 64 {
+            let mut nbs = [0u32; 26];
+            for cid in 0..num_cells {
+                let s0 = self.offsets[cid] as usize;
+                let e0 = self.offsets[cid + 1] as usize;
+                let own_slice = &self.pt_xyz[s0..e0];
+                let own_idx = &self.pt_idx[s0..e0];
+                let own_len = e0 - s0;
+                if own_len >= min_count {
+                    let mut bmin = own_slice[0];
+                    let mut bmax = own_slice[0];
+                    for &p in &own_slice[1..] {
+                        bmin[0] = bmin[0].min(p[0]);
+                        bmin[1] = bmin[1].min(p[1]);
+                        bmin[2] = bmin[2].min(p[2]);
+                        bmax[0] = bmax[0].max(p[0]);
+                        bmax[1] = bmax[1].max(p[1]);
+                        bmax[2] = bmax[2].max(p[2]);
+                    }
+                    let ex = bmax[0] - bmin[0];
+                    let ey = bmax[1] - bmin[1];
+                    let ez = bmax[2] - bmin[2];
+                    if ex * ex + ey * ey + ez * ez <= r2 {
+                        for &qi in own_idx {
+                            flags[qi] = 1;
                         }
+                        continue;
+                    }
+                }
+                let mut nbs_loaded = false;
+                let mut nb_len = 0usize;
+                for local in 0..own_len {
+                    let q = own_slice[local];
+                    let mut count = 0usize;
+                    for &p in own_slice {
+                        if dist_sq(q, p) <= r2 {
+                            count += 1;
+                            if count >= min_count {
+                                break;
+                            }
+                        }
+                    }
+                    if count < min_count {
+                        if !nbs_loaded {
+                            nb_len = self.collect_other_neighbors(cid, &mut nbs);
+                            nbs_loaded = true;
+                        }
+                        'nb_loop: for &nb_cid in &nbs[..nb_len] {
+                            let ns = self.offsets[nb_cid as usize] as usize;
+                            let ne = self.offsets[nb_cid as usize + 1] as usize;
+                            for &p in &self.pt_xyz[ns..ne] {
+                                if dist_sq(q, p) <= r2 {
+                                    count += 1;
+                                    if count >= min_count {
+                                        break 'nb_loop;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if count >= min_count {
+                        flags[own_idx[local]] = 1;
                     }
                 }
             }
+            return flags;
         }
+
+        let workers = std::thread::available_parallelism()
+            .map(|t| t.get())
+            .unwrap_or(2)
+            .clamp(2, 6);
+        let cells_per = num_cells.div_ceil(workers);
+        let parts: Vec<Vec<(usize, u8)>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..workers)
+                .map(|w| {
+                    let c0 = w * cells_per;
+                    let c1 = (c0 + cells_per).min(num_cells);
+                    s.spawn(move || {
+                        let mut nbs = [0u32; 26];
+                        let mut local_out = Vec::with_capacity(n / workers + 64);
+                        for cid in c0..c1 {
+                            eval_cell(cid, &mut nbs, &mut local_out);
+                        }
+                        local_out
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for part in parts {
+            for (qi, f) in part {
+                flags[qi] = f;
+            }
+        }
+        flags
+    }
+
+    /// Precomputes flat CSR neighbor cell lists (including self) for O(1) lookup during BFS.
+    fn build_cell_neighbors(&self) -> (Vec<u32>, Vec<u32>) {
+        let num_cells = self.cell_coords.len();
+        let mut nb_offsets = Vec::with_capacity(num_cells + 1);
+        let mut nb_ids = Vec::with_capacity(num_cells * 12);
+        let mut tmp = [0u32; 26];
+        nb_offsets.push(0u32);
+        for cid in 0..num_cells {
+            nb_ids.push(cid as u32);
+            let k = self.collect_other_neighbors(cid, &mut tmp);
+            nb_ids.extend_from_slice(&tmp[..k]);
+            nb_offsets.push(nb_ids.len() as u32);
+        }
+        (nb_offsets, nb_ids)
     }
 }
 
@@ -782,33 +956,7 @@ fn filter_radius(points: &PointStore<'_>, selected: &mut Vec<usize>, op: &LtMapE
     let min_pts = op.min_points as usize;
     let n = selected.len();
     if let Some(grid) = RadiusHashGrid::try_build(points, selected, op.radius) {
-        let workers = if n >= 65_536 {
-            std::thread::available_parallelism()
-                .map(|t| t.get())
-                .unwrap_or(1)
-                .clamp(1, 4)
-        } else {
-            1
-        };
-        let mut keep_flags = vec![0u8; n];
-        if workers <= 1 {
-            for (i, flag) in keep_flags.iter_mut().enumerate() {
-                *flag = u8::from(grid.has_at_least(i, min_pts));
-            }
-        } else {
-            let chunk_len = n.div_ceil(workers);
-            std::thread::scope(|s| {
-                let grid_ref = &grid;
-                for (band, chunk) in keep_flags.chunks_mut(chunk_len).enumerate() {
-                    let base = band * chunk_len;
-                    s.spawn(move || {
-                        for (off, flag) in chunk.iter_mut().enumerate() {
-                            *flag = u8::from(grid_ref.has_at_least(base + off, min_pts));
-                        }
-                    });
-                }
-            });
-        }
+        let keep_flags = grid.mark_min_neighbors(min_pts);
         let mut kept = Vec::with_capacity(n);
         for (i, &src_idx) in selected.iter().enumerate() {
             if keep_flags[i] != 0 {
@@ -835,77 +983,71 @@ fn filter_clusters(points: &PointStore<'_>, selected: &mut Vec<usize>, op: &LtMa
     let n = selected.len();
     let min_neighbors = op.neighbors as usize;
     let min_cluster = op.min_cluster_points as usize;
-    if let Some(grid) = RadiusHashGrid::try_build(points, selected, op.radius) {
-        // Precompute core-point flags in parallel on large clouds with early-exit at `min_neighbors`.
-        let workers = if n >= 65_536 {
-            std::thread::available_parallelism()
-                .map(|t| t.get())
-                .unwrap_or(1)
-                .clamp(1, 4)
-        } else {
-            1
-        };
-        let mut is_core = vec![0u8; n];
-        if workers <= 1 {
-            for (i, flag) in is_core.iter_mut().enumerate() {
-                *flag = u8::from(grid.has_at_least(i, min_neighbors));
-            }
-        } else {
-            let chunk_len = n.div_ceil(workers);
-            std::thread::scope(|s| {
-                let grid_ref = &grid;
-                for (band, chunk) in is_core.chunks_mut(chunk_len).enumerate() {
-                    let base = band * chunk_len;
-                    s.spawn(move || {
-                        for (off, flag) in chunk.iter_mut().enumerate() {
-                            *flag = u8::from(grid_ref.has_at_least(base + off, min_neighbors));
-                        }
-                    });
-                }
-            });
-        }
+    if let Some(mut grid) = RadiusHashGrid::try_build(points, selected, op.radius) {
+        let is_core = grid.mark_min_neighbors(min_neighbors);
+        let (nb_offsets, nb_ids) = grid.build_cell_neighbors();
+        let num_cells = grid.cell_coords.len();
+        // Mutable end cursor per cell: points assigned to any cluster are swap-removed past
+        // `active_end[cid]` so BFS evaluates each point's neighbors at most once.
+        let mut active_end: Vec<u32> = grid.offsets[1..=num_cells].to_vec();
+        let r2 = grid.radius_sq;
 
         let unassigned = usize::MAX;
         let mut labels = vec![unassigned; n];
-        let mut visited = vec![false; n];
         let mut sizes: Vec<usize> = Vec::new();
         let mut pending: Vec<usize> = Vec::new();
 
         for i in 0..n {
-            if visited[i] {
-                continue;
-            }
-            visited[i] = true;
-            if is_core[i] == 0 {
+            if labels[i] != unassigned || is_core[i] == 0 {
                 continue;
             }
             let label = sizes.len();
             let mut size = 1usize;
             labels[i] = label;
             pending.clear();
-            grid.for_each_within_radius(i, |neighbor| {
-                if labels[neighbor] == unassigned {
-                    labels[neighbor] = label;
-                    size += 1;
-                    pending.push(neighbor);
-                }
-            });
+            pending.push(i);
+
             let mut next = 0usize;
             while next < pending.len() {
                 let point = pending[next];
                 next += 1;
-                if visited[point] {
+                if is_core[point] == 0 {
                     continue;
                 }
-                visited[point] = true;
-                if is_core[point] != 0 {
-                    grid.for_each_within_radius(point, |neighbor| {
-                        if labels[neighbor] == unassigned {
+                let q = grid.query_xyz[point];
+                let cid = grid.pt_cell[point] as usize;
+                let nbs_s = nb_offsets[cid] as usize;
+                let nbs_e = nb_offsets[cid + 1] as usize;
+                for &nb_cid_u32 in &nb_ids[nbs_s..nbs_e] {
+                    let nb_cid = nb_cid_u32 as usize;
+                    let start = grid.offsets[nb_cid] as usize;
+                    let mut end = active_end[nb_cid] as usize;
+                    if start >= end {
+                        continue;
+                    }
+                    let mut slot = start;
+                    while slot < end {
+                        let neighbor = grid.pt_idx[slot];
+                        if labels[neighbor] != unassigned {
+                            end -= 1;
+                            grid.pt_xyz.swap(slot, end);
+                            grid.pt_idx.swap(slot, end);
+                            continue;
+                        }
+                        if dist_sq(q, grid.pt_xyz[slot]) <= r2 {
                             labels[neighbor] = label;
                             size += 1;
-                            pending.push(neighbor);
+                            if is_core[neighbor] != 0 {
+                                pending.push(neighbor);
+                            }
+                            end -= 1;
+                            grid.pt_xyz.swap(slot, end);
+                            grid.pt_idx.swap(slot, end);
+                            continue;
                         }
-                    });
+                        slot += 1;
+                    }
+                    active_end[nb_cid] = end as u32;
                 }
             }
             sizes.push(size);

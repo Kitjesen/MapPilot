@@ -12,8 +12,8 @@ use std::fmt::Write as _;
 use std::sync::OnceLock;
 
 use lingtu_map_io::common::{
-    fast_map_with_capacity, format_f64_json, json_escape_into, FastHashMap, LtMapPointXyz,
-    MapError, MapResult,
+    fast_floor_i64, fast_map_with_capacity, format_f64_json, json_escape_into, FastHashMap,
+    LtMapPointXyz, MapError, MapResult,
 };
 
 #[repr(C)]
@@ -767,26 +767,29 @@ impl SurfaceIndex {
         let inv = 1.0 / options.resolution;
 
         if points.len() >= 65_536 {
-            let workers = std::thread::available_parallelism()
+            let max_w = std::thread::available_parallelism()
                 .map_or(1, |n| n.get())
                 .clamp(2, 8);
+            let workers = (points.len() / 65_536).clamp(2, max_w);
             let chunk_len = points.len().div_ceil(workers);
-            // Parallel packed-u64 voxel dedup into `workers` XY-sharded buckets (preserving
-            // strict `(x, y, z)` ordering within each shard after sort) eliminates single-
-            // threaded 1.5M-point HashMap inserts and `ColumnStore::from_entries` remapping.
             let sample_step = (points.len() / 2048).max(1);
             let mut samples: Vec<u64> = Vec::with_capacity(2048);
             let mut si = 0usize;
             while si < points.len() && samples.len() < 2048 {
                 let pt = points[si];
                 let (px, py, pz) = (pt.x as f64, pt.y as f64, pt.z as f64);
-                if px.is_finite() && py.is_finite() && pz.is_finite() {
-                    let (fx, fy, fz) = ((px * inv).floor(), (py * inv).floor(), (pz * inv).floor());
-                    if (COORD_MIN_F64..=COORD_LIMIT_F64).contains(&fx)
-                        && (COORD_MIN_F64..=COORD_LIMIT_F64).contains(&fy)
-                        && (COORD_MIN_F64..=COORD_LIMIT_F64).contains(&fz)
+                if px.is_finite() & py.is_finite() & pz.is_finite() {
+                    let (qx, qy, qz) = (px * inv, py * inv, pz * inv);
+                    if (COORD_MIN_F64..=COORD_LIMIT_F64).contains(&qx)
+                        && (COORD_MIN_F64..=COORD_LIMIT_F64).contains(&qy)
+                        && (COORD_MIN_F64..=COORD_LIMIT_F64).contains(&qz)
                     {
-                        if let Some(k) = try_pack_xyz(fx as i32, fy as i32, fz as i32) {
+                        let (ix, iy, iz) = (
+                            fast_floor_i64(qx) as i32,
+                            fast_floor_i64(qy) as i32,
+                            fast_floor_i64(qz) as i32,
+                        );
+                        if let Some(k) = try_pack_xyz(ix, iy, iz) {
                             samples.push(k & !PACK_MASK);
                         }
                     }
@@ -818,19 +821,21 @@ impl SurfaceIndex {
                             let mut overflow = Vec::new();
                             for pt in chunk {
                                 let (px, py, pz) = (pt.x as f64, pt.y as f64, pt.z as f64);
-                                if !px.is_finite() || !py.is_finite() || !pz.is_finite() {
+                                if !(px.is_finite() & py.is_finite() & pz.is_finite()) {
                                     continue;
                                 }
-                                let fx = (px * inv).floor();
-                                let fy = (py * inv).floor();
-                                let fz = (pz * inv).floor();
-                                if !(COORD_MIN_F64..=COORD_LIMIT_F64).contains(&fx)
-                                    || !(COORD_MIN_F64..=COORD_LIMIT_F64).contains(&fy)
-                                    || !(COORD_MIN_F64..=COORD_LIMIT_F64).contains(&fz)
+                                let (qx, qy, qz) = (px * inv, py * inv, pz * inv);
+                                if !(COORD_MIN_F64..=COORD_LIMIT_F64).contains(&qx)
+                                    || !(COORD_MIN_F64..=COORD_LIMIT_F64).contains(&qy)
+                                    || !(COORD_MIN_F64..=COORD_LIMIT_F64).contains(&qz)
                                 {
                                     continue;
                                 }
-                                let (x, y, z) = (fx as i32, fy as i32, fz as i32);
+                                let (x, y, z) = (
+                                    fast_floor_i64(qx) as i32,
+                                    fast_floor_i64(qy) as i32,
+                                    fast_floor_i64(qz) as i32,
+                                );
                                 if let Some(key) = try_pack_xyz(x, y, z) {
                                     let slot = &mut cache
                                         [((key.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 53) as usize];
@@ -852,10 +857,29 @@ impl SurfaceIndex {
                 handles.into_iter().map(|h| h.join().unwrap()).collect()
             });
 
-            let mut shard_inputs: Vec<Vec<u64>> = (0..num_shards).map(|_| Vec::new()).collect();
+            let mut shard_totals = vec![0usize; num_shards];
+            for (buckets, _) in &per_worker {
+                for (si, b) in buckets.iter().enumerate() {
+                    shard_totals[si] += b.len();
+                }
+            }
+            let mut shard_inputs: Vec<Vec<u64>> = Vec::with_capacity(num_shards);
             let mut all_overflow: Vec<(i32, i32, i32)> = Vec::new();
-            for (mut buckets, ov) in per_worker {
-                for (si, b) in buckets.drain(..).enumerate() {
+            let mut worker_iter = per_worker.into_iter();
+            if let Some((first_buckets, first_ov)) = worker_iter.next() {
+                for (si, mut b) in first_buckets.into_iter().enumerate() {
+                    let extra = shard_totals[si].saturating_sub(b.len());
+                    if extra > 0 {
+                        b.reserve(extra);
+                    }
+                    shard_inputs.push(b);
+                }
+                all_overflow.extend_from_slice(&first_ov);
+            } else {
+                shard_inputs.resize_with(num_shards, Vec::new);
+            }
+            for (buckets, ov) in worker_iter {
+                for (si, b) in buckets.into_iter().enumerate() {
                     shard_inputs[si].extend_from_slice(&b);
                 }
                 all_overflow.extend_from_slice(&ov);
@@ -983,21 +1007,19 @@ impl SurfaceIndex {
             let px = pt.x as f64;
             let py = pt.y as f64;
             let pz = pt.z as f64;
-            if !px.is_finite() || !py.is_finite() || !pz.is_finite() {
+            if !(px.is_finite() & py.is_finite() & pz.is_finite()) {
                 continue;
             }
-            let fx = (px * inv).floor();
-            let fy = (py * inv).floor();
-            let fz = (pz * inv).floor();
-            if !(COORD_MIN_F64..=COORD_LIMIT_F64).contains(&fx)
-                || !(COORD_MIN_F64..=COORD_LIMIT_F64).contains(&fy)
-                || !(COORD_MIN_F64..=COORD_LIMIT_F64).contains(&fz)
+            let (qx, qy, qz) = (px * inv, py * inv, pz * inv);
+            if !(COORD_MIN_F64..=COORD_LIMIT_F64).contains(&qx)
+                || !(COORD_MIN_F64..=COORD_LIMIT_F64).contains(&qy)
+                || !(COORD_MIN_F64..=COORD_LIMIT_F64).contains(&qz)
             {
                 continue;
             }
-            let x = fx as i32;
-            let y = fy as i32;
-            let z = fz as i32;
+            let x = fast_floor_i64(qx) as i32;
+            let y = fast_floor_i64(qy) as i32;
+            let z = fast_floor_i64(qz) as i32;
             let xy = pack_xy(x, y);
             let h = (xy.wrapping_mul(0x9e37_79b9_7f4a_7c15)
                 ^ (z as u32 as u64).wrapping_mul(0x517c_c1b7_2722_0a95))
@@ -1628,21 +1650,22 @@ impl SurfaceIndex {
                 "surface height query requires finite coordinates and non-negative tolerance",
             ));
         }
-        let fx = (expected[0] / self.resolution).floor();
-        let fy = (expected[1] / self.resolution).floor();
-        let flow = ((expected[2] - tolerance) / self.resolution).floor() - 1.0;
-        let fhigh = ((expected[2] + tolerance) / self.resolution).floor();
-        if !(COORD_MIN_F64..=COORD_LIMIT_F64).contains(&fx)
-            || !(COORD_MIN_F64..=COORD_LIMIT_F64).contains(&fy)
-            || !(COORD_MIN_F64..=COORD_LIMIT_F64).contains(&flow)
-            || !(COORD_MIN_F64..=COORD_LIMIT_F64).contains(&fhigh)
+        let inv_res = 1.0 / self.resolution;
+        let qx = expected[0] * inv_res;
+        let qy = expected[1] * inv_res;
+        let qlow = (expected[2] - tolerance) * inv_res;
+        let qhigh = (expected[2] + tolerance) * inv_res;
+        if !(COORD_MIN_F64..=COORD_LIMIT_F64).contains(&qx)
+            || !(COORD_MIN_F64..=COORD_LIMIT_F64).contains(&qy)
+            || !(COORD_MIN_F64..=COORD_LIMIT_F64).contains(&qlow)
+            || !(COORD_MIN_F64..=COORD_LIMIT_F64).contains(&qhigh)
         {
             return Ok(None);
         }
-        let x = fx as i32;
-        let y = fy as i32;
-        let low = flow as i32;
-        let high = fhigh as i32;
+        let x = fast_floor_i64(qx) as i32;
+        let y = fast_floor_i64(qy) as i32;
+        let low = (fast_floor_i64(qlow) - 1) as i32;
+        let high = fast_floor_i64(qhigh) as i32;
 
         let mut result: Option<f64> = None;
         for (columns, is_occupied) in [(&self.occupied, true), (&self.inferred, false)] {
