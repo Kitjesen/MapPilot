@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use crate::assembly::{merge_pose_graph_constraints, select_sequential_bridges};
 use crate::cloud_io::{
     is_valid_patch_basename, read_point_cloud, read_poses, sorted_point_cloud_files, write_poses,
-    write_transformed_clouds_pcd, write_transformed_map_pcd, Keyframe,
+    write_transformed_map_pcd, Keyframe,
 };
 use crate::loop_icp::{
     validate_keyframes, validate_loop_options, verify_loop_constraints_cached,
@@ -31,7 +31,7 @@ use crate::gnss_adaptive::{
     adapt_gnss_priors_by_lio_consistency, GnssAdaptiveConfig, GnssAdaptiveReport,
 };
 use crate::lidar_ba::{
-    hba_passes_safety_gate, run_hba_with_cancel, HbaConfig, LidarBaConfig, LidarBaReport,
+    hba_passes_safety_gate, run_hba_streaming, HbaConfig, LidarBaConfig, LidarBaReport,
 };
 use crate::pgo::{
     connected_pose_indices, solve_6dof_gravity_pgo, solve_6dof_gravity_pgo_with_gnss_alignment,
@@ -687,96 +687,80 @@ fn optimize_map_inner(
             }
         }
 
-        let mut preloaded_clouds: Option<Vec<Vec<LtMapOptPoint>>> = None;
         let mut hba_report: Option<LidarBaReport> = None;
         if measured_options.enable_lidar_ba && keyframes.len() >= 2 {
-            let loaded: Vec<Result<Vec<LtMapOptPoint>, String>> =
-                parallel_map(keyframes.len(), |i| {
-                    read_point_cloud(&map.patches_dir.join(&keyframes[i].patch_name))
-                });
-            let mut clouds_local = Vec::with_capacity(keyframes.len());
-            let mut all_loaded = true;
-            for res in loaded {
-                match res {
-                    Ok(pts) => clouds_local.push(pts),
-                    Err(_) => {
-                        all_loaded = false;
-                        break;
-                    }
-                }
+            let mut hba_cfg = HbaConfig {
+                ba: measured_options.lidar_ba.clone(),
+                ..HbaConfig::default()
+            };
+            if floor_leveling.is_some() && hba_cfg.ba.gravity_prior_sigma_rad > 0.0 {
+                // Hold leveled floor slabs horizontal while allowing fine local roll/pitch polish.
+                hba_cfg.ba.gravity_prior_sigma_rad =
+                    hba_cfg.ba.gravity_prior_sigma_rad.min(0.008);
             }
-            if all_loaded {
-                let mut hba_cfg = HbaConfig {
-                    ba: measured_options.lidar_ba.clone(),
-                    ..HbaConfig::default()
-                };
-                if floor_leveling.is_some() && hba_cfg.ba.gravity_prior_sigma_rad > 0.0 {
-                    // Hold leveled floor slabs horizontal while allowing fine local roll/pitch polish.
-                    hba_cfg.ba.gravity_prior_sigma_rad =
-                        hba_cfg.ba.gravity_prior_sigma_rad.min(0.008);
-                }
-                if let Ok((ba_kfs, ba_rep)) =
-                    run_hba_with_cancel(&keyframes, &clouds_local, &hba_cfg, cancel)
+            if let Ok((ba_kfs, ba_rep)) = run_hba_streaming(
+                &keyframes,
+                |i| read_point_cloud(&map.patches_dir.join(&keyframes[i].patch_name)),
+                &hba_cfg,
+                cancel,
+            ) {
+                if hba_passes_safety_gate(
+                    &keyframes,
+                    &ba_kfs,
+                    &measured_options.geometric_constraints,
+                    &ba_rep,
+                )
+                .is_ok()
                 {
-                    if hba_passes_safety_gate(
-                        &keyframes,
-                        &ba_kfs,
-                        &measured_options.geometric_constraints,
-                        &ba_rep,
-                    )
-                    .is_ok()
-                    {
-                        keyframes = ba_kfs;
-                        hba_report = Some(ba_rep);
-                        // Re-anchor BA-refined geometry back onto GNSS ENU while preserving all
-                        // verified non-sequential loop edges and Pass-1 adapted GNSS covariances.
-                        if !pass1_adapted_gnss.is_empty() {
-                            let loop_edges: Vec<LtMapOptEdge> = measured_options
-                                .geometric_constraints
-                                .iter()
-                                .copied()
-                                .filter(|e| e.from_index.abs_diff(e.to_index) > 1)
-                                .collect();
-                            let mut reanchor_edges = Vec::with_capacity(
-                                keyframes.len().saturating_sub(1) + loop_edges.len(),
-                            );
-                            let mut info = [0.0_f64; 21];
-                            info[0] = 200_000.0;
-                            info[6] = 200_000.0;
-                            info[11] = 200_000.0;
-                            info[15] = 2_500.0;
-                            info[18] = 2_500.0;
-                            info[20] = 2_500.0;
-                            for i in 0..keyframes.len().saturating_sub(1) {
-                                reanchor_edges.push(LtMapOptEdge {
-                                    from_index: i,
-                                    to_index: i + 1,
-                                    pose_from_to: between_poses(keyframes[i].pose, keyframes[i + 1].pose),
-                                    information_upper: info,
-                                    ..Default::default()
-                                });
-                            }
-                            reanchor_edges.extend(loop_edges);
-                            let mut reanchor_opts = measured_options.clone();
-                            reanchor_opts.geometric_constraints = reanchor_edges;
-                            reanchor_opts.gravity_reference = keyframes.clone();
-                            reanchor_opts.georef = solved_georef.clone();
-                            reanchor_opts.max_gravity_error_rad =
-                                measured_options.max_gravity_error_rad.max(0.08);
-                            reanchor_opts.enable_lidar_ba = false;
-                            let (reanchored, _) = optimize_graph_inner(
-                                &keyframes,
-                                &reanchor_opts,
-                                Some(&pass1_adapted_gnss),
-                            );
-                            if reanchored.ok {
-                                keyframes = reanchored.keyframes;
-                                solved_georef = reanchored.georef;
-                            }
+                    keyframes = ba_kfs;
+                    hba_report = Some(ba_rep);
+                    // Re-anchor BA-refined geometry back onto GNSS ENU while preserving all
+                    // verified non-sequential loop edges and Pass-1 adapted GNSS covariances.
+                    if !pass1_adapted_gnss.is_empty() {
+                        let loop_edges: Vec<LtMapOptEdge> = measured_options
+                            .geometric_constraints
+                            .iter()
+                            .copied()
+                            .filter(|e| e.from_index.abs_diff(e.to_index) > 1)
+                            .collect();
+                        let mut reanchor_edges = Vec::with_capacity(
+                            keyframes.len().saturating_sub(1) + loop_edges.len(),
+                        );
+                        let mut info = [0.0_f64; 21];
+                        info[0] = 200_000.0;
+                        info[6] = 200_000.0;
+                        info[11] = 200_000.0;
+                        info[15] = 2_500.0;
+                        info[18] = 2_500.0;
+                        info[20] = 2_500.0;
+                        for i in 0..keyframes.len().saturating_sub(1) {
+                            reanchor_edges.push(LtMapOptEdge {
+                                from_index: i,
+                                to_index: i + 1,
+                                pose_from_to: between_poses(keyframes[i].pose, keyframes[i + 1].pose),
+                                information_upper: info,
+                                ..Default::default()
+                            });
+                        }
+                        reanchor_edges.extend(loop_edges);
+                        let mut reanchor_opts = measured_options.clone();
+                        reanchor_opts.geometric_constraints = reanchor_edges;
+                        reanchor_opts.gravity_reference = keyframes.clone();
+                        reanchor_opts.georef = solved_georef.clone();
+                        reanchor_opts.max_gravity_error_rad =
+                            measured_options.max_gravity_error_rad.max(0.08);
+                        reanchor_opts.enable_lidar_ba = false;
+                        let (reanchored, _) = optimize_graph_inner(
+                            &keyframes,
+                            &reanchor_opts,
+                            Some(&pass1_adapted_gnss),
+                        );
+                        if reanchored.ok {
+                            keyframes = reanchored.keyframes;
+                            solved_georef = reanchored.georef;
                         }
                     }
                 }
-                preloaded_clouds = Some(clouds_local);
             }
         }
 
@@ -801,16 +785,7 @@ fn optimize_map_inner(
         fs::create_dir_all(staging_dir.join("patches"))
             .map_err(|e| format!("failed to create staging directory: {e}"))?;
 
-        if let Some(ref clouds_local) = preloaded_clouds {
-            let pairs: Vec<(&[LtMapOptPoint], LtMapOptPose)> = clouds_local
-                .iter()
-                .zip(keyframes.iter())
-                .map(|(pts, kf)| (pts.as_slice(), kf.pose))
-                .collect();
-            write_transformed_clouds_pcd(&staging_dir.join("map.pcd"), &pairs)?;
-        } else {
-            write_transformed_map_pcd(&staging_dir.join("map.pcd"), &map.patches_dir, &keyframes)?;
-        }
+        write_transformed_map_pcd(&staging_dir.join("map.pcd"), &map.patches_dir, &keyframes)?;
         write_poses(&staging_dir.join("poses.txt"), &keyframes)?;
         if let Some(ref georef) = solved_georef {
             if georef.locked && georef.is_valid() {
@@ -1831,45 +1806,22 @@ pub fn level_map_bundle_in_place_if_tilted_with_cancel(
     else {
         return Ok(None);
     };
-    let loaded: Vec<Result<Vec<LtMapOptPoint>, String>> = parallel_map(leveled_kfs.len(), |i| {
-        read_point_cloud(&patches_dir.join(&leveled_kfs[i].patch_name))
-    });
-    let mut clouds_local = Vec::with_capacity(leveled_kfs.len());
-    let mut all_loaded = true;
-    for res in loaded {
-        match res {
-            Ok(pts) => clouds_local.push(pts),
-            Err(_) => {
-                all_loaded = false;
-                break;
-            }
-        }
-    }
-    if all_loaded {
-        let mut hba_cfg = HbaConfig::default();
-        hba_cfg.ba.gravity_prior_sigma_rad = hba_cfg.ba.gravity_prior_sigma_rad.min(0.008);
-        if let Ok((ba_kfs, ba_rep)) =
-            run_hba_with_cancel(&leveled_kfs, &clouds_local, &hba_cfg, cancel)
-        {
-            if hba_passes_safety_gate(&leveled_kfs, &ba_kfs, &[], &ba_rep).is_ok() {
-                leveled_kfs = ba_kfs;
-            }
+    let mut hba_cfg = HbaConfig::default();
+    hba_cfg.ba.gravity_prior_sigma_rad = hba_cfg.ba.gravity_prior_sigma_rad.min(0.008);
+    if let Ok((ba_kfs, ba_rep)) = run_hba_streaming(
+        &leveled_kfs,
+        |i| read_point_cloud(&patches_dir.join(&leveled_kfs[i].patch_name)),
+        &hba_cfg,
+        cancel,
+    ) {
+        if hba_passes_safety_gate(&leveled_kfs, &ba_kfs, &[], &ba_rep).is_ok() {
+            leveled_kfs = ba_kfs;
         }
     }
     let tmp_pcd = map_dir.join("map.pcd.level_tmp");
     let tmp_poses = map_dir.join("poses.txt.level_tmp");
-    let write_res = write_poses(&tmp_poses, &leveled_kfs).and_then(|()| {
-        if all_loaded {
-            let pairs: Vec<(&[LtMapOptPoint], LtMapOptPose)> = clouds_local
-                .iter()
-                .zip(leveled_kfs.iter())
-                .map(|(pts, kf)| (pts.as_slice(), kf.pose))
-                .collect();
-            write_transformed_clouds_pcd(&tmp_pcd, &pairs)
-        } else {
-            write_transformed_map_pcd(&tmp_pcd, &patches_dir, &leveled_kfs)
-        }
-    });
+    let write_res = write_poses(&tmp_poses, &leveled_kfs)
+        .and_then(|()| write_transformed_map_pcd(&tmp_pcd, &patches_dir, &leveled_kfs));
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_poses);
         let _ = fs::remove_file(&tmp_pcd);

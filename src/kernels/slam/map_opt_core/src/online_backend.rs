@@ -485,13 +485,53 @@ const REJECT_COOLDOWN_FRAMES: usize = 3;
 const REJECT_COOLDOWN_TRAVEL_M: f64 = 2.0;
 const MAX_COARSE_CANDIDATES: usize = 4;
 
+/// Compact 6-byte body-frame point quantized at 2.5 mm (`±81.9 m` range).
+/// Cuts online backend keyframe cloud RAM by 62.5% vs 16-byte `LtMapOptPoint`
+/// while staying ~8x below Livox Mid-360 / Hesai range noise.
+const BODY_QUANT_STEP_M: f32 = 0.0025;
+const BODY_QUANT_INV_STEP: f32 = 1.0 / BODY_QUANT_STEP_M;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QuantizedBodyPoint {
+    x: i16,
+    y: i16,
+    z: i16,
+}
+
+impl QuantizedBodyPoint {
+    #[inline]
+    fn from_point(p: LtMapOptPoint) -> Self {
+        #[inline]
+        fn q(v: f32) -> i16 {
+            (v * BODY_QUANT_INV_STEP)
+                .round()
+                .clamp(i16::MIN as f32, i16::MAX as f32) as i16
+        }
+        Self {
+            x: q(p.x),
+            y: q(p.y),
+            z: q(p.z),
+        }
+    }
+
+    #[inline]
+    fn to_point(self) -> LtMapOptPoint {
+        LtMapOptPoint {
+            x: self.x as f32 * BODY_QUANT_STEP_M,
+            y: self.y as f32 * BODY_QUANT_STEP_M,
+            z: self.z as f32 * BODY_QUANT_STEP_M,
+            intensity: 0.0,
+        }
+    }
+}
+
 struct StoredFrame {
     stamp_s: f64,
     odom: LtMapOptPose,
     gravity_ref: LtMapOptPose,
     session_id: u32,
     travel_m: f64,
-    filtered: Vec<LtMapOptPoint>,
+    filtered: Vec<QuantizedBodyPoint>,
     /// 45 m 2D max-height ScanContext in gravity-leveled body frame (PGO-invariant).
     scan_context: ScanContext,
     // Cached cylindrical descriptor over `[lo, hi]` around this anchor; invalidated on PGO.
@@ -672,8 +712,16 @@ impl OnlineBackend {
         }
     }
 
-    pub fn frame_filtered(&self, index: usize) -> Option<&[LtMapOptPoint]> {
-        self.frames.get(index).map(|f| f.filtered.as_slice())
+    pub fn copy_frame_filtered(&self, index: usize, out: &mut Vec<LtMapOptPoint>) -> bool {
+        let Some(frame) = self.frames.get(index) else {
+            return false;
+        };
+        out.clear();
+        out.reserve(frame.filtered.len());
+        for &qp in &frame.filtered {
+            out.push(qp.to_point());
+        }
+        !out.is_empty()
     }
 
     pub fn record_target_frames(&self, record_index: usize) -> Option<&[usize]> {
@@ -685,7 +733,7 @@ impl OnlineBackend {
     pub fn filtered_point_bytes(&self) -> usize {
         self.frames
             .iter()
-            .map(|f| f.filtered.capacity() * std::mem::size_of::<LtMapOptPoint>())
+            .map(|f| f.filtered.capacity() * std::mem::size_of::<QuantizedBodyPoint>())
             .sum()
     }
 
@@ -968,8 +1016,13 @@ impl OnlineBackend {
             init_pose
         };
 
-        let filtered = voxel_centroid_uncapped(cloud, self.config.voxel_m);
-        let scan_context = ScanContext::from_body_gravity(&filtered, init_pose);
+        let filtered_raw = voxel_centroid_uncapped(cloud, self.config.voxel_m);
+        let scan_context = ScanContext::from_body_gravity(&filtered_raw, init_pose);
+        let mut filtered: Vec<QuantizedBodyPoint> = filtered_raw
+            .into_iter()
+            .map(QuantizedBodyPoint::from_point)
+            .collect();
+        filtered.shrink_to_fit();
         self.frames.push(StoredFrame {
             stamp_s,
             odom: odom_norm,
@@ -1051,8 +1104,8 @@ impl OnlineBackend {
         let mut accumulated = Vec::with_capacity(total_pts);
         for &i in indices {
             let tf = RigidTransform::from_pose(self.poses[i]);
-            for &p in &self.frames[i].filtered {
-                accumulated.push(tf.apply_point(p));
+            for &qp in &self.frames[i].filtered {
+                accumulated.push(tf.apply_point(qp.to_point()));
             }
         }
         voxel_centroid_uncapped(&accumulated, voxel_m)
@@ -1118,7 +1171,8 @@ impl OnlineBackend {
             let mut prev_centered = Vec::with_capacity(total_pts);
             for i in lo..=hi {
                 let tf = RigidTransform::from_pose(self.poses[i]);
-                for &p in &self.frames[i].filtered {
+                for &qp in &self.frames[i].filtered {
+                    let p = qp.to_point();
                     let w = tf.apply(p.x as f64, p.y as f64, p.z as f64);
                     prev_centered.push(LtMapOptPoint {
                         x: (w[0] - prev_t[0]) as f32,
@@ -2900,5 +2954,44 @@ mod tests {
             spike_err < 0.35,
             "Cauchy kernel must reject 15 m multipath spike, got spike_err={spike_err:.3} m"
         );
+    }
+
+    // 6-byte quantized body storage must cut RAM >60% vs 16-byte LtMapOptPoint with <=1.25 mm error.
+    #[test]
+    fn quantized_storage_saves_ram() {
+        assert_eq!(std::mem::size_of::<QuantizedBodyPoint>(), 6);
+        let mut pts = Vec::new();
+        for i in 0..400 {
+            let a = i as f32 * 0.13;
+            let r = 2.0 + (i % 40) as f32 * 1.1; // up to ~45 m
+            pts.push(LtMapOptPoint {
+                x: r * a.cos(),
+                y: r * a.sin(),
+                z: -1.5 + (i % 15) as f32 * 0.4,
+                intensity: 10.0,
+            });
+        }
+        let mut backend = OnlineBackend::new(LtMapOptOnlineConfig::default()).unwrap();
+        backend
+            .append(1.0, LtMapOptPose::identity(), &pts, false, None)
+            .unwrap();
+        let mut out = Vec::new();
+        assert!(backend.copy_frame_filtered(0, &mut out));
+        let raw_bytes = out.len() * std::mem::size_of::<LtMapOptPoint>();
+        let quant_bytes = backend.filtered_point_bytes();
+        assert!(
+            quant_bytes * 100 <= raw_bytes * 42,
+            "expected >58% RAM reduction: quant={quant_bytes} raw={raw_bytes}"
+        );
+        // Round-trip precision check across 80 m range.
+        for &p in &[
+            LtMapOptPoint { x: 0.1234, y: -44.8761, z: 12.3456, intensity: 0.0 },
+            LtMapOptPoint { x: -79.5, y: 78.25, z: -2.999, intensity: 0.0 },
+        ] {
+            let rt = QuantizedBodyPoint::from_point(p).to_point();
+            assert!((rt.x - p.x).abs() <= BODY_QUANT_STEP_M * 0.5 + 1e-6);
+            assert!((rt.y - p.y).abs() <= BODY_QUANT_STEP_M * 0.5 + 1e-6);
+            assert!((rt.z - p.z).abs() <= BODY_QUANT_STEP_M * 0.5 + 1e-6);
+        }
     }
 }

@@ -223,20 +223,12 @@ fn ba_worker_threads(work_items: usize, parallel: bool) -> usize {
     cap.min((work_items / 128).max(1))
 }
 
-fn validate_inputs(
+fn validate_keyframes_and_config(
     keyframes: &[Keyframe],
-    clouds_local: &[Vec<LtMapOptPoint>],
     cfg: &LidarBaConfig,
 ) -> Result<(), String> {
     if keyframes.is_empty() {
         return Err("lidar_ba requires at least one keyframe".to_string());
-    }
-    if keyframes.len() != clouds_local.len() {
-        return Err(format!(
-            "keyframe count ({}) does not match cloud count ({})",
-            keyframes.len(),
-            clouds_local.len()
-        ));
     }
     for (idx, kf) in keyframes.iter().enumerate() {
         if !is_valid_pose(kf.pose) {
@@ -300,6 +292,22 @@ fn validate_inputs(
             || cfg.anchor_rot_sigma_rad <= 0.0)
     {
         return Err("anchor sigmas must be finite and positive when pose 0 is free".to_string());
+    }
+    Ok(())
+}
+
+fn validate_inputs(
+    keyframes: &[Keyframe],
+    clouds_local: &[Vec<LtMapOptPoint>],
+    cfg: &LidarBaConfig,
+) -> Result<(), String> {
+    validate_keyframes_and_config(keyframes, cfg)?;
+    if keyframes.len() != clouds_local.len() {
+        return Err(format!(
+            "keyframe count ({}) does not match cloud count ({})",
+            keyframes.len(),
+            clouds_local.len()
+        ));
     }
     Ok(())
 }
@@ -2790,6 +2798,359 @@ pub fn run_hba_with_cancel(
     ))
 }
 
+/// Memory-bounded streaming 2-level HBA that reads only one local window (`W` patches)
+/// per worker at a time, immediately drops raw patches after building each merged 0.08 m
+/// super-keyframe, and skips Stage-4 full-cloud allocation above 1,000 keyframes to avoid
+/// multi-GB OOM spikes on embedded hosts (Orin NX).
+pub fn run_hba_streaming<F>(
+    keyframes: &[Keyframe],
+    load_cloud: F,
+    cfg: &HbaConfig,
+    cancel: Option<&AtomicBool>,
+) -> Result<(Vec<Keyframe>, LidarBaReport), String>
+where
+    F: Fn(usize) -> Result<Vec<LtMapOptPoint>, String> + Sync,
+{
+    const STREAM_STAGE4_MAX_FRAMES: usize = 1_000;
+    const STAGE4_PER_FRAME_DS_THRESHOLD: usize = 4_000;
+    const STAGE4_VOXEL_M: f64 = 0.12;
+
+    validate_keyframes_and_config(keyframes, &cfg.ba)?;
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err("cancelled".to_string());
+    }
+    let deadline = (cfg.ba.max_wall_time_s > 0.0)
+        .then(|| Instant::now() + Duration::from_secs_f64(cfg.ba.max_wall_time_s));
+    let n = keyframes.len();
+    let win = cfg.window_size.max((n / 80).clamp(10, 64));
+    if n <= win * 2 {
+        let mut clouds_local = Vec::with_capacity(n);
+        for i in 0..n {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err("cancelled".to_string());
+            }
+            clouds_local.push(load_cloud(i)?);
+        }
+        return run_lidar_ba_impl(keyframes, &clouds_local, &cfg.ba, true, cancel, deadline);
+    }
+
+    let mut windows: Vec<(usize, usize)> = Vec::with_capacity((n + win - 1) / win);
+    let mut start = 0usize;
+    while start < n {
+        let mut end = (start + win).min(n);
+        if n - end > 0 && n - end < 4 {
+            end = n;
+        }
+        windows.push((start, end));
+        start = end;
+    }
+    let m = windows.len();
+    let keep_stage4 = n <= STREAM_STAGE4_MAX_FRAMES && cfg.fine_polish_iterations > 0;
+
+    let mut local_cfg = cfg.ba.clone();
+    local_cfg.outer_rounds = 1;
+    local_cfg.max_iterations = cfg.local_max_iterations.max(1);
+    local_cfg.fix_first_pose = true;
+    local_cfg.max_frames_per_voxel = win.min(cfg.ba.max_frames_per_voxel);
+
+    let threads = ba_worker_threads(m.saturating_mul(16), true);
+    let w_chunk = (m + threads - 1) / threads;
+    let load_ref = &load_cloud;
+    let l1_chunks: Vec<
+        Result<Vec<(Vec<Keyframe>, Keyframe, Vec<LtMapOptPoint>, Vec<Vec<LtMapOptPoint>>)>, String>,
+    > = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(threads);
+        for t in 0..threads {
+            let w_lo = t * w_chunk;
+            let w_hi = (w_lo + w_chunk).min(m);
+            if w_lo >= w_hi {
+                break;
+            }
+            let local_cfg_ref = &local_cfg;
+            let windows_ref = &windows;
+            handles.push(s.spawn(move || {
+                let mut out = Vec::with_capacity(w_hi - w_lo);
+                for &(lo, hi) in &windows_ref[w_lo..w_hi] {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return Err("cancelled".to_string());
+                    }
+                    let mut sub_clouds = Vec::with_capacity(hi - lo);
+                    for i in lo..hi {
+                        sub_clouds.push(load_ref(i)?);
+                    }
+                    let sub_kfs = &keyframes[lo..hi];
+                    let (opt_sub, _rep) = match run_lidar_ba_impl(
+                        sub_kfs,
+                        &sub_clouds,
+                        local_cfg_ref,
+                        false,
+                        cancel,
+                        deadline,
+                    ) {
+                        Ok((kfs, r)) if r.final_plane_cost <= r.initial_plane_cost => (kfs, r),
+                        _ => (sub_kfs.to_vec(), LidarBaReport::default()),
+                    };
+                    let anchor_pose = opt_sub[0].pose;
+                    let mut merged_pts: Vec<LtMapOptPoint> = Vec::new();
+                    for (kf, pts) in opt_sub.iter().zip(sub_clouds.iter()) {
+                        let rel = between_poses(anchor_pose, kf.pose);
+                        let tf = RigidTransform::from_pose(rel);
+                        merged_pts.reserve(pts.len());
+                        for &p in pts {
+                            if p.is_finite() {
+                                merged_pts.push(tf.apply_point(p));
+                            }
+                        }
+                    }
+                    let super_cloud = if cfg.super_voxel_m > 0.0 {
+                        voxel_downsample(&merged_pts, cfg.super_voxel_m, usize::MAX)
+                    } else {
+                        merged_pts
+                    };
+                    let stage4_sub: Vec<Vec<LtMapOptPoint>> = if keep_stage4 {
+                        sub_clouds
+                            .into_iter()
+                            .map(|c| {
+                                if c.len() > STAGE4_PER_FRAME_DS_THRESHOLD {
+                                    voxel_downsample(&c, STAGE4_VOXEL_M, usize::MAX)
+                                } else {
+                                    c
+                                }
+                            })
+                            .collect()
+                    } else {
+                        drop(sub_clouds);
+                        Vec::new()
+                    };
+                    let super_kf = Keyframe {
+                        patch_name: opt_sub[0].patch_name.clone(),
+                        pose: anchor_pose,
+                    };
+                    out.push((opt_sub, super_kf, super_cloud, stage4_sub));
+                }
+                Ok(out)
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    let mut local_kfs = Vec::with_capacity(n);
+    let mut super_kfs = Vec::with_capacity(m);
+    let mut super_clouds = Vec::with_capacity(m);
+    let mut stage4_clouds = if keep_stage4 {
+        Vec::with_capacity(n)
+    } else {
+        Vec::new()
+    };
+    for chunk in l1_chunks {
+        for (mut sub, skf, scloud, mut s4) in chunk? {
+            local_kfs.append(&mut sub);
+            super_kfs.push(skf);
+            super_clouds.push(scloud);
+            if keep_stage4 {
+                stage4_clouds.append(&mut s4);
+            }
+        }
+    }
+
+    let mut global_cfg = cfg.ba.clone();
+    global_cfg.outer_rounds = cfg.global_outer_rounds.max(1);
+    global_cfg.max_iterations = cfg.global_max_iterations.max(1);
+    let step_scale = (win as f64).sqrt();
+    if global_cfg.odom_trans_sigma_m > 0.0 {
+        global_cfg.odom_trans_sigma_m *= step_scale;
+    }
+    if global_cfg.odom_rot_sigma_rad > 0.0 {
+        global_cfg.odom_rot_sigma_rad *= step_scale;
+    }
+    if global_cfg.gravity_prior_sigma_rad > 0.0 {
+        global_cfg.gravity_prior_sigma_rad /= step_scale;
+    }
+    if global_cfg.plane_sigma_m > 0.0 {
+        global_cfg.plane_sigma_m /= step_scale;
+    }
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err("cancelled".to_string());
+    }
+    let (opt_super, global_rep) =
+        run_lidar_ba_impl(&super_kfs, &super_clouds, &global_cfg, true, cancel, deadline)?;
+    drop(super_clouds);
+
+    let deltas: Vec<crate::se3::LtMapOptPose> = opt_super
+        .iter()
+        .zip(super_kfs.iter())
+        .map(|(new_kf, old_kf)| compose_pose(new_kf.pose, inverse_pose(old_kf.pose)))
+        .collect();
+    drop(super_kfs);
+    drop(opt_super);
+
+    let mut states: Vec<(Mat3, [f64; 3])> = Vec::with_capacity(n);
+    for (w, &(lo, hi)) in windows.iter().enumerate() {
+        let d_start = deltas[w];
+        let step_log = if w + 1 < m {
+            let step = compose_pose(deltas[w + 1], inverse_pose(d_start));
+            let tf = RigidTransform::from_pose(step);
+            Some(se3_log(&tf.r, tf.t))
+        } else {
+            None
+        };
+        let span = (hi - lo) as f64;
+        for i in lo..hi {
+            let delta = if let Some(xi) = step_log {
+                let alpha = (i - lo) as f64 / span;
+                let mut scaled = [0.0_f64; 6];
+                for k in 0..6 {
+                    scaled[k] = alpha * xi[k];
+                }
+                let (dr, dt) = se3_exp(&scaled);
+                compose_pose(pose_from_rt(&dr, dt), d_start)
+            } else {
+                d_start
+            };
+            let propagated = compose_pose(delta, local_kfs[i].pose);
+            let tf = RigidTransform::from_pose(propagated);
+            states.push((tf.r, tf.t));
+        }
+    }
+    drop(deltas);
+    drop(local_kfs);
+
+    if !keep_stage4 {
+        let mut out_keyframes = Vec::with_capacity(n);
+        for (kf, (r, t)) in keyframes.iter().zip(states.iter()) {
+            let pose = pose_from_rt(r, *t);
+            if !is_valid_pose(pose) {
+                return Err("hba produced non-finite pose".to_string());
+            }
+            out_keyframes.push(Keyframe {
+                patch_name: kf.patch_name.clone(),
+                pose,
+            });
+        }
+        let mut rep = global_rep;
+        if ba_stop_requested(cancel, deadline) {
+            rep.converged = false;
+        }
+        return Ok((out_keyframes, rep));
+    }
+
+    let initial_states: Vec<(Mat3, [f64; 3])> = keyframes
+        .iter()
+        .map(|kf| {
+            let tf = RigidTransform::from_pose(kf.pose);
+            (tf.r, tf.t)
+        })
+        .collect();
+    let init_pose0 = initial_states[0];
+    let odom_edges: Vec<OdomEdge> = (0..(n - 1))
+        .map(|i| {
+            let rel = between_poses(keyframes[i].pose, keyframes[i + 1].pose);
+            let tf = RigidTransform::from_pose(rel);
+            OdomEdge {
+                from: i,
+                to: i + 1,
+                rel_r: tf.r,
+                rel_t: tf.t,
+            }
+        })
+        .collect();
+    let grav_refs: Vec<GravityRef> = initial_states
+        .iter()
+        .enumerate()
+        .map(|(i, (r, _))| GravityRef {
+            frame: i,
+            body_up: [r[2][0], r[2][1], r[2][2]],
+        })
+        .collect();
+
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err("cancelled".to_string());
+    }
+    let pre_voxels = build_planar_voxels(
+        &initial_states,
+        &stage4_clouds,
+        &cfg.ba,
+        cfg.ba.eigen_ratio_thresh,
+        true,
+    );
+    let final_voxels = build_planar_voxels(
+        &states,
+        &stage4_clouds,
+        &cfg.ba,
+        cfg.ba.eigen_ratio_thresh,
+        true,
+    );
+    drop(stage4_clouds);
+
+    let mut polish_iters = 0usize;
+    let mut converged = global_rep.converged;
+    if !final_voxels.is_empty() && !ba_stop_requested(cancel, deadline) {
+        let mut fine_cfg = cfg.ba.clone();
+        fine_cfg.max_iterations = cfg.fine_polish_iterations;
+        fine_cfg.lambda_initial = fine_cfg.lambda_initial.max(1e-1);
+        let (p_conv, p_iters) = solve_lm_round(
+            &final_voxels,
+            &odom_edges,
+            &grav_refs,
+            &init_pose0,
+            &mut states,
+            &fine_cfg,
+            true,
+            cancel,
+            deadline,
+        );
+        polish_iters = p_iters;
+        converged = converged || p_conv;
+    }
+
+    let delta_sq = if cfg.ba.cauchy_delta_m > 0.0 {
+        cfg.ba.cauchy_delta_m * cfg.ba.cauchy_delta_m
+    } else {
+        0.0
+    };
+    let (initial_plane_cost, mean_plane_rmse_before_m) =
+        eval_plane_metrics(&final_voxels, &initial_states, delta_sq, true);
+    let (final_plane_cost, mean_plane_rmse_after_m) =
+        eval_plane_metrics(&final_voxels, &states, delta_sq, true);
+    if !pre_voxels.is_empty() {
+        let (init_on_pre, _) = eval_plane_metrics(&pre_voxels, &initial_states, delta_sq, true);
+        let (final_on_pre, _) = eval_plane_metrics(&pre_voxels, &states, delta_sq, true);
+        if !final_on_pre.is_finite() || final_on_pre > init_on_pre * 1.05 + 1e-6 {
+            converged = false;
+        }
+    }
+    if ba_stop_requested(cancel, deadline) {
+        converged = false;
+    }
+    let ground_voxel_count = final_voxels.iter().filter(|v| v.is_ground).count();
+
+    let mut out_keyframes = Vec::with_capacity(n);
+    for (kf, (r, t)) in keyframes.iter().zip(states.iter()) {
+        let pose = pose_from_rt(r, *t);
+        if !is_valid_pose(pose) {
+            return Err("hba produced non-finite pose".to_string());
+        }
+        out_keyframes.push(Keyframe {
+            patch_name: kf.patch_name.clone(),
+            pose,
+        });
+    }
+
+    Ok((
+        out_keyframes,
+        LidarBaReport {
+            converged,
+            iterations: global_rep.iterations + polish_iters,
+            initial_plane_cost,
+            final_plane_cost,
+            voxel_count: final_voxels.len(),
+            ground_voxel_count,
+            mean_plane_rmse_before_m,
+            mean_plane_rmse_after_m,
+        },
+    ))
+}
+
 /// Validates HBA pose refinement against physical odometry strain, verified loop-closure
 /// preservation, and bounded global drift so open-loop / stair warps fall back to PGO.
 pub fn hba_passes_safety_gate(
@@ -3751,5 +4112,86 @@ mod tests {
             run_hba_with_cancel(&kfs, &clouds, &HbaConfig::default(), Some(&cancel)).unwrap_err(),
             "cancelled"
         );
+    }
+
+    // Streaming HBA must read each patch once per solve and match in-memory HBA poses.
+    #[test]
+    fn streaming_hba_matches_in_memory() {
+        use std::sync::atomic::AtomicUsize;
+
+        let n = 24usize;
+        let mut world_pts = Vec::new();
+        for ix in -6..=18 {
+            for iy in -4..=4 {
+                world_pts.push([ix as f64 * 0.5, iy as f64 * 0.5, 0.0]);
+            }
+        }
+        for ix in -6..=18 {
+            for iz in 1..=5 {
+                world_pts.push([ix as f64 * 0.5, 2.5, iz as f64 * 0.4]);
+                world_pts.push([ix as f64 * 0.5, -2.5, iz as f64 * 0.4]);
+            }
+        }
+        let mut kfs = Vec::with_capacity(n);
+        let mut clouds = Vec::with_capacity(n);
+        for i in 0..n {
+            let true_pose = LtMapOptPose {
+                x: i as f64 * 0.35,
+                y: 0.0,
+                z: 0.0,
+                ..Default::default()
+            };
+            let inv = RigidTransform::from_pose(inverse_pose(true_pose));
+            let local: Vec<LtMapOptPoint> = world_pts
+                .iter()
+                .map(|&p| {
+                    let q = inv.apply(p[0], p[1], p[2]);
+                    LtMapOptPoint {
+                        x: q[0] as f32,
+                        y: q[1] as f32,
+                        z: q[2] as f32,
+                        intensity: 1.0,
+                    }
+                })
+                .collect();
+            let pert = LtMapOptPose {
+                x: true_pose.x,
+                y: if i == 0 { 0.0 } else { 0.03 * ((i as f64) * 0.4).sin() },
+                z: if i == 0 { 0.0 } else { 0.02 * ((i as f64) * 0.3).cos() },
+                ..Default::default()
+            };
+            kfs.push(Keyframe {
+                patch_name: format!("patch_{i:06}.pcd"),
+                pose: pert,
+            });
+            clouds.push(local);
+        }
+
+        let cfg = HbaConfig {
+            window_size: 8,
+            ..HbaConfig::default()
+        };
+        let (mem_kfs, mem_rep) = run_hba_with_cancel(&kfs, &clouds, &cfg, None).unwrap();
+        let reads = AtomicUsize::new(0);
+        let (str_kfs, str_rep) = run_hba_streaming(
+            &kfs,
+            |idx| {
+                reads.fetch_add(1, Ordering::Relaxed);
+                Ok(clouds[idx].clone())
+            },
+            &cfg,
+            None,
+        )
+        .unwrap();
+        assert_eq!(reads.load(Ordering::Relaxed), n, "each patch must be read exactly once");
+        assert_eq!(mem_kfs.len(), str_kfs.len());
+        assert_eq!(mem_rep.converged, str_rep.converged);
+        for (a, b) in mem_kfs.iter().zip(str_kfs.iter()) {
+            let d = ((a.pose.x - b.pose.x).powi(2)
+                + (a.pose.y - b.pose.y).powi(2)
+                + (a.pose.z - b.pose.z).powi(2))
+            .sqrt();
+            assert!(d < 1e-4, "streaming vs in-memory pose drift {d:.6} m");
+        }
     }
 }

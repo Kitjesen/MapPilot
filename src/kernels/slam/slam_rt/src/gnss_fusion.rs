@@ -305,6 +305,8 @@ pub struct GnssFusionEngine {
     /// Raw `(ant_enu, roll, pitch, odom_yaw)` for single-antenna observations recorded before
     /// `georef` yaw is locked/refined, so horizontal lever-arm compensation stays step-free.
     recorded_raw_lever: Vec<Option<([f64; 3], f64, f64, f64)>>,
+    recorded_stride: usize,
+    recorded_seen: usize,
     restored_priors: Vec<GnssKeyframePrior>,
 }
 
@@ -340,6 +342,8 @@ impl GnssFusionEngine {
             traj_lock_span_m: 0.0,
             recorded_obs: Vec::new(),
             recorded_raw_lever: Vec::new(),
+            recorded_stride: 1,
+            recorded_seen: 0,
             restored_priors: Vec::new(),
         }
     }
@@ -368,6 +372,40 @@ impl GnssFusionEngine {
         self.recorded_obs.len()
     }
 
+    /// Records a verified RTK_FIXED observation while bounding memory over multi-hour runs
+    /// by halving retained history evenly (preserving first & latest coverage) and doubling stride.
+    fn push_recorded_obs_capped(
+        &mut self,
+        obs: RecordedGnssObservation,
+        raw_lever: Option<([f64; 3], f64, f64, f64)>,
+        cap: usize,
+    ) {
+        let seen = self.recorded_seen;
+        self.recorded_seen = self.recorded_seen.saturating_add(1);
+        let stride = self.recorded_stride.max(1);
+        if seen % stride != 0 {
+            return;
+        }
+        if self.recorded_obs.len() >= cap.max(4) {
+            let n = self.recorded_obs.len();
+            let mut keep_obs = Vec::with_capacity(n / 2 + 2);
+            let mut keep_raw = Vec::with_capacity(n / 2 + 2);
+            for i in (0..n).step_by(2) {
+                keep_obs.push(self.recorded_obs[i].clone());
+                keep_raw.push(self.recorded_raw_lever[i]);
+            }
+            if n % 2 == 0 {
+                keep_obs.push(self.recorded_obs[n - 1].clone());
+                keep_raw.push(self.recorded_raw_lever[n - 1]);
+            }
+            self.recorded_obs = keep_obs;
+            self.recorded_raw_lever = keep_raw;
+            self.recorded_stride = stride.saturating_mul(2);
+        }
+        self.recorded_obs.push(obs);
+        self.recorded_raw_lever.push(raw_lever);
+    }
+
     /// Reset transient session tracking while optionally keeping a loaded map's `georef.json`.
     pub fn reset_session(&mut self, keep_map_georef: bool) {
         self.latest_fix = None;
@@ -386,6 +424,8 @@ impl GnssFusionEngine {
         self.traj_lock_span_m = 0.0;
         self.recorded_obs.clear();
         self.recorded_raw_lever.clear();
+        self.recorded_stride = 1;
+        self.recorded_seen = 0;
         self.restored_priors.clear();
         if !keep_map_georef || !self.georef_from_map {
             self.georef = None;
@@ -735,22 +775,23 @@ impl GnssFusionEngine {
                 Some(h) if h.fixed => (Some(h.yaw_enu_rad), h.yaw_std_rad),
                 _ => (None, 1.0),
             };
-            if self.recorded_obs.len() < MAX_RECORDED_OBS {
-                self.recorded_obs.push(RecordedGnssObservation {
+            let raw_lever = if accepted_heading.is_none() {
+                Some((ant_enu, roll, pitch, odom_yaw))
+            } else {
+                None
+            };
+            self.push_recorded_obs_capped(
+                RecordedGnssObservation {
                     stamp_s: fix.stamp_s,
                     enu_pos: body_enu,
                     pos_std_m,
                     enu_yaw_rad,
                     yaw_std_rad,
                     fix_type: eff_fix,
-                });
-                let raw_lever = if accepted_heading.is_none() {
-                    Some((ant_enu, roll, pitch, odom_yaw))
-                } else {
-                    None
-                };
-                self.recorded_raw_lever.push(raw_lever);
-            }
+                },
+                raw_lever,
+                MAX_RECORDED_OBS,
+            );
         }
 
         // Lock `georef` automatically when no map georef was loaded, and progressively refine
@@ -2475,5 +2516,35 @@ mod tests {
             0,
             "degenerate mapping scan must not record a GNSS prior"
         );
+    }
+
+    // Multi-hour GNSS runs must thin evenly instead of silently dropping observations after cap.
+    #[test]
+    fn long_run_gnss_thins_evenly() {
+        let mut eng = GnssFusionEngine::default();
+        let cap = 20usize;
+        for i in 0..85usize {
+            eng.push_recorded_obs_capped(
+                RecordedGnssObservation {
+                    stamp_s: i as f64,
+                    enu_pos: [i as f64, 0.0, 0.0],
+                    pos_std_m: 0.02,
+                    enu_yaw_rad: None,
+                    yaw_std_rad: 1.0,
+                    fix_type: FIX_TYPE_RTK_FIXED,
+                },
+                None,
+                cap,
+            );
+        }
+        assert!(eng.recorded_obs.len() <= cap);
+        assert_eq!(eng.recorded_obs.len(), eng.recorded_raw_lever.len());
+        assert_eq!(eng.recorded_obs.first().unwrap().stamp_s, 0.0);
+        assert!(
+            eng.recorded_obs.last().unwrap().stamp_s >= 80.0,
+            "expected tail coverage >=80s, got {}",
+            eng.recorded_obs.last().unwrap().stamp_s
+        );
+        assert!(eng.recorded_stride >= 4);
     }
 }

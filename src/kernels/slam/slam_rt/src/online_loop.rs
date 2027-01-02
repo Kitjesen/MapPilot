@@ -747,9 +747,10 @@ impl OnlineLoopCore {
         let voxel_m = self.preview.resolution_m().max(self.cfg.preview_voxel_m);
         let _ = self.preview.reset(voxel_m, self.cfg.preview_max_points);
         let poses = self.backend.poses();
+        let mut filtered_buf = Vec::new();
         for (idx, (kf, &pose)) in self.keyframes.iter().zip(poses.iter()).enumerate() {
-            if let Some(filtered) = self.backend.frame_filtered(idx).filter(|c| !c.is_empty()) {
-                self.preview.add_transformed_points(filtered, pose);
+            if self.backend.copy_frame_filtered(idx, &mut filtered_buf) {
+                self.preview.add_transformed_points(&filtered_buf, pose);
             } else if let Ok(cloud) = kf.body_cloud.load(self.spill.as_deref()) {
                 if !cloud.is_empty() {
                     self.preview.add_transformed_points(&cloud, pose);
