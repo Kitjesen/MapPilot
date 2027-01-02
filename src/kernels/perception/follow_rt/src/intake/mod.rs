@@ -5,10 +5,10 @@ pub use live::{start_live_intake, LiveIntakeConfig, LiveIntakeHandle};
 
 use crate::backends::{AppearanceBackend, DetectorBackend};
 use lingtu_follow_core::byte_track::ByteTracker2D;
-use lingtu_follow_core::codec::{crop_bgr, nv12_to_bgr};
+use lingtu_follow_core::codec::nv12_to_bgr;
 use lingtu_follow_core::projection::project_person_3d;
 use lingtu_follow_core::{
-    is_person_label, CameraIntrinsics, DepthBuffer, DepthPixels, Detection2D, Detection3D,
+    is_person_label, BBox2D, CameraIntrinsics, DepthBuffer, DepthPixels, Detection2D, Detection3D,
     ImageBgr, ObservationStatus, RobotPose, SemanticObservation, Transform3D,
 };
 use std::collections::HashMap;
@@ -285,13 +285,14 @@ impl RgbDPerceptionPipeline {
                 && db.ts > 0.0
                 && (db.ts - source_ts).abs() <= MAX_SENSOR_SKEW_S
         });
+        let bgr = Arc::new(bgr);
         let mut status = ObservationStatus::Unavailable;
         let mut reason = String::new();
         let mut detections_3d = Vec::new();
         if let Some(backend) = detector {
             match backend
-                .detect(
-                    &bgr,
+                .detect_arc(
+                    Arc::clone(&bgr),
                     prompt,
                     confidence,
                     source_ts,
@@ -377,6 +378,9 @@ impl RgbDPerceptionPipeline {
             reason = "detector_unavailable".into();
         }
 
+        // All backend futures have dropped their Arc clones, so try_unwrap moves without copying.
+        let bgr = Arc::try_unwrap(bgr).unwrap_or_else(|shared| (*shared).clone());
+
         SemanticObservation {
             product_session_id: self.product_session_id.clone(),
             sequence: self.sequence,
@@ -409,20 +413,40 @@ fn filter_detections(mut raw: Vec<Detection2D>, prompt: &str) -> Vec<Detection2D
     raw
 }
 
+fn valid_roi_min_px(img: &ImageBgr, bbox: BBox2D, min_px: i64) -> bool {
+    if !img.is_valid() || !bbox.iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    let w = img.width as i64;
+    let h = img.height as i64;
+    let x1 = (bbox[0] as i64).clamp(0, w);
+    let y1 = (bbox[1] as i64).clamp(0, h);
+    let x2 = (bbox[2] as i64).clamp(0, w);
+    let y2 = (bbox[3] as i64).clamp(0, h);
+    x2 - x1 >= min_px && y2 - y1 >= min_px
+}
+
 async fn add_dino_features(
     tracked: &mut [Detection2D],
-    bgr: &ImageBgr,
+    bgr: &Arc<ImageBgr>,
     app: &dyn AppearanceBackend,
 ) {
-    let (detections, crops): (Vec<_>, Vec<_>) = tracked
+    let (detections, bboxes): (Vec<_>, Vec<BBox2D>) = tracked
         .iter_mut()
-        .filter(|d| is_person_label(&d.label) && d.dino_feature.is_none())
-        .filter_map(|d| crop_bgr(bgr, d.bbox.map(f64::from), 10).map(|crop| (d, crop)))
+        .filter(|d| {
+            is_person_label(&d.label)
+                && d.dino_feature.is_none()
+                && valid_roi_min_px(bgr, d.bbox, 10)
+        })
+        .map(|d| {
+            let bbox = d.bbox;
+            (d, bbox)
+        })
         .unzip();
-    if crops.is_empty() {
+    if bboxes.is_empty() {
         return;
     }
-    if let Ok(features) = app.encode_dino(&crops).await {
+    if let Ok(features) = app.encode_dino_rois(Arc::clone(bgr), bboxes).await {
         for (detection, feature) in detections.into_iter().zip(features) {
             detection.dino_feature = Some(feature);
         }
@@ -507,18 +531,26 @@ fn decode_color(
         if !rgb && !encoding.is_empty() && !encoding.eq_ignore_ascii_case("bgr8") {
             return None;
         }
-        let rows = pixel_rows(data, width, height, stride, 3)?;
-        let mut out = Vec::with_capacity(width as usize * height as usize * 3);
-        for row in rows {
-            if rgb {
-                for pixel in row.chunks_exact(3) {
-                    out.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
+        let row_bytes = (width as usize).checked_mul(3)?;
+        let total_bytes = row_bytes.checked_mul(height as usize)?;
+        if !rgb && (stride == 0 || stride as usize == row_bytes) && total_bytes > 0 {
+            data.get(..total_bytes)?.to_vec()
+        } else {
+            let rows = pixel_rows(data, width, height, stride, 3)?;
+            let mut out = vec![0u8; total_bytes];
+            for (src_row, dst_row) in rows.zip(out.chunks_exact_mut(row_bytes)) {
+                if rgb {
+                    for (sp, dp) in src_row.chunks_exact(3).zip(dst_row.chunks_exact_mut(3)) {
+                        dp[0] = sp[2];
+                        dp[1] = sp[1];
+                        dp[2] = sp[0];
+                    }
+                } else {
+                    dst_row.copy_from_slice(src_row);
                 }
-            } else {
-                out.extend_from_slice(row);
             }
+            out
         }
-        out
     };
     Some(ImageBgr {
         width,

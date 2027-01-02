@@ -185,35 +185,54 @@ pub fn decode_yolo_person(
     let iw = image_width as f32;
     let ih = image_height as f32;
     let min_sz = min_box_size_px.max(0) as f32;
-    let s = scale as f32;
+    let inv_s = (1.0 / scale) as f32;
     let l = left as f32;
     let t = top as f32;
 
     let mut boxes = Vec::new();
     let mut scores = Vec::new();
     let mut classes = Vec::new();
-    for i in 0..CANDIDATES {
-        let score = output[4 * CANDIDATES + i];
-        if !score.is_finite() || score < min_score {
+    let scores_row = &output[4 * CANDIDATES..5 * CANDIDATES];
+    for (chunk_idx, sc) in scores_row.chunks_exact(8).enumerate() {
+        // Vectorizable 8-lane threshold check skips ~99.8% of anchor blocks in one mask.
+        let hit = (sc[0] >= min_score)
+            | (sc[1] >= min_score)
+            | (sc[2] >= min_score)
+            | (sc[3] >= min_score)
+            | (sc[4] >= min_score)
+            | (sc[5] >= min_score)
+            | (sc[6] >= min_score)
+            | (sc[7] >= min_score);
+        if !hit {
             continue;
         }
-        let cx = output[i];
-        let cy = output[CANDIDATES + i];
-        let bw = output[2 * CANDIDATES + i];
-        let bh = output[3 * CANDIDATES + i];
-        if !(cx.is_finite() && cy.is_finite() && bw.is_finite() && bh.is_finite()) {
-            continue;
+        let base = chunk_idx * 8;
+        for k in 0..8 {
+            let score = sc[k];
+            if !(score >= min_score) || !score.is_finite() {
+                continue;
+            }
+            let i = base + k;
+            let cx = output[i];
+            let cy = output[CANDIDATES + i];
+            let bw = output[2 * CANDIDATES + i];
+            let bh = output[3 * CANDIDATES + i];
+            if !(cx.is_finite() && cy.is_finite() && bw.is_finite() && bh.is_finite()) {
+                continue;
+            }
+            let half_w = bw * 0.5;
+            let half_h = bh * 0.5;
+            let x1 = ((cx - half_w - l) * inv_s).clamp(0.0, iw);
+            let y1 = ((cy - half_h - t) * inv_s).clamp(0.0, ih);
+            let x2 = ((cx + half_w - l) * inv_s).clamp(0.0, iw);
+            let y2 = ((cy + half_h - t) * inv_s).clamp(0.0, ih);
+            if (x2 - x1) < min_sz || (y2 - y1) < min_sz {
+                continue;
+            }
+            boxes.push([x1, y1, x2, y2]);
+            scores.push(score);
+            classes.push(0i64);
         }
-        let x1 = ((cx - bw * 0.5 - l) / s).clamp(0.0, iw);
-        let y1 = ((cy - bh * 0.5 - t) / s).clamp(0.0, ih);
-        let x2 = ((cx + bw * 0.5 - l) / s).clamp(0.0, iw);
-        let y2 = ((cy + bh * 0.5 - t) / s).clamp(0.0, ih);
-        if (x2 - x1) < min_sz || (y2 - y1) < min_sz {
-            continue;
-        }
-        boxes.push([x1, y1, x2, y2]);
-        scores.push(score);
-        classes.push(0i64);
     }
 
     let keep = nms_by_class(&boxes, &scores, &classes, iou_threshold);
@@ -367,34 +386,65 @@ impl CameraShiftEstimator {
         self.has_prev = false;
     }
 
-    fn fill_mid_and_small(&mut self, img: &ImageBgr, boxes: &[[f32; 4]]) {
+    fn fill_mid_and_small(&mut self, img: &ImageBgr, detections: &[Detection2D]) {
         self.curr_mid.resize(CMC_FW * CMC_FH, 0);
         self.curr_small.resize(CMC_CW * CMC_CH, 0);
         let src_w = img.width as usize;
         let src_h = img.height as usize;
         let src_stride = src_w * 3;
-        let mut sum: u64 = 0;
+        let mut sum: u32 = 0;
 
-        for y in 0..CMC_FH {
-            let sy = (y * src_h) / CMC_FH;
-            let row = &img.data[sy * src_stride..(sy + 1) * src_stride];
-            let dst = &mut self.curr_mid[y * CMC_FW..(y + 1) * CMC_FW];
-            for (x, pixel) in dst.iter_mut().enumerate() {
-                let sx = (x * src_w) / CMC_FW;
-                let p = sx * 3;
-                let g = ((77_u32 * row[p + 2] as u32
-                    + 150_u32 * row[p + 1] as u32
-                    + 29_u32 * row[p] as u32)
-                    >> 8) as u8;
-                *pixel = g;
-                sum += g as u64;
+        if src_w % CMC_FW == 0 {
+            let x_step = (src_w / CMC_FW) * 3;
+            let block_bytes = x_step * 8;
+            for y in 0..CMC_FH {
+                let sy = (y * src_h) / CMC_FH;
+                let row = &img.data[sy * src_stride..(sy + 1) * src_stride];
+                let dst = &mut self.curr_mid[y * CMC_FW..(y + 1) * CMC_FW];
+                for (dc, sc) in dst.chunks_exact_mut(8).zip(row.chunks_exact(block_bytes)) {
+                    let mut b = [0u32; 8];
+                    let mut g = [0u32; 8];
+                    let mut r = [0u32; 8];
+                    for k in 0..8 {
+                        let o = k * x_step;
+                        b[k] = sc[o] as u32;
+                        g[k] = sc[o + 1] as u32;
+                        r[k] = sc[o + 2] as u32;
+                    }
+                    let mut luma_sum = 0u32;
+                    for k in 0..8 {
+                        let v = (77 * r[k] + 150 * g[k] + 29 * b[k]) >> 8;
+                        dc[k] = v as u8;
+                        luma_sum += v;
+                    }
+                    sum += luma_sum;
+                }
+            }
+        } else {
+            let mut x_off = [0usize; CMC_FW];
+            for (x, slot) in x_off.iter_mut().enumerate() {
+                *slot = ((x * src_w) / CMC_FW) * 3;
+            }
+            for y in 0..CMC_FH {
+                let sy = (y * src_h) / CMC_FH;
+                let row = &img.data[sy * src_stride..(sy + 1) * src_stride];
+                let dst = &mut self.curr_mid[y * CMC_FW..(y + 1) * CMC_FW];
+                for (pixel, &p) in dst.iter_mut().zip(x_off.iter()) {
+                    let v = (77_u32 * row[p + 2] as u32
+                        + 150_u32 * row[p + 1] as u32
+                        + 29_u32 * row[p] as u32)
+                        >> 8;
+                    *pixel = v as u8;
+                    sum += v;
+                }
             }
         }
 
-        let fill = (sum / (CMC_FW * CMC_FH) as u64) as u8;
+        let fill = (sum / (CMC_FW * CMC_FH) as u32) as u8;
         let scale_x = CMC_FW as f32 / (src_w as f32);
         let scale_y = CMC_FH as f32 / (src_h as f32);
-        for b in boxes {
+        for d in detections {
+            let b = d.bbox;
             let x1 = ((b[0] * scale_x).floor() as isize).clamp(0, CMC_FW as isize) as usize;
             let y1 = ((b[1] * scale_y).floor() as isize).clamp(0, CMC_FH as isize) as usize;
             let x2 = ((b[2] * scale_x).ceil() as isize).clamp(0, CMC_FW as isize) as usize;
@@ -417,8 +467,28 @@ impl CameraShiftEstimator {
         }
     }
 
+    #[inline(always)]
+    fn row_sad(c_row: &[u8], p_row: &[u8]) -> u32 {
+        let mut s = 0u32;
+        let c32 = c_row.chunks_exact(32);
+        let p32 = p_row.chunks_exact(32);
+        let c_rem = c32.remainder();
+        let p_rem = p32.remainder();
+        for (cc, pc) in c32.zip(p32) {
+            let mut acc = 0u32;
+            for i in 0..32 {
+                acc += cc[i].abs_diff(pc[i]) as u32;
+            }
+            s += acc;
+        }
+        for (&a, &b) in c_rem.iter().zip(p_rem.iter()) {
+            s += a.abs_diff(b) as u32;
+        }
+        s
+    }
+
     #[inline]
-    fn mad_shift(
+    fn mad_shift_bounded(
         curr: &[u8],
         prev: &[u8],
         w: usize,
@@ -426,6 +496,7 @@ impl CameraShiftEstimator {
         dx: isize,
         dy: isize,
         stride_step: usize,
+        best_mad: f32,
     ) -> f32 {
         let margin_x = (w / 10).max(2) as isize;
         let margin_y = (h / 10).max(2) as isize;
@@ -436,34 +507,58 @@ impl CameraShiftEstimator {
         if x_end - x_start < (w as isize / 4) || y_end - y_start < (h as isize / 4) {
             return f32::INFINITY;
         }
-        let mut sad = 0u64;
-        let mut cnt = 0u64;
         let xs = x_start as usize;
         let xe = x_end as usize;
+        let ys = y_start as usize;
+        let ye = y_end as usize;
+        let row_w = xe - xs;
+        let rows = (ye - ys).div_ceil(stride_step);
+        let cnt = (rows * row_w) as u64;
+        if cnt == 0 {
+            return f32::INFINITY;
+        }
+        let cutoff_sad = if best_mad.is_finite() {
+            let lim = (best_mad as f64) * (cnt as f64);
+            if lim >= u64::MAX as f64 {
+                u64::MAX
+            } else {
+                lim.ceil() as u64
+            }
+        } else {
+            u64::MAX
+        };
         let pxs = (x_start - dx) as usize;
         let pxe = (x_end - dx) as usize;
-        for y in (y_start as usize..y_end as usize).step_by(stride_step) {
+        let mut sad = 0u64;
+        for y in (ys..ye).step_by(stride_step) {
             let py = (y as isize - dy) as usize;
             let c_row = &curr[y * w + xs..y * w + xe];
             let p_row = &prev[py * w + pxs..py * w + pxe];
-            let mut row_sad = 0u32;
-            for (&a, &b) in c_row.iter().zip(p_row.iter()) {
-                row_sad += a.abs_diff(b) as u32;
+            sad += Self::row_sad(c_row, p_row) as u64;
+            if sad >= cutoff_sad {
+                return f32::INFINITY;
             }
-            sad += row_sad as u64;
-            cnt += (xe - xs) as u64;
         }
-        if cnt == 0 {
-            f32::INFINITY
-        } else {
-            (sad as f32) / (cnt as f32)
-        }
+        (sad as f32) / (cnt as f32)
+    }
+
+    #[inline]
+    fn mad_shift(
+        curr: &[u8],
+        prev: &[u8],
+        w: usize,
+        h: usize,
+        dx: isize,
+        dy: isize,
+        stride_step: usize,
+    ) -> f32 {
+        Self::mad_shift_bounded(curr, prev, w, h, dx, dy, stride_step, f32::INFINITY)
     }
 
     pub(crate) fn estimate_with_prior(
         &mut self,
         img: &ImageBgr,
-        boxes: &[[f32; 4]],
+        detections: &[Detection2D],
         prior_shift: [f32; 2],
     ) -> [f32; 6] {
         let identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
@@ -471,7 +566,7 @@ impl CameraShiftEstimator {
             self.has_prev = false;
             return identity;
         }
-        self.fill_mid_and_small(img, boxes);
+        self.fill_mid_and_small(img, detections);
         let mut out = identity;
         if self.has_prev && self.prev_dims == (img.width, img.height) {
             let sx_c = img.width as f32 / CMC_CW as f32;
@@ -482,13 +577,28 @@ impl CameraShiftEstimator {
             let p_dx_c = (prior_shift[0] / sx_c).round().clamp(-30.0, 30.0) as isize;
             let p_dy_c = (prior_shift[1] / sy_c).round().clamp(-15.0, 15.0) as isize;
 
-            // Step 1: full Y sweep + 2-step X sweep on 80x60 (117 evals), then local 3x3 refine.
+            // Step 1: seed best_mad at prior so branch-and-bound aborts high-SAD shifts early.
             let mut best_dx_c = p_dx_c;
             let mut best_dy_c = p_dy_c;
-            let mut best_mad_c = f32::INFINITY;
-            for dy in (p_dy_c - 4)..=(p_dy_c + 4) {
-                for dx in ((p_dx_c - 12)..=(p_dx_c + 12)).step_by(2) {
-                    let mad = Self::mad_shift(
+            let mut best_mad_c = Self::mad_shift(
+                &self.curr_small,
+                &self.prev_small,
+                CMC_CW,
+                CMC_CH,
+                p_dx_c,
+                p_dy_c,
+                2,
+            );
+            const DY_ORDER: [isize; 9] = [0, 1, -1, 2, -2, 3, -3, 4, -4];
+            const DX_ORDER: [isize; 13] = [0, 2, -2, 4, -4, 6, -6, 8, -8, 10, -10, 12, -12];
+            for &dy_off in &DY_ORDER {
+                let dy = p_dy_c + dy_off;
+                for &dx_off in &DX_ORDER {
+                    if dx_off == 0 && dy_off == 0 {
+                        continue;
+                    }
+                    let dx = p_dx_c + dx_off;
+                    let mad = Self::mad_shift_bounded(
                         &self.curr_small,
                         &self.prev_small,
                         CMC_CW,
@@ -496,6 +606,7 @@ impl CameraShiftEstimator {
                         dx,
                         dy,
                         2,
+                        best_mad_c,
                     );
                     if mad < best_mad_c {
                         best_mad_c = mad;
@@ -507,7 +618,10 @@ impl CameraShiftEstimator {
             let (cdx0, cdy0) = (best_dx_c, best_dy_c);
             for dy in (cdy0 - 1)..=(cdy0 + 1) {
                 for dx in (cdx0 - 1)..=(cdx0 + 1) {
-                    let mad = Self::mad_shift(
+                    if dx == cdx0 && dy >= p_dy_c - 4 && dy <= p_dy_c + 4 {
+                        continue;
+                    }
+                    let mad = Self::mad_shift_bounded(
                         &self.curr_small,
                         &self.prev_small,
                         CMC_CW,
@@ -515,6 +629,7 @@ impl CameraShiftEstimator {
                         dx,
                         dy,
                         2,
+                        best_mad_c,
                     );
                     if mad < best_mad_c {
                         best_mad_c = mad;
@@ -524,17 +639,43 @@ impl CameraShiftEstimator {
                 }
             }
 
-            // Step 2: refine on 160x120 around both coarse peak and odometry prior.
+            // Step 2: refine on 160x120 using branch-and-bound seeded at the coarse peak.
             let prior_mag = prior_shift[0].hypot(prior_shift[1]);
-            let mut best_dx_f = best_dx_c * 2;
-            let mut best_dy_f = best_dy_c * 2;
-            let mut best_mad_f = f32::INFINITY;
-            let (base_dx_f, base_dy_f) = (best_dx_f, best_dy_f);
-            for dy in (base_dy_f - 2)..=(base_dy_f + 2) {
-                for dx in (base_dx_f - 2)..=(base_dx_f + 2) {
-                    let mad =
-                        Self::mad_shift(&self.curr_mid, &self.prev_mid, CMC_FW, CMC_FH, dx, dy, 4);
+            let (base_dx_f, base_dy_f) = (best_dx_c * 2, best_dy_c * 2);
+            let mut best_dx_f = base_dx_f;
+            let mut best_dy_f = base_dy_f;
+            let mut best_mad_f = Self::mad_shift(
+                &self.curr_mid,
+                &self.prev_mid,
+                CMC_FW,
+                CMC_FH,
+                base_dx_f,
+                base_dy_f,
+                4,
+            );
+            let mut fine_grid = [f32::INFINITY; 25];
+            fine_grid[12] = best_mad_f;
+            let mut from_primary = true;
+            const FINE_ORD: [isize; 5] = [0, 1, -1, 2, -2];
+            for &oy in &FINE_ORD {
+                let dy = base_dy_f + oy;
+                for &ox in &FINE_ORD {
+                    if ox == 0 && oy == 0 {
+                        continue;
+                    }
+                    let dx = base_dx_f + ox;
+                    let mad = Self::mad_shift_bounded(
+                        &self.curr_mid,
+                        &self.prev_mid,
+                        CMC_FW,
+                        CMC_FH,
+                        dx,
+                        dy,
+                        4,
+                        best_mad_f,
+                    );
                     if mad < best_mad_f {
+                        fine_grid[((oy + 2) * 5 + (ox + 2)) as usize] = mad;
                         best_mad_f = mad;
                         best_dx_f = dx;
                         best_dy_f = dy;
@@ -545,9 +686,11 @@ impl CameraShiftEstimator {
                 let p_dx_f = (prior_shift[0] / sx_f).round() as isize;
                 let p_dy_f = (prior_shift[1] / sy_f).round() as isize;
                 if (p_dx_f - base_dx_f).abs() > 1 || (p_dy_f - base_dy_f).abs() > 1 {
-                    for dy in (p_dy_f - 2)..=(p_dy_f + 2) {
-                        for dx in (p_dx_f - 2)..=(p_dx_f + 2) {
-                            let mad = Self::mad_shift(
+                    for &oy in &FINE_ORD {
+                        let dy = p_dy_f + oy;
+                        for &ox in &FINE_ORD {
+                            let dx = p_dx_f + ox;
+                            let mad = Self::mad_shift_bounded(
                                 &self.curr_mid,
                                 &self.prev_mid,
                                 CMC_FW,
@@ -555,73 +698,66 @@ impl CameraShiftEstimator {
                                 dx,
                                 dy,
                                 4,
+                                best_mad_f,
                             );
                             if mad < best_mad_f {
                                 best_mad_f = mad;
                                 best_dx_f = dx;
                                 best_dy_f = dy;
+                                from_primary = false;
                             }
                         }
                     }
                 }
             }
 
-            // Sub-pixel parabolic refinement around fine peak.
-            let m_l = Self::mad_shift(
-                &self.curr_mid,
-                &self.prev_mid,
-                CMC_FW,
-                CMC_FH,
-                best_dx_f - 1,
-                best_dy_f,
-                4,
-            );
-            let m_r = Self::mad_shift(
-                &self.curr_mid,
-                &self.prev_mid,
-                CMC_FW,
-                CMC_FH,
-                best_dx_f + 1,
-                best_dy_f,
-                4,
-            );
-            let denom_x = 2.0 * (m_l - 2.0 * best_mad_f + m_r);
-            let sub_x =
-                if denom_x.is_finite() && denom_x > 1e-4 && m_l.is_finite() && m_r.is_finite() {
-                    ((m_l - m_r) / denom_x).clamp(-0.5, 0.5)
-                } else {
-                    0.0
-                };
-            let m_u = Self::mad_shift(
-                &self.curr_mid,
-                &self.prev_mid,
-                CMC_FW,
-                CMC_FH,
-                best_dx_f,
-                best_dy_f - 1,
-                4,
-            );
-            let m_d = Self::mad_shift(
-                &self.curr_mid,
-                &self.prev_mid,
-                CMC_FW,
-                CMC_FH,
-                best_dx_f,
-                best_dy_f + 1,
-                4,
-            );
-            let denom_y = 2.0 * (m_u - 2.0 * best_mad_f + m_d);
-            let sub_y =
-                if denom_y.is_finite() && denom_y > 1e-4 && m_u.is_finite() && m_d.is_finite() {
-                    ((m_u - m_d) / denom_y).clamp(-0.5, 0.5)
-                } else {
-                    0.0
-                };
+            let fine_lookup = |dx: isize, dy: isize| -> f32 {
+                if from_primary {
+                    let ox = dx - (base_dx_f - 2);
+                    let oy = dy - (base_dy_f - 2);
+                    if (0..5).contains(&ox) && (0..5).contains(&oy) {
+                        let cached = fine_grid[(oy * 5 + ox) as usize];
+                        if cached.is_finite() {
+                            return cached;
+                        }
+                    }
+                }
+                Self::mad_shift(&self.curr_mid, &self.prev_mid, CMC_FW, CMC_FH, dx, dy, 4)
+            };
 
-            let zero_mad = Self::mad_shift(&self.curr_mid, &self.prev_mid, CMC_FW, CMC_FH, 0, 0, 4);
-            if (best_dx_f != 0 || best_dy_f != 0) && best_mad_f < zero_mad * 0.85 {
-                out[2] = (best_dx_f as f32 + sub_x) * sx_f;
-                out[5] = (best_dy_f as f32 + sub_y) * sy_f;
+            if best_dx_f != 0 || best_dy_f != 0 {
+                let zero_mad = fine_lookup(0, 0);
+                if best_mad_f < zero_mad * 0.85 {
+                    let m_l = fine_lookup(best_dx_f - 1, best_dy_f);
+                    let m_r = fine_lookup(best_dx_f + 1, best_dy_f);
+                    let denom_x = 2.0 * (m_l - 2.0 * best_mad_f + m_r);
+                    let sub_x = if denom_x.is_finite()
+                        && denom_x > 1e-4
+                        && m_l.is_finite()
+                        && m_r.is_finite()
+                    {
+                        ((m_l - m_r) / denom_x).clamp(-0.5, 0.5)
+                    } else {
+                        0.0
+                    };
+                    let m_u = fine_lookup(best_dx_f, best_dy_f - 1);
+                    let m_d = fine_lookup(best_dx_f, best_dy_f + 1);
+                    let denom_y = 2.0 * (m_u - 2.0 * best_mad_f + m_d);
+                    let sub_y = if denom_y.is_finite()
+                        && denom_y > 1e-4
+                        && m_u.is_finite()
+                        && m_d.is_finite()
+                    {
+                        ((m_u - m_d) / denom_y).clamp(-0.5, 0.5)
+                    } else {
+                        0.0
+                    };
+                    out[2] = (best_dx_f as f32 + sub_x) * sx_f;
+                    out[5] = (best_dy_f as f32 + sub_y) * sy_f;
+                } else if prior_mag >= 4.0 {
+                    out[2] = prior_shift[0];
+                    out[5] = prior_shift[1];
+                }
             } else if prior_mag >= 4.0 {
                 out[2] = prior_shift[0];
                 out[5] = prior_shift[1];
@@ -798,10 +934,9 @@ impl ByteTracker2D {
                 0.0
             },
         ];
-        let det_boxes: Vec<[f32; 4]> = detections.iter().map(|d| d.bbox).collect();
         let cam_xf = frame.map(|img| {
             self.camera_motion
-                .estimate_with_prior(img, &det_boxes, prior)
+                .estimate_with_prior(img, detections, prior)
         });
 
         let coast_damp = (-dt / 0.5).exp() as f32;

@@ -5,9 +5,10 @@ use std::time::Instant;
 
 use serde_json::Value;
 
-use lingtu_follow_core::byte_track::ByteTracker2D;
+use lingtu_follow_core::byte_track::{decode_yolo_person, ByteTracker2D};
 use lingtu_follow_core::codec::{
-    encode_bgr_jpeg, letterbox_bgr_to_nchw_f32, nv12_to_bgr, preprocess_dino_crop,
+    encode_bgr_jpeg, letterbox_bgr_to_nchw_f32, nv12_to_bgr, nv12_to_bgr_into,
+    preprocess_dino_crop, DinoPreprocessScratch, YoloLetterboxScratch,
 };
 use lingtu_follow_core::engine::FollowEngine;
 use lingtu_follow_core::person_tracker::{normalize_dino, PersonTracker};
@@ -210,14 +211,52 @@ fn run_microbenchmarks() {
         black_box(out);
     });
 
+    let mut lb_scratch = YoloLetterboxScratch::new();
+    bench("letterbox_scratch_640x480", 10, 200, |_| {
+        let (out, s, px, py) = lb_scratch.letterbox_into(&img640, 640);
+        black_box((out.len(), out[0], s, px, py));
+    });
+
     bench("preprocess_dino_160x320_336", 10, 150, |_| {
         let out = preprocess_dino_crop(&crop, 336).unwrap();
         black_box(out);
     });
 
+    let mut dino_scratch = DinoPreprocessScratch::new();
+    let roi = [200.0_f32, 80.0, 360.0, 400.0];
+    bench("dino_scratch_160x320_336", 10, 200, |_| {
+        let out = dino_scratch.preprocess_into(&img640, roi, 336).unwrap();
+        black_box((out.len(), out[0]));
+    });
+
+    bench("dino_scratch_160x320_224", 10, 200, |_| {
+        let out = dino_scratch.preprocess_into(&img640, roi, 224).unwrap();
+        black_box((out.len(), out[0]));
+    });
+
     bench("nv12_to_bgr_640x480", 10, 200, |_| {
         let out = nv12_to_bgr(&nv12, 640, 480, 640).unwrap();
         black_box(out);
+    });
+
+    let mut bgr_scratch = Vec::new();
+    bench("nv12_to_bgr_into_640x480", 10, 200, |_| {
+        assert!(nv12_to_bgr_into(&nv12, 640, 480, 640, &mut bgr_scratch));
+        black_box(bgr_scratch[0]);
+    });
+
+    let mut yolo_raw = vec![0.0_f32; 5 * 8400];
+    for k in 0..8usize {
+        let i = 300 + k * 700;
+        yolo_raw[i] = 80.0 + (k as f32) * 65.0;
+        yolo_raw[8400 + i] = 280.0;
+        yolo_raw[2 * 8400 + i] = 60.0;
+        yolo_raw[3 * 8400 + i] = 200.0;
+        yolo_raw[4 * 8400 + i] = 0.85;
+    }
+    bench("decode_yolo_person_8400", 20, 400, |_| {
+        let dets = decode_yolo_person(&yolo_raw, 640, 480, 1.0, 0, 80, 0.35, 0.45, 12, 64);
+        black_box(dets);
     });
 
     let dets_8: Vec<Detection2D> = (0..8)

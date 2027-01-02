@@ -839,9 +839,13 @@ impl FollowEngine {
         self.motion_observation_ready = pose_valid;
         self.latest_observation = Some(observation);
 
-        if self.mode == ServoMode::Follow
+        if (self.mode == ServoMode::Follow
             || !self.follow_task_id.is_empty()
-            || self.reviews.has_cached()
+            || self.reviews.has_cached())
+            && (self.tracker.current_obj_id().is_none()
+                || self.selection_preview.is_some()
+                || self.follow_select_pending
+                || self.reviews.has_rejected())
         {
             self.reviews.update(
                 &self.latest_detections,

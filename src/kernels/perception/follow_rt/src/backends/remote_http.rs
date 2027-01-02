@@ -304,8 +304,29 @@ impl DetectorBackend for RemoteVisionBackend {
         stream_id: &'a str,
         source_generation: u64,
     ) -> BoxFuture<'a, Result<Vec<Detection2D>, String>> {
+        self.detect_arc(
+            Arc::new(bgr.clone()),
+            prompt,
+            confidence,
+            source_ts,
+            stream_id,
+            source_generation,
+        )
+    }
+
+    fn detect_arc<'a>(
+        &'a self,
+        bgr: Arc<ImageBgr>,
+        prompt: &'a str,
+        confidence: f32,
+        source_ts: f64,
+        stream_id: &'a str,
+        source_generation: u64,
+    ) -> BoxFuture<'a, Result<Vec<Detection2D>, String>> {
         Box::pin(async move {
-            let img_b64 = jpeg_b64(bgr)?;
+            let img_b64 = tokio::task::spawn_blocking(move || jpeg_b64(&bgr))
+                .await
+                .map_err(|e| format!("jpeg_encode_join_error:{e}"))??;
             let mut payload = json!({
                 "image_b64": img_b64,
                 "prompt": prompt,

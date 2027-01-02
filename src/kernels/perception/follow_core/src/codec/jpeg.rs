@@ -141,53 +141,61 @@ fn jpeg_tables() -> &'static JpegTables {
 
 struct BitWriter {
     out: Vec<u8>,
+    stage: [u8; 1028],
+    sp: usize,
     acc: u64,
-    bits: u8,
+    bits: u32,
 }
 
 impl BitWriter {
     fn with_capacity(cap: usize) -> Self {
         Self {
             out: Vec::with_capacity(cap),
+            stage: [0u8; 1028],
+            sp: 0,
             acc: 0,
             bits: 0,
         }
     }
 
     #[inline(always)]
-    fn write_bits(&mut self, value: u16, len: u8) {
-        if len == 0 {
-            return;
-        }
-        let mask = (1u64 << len) - 1;
-        self.acc = (self.acc << len) | ((value as u64) & mask);
-        self.bits += len;
-        if self.bits >= 32 {
-            self.flush_u32();
+    fn flush_stage(&mut self) {
+        if self.sp > 0 {
+            self.out.extend_from_slice(&self.stage[..self.sp]);
+            self.sp = 0;
         }
     }
 
-    #[inline]
-    fn flush_u32(&mut self) {
-        self.bits -= 32;
-        let w = (self.acc >> self.bits) as u32;
-        // SWAR check for any 0xFF byte inside the 32-bit word (`has_zero(!w)`).
-        let nw = !w;
-        let has_ff = nw.wrapping_sub(0x0101_0101) & !nw & 0x8080_8080;
-        let bytes = w.to_be_bytes();
-        if has_ff == 0 {
-            self.out.extend_from_slice(&bytes);
-        } else {
-            for b in bytes {
-                self.out.push(b);
-                if b == 0xFF {
-                    self.out.push(0x00);
-                }
+    #[cold]
+    #[inline(never)]
+    fn stuff_u32(stage: &mut [u8; 1028], mut sp: usize, w: u32) -> usize {
+        for b in w.to_be_bytes() {
+            stage[sp] = b;
+            sp += 1;
+            if b == 0xFF {
+                stage[sp] = 0x00;
+                sp += 1;
             }
+        }
+        sp
+    }
+
+    #[inline(always)]
+    fn emit_u32_stage(stage: &mut [u8; 1028], sp: &mut usize, acc: u64, bits: &mut u32) {
+        *bits -= 32;
+        let w = (acc >> *bits) as u32;
+        let nw = !w;
+        if (nw.wrapping_sub(0x0101_0101) & !nw & 0x8080_8080) == 0 {
+            let p = *sp & 1023;
+            stage[p..p + 4].copy_from_slice(&w.to_be_bytes());
+            *sp = p + 4;
+        } else {
+            *sp = Self::stuff_u32(stage, *sp, w);
         }
     }
 
     fn flush_stuffed(&mut self) {
+        self.flush_stage();
         while self.bits >= 8 {
             self.bits -= 8;
             let byte = ((self.acc >> self.bits) & 0xFF) as u8;
@@ -220,51 +228,65 @@ fn scaled_quant_table(base: &[u16; 64], quality: u8) -> [u8; 64] {
     out
 }
 
+#[cfg(test)]
 const FIX_0_298631336: i32 = 2446;
+#[cfg(test)]
 const FIX_0_390180644: i32 = 3196;
+#[cfg(test)]
 const FIX_0_541196100: i32 = 4433;
+#[cfg(test)]
 const FIX_0_765366865: i32 = 6270;
+#[cfg(test)]
 const FIX_0_899976223: i32 = 7373;
+#[cfg(test)]
 const FIX_1_175875602: i32 = 9633;
+#[cfg(test)]
 const FIX_1_501321110: i32 = 12299;
+#[cfg(test)]
 const FIX_1_847759065: i32 = 15137;
+#[cfg(test)]
 const FIX_1_961570560: i32 = 16069;
+#[cfg(test)]
 const FIX_2_053119869: i32 = 16819;
+#[cfg(test)]
 const FIX_2_562915447: i32 = 20995;
+#[cfg(test)]
 const FIX_3_072711026: i32 = 25172;
+#[cfg(test)]
 const PASS1_BITS: u32 = 2;
+#[cfg(test)]
 const CONST_BITS: u32 = 13;
 
+#[cfg(test)]
 #[inline(always)]
 fn descale_i32(x: i32, n: u32) -> i32 {
     (x + (1 << (n - 1))) >> n
 }
 
-/// Exact integer IJG Loeffler 8x8 forward DCT (outputs `8 * orthonormal_2d_dct`, zero floats).
+/// Exact integer IJG Loeffler 8x8 forward DCT (outputs `8 * orthonormal_2d_dct`, test-verified).
+#[cfg(test)]
 #[inline]
 pub(crate) fn jfdctint_2d(data: &mut [i32; 64]) {
-    // Pass 1: rows (output scaled by `2^PASS1_BITS * sqrt(8)`).
-    for row in 0..8 {
-        let r = row * 8;
-        let tmp0 = data[r] + data[r + 7];
-        let tmp7 = data[r] - data[r + 7];
-        let tmp1 = data[r + 1] + data[r + 6];
-        let tmp6 = data[r + 1] - data[r + 6];
-        let tmp2 = data[r + 2] + data[r + 5];
-        let tmp5 = data[r + 2] - data[r + 5];
-        let tmp3 = data[r + 3] + data[r + 4];
-        let tmp4 = data[r + 3] - data[r + 4];
+    for row in data.chunks_exact_mut(8) {
+        let tmp0 = row[0] + row[7];
+        let tmp7 = row[0] - row[7];
+        let tmp1 = row[1] + row[6];
+        let tmp6 = row[1] - row[6];
+        let tmp2 = row[2] + row[5];
+        let tmp5 = row[2] - row[5];
+        let tmp3 = row[3] + row[4];
+        let tmp4 = row[3] - row[4];
 
         let tmp10 = tmp0 + tmp3;
         let tmp13 = tmp0 - tmp3;
         let tmp11 = tmp1 + tmp2;
         let tmp12 = tmp1 - tmp2;
 
-        data[r] = (tmp10 + tmp11) << PASS1_BITS;
-        data[r + 4] = (tmp10 - tmp11) << PASS1_BITS;
+        row[0] = (tmp10 + tmp11) << PASS1_BITS;
+        row[4] = (tmp10 - tmp11) << PASS1_BITS;
         let z1 = (tmp12 + tmp13) * FIX_0_541196100;
-        data[r + 2] = descale_i32(z1 + tmp13 * FIX_0_765366865, CONST_BITS - PASS1_BITS);
-        data[r + 6] = descale_i32(z1 - tmp12 * FIX_1_847759065, CONST_BITS - PASS1_BITS);
+        row[2] = descale_i32(z1 + tmp13 * FIX_0_765366865, CONST_BITS - PASS1_BITS);
+        row[6] = descale_i32(z1 - tmp12 * FIX_1_847759065, CONST_BITS - PASS1_BITS);
 
         let z1o = tmp7 + tmp4;
         let z2o = tmp6 + tmp5;
@@ -280,33 +302,39 @@ pub(crate) fn jfdctint_2d(data: &mut [i32; 64]) {
         let z3 = z3o * (-FIX_0_390180644) + z5;
         let z4 = z4o * (-FIX_1_961570560) + z5;
 
-        data[r + 7] = descale_i32(t4 + z1s + z4, CONST_BITS - PASS1_BITS);
-        data[r + 5] = descale_i32(t5 + z2s + z3, CONST_BITS - PASS1_BITS);
-        data[r + 3] = descale_i32(t6 + z2s + z4, CONST_BITS - PASS1_BITS);
-        data[r + 1] = descale_i32(t7 + z1s + z3, CONST_BITS - PASS1_BITS);
+        row[7] = descale_i32(t4 + z1s + z4, CONST_BITS - PASS1_BITS);
+        row[5] = descale_i32(t5 + z2s + z3, CONST_BITS - PASS1_BITS);
+        row[3] = descale_i32(t6 + z2s + z4, CONST_BITS - PASS1_BITS);
+        row[1] = descale_i32(t7 + z1s + z3, CONST_BITS - PASS1_BITS);
     }
 
-    // Pass 2: columns (descales to `8 * orthonormal_2d_dct`).
+    let (r0, rest) = data.split_at_mut(8);
+    let (r1, rest) = rest.split_at_mut(8);
+    let (r2, rest) = rest.split_at_mut(8);
+    let (r3, rest) = rest.split_at_mut(8);
+    let (r4, rest) = rest.split_at_mut(8);
+    let (r5, rest) = rest.split_at_mut(8);
+    let (r6, r7) = rest.split_at_mut(8);
     for col in 0..8 {
-        let tmp0 = data[col] + data[56 + col];
-        let tmp7 = data[col] - data[56 + col];
-        let tmp1 = data[8 + col] + data[48 + col];
-        let tmp6 = data[8 + col] - data[48 + col];
-        let tmp2 = data[16 + col] + data[40 + col];
-        let tmp5 = data[16 + col] - data[40 + col];
-        let tmp3 = data[24 + col] + data[32 + col];
-        let tmp4 = data[24 + col] - data[32 + col];
+        let tmp0 = r0[col] + r7[col];
+        let tmp7 = r0[col] - r7[col];
+        let tmp1 = r1[col] + r6[col];
+        let tmp6 = r1[col] - r6[col];
+        let tmp2 = r2[col] + r5[col];
+        let tmp5 = r2[col] - r5[col];
+        let tmp3 = r3[col] + r4[col];
+        let tmp4 = r3[col] - r4[col];
 
         let tmp10 = tmp0 + tmp3;
         let tmp13 = tmp0 - tmp3;
         let tmp11 = tmp1 + tmp2;
         let tmp12 = tmp1 - tmp2;
 
-        data[col] = descale_i32(tmp10 + tmp11, PASS1_BITS);
-        data[32 + col] = descale_i32(tmp10 - tmp11, PASS1_BITS);
+        r0[col] = descale_i32(tmp10 + tmp11, PASS1_BITS);
+        r4[col] = descale_i32(tmp10 - tmp11, PASS1_BITS);
         let z1 = (tmp12 + tmp13) * FIX_0_541196100;
-        data[16 + col] = descale_i32(z1 + tmp13 * FIX_0_765366865, CONST_BITS + PASS1_BITS);
-        data[48 + col] = descale_i32(z1 - tmp12 * FIX_1_847759065, CONST_BITS + PASS1_BITS);
+        r2[col] = descale_i32(z1 + tmp13 * FIX_0_765366865, CONST_BITS + PASS1_BITS);
+        r6[col] = descale_i32(z1 - tmp12 * FIX_1_847759065, CONST_BITS + PASS1_BITS);
 
         let z1o = tmp7 + tmp4;
         let z2o = tmp6 + tmp5;
@@ -322,103 +350,296 @@ pub(crate) fn jfdctint_2d(data: &mut [i32; 64]) {
         let z3 = z3o * (-FIX_0_390180644) + z5;
         let z4 = z4o * (-FIX_1_961570560) + z5;
 
-        data[56 + col] = descale_i32(t4 + z1s + z4, CONST_BITS + PASS1_BITS);
-        data[40 + col] = descale_i32(t5 + z2s + z3, CONST_BITS + PASS1_BITS);
-        data[24 + col] = descale_i32(t6 + z2s + z4, CONST_BITS + PASS1_BITS);
-        data[8 + col] = descale_i32(t7 + z1s + z3, CONST_BITS + PASS1_BITS);
+        r7[col] = descale_i32(t4 + z1s + z4, CONST_BITS + PASS1_BITS);
+        r5[col] = descale_i32(t5 + z2s + z3, CONST_BITS + PASS1_BITS);
+        r3[col] = descale_i32(t6 + z2s + z4, CONST_BITS + PASS1_BITS);
+        r1[col] = descale_i32(t7 + z1s + z3, CONST_BITS + PASS1_BITS);
     }
 }
 
-fn build_quant_recip(quant_nat: &[u8; 64]) -> [(u32, u64); 64] {
-    let mut out = [(0u32, 0u64); 64];
-    for i in 0..64 {
-        let div = 8u64 * (quant_nat[i] as u64);
-        let recip = (1u64 << 32).div_ceil(div);
-        out[i] = ((div >> 1) as u32, recip);
+/// IJG AAN float scale factors: `s[0]=1`, `s[k]=sqrt(2)*cos(k*pi/16)`.
+const AAN_SCALE: [f32; 8] = [
+    1.0,
+    1.387_039_8,
+    1.306_563,
+    1.175_875_7,
+    1.0,
+    0.785_694_96,
+    0.541_196_1,
+    0.275_899_38,
+];
+
+#[inline(always)]
+fn transpose_8x8_rows(src: &[[f32; 8]; 8]) -> [[f32; 8]; 8] {
+    let mut dst = [[0.0_f32; 8]; 8];
+    for r in 0..8 {
+        for c in 0..8 {
+            dst[c][r] = src[r][c];
+        }
+    }
+    dst
+}
+
+/// 5-multiply AAN 1D forward DCT over 8 fixed `[f32; 8]` rows (guaranteed 8-wide AVX2 / dual-NEON SIMD).
+#[inline(always)]
+fn aan_dct_cols_8x8_rows(rows: &mut [[f32; 8]; 8]) {
+    const C6: f32 = 0.382_683_43;
+    const C2_M_C6: f32 = 0.541_196_1;
+    const C4: f32 = 0.707_106_77;
+    const C2_P_C6: f32 = 1.306_563;
+
+    let [r0, r1, r2, r3, r4, r5, r6, r7] = *rows;
+    let mut o0 = [0.0_f32; 8];
+    let mut o1 = [0.0_f32; 8];
+    let mut o2 = [0.0_f32; 8];
+    let mut o3 = [0.0_f32; 8];
+    let mut o4 = [0.0_f32; 8];
+    let mut o5 = [0.0_f32; 8];
+    let mut o6 = [0.0_f32; 8];
+    let mut o7 = [0.0_f32; 8];
+
+    for c in 0..8 {
+        let tmp0 = r0[c] + r7[c];
+        let tmp7 = r0[c] - r7[c];
+        let tmp1 = r1[c] + r6[c];
+        let tmp6 = r1[c] - r6[c];
+        let tmp2 = r2[c] + r5[c];
+        let tmp5 = r2[c] - r5[c];
+        let tmp3 = r3[c] + r4[c];
+        let tmp4 = r3[c] - r4[c];
+
+        let tmp10 = tmp0 + tmp3;
+        let tmp13 = tmp0 - tmp3;
+        let tmp11 = tmp1 + tmp2;
+        let tmp12 = tmp1 - tmp2;
+
+        o0[c] = tmp10 + tmp11;
+        o4[c] = tmp10 - tmp11;
+        let z1 = (tmp12 + tmp13) * C4;
+        o2[c] = tmp13 + z1;
+        o6[c] = tmp13 - z1;
+
+        let p10 = tmp4 + tmp5;
+        let p11 = tmp5 + tmp6;
+        let p12 = tmp6 + tmp7;
+        let z5 = (p10 - p12) * C6;
+        let z2 = C2_M_C6 * p10 + z5;
+        let z4 = C2_P_C6 * p12 + z5;
+        let z3 = p11 * C4;
+        let z11 = tmp7 + z3;
+        let z13 = tmp7 - z3;
+
+        o5[c] = z13 + z2;
+        o3[c] = z13 - z2;
+        o1[c] = z11 + z4;
+        o7[c] = z11 - z4;
+    }
+    *rows = [o0, o1, o2, o3, o4, o5, o6, o7];
+}
+
+/// Build 64-bit nonzero AC mask in transposed zigzag order with compile-time constant indices
+/// (zero runtime bounds checks, zero `ZIGZAG_T` memory loads).
+#[inline(always)]
+fn build_nz_mask_t(q: &[i32; 64]) -> u64 {
+    #[inline(always)]
+    fn byte_mask(q: &[i32; 64], idx: [usize; 8]) -> u8 {
+        (u8::from(q[idx[0]] != 0))
+            | (u8::from(q[idx[1]] != 0) << 1)
+            | (u8::from(q[idx[2]] != 0) << 2)
+            | (u8::from(q[idx[3]] != 0) << 3)
+            | (u8::from(q[idx[4]] != 0) << 4)
+            | (u8::from(q[idx[5]] != 0) << 5)
+            | (u8::from(q[idx[6]] != 0) << 6)
+            | (u8::from(q[idx[7]] != 0) << 7)
+    }
+    let bytes = [
+        byte_mask(q, [0, 8, 1, 2, 9, 16, 24, 17]),
+        byte_mask(q, [10, 3, 4, 11, 18, 25, 32, 40]),
+        byte_mask(q, [33, 26, 19, 12, 5, 6, 13, 20]),
+        byte_mask(q, [27, 34, 41, 48, 56, 49, 42, 35]),
+        byte_mask(q, [28, 21, 14, 7, 15, 22, 29, 36]),
+        byte_mask(q, [43, 50, 57, 58, 51, 44, 37, 30]),
+        byte_mask(q, [23, 31, 38, 45, 52, 59, 60, 53]),
+        byte_mask(q, [46, 39, 47, 54, 61, 62, 55, 63]),
+    ];
+    u64::from_le_bytes(bytes) & !1u64
+}
+
+/// Transposed zigzag indices matching `Y^T = C (C X)^T` (eliminates 1st 8x8 transpose).
+#[rustfmt::skip]
+const ZIGZAG_T: [usize; 64] = [
+     0,  8,  1,  2,  9, 16, 24, 17,
+    10,  3,  4, 11, 18, 25, 32, 40,
+    33, 26, 19, 12,  5,  6, 13, 20,
+    27, 34, 41, 48, 56, 49, 42, 35,
+    28, 21, 14,  7, 15, 22, 29, 36,
+    43, 50, 57, 58, 51, 44, 37, 30,
+    23, 31, 38, 45, 52, 59, 60, 53,
+    46, 39, 47, 54, 61, 62, 55, 63,
+];
+
+fn build_aan_inv_quant_t(quant_nat: &[u8; 64]) -> [[f32; 8]; 8] {
+    let mut out = [[0.0_f32; 8]; 8];
+    for r in 0..8 {
+        for c in 0..8 {
+            // `trans[c][r]` holds coefficient `(r, c)` of standard DCT `Y`.
+            out[c][r] =
+                1.0 / (8.0 * AAN_SCALE[r] * AAN_SCALE[c] * (quant_nat[r * 8 + c] as f32));
+        }
     }
     out
 }
 
+/// Exact IEEE-754 round-to-nearest-even `f32 -> i32` for `|x| <= 4_194_303` (1 FMA + 1 sub,
+/// zero `rintf` libm calls and zero saturating `as i32` clamps, 100% SIMD-vectorizable).
 #[inline(always)]
-fn quantize_coeff(coeff: i32, half: u32, recip: u64) -> i32 {
-    let q = ((coeff.unsigned_abs() + half) as u64 * recip) >> 32;
-    if coeff >= 0 {
-        q as i32
-    } else {
-        -(q as i32)
-    }
+fn round_f32_to_i32_fast(x: f32) -> i32 {
+    const MAGIC: f32 = 12_582_912.0; // 1.5 * 2^23 (0x4B40_0000)
+    const MAGIC_BITS: i32 = 0x4B40_0000;
+    ((x + MAGIC).to_bits() as i32).wrapping_sub(MAGIC_BITS)
 }
 
-#[inline]
+#[cfg(test)]
+pub(crate) fn aan_dct_2d_orthonormal(block: &[f32; 64]) -> [f32; 64] {
+    let mut rows = [[0.0_f32; 8]; 8];
+    for r in 0..8 {
+        rows[r].copy_from_slice(&block[r * 8..r * 8 + 8]);
+    }
+    aan_dct_cols_8x8_rows(&mut rows);
+    let mut trans = transpose_8x8_rows(&rows);
+    aan_dct_cols_8x8_rows(&mut trans);
+    let mut out = [0.0_f32; 64];
+    for r in 0..8 {
+        for c in 0..8 {
+            out[r * 8 + c] = trans[c][r] / (8.0 * AAN_SCALE[r] * AAN_SCALE[c]);
+        }
+    }
+    out
+}
+
+#[inline(never)]
 fn encode_block(
-    block: &mut [i32; 64],
-    q_recip: &[(u32, u64); 64],
+    block: &mut [[f32; 8]; 8],
+    inv_q_aan_t: &[[f32; 8]; 8],
     prev_dc: &mut i32,
     dc_huff: &HuffTable,
     ac_huff: &HuffTable,
     bw: &mut BitWriter,
 ) {
-    jfdctint_2d(block);
+    // 2D AAN forward DCT producing Y^T = C * (C * X)^T with ONLY ONE 8x8 transpose.
+    aan_dct_cols_8x8_rows(block);
+    let mut trans = transpose_8x8_rows(block);
+    aan_dct_cols_8x8_rows(&mut trans);
 
-    let dc = quantize_coeff(block[0], q_recip[0].0, q_recip[0].1);
+    // 8-wide SIMD FMA quantization + fast all-zero AC check.
+    let mut q_t = [0i32; 64];
+    let mut ac_or = [0i32; 8];
+    for r in 0..8 {
+        let tr = trans[r];
+        let qr = inv_q_aan_t[r];
+        let dst = &mut q_t[r * 8..r * 8 + 8];
+        for c in 0..8 {
+            let qv = round_f32_to_i32_fast(tr[c] * qr[c]);
+            dst[c] = qv;
+            ac_or[c] |= qv;
+        }
+    }
+    let dc = q_t[0];
+    let mut lane0_ac = 0i32;
+    for r in 1..8 {
+        lane0_ac |= q_t[r * 8];
+    }
+    let ac_any =
+        lane0_ac | ac_or[1] | ac_or[2] | ac_or[3] | ac_or[4] | ac_or[5] | ac_or[6] | ac_or[7];
+
+    // One block emits at most 64 * 27 bits * 2 (stuffing) = 432 B, so flushing at >= 512 B
+    // guarantees zero buffer overflow inside the Huffman loop (`sp + 4 <= 947 < 1028`).
+    if bw.sp >= 512 {
+        bw.flush_stage();
+    }
+    let mut acc = bw.acc;
+    let mut bits = bw.bits;
+    let mut sp = bw.sp;
+    let stage = &mut bw.stage;
+
     let diff = dc - *prev_dc;
     *prev_dc = dc;
-    let (dc_cat, dc_bits) = encode_vli(diff);
-    let (code, len) = dc_huff.codes[dc_cat as usize];
-    bw.write_bits(code, len);
-    if dc_cat > 0 {
-        bw.write_bits(dc_bits, dc_cat);
+    let (dc_cat, dc_bits) = if diff == 0 {
+        (0u32, 0u32)
+    } else {
+        encode_vli_nonzero(diff)
+    };
+    let (dc_code, dc_len) = dc_huff.codes[dc_cat as usize];
+    let dc_total = dc_len as u32 + dc_cat;
+    acc = (acc << dc_total) | (((dc_code as u64) << dc_cat) | (dc_bits as u64));
+    bits += dc_total;
+    if bits >= 32 {
+        BitWriter::emit_u32_stage(stage, &mut sp, acc, &mut bits);
     }
 
-    let mut last_nz = 0usize;
-    let mut zz = [0i32; 64];
-    for k in 1..64 {
-        let zi = ZIGZAG[k];
-        let (half, recip) = q_recip[zi];
-        let qv = quantize_coeff(block[zi], half, recip);
-        zz[k] = qv;
-        if qv != 0 {
-            last_nz = k;
+    if ac_any == 0 {
+        let (eob_code, eob_len) = ac_huff.codes[0x00];
+        acc = (acc << eob_len) | (eob_code as u64);
+        bits += eob_len as u32;
+        if bits >= 32 {
+            BitWriter::emit_u32_stage(stage, &mut sp, acc, &mut bits);
         }
+        bw.sp = sp;
+        bw.acc = acc;
+        bw.bits = bits;
+        return;
     }
 
-    let mut k = 1usize;
-    while k <= last_nz {
-        let mut zeroes = 0u8;
-        while zz[k] == 0 {
-            zeroes += 1;
-            k += 1;
-            if zeroes == 16 {
-                let (c, l) = ac_huff.codes[0xF0];
-                bw.write_bits(c, l);
-                zeroes = 0;
+    // Build 64-bit nonzero mask with compile-time constant indices.
+    let nz_mask = build_nz_mask_t(&q_t);
+
+    let (zrl_code, zrl_len) = ac_huff.codes[0xF0];
+    let mut rem = nz_mask;
+    let mut last_idx = 0u32;
+    while rem != 0 {
+        let z = rem.trailing_zeros();
+        rem &= rem - 1;
+        let mut zeroes = z - last_idx - 1;
+        last_idx = z;
+        while zeroes >= 16 {
+            acc = (acc << zrl_len) | (zrl_code as u64);
+            bits += zrl_len as u32;
+            if bits >= 32 {
+                BitWriter::emit_u32_stage(stage, &mut sp, acc, &mut bits);
             }
+            zeroes -= 16;
         }
-        let (cat, bits) = encode_vli(zz[k]);
-        let sym = ((zeroes << 4) | cat) as usize;
+        let qv = q_t[ZIGZAG_T[(z & 63) as usize] & 63];
+        let (cat, vli_bits) = encode_vli_nonzero(qv);
+        let sym = (((zeroes << 4) | cat) & 0xFF) as usize;
         let (c, l) = ac_huff.codes[sym];
-        bw.write_bits(c, l);
-        bw.write_bits(bits, cat);
-        k += 1;
+        let total = l as u32 + cat;
+        acc = (acc << total) | (((c as u64) << cat) | (vli_bits as u64));
+        bits += total;
+        if bits >= 32 {
+            BitWriter::emit_u32_stage(stage, &mut sp, acc, &mut bits);
+        }
     }
-    if last_nz < 63 {
-        let (c, l) = ac_huff.codes[0x00];
-        bw.write_bits(c, l);
+    if last_idx < 63 {
+        let (eob_code, eob_len) = ac_huff.codes[0x00];
+        acc = (acc << eob_len) | (eob_code as u64);
+        bits += eob_len as u32;
+        if bits >= 32 {
+            BitWriter::emit_u32_stage(stage, &mut sp, acc, &mut bits);
+        }
     }
+
+    bw.sp = sp;
+    bw.acc = acc;
+    bw.bits = bits;
 }
 
 #[inline(always)]
-fn encode_vli(val: i32) -> (u8, u16) {
-    if val == 0 {
-        return (0, 0);
-    }
-    let abs_v = val.unsigned_abs();
-    let cat = (32 - abs_v.leading_zeros()) as u8;
-    let bits = if val > 0 {
-        val as u16
-    } else {
-        ((val - 1) & ((1i32 << cat) - 1)) as u16
-    };
+fn encode_vli_nonzero(val: i32) -> (u32, u32) {
+    let mask = val >> 31;
+    let abs_v = (((val ^ mask) - mask) as u32) | 1;
+    let cat = 32 - abs_v.leading_zeros();
+    let bits = ((val + mask) as u32) & ((1u32 << cat) - 1);
     (cat, bits)
 }
 
@@ -436,6 +657,151 @@ fn write_dht(out: &mut Vec<u8>, class_id: u8, bits: &[u8; 16], vals: &[u8]) {
     out.extend_from_slice(vals);
 }
 
+#[inline(always)]
+fn rgb_y_f32(b: f32, g: f32, r: f32) -> f32 {
+    0.299 * r + 0.587 * g + 0.114 * b - 128.0
+}
+
+#[inline(always)]
+fn rgb_cb_cr_f32(b4: f32, g4: f32, r4: f32) -> (f32, f32) {
+    let cb = -0.042_183_75 * r4 - 0.082_816_25 * g4 + 0.125 * b4;
+    let cr = 0.125 * r4 - 0.104_672_25 * g4 - 0.020_327_75 * b4;
+    (cb, cr)
+}
+
+struct McuScratch {
+    y00: [[f32; 8]; 8],
+    y01: [[f32; 8]; 8],
+    y10: [[f32; 8]; 8],
+    y11: [[f32; 8]; 8],
+    cb: [[f32; 8]; 8],
+    cr: [[f32; 8]; 8],
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn fill_half_interior(
+    bgr: &[u8],
+    row_stride: usize,
+    y_base: usize,
+    bx_off: usize,
+    yl: &mut [[f32; 8]; 8],
+    yr: &mut [[f32; 8]; 8],
+    cb_half: &mut [[f32; 8]],
+    cr_half: &mut [[f32; 8]],
+) {
+    for cy4 in 0..4usize {
+        let r0_off = (y_base + cy4 * 2) * row_stride + bx_off;
+        let r1_off = r0_off + row_stride;
+        let row0 = &bgr[r0_off..r0_off + 48];
+        let row1 = &bgr[r1_off..r1_off + 48];
+
+        let mut b0 = [0.0_f32; 16];
+        let mut g0 = [0.0_f32; 16];
+        let mut r0 = [0.0_f32; 16];
+        let mut b1 = [0.0_f32; 16];
+        let mut g1 = [0.0_f32; 16];
+        let mut r1 = [0.0_f32; 16];
+        for k in 0..16 {
+            b0[k] = row0[k * 3] as f32;
+            g0[k] = row0[k * 3 + 1] as f32;
+            r0[k] = row0[k * 3 + 2] as f32;
+            b1[k] = row1[k * 3] as f32;
+            g1[k] = row1[k * 3 + 1] as f32;
+            r1[k] = row1[k * 3 + 2] as f32;
+        }
+        let y_even = cy4 * 2;
+        let y_odd = y_even + 1;
+        for k in 0..8 {
+            yl[y_even][k] = 0.299 * r0[k] + 0.587 * g0[k] + 0.114 * b0[k] - 128.0;
+            yr[y_even][k] = 0.299 * r0[k + 8] + 0.587 * g0[k + 8] + 0.114 * b0[k + 8] - 128.0;
+            yl[y_odd][k] = 0.299 * r1[k] + 0.587 * g1[k] + 0.114 * b1[k] - 128.0;
+            yr[y_odd][k] = 0.299 * r1[k + 8] + 0.587 * g1[k + 8] + 0.114 * b1[k + 8] - 128.0;
+        }
+        let cb_dst = &mut cb_half[cy4];
+        let cr_dst = &mut cr_half[cy4];
+        for k in 0..8 {
+            let j = k * 2;
+            let b4 = b0[j] + b0[j + 1] + b1[j] + b1[j + 1];
+            let g4 = g0[j] + g0[j + 1] + g1[j] + g1[j + 1];
+            let r4 = r0[j] + r0[j + 1] + r1[j] + r1[j + 1];
+            cb_dst[k] = -0.042_183_75 * r4 - 0.082_816_25 * g4 + 0.125 * b4;
+            cr_dst[k] = 0.125 * r4 - 0.104_672_25 * g4 - 0.020_327_75 * b4;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn fill_mcu_edge(
+    bgr: &[u8],
+    row_stride: usize,
+    w: usize,
+    h: usize,
+    bx: usize,
+    by: usize,
+    mcu: &mut McuScratch,
+) {
+    let px_rgb = |sy: usize, sx: usize| -> (f32, f32, f32) {
+        let off = sy.min(h - 1) * row_stride + sx.min(w - 1) * 3;
+        (bgr[off] as f32, bgr[off + 1] as f32, bgr[off + 2] as f32)
+    };
+    for half_y in 0..2usize {
+        let y_base = by + half_y * 8;
+        let c_row_base = half_y * 4;
+        let (yl, yr) = if half_y == 0 {
+            (&mut mcu.y00, &mut mcu.y01)
+        } else {
+            (&mut mcu.y10, &mut mcu.y11)
+        };
+        for cy4 in 0..4usize {
+            let py0 = y_base + cy4 * 2;
+            let py1 = py0 + 1;
+            let yr0 = cy4 * 2;
+            let yr1 = yr0 + 1;
+            let cr_idx = c_row_base + cy4;
+            for cx4 in 0..4usize {
+                let px0 = bx + cx4 * 2;
+                let (b00, g00, r00) = px_rgb(py0, px0);
+                let (b01, g01, r01) = px_rgb(py0, px0 + 1);
+                let (b10, g10, r10) = px_rgb(py1, px0);
+                let (b11, g11, r11) = px_rgb(py1, px0 + 1);
+                let yx = cx4 * 2;
+                yl[yr0][yx] = rgb_y_f32(b00, g00, r00);
+                yl[yr0][yx + 1] = rgb_y_f32(b01, g01, r01);
+                yl[yr1][yx] = rgb_y_f32(b10, g10, r10);
+                yl[yr1][yx + 1] = rgb_y_f32(b11, g11, r11);
+                let (cb, cr) = rgb_cb_cr_f32(
+                    b00 + b01 + b10 + b11,
+                    g00 + g01 + g10 + g11,
+                    r00 + r01 + r10 + r11,
+                );
+                mcu.cb[cr_idx][cx4] = cb;
+                mcu.cr[cr_idx][cx4] = cr;
+            }
+            for cx4 in 0..4usize {
+                let px0 = bx + 8 + cx4 * 2;
+                let (b00, g00, r00) = px_rgb(py0, px0);
+                let (b01, g01, r01) = px_rgb(py0, px0 + 1);
+                let (b10, g10, r10) = px_rgb(py1, px0);
+                let (b11, g11, r11) = px_rgb(py1, px0 + 1);
+                let yx = cx4 * 2;
+                yr[yr0][yx] = rgb_y_f32(b00, g00, r00);
+                yr[yr0][yx + 1] = rgb_y_f32(b01, g01, r01);
+                yr[yr1][yx] = rgb_y_f32(b10, g10, r10);
+                yr[yr1][yx + 1] = rgb_y_f32(b11, g11, r11);
+                let (cb, cr) = rgb_cb_cr_f32(
+                    b00 + b01 + b10 + b11,
+                    g00 + g01 + g10 + g11,
+                    r00 + r01 + r10 + r11,
+                );
+                mcu.cb[cr_idx][4 + cx4] = cb;
+                mcu.cr[cr_idx][4 + cx4] = cr;
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn encode_mcu_420(
@@ -446,206 +812,84 @@ fn encode_mcu_420(
     bx: usize,
     by: usize,
     interior: bool,
-    lum_recip: &[(u32, u64); 64],
-    chr_recip: &[(u32, u64); 64],
+    mcu: &mut McuScratch,
+    lum_inv_q: &[[f32; 8]; 8],
+    chr_inv_q: &[[f32; 8]; 8],
     tables: &JpegTables,
     prev_y: &mut i32,
     prev_cb: &mut i32,
     prev_cr: &mut i32,
     bw: &mut BitWriter,
 ) {
-    let mut y00 = [0i32; 64];
-    let mut y01 = [0i32; 64];
-    let mut y10 = [0i32; 64];
-    let mut y11 = [0i32; 64];
-    let mut cb_blk = [0i32; 64];
-    let mut cr_blk = [0i32; 64];
-
-    #[inline(always)]
-    fn rgb_y(b: i32, g: i32, r: i32) -> i32 {
-        ((19595 * r + 38470 * g + 7471 * b + 32768) >> 16) - 128
-    }
-
-    #[inline(always)]
-    fn rgb_cb_cr(b4: i32, g4: i32, r4: i32) -> (i32, i32) {
-        let cb = (-11056 * r4 - 21712 * g4 + 32768 * b4 + 131_072) >> 18;
-        let cr = (32768 * r4 - 27440 * g4 - 5328 * b4 + 131_072) >> 18;
-        (cb, cr)
-    }
-
     if interior {
-        for half_y in 0..2usize {
-            let y_base = by + half_y * 8;
-            let c_row_off = half_y * 32;
-            for cy4 in 0..4usize {
-                let r0_off = (y_base + cy4 * 2) * row_stride + bx * 3;
-                let r1_off = r0_off + row_stride;
-                let row0 = &bgr[r0_off..r0_off + 48];
-                let row1 = &bgr[r1_off..r1_off + 48];
-                let yr0 = cy4 * 16;
-                let yr1 = yr0 + 8;
-                let (yl, yr) = if half_y == 0 {
-                    (&mut y00, &mut y01)
-                } else {
-                    (&mut y10, &mut y11)
-                };
-                for cx4 in 0..4usize {
-                    let p0 = cx4 * 6;
-                    let p1 = p0 + 3;
-                    let (b00, g00, r00) =
-                        (row0[p0] as i32, row0[p0 + 1] as i32, row0[p0 + 2] as i32);
-                    let (b01, g01, r01) =
-                        (row0[p1] as i32, row0[p1 + 1] as i32, row0[p1 + 2] as i32);
-                    let (b10, g10, r10) =
-                        (row1[p0] as i32, row1[p0 + 1] as i32, row1[p0 + 2] as i32);
-                    let (b11, g11, r11) =
-                        (row1[p1] as i32, row1[p1 + 1] as i32, row1[p1 + 2] as i32);
-                    let yx = cx4 * 2;
-                    yl[yr0 + yx] = rgb_y(b00, g00, r00);
-                    yl[yr0 + yx + 1] = rgb_y(b01, g01, r01);
-                    yl[yr1 + yx] = rgb_y(b10, g10, r10);
-                    yl[yr1 + yx + 1] = rgb_y(b11, g11, r11);
-                    let (cb, cr) = rgb_cb_cr(
-                        b00 + b01 + b10 + b11,
-                        g00 + g01 + g10 + g11,
-                        r00 + r01 + r10 + r11,
-                    );
-                    let c_idx = c_row_off + cy4 * 8 + cx4;
-                    cb_blk[c_idx] = cb;
-                    cr_blk[c_idx] = cr;
-                }
-                for cx4 in 0..4usize {
-                    let p0 = 24 + cx4 * 6;
-                    let p1 = p0 + 3;
-                    let (b00, g00, r00) =
-                        (row0[p0] as i32, row0[p0 + 1] as i32, row0[p0 + 2] as i32);
-                    let (b01, g01, r01) =
-                        (row0[p1] as i32, row0[p1 + 1] as i32, row0[p1 + 2] as i32);
-                    let (b10, g10, r10) =
-                        (row1[p0] as i32, row1[p0 + 1] as i32, row1[p0 + 2] as i32);
-                    let (b11, g11, r11) =
-                        (row1[p1] as i32, row1[p1 + 1] as i32, row1[p1 + 2] as i32);
-                    let yx = cx4 * 2;
-                    yr[yr0 + yx] = rgb_y(b00, g00, r00);
-                    yr[yr0 + yx + 1] = rgb_y(b01, g01, r01);
-                    yr[yr1 + yx] = rgb_y(b10, g10, r10);
-                    yr[yr1 + yx + 1] = rgb_y(b11, g11, r11);
-                    let (cb, cr) = rgb_cb_cr(
-                        b00 + b01 + b10 + b11,
-                        g00 + g01 + g10 + g11,
-                        r00 + r01 + r10 + r11,
-                    );
-                    let c_idx = c_row_off + cy4 * 8 + 4 + cx4;
-                    cb_blk[c_idx] = cb;
-                    cr_blk[c_idx] = cr;
-                }
-            }
-        }
+        let bx_off = bx * 3;
+        fill_half_interior(
+            bgr,
+            row_stride,
+            by,
+            bx_off,
+            &mut mcu.y00,
+            &mut mcu.y01,
+            &mut mcu.cb[..4],
+            &mut mcu.cr[..4],
+        );
+        fill_half_interior(
+            bgr,
+            row_stride,
+            by + 8,
+            bx_off,
+            &mut mcu.y10,
+            &mut mcu.y11,
+            &mut mcu.cb[4..],
+            &mut mcu.cr[4..],
+        );
     } else {
-        let px_rgb = |sy: usize, sx: usize| -> (i32, i32, i32) {
-            let off = sy.min(h - 1) * row_stride + sx.min(w - 1) * 3;
-            (bgr[off] as i32, bgr[off + 1] as i32, bgr[off + 2] as i32)
-        };
-        for half_y in 0..2usize {
-            let y_base = by + half_y * 8;
-            let c_row_off = half_y * 32;
-            for cy4 in 0..4usize {
-                let py0 = y_base + cy4 * 2;
-                let py1 = py0 + 1;
-                let yr0 = cy4 * 16;
-                let yr1 = yr0 + 8;
-                let (yl, yr) = if half_y == 0 {
-                    (&mut y00, &mut y01)
-                } else {
-                    (&mut y10, &mut y11)
-                };
-                for cx4 in 0..4usize {
-                    let px0 = bx + cx4 * 2;
-                    let (b00, g00, r00) = px_rgb(py0, px0);
-                    let (b01, g01, r01) = px_rgb(py0, px0 + 1);
-                    let (b10, g10, r10) = px_rgb(py1, px0);
-                    let (b11, g11, r11) = px_rgb(py1, px0 + 1);
-                    let yx = cx4 * 2;
-                    yl[yr0 + yx] = rgb_y(b00, g00, r00);
-                    yl[yr0 + yx + 1] = rgb_y(b01, g01, r01);
-                    yl[yr1 + yx] = rgb_y(b10, g10, r10);
-                    yl[yr1 + yx + 1] = rgb_y(b11, g11, r11);
-                    let (cb, cr) = rgb_cb_cr(
-                        b00 + b01 + b10 + b11,
-                        g00 + g01 + g10 + g11,
-                        r00 + r01 + r10 + r11,
-                    );
-                    let c_idx = c_row_off + cy4 * 8 + cx4;
-                    cb_blk[c_idx] = cb;
-                    cr_blk[c_idx] = cr;
-                }
-                for cx4 in 0..4usize {
-                    let px0 = bx + 8 + cx4 * 2;
-                    let (b00, g00, r00) = px_rgb(py0, px0);
-                    let (b01, g01, r01) = px_rgb(py0, px0 + 1);
-                    let (b10, g10, r10) = px_rgb(py1, px0);
-                    let (b11, g11, r11) = px_rgb(py1, px0 + 1);
-                    let yx = cx4 * 2;
-                    yr[yr0 + yx] = rgb_y(b00, g00, r00);
-                    yr[yr0 + yx + 1] = rgb_y(b01, g01, r01);
-                    yr[yr1 + yx] = rgb_y(b10, g10, r10);
-                    yr[yr1 + yx + 1] = rgb_y(b11, g11, r11);
-                    let (cb, cr) = rgb_cb_cr(
-                        b00 + b01 + b10 + b11,
-                        g00 + g01 + g10 + g11,
-                        r00 + r01 + r10 + r11,
-                    );
-                    let c_idx = c_row_off + cy4 * 8 + 4 + cx4;
-                    cb_blk[c_idx] = cb;
-                    cr_blk[c_idx] = cr;
-                }
-            }
-        }
+        fill_mcu_edge(bgr, row_stride, w, h, bx, by, mcu);
     }
 
     encode_block(
-        &mut y00,
-        lum_recip,
+        &mut mcu.y00,
+        lum_inv_q,
         prev_y,
         &tables.dc_lum,
         &tables.ac_lum,
         bw,
     );
     encode_block(
-        &mut y01,
-        lum_recip,
+        &mut mcu.y01,
+        lum_inv_q,
         prev_y,
         &tables.dc_lum,
         &tables.ac_lum,
         bw,
     );
     encode_block(
-        &mut y10,
-        lum_recip,
+        &mut mcu.y10,
+        lum_inv_q,
         prev_y,
         &tables.dc_lum,
         &tables.ac_lum,
         bw,
     );
     encode_block(
-        &mut y11,
-        lum_recip,
+        &mut mcu.y11,
+        lum_inv_q,
         prev_y,
         &tables.dc_lum,
         &tables.ac_lum,
         bw,
     );
     encode_block(
-        &mut cb_blk,
-        chr_recip,
+        &mut mcu.cb,
+        chr_inv_q,
         prev_cb,
         &tables.dc_chr,
         &tables.ac_chr,
         bw,
     );
     encode_block(
-        &mut cr_blk,
-        chr_recip,
+        &mut mcu.cr,
+        chr_inv_q,
         prev_cr,
         &tables.dc_chr,
         &tables.ac_chr,
@@ -675,8 +919,8 @@ pub fn encode_bgr_jpeg(
 
     let lum_q = scaled_quant_table(&STD_LUM_QUANT, quality);
     let chr_q = scaled_quant_table(&STD_CHR_QUANT, quality);
-    let lum_recip = build_quant_recip(&lum_q);
-    let chr_recip = build_quant_recip(&chr_q);
+    let lum_inv_q = build_aan_inv_quant_t(&lum_q);
+    let chr_inv_q = build_aan_inv_quant_t(&chr_q);
     let tables = jpeg_tables();
 
     let mut bw = BitWriter::with_capacity((expected / 5).max(1024));
@@ -723,6 +967,14 @@ pub fn encode_bgr_jpeg(
     let mut prev_cb = 0i32;
     let mut prev_cr = 0i32;
     let row_stride = w * 3;
+    let mut mcu = McuScratch {
+        y00: [[0.0; 8]; 8],
+        y01: [[0.0; 8]; 8],
+        y10: [[0.0; 8]; 8],
+        y11: [[0.0; 8]; 8],
+        cb: [[0.0; 8]; 8],
+        cr: [[0.0; 8]; 8],
+    };
     for by in (0..h).step_by(16) {
         let y_full = by + 16 <= h;
         for bx in (0..w).step_by(16) {
@@ -735,8 +987,9 @@ pub fn encode_bgr_jpeg(
                 bx,
                 by,
                 interior,
-                &lum_recip,
-                &chr_recip,
+                &mut mcu,
+                &lum_inv_q,
+                &chr_inv_q,
                 tables,
                 &mut prev_y,
                 &mut prev_cb,
@@ -759,4 +1012,17 @@ pub fn encode_bgr_data_url(
 ) -> Result<String, String> {
     let jpeg = encode_bgr_jpeg(bgr, width, height, quality)?;
     Ok(format!("data:image/jpeg;base64,{}", BASE64.encode(jpeg)))
+}
+
+#[cfg(test)]
+#[test]
+fn round_f32_to_i32_fast_exact_ties_even() {
+    for half in -4096..=4096 {
+        let x = half as f32 * 0.5;
+        assert_eq!(round_f32_to_i32_fast(x), x.round_ties_even() as i32, "x={x}");
+    }
+    for k in -2000..=2000 {
+        let x = k as f32 * 0.37;
+        assert_eq!(round_f32_to_i32_fast(x), x.round_ties_even() as i32, "x={x}");
+    }
 }

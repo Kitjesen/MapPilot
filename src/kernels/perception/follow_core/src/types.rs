@@ -5,11 +5,13 @@ use serde_json::Value;
 
 pub type BBox2D = [f32; 4];
 
+#[inline]
 pub fn is_person_label(label: &str) -> bool {
-    matches!(
-        label.trim().to_ascii_lowercase().as_str(),
-        "person" | "people" | "human" | "pedestrian"
-    )
+    let s = label.trim();
+    s.eq_ignore_ascii_case("person")
+        || s.eq_ignore_ascii_case("people")
+        || s.eq_ignore_ascii_case("human")
+        || s.eq_ignore_ascii_case("pedestrian")
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

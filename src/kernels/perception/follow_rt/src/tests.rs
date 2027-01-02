@@ -1052,3 +1052,146 @@ async fn dino_refresh_cache_skips_redundant() {
     let _ = pipe.process_frame(bgr, Some(depth), None, Some(pose), 1, 10.65, "person", 0.45, Some(&det_dyn), Some(&app)).await;
     assert_eq!(app_raw.calls.load(std::sync::atomic::Ordering::Relaxed), 3);
 }
+
+// Verify zero-copy Arc<ImageBgr> identity through detect_arc -> encode_dino_rois -> obs.image.
+#[tokio::test]
+async fn zero_copy_arc_and_roi_dispatch() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct PtrCaptureDetector {
+        seen_ptr: AtomicUsize,
+        dets: Vec<Detection2D>,
+    }
+
+    impl DetectorBackend for PtrCaptureDetector {
+        fn ready(&self) -> bool {
+            true
+        }
+
+        fn detect<'a>(
+            &'a self,
+            _bgr: &'a ImageBgr,
+            _prompt: &'a str,
+            _confidence: f32,
+            _source_ts: f64,
+            _stream_id: &'a str,
+            _source_generation: u64,
+        ) -> crate::backends::BoxFuture<'a, Result<Vec<Detection2D>, String>> {
+            panic!("detect_arc must be preferred over detect");
+        }
+
+        fn detect_arc<'a>(
+            &'a self,
+            bgr: Arc<ImageBgr>,
+            _prompt: &'a str,
+            _confidence: f32,
+            _source_ts: f64,
+            _stream_id: &'a str,
+            _source_generation: u64,
+        ) -> crate::backends::BoxFuture<'a, Result<Vec<Detection2D>, String>> {
+            self.seen_ptr.store(bgr.data.as_ptr() as usize, Ordering::Relaxed);
+            let out = self.dets.clone();
+            Box::pin(async move { Ok(out) })
+        }
+    }
+
+    struct PtrCaptureDino {
+        seen_ptr: AtomicUsize,
+        roi_calls: AtomicUsize,
+        roi_batch_size: AtomicUsize,
+    }
+
+    impl AppearanceBackend for PtrCaptureDino {
+        fn has_dino(&self) -> bool {
+            true
+        }
+
+        fn encode_dino<'a>(
+            &'a self,
+            _crops_bgr: &'a [ImageBgr],
+        ) -> crate::backends::BoxFuture<'a, Result<Vec<Vec<f32>>, String>> {
+            panic!("encode_dino_rois must be preferred over encode_dino");
+        }
+
+        fn encode_dino_rois<'a>(
+            &'a self,
+            frame: Arc<ImageBgr>,
+            bboxes: Vec<lingtu_follow_core::BBox2D>,
+        ) -> crate::backends::BoxFuture<'a, Result<Vec<Vec<f32>>, String>> {
+            self.seen_ptr.store(frame.data.as_ptr() as usize, Ordering::Relaxed);
+            self.roi_calls.fetch_add(1, Ordering::Relaxed);
+            self.roi_batch_size.store(bboxes.len(), Ordering::Relaxed);
+            let n = bboxes.len();
+            Box::pin(async move {
+                Ok((0..n)
+                    .map(|i| {
+                        let mut v = vec![0.0_f32; 384];
+                        v[i % 384] = 1.0;
+                        v
+                    })
+                    .collect())
+            })
+        }
+    }
+
+    let bgr = striped_bgr(640, 480, true);
+    let orig_ptr = bgr.data.as_ptr() as usize;
+    let det_raw = Arc::new(PtrCaptureDetector {
+        seen_ptr: AtomicUsize::new(0),
+        dets: vec![
+            Detection2D {
+                bbox: [80.0, 90.0, 160.0, 320.0],
+                score: 0.92,
+                label: "person".into(),
+                class_id: 0,
+                track_id: None,
+                dino_feature: None,
+            },
+            Detection2D {
+                bbox: [360.0, 90.0, 440.0, 320.0],
+                score: 0.90,
+                label: "person".into(),
+                class_id: 0,
+                track_id: None,
+                dino_feature: None,
+            },
+        ],
+    });
+    let dino_raw = Arc::new(PtrCaptureDino {
+        seen_ptr: AtomicUsize::new(0),
+        roi_calls: AtomicUsize::new(0),
+        roi_batch_size: AtomicUsize::new(0),
+    });
+    let det: Arc<dyn DetectorBackend> = det_raw.clone();
+    let app: Arc<dyn AppearanceBackend> = dino_raw.clone();
+    let mut pipe =
+        RgbDPerceptionPipeline::new(CameraExtrinsics::default(), "sess-zc", Some(pinholes()));
+    let pose = RobotPose {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+        yaw: 0.0,
+        frame_id: "map".into(),
+    };
+    let obs = pipe
+        .process_frame(
+            bgr,
+            Some(synthetic_depth(640, 480, 2000)),
+            None,
+            Some(pose),
+            1,
+            10.0,
+            "person",
+            0.45,
+            Some(&det),
+            Some(&app),
+        )
+        .await;
+    assert_eq!(det_raw.seen_ptr.load(Ordering::Relaxed), orig_ptr);
+    assert_eq!(dino_raw.seen_ptr.load(Ordering::Relaxed), orig_ptr);
+    assert_eq!(dino_raw.roi_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(dino_raw.roi_batch_size.load(Ordering::Relaxed), 2);
+    assert_eq!(obs.image.as_ref().unwrap().data.as_ptr() as usize, orig_ptr);
+    assert_eq!(obs.detections.len(), 2);
+    assert!(obs.detections.iter().all(|d| d.dino_feature.is_some()));
+}

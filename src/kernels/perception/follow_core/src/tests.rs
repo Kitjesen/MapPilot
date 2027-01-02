@@ -1672,3 +1672,70 @@ fn projection_chaos_bounds() {
     let _ = project_person_3d([4.0, 4.0, 60.0, 60.0], &normal, &bad_dist, None);
     assert!(project_person_3d([f64::NAN, 4.0, 60.0, 60.0], &normal, &bad_dist, None).is_none());
 }
+
+// Verify AAN 2D DCT accuracy and zero-copy scratch slice APIs match reference encoders.
+#[test]
+fn aan_dct_and_scratch_slice_equiv() {
+    use crate::codec::{
+        aan_dct_2d_orthonormal, letterbox_bgr_to_nchw_f32, nv12_to_bgr, nv12_to_bgr_into,
+        preprocess_dino_crop, DinoPreprocessScratch, YoloLetterboxScratch,
+    };
+
+    let mut block = [0.0_f32; 64];
+    for i in 0..64 {
+        block[i] = ((i as f32 * 19.0) % 255.0) - 128.0;
+    }
+    let got_dct = aan_dct_2d_orthonormal(&block);
+    let pi = std::f64::consts::PI;
+    for u in 0..8 {
+        let cu = if u == 0 { (0.5_f64).sqrt() } else { 1.0 };
+        for v in 0..8 {
+            let cv = if v == 0 { (0.5_f64).sqrt() } else { 1.0 };
+            let mut sum = 0.0_f64;
+            for x in 0..8 {
+                for y in 0..8 {
+                    sum += (block[x * 8 + y] as f64)
+                        * ((2 * x + 1) as f64 * u as f64 * pi / 16.0).cos()
+                        * ((2 * y + 1) as f64 * v as f64 * pi / 16.0).cos();
+                }
+            }
+            let exact = 0.25 * cu * cv * sum;
+            assert!(
+                (got_dct[u * 8 + v] as f64 - exact).abs() < 1e-2,
+                "AAN DCT mismatch at ({u},{v}): got={} exact={exact}",
+                got_dct[u * 8 + v]
+            );
+        }
+    }
+
+    let img = ImageBgr {
+        width: 64,
+        height: 48,
+        data: (0..64 * 48 * 3).map(|i| ((i * 29 + 7) % 256) as u8).collect(),
+    };
+    let (ref_lb, ref_s, ref_l, ref_t) =
+        letterbox_bgr_to_nchw_f32(&img.data, 48, 64, 64, 114).unwrap();
+    let mut lb = YoloLetterboxScratch::new();
+    let mut dst_lb = vec![0.0_f32; 3 * 64 * 64];
+    let (s, l, t) = lb.letterbox_into_slice(&img, 64, &mut dst_lb).unwrap();
+    assert!((s as f64 - ref_s).abs() < 1e-5);
+    assert_eq!(l as usize, ref_l);
+    assert_eq!(t as usize, ref_t);
+    for (a, b) in dst_lb.iter().zip(ref_lb.iter()) {
+        assert!((a - b).abs() < 1e-4, "letterbox_into_slice mismatch: {a} vs {b}");
+    }
+
+    let ref_dino = preprocess_dino_crop(&img, 32).unwrap();
+    let mut ds = DinoPreprocessScratch::new();
+    let mut dst_dino = vec![0.0_f32; 3 * 32 * 32];
+    assert!(ds.preprocess_into_slice(&img, [0.0, 0.0, 64.0, 48.0], 32, &mut dst_dino));
+    for (a, b) in dst_dino.iter().zip(ref_dino.iter()) {
+        assert!((a - b).abs() < 2e-4, "preprocess_into_slice mismatch: {a} vs {b}");
+    }
+
+    let nv12: Vec<u8> = (0..(64 * 48 * 3 / 2)).map(|i| ((i * 17 + 16) % 240) as u8).collect();
+    let ref_bgr = nv12_to_bgr(&nv12, 64, 48, 64).unwrap();
+    let mut into_bgr = Vec::new();
+    assert!(nv12_to_bgr_into(&nv12, 64, 48, 64, &mut into_bgr));
+    assert_eq!(into_bgr, ref_bgr);
+}
