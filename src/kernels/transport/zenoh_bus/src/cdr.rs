@@ -5,11 +5,40 @@
 //! matching ROS 2 `rmw_zenoh` and Foxglove Studio CDR framing.
 
 use std::fmt;
+use std::mem::{offset_of, size_of};
 
 pub const CDR_LE_HEADER: [u8; 4] = [0x00, 0x01, 0x00, 0x00];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CdrError(pub String);
+
+#[cold]
+#[inline(never)]
+fn err_truncated(aligned: usize, len: usize) -> CdrError {
+    if aligned > len {
+        CdrError("cdr buffer truncated during alignment".to_owned())
+    } else {
+        CdrError("cdr buffer truncated".to_owned())
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn cdr_err(msg: &'static str) -> CdrError {
+    CdrError(msg.to_owned())
+}
+
+#[cold]
+#[inline(never)]
+fn slice_overflow(needed: usize, cap: usize) -> ! {
+    panic!("cdr slice writer overflow (needed {needed}, cap {cap})");
+}
+
+#[cold]
+#[inline(never)]
+fn slice_align_overflow(needed: usize, cap: usize) -> ! {
+    panic!("cdr slice writer alignment overflow (needed {needed}, cap {cap})");
+}
 
 impl fmt::Display for CdrError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -217,15 +246,41 @@ impl<'a> CdrWriter<'a> {
             WriterTarget::Vec(v) => v.extend_from_slice(bytes),
             WriterTarget::Slice { buf, pos } => {
                 let end = *pos + bytes.len();
-                assert!(
-                    end <= buf.len(),
-                    "cdr slice writer overflow (needed {end}, cap {})",
-                    buf.len()
-                );
-                buf[*pos..end].copy_from_slice(bytes);
+                if end > buf.len() {
+                    slice_overflow(end, buf.len());
+                }
+                // SAFETY: `end <= buf.len()` and `bytes` cannot alias `buf` (`&mut` vs `&`).
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.as_mut_ptr().add(*pos), bytes.len());
+                }
                 *pos = end;
             }
             WriterTarget::Count(n) => *n += bytes.len(),
+        }
+    }
+
+    /// Reserve `len` output bytes and invoke `fill` on the exact destination slice
+    /// (no-op for `Count` writers).
+    #[inline]
+    pub fn write_with_len<F: FnOnce(&mut [u8])>(&mut self, len: usize, fill: F) {
+        if len == 0 {
+            return;
+        }
+        match &mut self.target {
+            WriterTarget::Count(n) => *n += len,
+            WriterTarget::Vec(v) => {
+                let start = v.len();
+                v.resize(start + len, 0);
+                fill(&mut v[start..start + len]);
+            }
+            WriterTarget::Slice { buf, pos } => {
+                let end = *pos + len;
+                if end > buf.len() {
+                    slice_overflow(end, buf.len());
+                }
+                fill(&mut buf[*pos..end]);
+                *pos = end;
+            }
         }
     }
 
@@ -238,11 +293,9 @@ impl<'a> CdrWriter<'a> {
             WriterTarget::Vec(v) => v.resize(v.len() + pad, 0),
             WriterTarget::Slice { buf, pos } => {
                 let end = *pos + pad;
-                assert!(
-                    end <= buf.len(),
-                    "cdr slice writer alignment overflow (needed {end}, cap {})",
-                    buf.len()
-                );
+                if end > buf.len() {
+                    slice_align_overflow(end, buf.len());
+                }
                 buf[*pos..end].fill(0);
                 *pos = end;
             }
@@ -279,11 +332,9 @@ impl<'a> CdrWriter<'a> {
             WriterTarget::Vec(vec) => vec.push(v),
             WriterTarget::Slice { buf, pos } => {
                 let end = *pos + 1;
-                assert!(
-                    end <= buf.len(),
-                    "cdr slice writer overflow (needed {end}, cap {})",
-                    buf.len()
-                );
+                if end > buf.len() {
+                    slice_overflow(end, buf.len());
+                }
                 buf[*pos] = v;
                 *pos = end;
             }
@@ -561,17 +612,23 @@ impl<'a> CdrWriter<'a> {
             WriterTarget::Count(n) => *n += total,
             WriterTarget::Vec(v) => {
                 let start = v.len();
-                v.resize(start + total, 0);
-                pack_livox_points(pts, &mut v[start..start + total]);
+                v.reserve(total);
+                // SAFETY: `v` has capacity >= `start + total`, and `pack_livox_points_ptr`
+                // initializes every byte in `[start..start + total)`.
+                unsafe {
+                    pack_livox_points_ptr(pts, v.as_mut_ptr().add(start));
+                    v.set_len(start + total);
+                }
             }
             WriterTarget::Slice { buf, pos } => {
                 let end = *pos + total;
-                assert!(
-                    end <= buf.len(),
-                    "cdr slice writer overflow (needed {end}, cap {})",
-                    buf.len()
-                );
-                pack_livox_points(pts, &mut buf[*pos..end]);
+                if end > buf.len() {
+                    slice_overflow(end, buf.len());
+                }
+                // SAFETY: `end <= buf.len()` ensures `total` writable bytes at `buf.add(*pos)`.
+                unsafe {
+                    pack_livox_points_ptr(pts, buf.as_mut_ptr().add(*pos));
+                }
                 *pos = end;
             }
         }
@@ -588,17 +645,23 @@ impl<'a> CdrWriter<'a> {
             WriterTarget::Count(n) => *n += total,
             WriterTarget::Vec(v) => {
                 let start = v.len();
-                v.resize(start + total, 0);
-                pack_points(pts, &mut v[start..start + total]);
+                v.reserve(total);
+                // SAFETY: `v` has capacity >= `start + total`, and `pack_points_ptr`
+                // initializes every byte in `[start..start + total)`.
+                unsafe {
+                    pack_points_ptr(pts, v.as_mut_ptr().add(start));
+                    v.set_len(start + total);
+                }
             }
             WriterTarget::Slice { buf, pos } => {
                 let end = *pos + total;
-                assert!(
-                    end <= buf.len(),
-                    "cdr slice writer overflow (needed {end}, cap {})",
-                    buf.len()
-                );
-                pack_points(pts, &mut buf[*pos..end]);
+                if end > buf.len() {
+                    slice_overflow(end, buf.len());
+                }
+                // SAFETY: `end <= buf.len()` ensures `total` writable bytes at `buf.add(*pos)`.
+                unsafe {
+                    pack_points_ptr(pts, buf.as_mut_ptr().add(*pos));
+                }
                 *pos = end;
             }
         }
@@ -625,17 +688,23 @@ impl<'a> CdrWriter<'a> {
             WriterTarget::Count(n) => *n += total,
             WriterTarget::Vec(v) => {
                 let start = v.len();
-                v.resize(start + total, 0);
-                pack_hit_bounds(rest, &mut v[start..start + total]);
+                v.reserve(total);
+                // SAFETY: `v` has capacity >= `start + total`, and `pack_hit_bounds_ptr`
+                // initializes every byte in `[start..start + total)`.
+                unsafe {
+                    pack_hit_bounds_ptr(rest, v.as_mut_ptr().add(start));
+                    v.set_len(start + total);
+                }
             }
             WriterTarget::Slice { buf, pos } => {
                 let end = *pos + total;
-                assert!(
-                    end <= buf.len(),
-                    "cdr slice writer overflow (needed {end}, cap {})",
-                    buf.len()
-                );
-                pack_hit_bounds(rest, &mut buf[*pos..end]);
+                if end > buf.len() {
+                    slice_overflow(end, buf.len());
+                }
+                // SAFETY: `end <= buf.len()` ensures `total` writable bytes at `buf.add(*pos)`.
+                unsafe {
+                    pack_hit_bounds_ptr(rest, buf.as_mut_ptr().add(*pos));
+                }
                 *pos = end;
             }
         }
@@ -658,11 +727,11 @@ pub struct CdrReader<'a> {
 impl<'a> CdrReader<'a> {
     pub fn new(data: &'a [u8]) -> CdrResult<Self> {
         if data.len() < 4 {
-            return Err(CdrError("cdr buffer shorter than 4-byte header".into()));
+            return Err(cdr_err("cdr buffer shorter than 4-byte header"));
         }
         if data[0] != 0x00 || data[1] != 0x01 {
-            return Err(CdrError(
-                "unsupported cdr encapsulation (expected CDR_LE 0x0001)".into(),
+            return Err(cdr_err(
+                "unsupported cdr encapsulation (expected CDR_LE 0x0001)",
             ));
         }
         Ok(Self { data, pos: 4 })
@@ -676,26 +745,51 @@ impl<'a> CdrReader<'a> {
     #[inline]
     pub fn align(&mut self, n: usize) -> CdrResult<()> {
         debug_assert!(n.is_power_of_two());
-        let payload = self.pos - 4;
-        let rem = payload & (n - 1);
-        if rem != 0 {
-            let pad = n - rem;
-            if pad > self.remaining() {
-                return Err(CdrError("cdr buffer truncated during alignment".into()));
-            }
-            self.pos += pad;
+        let aligned = 4 + (((self.pos - 4) + (n - 1)) & !(n - 1));
+        if aligned > self.data.len() {
+            return Err(cdr_err("cdr buffer truncated during alignment"));
         }
+        self.pos = aligned;
         Ok(())
     }
 
     #[inline(always)]
     fn take(&mut self, n: usize) -> CdrResult<&'a [u8]> {
         if n > self.remaining() {
-            return Err(CdrError("cdr buffer truncated".into()));
+            return Err(cdr_err("cdr buffer truncated"));
         }
         let slice = &self.data[self.pos..self.pos + n];
         self.pos += n;
         Ok(slice)
+    }
+
+    #[inline(always)]
+    fn read_aligned_bytes<const N: usize>(&mut self) -> CdrResult<[u8; N]> {
+        debug_assert!(N.is_power_of_two() && self.pos >= 4);
+        let aligned = 4 + (((self.pos - 4) + (N - 1)) & !(N - 1));
+        let end = aligned + N;
+        if end > self.data.len() {
+            return Err(err_truncated(aligned, self.data.len()));
+        }
+        // SAFETY: `aligned <= end <= self.data.len()` and `end - aligned == N`.
+        let out = unsafe {
+            std::ptr::read_unaligned(self.data.as_ptr().add(aligned).cast::<[u8; N]>())
+        };
+        self.pos = end;
+        Ok(out)
+    }
+
+    #[inline(always)]
+    fn take_aligned(&mut self, align: usize, n: usize) -> CdrResult<&'a [u8]> {
+        debug_assert!(align.is_power_of_two() && self.pos >= 4);
+        let aligned = 4 + (((self.pos - 4) + (align - 1)) & !(align - 1));
+        let end = aligned + n;
+        if end > self.data.len() {
+            return Err(err_truncated(aligned, self.data.len()));
+        }
+        self.pos = end;
+        // SAFETY: `aligned <= end <= self.data.len()`.
+        Ok(unsafe { self.data.get_unchecked(aligned..end) })
     }
 
     #[inline(always)]
@@ -705,45 +799,45 @@ impl<'a> CdrReader<'a> {
 
     #[inline(always)]
     pub fn read_u8(&mut self) -> CdrResult<u8> {
-        Ok(self.take(1)?[0])
+        let pos = self.pos;
+        if pos >= self.data.len() {
+            return Err(cdr_err("cdr buffer truncated"));
+        }
+        self.pos = pos + 1;
+        Ok(self.data[pos])
     }
 
     #[inline(always)]
     pub fn read_i32(&mut self) -> CdrResult<i32> {
-        self.align(4)?;
-        Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+        Ok(i32::from_le_bytes(self.read_aligned_bytes::<4>()?))
     }
 
     #[inline(always)]
     pub fn read_u32(&mut self) -> CdrResult<u32> {
-        self.align(4)?;
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+        Ok(u32::from_le_bytes(self.read_aligned_bytes::<4>()?))
     }
 
     #[inline(always)]
     pub fn read_i64(&mut self) -> CdrResult<i64> {
-        self.align(8)?;
-        Ok(i64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+        Ok(i64::from_le_bytes(self.read_aligned_bytes::<8>()?))
     }
 
     #[inline(always)]
     pub fn read_u64(&mut self) -> CdrResult<u64> {
-        self.align(8)?;
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+        Ok(u64::from_le_bytes(self.read_aligned_bytes::<8>()?))
     }
 
     #[inline(always)]
     pub fn read_f32(&mut self) -> CdrResult<f32> {
-        self.align(4)?;
-        Ok(f32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+        Ok(f32::from_le_bytes(self.read_aligned_bytes::<4>()?))
     }
 
     #[inline(always)]
     pub fn read_f64(&mut self) -> CdrResult<f64> {
-        self.align(8)?;
-        Ok(f64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+        Ok(f64::from_le_bytes(self.read_aligned_bytes::<8>()?))
     }
 
+    #[inline]
     pub fn read_string(&mut self) -> CdrResult<String> {
         let len = self.read_u32()? as usize;
         if len == 0 {
@@ -864,156 +958,137 @@ impl<'a> CdrReader<'a> {
         Ok(out)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn read_u8_array<const N: usize>(&mut self) -> CdrResult<[u8; N]> {
         let raw = self.take(N)?;
-        let mut out = [0u8; N];
-        out.copy_from_slice(raw);
-        Ok(out)
+        // SAFETY: `raw.len() == N`.
+        Ok(unsafe { std::ptr::read_unaligned(raw.as_ptr().cast::<[u8; N]>()) })
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn read_f32_array<const N: usize>(&mut self) -> CdrResult<[f32; N]> {
-        let mut out = [0.0f32; N];
         if N == 0 {
-            return Ok(out);
+            return Ok([0.0f32; N]);
         }
-        self.align(4)?;
-        let raw = self.take(N * 4)?;
+        let raw = self.take_aligned(4, N * 4)?;
         #[cfg(target_endian = "little")]
         {
-            // SAFETY: `raw.len() == N * 4`, non-overlapping with `out`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(raw.as_ptr(), out.as_mut_ptr().cast::<u8>(), N * 4);
-            }
+            // SAFETY: `raw.len() == N * 4` and LE layout matches XCDR1 LE.
+            Ok(unsafe { std::ptr::read_unaligned(raw.as_ptr().cast::<[f32; N]>()) })
         }
         #[cfg(not(target_endian = "little"))]
         {
+            let mut out = [0.0f32; N];
             for (dst, chunk) in out.iter_mut().zip(raw.chunks_exact(4)) {
                 *dst = f32::from_le_bytes(chunk.try_into().unwrap());
             }
+            Ok(out)
         }
-        Ok(out)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn read_f64_array<const N: usize>(&mut self) -> CdrResult<[f64; N]> {
-        let mut out = [0.0f64; N];
         if N == 0 {
-            return Ok(out);
+            return Ok([0.0f64; N]);
         }
-        self.align(8)?;
-        let raw = self.take(N * 8)?;
+        let raw = self.take_aligned(8, N * 8)?;
         #[cfg(target_endian = "little")]
         {
-            // SAFETY: `raw.len() == N * 8`, non-overlapping with `out`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(raw.as_ptr(), out.as_mut_ptr().cast::<u8>(), N * 8);
-            }
+            // SAFETY: `raw.len() == N * 8` and LE layout matches XCDR1 LE.
+            Ok(unsafe { std::ptr::read_unaligned(raw.as_ptr().cast::<[f64; N]>()) })
         }
         #[cfg(not(target_endian = "little"))]
         {
+            let mut out = [0.0f64; N];
             for (dst, chunk) in out.iter_mut().zip(raw.chunks_exact(8)) {
                 *dst = f64::from_le_bytes(chunk.try_into().unwrap());
             }
+            Ok(out)
         }
-        Ok(out)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn read_u32_array<const N: usize>(&mut self) -> CdrResult<[u32; N]> {
-        let mut out = [0u32; N];
         if N == 0 {
-            return Ok(out);
+            return Ok([0u32; N]);
         }
-        self.align(4)?;
-        let raw = self.take(N * 4)?;
+        let raw = self.take_aligned(4, N * 4)?;
         #[cfg(target_endian = "little")]
         {
-            // SAFETY: `raw.len() == N * 4`, non-overlapping with `out`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(raw.as_ptr(), out.as_mut_ptr().cast::<u8>(), N * 4);
-            }
+            // SAFETY: `raw.len() == N * 4` and LE layout matches XCDR1 LE.
+            Ok(unsafe { std::ptr::read_unaligned(raw.as_ptr().cast::<[u32; N]>()) })
         }
         #[cfg(not(target_endian = "little"))]
         {
+            let mut out = [0u32; N];
             for (dst, chunk) in out.iter_mut().zip(raw.chunks_exact(4)) {
                 *dst = u32::from_le_bytes(chunk.try_into().unwrap());
             }
+            Ok(out)
         }
-        Ok(out)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn read_i32_array<const N: usize>(&mut self) -> CdrResult<[i32; N]> {
-        let mut out = [0i32; N];
         if N == 0 {
-            return Ok(out);
+            return Ok([0i32; N]);
         }
-        self.align(4)?;
-        let raw = self.take(N * 4)?;
+        let raw = self.take_aligned(4, N * 4)?;
         #[cfg(target_endian = "little")]
         {
-            // SAFETY: `raw.len() == N * 4`, non-overlapping with `out`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(raw.as_ptr(), out.as_mut_ptr().cast::<u8>(), N * 4);
-            }
+            // SAFETY: `raw.len() == N * 4` and LE layout matches XCDR1 LE.
+            Ok(unsafe { std::ptr::read_unaligned(raw.as_ptr().cast::<[i32; N]>()) })
         }
         #[cfg(not(target_endian = "little"))]
         {
+            let mut out = [0i32; N];
             for (dst, chunk) in out.iter_mut().zip(raw.chunks_exact(4)) {
                 *dst = i32::from_le_bytes(chunk.try_into().unwrap());
             }
+            Ok(out)
         }
-        Ok(out)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn read_i64_array<const N: usize>(&mut self) -> CdrResult<[i64; N]> {
-        let mut out = [0i64; N];
         if N == 0 {
-            return Ok(out);
+            return Ok([0i64; N]);
         }
-        self.align(8)?;
-        let raw = self.take(N * 8)?;
+        let raw = self.take_aligned(8, N * 8)?;
         #[cfg(target_endian = "little")]
         {
-            // SAFETY: `raw.len() == N * 8`, non-overlapping with `out`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(raw.as_ptr(), out.as_mut_ptr().cast::<u8>(), N * 8);
-            }
+            // SAFETY: `raw.len() == N * 8` and LE layout matches XCDR1 LE.
+            Ok(unsafe { std::ptr::read_unaligned(raw.as_ptr().cast::<[i64; N]>()) })
         }
         #[cfg(not(target_endian = "little"))]
         {
+            let mut out = [0i64; N];
             for (dst, chunk) in out.iter_mut().zip(raw.chunks_exact(8)) {
                 *dst = i64::from_le_bytes(chunk.try_into().unwrap());
             }
+            Ok(out)
         }
-        Ok(out)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn read_u64_array<const N: usize>(&mut self) -> CdrResult<[u64; N]> {
-        let mut out = [0u64; N];
         if N == 0 {
-            return Ok(out);
+            return Ok([0u64; N]);
         }
-        self.align(8)?;
-        let raw = self.take(N * 8)?;
+        let raw = self.take_aligned(8, N * 8)?;
         #[cfg(target_endian = "little")]
         {
-            // SAFETY: `raw.len() == N * 8`, non-overlapping with `out`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(raw.as_ptr(), out.as_mut_ptr().cast::<u8>(), N * 8);
-            }
+            // SAFETY: `raw.len() == N * 8` and LE layout matches XCDR1 LE.
+            Ok(unsafe { std::ptr::read_unaligned(raw.as_ptr().cast::<[u64; N]>()) })
         }
         #[cfg(not(target_endian = "little"))]
         {
+            let mut out = [0u64; N];
             for (dst, chunk) in out.iter_mut().zip(raw.chunks_exact(8)) {
                 *dst = u64::from_le_bytes(chunk.try_into().unwrap());
             }
+            Ok(out)
         }
-        Ok(out)
     }
 
     pub fn read_livox_points(
@@ -1022,7 +1097,7 @@ impl<'a> CdrReader<'a> {
     ) -> CdrResult<Vec<crate::generated::messages::LivoxPoint>> {
         let count = self.read_u32()? as usize;
         if max_len > 0 && count > max_len {
-            return Err(CdrError("cdr struct sequence exceeds bounds".into()));
+            return Err(cdr_err("cdr struct sequence exceeds bounds"));
         }
         if count == 0 {
             return Ok(Vec::new());
@@ -1030,38 +1105,39 @@ impl<'a> CdrReader<'a> {
         let total = count
             .checked_mul(20)
             .and_then(|v| v.checked_sub(1))
-            .ok_or_else(|| CdrError("cdr livox point sequence overflow".into()))?;
+            .ok_or_else(|| cdr_err("cdr livox point sequence overflow"))?;
         let raw = self.take(total)?;
-        let mut out = Vec::with_capacity(count);
-        let head = &raw[..(count - 1) * 20];
-        for chunk in head.chunks_exact(20) {
-            out.push(crate::generated::messages::LivoxPoint {
-                offset_time: u32::from_le_bytes(chunk[0..4].try_into().unwrap()),
-                x: f32::from_le_bytes(chunk[4..8].try_into().unwrap()),
-                y: f32::from_le_bytes(chunk[8..12].try_into().unwrap()),
-                z: f32::from_le_bytes(chunk[12..16].try_into().unwrap()),
-                reflectivity: chunk[16],
-                tag: chunk[17],
-                line: chunk[18],
-            });
+        let mut out = Vec::<crate::generated::messages::LivoxPoint>::with_capacity(count);
+        let src = raw.as_ptr();
+        let dst = out.as_mut_ptr();
+        // SAFETY: `raw` holds `count * 20 - 1` bytes, so every `i < count` has at least 19 bytes
+        // at `src.add(i * 20)`, and `out` has capacity >= `count`.
+        unsafe {
+            for i in 0..count {
+                let p = src.add(i * 20);
+                let offset_time = u32::from_le_bytes(std::ptr::read_unaligned(p.cast::<[u8; 4]>()));
+                let x = f32::from_le_bytes(std::ptr::read_unaligned(p.add(4).cast::<[u8; 4]>()));
+                let y = f32::from_le_bytes(std::ptr::read_unaligned(p.add(8).cast::<[u8; 4]>()));
+                let z = f32::from_le_bytes(std::ptr::read_unaligned(p.add(12).cast::<[u8; 4]>()));
+                dst.add(i).write(crate::generated::messages::LivoxPoint {
+                    offset_time,
+                    x,
+                    y,
+                    z,
+                    reflectivity: *p.add(16),
+                    tag: *p.add(17),
+                    line: *p.add(18),
+                });
+            }
+            out.set_len(count);
         }
-        let tail = &raw[(count - 1) * 20..];
-        out.push(crate::generated::messages::LivoxPoint {
-            offset_time: u32::from_le_bytes(tail[0..4].try_into().unwrap()),
-            x: f32::from_le_bytes(tail[4..8].try_into().unwrap()),
-            y: f32::from_le_bytes(tail[8..12].try_into().unwrap()),
-            z: f32::from_le_bytes(tail[12..16].try_into().unwrap()),
-            reflectivity: tail[16],
-            tag: tail[17],
-            line: tail[18],
-        });
         Ok(out)
     }
 
     pub fn read_points(&mut self, max_len: usize) -> CdrResult<Vec<crate::generated::messages::Point>> {
         let count = self.read_u32()? as usize;
         if max_len > 0 && count > max_len {
-            return Err(CdrError("cdr struct sequence exceeds bounds".into()));
+            return Err(cdr_err("cdr struct sequence exceeds bounds"));
         }
         if count == 0 {
             return Ok(Vec::new());
@@ -1069,15 +1145,25 @@ impl<'a> CdrReader<'a> {
         self.align(8)?;
         let total = count
             .checked_mul(24)
-            .ok_or_else(|| CdrError("cdr point sequence overflow".into()))?;
+            .ok_or_else(|| cdr_err("cdr point sequence overflow"))?;
         let raw = self.take(total)?;
-        let mut out = Vec::with_capacity(count);
-        for chunk in raw.chunks_exact(24) {
-            out.push(crate::generated::messages::Point {
-                x: f64::from_le_bytes(chunk[0..8].try_into().unwrap()),
-                y: f64::from_le_bytes(chunk[8..16].try_into().unwrap()),
-                z: f64::from_le_bytes(chunk[16..24].try_into().unwrap()),
-            });
+        let mut out = Vec::<crate::generated::messages::Point>::with_capacity(count);
+        if POINT_IS_WIRE_LE {
+            // SAFETY: `POINT_IS_WIRE_LE` proves `Point` is 24 bytes `(x, y, z)` with no padding
+            // on a little-endian target; `raw.len() == count * 24 == total`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(raw.as_ptr(), out.as_mut_ptr().cast::<u8>(), total);
+                out.set_len(count);
+            }
+        } else {
+            let dst = out.as_mut_ptr();
+            // SAFETY: `out` has capacity >= `count` and every chunk has 24 bytes.
+            unsafe {
+                for (i, chunk) in raw.chunks_exact(24).enumerate() {
+                    dst.add(i).write(unpack_point(chunk));
+                }
+                out.set_len(count);
+            }
         }
         Ok(out)
     }
@@ -1088,7 +1174,7 @@ impl<'a> CdrReader<'a> {
     ) -> CdrResult<Vec<crate::generated::messages::MapCollisionHitBounds>> {
         let count = self.read_u32()? as usize;
         if max_len > 0 && count > max_len {
-            return Err(CdrError("cdr struct sequence exceeds bounds".into()));
+            return Err(cdr_err("cdr struct sequence exceeds bounds"));
         }
         if count == 0 {
             return Ok(Vec::new());
@@ -1099,24 +1185,45 @@ impl<'a> CdrReader<'a> {
         let rest = count - 1;
         let rest_bytes = rest
             .checked_mul(56)
-            .ok_or_else(|| CdrError("cdr hit_bounds sequence overflow".into()))?;
+            .ok_or_else(|| cdr_err("cdr hit_bounds sequence overflow"))?;
         let raw = self.take(rest_bytes)?;
-        let mut out = Vec::with_capacity(count);
-        out.push(crate::generated::messages::MapCollisionHitBounds {
-            cell_index: cell0,
-            minimum: unpack_point(&b0[0..24]),
-            maximum: unpack_point(&b0[24..48]),
-        });
-        for chunk in raw.chunks_exact(56) {
-            out.push(crate::generated::messages::MapCollisionHitBounds {
-                cell_index: u32::from_le_bytes(chunk[0..4].try_into().unwrap()),
-                minimum: unpack_point(&chunk[8..32]),
-                maximum: unpack_point(&chunk[32..56]),
+        let mut out = Vec::<crate::generated::messages::MapCollisionHitBounds>::with_capacity(count);
+        let dst = out.as_mut_ptr();
+        // SAFETY: `out` has capacity >= `count`, `b0.len() == 48`, and `raw.len() == rest * 56`.
+        unsafe {
+            dst.write(crate::generated::messages::MapCollisionHitBounds {
+                cell_index: cell0,
+                minimum: unpack_point(&b0[0..24]),
+                maximum: unpack_point(&b0[24..48]),
             });
+            for (i, chunk) in raw.chunks_exact(56).enumerate() {
+                dst.add(i + 1).write(crate::generated::messages::MapCollisionHitBounds {
+                    cell_index: u32::from_le_bytes(chunk[0..4].try_into().unwrap()),
+                    minimum: unpack_point(&chunk[8..32]),
+                    maximum: unpack_point(&chunk[32..56]),
+                });
+            }
+            out.set_len(count);
         }
         Ok(out)
     }
 }
+
+const POINT_IS_WIRE_LE: bool = cfg!(target_endian = "little")
+    && size_of::<crate::generated::messages::Point>() == 24
+    && offset_of!(crate::generated::messages::Point, x) == 0
+    && offset_of!(crate::generated::messages::Point, y) == 8
+    && offset_of!(crate::generated::messages::Point, z) == 16;
+
+const LIVOX_HEAD_IS_WIRE_LE: bool = cfg!(target_endian = "little")
+    && offset_of!(crate::generated::messages::LivoxPoint, offset_time) == 0
+    && offset_of!(crate::generated::messages::LivoxPoint, x) == 4
+    && offset_of!(crate::generated::messages::LivoxPoint, y) == 8
+    && offset_of!(crate::generated::messages::LivoxPoint, z) == 12;
+
+const HIT_BOUNDS_PAIR_IS_WIRE_LE: bool = POINT_IS_WIRE_LE
+    && offset_of!(crate::generated::messages::MapCollisionHitBounds, minimum) + 24
+        == offset_of!(crate::generated::messages::MapCollisionHitBounds, maximum);
 
 #[inline(always)]
 fn pack_point(p: &crate::generated::messages::Point, dst: &mut [u8]) {
@@ -1134,41 +1241,104 @@ fn unpack_point(src: &[u8]) -> crate::generated::messages::Point {
     }
 }
 
-fn pack_livox_points(pts: &[crate::generated::messages::LivoxPoint], dst: &mut [u8]) {
+/// # Safety
+/// `dst` must point to at least `pts.len() * 20 - 1` writable bytes (for non-empty `pts`).
+unsafe fn pack_livox_points_ptr(pts: &[crate::generated::messages::LivoxPoint], dst: *mut u8) {
     let last_idx = pts.len() - 1;
-    for (p, chunk) in pts[..last_idx].iter().zip(dst.chunks_exact_mut(20)) {
-        chunk[0..4].copy_from_slice(&p.offset_time.to_le_bytes());
-        chunk[4..8].copy_from_slice(&p.x.to_le_bytes());
-        chunk[8..12].copy_from_slice(&p.y.to_le_bytes());
-        chunk[12..16].copy_from_slice(&p.z.to_le_bytes());
-        chunk[16] = p.reflectivity;
-        chunk[17] = p.tag;
-        chunk[18] = p.line;
-        chunk[19] = 0;
+    let mut d = dst;
+    if LIVOX_HEAD_IS_WIRE_LE {
+        let head = &pts[..last_idx];
+        let mut chunks = head.chunks_exact(4);
+        for c in &mut chunks {
+            for (k, p) in c.iter().enumerate() {
+                let dp = d.add(k * 20);
+                // SAFETY: `LIVOX_HEAD_IS_WIRE_LE` guarantees bytes 0..16 of `LivoxPoint` are the
+                // initialized LE fields `(offset_time, x, y, z)` with no padding bytes.
+                std::ptr::copy_nonoverlapping(std::ptr::from_ref(p).cast::<u8>(), dp, 16);
+                let tail4 = (p.reflectivity as u32)
+                    | ((p.tag as u32) << 8)
+                    | ((p.line as u32) << 16);
+                std::ptr::write_unaligned(dp.add(16).cast::<u32>(), tail4.to_le());
+            }
+            d = d.add(80);
+        }
+        for p in chunks.remainder() {
+            std::ptr::copy_nonoverlapping(std::ptr::from_ref(p).cast::<u8>(), d, 16);
+            let tail4 = (p.reflectivity as u32)
+                | ((p.tag as u32) << 8)
+                | ((p.line as u32) << 16);
+            std::ptr::write_unaligned(d.add(16).cast::<u32>(), tail4.to_le());
+            d = d.add(20);
+        }
+        let last = &pts[last_idx];
+        std::ptr::copy_nonoverlapping(std::ptr::from_ref(last).cast::<u8>(), d, 16);
+        *d.add(16) = last.reflectivity;
+        *d.add(17) = last.tag;
+        *d.add(18) = last.line;
+    } else {
+        for p in &pts[..last_idx] {
+            let w0 = (p.offset_time as u64) | ((p.x.to_bits() as u64) << 32);
+            let w1 = (p.y.to_bits() as u64) | ((p.z.to_bits() as u64) << 32);
+            let w2 = (p.reflectivity as u32)
+                | ((p.tag as u32) << 8)
+                | ((p.line as u32) << 16);
+            std::ptr::write_unaligned(d.cast::<u64>(), w0.to_le());
+            std::ptr::write_unaligned(d.add(8).cast::<u64>(), w1.to_le());
+            std::ptr::write_unaligned(d.add(16).cast::<u32>(), w2.to_le());
+            d = d.add(20);
+        }
+        let last = &pts[last_idx];
+        let w0 = (last.offset_time as u64) | ((last.x.to_bits() as u64) << 32);
+        let w1 = (last.y.to_bits() as u64) | ((last.z.to_bits() as u64) << 32);
+        std::ptr::write_unaligned(d.cast::<u64>(), w0.to_le());
+        std::ptr::write_unaligned(d.add(8).cast::<u64>(), w1.to_le());
+        *d.add(16) = last.reflectivity;
+        *d.add(17) = last.tag;
+        *d.add(18) = last.line;
     }
-    let last = &pts[last_idx];
-    let tail = &mut dst[last_idx * 20..];
-    tail[0..4].copy_from_slice(&last.offset_time.to_le_bytes());
-    tail[4..8].copy_from_slice(&last.x.to_le_bytes());
-    tail[8..12].copy_from_slice(&last.y.to_le_bytes());
-    tail[12..16].copy_from_slice(&last.z.to_le_bytes());
-    tail[16] = last.reflectivity;
-    tail[17] = last.tag;
-    tail[18] = last.line;
 }
 
-fn pack_points(pts: &[crate::generated::messages::Point], dst: &mut [u8]) {
-    for (p, chunk) in pts.iter().zip(dst.chunks_exact_mut(24)) {
-        pack_point(p, chunk);
+/// # Safety
+/// `dst` must point to at least `pts.len() * 24` writable bytes.
+unsafe fn pack_points_ptr(pts: &[crate::generated::messages::Point], dst: *mut u8) {
+    if POINT_IS_WIRE_LE {
+        std::ptr::copy_nonoverlapping(pts.as_ptr().cast::<u8>(), dst, pts.len() * 24);
+    } else {
+        let mut d = dst;
+        for p in pts {
+            std::ptr::write_unaligned(d.cast::<u64>(), p.x.to_bits().to_le());
+            std::ptr::write_unaligned(d.add(8).cast::<u64>(), p.y.to_bits().to_le());
+            std::ptr::write_unaligned(d.add(16).cast::<u64>(), p.z.to_bits().to_le());
+            d = d.add(24);
+        }
     }
 }
 
-fn pack_hit_bounds(bounds: &[crate::generated::messages::MapCollisionHitBounds], dst: &mut [u8]) {
-    for (b, chunk) in bounds.iter().zip(dst.chunks_exact_mut(56)) {
-        chunk[0..4].copy_from_slice(&b.cell_index.to_le_bytes());
-        chunk[4..8].fill(0);
-        pack_point(&b.minimum, &mut chunk[8..32]);
-        pack_point(&b.maximum, &mut chunk[32..56]);
+/// # Safety
+/// `dst` must point to at least `bounds.len() * 56` writable bytes.
+unsafe fn pack_hit_bounds_ptr(
+    bounds: &[crate::generated::messages::MapCollisionHitBounds],
+    dst: *mut u8,
+) {
+    let mut d = dst;
+    if HIT_BOUNDS_PAIR_IS_WIRE_LE {
+        for b in bounds {
+            // Write `cell_index` (bytes 0..4) and 4-byte alignment zero pad (bytes 4..8) in one store.
+            std::ptr::write_unaligned(d.cast::<u64>(), (b.cell_index as u64).to_le());
+            std::ptr::copy_nonoverlapping(std::ptr::from_ref(&b.minimum).cast::<u8>(), d.add(8), 48);
+            d = d.add(56);
+        }
+    } else {
+        for b in bounds {
+            std::ptr::write_unaligned(d.cast::<u64>(), (b.cell_index as u64).to_le());
+            std::ptr::write_unaligned(d.add(8).cast::<u64>(), b.minimum.x.to_bits().to_le());
+            std::ptr::write_unaligned(d.add(16).cast::<u64>(), b.minimum.y.to_bits().to_le());
+            std::ptr::write_unaligned(d.add(24).cast::<u64>(), b.minimum.z.to_bits().to_le());
+            std::ptr::write_unaligned(d.add(32).cast::<u64>(), b.maximum.x.to_bits().to_le());
+            std::ptr::write_unaligned(d.add(40).cast::<u64>(), b.maximum.y.to_bits().to_le());
+            std::ptr::write_unaligned(d.add(48).cast::<u64>(), b.maximum.z.to_bits().to_le());
+            d = d.add(56);
+        }
     }
 }
 

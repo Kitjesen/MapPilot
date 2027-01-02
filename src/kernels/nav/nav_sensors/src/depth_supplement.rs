@@ -6,12 +6,208 @@
 
 use std::collections::HashMap;
 use std::f64::consts::FRAC_PI_2;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use lingtu_zenoh_bus::generated::messages as msg;
 
 use crate::transform::RigidTransform;
 
 const MAX_DEPTH_VOXELS: usize = 4096;
+const DEPTH_KEY_BIAS: i64 = 1 << 20;
+const DEPTH_KEY_MASK: i64 = (1i64 << 21) - 1;
+const DEPTH_COORD_LIMIT: f64 = (DEPTH_KEY_BIAS - 1) as f64;
+
+#[inline(always)]
+fn mix_u64(x: u64) -> u64 {
+    let mut h = x ^ (x >> 32);
+    h = h.wrapping_mul(0x517c_c1b7_2722_0a95);
+    h ^ (h >> 29)
+}
+
+#[derive(Default)]
+struct FastKeyHasher(u64);
+
+impl Hasher for FastKeyHasher {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        self.0 = h ^ (h >> 29);
+    }
+
+    #[inline(always)]
+    fn write_i64(&mut self, i: i64) {
+        self.0 = mix_u64(i as u64);
+    }
+
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = mix_u64(i);
+    }
+}
+
+type FastI64Map<V> = HashMap<i64, V, BuildHasherDefault<FastKeyHasher>>;
+type FastU64Map<V> = HashMap<u64, V, BuildHasherDefault<FastKeyHasher>>;
+
+#[inline(always)]
+fn fast_floor_i32(x: f64) -> i32 {
+    let i = x as i32;
+    i - i32::from(x < (i as f64))
+}
+
+#[inline(always)]
+fn fast_floor_i32_bounded(x: f64) -> i32 {
+    // SAFETY: caller verified `x.abs() < DEPTH_COORD_LIMIT` (finite and well inside `i32`).
+    let i = unsafe { x.to_int_unchecked::<i32>() };
+    i - i32::from(x < (i as f64))
+}
+
+#[inline(always)]
+fn pack_voxel_key(ix: i32, iy: i32, iz: i32) -> i64 {
+    (((ix as i64) + DEPTH_KEY_BIAS) << 42)
+        | (((iy as i64) + DEPTH_KEY_BIAS) << 21)
+        | ((iz as i64) + DEPTH_KEY_BIAS)
+}
+
+#[inline(always)]
+fn unpack_voxel_key(k: i64) -> (i32, i32, i32) {
+    let ix = ((k >> 42) - DEPTH_KEY_BIAS) as i32;
+    let iy = (((k >> 21) & DEPTH_KEY_MASK) - DEPTH_KEY_BIAS) as i32;
+    let iz = ((k & DEPTH_KEY_MASK) - DEPTH_KEY_BIAS) as i32;
+    (ix, iy, iz)
+}
+
+#[derive(Clone, Copy)]
+struct CountSlot {
+    key: u32,
+    gen: u16,
+    count: u16,
+}
+
+/// Generation-stamped 8B-slot flat open-addressed frame voxel counter (`O(1)` per-frame clear).
+/// Stores 30-bit relative voxel keys `(dx, dy, dz) in [0..1024)^3` anchored to the camera origin,
+/// keeping 8192 slots inside 64 KiB (2x cache density vs 16B i64 slots).
+struct FlatFrameCounts {
+    slots: Vec<CountSlot>,
+    touched: Vec<u32>,
+    overflow: Vec<i64>,
+    gen: u16,
+    mask: usize,
+    shift: u32,
+}
+
+impl FlatFrameCounts {
+    fn with_capacity(cap_pow2: usize) -> Self {
+        let cap = cap_pow2.next_power_of_two().max(1024);
+        Self {
+            slots: vec![CountSlot { key: 0, gen: 0, count: 0 }; cap],
+            touched: Vec::with_capacity(cap / 2),
+            overflow: Vec::new(),
+            gen: 1,
+            mask: cap - 1,
+            shift: 32 - cap.trailing_zeros(),
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.touched.clear();
+        self.overflow.clear();
+        self.gen = self.gen.wrapping_add(1);
+        if self.gen == 0 {
+            for s in &mut self.slots {
+                s.gen = 0;
+            }
+            self.gen = 1;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self) {
+        let new_cap = (self.slots.len() * 2).max(1024);
+        let new_mask = new_cap - 1;
+        let new_shift = 32 - new_cap.trailing_zeros();
+        let g = self.gen;
+        let mut new_slots = vec![CountSlot { key: 0, gen: 0, count: 0 }; new_cap];
+        let mut new_touched = Vec::with_capacity(self.touched.len().max(256));
+        for &old_idx in &self.touched {
+            let old = self.slots[old_idx as usize];
+            let mut idx = (old.key.wrapping_mul(0x9e37_79b1) >> new_shift) as usize;
+            while new_slots[idx].gen == g {
+                idx = (idx + 1) & new_mask;
+            }
+            new_slots[idx] = old;
+            new_touched.push(idx as u32);
+        }
+        self.slots = new_slots;
+        self.touched = new_touched;
+        self.mask = new_mask;
+        self.shift = new_shift;
+    }
+
+    #[inline(always)]
+    fn inc_rel(&mut self, key: u32) {
+        let g = self.gen;
+        let idx = (key.wrapping_mul(0x9e37_79b1) >> self.shift) as usize;
+        // SAFETY: `cap` is a power of two and `shift = 32 - log2(cap)`, so `idx < slots.len()`.
+        let s = unsafe { self.slots.get_unchecked_mut(idx) };
+        if s.gen == g && s.key == key {
+            s.count = s.count.saturating_add(1);
+            return;
+        }
+        self.inc_rel_slow(key, idx);
+    }
+
+    #[inline(never)]
+    fn inc_rel_slow(&mut self, key: u32, mut idx: usize) {
+        let mut g = self.gen;
+        let mut mask = self.mask;
+        loop {
+            // SAFETY: `idx <= mask < self.slots.len()`.
+            let s = unsafe { self.slots.get_unchecked_mut(idx) };
+            if s.gen != g {
+                if (self.touched.len() + 1) * 2 > self.slots.len() {
+                    self.grow();
+                    g = self.gen;
+                    mask = self.mask;
+                    idx = (key.wrapping_mul(0x9e37_79b1) >> self.shift) as usize;
+                    continue;
+                }
+                let s = unsafe { self.slots.get_unchecked_mut(idx) };
+                s.gen = g;
+                s.key = key;
+                s.count = 1;
+                self.touched.push(idx as u32);
+                return;
+            }
+            if s.key == key {
+                s.count = s.count.saturating_add(1);
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[inline(always)]
+    fn inc_xyz(&mut self, ix: i32, iy: i32, iz: i32, ox0: i32, oy0: i32, oz0: i32) {
+        let ux = ix.wrapping_sub(ox0) as u32;
+        let uy = iy.wrapping_sub(oy0) as u32;
+        let uz = iz.wrapping_sub(oz0) as u32;
+        if (ux | uy | uz) < 1024 {
+            self.inc_rel((ux << 20) | (uy << 10) | uz);
+        } else {
+            self.overflow.push(pack_voxel_key(ix, iy, iz));
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct DepthConfig {
@@ -148,27 +344,6 @@ impl DepthFrame {
             inline_intrinsics: None,
         })
     }
-
-    #[inline]
-    pub(crate) fn read_depth_m(&self, u: usize, v: usize, scale: f64) -> f64 {
-        let Some(bpp) = depth_encoding_bpp(&self.encoding) else {
-            return 0.0;
-        };
-        if u >= self.width as usize || v >= self.height as usize {
-            return 0.0;
-        }
-        let off = v * self.step + u * bpp;
-        if off + bpp > self.data.len() {
-            return 0.0;
-        }
-        if bpp == 2 {
-            let raw = read_u16_le(&self.data, off);
-            if raw == 0 { 0.0 } else { raw as f64 * scale }
-        } else {
-            let val = read_f32_le(&self.data, off);
-            if val.is_finite() && val > 0.0 { val } else { 0.0 }
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -294,12 +469,13 @@ pub struct DepthSupplementFilter {
     cfg: DepthConfig,
     cam_to_body_r: [[f64; 3]; 3],
     cam_to_body_t: [f64; 3],
+    self_filter_d_max: f64,
     voxel_size_m: f64,
-    voxels: HashMap<(i32, i32, i32), VoxelState>,
+    voxels: FastI64Map<VoxelState>,
     confirmed_points: Vec<[f64; 3]>,
     next_points_scratch: Vec<[f64; 3]>,
-    keys_scratch: Vec<(i32, i32, i32)>,
-    frame_counts: HashMap<(i32, i32, i32), u16>,
+    keys_scratch: Vec<i64>,
+    frame_counts: FlatFrameCounts,
     stats: DepthStats,
     last_source_stamp_s: Option<f64>,
 }
@@ -320,17 +496,27 @@ impl DepthSupplementFilter {
         cfg.self_filter_half_width_m = clamp_pos(cfg.self_filter_half_width_m, 0.10, 0.80, 0.20);
         let enabled = cfg.enabled;
         let cam_to_body = transform_from_xyz_rpy(cfg.camera_to_body);
+        let t_cb = [cam_to_body.tx, cam_to_body.ty, cam_to_body.tz];
+        // Upper bound on optical depth `d` for any point inside the chassis box:
+        // `||p_body|| >= d - ||t_cb||`, so `d > ||t_cb|| + ||box_corner||` cannot self-hit.
+        let t_norm = (t_cb[0] * t_cb[0] + t_cb[1] * t_cb[1] + t_cb[2] * t_cb[2]).sqrt();
+        let box_rad = (cfg.self_filter_half_length_m * cfg.self_filter_half_length_m
+            + cfg.self_filter_half_width_m * cfg.self_filter_half_width_m
+            + 0.40 * 0.40)
+            .sqrt();
+        let self_filter_d_max = t_norm + box_rad + 1e-6;
         let res = if voxel_size_m.is_finite() { voxel_size_m.clamp(0.04, 0.20) } else { 0.05 };
         Self {
             cfg,
             cam_to_body_r: cam_to_body.rot_matrix(),
-            cam_to_body_t: [cam_to_body.tx, cam_to_body.ty, cam_to_body.tz],
+            cam_to_body_t: t_cb,
+            self_filter_d_max,
             voxel_size_m: res,
-            voxels: HashMap::with_capacity(512),
+            voxels: FastI64Map::with_capacity_and_hasher(512, Default::default()),
             confirmed_points: Vec::new(),
             next_points_scratch: Vec::new(),
             keys_scratch: Vec::new(),
-            frame_counts: HashMap::with_capacity(512),
+            frame_counts: FlatFrameCounts::with_capacity(8192),
             stats: DepthStats {
                 enabled,
                 source: "none",
@@ -387,10 +573,18 @@ impl DepthSupplementFilter {
             if !eff_scale.is_finite() || eff_scale <= 0.0 {
                 return false;
             }
+            let mut min_raw = (min_r / eff_scale).floor().clamp(1.0, u16::MAX as f64) as u16;
+            while min_raw < u16::MAX && (min_raw as f64) * eff_scale < min_r {
+                min_raw += 1;
+            }
+            let mut max_raw = (max_r / eff_scale).ceil().clamp(0.0, u16::MAX as f64) as u16;
+            while max_raw > 0 && (max_raw as f64) * eff_scale > max_r {
+                max_raw -= 1;
+            }
             DepthEncoding::U16Le {
                 scale: eff_scale,
-                min_raw: (min_r / eff_scale).floor().clamp(1.0, u16::MAX as f64) as u16,
-                max_raw: (max_r / eff_scale).ceil().clamp(0.0, u16::MAX as f64) as u16,
+                min_raw,
+                max_raw,
             }
         } else {
             DepthEncoding::F32Le
@@ -414,78 +608,301 @@ impl DepthSupplementFilter {
         let t_cb = self.cam_to_body_t;
         let self_hl = self.cfg.self_filter_half_length_m;
         let self_hw = self.cfg.self_filter_half_width_m;
+        let self_d_max = self.self_filter_d_max;
         let r_mb = map_body.rot_matrix();
         let t_mb = [map_body.tx, map_body.ty, map_body.tz];
 
-        let counts = &mut self.frame_counts;
-        counts.clear();
-        let mut flush = |k, n: u16| {
-            if n != 0 {
-                counts
-                    .entry(k)
-                    .and_modify(|c| *c = c.saturating_add(n))
-                    .or_insert(n);
-            }
-        };
-        let mut prev_key = (i32::MIN, i32::MIN, i32::MIN);
-        let mut prev_run: u16 = 0;
-        let data = frame.data.as_slice();
-        let step = frame.step;
-
-        for v in (1..h - 1).step_by(stride) {
-            let yn = (v as f64 - cy) * inv_fy;
-            let by0 = r_cb[0][1] * yn + r_cb[0][2];
-            let by1 = r_cb[1][1] * yn + r_cb[1][2];
-            let by2 = r_cb[2][1] * yn + r_cb[2][2];
-            let row = v * step;
-            let row_up = row - step;
-            let row_dn = row + step;
-            for u in (1..w - 1).step_by(stride) {
-                let Some(d) = enc.read_valid(data, row, row_up, row_dn, u, min_r, max_r) else {
-                    continue;
-                };
-                let xn = (u as f64 - cx) * inv_fx;
-                let pb0 = t_cb[0] + d * (r_cb[0][0] * xn + by0);
-                let pb1 = t_cb[1] + d * (r_cb[1][0] * xn + by1);
-                let pb2 = t_cb[2] + d * (r_cb[2][0] * xn + by2);
-                if chassis_self_filtered([pb0, pb1, pb2], self_hl, self_hw) {
-                    continue;
-                }
-                let pm0 = t_mb[0] + r_mb[0][0] * pb0 + r_mb[0][1] * pb1 + r_mb[0][2] * pb2;
-                let pm1 = t_mb[1] + r_mb[1][0] * pb0 + r_mb[1][1] * pb1 + r_mb[1][2] * pb2;
-                let pm2 = t_mb[2] + r_mb[2][0] * pb0 + r_mb[2][1] * pb1 + r_mb[2][2] * pb2;
-                if !pm0.is_finite() || !pm1.is_finite() || !pm2.is_finite() {
-                    continue;
-                }
-                let key = (
-                    (pm0 * inv_res).floor() as i32,
-                    (pm1 * inv_res).floor() as i32,
-                    (pm2 * inv_res).floor() as i32,
-                );
-                if key == prev_key {
-                    prev_run = prev_run.saturating_add(1);
-                    continue;
-                }
-                flush(prev_key, prev_run);
-                prev_key = key;
-                prev_run = 1;
+        // Pre-compose camera->map affine transform scaled by `inv_res` so pixels beyond
+        // `self_d_max` unproject directly into voxel coordinates in 6 FMA ops.
+        let mut r_mc = [[0.0f64; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                r_mc[i][j] = (r_mb[i][0] * r_cb[0][j]
+                    + r_mb[i][1] * r_cb[1][j]
+                    + r_mb[i][2] * r_cb[2][j])
+                    * inv_res;
             }
         }
-        flush(prev_key, prev_run);
+        let t_ms = [
+            (t_mb[0] + r_mb[0][0] * t_cb[0] + r_mb[0][1] * t_cb[1] + r_mb[0][2] * t_cb[2]) * inv_res,
+            (t_mb[1] + r_mb[1][0] * t_cb[0] + r_mb[1][1] * t_cb[1] + r_mb[1][2] * t_cb[2]) * inv_res,
+            (t_mb[2] + r_mb[2][0] * t_cb[0] + r_mb[2][1] * t_cb[1] + r_mb[2][2] * t_cb[2]) * inv_res,
+        ];
+        let mx_u = [r_mc[0][0] * inv_fx, r_mc[1][0] * inv_fx, r_mc[2][0] * inv_fx];
+        let bx_u = [r_cb[0][0] * inv_fx, r_cb[1][0] * inv_fx, r_cb[2][0] * inv_fx];
+
+        let counts = &mut self.frame_counts;
+        counts.clear();
+        let data = frame.data.as_slice();
+        let step = frame.step;
+        let row_bytes = w * bpp;
+
+        // Check once per frame whether every pixel inside `max_r` is guaranteed inside
+        // `DEPTH_COORD_LIMIT` and within the +-511 voxel local cube around camera origin.
+        let ox0 = fast_floor_i32(t_ms[0].clamp(-DEPTH_COORD_LIMIT, DEPTH_COORD_LIMIT)) - 512;
+        let oy0 = fast_floor_i32(t_ms[1].clamp(-DEPTH_COORD_LIMIT, DEPTH_COORD_LIMIT)) - 512;
+        let oz0 = fast_floor_i32(t_ms[2].clamp(-DEPTH_COORD_LIMIT, DEPTH_COORD_LIMIT)) - 512;
+        let max_xn = cx.max((w as f64) - cx) * inv_fx;
+        let max_yn = cy.max((h as f64) - cy) * inv_fy;
+        let mut all_in_limit = true;
+        let mut all_in_local = true;
+        for k in 0..3 {
+            let span = max_r
+                * (r_mc[k][0].abs() * max_xn
+                    + r_mc[k][1].abs() * max_yn
+                    + r_mc[k][2].abs());
+            if !(t_ms[k].abs() + span < DEPTH_COORD_LIMIT) {
+                all_in_limit = false;
+            }
+            if !(span < 500.0) {
+                all_in_local = false;
+            }
+        }
+        let fast_local = all_in_limit && all_in_local;
+
+        match enc {
+            DepthEncoding::U16Le { scale, min_raw, max_raw } => {
+                if min_raw <= max_raw && (min_raw as f64) * scale >= min_r {
+                    let raw_span = max_raw - min_raw;
+                    let safe_jump_raw =
+                        ((0.08 / scale).floor() - 1.0).clamp(0.0, u16::MAX as f64) as u16;
+                    let self_d_max_raw =
+                        (self_d_max / scale).ceil().clamp(0.0, u16::MAX as f64) as u16;
+                    for v in (1..h - 1).step_by(stride) {
+                        let yn = (v as f64 - cy) * inv_fy;
+                        let m_row = [
+                            r_mc[0][1] * yn + r_mc[0][2] - cx * mx_u[0],
+                            r_mc[1][1] * yn + r_mc[1][2] - cx * mx_u[1],
+                            r_mc[2][1] * yn + r_mc[2][2] - cx * mx_u[2],
+                        ];
+                        let b_row = [
+                            r_cb[0][1] * yn + r_cb[0][2] - cx * bx_u[0],
+                            r_cb[1][1] * yn + r_cb[1][2] - cx * bx_u[1],
+                            r_cb[2][1] * yn + r_cb[2][2] - cx * bx_u[2],
+                        ];
+                        let row = v * step;
+                        let cur_s = &data[row..row + row_bytes];
+                        let up_s = &data[row - step..row - step + row_bytes];
+                        let dn_s = &data[row + step..row + step + row_bytes];
+                        let cur_p = cur_s.as_ptr();
+                        let up_p = up_s.as_ptr();
+                        let dn_p = dn_s.as_ptr();
+
+                        if stride == 1 {
+                            // SAFETY: `w >= 3` and `cur_s.len() == w * 2`, so bytes `0..4` are in bounds.
+                            let mut l = unsafe { u16::from_le_bytes([*cur_p, *cur_p.add(1)]) };
+                            let mut raw = unsafe { u16::from_le_bytes([*cur_p.add(2), *cur_p.add(3)]) };
+                            let mut u = 1usize;
+                            while u < w - 1 {
+                                let off = u * 2;
+                                // SAFETY: `1 <= u < w - 1` so `off + 3 < row_bytes`.
+                                let r = unsafe { u16::from_le_bytes([*cur_p.add(off + 2), *cur_p.add(off + 3)]) };
+                                if raw.wrapping_sub(min_raw) <= raw_span && l != 0 && r != 0 {
+                                    let (up, dn) = unsafe {
+                                        (
+                                            u16::from_le_bytes([*up_p.add(off), *up_p.add(off + 1)]),
+                                            u16::from_le_bytes([*dn_p.add(off), *dn_p.add(off + 1)]),
+                                        )
+                                    };
+                                    if up != 0 && dn != 0 {
+                                        let max_diff = raw
+                                            .abs_diff(l)
+                                            .max(raw.abs_diff(r))
+                                            .max(raw.abs_diff(up))
+                                            .max(raw.abs_diff(dn));
+                                        let lo_lim = safe_jump_raw.max(((raw as u32 * 3932) >> 16) as u16);
+                                        let d = (raw as f64) * scale;
+                                        if max_diff <= lo_lim
+                                            || (max_diff as f64) * scale <= 0.08_f64.max(0.06 * d)
+                                        {
+                                            let uf = u as f64;
+                                            let self_hit = raw <= self_d_max_raw && d <= self_d_max && {
+                                                let pb = [
+                                                    t_cb[0] + d * (bx_u[0] * uf + b_row[0]),
+                                                    t_cb[1] + d * (bx_u[1] * uf + b_row[1]),
+                                                    t_cb[2] + d * (bx_u[2] * uf + b_row[2]),
+                                                ];
+                                                chassis_self_filtered(pb, self_hl, self_hw)
+                                            };
+                                            if !self_hit {
+                                                let pm0 = t_ms[0] + d * (mx_u[0] * uf + m_row[0]);
+                                                let pm1 = t_ms[1] + d * (mx_u[1] * uf + m_row[1]);
+                                                let pm2 = t_ms[2] + d * (mx_u[2] * uf + m_row[2]);
+                                                if fast_local {
+                                                    let ux = (fast_floor_i32_bounded(pm0) - ox0) as u32;
+                                                    let uy = (fast_floor_i32_bounded(pm1) - oy0) as u32;
+                                                    let uz = (fast_floor_i32_bounded(pm2) - oz0) as u32;
+                                                    counts.inc_rel((ux << 20) | (uy << 10) | uz);
+                                                } else if pm0.abs() < DEPTH_COORD_LIMIT
+                                                    && pm1.abs() < DEPTH_COORD_LIMIT
+                                                    && pm2.abs() < DEPTH_COORD_LIMIT
+                                                {
+                                                    counts.inc_xyz(
+                                                        fast_floor_i32_bounded(pm0),
+                                                        fast_floor_i32_bounded(pm1),
+                                                        fast_floor_i32_bounded(pm2),
+                                                        ox0,
+                                                        oy0,
+                                                        oz0,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                l = raw;
+                                raw = r;
+                                u += 1;
+                            }
+                        } else {
+                            let mut u = 1usize;
+                            while u < w - 1 {
+                                let off = u * 2;
+                                // SAFETY: `1 <= u < w - 1` so `off - 2 >= 0` and `off + 3 < row_bytes`.
+                                let cp = unsafe { cur_p.add(off) };
+                                let raw = unsafe { u16::from_le_bytes([*cp, *cp.add(1)]) };
+                                if raw.wrapping_sub(min_raw) <= raw_span {
+                                    let (l, r) = unsafe {
+                                        (
+                                            u16::from_le_bytes([*cp.sub(2), *cp.sub(1)]),
+                                            u16::from_le_bytes([*cp.add(2), *cp.add(3)]),
+                                        )
+                                    };
+                                    if l != 0 && r != 0 {
+                                        let (up, dn) = unsafe {
+                                            (
+                                                u16::from_le_bytes([*up_p.add(off), *up_p.add(off + 1)]),
+                                                u16::from_le_bytes([*dn_p.add(off), *dn_p.add(off + 1)]),
+                                            )
+                                        };
+                                        if up != 0 && dn != 0 {
+                                            let max_diff = raw
+                                                .abs_diff(l)
+                                                .max(raw.abs_diff(r))
+                                                .max(raw.abs_diff(up))
+                                                .max(raw.abs_diff(dn));
+                                            let lo_lim = safe_jump_raw.max(((raw as u32 * 3932) >> 16) as u16);
+                                            let d = (raw as f64) * scale;
+                                            if max_diff <= lo_lim
+                                                || (max_diff as f64) * scale <= 0.08_f64.max(0.06 * d)
+                                            {
+                                                let uf = u as f64;
+                                                let self_hit = raw <= self_d_max_raw && d <= self_d_max && {
+                                                    let pb = [
+                                                        t_cb[0] + d * (bx_u[0] * uf + b_row[0]),
+                                                        t_cb[1] + d * (bx_u[1] * uf + b_row[1]),
+                                                        t_cb[2] + d * (bx_u[2] * uf + b_row[2]),
+                                                    ];
+                                                    chassis_self_filtered(pb, self_hl, self_hw)
+                                                };
+                                                if !self_hit {
+                                                    let pm0 = t_ms[0] + d * (mx_u[0] * uf + m_row[0]);
+                                                    let pm1 = t_ms[1] + d * (mx_u[1] * uf + m_row[1]);
+                                                    let pm2 = t_ms[2] + d * (mx_u[2] * uf + m_row[2]);
+                                                    if fast_local {
+                                                        let ux = (fast_floor_i32_bounded(pm0) - ox0) as u32;
+                                                        let uy = (fast_floor_i32_bounded(pm1) - oy0) as u32;
+                                                        let uz = (fast_floor_i32_bounded(pm2) - oz0) as u32;
+                                                        counts.inc_rel((ux << 20) | (uy << 10) | uz);
+                                                    } else if pm0.abs() < DEPTH_COORD_LIMIT
+                                                        && pm1.abs() < DEPTH_COORD_LIMIT
+                                                        && pm2.abs() < DEPTH_COORD_LIMIT
+                                                    {
+                                                        counts.inc_xyz(
+                                                            fast_floor_i32_bounded(pm0),
+                                                            fast_floor_i32_bounded(pm1),
+                                                            fast_floor_i32_bounded(pm2),
+                                                            ox0,
+                                                            oy0,
+                                                            oz0,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                u += stride;
+                            }
+                        }
+                    }
+                }
+            }
+            DepthEncoding::F32Le => {
+                for v in (1..h - 1).step_by(stride) {
+                    let yn = (v as f64 - cy) * inv_fy;
+                    let m_row = [
+                        r_mc[0][1] * yn + r_mc[0][2] - cx * mx_u[0],
+                        r_mc[1][1] * yn + r_mc[1][2] - cx * mx_u[1],
+                        r_mc[2][1] * yn + r_mc[2][2] - cx * mx_u[2],
+                    ];
+                    let b_row = [
+                        r_cb[0][1] * yn + r_cb[0][2] - cx * bx_u[0],
+                        r_cb[1][1] * yn + r_cb[1][2] - cx * bx_u[1],
+                        r_cb[2][1] * yn + r_cb[2][2] - cx * bx_u[2],
+                    ];
+                    let row = v * step;
+                    let row_up = row - step;
+                    let row_dn = row + step;
+                    for u in (1..w - 1).step_by(stride) {
+                        let Some(d) = enc.read_valid(data, row, row_up, row_dn, u, min_r, max_r)
+                        else {
+                            continue;
+                        };
+                        let uf = u as f64;
+                        if d <= self_d_max {
+                            let pb = [
+                                t_cb[0] + d * (bx_u[0] * uf + b_row[0]),
+                                t_cb[1] + d * (bx_u[1] * uf + b_row[1]),
+                                t_cb[2] + d * (bx_u[2] * uf + b_row[2]),
+                            ];
+                            if chassis_self_filtered(pb, self_hl, self_hw) {
+                                continue;
+                            }
+                        }
+                        let pm0 = t_ms[0] + d * (mx_u[0] * uf + m_row[0]);
+                        let pm1 = t_ms[1] + d * (mx_u[1] * uf + m_row[1]);
+                        let pm2 = t_ms[2] + d * (mx_u[2] * uf + m_row[2]);
+                        if !(all_in_limit
+                            || (pm0.abs() < DEPTH_COORD_LIMIT
+                                && pm1.abs() < DEPTH_COORD_LIMIT
+                                && pm2.abs() < DEPTH_COORD_LIMIT))
+                        {
+                            continue;
+                        }
+                        counts.inc_xyz(
+                            fast_floor_i32_bounded(pm0),
+                            fast_floor_i32_bounded(pm1),
+                            fast_floor_i32_bounded(pm2),
+                            ox0,
+                            oy0,
+                            oz0,
+                        );
+                    }
+                }
+            }
+        }
 
         let ttl_s = self.cfg.ttl_s;
         let confirm = self.cfg.confirm_frames;
         let min_hits = self.cfg.min_frame_hits;
+        let mut confirmed_changed = false;
 
-        for (&key, &cnt) in &self.frame_counts {
-            if cnt < min_hits {
+        for &slot_idx in &self.frame_counts.touched {
+            let slot = self.frame_counts.slots[slot_idx as usize];
+            if slot.count < min_hits {
                 continue;
             }
+            let ix = ox0 + ((slot.key >> 20) as i32);
+            let iy = oy0 + (((slot.key >> 10) & 0x3ff) as i32);
+            let iz = oz0 + ((slot.key & 0x3ff) as i32);
+            let key = pack_voxel_key(ix, iy, iz);
             let entry = self.voxels.entry(key).or_insert(VoxelState {
                 streak: 0,
                 last_seen_mono_s: mono_s,
                 confirmed: false,
             });
+            let was_confirmed = entry.confirmed;
             // Reset expired entries before advancing streak so TTL semantics match a pre-pass retain.
             if mono_s < entry.last_seen_mono_s || (mono_s - entry.last_seen_mono_s) > ttl_s {
                 entry.streak = 0;
@@ -494,16 +911,47 @@ impl DepthSupplementFilter {
             entry.streak = entry.streak.saturating_add(1).min(confirm);
             entry.last_seen_mono_s = mono_s;
             entry.confirmed = entry.streak >= confirm;
+            confirmed_changed |= entry.confirmed != was_confirmed;
+        }
+        if !self.frame_counts.overflow.is_empty() {
+            let mut ov = FastI64Map::<u16>::default();
+            for &k in &self.frame_counts.overflow {
+                let c = ov.entry(k).or_insert(0);
+                *c = c.saturating_add(1);
+            }
+            for (key, cnt) in ov {
+                if cnt < min_hits {
+                    continue;
+                }
+                let entry = self.voxels.entry(key).or_insert(VoxelState {
+                    streak: 0,
+                    last_seen_mono_s: mono_s,
+                    confirmed: false,
+                });
+                let was_confirmed = entry.confirmed;
+                if mono_s < entry.last_seen_mono_s || (mono_s - entry.last_seen_mono_s) > ttl_s {
+                    entry.streak = 0;
+                    entry.confirmed = false;
+                }
+                entry.streak = entry.streak.saturating_add(1).min(confirm);
+                entry.last_seen_mono_s = mono_s;
+                entry.confirmed = entry.streak >= confirm;
+                confirmed_changed |= entry.confirmed != was_confirmed;
+            }
         }
         // Single fused pass drops both TTL-expired voxels and unconfirmed misses from this frame.
         self.voxels.retain(|_, v| {
-            mono_s >= v.last_seen_mono_s
+            let keep = mono_s >= v.last_seen_mono_s
                 && (mono_s - v.last_seen_mono_s) <= ttl_s
-                && (v.confirmed || v.last_seen_mono_s >= mono_s)
+                && (v.confirmed || v.last_seen_mono_s >= mono_s);
+            if !keep && v.confirmed {
+                confirmed_changed = true;
+            }
+            keep
         });
 
         if self.voxels.len() > MAX_DEPTH_VOXELS {
-            let mut by_age: Vec<((i32, i32, i32), f64)> = self
+            let mut by_age: Vec<(i64, f64)> = self
                 .voxels
                 .iter()
                 .map(|(&k, v)| (k, v.last_seen_mono_s))
@@ -511,7 +959,9 @@ impl DepthSupplementFilter {
             by_age.sort_by(|a, b| a.1.total_cmp(&b.1));
             let drop_n = self.voxels.len() - MAX_DEPTH_VOXELS;
             for (k, _) in by_age.into_iter().take(drop_n) {
-                self.voxels.remove(&k);
+                if let Some(removed) = self.voxels.remove(&k) {
+                    confirmed_changed |= removed.confirmed;
+                }
             }
         }
 
@@ -520,6 +970,10 @@ impl DepthSupplementFilter {
         }
         self.stats.frames_applied += 1;
         self.stats.last_mono_s = Some(mono_s);
+        if !confirmed_changed {
+            self.stats.active_voxels = self.voxels.len();
+            return false;
+        }
         self.rebuild_confirmed()
     }
 
@@ -577,14 +1031,17 @@ impl DepthSupplementFilter {
         if z_lo > z_hi {
             return Vec::new();
         }
-        let mut cols: HashMap<(i32, i32), (u32, f64, f64)> = HashMap::with_capacity(64);
+        let mut cols: FastU64Map<(u32, f64, f64)> =
+            FastU64Map::with_capacity_and_hasher(64, Default::default());
+        let inv_col = 1.0 / col_res_m;
         for &p in &self.confirmed_points {
             if p[2] < z_lo || p[2] > z_hi || !keep_point(p) {
                 continue;
             }
-            let gx = (p[0] / col_res_m).floor() as i32;
-            let gy = (p[1] / col_res_m).floor() as i32;
-            cols.entry((gx, gy))
+            let gx = fast_floor_i32(p[0] * inv_col);
+            let gy = fast_floor_i32(p[1] * inv_col);
+            let k = ((gx as u32 as u64) << 32) | (gy as u32 as u64);
+            cols.entry(k)
                 .and_modify(|e| {
                     e.0 += 1;
                     e.1 = e.1.min(p[2]);
@@ -593,7 +1050,9 @@ impl DepthSupplementFilter {
                 .or_insert((1, p[2], p[2]));
         }
         cols.into_iter()
-            .filter_map(|((gx, gy), (cnt, min_z, max_z))| {
+            .filter_map(|(k, (cnt, min_z, max_z))| {
+                let gx = (k >> 32) as u32 as i32;
+                let gy = (k as u32) as i32;
                 (cnt >= 2).then_some([
                     ((gx as f64) + 0.5) * col_res_m,
                     ((gy as f64) + 0.5) * col_res_m,
@@ -615,7 +1074,8 @@ impl DepthSupplementFilter {
         let res = self.voxel_size_m;
         self.next_points_scratch.clear();
         self.next_points_scratch.reserve(self.keys_scratch.len());
-        for &(ix, iy, iz) in &self.keys_scratch {
+        for &k in &self.keys_scratch {
+            let (ix, iy, iz) = unpack_voxel_key(k);
             self.next_points_scratch.push([
                 (ix as f64 + 0.5) * res,
                 (iy as f64 + 0.5) * res,

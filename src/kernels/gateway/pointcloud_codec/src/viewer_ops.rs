@@ -331,6 +331,33 @@ fn fallback_color_lut() -> &'static [[u8; 3]; 360] {
     })
 }
 
+fn fallback_color_lut_u32() -> &'static [u32; 512] {
+    static LUT: OnceLock<[u32; 512]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = [0u32; 512];
+        for i in 0..360 {
+            let [r, g, b] = compute_fallback_color_idx(i);
+            table[i] = (r as u32) | ((g as u32) << 8) | ((b as u32) << 16);
+        }
+        table
+    })
+}
+
+#[inline(always)]
+fn write_4_rgb_packed(dst12: &mut [u8], c0: u32, c1: u32, c2: u32, c3: u32) {
+    let w0 = (c0 as u64) | ((c1 as u64) << 24) | ((c2 as u64) << 48);
+    let w1 = (c2 >> 16) | (c3 << 8);
+    dst12[0..8].copy_from_slice(&w0.to_le_bytes());
+    dst12[8..12].copy_from_slice(&w1.to_le_bytes());
+}
+
+#[inline(always)]
+fn write_1_rgb_packed(dst3: &mut [u8], c: u32) {
+    dst3[0] = c as u8;
+    dst3[1] = (c >> 8) as u8;
+    dst3[2] = (c >> 16) as u8;
+}
+
 #[inline]
 fn fallback_idx(label: i32) -> usize {
     if (label as u32) < 360 {
@@ -365,18 +392,47 @@ pub fn map_semantic_colors_i32(
         return Err(-9);
     }
 
-    let fb = fallback_color_lut();
+    let fb32 = fallback_color_lut_u32();
     let dst = &mut out_rgb[..expected_out];
+    let n4 = n / 4;
 
     if palette_labels.is_empty() {
-        for (&lbl, rgb_out) in labels.iter().zip(dst.chunks_exact_mut(3)) {
-            let c = fb[fallback_idx(lbl)];
-            rgb_out.copy_from_slice(&c);
+        for (lbl4, dst12) in labels[..n4 * 4]
+            .chunks_exact(4)
+            .zip(dst[..n4 * 12].chunks_exact_mut(12))
+        {
+            let (u0, u1, u2, u3) = (
+                lbl4[0] as u32,
+                lbl4[1] as u32,
+                lbl4[2] as u32,
+                lbl4[3] as u32,
+            );
+            let (c0, c1, c2, c3) = if (u0 | u1 | u2 | u3) < 256
+                || u0.max(u1).max(u2).max(u3) < 360
+            {
+                (
+                    fb32[(u0 as usize) & 511],
+                    fb32[(u1 as usize) & 511],
+                    fb32[(u2 as usize) & 511],
+                    fb32[(u3 as usize) & 511],
+                )
+            } else {
+                (
+                    fb32[fallback_idx(lbl4[0])],
+                    fb32[fallback_idx(lbl4[1])],
+                    fb32[fallback_idx(lbl4[2])],
+                    fb32[fallback_idx(lbl4[3])],
+                )
+            };
+            write_4_rgb_packed(dst12, c0, c1, c2, c3);
+        }
+        for (&lbl, rgb_out) in labels[n4 * 4..].iter().zip(dst[n4 * 12..].chunks_exact_mut(3)) {
+            write_1_rgb_packed(rgb_out, fb32[fallback_idx(lbl)]);
         }
         return Ok(());
     }
 
-    // Fast path: all palette override keys span a small contiguous range (including e.g. -1).
+    // Fast path: merge palette overrides and fallback colors into one branchless L1 table.
     let mut min_pal = palette_labels[0];
     let mut max_pal = palette_labels[0];
     for &k in &palette_labels[1..] {
@@ -387,46 +443,150 @@ pub fn map_semantic_colors_i32(
             max_pal = k;
         }
     }
-    let span = (max_pal as i64) - (min_pal as i64);
+    let ext_lo = (min_pal.min(0)) as i64;
+    let ext_hi = (max_pal.max(359)) as i64;
+    let ext_span = ext_hi - ext_lo;
+    let pal_span = (max_pal as i64) - (min_pal as i64);
 
-    if span <= 4095 {
-        let table_len = (span as usize) + 1;
-        let mut overrides = vec![[0u8; 4]; table_len];
+    if ext_span <= 511 {
+        // Stack-allocated 512-entry power-of-2 table: zero heap alloc and zero bounds checks.
+        let lo_i32 = ext_lo as i32;
+        let table_len = (ext_span as usize) + 1;
+        let mut table = [0u32; 512];
+        for (i, slot) in table[..table_len].iter_mut().enumerate() {
+            let k = lo_i32.wrapping_add(i as i32);
+            *slot = fb32[fallback_idx(k)];
+        }
         for (&k, rgb) in palette_labels.iter().zip(palette_rgb.chunks_exact(3)) {
-            let slot = &mut overrides[((k as i64) - (min_pal as i64)) as usize];
-            if slot[3] == 0 {
-                slot[0] = rgb[0];
-                slot[1] = rgb[1];
-                slot[2] = rgb[2];
-                slot[3] = 1;
+            let idx = k.wrapping_sub(lo_i32) as u32 as usize;
+            let slot = &mut table[idx & 511];
+            if (*slot & 0x0100_0000) == 0 {
+                *slot = (rgb[0] as u32)
+                    | ((rgb[1] as u32) << 8)
+                    | ((rgb[2] as u32) << 16)
+                    | 0x0100_0000;
             }
         }
-        for (&lbl, rgb_out) in labels.iter().zip(dst.chunks_exact_mut(3)) {
-            if lbl >= min_pal && lbl <= max_pal {
-                let entry = overrides[((lbl as i64) - (min_pal as i64)) as usize];
-                if entry[3] != 0 {
-                    rgb_out[0] = entry[0];
-                    rgb_out[1] = entry[1];
-                    rgb_out[2] = entry[2];
-                    continue;
-                }
+        for slot in &mut table[..table_len] {
+            *slot &= 0x00ff_ffff;
+        }
+        let table_len_u32 = table_len as u32;
+        for (lbl4, dst12) in labels[..n4 * 4]
+            .chunks_exact(4)
+            .zip(dst[..n4 * 12].chunks_exact_mut(12))
+        {
+            let (l0, l1, l2, l3) = (lbl4[0], lbl4[1], lbl4[2], lbl4[3]);
+            let o0 = l0.wrapping_sub(lo_i32) as u32;
+            let o1 = l1.wrapping_sub(lo_i32) as u32;
+            let o2 = l2.wrapping_sub(lo_i32) as u32;
+            let o3 = l3.wrapping_sub(lo_i32) as u32;
+            let (c0, c1, c2, c3) = if (o0 | o1 | o2 | o3) < 256
+                || o0.max(o1).max(o2).max(o3) < table_len_u32
+            {
+                (
+                    table[(o0 as usize) & 511],
+                    table[(o1 as usize) & 511],
+                    table[(o2 as usize) & 511],
+                    table[(o3 as usize) & 511],
+                )
+            } else {
+                (
+                    if o0 < table_len_u32 { table[(o0 as usize) & 511] } else { fb32[fallback_idx(l0)] },
+                    if o1 < table_len_u32 { table[(o1 as usize) & 511] } else { fb32[fallback_idx(l1)] },
+                    if o2 < table_len_u32 { table[(o2 as usize) & 511] } else { fb32[fallback_idx(l2)] },
+                    if o3 < table_len_u32 { table[(o3 as usize) & 511] } else { fb32[fallback_idx(l3)] },
+                )
+            };
+            write_4_rgb_packed(dst12, c0, c1, c2, c3);
+        }
+        for (&lbl, rgb_out) in labels[n4 * 4..].iter().zip(dst[n4 * 12..].chunks_exact_mut(3)) {
+            let o = lbl.wrapping_sub(lo_i32) as u32;
+            let c = if o < table_len_u32 {
+                table[(o as usize) & 511]
+            } else {
+                fb32[fallback_idx(lbl)]
+            };
+            write_1_rgb_packed(rgb_out, c);
+        }
+    } else if ext_span <= 4095 || pal_span <= 4095 {
+        let (lo, table_len) = if ext_span <= 4095 {
+            (ext_lo, (ext_span as usize) + 1)
+        } else {
+            (min_pal as i64, (pal_span as usize) + 1)
+        };
+        let mut table = vec![0u32; table_len];
+        for (i, slot) in table.iter_mut().enumerate() {
+            let k = (lo + i as i64) as i32;
+            *slot = fb32[fallback_idx(k)];
+        }
+        for (&k, rgb) in palette_labels.iter().zip(palette_rgb.chunks_exact(3)) {
+            let slot = &mut table[((k as i64) - lo) as usize];
+            if (*slot & 0x0100_0000) == 0 {
+                *slot = (rgb[0] as u32)
+                    | ((rgb[1] as u32) << 8)
+                    | ((rgb[2] as u32) << 16)
+                    | 0x0100_0000;
             }
-            let c = fb[fallback_idx(lbl)];
-            rgb_out.copy_from_slice(&c);
+        }
+        for slot in &mut table {
+            *slot &= 0x00ff_ffff;
+        }
+        let table_len_u64 = table_len as u64;
+        for (lbl4, dst12) in labels[..n4 * 4]
+            .chunks_exact(4)
+            .zip(dst[..n4 * 12].chunks_exact_mut(12))
+        {
+            let (l0, l1, l2, l3) = (lbl4[0], lbl4[1], lbl4[2], lbl4[3]);
+            let o0 = (l0 as i64).wrapping_sub(lo) as u64;
+            let o1 = (l1 as i64).wrapping_sub(lo) as u64;
+            let o2 = (l2 as i64).wrapping_sub(lo) as u64;
+            let o3 = (l3 as i64).wrapping_sub(lo) as u64;
+            let (c0, c1, c2, c3) = if o0.max(o1).max(o2).max(o3) < table_len_u64 {
+                (
+                    table[o0 as usize],
+                    table[o1 as usize],
+                    table[o2 as usize],
+                    table[o3 as usize],
+                )
+            } else {
+                (
+                    if o0 < table_len_u64 { table[o0 as usize] } else { fb32[fallback_idx(l0)] },
+                    if o1 < table_len_u64 { table[o1 as usize] } else { fb32[fallback_idx(l1)] },
+                    if o2 < table_len_u64 { table[o2 as usize] } else { fb32[fallback_idx(l2)] },
+                    if o3 < table_len_u64 { table[o3 as usize] } else { fb32[fallback_idx(l3)] },
+                )
+            };
+            write_4_rgb_packed(dst12, c0, c1, c2, c3);
+        }
+        for (&lbl, rgb_out) in labels[n4 * 4..].iter().zip(dst[n4 * 12..].chunks_exact_mut(3)) {
+            let o = (lbl as i64).wrapping_sub(lo) as u64;
+            let c = if o < table_len_u64 {
+                table[o as usize]
+            } else {
+                fb32[fallback_idx(lbl)]
+            };
+            write_1_rgb_packed(rgb_out, c);
         }
     } else {
-        let mut map: FastI32Map<[u8; 3]> =
+        let mut map: FastI32Map<u32> =
             FastI32Map::with_capacity_and_hasher(palette_labels.len(), Default::default());
         for (&k, rgb) in palette_labels.iter().zip(palette_rgb.chunks_exact(3)) {
-            map.entry(k).or_insert([rgb[0], rgb[1], rgb[2]]);
+            let packed = (rgb[0] as u32) | ((rgb[1] as u32) << 8) | ((rgb[2] as u32) << 16);
+            map.entry(k).or_insert(packed);
         }
-        for (&lbl, rgb_out) in labels.iter().zip(dst.chunks_exact_mut(3)) {
-            if let Some(c) = map.get(&lbl) {
-                rgb_out.copy_from_slice(c);
-            } else {
-                let c = fb[fallback_idx(lbl)];
-                rgb_out.copy_from_slice(&c);
-            }
+        for (lbl4, dst12) in labels[..n4 * 4]
+            .chunks_exact(4)
+            .zip(dst[..n4 * 12].chunks_exact_mut(12))
+        {
+            let c0 = map.get(&lbl4[0]).copied().unwrap_or_else(|| fb32[fallback_idx(lbl4[0])]);
+            let c1 = map.get(&lbl4[1]).copied().unwrap_or_else(|| fb32[fallback_idx(lbl4[1])]);
+            let c2 = map.get(&lbl4[2]).copied().unwrap_or_else(|| fb32[fallback_idx(lbl4[2])]);
+            let c3 = map.get(&lbl4[3]).copied().unwrap_or_else(|| fb32[fallback_idx(lbl4[3])]);
+            write_4_rgb_packed(dst12, c0, c1, c2, c3);
+        }
+        for (&lbl, rgb_out) in labels[n4 * 4..].iter().zip(dst[n4 * 12..].chunks_exact_mut(3)) {
+            let c = map.get(&lbl).copied().unwrap_or_else(|| fb32[fallback_idx(lbl)]);
+            write_1_rgb_packed(rgb_out, c);
         }
     }
 

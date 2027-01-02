@@ -189,7 +189,9 @@ impl PlaneFrame2D {
 #[derive(Clone, Copy)]
 struct CamView {
     map_from_cam: RigidTransform,
+    map_from_cam_r: [[f64; 3]; 3],
     cam_from_map: RigidTransform,
+    cam_from_map_r: [[f64; 3]; 3],
     intr: DepthIntrinsics,
     yaw: f64,
 }
@@ -197,9 +199,18 @@ struct CamView {
 impl CamView {
     fn new(map_body: &RigidTransform, body_from_cam: &RigidTransform, intr: DepthIntrinsics) -> Self {
         let map_from_cam = map_body.compose(body_from_cam);
+        let map_from_cam_r = map_from_cam.rot_matrix();
         let cam_from_map = map_from_cam.inverse();
-        let fwd = map_from_cam.rotate([0.0, 0.0, 1.0]);
-        Self { map_from_cam, cam_from_map, intr, yaw: fwd[1].atan2(fwd[0]) }
+        let cam_from_map_r = cam_from_map.rot_matrix();
+        let fwd = [map_from_cam_r[0][2], map_from_cam_r[1][2], map_from_cam_r[2][2]];
+        Self {
+            map_from_cam,
+            map_from_cam_r,
+            cam_from_map,
+            cam_from_map_r,
+            intr,
+            yaw: fwd[1].atan2(fwd[0]),
+        }
     }
 
     #[inline]
@@ -211,23 +222,41 @@ impl CamView {
     #[inline]
     fn ih(&self) -> f64 { self.intr.height.max(1) as f64 }
 
-    #[inline]
+    #[inline(always)]
+    fn transform_to_cam(&self, p: [f64; 3]) -> [f64; 3] {
+        let r = &self.cam_from_map_r;
+        [
+            self.cam_from_map.tx + r[0][0] * p[0] + r[0][1] * p[1] + r[0][2] * p[2],
+            self.cam_from_map.ty + r[1][0] * p[0] + r[1][1] * p[1] + r[1][2] * p[2],
+            self.cam_from_map.tz + r[2][0] * p[0] + r[2][1] * p[1] + r[2][2] * p[2],
+        ]
+    }
+
+    #[inline(always)]
     fn project_world(&self, p: [f64; 3]) -> Option<(f64, f64, f64)> {
-        let cp = self.cam_from_map.transform_point(p);
-        (cp[2] > 1e-6).then(|| (
-            self.intr.fx * (cp[0] / cp[2]) + self.intr.cx,
-            self.intr.fy * (cp[1] / cp[2]) + self.intr.cy,
-            cp[2],
-        ))
+        let cp = self.transform_to_cam(p);
+        if cp[2] > 1e-6 {
+            let inv_z = 1.0 / cp[2];
+            Some((
+                self.intr.fx * (cp[0] * inv_z) + self.intr.cx,
+                self.intr.fy * (cp[1] * inv_z) + self.intr.cy,
+                cp[2],
+            ))
+        } else {
+            None
+        }
     }
 
     #[inline]
     fn unproject_world(&self, u: f64, v: f64, depth: f64) -> [f64; 3] {
-        self.map_from_cam.transform_point([
-            (u - self.intr.cx) * depth / self.intr.fx,
-            (v - self.intr.cy) * depth / self.intr.fy,
-            depth,
-        ])
+        let px = (u - self.intr.cx) * depth / self.intr.fx;
+        let py = (v - self.intr.cy) * depth / self.intr.fy;
+        let r = &self.map_from_cam_r;
+        [
+            self.map_from_cam.tx + r[0][0] * px + r[0][1] * py + r[0][2] * depth,
+            self.map_from_cam.ty + r[1][0] * px + r[1][1] * py + r[1][2] * depth,
+            self.map_from_cam.tz + r[2][0] * px + r[2][1] * py + r[2][2] * depth,
+        ]
     }
 
     #[inline]
@@ -238,9 +267,10 @@ impl CamView {
     }
 
     fn vertical_line(&self, xy: [f64; 2]) -> ([f64; 3], [f64; 3]) {
+        let r = &self.cam_from_map_r;
         (
-            self.cam_from_map.transform_point([xy[0], xy[1], 0.0]),
-            self.cam_from_map.rotate([0.0, 0.0, 1.0]),
+            self.transform_to_cam([xy[0], xy[1], 0.0]),
+            [r[0][2], r[1][2], r[2][2]],
         )
     }
 
@@ -867,8 +897,28 @@ impl GlassBarrierTracker {
         if w4 < 16 || h4 < 12 {
             return 0;
         }
+        let data = frame.data.as_slice();
+        let step = frame.step;
+        let is_u16 = bpp == 2;
+        let fw = frame.width as usize;
+        let fh = frame.height as usize;
         let read_d = |u4: usize, v4: usize| -> f64 {
-            if u4 >= w4 || v4 >= h4 { 0.0 } else { frame.read_depth_m(u4 * stride, v4 * stride, scale) }
+            let u = u4 * stride;
+            let v = v4 * stride;
+            if u >= fw || v >= fh {
+                return 0.0;
+            }
+            let off = v * step + u * bpp;
+            if off + bpp > data.len() {
+                return 0.0;
+            }
+            if is_u16 {
+                let raw = u16::from_le_bytes([data[off], data[off + 1]]);
+                if raw == 0 { 0.0 } else { raw as f64 * scale }
+            } else {
+                let val = f32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]) as f64;
+                if val.is_finite() && val > 0.0 { val } else { 0.0 }
+            }
         };
 
         let v_lo = (0.05 * h4 as f64).floor() as usize;
@@ -2417,9 +2467,12 @@ fn evict_min<T>(v: &mut Vec<T>, cap: usize, key: impl Fn(&T) -> f64) {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn az_bin(dx: f64, dy: f64) -> usize {
-    let ang = dy.atan2(dx).rem_euclid(2.0 * PI);
+    let mut ang = dy.atan2(dx);
+    if ang < 0.0 {
+        ang += 2.0 * PI;
+    }
     ((ang * (N_BINS as f64 / (2.0 * PI))) as usize).min(N_BINS - 1)
 }
 

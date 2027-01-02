@@ -92,91 +92,92 @@ pub fn pack_livox_custom_points(
         return Ok(());
     }
 
-    #[inline]
-    fn round_u8_ties_even(v: f64) -> u8 {
-        const MAGIC: f64 = 6_755_399_441_055_744.0;
+    #[inline(always)]
+    fn round_u8_ties_even_f32(v: f32) -> u8 {
+        const MAGIC_F32: f32 = 12_582_912.0; // 1.5 * 2^23
         if v <= 0.0 {
             0
         } else if v >= 255.0 {
             255
         } else {
-            (v + MAGIC).to_bits() as u8
+            (v + MAGIC_F32).to_bits() as u8
         }
     }
 
+    const MAX_NS_F64: f64 = u32::MAX as f64;
     let out_slice = &mut out_bytes[..total_bytes];
+    let xyzi_slice = &xyzi[..xyzi_len];
+    let times_slice = &relative_times_s[..count];
+
     match rings {
         Some(rs) => {
-            for (idx, (pt, dst)) in xyzi[..xyzi_len]
+            for ((pt, &t_s), (&r, dst)) in xyzi_slice
                 .chunks_exact(4)
-                .zip(out_slice.chunks_exact_mut(LT_LIVOX_CUSTOM_POINT_BYTES))
-                .enumerate()
+                .zip(times_slice.iter())
+                .zip(rs[..count].iter().zip(out_slice.chunks_exact_mut(LT_LIVOX_CUSTOM_POINT_BYTES)))
             {
-                let t_s = relative_times_s[idx];
-                if !t_s.is_finite() {
+                let offset_time = if t_s >= 0.0 && t_s <= 4.294_967_295 {
+                    (t_s * 1_000_000_000.0) as u32
+                } else if !t_s.is_finite() {
                     return Err(-5);
-                }
-                let offset_time = if t_s <= 0.0 {
+                } else if t_s <= 0.0 {
                     0u32
                 } else {
                     let ns = t_s * 1_000_000_000.0;
-                    if !ns.is_finite() || ns > (u32::MAX as f64) {
+                    if !ns.is_finite() || ns > MAX_NS_F64 {
                         return Err(-6);
                     }
                     ns as u32
                 };
 
-                let inten = pt[3] as f64;
+                let inten = pt[3];
                 if !inten.is_finite() {
                     return Err(-5);
                 }
-                let reflectivity = round_u8_ties_even(inten);
-
-                let r = rs[idx];
                 if r > 255 {
                     return Err(-6);
                 }
-                let line = r as u8;
+                let reflectivity = round_u8_ties_even_f32(inten);
 
-                dst[0..4].copy_from_slice(&offset_time.to_le_bytes());
-                dst[4..8].copy_from_slice(&pt[0].to_le_bytes());
-                dst[8..12].copy_from_slice(&pt[1].to_le_bytes());
-                dst[12..16].copy_from_slice(&pt[2].to_le_bytes());
+                let w0 = (offset_time as u64) | ((pt[0].to_bits() as u64) << 32);
+                let w1 = (pt[1].to_bits() as u64) | ((pt[2].to_bits() as u64) << 32);
+                dst[0..8].copy_from_slice(&w0.to_le_bytes());
+                dst[8..16].copy_from_slice(&w1.to_le_bytes());
                 dst[16] = reflectivity;
                 dst[17] = 0x00;
-                dst[18] = line;
+                dst[18] = r as u8;
             }
         }
         None => {
-            for (idx, (pt, dst)) in xyzi[..xyzi_len]
+            for ((pt, &t_s), dst) in xyzi_slice
                 .chunks_exact(4)
+                .zip(times_slice.iter())
                 .zip(out_slice.chunks_exact_mut(LT_LIVOX_CUSTOM_POINT_BYTES))
-                .enumerate()
             {
-                let t_s = relative_times_s[idx];
-                if !t_s.is_finite() {
+                let offset_time = if t_s >= 0.0 && t_s <= 4.294_967_295 {
+                    (t_s * 1_000_000_000.0) as u32
+                } else if !t_s.is_finite() {
                     return Err(-5);
-                }
-                let offset_time = if t_s <= 0.0 {
+                } else if t_s <= 0.0 {
                     0u32
                 } else {
                     let ns = t_s * 1_000_000_000.0;
-                    if !ns.is_finite() || ns > (u32::MAX as f64) {
+                    if !ns.is_finite() || ns > MAX_NS_F64 {
                         return Err(-6);
                     }
                     ns as u32
                 };
 
-                let inten = pt[3] as f64;
+                let inten = pt[3];
                 if !inten.is_finite() {
                     return Err(-5);
                 }
-                let reflectivity = round_u8_ties_even(inten);
+                let reflectivity = round_u8_ties_even_f32(inten);
 
-                dst[0..4].copy_from_slice(&offset_time.to_le_bytes());
-                dst[4..8].copy_from_slice(&pt[0].to_le_bytes());
-                dst[8..12].copy_from_slice(&pt[1].to_le_bytes());
-                dst[12..16].copy_from_slice(&pt[2].to_le_bytes());
+                let w0 = (offset_time as u64) | ((pt[0].to_bits() as u64) << 32);
+                let w1 = (pt[1].to_bits() as u64) | ((pt[2].to_bits() as u64) << 32);
+                dst[0..8].copy_from_slice(&w0.to_le_bytes());
+                dst[8..16].copy_from_slice(&w1.to_le_bytes());
                 dst[16] = reflectivity;
                 dst[17] = 0x00;
                 dst[18] = 0u8;

@@ -308,12 +308,12 @@ impl LidarDdsModule {
         const POINT_STEP: u32 = 16;
         let width = points.len() as u32;
         let row_step = POINT_STEP * width;
-        let mut data = Vec::with_capacity(row_step as usize);
-        for pt in points {
-            data.extend_from_slice(&pt.x.to_le_bytes());
-            data.extend_from_slice(&pt.y.to_le_bytes());
-            data.extend_from_slice(&pt.z.to_le_bytes());
-            data.extend_from_slice(&pt.intensity.to_le_bytes());
+        let mut data = vec![0u8; row_step as usize];
+        for (pt, dst) in points.iter().zip(data.chunks_exact_mut(16)) {
+            let w0 = (pt.x.to_bits() as u64) | ((pt.y.to_bits() as u64) << 32);
+            let w1 = (pt.z.to_bits() as u64) | ((pt.intensity.to_bits() as u64) << 32);
+            dst[0..8].copy_from_slice(&w0.to_le_bytes());
+            dst[8..16].copy_from_slice(&w1.to_le_bytes());
         }
         let cloud = msg::PointCloud2 {
             header: make_header(timestamp_ns, &self.body_frame),
@@ -508,20 +508,34 @@ pub fn encode_livox_frame_into(
     w.write_str(frame_id);
     w.write_u64(timestamp_ns);
     w.write_u32(points.len() as u32);
-    w.write_u8(lidar_id);
-    w.write_u8(0);
-    w.write_u8(0);
-    w.write_u8(0);
+    w.write_u8_array(&[lidar_id, 0, 0, 0]);
     w.write_u32(points.len() as u32);
-    for pt in points {
-        w.write_u32(pt.offset_time_ns);
-        w.write_f32(pt.x);
-        w.write_f32(pt.y);
-        w.write_f32(pt.z);
-        w.write_u8(pt.intensity as u8);
-        w.write_u8(pt.tag);
-        w.write_u8(pt.line);
+    if points.is_empty() {
+        return;
     }
+    let total = points.len() * 20 - 1;
+    w.write_with_len(total, |dst| {
+        let last_idx = points.len() - 1;
+        for (pt, chunk) in points[..last_idx].iter().zip(dst.chunks_exact_mut(20)) {
+            let w0 = (pt.offset_time_ns as u64) | ((pt.x.to_bits() as u64) << 32);
+            let w1 = (pt.y.to_bits() as u64) | ((pt.z.to_bits() as u64) << 32);
+            let w2 = ((pt.intensity as u8) as u32)
+                | ((pt.tag as u32) << 8)
+                | ((pt.line as u32) << 16);
+            chunk[0..8].copy_from_slice(&w0.to_le_bytes());
+            chunk[8..16].copy_from_slice(&w1.to_le_bytes());
+            chunk[16..20].copy_from_slice(&w2.to_le_bytes());
+        }
+        let last = &points[last_idx];
+        let tail = &mut dst[last_idx * 20..];
+        let w0 = (last.offset_time_ns as u64) | ((last.x.to_bits() as u64) << 32);
+        let w1 = (last.y.to_bits() as u64) | ((last.z.to_bits() as u64) << 32);
+        tail[0..8].copy_from_slice(&w0.to_le_bytes());
+        tail[8..16].copy_from_slice(&w1.to_le_bytes());
+        tail[16] = last.intensity as u8;
+        tail[17] = last.tag;
+        tail[18] = last.line;
+    });
 }
 
 fn make_header(timestamp_ns: u64, frame_id: &str) -> msg::Header {
