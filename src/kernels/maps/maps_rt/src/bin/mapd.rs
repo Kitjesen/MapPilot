@@ -1041,8 +1041,10 @@ fn run_daemon(opts: Options) -> Result<(), String> {
         }
         let cur_reset_epoch = engine.stats().reset_epoch;
         if cur_reset_epoch != last_glass_reset_epoch {
-            session_glass_planes.clear();
-            session_capture.reset();
+            if !engine.stats().last_reset_was_loop_closure {
+                session_glass_planes.clear();
+                session_capture.reset();
+            }
             last_glass_reset_epoch = cur_reset_epoch;
         }
         while let Some(sample) = glass_planes_sub.take() {

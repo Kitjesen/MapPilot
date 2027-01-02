@@ -1341,6 +1341,9 @@ impl LtlioBackend {
                         self.outputs.source_epoch = new_source_epoch();
                         self.outputs.map_frame_jump = true;
                         self.outputs.map_frame_jump_sequence += 1;
+                        if self.mode == SlamMode::Mapping {
+                            self.outputs.reason = "online_loop_closure".to_owned();
+                        }
                         if !self.latest_registered_body.is_empty() {
                             if let Some(odom_pose) = self.outputs.odometry_odom_body.as_ref() {
                                 let map_body = compose_poses(&map_odom, odom_pose);

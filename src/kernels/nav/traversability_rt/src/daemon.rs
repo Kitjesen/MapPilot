@@ -257,6 +257,21 @@ fn should_process_cloud(
     }
 }
 
+fn apply_tf_jump_reset(
+    re: &mut RollingExplorationMap,
+    exp_live: bool,
+    explore_active: bool,
+    exp_reset_epoch: &mut u64,
+) {
+    re.clear();
+    // During an active live exploration session, a `map -> odom` TF jump comes from an
+    // online loop closure on the same site: clear the transient 12 m window to avoid
+    // double walls without bumping `exp_reset_epoch` (which would fail explore_rt).
+    if !(exp_live && explore_active) {
+        *exp_reset_epoch += 1;
+    }
+}
+
 fn resolve_dynamic_exp_identity(
     nav_map: Option<&(String, i64)>,
     map_active: Option<&(String, i64)>,
@@ -452,7 +467,12 @@ fn run(cfg: CliConfig) -> Result<(), String> {
             if let Some(next_tf) = RigidTransform::from_tf_map_odom(&tf) {
                 if let Some(prev_tf) = map_odom {
                     if is_tf_jump_at_body(&prev_tf, &next_tf, odom_body.as_ref()) {
-                        clear_maps(&mut rolling_exp, &mut exp_reset_epoch);
+                        apply_tf_jump_reset(
+                            &mut rolling_exp,
+                            exp_live,
+                            explore_active,
+                            &mut exp_reset_epoch,
+                        );
                         map_body_buf.clear();
                         map_odom_buf.clear();
                     }
@@ -924,5 +944,21 @@ mod tests {
         assert!(should_process_cloud(true, None, false, false, false, false, true, false));
         // Zero subscribers always stay idle.
         assert!(!should_process_cloud(true, None, false, true, false, false, false, true));
+    }
+
+    // Live exploration loop-closure TF shifts clear stale local obstacles without bumping
+    // exp_reset_epoch (preventing explore_rt abort), while static-map or idle jumps still bump it.
+    #[test]
+    fn live_explore_tf_jump_keeps_epoch() {
+        let mut rolling = RollingExplorationMap::new(16, 32, 0.2, 6.0, 0.10, 2.0, 0.0).unwrap();
+        let mut epoch = 4u64;
+        apply_tf_jump_reset(&mut rolling, true, true, &mut epoch);
+        assert_eq!(epoch, 4, "active live explore loop jump must preserve reset_epoch");
+
+        apply_tf_jump_reset(&mut rolling, false, true, &mut epoch);
+        assert_eq!(epoch, 5, "static-map relocalization jump must bump reset_epoch");
+
+        apply_tf_jump_reset(&mut rolling, true, false, &mut epoch);
+        assert_eq!(epoch, 6, "idle live session TF jump must bump reset_epoch");
     }
 }

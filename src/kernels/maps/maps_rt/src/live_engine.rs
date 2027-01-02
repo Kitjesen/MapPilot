@@ -89,6 +89,7 @@ pub struct LiveEngineStats {
     pub accepted_observations: u64,
     pub processed_observations: u64,
     pub epoch_resets: u64,
+    pub last_reset_was_loop_closure: bool,
     pub live_points: u64,
     pub voxel_cells: u64,
     pub accumulated_cells: u64,
@@ -295,8 +296,11 @@ impl LiveMapEngine {
             .saturating_mul(1_000_000_000)
             .saturating_add(obs.header.stamp.nanosec as i64);
 
-        // Reset spatial layers when SLAM starts a new reset epoch.
+        // Reset transient spatial layers when SLAM starts a new reset epoch.
+        // Online loop closures tag `pose_reason == "online_loop_closure"` so transient live
+        // grids refresh without wiping persistent terrain semantics or SaveMap capture assets.
         if self.stats.live && obs.reset_epoch != self.stats.reset_epoch {
+            let is_loop_closure = obs.pose_reason == "online_loop_closure";
             self.voxel.reset();
             if let Some(ref mut occ) = self.occupancy {
                 let _ = occ.reset(
@@ -309,7 +313,10 @@ impl LiveMapEngine {
             }
             self.accumulated.reset();
             self.terrain_live.clear();
-            self.terrain_persistent.clear();
+            if !is_loop_closure {
+                self.terrain_persistent.clear();
+            }
+            self.stats.last_reset_was_loop_closure = is_loop_closure;
             self.stats.epoch_resets += 1;
             self.stats.capacity_limited = false;
         }
@@ -1591,5 +1598,74 @@ mod tests {
         let wall_pts = xs.iter().filter(|&&x| (x - 4.0).abs() < 0.25).count();
         assert!(!has_person_2, "departed person ghost must be cleared from live voxel preview");
         assert!(wall_pts >= 20, "static background wall must remain intact (got {wall_pts})");
+    }
+
+    // Online loop-closure epoch shifts must refresh transient live grids while preserving
+    // persistent terrain semantics; hard resets must still wipe everything.
+    #[test]
+    fn loop_closure_keeps_persistent_terrain() {
+        use lingtu_map_core_rs::terrain_semantics::{encode_observation, TerrainSample};
+
+        let mut engine = LiveMapEngine::new(LiveEngineConfig::default()).unwrap();
+        let make_obs = |epoch: u64, seq: u64, reason: &str| msg::MapObservation {
+            header: msg::Header {
+                stamp: msg::Time {
+                    sec: seq as i32,
+                    nanosec: 0,
+                },
+                frame_id: "map".into(),
+            },
+            observation_sequence: seq,
+            reset_epoch: epoch,
+            sensor_frame: "map".into(),
+            map_sensor: msg::Transform {
+                translation: msg::Vector3 { x: 0.0, y: 0.0, z: 0.5 },
+                rotation: msg::Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+            },
+            sensor_origin: msg::Vector3 { x: 0.0, y: 0.0, z: 0.5 },
+            scan: pack_xyz_cloud("map", &[[2.0, 0.0, 0.5], [2.2, 0.1, 0.5]]),
+            pose_confidence: 0.95,
+            localization_quality: 0.95,
+            pose_state: "MAPPING".into(),
+            pose_reason: reason.into(),
+            ..Default::default()
+        };
+
+        engine.ingest_observation(&make_obs(1, 1, "mapping"));
+        let sample_bytes = encode_observation(
+            &[TerrainSample {
+                x: 2.0,
+                y: 0.0,
+                z: 0.0,
+                risk: 10,
+                steppable: 255,
+                preferred: 200,
+                weight: 4,
+            }],
+            1_000_000_000,
+            0.20,
+        );
+        assert_eq!(engine.ingest_terrain_observation(&sample_bytes).unwrap(), 1);
+        assert_eq!(engine.terrain_live_len(), 1);
+        assert_eq!(engine.terrain_persistent_len(), 1);
+
+        // Soft online loop closure: refreshes transient layers but preserves terrain_persistent.
+        engine.ingest_observation(&make_obs(2, 2, "online_loop_closure"));
+        assert!(engine.stats().last_reset_was_loop_closure);
+        assert_eq!(engine.terrain_live_len(), 0);
+        assert_eq!(
+            engine.terrain_persistent_len(),
+            1,
+            "soft loop closure must preserve persistent terrain semantics"
+        );
+
+        // Hard session reset: clears terrain_persistent and marks last_reset_was_loop_closure=false.
+        engine.ingest_observation(&make_obs(3, 3, "session_reset"));
+        assert!(!engine.stats().last_reset_was_loop_closure);
+        assert_eq!(
+            engine.terrain_persistent_len(),
+            0,
+            "hard session reset must clear persistent terrain semantics"
+        );
     }
 }
