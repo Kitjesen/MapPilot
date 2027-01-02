@@ -20,12 +20,14 @@
 #![forbid(unsafe_code)]
 
 use crate::cloud_io::Keyframe;
-use crate::pgo::{evaluate_gravity_prior, BlockSparseSystem};
+use crate::loop_icp::voxel_downsample;
+use crate::pgo::evaluate_gravity_prior;
 use crate::se3::{
-    add3, between_poses, cross3, dot3, fast_map_with_capacity, is_valid_pose, mat3_mul,
-    mat3_t_vec, mat3_transpose, mat3_vec, normalize_pose, pose_from_rt, scale3,
-    se3_between_residual_and_jacobians, se3_log, skew3, so3_exp, so3_log, so3_right_jacobian_inv,
-    sub3, sym_eigen, FastHashMap, LtMapOptPoint, Mat3, Mat6, RigidTransform,
+    add3, between_poses, compose_pose, cross3, dot3, fast_map_with_capacity, inverse_pose,
+    is_valid_pose, mat3_mul, mat3_t_vec, mat3_transpose, mat3_vec, normalize_pose, pose_from_rt,
+    scale3, se3_between_residual_and_jacobians, se3_exp, se3_log, skew3, so3_exp, so3_log,
+    so3_right_jacobian_inv, sub3, sym_eigen, FastHashMap, LtMapOptPoint, Mat3, Mat6,
+    RigidTransform,
 };
 
 /// Configuration for BALM2 multi-scale voxel LiDAR bundle adjustment.
@@ -167,25 +169,55 @@ struct GravityRef {
     body_up: [f64; 3],
 }
 
-struct VoxelEigen {
+/// Reusable per-thread scratch workspace eliminating heap allocations inside the LM inner loop.
+struct VoxelScratch {
+    centroids: Vec<[f64; 3]>,
+    offsets: Vec<[f64; 3]>,
+    grad: Vec<[f64; 6]>,
+    h_diag: Vec<Mat6>,
+    a_vec: Vec<[f64; 6]>,
+    b1_vec: Vec<[f64; 6]>,
+    b2_vec: Vec<[f64; 6]>,
+}
+
+impl VoxelScratch {
+    fn new(cap: usize) -> Self {
+        Self {
+            centroids: Vec::with_capacity(cap),
+            offsets: Vec::with_capacity(cap),
+            grad: Vec::with_capacity(cap),
+            h_diag: Vec::with_capacity(cap),
+            a_vec: Vec::with_capacity(cap),
+            b1_vec: Vec::with_capacity(cap),
+            b2_vec: Vec::with_capacity(cap),
+        }
+    }
+}
+
+struct VoxelEigenMeta {
     lam0: f64,
     lam1: f64,
     lam2: f64,
     u0: [f64; 3],
     u1: [f64; 3],
     u2: [f64; 3],
-    offsets: Vec<[f64; 3]>,
 }
 
-struct VoxelDerivatives {
+struct VoxelDerivMeta {
     lam0: f64,
-    grad: Vec<[f64; 6]>,
-    h_diag: Vec<Mat6>,
-    a_vec: Vec<[f64; 6]>,
-    b1_vec: Vec<[f64; 6]>,
-    b2_vec: Vec<[f64; 6]>,
     c1: f64,
     c2: f64,
+}
+
+fn ba_worker_threads(work_items: usize, parallel: bool) -> usize {
+    if !parallel || work_items < 512 {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, 8)
+        .min((work_items / 128).max(1))
 }
 
 fn validate_inputs(
@@ -281,14 +313,18 @@ fn cauchy_cost_and_weight(lam0: f64, delta_sq: f64) -> (f64, f64) {
 }
 
 /// Evaluates world covariance and eigenbasis of a voxel in `O(K_frames)` using
-/// parallel-axis centered cluster statistics.
-fn eval_voxel_eigen(voxel: &PlanarVoxel, states: &[(Mat3, [f64; 3])]) -> Option<VoxelEigen> {
+/// parallel-axis centered cluster statistics without heap allocations.
+fn eval_voxel_eigen_into(
+    voxel: &PlanarVoxel,
+    states: &[(Mat3, [f64; 3])],
+    scratch: &mut VoxelScratch,
+) -> Option<VoxelEigenMeta> {
     let k_len = voxel.clusters.len();
     if k_len < 2 || voxel.total_count <= 0.0 {
         return None;
     }
 
-    let mut centroids = Vec::with_capacity(k_len);
+    scratch.centroids.clear();
     let mut mean_w = [0.0_f64; 3];
     for cl in &voxel.clusters {
         let (ref r_k, t_k) = states[cl.frame];
@@ -297,17 +333,17 @@ fn eval_voxel_eigen(voxel: &PlanarVoxel, states: &[(Mat3, [f64; 3])]) -> Option<
         mean_w[0] += nk * c_k[0];
         mean_w[1] += nk * c_k[1];
         mean_w[2] += nk * c_k[2];
-        centroids.push(c_k);
+        scratch.centroids.push(c_k);
     }
     let inv_n = 1.0 / voxel.total_count;
     mean_w = scale3(mean_w, inv_n);
 
-    let mut offsets = Vec::with_capacity(k_len);
+    scratch.offsets.clear();
     let mut cov = [[0.0_f64; 3]; 3];
-    for (cl, c_k) in voxel.clusters.iter().zip(centroids.into_iter()) {
+    for (cl, &c_k) in voxel.clusters.iter().zip(scratch.centroids.iter()) {
         let (ref r_k, _) = states[cl.frame];
         let d_k = sub3(c_k, mean_w);
-        offsets.push(d_k);
+        scratch.offsets.push(d_k);
 
         let nk = cl.count as f64;
         let rc = mat3_mul(r_k, &cl.scatter_local);
@@ -327,34 +363,29 @@ fn eval_voxel_eigen(voxel: &PlanarVoxel, states: &[(Mat3, [f64; 3])]) -> Option<
     }
 
     let (evals, evecs) = sym_eigen::<3>(&cov)?;
-    Some(VoxelEigen {
+    Some(VoxelEigenMeta {
         lam0: evals[0].max(0.0),
         lam1: evals[1].max(0.0),
         lam2: evals[2].max(0.0),
         u0: [evecs[0][0], evecs[1][0], evecs[2][0]],
         u1: [evecs[0][1], evecs[1][1], evecs[2][1]],
         u2: [evecs[0][2], evecs[1][2], evecs[2][2]],
-        offsets,
     })
 }
 
 /// Computes exact BALM2 analytical gradient and second-order Hessian factors of
-/// `lambda_0` w.r.t. `[dtheta_k; dt_k]` under `R_k' = R_k * Exp(dtheta_k)`, `t_k' = t_k + dt_k`.
-///
-/// The full `6x6` Hessian block between local cluster indices `a <= b` is:
-/// `H(a, b) = delta_{ab} * h_diag[a] - 2 * a_vec[a] a_vec[b]^T + c1 * b1[a] b1[b]^T + c2 * b2[a] b2[b]^T`.
-fn eval_voxel_derivatives(
+/// `lambda_0` w.r.t. `[dtheta_k; dt_k]` into `scratch` with zero heap allocations.
+fn eval_voxel_deriv_into(
     voxel: &PlanarVoxel,
     states: &[(Mat3, [f64; 3])],
-) -> Option<VoxelDerivatives> {
-    let eig = eval_voxel_eigen(voxel, states)?;
-    let k_len = voxel.clusters.len();
+    scratch: &mut VoxelScratch,
+) -> Option<VoxelDerivMeta> {
+    let eig = eval_voxel_eigen_into(voxel, states, scratch)?;
     let inv_n = 1.0 / voxel.total_count;
 
     let gap_tol = 1e-5 * eig.lam2.max(1e-4);
     let gap1 = eig.lam1 - eig.lam0;
     let gap2 = eig.lam2 - eig.lam0;
-    // Guard against eigenvalue crossing if an intermediate iterate temporarily thickens a voxel.
     let planar_enough = eig.lam1 > gap_tol && eig.lam0 < 0.5 * eig.lam1;
     let c1 = if planar_enough && gap1 > gap_tol {
         -2.0 / gap1
@@ -367,13 +398,13 @@ fn eval_voxel_derivatives(
         0.0
     };
 
-    let mut grad = Vec::with_capacity(k_len);
-    let mut h_diag = Vec::with_capacity(k_len);
-    let mut a_vec = Vec::with_capacity(k_len);
-    let mut b1_vec = Vec::with_capacity(k_len);
-    let mut b2_vec = Vec::with_capacity(k_len);
+    scratch.grad.clear();
+    scratch.h_diag.clear();
+    scratch.a_vec.clear();
+    scratch.b1_vec.clear();
+    scratch.b2_vec.clear();
 
-    for (cl, &d_k) in voxel.clusters.iter().zip(eig.offsets.iter()) {
+    for (cl, &d_k) in voxel.clusters.iter().zip(scratch.offsets.iter()) {
         let (ref r_k, _) = states[cl.frame];
         let nk = cl.count as f64;
         let frac = nk * inv_n;
@@ -393,10 +424,12 @@ fn eval_voxel_derivatives(
 
         let g_rot = scale3(cross3(w0, u0_k), 2.0 * inv_n);
         let g_tr = scale3(eig.u0, 2.0 * frac * eta0);
-        grad.push([g_rot[0], g_rot[1], g_rot[2], g_tr[0], g_tr[1], g_tr[2]]);
+        scratch
+            .grad
+            .push([g_rot[0], g_rot[1], g_rot[2], g_tr[0], g_tr[1], g_tr[2]]);
 
         let mu_x_u0 = cross3(mu, u0_k);
-        a_vec.push([
+        scratch.a_vec.push([
             frac * mu_x_u0[0],
             frac * mu_x_u0[1],
             frac * mu_x_u0[2],
@@ -407,17 +440,16 @@ fn eval_voxel_derivatives(
 
         let b1_rot = scale3(add3(cross3(w0, u1_k), cross3(w1, u0_k)), inv_n);
         let b1_tr = scale3(add3(scale3(eig.u1, eta0), scale3(eig.u0, eta1)), frac);
-        b1_vec.push([
+        scratch.b1_vec.push([
             b1_rot[0], b1_rot[1], b1_rot[2], b1_tr[0], b1_tr[1], b1_tr[2],
         ]);
 
         let b2_rot = scale3(add3(cross3(w0, u2_k), cross3(w2, u0_k)), inv_n);
         let b2_tr = scale3(add3(scale3(eig.u2, eta0), scale3(eig.u0, eta2)), frac);
-        b2_vec.push([
+        scratch.b2_vec.push([
             b2_rot[0], b2_rot[1], b2_rot[2], b2_tr[0], b2_tr[1], b2_tr[2],
         ]);
 
-        // Block-diagonal fixed-plane Hessian `H_1a + H_1c`.
         let s_u0 = skew3(u0_k);
         let s_c = mat3_mul(&s_u0, &cl.scatter_local);
         let u0_dot_w0 = dot3(u0_k, w0);
@@ -440,16 +472,11 @@ fn eval_voxel_derivatives(
                 hd[3 + r][3 + c] = 2.0 * frac * eig.u0[r] * eig.u0[c];
             }
         }
-        h_diag.push(hd);
+        scratch.h_diag.push(hd);
     }
 
-    Some(VoxelDerivatives {
+    Some(VoxelDerivMeta {
         lam0: eig.lam0,
-        grad,
-        h_diag,
-        a_vec,
-        b1_vec,
-        b2_vec,
         c1,
         c2,
     })
@@ -679,61 +706,166 @@ fn build_planar_voxels(
     clouds_local: &[Vec<LtMapOptPoint>],
     cfg: &LidarBaConfig,
     root_ratio_thresh: f64,
+    parallel: bool,
 ) -> Vec<PlanarVoxel> {
     let root_size = cfg.root_voxel_size_m;
     let inv_root = 1.0 / root_size;
     let min_r2 = cfg.min_range_m * cfg.min_range_m;
     let max_r2 = cfg.max_range_m * cfg.max_range_m;
+    let n_frames = clouds_local.len();
+    let total_pts: usize = clouds_local.iter().map(Vec::len).sum();
+    let threads = ba_worker_threads(total_pts / 256, parallel);
 
-    let mut grid: FastHashMap<(i32, i32, i32), Vec<IndexedPoint>> = fast_map_with_capacity(4096);
-    for (frame_idx, (cloud, &(ref r_i, t_i))) in clouds_local.iter().zip(states.iter()).enumerate() {
-        let frame = frame_idx as u32;
-        for &p in cloud {
-            if !p.is_finite() {
-                continue;
+    if threads <= 1 {
+        let mut grid: FastHashMap<(i32, i32, i32), Vec<IndexedPoint>> =
+            fast_map_with_capacity((total_pts / 32).clamp(256, 8192));
+        for (frame_idx, (cloud, &(ref r_i, t_i))) in clouds_local.iter().zip(states.iter()).enumerate()
+        {
+            let frame = frame_idx as u32;
+            for &p in cloud {
+                if !p.is_finite() {
+                    continue;
+                }
+                let lx = p.x as f64;
+                let ly = p.y as f64;
+                let lz = p.z as f64;
+                let r2 = lx * lx + ly * ly + lz * lz;
+                if r2 < min_r2 || r2 > max_r2 {
+                    continue;
+                }
+                let pw = add3(mat3_vec(r_i, [lx, ly, lz]), t_i);
+                let ix = ((pw[0] + 0.5 * root_size) * inv_root).floor() as i32;
+                let iy = ((pw[1] + 0.5 * root_size) * inv_root).floor() as i32;
+                let iz = ((pw[2] + 0.5 * root_size) * inv_root).floor() as i32;
+                grid.entry((ix, iy, iz)).or_default().push(IndexedPoint {
+                    frame,
+                    local: [p.x, p.y, p.z],
+                    world: [pw[0] as f32, pw[1] as f32, pw[2] as f32],
+                });
             }
-            let lx = p.x as f64;
-            let ly = p.y as f64;
-            let lz = p.z as f64;
-            let r2 = lx * lx + ly * ly + lz * lz;
-            if r2 < min_r2 || r2 > max_r2 {
-                continue;
-            }
-            let pw = add3(mat3_vec(r_i, [lx, ly, lz]), t_i);
-            // Center voxel (0,0,0) on [-0.5*s, 0.5*s)^3 so origin planes do not straddle boundaries.
-            let ix = ((pw[0] + 0.5 * root_size) * inv_root).floor() as i32;
-            let iy = ((pw[1] + 0.5 * root_size) * inv_root).floor() as i32;
-            let iz = ((pw[2] + 0.5 * root_size) * inv_root).floor() as i32;
-            grid.entry((ix, iy, iz)).or_default().push(IndexedPoint {
-                frame,
-                local: [p.x, p.y, p.z],
-                world: [pw[0] as f32, pw[1] as f32, pw[2] as f32],
-            });
         }
-    }
-
-    // Sort root voxel keys for deterministic accumulation order across platforms.
-    let mut keys: Vec<(i32, i32, i32)> = grid.keys().copied().collect();
-    keys.sort_unstable();
-
-    let mut voxels = Vec::with_capacity(keys.len());
-    for key in keys {
-        if let Some(pts) = grid.remove(&key) {
+        let mut entries: Vec<((i32, i32, i32), Vec<IndexedPoint>)> = grid.drain().collect();
+        entries.sort_unstable_by_key(|&(k, _)| k);
+        let mut voxels = Vec::with_capacity(entries.len());
+        for (key, pts) in entries {
             let origin = [
                 (key.0 as f64 - 0.5) * root_size,
                 (key.1 as f64 - 0.5) * root_size,
                 (key.2 as f64 - 0.5) * root_size,
             ];
-            subdivide_voxel(
-                pts,
-                origin,
-                root_size,
-                0,
-                cfg,
-                root_ratio_thresh,
-                &mut voxels,
-            );
+            subdivide_voxel(pts, origin, root_size, 0, cfg, root_ratio_thresh, &mut voxels);
         }
+        return voxels;
+    }
+
+    // Zero-serial-merge 2-phase bucketed parallel voxelizer:
+    // Phase 1: T workers project contiguous frame slices into T disjoint spatial buckets.
+    // Phase 2: T workers independently hash, sort, and octree-subdivide their own bucket
+    // in frame-increasing thread order (100% deterministic, zero serial HashMap merge).
+    let n_buckets = threads;
+    let chunk = (n_frames + threads - 1) / threads;
+    let scattered: Vec<Vec<Vec<((i32, i32, i32), IndexedPoint)>>> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(threads);
+        for t in 0..threads {
+            let lo = t * chunk;
+            let hi = (lo + chunk).min(n_frames);
+            if lo >= hi {
+                break;
+            }
+            handles.push(s.spawn(move || {
+                let mut buckets: Vec<Vec<((i32, i32, i32), IndexedPoint)>> = (0..n_buckets)
+                    .map(|_| Vec::with_capacity((total_pts / (threads * n_buckets)).max(256)))
+                    .collect();
+                for frame_idx in lo..hi {
+                    let (ref r_i, t_i) = states[frame_idx];
+                    let frame = frame_idx as u32;
+                    for &p in &clouds_local[frame_idx] {
+                        if !p.is_finite() {
+                            continue;
+                        }
+                        let lx = p.x as f64;
+                        let ly = p.y as f64;
+                        let lz = p.z as f64;
+                        let r2 = lx * lx + ly * ly + lz * lz;
+                        if r2 < min_r2 || r2 > max_r2 {
+                            continue;
+                        }
+                        let pw = add3(mat3_vec(r_i, [lx, ly, lz]), t_i);
+                        let ix = ((pw[0] + 0.5 * root_size) * inv_root).floor() as i32;
+                        let iy = ((pw[1] + 0.5 * root_size) * inv_root).floor() as i32;
+                        let iz = ((pw[2] + 0.5 * root_size) * inv_root).floor() as i32;
+                        let b = ((ix.wrapping_mul(73856093)
+                            ^ iy.wrapping_mul(19349663)
+                            ^ iz.wrapping_mul(83492791)) as u32 as usize)
+                            % n_buckets;
+                        buckets[b].push((
+                            (ix, iy, iz),
+                            IndexedPoint {
+                                frame,
+                                local: [p.x, p.y, p.z],
+                                world: [pw[0] as f32, pw[1] as f32, pw[2] as f32],
+                            },
+                        ));
+                    }
+                }
+                buckets
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    // Transpose `scattered[worker][bucket]` into `by_bucket[bucket][worker]` in O(T^2) moves.
+    let mut by_bucket: Vec<Vec<Vec<((i32, i32, i32), IndexedPoint)>>> =
+        (0..n_buckets).map(|_| Vec::with_capacity(scattered.len())).collect();
+    for mut worker_buckets in scattered {
+        for (b, vec_pts) in worker_buckets.drain(..).enumerate() {
+            by_bucket[b].push(vec_pts);
+        }
+    }
+
+    let voxel_parts: Vec<Vec<PlanarVoxel>> = std::thread::scope(|s| {
+        let handles: Vec<_> = by_bucket
+            .into_iter()
+            .map(|worker_slices| {
+                s.spawn(move || {
+                    let mut grid: FastHashMap<(i32, i32, i32), Vec<IndexedPoint>> =
+                        fast_map_with_capacity(1024);
+                    // Appending in worker order preserves strictly non-decreasing `frame` indices.
+                    for slice in worker_slices {
+                        for (k, pt) in slice {
+                            grid.entry(k).or_default().push(pt);
+                        }
+                    }
+                    let mut entries: Vec<((i32, i32, i32), Vec<IndexedPoint>)> =
+                        grid.drain().collect();
+                    entries.sort_unstable_by_key(|&(k, _)| k);
+                    let mut out = Vec::with_capacity(entries.len());
+                    for (key, pts) in entries {
+                        let origin = [
+                            (key.0 as f64 - 0.5) * root_size,
+                            (key.1 as f64 - 0.5) * root_size,
+                            (key.2 as f64 - 0.5) * root_size,
+                        ];
+                        subdivide_voxel(
+                            pts,
+                            origin,
+                            root_size,
+                            0,
+                            cfg,
+                            root_ratio_thresh,
+                            &mut out,
+                        );
+                    }
+                    out
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let total_v: usize = voxel_parts.iter().map(Vec::len).sum();
+    let mut voxels = Vec::with_capacity(total_v);
+    for mut part in voxel_parts {
+        voxels.append(&mut part);
     }
     voxels
 }
@@ -777,21 +909,51 @@ fn eval_plane_metrics(
     voxels: &[PlanarVoxel],
     states: &[(Mat3, [f64; 3])],
     cauchy_delta_sq: f64,
+    parallel: bool,
 ) -> (f64, f64) {
     if voxels.is_empty() {
         return (0.0, 0.0);
     }
-    let mut cost_sum = 0.0;
-    let mut rmse_sum = 0.0;
-    let mut valid = 0usize;
-    for voxel in voxels {
-        if let Some(eig) = eval_voxel_eigen(voxel, states) {
-            let (rho, _) = cauchy_cost_and_weight(eig.lam0, cauchy_delta_sq);
-            cost_sum += voxel.weight * rho;
-            rmse_sum += eig.lam0.sqrt();
-            valid += 1;
+    let threads = ba_worker_threads(voxels.len(), parallel);
+    let (cost_sum, rmse_sum, valid) = if threads <= 1 {
+        let mut scratch = VoxelScratch::new(32);
+        let (mut c, mut r, mut v) = (0.0, 0.0, 0usize);
+        for voxel in voxels {
+            if let Some(eig) = eval_voxel_eigen_into(voxel, states, &mut scratch) {
+                let (rho, _) = cauchy_cost_and_weight(eig.lam0, cauchy_delta_sq);
+                c += voxel.weight * rho;
+                r += eig.lam0.sqrt();
+                v += 1;
+            }
         }
-    }
+        (c, r, v)
+    } else {
+        let chunk = (voxels.len() + threads - 1) / threads;
+        let parts: Vec<(f64, f64, usize)> = std::thread::scope(|s| {
+            let handles: Vec<_> = voxels
+                .chunks(chunk)
+                .map(|slice| {
+                    s.spawn(move || {
+                        let mut scratch = VoxelScratch::new(32);
+                        let (mut c, mut r, mut v) = (0.0, 0.0, 0usize);
+                        for voxel in slice {
+                            if let Some(eig) = eval_voxel_eigen_into(voxel, states, &mut scratch) {
+                                let (rho, _) = cauchy_cost_and_weight(eig.lam0, cauchy_delta_sq);
+                                c += voxel.weight * rho;
+                                r += eig.lam0.sqrt();
+                                v += 1;
+                            }
+                        }
+                        (c, r, v)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        parts
+            .into_iter()
+            .fold((0.0, 0.0, 0usize), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2))
+    };
     let mean_rmse = if valid > 0 {
         rmse_sum / (valid as f64)
     } else {
@@ -807,20 +969,47 @@ fn eval_total_cost(
     init_pose0: &(Mat3, [f64; 3]),
     states: &[(Mat3, [f64; 3])],
     cfg: &LidarBaConfig,
+    parallel: bool,
 ) -> f64 {
     let delta_sq = if cfg.cauchy_delta_m > 0.0 {
         cfg.cauchy_delta_m * cfg.cauchy_delta_m
     } else {
         0.0
     };
-    let mut total = 0.0;
-
-    for voxel in voxels {
-        if let Some(eig) = eval_voxel_eigen(voxel, states) {
-            let (rho, _) = cauchy_cost_and_weight(eig.lam0, delta_sq);
-            total += voxel.weight * rho;
+    let threads = ba_worker_threads(voxels.len(), parallel);
+    let mut total = if threads <= 1 {
+        let mut scratch = VoxelScratch::new(32);
+        let mut sum = 0.0;
+        for voxel in voxels {
+            if let Some(eig) = eval_voxel_eigen_into(voxel, states, &mut scratch) {
+                let (rho, _) = cauchy_cost_and_weight(eig.lam0, delta_sq);
+                sum += voxel.weight * rho;
+            }
         }
-    }
+        sum
+    } else {
+        let chunk = (voxels.len() + threads - 1) / threads;
+        let parts: Vec<f64> = std::thread::scope(|s| {
+            let handles: Vec<_> = voxels
+                .chunks(chunk)
+                .map(|slice| {
+                    s.spawn(move || {
+                        let mut scratch = VoxelScratch::new(32);
+                        let mut sum = 0.0;
+                        for voxel in slice {
+                            if let Some(eig) = eval_voxel_eigen_into(voxel, states, &mut scratch) {
+                                let (rho, _) = cauchy_cost_and_weight(eig.lam0, delta_sq);
+                                sum += voxel.weight * rho;
+                            }
+                        }
+                        sum
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        parts.into_iter().sum()
+    };
 
     let w_odom_r = if cfg.odom_rot_sigma_rad > 0.0 {
         1.0 / (cfg.odom_rot_sigma_rad * cfg.odom_rot_sigma_rad)
@@ -864,8 +1053,742 @@ fn eval_total_cost(
     total
 }
 
-fn assemble_normal_system(
-    sys: &mut BlockSparseSystem<6>,
+// ============================================================================
+// Static-Sparsity Symmetric 6x6 Block CSR & Hardware-Limit Solvers
+// ============================================================================
+
+#[inline]
+fn mat6_chol(a: &Mat6) -> Option<Mat6> {
+    let mut l = [[0.0_f64; 6]; 6];
+    for i in 0..6 {
+        for j in 0..=i {
+            let mut sum = a[i][j];
+            for k in 0..j {
+                sum -= l[i][k] * l[j][k];
+            }
+            if i == j {
+                if !(sum > 0.0) || !sum.is_finite() {
+                    return None;
+                }
+                l[i][j] = sum.sqrt();
+            } else {
+                l[i][j] = sum / l[j][j];
+            }
+        }
+    }
+    Some(l)
+}
+
+#[inline]
+fn mat6_solve_lower(l: &Mat6, m: &Mat6) -> Mat6 {
+    let mut x = [[0.0_f64; 6]; 6];
+    for c in 0..6 {
+        for r in 0..6 {
+            let mut sum = m[r][c];
+            for k in 0..r {
+                sum -= l[r][k] * x[k][c];
+            }
+            x[r][c] = sum / l[r][r];
+        }
+    }
+    x
+}
+
+#[inline]
+fn mat6_solve_lower_vec(l: &Mat6, b: &[f64; 6]) -> [f64; 6] {
+    let mut x = [0.0_f64; 6];
+    for r in 0..6 {
+        let mut sum = b[r];
+        for k in 0..r {
+            sum -= l[r][k] * x[k];
+        }
+        x[r] = sum / l[r][r];
+    }
+    x
+}
+
+#[inline]
+fn mat6_solve_upper_t_vec(l: &Mat6, b: &[f64; 6]) -> [f64; 6] {
+    let mut x = [0.0_f64; 6];
+    for r in (0..6).rev() {
+        let mut sum = b[r];
+        for k in (r + 1)..6 {
+            sum -= l[k][r] * x[k];
+        }
+        x[r] = sum / l[r][r];
+    }
+    x
+}
+
+#[inline]
+fn mat6_add_assign(dst: &mut Mat6, src: &Mat6) {
+    for r in 0..6 {
+        for c in 0..6 {
+            dst[r][c] += src[r][c];
+        }
+    }
+}
+
+#[inline]
+fn mat6_sub_at_b(dst: &mut Mat6, a: &Mat6, b: &Mat6) {
+    for r in 0..6 {
+        for c in 0..6 {
+            let mut sum = 0.0;
+            for k in 0..6 {
+                sum += a[k][r] * b[k][c];
+            }
+            dst[r][c] -= sum;
+        }
+    }
+}
+
+#[inline]
+fn mat6_mul_vec_add(m: &Mat6, v: &[f64; 6], dst: &mut [f64; 6]) {
+    for r in 0..6 {
+        dst[r] += m[r][0] * v[0]
+            + m[r][1] * v[1]
+            + m[r][2] * v[2]
+            + m[r][3] * v[3]
+            + m[r][4] * v[4]
+            + m[r][5] * v[5];
+    }
+}
+
+#[inline]
+fn mat6_t_mul_vec_add(m: &Mat6, v: &[f64; 6], dst: &mut [f64; 6]) {
+    for r in 0..6 {
+        dst[r] += m[0][r] * v[0]
+            + m[1][r] * v[1]
+            + m[2][r] * v[2]
+            + m[3][r] * v[3]
+            + m[4][r] * v[4]
+            + m[5][r] * v[5];
+    }
+}
+
+#[inline]
+fn vec6_dot(a: &[[f64; 6]], b: &[[f64; 6]]) -> f64 {
+    let mut sum = 0.0;
+    for (u, v) in a.iter().zip(b.iter()) {
+        sum += u[0] * v[0]
+            + u[1] * v[1]
+            + u[2] * v[2]
+            + u[3] * v[3]
+            + u[4] * v[4]
+            + u[5] * v[5];
+    }
+    sum
+}
+
+/// Static symmetric 6x6 block CSR matrix with pre-indexed lower & upper sweeps for
+/// zero-allocation parallel assembly and Eisenstat Block-SSOR Preconditioned CG.
+struct BlockCsr6 {
+    n: usize,
+    row_ptr: Vec<usize>,
+    col_idx: Vec<usize>,
+    vals: Vec<Mat6>,
+    grad: Vec<[f64; 6]>,
+    /// Contiguous strict-lower CSR (`col < row`) storing `H_{row, col} = H_{col, row}^T`
+    /// directly in row-major streaming order for cache-optimal forward SSOR sweeps.
+    l_row_ptr: Vec<usize>,
+    l_col_idx: Vec<usize>,
+    l_upper_slot: Vec<usize>,
+    l_vals: Vec<Mat6>,
+}
+
+struct ChunkAssemblyPlan {
+    voxel_lo: usize,
+    voxel_hi: usize,
+    local_to_global: Vec<u32>,
+    pair_local_slots: Vec<u32>,
+    local_vals: Vec<Mat6>,
+    local_grad: Vec<[f64; 6]>,
+    scratch: VoxelScratch,
+}
+
+struct PcgScratch {
+    x: Vec<[f64; 6]>,
+    r: Vec<[f64; 6]>,
+    p: Vec<[f64; 6]>,
+    q: Vec<[f64; 6]>,
+    t: Vec<[f64; 6]>,
+    w: Vec<[f64; 6]>,
+    rhs_d: Vec<[f64; 6]>,
+    diag_l: Vec<Mat6>,
+}
+
+impl PcgScratch {
+    fn new(n: usize) -> Self {
+        Self {
+            x: vec![[0.0; 6]; n],
+            r: vec![[0.0; 6]; n],
+            p: vec![[0.0; 6]; n],
+            q: vec![[0.0; 6]; n],
+            t: vec![[0.0; 6]; n],
+            w: vec![[0.0; 6]; n],
+            rhs_d: vec![[0.0; 6]; n],
+            diag_l: vec![[[0.0; 6]; 6]; n],
+        }
+    }
+}
+
+impl BlockCsr6 {
+    fn build(
+        n: usize,
+        odom_edges: &[OdomEdge],
+        voxels: &[PlanarVoxel],
+        free_offset: usize,
+        parallel: bool,
+    ) -> (Self, Vec<ChunkAssemblyPlan>) {
+        let mut adj: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
+        for edge in odom_edges {
+            if edge.from >= free_offset && edge.to >= free_offset {
+                let a = edge.from - free_offset;
+                let b = edge.to - free_offset;
+                if a <= b {
+                    adj[a].push(b);
+                } else {
+                    adj[b].push(a);
+                }
+            }
+        }
+        for voxel in voxels {
+            let k_len = voxel.clusters.len();
+            for a in 0..k_len {
+                let fa_raw = voxel.clusters[a].frame;
+                if fa_raw < free_offset {
+                    continue;
+                }
+                let fa = fa_raw - free_offset;
+                for b in (a + 1)..k_len {
+                    let fb_raw = voxel.clusters[b].frame;
+                    if fb_raw < free_offset {
+                        continue;
+                    }
+                    let fb = fb_raw - free_offset;
+                    if fa <= fb {
+                        adj[fa].push(fb);
+                    } else {
+                        adj[fb].push(fa);
+                    }
+                }
+            }
+        }
+
+        let mut row_ptr = Vec::with_capacity(n + 1);
+        row_ptr.push(0);
+        let mut col_idx = Vec::new();
+        for cols in &mut adj {
+            cols.sort_unstable();
+            cols.dedup();
+            col_idx.extend_from_slice(cols);
+            row_ptr.push(col_idx.len());
+        }
+        let nnz = col_idx.len();
+
+        let mut lower_counts = vec![0usize; n];
+        for i in 0..n {
+            let start = row_ptr[i];
+            let end = row_ptr[i + 1];
+            for &j in &col_idx[(start + 1)..end] {
+                lower_counts[j] += 1;
+            }
+        }
+        let mut l_row_ptr = Vec::with_capacity(n + 1);
+        l_row_ptr.push(0);
+        for &c in &lower_counts {
+            l_row_ptr.push(l_row_ptr.last().unwrap() + c);
+        }
+        let l_nnz = *l_row_ptr.last().unwrap();
+        let mut l_col_idx = vec![0usize; l_nnz];
+        let mut l_upper_slot = vec![0usize; l_nnz];
+        let mut cursor = l_row_ptr[..n].to_vec();
+        for i in 0..n {
+            let start = row_ptr[i];
+            let end = row_ptr[i + 1];
+            for s in (start + 1)..end {
+                let j = col_idx[s];
+                let pos = cursor[j];
+                l_col_idx[pos] = i;
+                l_upper_slot[pos] = s;
+                cursor[j] += 1;
+            }
+        }
+
+        let csr = Self {
+            n,
+            row_ptr,
+            col_idx,
+            vals: vec![[[0.0; 6]; 6]; nnz],
+            grad: vec![[0.0; 6]; n],
+            l_row_ptr,
+            l_col_idx,
+            l_upper_slot,
+            l_vals: vec![[[0.0; 6]; 6]; l_nnz],
+        };
+
+        // Pre-resolve CSR slot indices in parallel per thread chunk.
+        let threads = ba_worker_threads(voxels.len(), parallel);
+        let chunk_sz = (voxels.len() + threads - 1).max(1) / threads.max(1);
+        let mut ranges = Vec::with_capacity(threads);
+        let mut lo = 0usize;
+        while lo < voxels.len() {
+            let hi = (lo + chunk_sz).min(voxels.len());
+            ranges.push((lo, hi));
+            lo = hi;
+        }
+        let build_plan = |lo: usize, hi: usize| -> ChunkAssemblyPlan {
+            let mut global_to_local: FastHashMap<u32, u32> = fast_map_with_capacity(1024);
+            let mut local_to_global: Vec<u32> = Vec::with_capacity(1024);
+            let mut pair_local_slots: Vec<u32> = Vec::new();
+            for voxel in &voxels[lo..hi] {
+                let k_len = voxel.clusters.len();
+                for a in 0..k_len {
+                    let fa_raw = voxel.clusters[a].frame;
+                    if fa_raw < free_offset {
+                        continue;
+                    }
+                    let fa = fa_raw - free_offset;
+                    for b in a..k_len {
+                        let fb_raw = voxel.clusters[b].frame;
+                        if fb_raw < free_offset {
+                            continue;
+                        }
+                        let fb = fb_raw - free_offset;
+                        let gslot = csr.slot(fa, fb) as u32;
+                        let lslot = match global_to_local.entry(gslot) {
+                            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                let id = local_to_global.len() as u32;
+                                e.insert(id);
+                                local_to_global.push(gslot);
+                                id
+                            }
+                        };
+                        pair_local_slots.push(lslot);
+                    }
+                }
+            }
+            let local_nnz = local_to_global.len();
+            ChunkAssemblyPlan {
+                voxel_lo: lo,
+                voxel_hi: hi,
+                local_to_global,
+                pair_local_slots,
+                local_vals: vec![[[0.0; 6]; 6]; local_nnz],
+                local_grad: vec![[0.0; 6]; n],
+                scratch: VoxelScratch::new(32),
+            }
+        };
+        let plans = if ranges.len() <= 1 {
+            ranges.into_iter().map(|(lo, hi)| build_plan(lo, hi)).collect()
+        } else {
+            let csr_ref = &csr;
+            let _ = csr_ref;
+            std::thread::scope(|s| {
+                let handles: Vec<_> = ranges
+                    .into_iter()
+                    .map(|(lo, hi)| s.spawn(move || build_plan(lo, hi)))
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            })
+        };
+        (csr, plans)
+    }
+
+    /// Materialize transposed lower-triangle blocks contiguously once per LM assembly so
+    /// forward SSOR sweeps stream sequentially with zero scattered gathers.
+    fn sync_lower_vals(&mut self) {
+        let vals = &self.vals;
+        let upper_slots = &self.l_upper_slot;
+        let threads = ba_worker_threads(upper_slots.len() / 8, true);
+        if threads <= 1 {
+            for (dst, &s) in self.l_vals.iter_mut().zip(upper_slots.iter()) {
+                let src = &vals[s];
+                for r in 0..6 {
+                    for c in 0..6 {
+                        dst[r][c] = src[c][r];
+                    }
+                }
+            }
+        } else {
+            let chunk = (upper_slots.len() + threads - 1) / threads;
+            std::thread::scope(|sc| {
+                for (dst_chunk, slot_chunk) in
+                    self.l_vals.chunks_mut(chunk).zip(upper_slots.chunks(chunk))
+                {
+                    sc.spawn(move || {
+                        for (dst, &s) in dst_chunk.iter_mut().zip(slot_chunk.iter()) {
+                            let src = &vals[s];
+                            for r in 0..6 {
+                                for c in 0..6 {
+                                    dst[r][c] = src[c][r];
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+        }
+    }
+
+    #[inline]
+    fn slot(&self, i: usize, j: usize) -> usize {
+        debug_assert!(i <= j);
+        let start = self.row_ptr[i];
+        if i == j {
+            return start;
+        }
+        let end = self.row_ptr[i + 1];
+        start + self.col_idx[start..end].binary_search(&j).unwrap()
+    }
+
+    #[inline]
+    fn add_upper(&mut self, i: usize, j: usize, blk: &Mat6) {
+        let s = self.slot(i, j);
+        mat6_add_assign(&mut self.vals[s], blk);
+    }
+
+    #[inline]
+    fn add_block(&mut self, i: usize, j: usize, blk: &Mat6) {
+        if i <= j {
+            self.add_upper(i, j, blk);
+        } else {
+            let mut bt = [[0.0; 6]; 6];
+            for r in 0..6 {
+                for c in 0..6 {
+                    bt[r][c] = blk[c][r];
+                }
+            }
+            self.add_upper(j, i, &bt);
+        }
+    }
+
+    #[inline]
+    fn add_grad(&mut self, i: usize, g: &[f64; 6]) {
+        for k in 0..6 {
+            self.grad[i][k] += g[k];
+        }
+    }
+
+    fn zero_values(&mut self) {
+        for blk in &mut self.vals {
+            *blk = [[0.0; 6]; 6];
+        }
+        for g in &mut self.grad {
+            *g = [0.0; 6];
+        }
+    }
+
+    fn grad_inf_norm(&self) -> f64 {
+        let mut max_g = 0.0_f64;
+        for g in &self.grad {
+            for &v in g {
+                let a = v.abs();
+                if a > max_g {
+                    max_g = a;
+                }
+            }
+        }
+        max_g
+    }
+
+    /// Flat contiguous dense-triangle block Cholesky for small systems (`n <= 96`),
+    /// eliminating all `binary_search` and `Vec::insert` overhead.
+    fn solve_dense_chol(&self, lambda: f64) -> Option<Vec<[f64; 6]>> {
+        let n = self.n;
+        if n == 0 {
+            return Some(Vec::new());
+        }
+        #[inline]
+        fn tri_idx(n: usize, r: usize, c: usize) -> usize {
+            r * n - (r * (r.wrapping_sub(1))) / 2 + (c - r)
+        }
+        let mut tri = vec![[[0.0_f64; 6]; 6]; n * (n + 1) / 2];
+        for i in 0..n {
+            let start = self.row_ptr[i];
+            let end = self.row_ptr[i + 1];
+            let mut d = self.vals[start];
+            for k in 0..6 {
+                d[k][k] += lambda;
+            }
+            tri[tri_idx(n, i, i)] = d;
+            for s in (start + 1)..end {
+                tri[tri_idx(n, i, self.col_idx[s])] = self.vals[s];
+            }
+        }
+
+        let mut diag_l = Vec::with_capacity(n);
+        let mut nz_cols: Vec<usize> = Vec::with_capacity(n);
+        let mut u_blocks: Vec<Mat6> = Vec::with_capacity(n);
+        for i in 0..n {
+            let l_ii = mat6_chol(&tri[tri_idx(n, i, i)])?;
+            nz_cols.clear();
+            u_blocks.clear();
+            let row_base = tri_idx(n, i, i);
+            for j in (i + 1)..n {
+                let blk = &tri[row_base + (j - i)];
+                let nonzero = blk.iter().any(|row| row.iter().any(|&v| v != 0.0));
+                if nonzero {
+                    let u_ij = mat6_solve_lower(&l_ii, blk);
+                    tri[row_base + (j - i)] = u_ij;
+                    nz_cols.push(j);
+                    u_blocks.push(u_ij);
+                }
+            }
+            for a in 0..nz_cols.len() {
+                let ja = nz_cols[a];
+                let u_ia = &u_blocks[a];
+                let ja_base = tri_idx(n, ja, ja);
+                for b in a..nz_cols.len() {
+                    let jb = nz_cols[b];
+                    mat6_sub_at_b(&mut tri[ja_base + (jb - ja)], u_ia, &u_blocks[b]);
+                }
+            }
+            diag_l.push(l_ii);
+        }
+
+        let mut y = vec![[0.0_f64; 6]; n];
+        for i in 0..n {
+            for k in 0..6 {
+                y[i][k] -= self.grad[i][k];
+            }
+            let yi = mat6_solve_lower_vec(&diag_l[i], &y[i]);
+            y[i] = yi;
+            let row_base = tri_idx(n, i, i);
+            for j in (i + 1)..n {
+                let u_ij = &tri[row_base + (j - i)];
+                let mut contrib = [0.0; 6];
+                mat6_t_mul_vec_add(u_ij, &yi, &mut contrib);
+                for k in 0..6 {
+                    y[j][k] -= contrib[k];
+                }
+            }
+        }
+
+        let mut dx = vec![[0.0_f64; 6]; n];
+        for i in (0..n).rev() {
+            let mut rhs = y[i];
+            let row_base = tri_idx(n, i, i);
+            for j in (i + 1)..n {
+                let u_ij = &tri[row_base + (j - i)];
+                let mut contrib = [0.0; 6];
+                mat6_mul_vec_add(u_ij, &dx[j], &mut contrib);
+                for k in 0..6 {
+                    rhs[k] -= contrib[k];
+                }
+            }
+            let xi = mat6_solve_upper_t_vec(&diag_l[i], &rhs);
+            if !xi.iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            dx[i] = xi;
+        }
+        Some(dx)
+    }
+
+    /// Eisenstat-trick Block-SSOR Preconditioned Conjugate Gradient (`M = (D+L) D^-1 (D+U)`).
+    ///
+    /// Preconditions ALL sequential neighbors and cross-corridor loop couplings in `H` while
+    /// performing only ONE contiguous forward + backward triangular sweep per CG iteration
+    /// (zero separate SpMV, zero OS thread spawns, Steihaug-Toint negative-curvature guard).
+    fn solve_pcg_ssor(
+        &self,
+        lambda: f64,
+        rel_tol: f64,
+        scratch: &mut PcgScratch,
+    ) -> Option<(Vec<[f64; 6]>, usize)> {
+        let n = self.n;
+        if n == 0 {
+            return Some((Vec::new(), 0));
+        }
+
+        // Factorize each 6x6 damped diagonal block D_i = L_i L_i^T (~0.05 ms total).
+        for i in 0..n {
+            let mut di = self.vals[self.row_ptr[i]];
+            for k in 0..6 {
+                di[k][k] += lambda;
+            }
+            scratch.diag_l[i] = mat6_chol(&di)?;
+        }
+
+        // Helper: apply D_i * v_i = (H_ii + lambda I) v_i.
+        let apply_d = |i: usize, v: &[f64; 6]| -> [f64; 6] {
+            let mut out = [0.0; 6];
+            mat6_mul_vec_add(&self.vals[self.row_ptr[i]], v, &mut out);
+            for k in 0..6 {
+                out[k] += lambda * v[k];
+            }
+            out
+        };
+
+        // Helper: forward solve (D + L) out = rhs using contiguous l_vals.
+        let solve_lower_sys = |rhs: &[[f64; 6]], out: &mut [[f64; 6]], diag_l: &[Mat6]| {
+            for i in 0..n {
+                let mut acc = [0.0_f64; 6];
+                let start = self.l_row_ptr[i];
+                let end = self.l_row_ptr[i + 1];
+                for p in start..end {
+                    mat6_mul_vec_add(&self.l_vals[p], &out[self.l_col_idx[p]], &mut acc);
+                }
+                let mut b = [0.0; 6];
+                for k in 0..6 {
+                    b[k] = rhs[i][k] - acc[k];
+                }
+                let y = mat6_solve_lower_vec(&diag_l[i], &b);
+                out[i] = mat6_solve_upper_t_vec(&diag_l[i], &y);
+            }
+        };
+
+        // Helper: backward solve (D + U) out = rhs using contiguous upper vals.
+        let solve_upper_sys = |rhs: &[[f64; 6]], out: &mut [[f64; 6]], diag_l: &[Mat6]| {
+            for i in (0..n).rev() {
+                let mut acc = [0.0_f64; 6];
+                let start = self.row_ptr[i] + 1;
+                let end = self.row_ptr[i + 1];
+                for s in start..end {
+                    mat6_mul_vec_add(&self.vals[s], &out[self.col_idx[s]], &mut acc);
+                }
+                let mut b = [0.0; 6];
+                for k in 0..6 {
+                    b[k] = rhs[i][k] - acc[k];
+                }
+                let y = mat6_solve_lower_vec(&diag_l[i], &b);
+                out[i] = mat6_solve_upper_t_vec(&diag_l[i], &y);
+            }
+        };
+
+        // Initial right-hand side in Eisenstat D-inner-product space:
+        // Solve A_tilde y = r0 with r0 = (D + L)^{-1} (-g), inner product <a, b>_D = a^T D b.
+        for i in 0..n {
+            scratch.x[i] = [0.0; 6];
+            for k in 0..6 {
+                scratch.rhs_d[i][k] = -self.grad[i][k];
+            }
+        }
+        solve_lower_sys(&scratch.rhs_d, &mut scratch.r, &scratch.diag_l);
+        scratch.p.copy_from_slice(&scratch.r);
+
+        // Compute rz_old = r^T D r.
+        let mut rz_old = 0.0_f64;
+        for i in 0..n {
+            let dr = apply_d(i, &scratch.r[i]);
+            for k in 0..6 {
+                rz_old += scratch.r[i][k] * dr[k];
+            }
+        }
+        if rz_old <= 1e-30 {
+            return Some((vec![[0.0; 6]; n], 0));
+        }
+        if !rz_old.is_finite() {
+            return None;
+        }
+
+        let tol_sq = rel_tol * rel_tol * rz_old;
+        let max_cg = (n / 2).clamp(40, 120);
+        let mut cg_iters = 0usize;
+
+        for iter in 0..max_cg {
+            // Eisenstat action: q = (D+L)^{-1} H_d (D+U)^{-1} D p = t + w
+            // where (D+U) t = D p  and  (D+L) w = D (p - t).
+            for i in 0..n {
+                scratch.rhs_d[i] = apply_d(i, &scratch.p[i]);
+            }
+            solve_upper_sys(&scratch.rhs_d, &mut scratch.t, &scratch.diag_l);
+
+            for i in 0..n {
+                let mut diff = [0.0; 6];
+                for k in 0..6 {
+                    diff[k] = scratch.p[i][k] - scratch.t[i][k];
+                }
+                scratch.rhs_d[i] = apply_d(i, &diff);
+            }
+            solve_lower_sys(&scratch.rhs_d, &mut scratch.w, &scratch.diag_l);
+
+            let mut pap = 0.0_f64;
+            let mut pdp = 0.0_f64;
+            for i in 0..n {
+                let mut qi = [0.0; 6];
+                for k in 0..6 {
+                    qi[k] = scratch.t[i][k] + scratch.w[i][k];
+                }
+                scratch.q[i] = qi;
+                let dp = apply_d(i, &scratch.p[i]);
+                for k in 0..6 {
+                    pap += dp[k] * qi[k];
+                    pdp += dp[k] * scratch.p[i][k];
+                }
+            }
+            if !pap.is_finite() || pap <= 1e-30 * pdp {
+                if iter == 0 {
+                    return None;
+                }
+                break;
+            }
+
+            let alpha = rz_old / pap;
+            let mut rz_new = 0.0_f64;
+            for i in 0..n {
+                for k in 0..6 {
+                    scratch.x[i][k] += alpha * scratch.p[i][k];
+                    scratch.r[i][k] -= alpha * scratch.q[i][k];
+                }
+                let dr = apply_d(i, &scratch.r[i]);
+                for k in 0..6 {
+                    rz_new += scratch.r[i][k] * dr[k];
+                }
+            }
+            cg_iters = iter + 1;
+            if !rz_new.is_finite() {
+                return None;
+            }
+            if rz_new <= tol_sq {
+                break;
+            }
+            let beta = rz_new / rz_old;
+            for i in 0..n {
+                for k in 0..6 {
+                    scratch.p[i][k] = scratch.r[i][k] + beta * scratch.p[i][k];
+                }
+            }
+            rz_old = rz_new;
+        }
+
+        // Recover dx via (D + U) dx = D x_tilde.
+        for i in 0..n {
+            scratch.rhs_d[i] = apply_d(i, &scratch.x[i]);
+        }
+        solve_upper_sys(&scratch.rhs_d, &mut scratch.t, &scratch.diag_l);
+
+        let g_dot_x = vec6_dot(&self.grad, &scratch.t);
+        if !g_dot_x.is_finite() || g_dot_x >= 0.0 {
+            return None;
+        }
+        for v in &scratch.t {
+            if !v.iter().all(|c| c.is_finite()) {
+                return None;
+            }
+        }
+        Some((scratch.t.clone(), cg_iters))
+    }
+
+    fn solve(
+        &self,
+        lambda: f64,
+        rel_tol: f64,
+        pcg_scratch: &mut PcgScratch,
+    ) -> Option<(Vec<[f64; 6]>, usize)> {
+        if self.n <= 96 {
+            self.solve_dense_chol(lambda).map(|dx| (dx, 0))
+        } else {
+            self.solve_pcg_ssor(lambda, rel_tol, pcg_scratch)
+        }
+    }
+}
+
+fn assemble_normal_system_csr(
+    sys: &mut BlockCsr6,
+    plans: &mut [ChunkAssemblyPlan],
     voxels: &[PlanarVoxel],
     odom_edges: &[OdomEdge],
     grav_refs: &[GravityRef],
@@ -873,7 +1796,7 @@ fn assemble_normal_system(
     states: &[(Mat3, [f64; 3])],
     cfg: &LidarBaConfig,
 ) {
-    sys.clear();
+    sys.zero_values();
     let free_offset = usize::from(cfg.fix_first_pose);
     let delta_sq = if cfg.cauchy_delta_m > 0.0 {
         cfg.cauchy_delta_m * cfg.cauchy_delta_m
@@ -881,50 +1804,121 @@ fn assemble_normal_system(
         0.0
     };
 
-    // 1. BALM2 multi-frame planar eigen-factors.
-    for voxel in voxels {
-        let Some(deriv) = eval_voxel_derivatives(voxel, states) else {
-            continue;
-        };
-        let (_, w_cauchy) = cauchy_cost_and_weight(deriv.lam0, delta_sq);
-        let w_eff = voxel.weight * w_cauchy;
-        if !(w_eff > 0.0) || !w_eff.is_finite() {
-            continue;
+    // 1. Parallel BALM2 multi-frame planar eigen-factors using pre-resolved O(1) CSR slots.
+    let run_chunk = |plan: &mut ChunkAssemblyPlan| {
+        for blk in &mut plan.local_vals {
+            *blk = [[0.0; 6]; 6];
         }
-        let k_len = voxel.clusters.len();
-        for a in 0..k_len {
-            let fa_raw = voxel.clusters[a].frame;
-            if fa_raw < free_offset {
+        for g in &mut plan.local_grad {
+            *g = [0.0; 6];
+        }
+        let mut cursor = 0usize;
+        for voxel in &voxels[plan.voxel_lo..plan.voxel_hi] {
+            let k_len = voxel.clusters.len();
+            // Count free pairs to keep cursor synchronized even if a voxel is skipped.
+            let mut free_count = 0usize;
+            for cl in &voxel.clusters {
+                if cl.frame >= free_offset {
+                    free_count += 1;
+                }
+            }
+            let pair_advance = free_count * (free_count + 1) / 2;
+            let Some(meta) = eval_voxel_deriv_into(voxel, states, &mut plan.scratch) else {
+                cursor += pair_advance;
+                continue;
+            };
+            let (_, w_cauchy) = cauchy_cost_and_weight(meta.lam0, delta_sq);
+            let w_eff = voxel.weight * w_cauchy;
+            if !(w_eff > 0.0) || !w_eff.is_finite() {
+                cursor += pair_advance;
                 continue;
             }
-            let fa = fa_raw - free_offset;
-            let mut g_scaled = [0.0_f64; 6];
-            for r in 0..6 {
-                g_scaled[r] = w_eff * deriv.grad[a][r];
-            }
-            sys.add_grad(fa, &g_scaled);
-
-            for b in a..k_len {
-                let fb_raw = voxel.clusters[b].frame;
-                if fb_raw < free_offset {
+            let c1 = meta.c1;
+            let c2 = meta.c2;
+            for a in 0..k_len {
+                let fa_raw = voxel.clusters[a].frame;
+                if fa_raw < free_offset {
                     continue;
                 }
-                let fb = fb_raw - free_offset;
-                let mut blk = [[0.0_f64; 6]; 6];
+                let fa = fa_raw - free_offset;
+                let ga = &plan.scratch.grad[a];
+                let dst_g = &mut plan.local_grad[fa];
                 for r in 0..6 {
-                    let ar = deriv.a_vec[a][r];
-                    let b1r = deriv.b1_vec[a][r];
-                    let b2r = deriv.b2_vec[a][r];
-                    for c in 0..6 {
-                        let diag_val = if a == b { deriv.h_diag[a][r][c] } else { 0.0 };
-                        let val = diag_val
-                            - 2.0 * ar * deriv.a_vec[b][c]
-                            + deriv.c1 * b1r * deriv.b1_vec[b][c]
-                            + deriv.c2 * b2r * deriv.b2_vec[b][c];
-                        blk[r][c] = w_eff * val;
+                    dst_g[r] += w_eff * ga[r];
+                }
+                let mut av_a_w = [0.0_f64; 6];
+                let mut b1_a_w = [0.0_f64; 6];
+                let mut b2_a_w = [0.0_f64; 6];
+                let w_a = -2.0 * w_eff;
+                let w_c1 = w_eff * c1;
+                let w_c2 = w_eff * c2;
+                for r in 0..6 {
+                    av_a_w[r] = w_a * plan.scratch.a_vec[a][r];
+                    b1_a_w[r] = w_c1 * plan.scratch.b1_vec[a][r];
+                    b2_a_w[r] = w_c2 * plan.scratch.b2_vec[a][r];
+                }
+                let hd_a = &plan.scratch.h_diag[a];
+                for b in a..k_len {
+                    let fb_raw = voxel.clusters[b].frame;
+                    if fb_raw < free_offset {
+                        continue;
+                    }
+                    let lslot = plan.pair_local_slots[cursor] as usize;
+                    cursor += 1;
+                    let dst_b = &mut plan.local_vals[lslot];
+                    let av_b = &plan.scratch.a_vec[b];
+                    let b1_b = &plan.scratch.b1_vec[b];
+                    let b2_b = &plan.scratch.b2_vec[b];
+                    if a == b {
+                        for r in 0..6 {
+                            let ar = av_a_w[r];
+                            let b1r = b1_a_w[r];
+                            let b2r = b2_a_w[r];
+                            for c in r..6 {
+                                let v = w_eff * hd_a[r][c]
+                                    + ar * av_b[c]
+                                    + b1r * b1_b[c]
+                                    + b2r * b2_b[c];
+                                dst_b[r][c] += v;
+                                if c != r {
+                                    dst_b[c][r] += v;
+                                }
+                            }
+                        }
+                    } else {
+                        for r in 0..6 {
+                            let ar = av_a_w[r];
+                            let b1r = b1_a_w[r];
+                            let b2r = b2_a_w[r];
+                            for c in 0..6 {
+                                dst_b[r][c] += ar * av_b[c] + b1r * b1_b[c] + b2r * b2_b[c];
+                            }
+                        }
                     }
                 }
-                sys.add_block(fa, fb, &blk);
+            }
+        }
+    };
+
+    if plans.len() <= 1 {
+        if let Some(p) = plans.first_mut() {
+            run_chunk(p);
+        }
+    } else {
+        std::thread::scope(|s| {
+            for plan in plans.iter_mut() {
+                s.spawn(move || run_chunk(plan));
+            }
+        });
+    }
+
+    for plan in plans.iter() {
+        for (&gslot, blk) in plan.local_to_global.iter().zip(plan.local_vals.iter()) {
+            mat6_add_assign(&mut sys.vals[gslot as usize], blk);
+        }
+        for (dst, src) in sys.grad.iter_mut().zip(plan.local_grad.iter()) {
+            for k in 0..6 {
+                dst[k] += src[k];
             }
         }
     }
@@ -1069,6 +2063,10 @@ fn assemble_normal_system(
         sys.add_block(0, 0, &h0);
         sys.add_grad(0, &g0);
     }
+
+    if sys.n > 96 {
+        sys.sync_lower_vals();
+    }
 }
 
 fn solve_lm_round(
@@ -1078,6 +2076,7 @@ fn solve_lm_round(
     init_pose0: &(Mat3, [f64; 3]),
     states: &mut [(Mat3, [f64; 3])],
     cfg: &LidarBaConfig,
+    parallel: bool,
 ) -> (bool, usize) {
     let n = states.len();
     let free_offset = usize::from(cfg.fix_first_pose);
@@ -1086,56 +2085,47 @@ fn solve_lm_round(
         return (true, 0);
     }
 
-    // Pre-register sparsity structure once per outer round for minimum-degree ordering.
-    let mut sys = BlockSparseSystem::<6>::new(free_n);
-    for edge in odom_edges {
-        if edge.from >= free_offset && edge.to >= free_offset {
-            sys.add_block(
-                edge.from - free_offset,
-                edge.to - free_offset,
-                &[[0.0; 6]; 6],
-            );
-        }
-    }
-    for voxel in voxels {
-        let k_len = voxel.clusters.len();
-        for a in 0..k_len {
-            let fa = voxel.clusters[a].frame;
-            if fa < free_offset {
-                continue;
-            }
-            for b in (a + 1)..k_len {
-                let fb = voxel.clusters[b].frame;
-                if fb < free_offset {
-                    continue;
-                }
-                sys.add_block(fa - free_offset, fb - free_offset, &[[0.0; 6]; 6]);
-            }
-        }
-    }
-    let order = sys.compute_min_degree_order();
+    let (mut sys, mut plans) = BlockCsr6::build(free_n, odom_edges, voxels, free_offset, parallel);
+    let mut pcg_scratch = PcgScratch::new(free_n);
 
-    let mut current_cost = eval_total_cost(voxels, odom_edges, grav_refs, init_pose0, states, cfg);
+    let mut current_cost =
+        eval_total_cost(voxels, odom_edges, grav_refs, init_pose0, states, cfg, parallel);
     let mut lambda = cfg.lambda_initial;
+    let mut nu = 2.0_f64;
     let max_lambda = 1e14;
     let mut iterations = 0usize;
     let mut converged = false;
     let mut candidate = states.to_vec();
+    let mut g0_norm = 0.0_f64;
 
-    for _iter in 0..cfg.max_iterations {
-        assemble_normal_system(
-            &mut sys, voxels, odom_edges, grav_refs, init_pose0, states, cfg,
+    for iter in 0..cfg.max_iterations {
+        assemble_normal_system_csr(
+            &mut sys,
+            &mut plans,
+            voxels,
+            odom_edges,
+            grav_refs,
+            init_pose0,
+            states,
+            cfg,
         );
-        if sys.grad_inf_norm() <= 1e-9 {
+        let g_norm = sys.grad_inf_norm();
+        if g_norm <= 1e-9 {
             converged = true;
             break;
         }
+        if iter == 0 {
+            g0_norm = g_norm.max(1e-9);
+        }
+        // Eisenstat-Walker forcing sequence: loose CG on early large nonlinear steps,
+        // tightening smoothly toward exact Newton as the gradient shrinks.
+        let rel_tol = (0.05 * (g_norm / g0_norm).sqrt()).clamp(1e-3, 2e-2);
 
         let prev_cost = current_cost;
         let mut accepted = false;
         let mut max_step = 0.0_f64;
         for _try in 0..24 {
-            if let Some(dx) = sys.solve_sparse_cholesky(lambda, &order) {
+            if let Some((dx, _)) = sys.solve(lambda, rel_tol, &mut pcg_scratch) {
                 let mut rot_max = 0.0_f64;
                 let mut trans_max = 0.0_f64;
                 for d in &dx {
@@ -1144,7 +2134,6 @@ fn solve_lm_round(
                     rot_max = rot_max.max(rn);
                     trans_max = trans_max.max(tn);
                 }
-                // Reject excessively large steps that could jump across local basins or wrap SO(3).
                 if rot_max.is_finite()
                     && trans_max.is_finite()
                     && rot_max <= 0.5
@@ -1160,26 +2149,42 @@ fn solve_lm_round(
                             [t_i[0] + d[3], t_i[1] + d[4], t_i[2] + d[5]],
                         );
                     }
-                    let new_cost =
-                        eval_total_cost(voxels, odom_edges, grav_refs, init_pose0, &candidate, cfg);
+                    let new_cost = eval_total_cost(
+                        voxels, odom_edges, grav_refs, init_pose0, &candidate, cfg, parallel,
+                    );
                     if new_cost.is_finite() && new_cost < prev_cost {
+                        // Nielsen LM gain ratio: smooth damping decay avoids oscillating
+                        // into failed trials on the next iteration.
+                        let mut pred = 0.0_f64;
+                        for (di, gi) in dx.iter().zip(sys.grad.iter()) {
+                            for k in 0..6 {
+                                pred += 0.5 * di[k] * (lambda * di[k] - gi[k]);
+                            }
+                        }
+                        let rho = if pred > 1e-12 {
+                            (prev_cost - new_cost) / pred
+                        } else {
+                            1.0
+                        };
+                        let scale = (1.0 - (2.0 * rho - 1.0).powi(3)).max(1.0 / 3.0);
                         states.copy_from_slice(&candidate);
                         current_cost = new_cost;
-                        lambda = (lambda / cfg.lambda_factor).max(1e-12);
+                        lambda = (lambda * scale).max(1e-12);
+                        nu = 2.0;
                         max_step = rot_max.max(trans_max);
                         accepted = true;
                         break;
                     }
                 }
             }
-            lambda *= cfg.lambda_factor;
+            lambda *= nu.max(cfg.lambda_factor.sqrt());
+            nu = (nu * 2.0).min(64.0);
             if lambda > max_lambda {
                 break;
             }
         }
 
         if !accepted {
-            // Stationary point where no further damped step strictly lowers the objective.
             converged = iterations > 0 || sys.grad_inf_norm() <= 1e-6;
             break;
         }
@@ -1205,6 +2210,15 @@ pub fn run_lidar_ba(
     keyframes: &[Keyframe],
     clouds_local: &[Vec<LtMapOptPoint>],
     cfg: &LidarBaConfig,
+) -> Result<(Vec<Keyframe>, LidarBaReport), String> {
+    run_lidar_ba_impl(keyframes, clouds_local, cfg, true)
+}
+
+fn run_lidar_ba_impl(
+    keyframes: &[Keyframe],
+    clouds_local: &[Vec<LtMapOptPoint>],
+    cfg: &LidarBaConfig,
+    parallel: bool,
 ) -> Result<(Vec<Keyframe>, LidarBaReport), String> {
     validate_inputs(keyframes, clouds_local, cfg)?;
 
@@ -1270,7 +2284,7 @@ pub fn run_lidar_ba(
         } else {
             cfg.eigen_ratio_thresh
         };
-        let voxels = build_planar_voxels(&states, clouds_local, cfg, root_ratio);
+        let voxels = build_planar_voxels(&states, clouds_local, cfg, root_ratio, parallel);
         if voxels.is_empty() {
             if round == 0 {
                 let out = keyframes
@@ -1299,6 +2313,7 @@ pub fn run_lidar_ba(
             &init_pose0,
             &mut states,
             cfg,
+            parallel,
         );
         total_iterations += round_iters;
         last_converged = round_conv;
@@ -1314,8 +2329,13 @@ pub fn run_lidar_ba(
             }
             if max_delta < 1e-4 && round_conv {
                 // Rebuild once at exact `cfg.eigen_ratio_thresh` for canonical reporting.
-                let fine_voxels =
-                    build_planar_voxels(&states, clouds_local, cfg, cfg.eigen_ratio_thresh);
+                let fine_voxels = build_planar_voxels(
+                    &states,
+                    clouds_local,
+                    cfg,
+                    cfg.eigen_ratio_thresh,
+                    parallel,
+                );
                 if !fine_voxels.is_empty() {
                     final_voxels = fine_voxels;
                 }
@@ -1330,9 +2350,9 @@ pub fn run_lidar_ba(
         0.0
     };
     let (initial_plane_cost, mean_plane_rmse_before_m) =
-        eval_plane_metrics(&final_voxels, &initial_states, delta_sq);
+        eval_plane_metrics(&final_voxels, &initial_states, delta_sq, parallel);
     let (final_plane_cost, mean_plane_rmse_after_m) =
-        eval_plane_metrics(&final_voxels, &states, delta_sq);
+        eval_plane_metrics(&final_voxels, &states, delta_sq, parallel);
     let ground_voxel_count = final_voxels.iter().filter(|v| v.is_ground).count();
 
     let mut out_keyframes = Vec::with_capacity(n);
@@ -1362,10 +2382,323 @@ pub fn run_lidar_ba(
     ))
 }
 
+/// Configuration for 2-Level Hierarchical Bundle Adjustment (HBA, Liu & Zhang IEEE RA-L 2023).
+#[derive(Clone, Debug)]
+pub struct HbaConfig {
+    /// Keyframes per bottom-up local BALM2 window (default `10`).
+    pub window_size: usize,
+    /// Voxel leaf size (m) when merging local window clouds into a super-keyframe (default `0.06`).
+    pub super_voxel_m: f64,
+    /// Max LM iterations per bottom-up local window (default `10`).
+    pub local_max_iterations: usize,
+    /// Outer re-voxelization rounds for top-down global super-keyframe BALM2 (default `2`).
+    pub global_outer_rounds: usize,
+    /// Max LM iterations per global super-keyframe round (default `15`).
+    pub global_max_iterations: usize,
+    /// Fine global BALM2 polish iterations over all keyframes after top-down propagation (`0` disables; default `4`).
+    pub fine_polish_iterations: usize,
+    /// Underlying BALM2 physical parameters.
+    pub ba: LidarBaConfig,
+}
+
+impl Default for HbaConfig {
+    fn default() -> Self {
+        Self {
+            window_size: 10,
+            super_voxel_m: 0.08,
+            local_max_iterations: 10,
+            global_outer_rounds: 2,
+            global_max_iterations: 15,
+            fine_polish_iterations: 6,
+            ba: LidarBaConfig::default(),
+        }
+    }
+}
+
+/// Runs 2-Level Hierarchical LiDAR Bundle Adjustment (HBA):
+/// 1. Bottom-up parallel local-window BALM2 (`W = window_size` keyframes, L1-cache Cholesky).
+/// 2. Top-down global super-keyframe BALM2 (`M = ceil(N / W)` rigid super-keyframes, L2-cache Cholesky).
+/// 3. Smooth SE(3) geodesic boundary propagation from super-keyframes back to every keyframe.
+/// 4. Optional short global fine BALM2 polish with Eisenstat Block-SSOR PCG.
+pub fn run_hba(
+    keyframes: &[Keyframe],
+    clouds_local: &[Vec<LtMapOptPoint>],
+    cfg: &HbaConfig,
+) -> Result<(Vec<Keyframe>, LidarBaReport), String> {
+    validate_inputs(keyframes, clouds_local, &cfg.ba)?;
+    let n = keyframes.len();
+    let win = cfg.window_size.max(4);
+    if n <= win * 2 {
+        return run_lidar_ba(keyframes, clouds_local, &cfg.ba);
+    }
+
+    // Partition into contiguous windows, folding a tiny tail (< 4 frames) into the last window.
+    let mut windows: Vec<(usize, usize)> = Vec::with_capacity((n + win - 1) / win);
+    let mut start = 0usize;
+    while start < n {
+        let mut end = (start + win).min(n);
+        if n - end > 0 && n - end < 4 {
+            end = n;
+        }
+        windows.push((start, end));
+        start = end;
+    }
+    let m = windows.len();
+
+    // Stage 1: Bottom-up parallel local-window BALM2 + merged super-cloud construction.
+    let mut local_cfg = cfg.ba.clone();
+    local_cfg.outer_rounds = 1;
+    local_cfg.max_iterations = cfg.local_max_iterations.max(1);
+    local_cfg.fix_first_pose = true;
+    local_cfg.max_frames_per_voxel = win.min(cfg.ba.max_frames_per_voxel);
+
+    let threads = ba_worker_threads(m.saturating_mul(16), true);
+    let w_chunk = (m + threads - 1) / threads;
+    let l1_results: Vec<(Vec<Keyframe>, Keyframe, Vec<LtMapOptPoint>, usize)> =
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(threads);
+            for t in 0..threads {
+                let w_lo = t * w_chunk;
+                let w_hi = (w_lo + w_chunk).min(m);
+                if w_lo >= w_hi {
+                    break;
+                }
+                let local_cfg_ref = &local_cfg;
+                let windows_ref = &windows;
+                handles.push(s.spawn(move || {
+                    let mut out = Vec::with_capacity(w_hi - w_lo);
+                    for &(lo, hi) in &windows_ref[w_lo..w_hi] {
+                        let sub_kfs = &keyframes[lo..hi];
+                        let sub_clouds = &clouds_local[lo..hi];
+                        // Run each local window strictly single-threaded inside the outer
+                        // window worker pool to eliminate nested OS thread oversubscription.
+                        let (opt_sub, rep) =
+                            match run_lidar_ba_impl(sub_kfs, sub_clouds, local_cfg_ref, false) {
+                                Ok((kfs, r)) if r.final_plane_cost <= r.initial_plane_cost => (kfs, r),
+                                _ => (sub_kfs.to_vec(), LidarBaReport::default()),
+                            };
+                        let anchor_pose = opt_sub[0].pose;
+                        let mut merged_pts: Vec<LtMapOptPoint> = Vec::new();
+                        for (kf, pts) in opt_sub.iter().zip(sub_clouds.iter()) {
+                            let rel = between_poses(anchor_pose, kf.pose);
+                            let tf = RigidTransform::from_pose(rel);
+                            merged_pts.reserve(pts.len());
+                            for &p in pts {
+                                if p.is_finite() {
+                                    merged_pts.push(tf.apply_point(p));
+                                }
+                            }
+                        }
+                        let super_cloud = if cfg.super_voxel_m > 0.0 {
+                            voxel_downsample(&merged_pts, cfg.super_voxel_m, usize::MAX)
+                        } else {
+                            merged_pts
+                        };
+                        let super_kf = Keyframe {
+                            patch_name: opt_sub[0].patch_name.clone(),
+                            pose: anchor_pose,
+                        };
+                        out.push((opt_sub, super_kf, super_cloud, rep.iterations));
+                    }
+                    out
+                }));
+            }
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap())
+                .collect()
+        });
+
+    let mut local_kfs = Vec::with_capacity(n);
+    let mut super_kfs = Vec::with_capacity(m);
+    let mut super_clouds = Vec::with_capacity(m);
+    for (mut sub, skf, scloud, _) in l1_results {
+        local_kfs.append(&mut sub);
+        super_kfs.push(skf);
+        super_clouds.push(scloud);
+    }
+
+    // Stage 2: Top-down global super-keyframe BALM2 (L2-cache flat Cholesky when M <= 96).
+    let mut global_cfg = cfg.ba.clone();
+    global_cfg.outer_rounds = cfg.global_outer_rounds.max(1);
+    global_cfg.max_iterations = cfg.global_max_iterations.max(1);
+    // Random-walk odometry drift over `win` frames scales by `sqrt(win)`, while `win`
+    // merged frames carry `win` gravity priors so combined gravity sigma scales by `1 / sqrt(win)`.
+    let step_scale = (win as f64).sqrt();
+    if global_cfg.odom_trans_sigma_m > 0.0 {
+        global_cfg.odom_trans_sigma_m *= step_scale;
+    }
+    if global_cfg.odom_rot_sigma_rad > 0.0 {
+        global_cfg.odom_rot_sigma_rad *= step_scale;
+    }
+    if global_cfg.gravity_prior_sigma_rad > 0.0 {
+        global_cfg.gravity_prior_sigma_rad /= step_scale;
+    }
+    let (opt_super, global_rep) = run_lidar_ba(&super_kfs, &super_clouds, &global_cfg)?;
+
+    // Stage 3: Smooth geodesic SE(3) propagation from M super-keyframes back to all N keyframes.
+    let deltas: Vec<crate::se3::LtMapOptPose> = opt_super
+        .iter()
+        .zip(super_kfs.iter())
+        .map(|(new_kf, old_kf)| compose_pose(new_kf.pose, inverse_pose(old_kf.pose)))
+        .collect();
+
+    let mut states: Vec<(Mat3, [f64; 3])> = Vec::with_capacity(n);
+    for (w, &(lo, hi)) in windows.iter().enumerate() {
+        let d_start = deltas[w];
+        let step_log = if w + 1 < m {
+            let step = compose_pose(deltas[w + 1], inverse_pose(d_start));
+            let tf = RigidTransform::from_pose(step);
+            Some(se3_log(&tf.r, tf.t))
+        } else {
+            None
+        };
+        let span = (hi - lo) as f64;
+        for i in lo..hi {
+            let delta = if let Some(xi) = step_log {
+                let alpha = (i - lo) as f64 / span;
+                let mut scaled = [0.0_f64; 6];
+                for k in 0..6 {
+                    scaled[k] = alpha * xi[k];
+                }
+                let (dr, dt) = se3_exp(&scaled);
+                compose_pose(pose_from_rt(&dr, dt), d_start)
+            } else {
+                d_start
+            };
+            let propagated = compose_pose(delta, local_kfs[i].pose);
+            let tf = RigidTransform::from_pose(propagated);
+            states.push((tf.r, tf.t));
+        }
+    }
+
+    // Stage 4: Optional short fine global BALM2 polish anchored to original sequential odometry.
+    let initial_states: Vec<(Mat3, [f64; 3])> = keyframes
+        .iter()
+        .map(|kf| {
+            let tf = RigidTransform::from_pose(kf.pose);
+            (tf.r, tf.t)
+        })
+        .collect();
+    let init_pose0 = initial_states[0];
+    let odom_edges: Vec<OdomEdge> = (0..(n - 1))
+        .map(|i| {
+            let rel = between_poses(keyframes[i].pose, keyframes[i + 1].pose);
+            let tf = RigidTransform::from_pose(rel);
+            OdomEdge {
+                from: i,
+                to: i + 1,
+                rel_r: tf.r,
+                rel_t: tf.t,
+            }
+        })
+        .collect();
+    let grav_refs: Vec<GravityRef> = initial_states
+        .iter()
+        .enumerate()
+        .map(|(i, (r, _))| GravityRef {
+            frame: i,
+            body_up: [r[2][0], r[2][1], r[2][2]],
+        })
+        .collect();
+
+    let final_voxels =
+        build_planar_voxels(&states, clouds_local, &cfg.ba, cfg.ba.eigen_ratio_thresh, true);
+    let mut polish_iters = 0usize;
+    let mut converged = global_rep.converged;
+    if cfg.fine_polish_iterations > 0 && !final_voxels.is_empty() {
+        let mut fine_cfg = cfg.ba.clone();
+        fine_cfg.max_iterations = cfg.fine_polish_iterations;
+        // Start slightly damped near the HBA basin so iter 0 succeeds without wasted trials.
+        fine_cfg.lambda_initial = fine_cfg.lambda_initial.max(1e-1);
+        let (p_conv, p_iters) = solve_lm_round(
+            &final_voxels,
+            &odom_edges,
+            &grav_refs,
+            &init_pose0,
+            &mut states,
+            &fine_cfg,
+            true,
+        );
+        polish_iters = p_iters;
+        converged = converged || p_conv;
+    }
+
+    let delta_sq = if cfg.ba.cauchy_delta_m > 0.0 {
+        cfg.ba.cauchy_delta_m * cfg.ba.cauchy_delta_m
+    } else {
+        0.0
+    };
+    let (initial_plane_cost, mean_plane_rmse_before_m) =
+        eval_plane_metrics(&final_voxels, &initial_states, delta_sq, true);
+    let (final_plane_cost, mean_plane_rmse_after_m) =
+        eval_plane_metrics(&final_voxels, &states, delta_sq, true);
+    let ground_voxel_count = final_voxels.iter().filter(|v| v.is_ground).count();
+    let total_iters = global_rep.iterations + polish_iters;
+    if total_iters > 0 && final_plane_cost.is_finite() && final_plane_cost < initial_plane_cost {
+        converged = true;
+    }
+
+    let mut out_keyframes = Vec::with_capacity(n);
+    for (kf, (r, t)) in keyframes.iter().zip(states.iter()) {
+        let pose = pose_from_rt(r, *t);
+        if !is_valid_pose(pose) {
+            return Err("hba produced non-finite pose".to_string());
+        }
+        out_keyframes.push(Keyframe {
+            patch_name: kf.patch_name.clone(),
+            pose,
+        });
+    }
+
+    Ok((
+        out_keyframes,
+        LidarBaReport {
+            converged,
+            iterations: global_rep.iterations + polish_iters,
+            initial_plane_cost,
+            final_plane_cost,
+            voxel_count: final_voxels.len(),
+            ground_voxel_count,
+            mean_plane_rmse_before_m,
+            mean_plane_rmse_after_m,
+        },
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::se3::{norm3, pose_with_rpy, rot_from_pose, LtMapOptPose};
+
+    struct TestDeriv {
+        grad: Vec<[f64; 6]>,
+        h_diag: Vec<Mat6>,
+        a_vec: Vec<[f64; 6]>,
+        b1_vec: Vec<[f64; 6]>,
+        b2_vec: Vec<[f64; 6]>,
+        c1: f64,
+        c2: f64,
+    }
+
+    fn eval_voxel_eigen(voxel: &PlanarVoxel, states: &[(Mat3, [f64; 3])]) -> Option<VoxelEigenMeta> {
+        let mut sc = VoxelScratch::new(voxel.clusters.len());
+        eval_voxel_eigen_into(voxel, states, &mut sc)
+    }
+
+    fn eval_voxel_derivatives(voxel: &PlanarVoxel, states: &[(Mat3, [f64; 3])]) -> Option<TestDeriv> {
+        let mut sc = VoxelScratch::new(voxel.clusters.len());
+        let meta = eval_voxel_deriv_into(voxel, states, &mut sc)?;
+        Some(TestDeriv {
+            grad: sc.grad,
+            h_diag: sc.h_diag,
+            a_vec: sc.a_vec,
+            b1_vec: sc.b1_vec,
+            b2_vec: sc.b2_vec,
+            c1: meta.c1,
+            c2: meta.c2,
+        })
+    }
 
     fn boxplus_state(state: (Mat3, [f64; 3]), xi: [f64; 6]) -> (Mat3, [f64; 3]) {
         let dr = so3_exp([xi[0], xi[1], xi[2]]);
@@ -1630,9 +2963,10 @@ mod tests {
             })
             .collect();
         let voxels = vec![voxel];
-        let mut sys = BlockSparseSystem::<6>::new(k_len);
-        assemble_normal_system(
+        let (mut sys, mut plans) = BlockCsr6::build(k_len, &odom_edges, &voxels, 0, false);
+        assemble_normal_system_csr(
             &mut sys,
+            &mut plans,
             &voxels,
             &odom_edges,
             &grav_refs,
@@ -1641,11 +2975,8 @@ mod tests {
             &cfg,
         );
         // Solve with large damping so dx ~= -g / lambda and check directional derivative vs FD.
-        let order: Vec<usize> = (0..k_len).collect();
         let big_lam = 1e10_f64;
-        let dx = sys
-            .solve_sparse_cholesky(big_lam, &order)
-            .expect("damped solve");
+        let dx = sys.solve_dense_chol(big_lam).expect("damped solve");
         let mut g_sys = vec![0.0_f64; dim];
         let mut g_tot_fd = vec![0.0_f64; dim];
         for f in 0..k_len {
@@ -1659,10 +2990,24 @@ mod tests {
                 let mut st_m = states.clone();
                 st_p[f] = boxplus_state(states[f], xi_p);
                 st_m[f] = boxplus_state(states[f], xi_m);
-                let cp =
-                    eval_total_cost(&voxels, &odom_edges, &grav_refs, &true_states[0], &st_p, &cfg);
-                let cm =
-                    eval_total_cost(&voxels, &odom_edges, &grav_refs, &true_states[0], &st_m, &cfg);
+                let cp = eval_total_cost(
+                    &voxels,
+                    &odom_edges,
+                    &grav_refs,
+                    &true_states[0],
+                    &st_p,
+                    &cfg,
+                    false,
+                );
+                let cm = eval_total_cost(
+                    &voxels,
+                    &odom_edges,
+                    &grav_refs,
+                    &true_states[0],
+                    &st_m,
+                    &cfg,
+                    false,
+                );
                 g_tot_fd[6 * f + d] = (cp - cm) / (2.0 * eps);
             }
         }
@@ -1994,5 +3339,155 @@ mod tests {
             "dynamic outlier corrupted static room geometry: max_pos_err={:.2} mm",
             max_pos_err * 1e3
         );
+    }
+
+    // Verifies Eisenstat Block-SSOR PCG matches flat dense Cholesky on a coupled multi-loop system.
+    #[test]
+    fn pcg_ssor_matches_chol() {
+        let n = 48usize;
+        let mut odom = Vec::with_capacity(n - 1);
+        for i in 0..(n - 1) {
+            odom.push(OdomEdge {
+                from: i,
+                to: i + 1,
+                rel_r: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                rel_t: [0.5, 0.0, 0.0],
+            });
+        }
+        // Build a synthetic coupled multi-frame voxel linking distant revisit frames.
+        let mut clusters = Vec::new();
+        for f in [0usize, 5, 12, 23, 35, 42, 47] {
+            clusters.push(VoxelCluster {
+                frame: f,
+                count: 10,
+                mean_local: [0.1, 0.2, 0.0],
+                scatter_local: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.01]],
+            });
+        }
+        let voxels = vec![PlanarVoxel {
+            clusters,
+            total_count: 70.0,
+            is_ground: true,
+            weight: 1.0,
+        }];
+        let (mut csr, _) = BlockCsr6::build(n, &odom, &voxels, 0, false);
+        // Populate an SPD diagonally-dominant symmetric 6x6 block matrix with loop couplings.
+        for i in 0..n {
+            let mut d = [[0.0_f64; 6]; 6];
+            for k in 0..6 {
+                d[k][k] = 12.0 + (i % 5) as f64;
+                if k + 1 < 6 {
+                    d[k][k + 1] = 0.5;
+                    d[k + 1][k] = 0.5;
+                }
+            }
+            csr.add_block(i, i, &d);
+            csr.add_grad(
+                i,
+                &[
+                    (i as f64 * 0.3).sin(),
+                    (i as f64 * 0.7).cos(),
+                    0.5,
+                    -1.0 + 0.05 * i as f64,
+                    0.25,
+                    -0.4,
+                ],
+            );
+            if i + 1 < n {
+                let mut e = [[0.0_f64; 6]; 6];
+                for k in 0..6 {
+                    e[k][k] = -2.0;
+                }
+                csr.add_block(i, i + 1, &e);
+            }
+        }
+        for &(a, b) in &[(0usize, 47), (5, 35), (12, 42)] {
+            let mut c = [[0.0_f64; 6]; 6];
+            for k in 0..6 {
+                c[k][k] = -1.2;
+            }
+            csr.add_block(a, b, &c);
+        }
+        csr.sync_lower_vals();
+
+        let dx_chol = csr.solve_dense_chol(1e-2).expect("dense chol");
+        let mut scratch = PcgScratch::new(n);
+        let (dx_pcg, iters) = csr.solve_pcg_ssor(1e-2, 1e-6, &mut scratch).expect("pcg ssor");
+        assert!(iters > 0 && iters < 60, "unexpected SSOR CG iters={iters}");
+
+        let mut diff_sq = 0.0;
+        let mut ref_sq = 0.0;
+        for (a, b) in dx_chol.iter().zip(dx_pcg.iter()) {
+            for k in 0..6 {
+                let d = a[k] - b[k];
+                diff_sq += d * d;
+                ref_sq += a[k] * a[k];
+            }
+        }
+        let rel = (diff_sq / ref_sq).sqrt();
+        assert!(rel < 1e-4, "Eisenstat SSOR PCG mismatch vs Cholesky: rel={rel:.3e}");
+    }
+
+    // Verifies 2-level HBA converges across multiple windows and reduces drifted corridor cost.
+    #[test]
+    fn hba_reduces_drift() {
+        let (x_min, x_max, y_min, y_max, z_floor, z_ceil) = (-1.5, 10.5, -2.0, 2.0, 0.0, 2.6);
+        let n = 28usize;
+        let mut true_poses = Vec::with_capacity(n);
+        let mut drifted_kfs = Vec::with_capacity(n);
+        let mut clouds_local = Vec::with_capacity(n);
+        for i in 0..n {
+            let frac = (i as f64) / ((n - 1) as f64);
+            let x = if i < n / 2 {
+                (i as f64) * 0.65
+            } else {
+                ((n - 1 - i) as f64) * 0.65
+            };
+            let yaw = if i < n / 2 { 0.0 } else { std::f64::consts::PI };
+            let tp = pose_with_rpy(
+                LtMapOptPose {
+                    x,
+                    y: 0.0,
+                    z: 0.5,
+                    ..Default::default()
+                },
+                0.0,
+                0.0,
+                yaw,
+            );
+            true_poses.push(tp);
+            clouds_local.push(sample_hall_cloud(
+                tp, i, x_min, x_max, y_min, y_max, z_floor, z_ceil, &[],
+            ));
+            let drifted = pose_with_rpy(
+                LtMapOptPose {
+                    x: tp.x + 0.06 * frac,
+                    y: tp.y - 0.04 * frac,
+                    z: tp.z + 0.08 * frac,
+                    ..Default::default()
+                },
+                0.0,
+                0.0,
+                yaw + 0.02 * frac,
+            );
+            drifted_kfs.push(Keyframe {
+                patch_name: format!("{i}.pcd"),
+                pose: drifted,
+            });
+        }
+        let mut cfg = HbaConfig::default();
+        cfg.window_size = 7;
+        cfg.fine_polish_iterations = 4;
+        let (opt_kfs, rep) = run_hba(&drifted_kfs, &clouds_local, &cfg).expect("run HBA");
+        assert!(rep.converged, "expected HBA convergence");
+        assert!(rep.voxel_count >= 10);
+        assert!(
+            rep.final_plane_cost < rep.initial_plane_cost * 0.35,
+            "expected HBA cost drop: {:.2} -> {:.2}",
+            rep.initial_plane_cost,
+            rep.final_plane_cost
+        );
+        let end_z_err = (opt_kfs[n - 1].pose.z - true_poses[n - 1].z).abs();
+        assert!(end_z_err < 0.02, "expected HBA to close Z drift, got {end_z_err:.4} m");
     }
 }
