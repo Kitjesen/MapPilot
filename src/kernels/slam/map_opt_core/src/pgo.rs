@@ -552,8 +552,8 @@ impl<const B: usize> BlockSparseSystem<B> {
                     adj[u].remove(pos);
                 }
             }
-            // Limit clique fill simulation on very high degree hubs to stay O(N).
-            if nbrs.len() <= 24 {
+            // Track clique fill across typical multi-loop/revisit hub degrees while staying O(N).
+            if nbrs.len() <= 64 {
                 for a in 0..nbrs.len() {
                     let u = nbrs[a];
                     for &w in &nbrs[(a + 1)..] {
@@ -617,10 +617,15 @@ impl<const B: usize> BlockSparseSystem<B> {
 
         // Numeric block Cholesky: for each row i, factor A_ii = L_ii L_ii^T,
         // compute U_ij = L_ii^{-1} A_ij, and update Schur complement A_{ja, jb} -= U_{i,ja}^T U_{i,jb}.
+        // Uses an O(1) column-to-slot scatter map instead of binary_search + Vec::insert shifts.
         let mut diag_l: Vec<[[f64; B]; B]> = Vec::with_capacity(n);
         let mut upper_u: Vec<Vec<(usize, [[f64; B]; B])>> = Vec::with_capacity(n);
+        let mut col_slot = vec![usize::MAX; n];
         for i in 0..n {
-            let row = std::mem::take(&mut work[i]);
+            let mut row = std::mem::take(&mut work[i]);
+            if row.len() > 2 {
+                row[1..].sort_unstable_by_key(|&(c, _)| c);
+            }
             let l_ii = dense_chol(&row[0].1)?;
             let mut u_row: Vec<(usize, [[f64; B]; B])> = Vec::with_capacity(row.len() - 1);
             for &(j, ref a_ij) in &row[1..] {
@@ -628,17 +633,24 @@ impl<const B: usize> BlockSparseSystem<B> {
             }
             for a in 0..u_row.len() {
                 let (ja, ref u_ia) = u_row[a];
+                let target_row = &mut work[ja];
+                for (pos, &(col, _)) in target_row.iter().enumerate() {
+                    col_slot[col] = pos;
+                }
                 for b in a..u_row.len() {
                     let (jb, ref u_ib) = u_row[b];
-                    let target_row = &mut work[ja];
-                    match target_row.binary_search_by_key(&jb, |&(c, _)| c) {
-                        Ok(pos) => mat_b_sub_at_b(&mut target_row[pos].1, u_ia, u_ib),
-                        Err(pos) => {
-                            let mut blk = [[0.0; B]; B];
-                            mat_b_sub_at_b(&mut blk, u_ia, u_ib);
-                            target_row.insert(pos, (jb, blk));
-                        }
+                    let pos = col_slot[jb];
+                    if pos != usize::MAX {
+                        mat_b_sub_at_b(&mut target_row[pos].1, u_ia, u_ib);
+                    } else {
+                        let mut blk = [[0.0; B]; B];
+                        mat_b_sub_at_b(&mut blk, u_ia, u_ib);
+                        col_slot[jb] = target_row.len();
+                        target_row.push((jb, blk));
                     }
+                }
+                for &(col, _) in target_row.iter() {
+                    col_slot[col] = usize::MAX;
                 }
             }
             diag_l.push(l_ii);
