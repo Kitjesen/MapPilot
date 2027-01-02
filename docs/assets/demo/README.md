@@ -1,11 +1,28 @@
 # Mapping and navigation demonstrations
 
-**Status:** Published screenshots with historical evidence descriptions
+**Status:** Published Web console captures and historical 2026-10-16 archive
 **Audience:** Documentation readers and integration reviewers
-**Runs on:** Recorded field-map viewing and local UI fixtures
+**Runs on:** Latest Web operator console (`web/`) over real GrandTour `.pcd`, plus archived 2026-10-16 fixtures
 
-Selected historical screenshots and results for the project README, assembled
-on 2026-10-16. Full run data remains in the local paths listed below.
+## Current Web operator console
+
+Captured from the compiled React + Three.js operator console (`web/`) rendering
+the 5,553,768-point GrandTour SLAM/PGO `.pcd` (`grandtour_campus`, 424,496-point
+WebGL preview) served through a local read-only Gateway preview fixture with
+simulated telemetry (not a live physical robot run).
+
+- [`console-scene.png`](console-scene.png) — 3D navigation console (`SceneView`)
+  showing live tracking status, speed telemetry, robot pose, volumetric global
+  and local 3D trajectory ribbons, online mode switch, and `E-Stop`.
+- [`console-map.png`](console-map.png) — Map library & 3D editor (`MapView`)
+  showing the elevation-colored 424k-point cloud, 3D card thumbnail, cleanup
+  and map readiness status, and crop/clean/no-go/patch/inspection tools.
+
+## Historical 2026-10-16 archive
+
+Selected historical screenshots and results retained for provenance (no longer
+featured in the root `README.md`). Full run data remains in the local paths
+listed below.
 
 ## 903 field point cloud
 

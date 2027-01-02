@@ -12,9 +12,11 @@ Legends sit 6 pt above the plotted bounds. Scaling a whole figure also scales
 its text.
 
 The README processing diagram is `pipeline.svg`; its PNG preview and
-Matplotlib source are `pipeline.png` and `pipeline.py`. It describes this
-offline PCD benchmark, including modeled free layers, native A* edge checks
-and the separate path diagnostics.
+Matplotlib source are `pipeline.png` and `pipeline.py`. It illustrates the
+current production 4-stage pipeline (`SaveMap + DUFOMap` → `3D Surface Graph
+(.nav/)` → `TopoNav3D Global` → `ScanGrid + ESDF + MPPI`, with `glass.json`
+barriers), separate from the frozen 2026-10-16 offline OctoMap baseline figures
+cataloged below.
 
 The [MLS design note from 2026-11-15](global-planner-mls-roadmap-20261115.pdf)
 is retained as a separate design artifact, not a current acceptance report.

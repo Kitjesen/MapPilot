@@ -21,6 +21,7 @@
   <a href="#repository-map">Repo Map</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#key-capabilities">Capabilities</a> ·
+  <a href="#operator-console">Console</a> ·
   <a href="#global-planning-results">Planning</a> ·
   <a href="#verification--support-matrix">Verification</a> ·
   <a href="docs/README.md">Docs</a>
@@ -140,18 +141,32 @@ Python (`src/lingtu/`, `src/gateway/`, `src/decision/`, `src/runtime/`) owns `Pr
 - **TriLock Person Following & Glass Barriers** ([TriLock](src/kernels/perception/follow_core/README.md)): Pure-Rust 3D depth projection, ByteTrack+CMC, Tri-Zone DINOv2/VLM identity gating with batched TensorRT, plus `glass.json` semantic barriers and near-field depth supplementation.
 - **Pure-Rust Gateway, Video & Recording**: Native `lingtu_gateway`, `lingtu_whep` (`str0m` + Zenoh, zero GStreamer), and lossless depth/MCAP recording (`lingtu_recorder`).
 
+## Operator console
+
+Live captures of the React + Three.js operator console ([`web/`](web/README.md))
+rendering a 5.55M-point GrandTour SLAM/PGO `.pcd` (`grandtour_campus`, 424k-point
+WebGL LOD) over a local read-only Gateway fixture with simulated navigation
+telemetry (UI/WebGL preview, not a live physical robot run).
+
+| 3D navigation console | Map library & 3D editor |
+| --- | --- |
+| ![LingTu 3D navigation console showing live pose, GrandTour point cloud, and volumetric 3D route ribbon](docs/assets/demo/console-scene.png)<br>**3D scene view** · live pose, volumetric global/local route ribbons, online mode switch & E-Stop | ![LingTu map library and 3D point cloud editor showing 424k-point elevation preview and map tools](docs/assets/demo/console-map.png)<br>**Map library** · 424k-point elevation preview, cleanup/readiness status, crop/clean/no-go/patch & inspection tools |
+
 ## Global planning results
 
-![Historical 2026-10-16 offline global planning pipeline: source PCD to 0.2 m OctoMap, native search and path diagnostics](docs/assets/planning/pipeline.svg)
+![Current 3D navigation and planning pipeline: SaveMap + DUFOMap to 3D surface graph (.nav/), TopoNav3D global routing, and ScanGrid/ESDF/MPPI local execution](docs/assets/planning/pipeline.svg)
 
-Current production planning compiles point clouds into a multi-level 3D surface
-graph (`toponav`, prebuilt under `.nav/` at `SaveMap` time). The six figures
-below are the frozen **2026-10-16 0.2 m OctoMap `modeled_surface_free` offline
-geometry baseline** on pinned upstream PCDs (body-sweep checks pass on all
-returned segments; independent voxel-edge slope diagnostics still report
-`valid=false` — full methodology, coordinates, and caveats in
-[`docs/assets/planning/README.md`](docs/assets/planning/README.md)). Green:
-planned route; blue: start; magenta: goal. Click any figure for the vector PDF.
+The diagram above shows the current production 3D pipeline: `SaveMap` +
+`DUFOMap` cleanup precompiles a multi-level 3D surface graph (`.nav/`) for
+`TopoNav3D` global routing, executed locally by `ScanGrid`, lazy
+`LocalEsdf3d`, `MotionLayer`, and `Mppi3dController` with `glass.json`
+barriers. The six figures below remain the frozen **2026-10-16 0.2 m OctoMap
+`modeled_surface_free` offline geometry baseline** on pinned upstream PCDs
+(body-sweep checks pass on all returned segments; independent voxel-edge slope
+diagnostics still report `valid=false` — full methodology, coordinates, and
+caveats in [`docs/assets/planning/README.md`](docs/assets/planning/README.md)).
+Green: planned route; blue: start; magenta: goal. Click any figure for the
+vector PDF.
 
 | 3D point cloud and route | X–Z elevation |
 | --- | --- |
