@@ -21,15 +21,16 @@ use crate::loop_icp::{
     FlatKdTree, LtMapOptLoopOptions,
 };
 use crate::pgo::{
-    solve_gravity_pgo, LtMapOptEdge, LtMapOptPgoConfig, RobustKernel, LT_MAP_OPT_KERNEL_CAUCHY,
-    LT_MAP_OPT_KERNEL_HUBER, LT_MAP_OPT_KERNEL_L2, LT_MAP_OPT_PGO_OK,
-    LT_MAP_OPT_SOLVER_SPARSE_CHOLESKY,
+    solve_gravity_pgo_with_priors, LtMapOptEdge, LtMapOptGnssPrior, LtMapOptPgoConfig,
+    RobustKernel, LT_MAP_OPT_KERNEL_CAUCHY, LT_MAP_OPT_KERNEL_HUBER, LT_MAP_OPT_KERNEL_L2,
+    LT_MAP_OPT_PGO_OK, LT_MAP_OPT_SOLVER_SPARSE_CHOLESKY,
 };
+use crate::place_rec::{PcmCandidate, PcmVerifier, ScanContext};
 use crate::se3::{
     add3, between_poses, compose_pose, cross3, dot3, fast_map_with_capacity, inverse_pose,
     is_valid_pose, mat3_identity, mat3_mul, mat3_transpose, mat3_vec, norm3, normalize_pose,
-    pose_from_rt, pose_translation_distance, rot_from_pose, rot_z, se3_log, so3_log, sub3,
-    FastHashMap, LtMapOptPoint, LtMapOptPose, Mat3, RigidTransform,
+    pose_from_rt, pose_rpy, pose_translation_distance, rot_from_pose, rot_z, se3_log, so3_log,
+    sub3, FastHashMap, LtMapOptPoint, LtMapOptPose, Mat3, RigidTransform,
 };
 use crate::vgicp::{register_vgicp, VgicpConfig};
 
@@ -466,6 +467,14 @@ const SAME_SESSION_YAW_SEED_MARGIN_RAD: f64 = 0.15;
 const SAME_SESSION_XY_BASE_M: f64 = 1.0;
 const SAME_SESSION_XY_DRIFT_RATIO: f64 = 0.025;
 const MAX_SAME_SESSION_XY_M: f64 = 4.0;
+const MAX_GLOBAL_SAME_SESSION_XY_M: f64 = 12.0;
+const GLOBAL_SC_MIN_RING_SIM: f64 = 0.72;
+const GLOBAL_SC_MIN_SIM: f64 = 0.65;
+const GLOBAL_SC_MIN_YAW_MARGIN: f64 = 0.03;
+const GLOBAL_SC_MAX_Z_M: f64 = 3.0;
+const ONLINE_GNSS_OPT_MIN_PRIORS: usize = 3;
+const ONLINE_GNSS_OPT_TRAVEL_M: f64 = 10.0;
+const ONLINE_GNSS_CAUCHY_DELTA: f64 = 2.5;
 const MIN_PLANAR_INLIERS: usize = 30;
 const MIN_P2PLANE_EIGENVALUE: f64 = 0.01;
 const MAX_P2PLANE_CONDITION: f64 = 100.0;
@@ -483,6 +492,8 @@ struct StoredFrame {
     session_id: u32,
     travel_m: f64,
     filtered: Vec<LtMapOptPoint>,
+    /// 45 m 2D max-height ScanContext in gravity-leveled body frame (PGO-invariant).
+    scan_context: ScanContext,
     // Cached cylindrical descriptor over `[lo, hi]` around this anchor; invalidated on PGO.
     cached_desc: Option<(usize, usize, Descriptor)>,
 }
@@ -498,12 +509,6 @@ struct GraphEdge {
 
 struct StoredRecord {
     target_frames: Vec<usize>,
-}
-
-struct PendingObservation {
-    current: usize,
-    previous: usize,
-    measurement: LtMapOptPose,
 }
 
 struct RejectedCluster {
@@ -535,8 +540,11 @@ pub struct OnlineBackend {
     frames: Vec<StoredFrame>,
     poses: Vec<LtMapOptPose>,
     edges: Vec<GraphEdge>,
+    gnss_priors: Vec<LtMapOptGnssPrior>,
+    gnss_priors_since_opt: usize,
+    last_gnss_opt_travel_m: f64,
     records: Vec<StoredRecord>,
-    pending: Vec<PendingObservation>,
+    pcm: PcmVerifier,
     rejected_clusters: Vec<RejectedCluster>,
     loops: usize,
     current_session_id: u32,
@@ -553,8 +561,11 @@ impl OnlineBackend {
             frames: Vec::new(),
             poses: Vec::new(),
             edges: Vec::new(),
+            gnss_priors: Vec::new(),
+            gnss_priors_since_opt: 0,
+            last_gnss_opt_travel_m: 0.0,
             records: Vec::new(),
-            pending: Vec::new(),
+            pcm: PcmVerifier::new(),
             rejected_clusters: Vec::new(),
             loops: 0,
             current_session_id: 0,
@@ -568,8 +579,11 @@ impl OnlineBackend {
         self.frames.clear();
         self.poses.clear();
         self.edges.clear();
+        self.gnss_priors.clear();
+        self.gnss_priors_since_opt = 0;
+        self.last_gnss_opt_travel_m = 0.0;
         self.records.clear();
-        self.pending.clear();
+        self.pcm.clear();
         self.rejected_clusters.clear();
         self.loops = 0;
         self.current_session_id = 0;
@@ -591,6 +605,71 @@ impl OnlineBackend {
 
     pub fn loops(&self) -> usize {
         self.loops
+    }
+
+    pub fn gnss_prior_count(&self) -> usize {
+        self.gnss_priors.len()
+    }
+
+    /// Attaches a verified Cauchy-robust unary RTK/GNSS prior (in `map` frame) to keyframe
+    /// `node_index`. Periodically triggers online PGO so long outdoor open-loop runs stay
+    /// drift-bounded without fighting `online_loop` over `map_odom_tf` ownership.
+    /// Returns `true` if a pose-graph optimization was executed.
+    pub fn attach_gnss_prior(
+        &mut self,
+        node_index: usize,
+        map_pos: [f64; 3],
+        pos_std_xy_m: f64,
+        pos_std_z_m: f64,
+        map_yaw: Option<(f64, f64)>,
+    ) -> bool {
+        if node_index >= self.poses.len()
+            || !map_pos.iter().all(|v| v.is_finite())
+            || !pos_std_xy_m.is_finite()
+            || !pos_std_z_m.is_finite()
+            || pos_std_xy_m <= 0.0
+            || pos_std_z_m <= 0.0
+        {
+            return false;
+        }
+        let sxy = pos_std_xy_m.clamp(0.02, 5.0);
+        let sz = pos_std_z_m.clamp(0.04, 10.0);
+        let (yaw_rad, yaw_info) = match map_yaw {
+            Some((y, y_std)) if y.is_finite() && y_std.is_finite() && y_std > 0.0 => {
+                let ys = y_std.clamp(0.01, 1.0);
+                (y, 1.0 / (ys * ys))
+            }
+            _ => (0.0, 0.0),
+        };
+        let prior = LtMapOptGnssPrior {
+            node_index,
+            position_xyz: map_pos,
+            position_info: [1.0 / (sxy * sxy), 1.0 / (sxy * sxy), 1.0 / (sz * sz)],
+            yaw_rad,
+            yaw_info,
+            robust_kernel: LT_MAP_OPT_KERNEL_CAUCHY,
+            _pad: 0,
+            robust_delta: ONLINE_GNSS_CAUCHY_DELTA,
+        };
+        self.gnss_priors.push(prior);
+        self.gnss_priors_since_opt += 1;
+
+        let due = self.gnss_priors.len() >= ONLINE_GNSS_OPT_MIN_PRIORS
+            && (self.gnss_priors_since_opt >= ONLINE_GNSS_OPT_MIN_PRIORS
+                || self.cumulative_travel_m - self.last_gnss_opt_travel_m
+                    >= ONLINE_GNSS_OPT_TRAVEL_M);
+        if !due {
+            return false;
+        }
+        let saved_poses = self.poses.clone();
+        if self.optimize_graph().is_ok() {
+            self.gnss_priors_since_opt = 0;
+            self.last_gnss_opt_travel_m = self.cumulative_travel_m;
+            true
+        } else {
+            self.poses = saved_poses;
+            false
+        }
     }
 
     pub fn frame_filtered(&self, index: usize) -> Option<&[LtMapOptPoint]> {
@@ -698,7 +777,8 @@ impl OnlineBackend {
         // basin before redescending Cauchy polishes inliers and zeros conflicting outliers.
         let has_cauchy = pgo_edges
             .iter()
-            .any(|e| e.robust_kernel == LT_MAP_OPT_KERNEL_CAUCHY);
+            .any(|e| e.robust_kernel == LT_MAP_OPT_KERNEL_CAUCHY)
+            || !self.gnss_priors.is_empty();
         let warm_poses = if has_cauchy {
             let huber_edges: Vec<LtMapOptEdge> = pgo_edges
                 .iter()
@@ -714,7 +794,23 @@ impl OnlineBackend {
                     }
                 })
                 .collect();
-            let (warm, wrep) = solve_gravity_pgo(&self.poses, &gravity_ref, &huber_edges, &cfg);
+            let huber_gnss: Vec<LtMapOptGnssPrior> = self
+                .gnss_priors
+                .iter()
+                .map(|g| LtMapOptGnssPrior {
+                    robust_kernel: LT_MAP_OPT_KERNEL_HUBER,
+                    robust_delta: g.robust_delta.max(3.0),
+                    ..*g
+                })
+                .collect();
+            let (warm, wrep) = solve_gravity_pgo_with_priors(
+                &self.poses,
+                &gravity_ref,
+                &huber_edges,
+                &huber_gnss,
+                true,
+                &cfg,
+            );
             if wrep.status == LT_MAP_OPT_PGO_OK && warm.len() == n {
                 warm
             } else {
@@ -723,7 +819,14 @@ impl OnlineBackend {
         } else {
             self.poses.clone()
         };
-        let (solved, report) = solve_gravity_pgo(&warm_poses, &gravity_ref, &pgo_edges, &cfg);
+        let (solved, report) = solve_gravity_pgo_with_priors(
+            &warm_poses,
+            &gravity_ref,
+            &pgo_edges,
+            &self.gnss_priors,
+            true,
+            &cfg,
+        );
         if report.status != LT_MAP_OPT_PGO_OK || solved.len() != n {
             return Err("online gravity PGO failed");
         }
@@ -866,6 +969,7 @@ impl OnlineBackend {
         };
 
         let filtered = voxel_centroid_uncapped(cloud, self.config.voxel_m);
+        let scan_context = ScanContext::from_body_gravity(&filtered, init_pose);
         self.frames.push(StoredFrame {
             stamp_s,
             odom: odom_norm,
@@ -873,6 +977,7 @@ impl OnlineBackend {
             session_id: self.current_session_id,
             travel_m: self.cumulative_travel_m,
             filtered,
+            scan_context,
             cached_desc: None,
         });
 
@@ -1071,6 +1176,45 @@ impl OnlineBackend {
             }
         }
         anchors.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        // Global 45 m ScanContext recall beyond `radius_m`: catches long-arc outdoor/campus
+        // drift (up to 40 m) in O(N) ring-key dot products (<0.1 ms for 5k frames).
+        let cur_sc = &self.frames[current].scan_context;
+        if current >= 15 && cur_sc.occupied_cells() >= 24 {
+            let mut ring_hits: Vec<(f64, f64, usize)> = Vec::new();
+            for i in 0..current {
+                if current_stamp - self.frames[i].stamp_s <= self.config.min_time_s {
+                    continue;
+                }
+                let p = self.poses[i];
+                if (p.z - current_t[2]).abs() > GLOBAL_SC_MAX_Z_M {
+                    continue;
+                }
+                let dist = norm3([p.x - current_t[0], p.y - current_t[1], p.z - current_t[2]]);
+                if dist < self.config.radius_m || self.is_cluster_in_cooldown(i) {
+                    continue;
+                }
+                let arc_m = (self.frames[current].travel_m - self.frames[i].travel_m).max(0.0);
+                let global_r = (4.0 + 0.05 * arc_m).clamp(self.config.radius_m, 40.0);
+                if dist > global_r {
+                    continue;
+                }
+                let rsim = self.frames[i].scan_context.ring_similarity(cur_sc);
+                if rsim >= GLOBAL_SC_MIN_RING_SIM {
+                    ring_hits.push((rsim, dist, i));
+                }
+            }
+            if !ring_hits.is_empty() {
+                ring_hits.sort_by(|a, b| b.0.total_cmp(&a.0));
+                for &(_, dist, idx) in ring_hits.iter().take(6) {
+                    let m = self.frames[idx].scan_context.match_query(cur_sc);
+                    if m.similarity >= GLOBAL_SC_MIN_SIM && m.yaw_margin >= GLOBAL_SC_MIN_YAW_MARGIN
+                    {
+                        anchors.push((dist, idx));
+                    }
+                }
+            }
+        }
         if anchors.is_empty() {
             return Ok((result, Vec::new()));
         }
@@ -1137,8 +1281,9 @@ impl OnlineBackend {
             .collect();
         let cur_desc = make_descriptor(&cur_centered, &desc_opts);
 
-        // Pre-screen anchors using cached cylindrical descriptors before building any coarse
-        // KD-tree or full submap, rejecting distant non-matching geometry in <0.2 ms.
+        let cur_yaw = pose_rpy(current_pose)[2];
+        // Pre-screen anchors using cached cylindrical descriptors + 45 m 2D ScanContext before
+        // building any coarse KD-tree or full submap, rejecting dissimilar geometry in <0.2 ms.
         let mut screened: Vec<ScreenedAnchor> = Vec::with_capacity(anchors.len());
         let mut near_fallback: Option<ScreenedAnchor> = None;
         for &(dist, previous) in &anchors {
@@ -1147,7 +1292,7 @@ impl OnlineBackend {
             let (yaw_hyps, _) = descriptor_yaw_hypotheses(prev_desc, &cur_desc, 3);
             let same_session = self.frames[current].session_id == self.frames[previous].session_id;
             let max_seed_yaw = MAX_SAME_SESSION_YAW_RAD + SAME_SESSION_YAW_SEED_MARGIN_RAD;
-            let mut yaw_seeds: Vec<f64> = Vec::with_capacity(4);
+            let mut yaw_seeds: Vec<f64> = Vec::with_capacity(5);
             let mut desc_sim = 0.0_f64;
             for h in &yaw_hyps {
                 let wrapped = h.yaw_rad.sin().atan2(h.yaw_rad.cos());
@@ -1159,6 +1304,23 @@ impl OnlineBackend {
                 }
                 if h.score > 0.0 && yaw_seeds.iter().all(|&y| (y - wrapped).abs() >= 0.05) {
                     yaw_seeds.push(wrapped);
+                }
+            }
+            // Fuse 45 m 2D max-height ScanContext yaw hypothesis (density-invariant & 360 deg).
+            let sc_match = self.frames[previous]
+                .scan_context
+                .match_query(&self.frames[current].scan_context);
+            if sc_match.similarity >= 0.55 {
+                let prev_yaw = pose_rpy(self.poses[previous])[2];
+                let raw_delta = prev_yaw - cur_yaw + sc_match.yaw_rad;
+                let world_dyaw = raw_delta.sin().atan2(raw_delta.cos());
+                if !same_session || world_dyaw.abs() <= max_seed_yaw {
+                    if sc_match.similarity > desc_sim {
+                        desc_sim = sc_match.similarity;
+                    }
+                    if yaw_seeds.iter().all(|&y| (y - world_dyaw).abs() >= 0.05) {
+                        yaw_seeds.push(world_dyaw);
+                    }
                 }
             }
             if desc_sim == 0.0 && !same_session {
@@ -1405,10 +1567,7 @@ impl OnlineBackend {
         let (primary, primary_tfs) = self.verify_hypothesis(current, &source, &hypotheses[0]);
         if primary.reason_code != LT_MAP_OPT_ONLINE_REASON_VALID_GEOMETRY {
             let anchor = hypotheses[0].previous;
-            let has_pending_near = self
-                .pending
-                .iter()
-                .any(|p| p.previous.abs_diff(anchor) <= REJECT_CLUSTER_HALF_WINDOW);
+            let has_pending_near = self.pcm.has_near_anchor(anchor, REJECT_CLUSTER_HALF_WINDOW);
             if !has_pending_near
                 && matches!(
                     primary.reason_code,
@@ -1470,86 +1629,45 @@ impl OnlineBackend {
             }
         }
 
-        // Raw-odometry SE(3) cycle consistency check (requiring source baseline >= confirm_distance_m
-        // so orthogonal intersection crossings targeting the same anchor still confirm).
-        best.reason_code = LT_MAP_OPT_ONLINE_REASON_CONFIRMATION_PENDING;
-        let mut confirmed = false;
+        // Persistent Pairwise Consistency Maximization (PCM) maximum-clique verification:
+        // standard local loops require a 2-clique; large-drift (>4 m) long-arc loops require
+        // a 3-clique of spatially independent mutually consistent viewpoints.
         let prev_idx = best.previous as usize;
         let cur_session = self.frames[current].session_id;
         let prev_session = self.frames[prev_idx].session_id;
-        for earlier in &self.pending {
-            if earlier.current == prev_idx
-                || earlier.current == current
-                || self.frames[earlier.current].session_id != cur_session
-                || self.frames[earlier.previous].session_id != prev_session
-            {
-                continue;
-            }
-            let source_delta = between_poses(self.frames[earlier.current].odom, self.frames[current].odom);
-            if norm3([source_delta.x, source_delta.y, source_delta.z]) < self.config.confirm_distance_m
-            {
-                continue;
-            }
-            let target_delta = between_poses(self.frames[earlier.previous].odom, self.frames[prev_idx].odom);
-            let predicted = compose_pose(
-                compose_pose(inverse_pose(source_delta), earlier.measurement),
-                target_delta,
-            );
-            let cycle = between_poses(predicted, best.measurement);
-            let trans = norm3([cycle.x, cycle.y, cycle.z]);
-            let rot = norm3(so3_log(&RigidTransform::from_pose(cycle).r));
-            best.reason_code = LT_MAP_OPT_ONLINE_REASON_CONFIRMATION_INCONSISTENT;
-            best.consistency_translation_m = trans;
-            best.consistency_rotation_rad = rot;
-            if trans <= self.config.consistency_m && rot <= self.config.consistency_rad {
-                best.support_current = earlier.current as i32;
-                best.support_previous = earlier.previous as i32;
-                confirmed = true;
-                break;
-            }
-        }
-
-        // Retain spatially independent pending representatives (max 32).
-        let cur_odom_t = [
-            self.frames[current].odom.x,
-            self.frames[current].odom.y,
-            self.frames[current].odom.z,
-        ];
-        let prev_odom_t = [
-            self.frames[prev_idx].odom.x,
-            self.frames[prev_idx].odom.y,
-            self.frames[prev_idx].odom.z,
-        ];
-        let mut represented = false;
-        for earlier in &self.pending {
-            if self.frames[earlier.current].session_id != cur_session
-                || self.frames[earlier.previous].session_id != prev_session
-            {
-                continue;
-            }
-            let ec = &self.frames[earlier.current].odom;
-            let ep = &self.frames[earlier.previous].odom;
-            if norm3([ec.x - cur_odom_t[0], ec.y - cur_odom_t[1], ec.z - cur_odom_t[2]])
-                < self.config.confirm_distance_m
-                && norm3([ep.x - prev_odom_t[0], ep.y - prev_odom_t[1], ep.z - prev_odom_t[2]])
-                    < self.config.confirm_distance_m
-            {
-                represented = true;
-                break;
-            }
-        }
-        if !represented {
-            if self.pending.len() == 32 {
-                self.pending.remove(0);
-            }
-            self.pending.push(PendingObservation {
+        let pcm_res = self.pcm.evaluate_and_record(
+            PcmCandidate {
                 current,
                 previous: prev_idx,
+                cur_session,
+                prev_session,
+                cur_odom: self.frames[current].odom,
+                prev_odom: self.frames[prev_idx].odom,
                 measurement: best.measurement,
-            });
+            },
+            self.config.confirm_distance_m,
+            self.config.consistency_m,
+            self.config.consistency_rad,
+        );
+        let required_clique = if cur_session == prev_session
+            && best.correction_translation_m > MAX_SAME_SESSION_XY_M
+        {
+            3usize
+        } else {
+            2usize
+        };
+        if pcm_res.compared {
+            best.consistency_translation_m = pcm_res.consistency_translation_m;
+            best.consistency_rotation_rad = pcm_res.consistency_rotation_rad;
         }
-
-        if !confirmed {
+        best.support_current = pcm_res.support_current;
+        best.support_previous = pcm_res.support_previous;
+        if pcm_res.clique_size < required_clique {
+            best.reason_code = if pcm_res.compared && pcm_res.support_current < 0 {
+                LT_MAP_OPT_ONLINE_REASON_CONFIRMATION_INCONSISTENT
+            } else {
+                LT_MAP_OPT_ONLINE_REASON_CONFIRMATION_PENDING
+            };
             return Ok((best, best_tfs));
         }
 
@@ -1592,7 +1710,6 @@ impl OnlineBackend {
         self.loops += 1;
         self.last_loop_stamp_s = Some(current_stamp);
         self.last_loop_travel_m = Some(self.cumulative_travel_m);
-        self.pending.clear();
         best.accepted = 1;
         best.reason_code = LT_MAP_OPT_ONLINE_REASON_ACCEPTED;
         Ok((best, best_tfs))
@@ -1719,9 +1836,15 @@ impl OnlineBackend {
         if self.frames[current].session_id == self.frames[hypothesis.previous].session_id {
             let arc_m =
                 (self.frames[current].travel_m - self.frames[hypothesis.previous].travel_m).max(0.0);
-            let arc_max_xy = (SAME_SESSION_XY_BASE_M + SAME_SESSION_XY_DRIFT_RATIO * arc_m)
-                .min(MAX_SAME_SESSION_XY_M)
-                .min(max_xy_m);
+            // Short arcs (<120 m) stay strictly bounded at <=4 m; long outdoor loops (>=120 m)
+            // may scale up to 12 m and are gated by a 3-viewpoint PCM clique before acceptance.
+            let cap_xy = if arc_m >= 120.0 {
+                MAX_GLOBAL_SAME_SESSION_XY_M
+            } else {
+                MAX_SAME_SESSION_XY_M.min(max_xy_m)
+            };
+            let arc_max_xy =
+                (SAME_SESSION_XY_BASE_M + SAME_SESSION_XY_DRIFT_RATIO * arc_m).min(cap_xy);
             if !dyaw.is_finite()
                 || dyaw.abs() > MAX_SAME_SESSION_YAW_RAD
                 || corr_xy > arc_max_xy
@@ -2722,6 +2845,60 @@ mod tests {
         assert!(
             !converged,
             "ICP hitting max_iterations without convergence tolerance must return false"
+        );
+    }
+
+    // Online Cauchy-robust RTK priors must pin a 250 m drifted open-loop trajectory to <0.15 m
+    // while rejecting a 15 m multipath outlier spike.
+    #[test]
+    fn online_rtk_pins_open_loop_drift() {
+        let mut cfg = LtMapOptOnlineConfig::default();
+        cfg.voxel_m = 0.4;
+        cfg.min_time_s = 1000.0;
+        let mut backend = OnlineBackend::new(cfg).expect("backend");
+        let cloud = make_asymmetric_hall_cloud(LtMapOptPose::identity());
+
+        let n = 50usize;
+        let mut opts_ran = 0usize;
+        let mut truths = Vec::with_capacity(n);
+        for i in 0..n {
+            let x = i as f64 * 5.0; // 245 m open-loop outdoor road
+            let truth = LtMapOptPose { x, ..Default::default() };
+            truths.push(truth);
+            let frac = i as f64 / ((n - 1) as f64);
+            // 6.0 m lateral + 1.5 m vertical accumulated LIO drift
+            let odom = LtMapOptPose {
+                x,
+                y: 6.0 * frac * frac,
+                z: 1.5 * frac,
+                ..Default::default()
+            };
+            backend
+                .append(1.0 + i as f64 * 2.0, odom, &cloud, false, None)
+                .expect("append");
+            if i > 0 && i % 3 == 0 {
+                // Inject one severe 15 m multipath spike at keyframe 24 to verify Cauchy robustness.
+                let gnss_pos = if i == 24 {
+                    [x, 15.0, 4.0]
+                } else {
+                    [x, 0.0, 0.0]
+                };
+                if backend.attach_gnss_prior(i, gnss_pos, 0.05, 0.10, None) {
+                    opts_ran += 1;
+                }
+            }
+        }
+        assert!(opts_ran >= 3, "expected periodic online GNSS PGO solves, got {opts_ran}");
+        let end_pose = *backend.poses().last().unwrap();
+        let end_err = pose_translation_distance(end_pose, *truths.last().unwrap());
+        let spike_err = pose_translation_distance(backend.poses()[24], truths[24]);
+        assert!(
+            end_err < 0.15,
+            "online RTK PGO must pin 6 m open-loop drift to <0.15 m, got {end_err:.3} m"
+        );
+        assert!(
+            spike_err < 0.35,
+            "Cauchy kernel must reject 15 m multipath spike, got spike_err={spike_err:.3} m"
         );
     }
 }

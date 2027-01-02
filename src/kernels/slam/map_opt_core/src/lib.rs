@@ -14,6 +14,7 @@ pub mod map;
 pub mod online_backend;
 pub mod pgo;
 pub mod pipeline;
+pub mod place_rec;
 pub mod pose_math;
 pub mod se3;
 pub mod vgicp;
@@ -58,6 +59,7 @@ pub use pgo::{
     LT_MAP_OPT_SOLVER_PCG, LT_MAP_OPT_SOLVER_SPARSE_CHOLESKY,
 };
 pub use se3::{LtMapOptPoint, LtMapOptPose};
+pub use place_rec::{PcmCandidate, PcmResult, PcmVerifier, ScanContext, ScanContextMatch};
 pub use vgicp::{register_vgicp, VgicpConfig, VgicpResult, VoxelGaussianMap};
 
 pub(crate) fn map_opt_worker_threads(default: usize, max: usize) -> usize {

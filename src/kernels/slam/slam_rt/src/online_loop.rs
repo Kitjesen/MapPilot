@@ -30,6 +30,7 @@ use lingtu_map_opt_core::se3::{
 };
 use serde_json::json;
 
+use crate::gnss_fusion::OnlineGnssPrior;
 use crate::types::{Cloud, PointXyzit, Pose3d};
 
 pub fn pose_to_opt(p: &Pose3d) -> LtMapOptPose {
@@ -649,6 +650,7 @@ impl OnlineLoopCore {
         initial_map_pose: Option<&Pose3d>,
         body_points: &[PointXyzit],
         relocalized: bool,
+        gnss_prior: Option<OnlineGnssPrior>,
     ) -> Result<LtMapOptOnlineLoopResult, String> {
         let raw_cloud: Vec<LtMapOptPoint> = body_points
             .iter()
@@ -722,7 +724,16 @@ impl OnlineLoopCore {
         self.loop_results.push((loop_res, target_frames));
 
         let loop_accepted = self.backend.loops() > loops_before || loop_res.accepted != 0;
-        if loop_accepted {
+        let gnss_optimized = gnss_prior.is_some_and(|gp| {
+            self.backend.attach_gnss_prior(
+                index,
+                gp.map_pos,
+                gp.pos_std_xy_m,
+                gp.pos_std_z_m,
+                gp.map_yaw,
+            )
+        });
+        if loop_accepted || gnss_optimized {
             self.optimizations += 1;
             self.rebuild_preview();
         } else if let Some(&pose) = self.backend.poses().last() {
@@ -915,6 +926,7 @@ struct QueuedAppend {
     initial_map_pose: Option<Pose3d>,
     cloud: Arc<Cloud>,
     relocalized: bool,
+    gnss_prior: Option<OnlineGnssPrior>,
 }
 
 enum WorkerCmd {
@@ -985,7 +997,8 @@ impl OnlineLoopWorker {
                                   odom_pose: &Pose3d,
                                   initial_map_pose: Option<&Pose3d>,
                                   cloud: &Cloud,
-                                  relocalized: bool| {
+                                  relocalized: bool,
+                                  gnss_prior: Option<OnlineGnssPrior>| {
                     if discont_w.swap(false, Ordering::AcqRel) {
                         core.needs_stamp_rebase = true;
                     }
@@ -995,6 +1008,7 @@ impl OnlineLoopWorker {
                         initial_map_pose,
                         &cloud.points,
                         relocalized,
+                        gnss_prior,
                     );
                     let remaining =
                         inflight_w.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
@@ -1031,6 +1045,7 @@ impl OnlineLoopWorker {
                             item.initial_map_pose.as_ref(),
                             &item.cloud,
                             item.relocalized,
+                            item.gnss_prior,
                         );
                     }
                     match cmd {
@@ -1311,14 +1326,37 @@ impl OnlineLoopBackend {
         relocalized: bool,
         force: bool,
     ) -> bool {
+        self.submit_keyframe_with_gnss_async(
+            stamp_s,
+            odom_pose,
+            initial_map_pose,
+            cloud,
+            relocalized,
+            force,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_keyframe_with_gnss_async(
+        &mut self,
+        stamp_s: f64,
+        odom_pose: &Pose3d,
+        initial_map_pose: Option<&Pose3d>,
+        cloud: Arc<Cloud>,
+        relocalized: bool,
+        force: bool,
+        gnss_prior: Option<OnlineGnssPrior>,
+    ) -> bool {
         let Some(ref worker) = self.worker else {
             return self
-                .append_keyframe(
+                .append_keyframe_with_gnss(
                     stamp_s,
                     odom_pose,
                     initial_map_pose,
                     &cloud.points,
                     relocalized,
+                    gnss_prior,
                 )
                 .is_ok();
         };
@@ -1341,6 +1379,7 @@ impl OnlineLoopBackend {
                     initial_map_pose: initial_map_pose.copied(),
                     cloud,
                     relocalized,
+                    gnss_prior,
                 });
                 drop(q);
                 match worker.tx.try_send(WorkerCmd::Wake) {
@@ -1400,8 +1439,34 @@ impl OnlineLoopBackend {
         body_points: &[PointXyzit],
         relocalized: bool,
     ) -> Result<LtMapOptOnlineLoopResult, String> {
+        self.append_keyframe_with_gnss(
+            stamp_s,
+            odom_pose,
+            initial_map_pose,
+            body_points,
+            relocalized,
+            None,
+        )
+    }
+
+    pub fn append_keyframe_with_gnss(
+        &mut self,
+        stamp_s: f64,
+        odom_pose: &Pose3d,
+        initial_map_pose: Option<&Pose3d>,
+        body_points: &[PointXyzit],
+        relocalized: bool,
+        gnss_prior: Option<OnlineGnssPrior>,
+    ) -> Result<LtMapOptOnlineLoopResult, String> {
         self.with_core_mut(|core| {
-            core.append_keyframe(stamp_s, odom_pose, initial_map_pose, body_points, relocalized)
+            core.append_keyframe(
+                stamp_s,
+                odom_pose,
+                initial_map_pose,
+                body_points,
+                relocalized,
+                gnss_prior,
+            )
         })
     }
 
@@ -2437,7 +2502,7 @@ mod tests {
         let cloud = room_body_cloud(&Pose3d::default());
         for i in 0..4 {
             let pose = Pose3d::translation(i as f64 * 4.0, 0.0, 0.0);
-            core.append_keyframe(1.0 + i as f64, &pose, None, &cloud, false)
+            core.append_keyframe(1.0 + i as f64, &pose, None, &cloud, false, None)
                 .unwrap();
         }
         let coarsened = core.preview.resolution_m();

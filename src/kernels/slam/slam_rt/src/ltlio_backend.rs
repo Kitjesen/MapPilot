@@ -1974,26 +1974,29 @@ impl LtlioBackend {
                 let reloc_link = self.pending_relocalized_link;
                 let map_body = map_body_opt.unwrap_or(scan_body_pose);
                 let initial_map_pose = (reloc_link || is_first).then_some(&map_body);
+                let gnss_prior = self.gnss_fusion.latest_mapping_prior(scan_out.scan_end_s, 0.5);
                 if self.online_loop.is_async_worker_enabled() {
-                    if self.online_loop.submit_keyframe_async(
+                    if self.online_loop.submit_keyframe_with_gnss_async(
                         scan_out.scan_end_s,
                         &scan_body_pose,
                         initial_map_pose,
                         Arc::clone(&reg_body_cloud),
                         reloc_link,
                         force,
+                        gnss_prior,
                     ) {
                         self.pending_relocalized_link = false;
                         self.outputs.global_map_busy = true;
                     }
                 } else if self
                     .online_loop
-                    .append_keyframe(
+                    .append_keyframe_with_gnss(
                         scan_out.scan_end_s,
                         &scan_body_pose,
                         initial_map_pose,
                         &reg_body_cloud.points,
                         reloc_link,
+                        gnss_prior,
                     )
                     .is_ok()
                 {

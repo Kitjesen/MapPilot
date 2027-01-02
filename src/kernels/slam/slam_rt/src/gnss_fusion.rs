@@ -191,6 +191,15 @@ struct TrajLockSample {
     map_pos: [f64; 3],
 }
 
+/// Verified RTK/GNSS unary prior in `map` frame passed to `OnlineLoopBackend` during mapping.
+#[derive(Clone, Copy, Debug)]
+pub struct OnlineGnssPrior {
+    pub map_pos: [f64; 3],
+    pub pos_std_xy_m: f64,
+    pub pos_std_z_m: f64,
+    pub map_yaw: Option<(f64, f64)>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RecordedGnssObservation {
     pub stamp_s: f64,
@@ -974,6 +983,44 @@ impl GnssFusionEngine {
         })
     }
 
+    /// Returns the latest verified `RTK_FIXED` unary prior transformed into `map` frame for
+    /// online pose-graph fusion during active mapping (returns `None` when indoor, unlocked,
+    /// in outage recovery, or stale beyond `max_age_s`).
+    pub fn latest_mapping_prior(&self, now_s: f64, max_age_s: f64) -> Option<OnlineGnssPrior> {
+        if !self.cfg.enabled || self.last_indoor_detected || self.in_outage_recovery {
+            return None;
+        }
+        let georef = self.georef.as_ref()?;
+        let verified = self.last_verified_fixed.as_ref()?;
+        if (now_s - verified.stamp_s).abs() > max_age_s.max(0.05) {
+            return None;
+        }
+        let fix = self.latest_fix.as_ref()?;
+        if (verified.stamp_s - fix.stamp_s).abs() > 0.5 {
+            return None;
+        }
+        let (base_var_xy, base_var_z) = fix_variances(fix, FIX_TYPE_RTK_FIXED);
+        let sky_scale = 1.0
+            + (self.cfg.max_sky_occlusion_variance_scale.max(1.0) - 1.0)
+                * self.last_sky_occlusion
+                * self.last_sky_occlusion;
+        let pos_std_xy_m = (base_var_xy * sky_scale).sqrt().max(0.02);
+        let pos_std_z_m =
+            (base_var_z * self.cfg.z_variance_scale.max(1.0) * sky_scale)
+                .sqrt()
+                .max(0.04);
+        let map_yaw = self
+            .fresh_heading(verified.stamp_s)
+            .filter(|h| h.fixed)
+            .map(|h| (georef.enu_to_map_yaw(h.yaw_enu_rad), h.yaw_std_rad));
+        Some(OnlineGnssPrior {
+            map_pos: georef.enu_to_map_point(verified.body_enu),
+            pos_std_xy_m,
+            pos_std_z_m,
+            map_yaw,
+        })
+    }
+
     /// Generate a 6-DoF `map`-frame relocalization seed from the loaded `georef.json`
     /// plus fresh gated UM982 RTK position/heading and LTLIO IMU gravity roll/pitch.
     pub fn reloc_seed(&self, now_s: f64, odom_body: &Pose3d) -> Option<GnssRelocSeed> {
@@ -1207,9 +1254,9 @@ impl GnssFusionEngine {
         false
     }
 
-    /// Progressively refine single-antenna `rtk_trajectory_svd` as the initial outdoor RTK
-    /// baseline expands (`10 m -> 15 m -> 22.5 m -> 34 m ... <= 60 m`), shrinking initial
-    /// short-baseline yaw error without circular feedback from `map_odom` in mapless mode.
+    /// Progressively refine single-antenna `rtk_trajectory_svd` as the outdoor RTK baseline
+    /// expands (`10 m -> 15 m -> ... <= 300 m`). Beyond 60 m, single-step yaw updates are
+    /// bounded to <= 0.5 deg so late long-baseline refinement improves heading without jerks.
     #[allow(clippy::too_many_arguments)]
     fn try_refine_single_antenna_georef(
         &mut self,
@@ -1222,7 +1269,7 @@ impl GnssFusionEngine {
         active_mapping: bool,
         current_map_odom: Option<&Pose3d>,
     ) {
-        if self.traj_lock_span_m >= 60.0 {
+        if self.traj_lock_span_m >= 300.0 {
             return;
         }
         // In mapless online mode `map_odom` is steered by the previous `georef`, so regress
@@ -1248,18 +1295,32 @@ impl GnssFusionEngine {
             });
         }
         let max_span = trajectory_span_xy(&self.traj_lock_samples);
-        if max_span < self.traj_lock_span_m * 1.5
-            || max_span > 65.0
+        let next_span_gate = if self.traj_lock_span_m < 60.0 {
+            self.traj_lock_span_m * 1.5
+        } else {
+            self.traj_lock_span_m + 35.0
+        };
+        if max_span < next_span_gate
+            || max_span > 320.0
             || self.traj_lock_samples.len() < 12
         {
             return;
         }
-        let Some((yaw, trans, rms)) =
+        let Some((mut yaw, trans, rms)) =
             solve_two_pass_svd(&self.traj_lock_samples, self.cfg.antenna_offset_body_m)
         else {
             return;
         };
         if rms <= 0.35 {
+            if self.traj_lock_span_m >= 60.0 {
+                if let Some(prev) = self.georef.as_ref() {
+                    let dyaw = wrap_pi(yaw - prev.yaw_enu_to_map_rad);
+                    let max_step = 0.5_f64.to_radians();
+                    if dyaw.abs() > max_step {
+                        yaw = wrap_pi(prev.yaw_enu_to_map_rad + dyaw.clamp(-max_step, max_step));
+                    }
+                }
+            }
             let updated = MapGeoRef {
                 origin_lat_deg: origin[0],
                 origin_lon_deg: origin[1],
