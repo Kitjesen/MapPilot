@@ -668,7 +668,7 @@ def _validate_product_semantics(
                     scope=f"product:{name}",
                 )
             )
-        if "octoplanner3d_global_planning" in capabilities:
+        if "toponav3d_global_planning" in capabilities:
             issues.append(
                 _issue(
                     "explore_map_conflict",
@@ -676,7 +676,7 @@ def _validate_product_semantics(
                     scope=f"product:{name}",
                 )
             )
-    elif name == "explore" and "octoplanner3d_global_planning" not in capabilities:
+    elif name == "explore" and "toponav3d_global_planning" not in capabilities:
         issues.append(
             _issue(
                 "explore_map_missing",

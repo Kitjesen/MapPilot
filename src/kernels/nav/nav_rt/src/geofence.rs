@@ -5,7 +5,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use lingtu_mls_core::{LtMlsMetricRegion, LtMlsPoint};
+use lingtu_toponav::{LtTopoMetricRegion, LtTopoPoint};
 use lingtu_nav_core::scan_grid::LtScanNoGoBox;
 use lingtu_zenoh_bus::generated::{enums, messages as msg};
 use serde::{Deserialize, Serialize};
@@ -133,10 +133,10 @@ impl MapNoGoZone {
         prism_segment_intersects_3d([self.min[0], self.min[1]], [self.max[0], self.max[1]], Some((self.min[2], self.max[2])), &self.polygon, a, b)
     }
 
-    fn as_metric_region(&self) -> LtMlsMetricRegion {
-        LtMlsMetricRegion {
-            min: LtMlsPoint { x: self.min[0], y: self.min[1], z: self.min[2] },
-            max: LtMlsPoint { x: self.max[0], y: self.max[1], z: self.max[2] },
+    fn as_metric_region(&self) -> LtTopoMetricRegion {
+        LtTopoMetricRegion {
+            min: LtTopoPoint { x: self.min[0], y: self.min[1], z: self.min[2] },
+            max: LtTopoPoint { x: self.max[0], y: self.max[1], z: self.max[2] },
         }
     }
 }
@@ -207,7 +207,7 @@ pub fn load_map_no_go_zones(map_path: &Path, expected_frame: &str) -> Result<Opt
 pub struct GeofenceStore {
     zones: BTreeMap<String, GeofenceZone>,
     revision: u64,
-    map_no_go: Vec<LtMlsMetricRegion>,
+    map_no_go: Vec<LtTopoMetricRegion>,
     map_no_go_zones: Vec<MapNoGoZone>,
     map_no_go_rev: u64,
     map_no_go_corrupt: bool,
@@ -290,11 +290,11 @@ impl GeofenceStore {
             .collect()
     }
 
-    pub fn mls_no_go_regions(&self) -> Vec<LtMlsMetricRegion> {
+    pub fn topo_no_go_regions(&self) -> Vec<LtTopoMetricRegion> {
         self.enabled_zone_aabbs()
-            .map(|(min, max)| LtMlsMetricRegion {
-                min: LtMlsPoint { x: min[0], y: min[1], z: min[2] },
-                max: LtMlsPoint { x: max[0], y: max[1], z: max[2] },
+            .map(|(min, max)| LtTopoMetricRegion {
+                min: LtTopoPoint { x: min[0], y: min[1], z: min[2] },
+                max: LtTopoPoint { x: max[0], y: max[1], z: max[2] },
             })
             .chain(self.map_no_go.iter().copied())
             .collect()

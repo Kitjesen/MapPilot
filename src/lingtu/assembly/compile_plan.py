@@ -283,7 +283,7 @@ def compile_run_plan(
                 resolved_config.setdefault(name, geometry[name])
         for name in ("support_height_m", "support_height_tolerance_m", "max_slope"):
             if name in geometry:
-                resolved_config.setdefault(f"octoplanner3d_{name}", geometry[name])
+                resolved_config.setdefault(f"toponav3d_{name}", geometry[name])
     if env_name == "sim" and has_camera:
         resolved_config["detector"] = "sim_scene"
         world_mjcf = simulation["physics_plan"]["world"]["mjcf"]
@@ -352,7 +352,7 @@ def compile_run_plan(
             raise ValueError("RobotConfig speed.max_linear and speed.max_angular must be finite and positive")
         compiled_native_nav = compiled_native_nav.limit_motion(*physical_limits)
     native_nav_contract = dict(compiled_native_nav.native_nav)
-    del native_nav_contract["octoplanner3d"]
+    del native_nav_contract["toponav3d"]
     del native_nav_contract["recovery"]
     del native_nav_contract["smoothing"]
     process_environment = _process_environment(
@@ -885,7 +885,7 @@ def _process_environment(
     environment.setdefault("MKL_NUM_THREADS", "1")
     environment.setdefault("LINGTU_SLAM_THREADS", "3")
     environment.setdefault("LINGTU_NAV_THREADS", "3")
-    environment.setdefault("LINGTU_MLS_THREADS", "2")
+    environment.setdefault("LINGTU_TOPO_THREADS", "2")
     environment.setdefault("LINGTU_MAP_THREADS", "2")
     environment.setdefault("LINGTU_GATEWAY_THREADS", "1")
     environment.setdefault("LINGTU_GATEWAY_WORKER_THREADS", "2")

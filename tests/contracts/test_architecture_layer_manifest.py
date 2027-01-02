@@ -87,7 +87,7 @@ def test_architecture_layer_manifest_uses_most_specific_path_owner() -> None:
     assert architecture_layer_for_path("src/kernels/explore/explore_rt/src/bin/lingtu_explore_dds.rs")["id"] == "L5_algorithm_kernels"
     assert architecture_layer_for_path("src/kernels/drivers/motion_core/src/lib.rs")["id"] == "L5_algorithm_kernels"
     assert architecture_layer_for_path("src/runtime/adapters/dds/reader.py")["id"] == "L3_adapter_layer"
-    assert architecture_layer_for_path("src/kernels/nav/mls_core/src/lib.rs")["id"] == "L5_algorithm_kernels"
+    assert architecture_layer_for_path("src/kernels/nav/toponav/src/lib.rs")["id"] == "L5_algorithm_kernels"
     assert architecture_layer_for_path("src/nav/adapters/dds/nav/path_bridge.py")["id"] == "L3_adapter_layer"
 
 

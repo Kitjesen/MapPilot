@@ -7,7 +7,7 @@ inspection, and toolchain helpers.
 
 - `worlds/`: deterministic FactoryPark and OpenField generators plus
   Blender authoring helpers.
-- `planning/`: OctoPlanner3D route visualization.
+- `planning/`: TopoNav3D route visualization.
 - `toolchains/`: pinned Windows and Unreal build discovery and execution tools.
 - [`game_selection_catalog.py`](game_selection_catalog.py): compile the UE
   selection catalog for runtime selection tests.
@@ -24,7 +24,7 @@ inspection, and toolchain helpers.
 ```powershell
 python -m sim.tools.worlds.factory_park_hf.generate --help
 python -m sim.tools.worlds.open_field_hf.generate --help
-python -m sim.tools.planning.octoplanner3d_route_viz --help
+python -m sim.tools.planning.toponav3d_route_viz --help
 ```
 
 ## Boundary

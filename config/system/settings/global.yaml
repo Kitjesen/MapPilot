@@ -1,4 +1,4 @@
-# OctoPlanner3D settings shared by Products that use global planning.
+# TopoNav3D settings shared by Products that use global planning.
 # Product-specific overrides remain explicit in their native_nav.global section.
 # Message types, DDS names and QoS: src/message/topics/navigation.yaml.
 topics:
@@ -8,18 +8,18 @@ topics:
 
 native_nav:
   global:
-    planner: octoplanner3d
+    planner: toponav3d
 
     # Query controls update the prepared planner without rebuilding geometry.
     max_iterations: 500000
     snap_search_radius_cells: 6  # 1.20 m at 0.20 m voxels; prevents cross-wall snapping while keeping local escape.
     # These preparation inputs select/rebuild the saved .nav profile.
     # Inferred support remains separate from measured OctoMap occupancy.
-    # 0.40 m (stride=2 on 0.20 m map, matching DimOS sparse Voronoi graph) keeps 100x100 m
-    # outdoor .nav graphs ~4x smaller/faster while preserving exact 0.20 m cell geometry.
+    # 0.40 m (stride=2 on 0.20 m map) keeps 100x100 m outdoor .nav sparse
+    # Voronoi graphs ~4x smaller/faster while preserving exact 0.20 m cell geometry.
     search_resolution_m: 0.40
     # 0.60 m closes LiDAR floor shadows (aligned with TGS max_gap_span) while trench/headroom
-    # guards in mls_core reject pits, curbs, and occupied obstacles.
+    # guards in toponav reject pits, curbs, and occupied obstacles.
     surface_closing_radius_m: 0.60
 
     # Support, step and slope are encoded once in the prepared surface graph;
@@ -36,7 +36,7 @@ native_nav:
     max_step_height_m: 0.25
 
     # Soft wall preference, preserved by smoothing; it never forbids a narrow passage.
-    # 2 cells = 0.40 m on the 0.20 m global planning voxel grid (aligned with DimOS).
+    # 2 cells = 0.40 m on the 0.20 m global planning voxel grid.
     obstacle_clearance_radius_cells: 2
     obstacle_clearance_weight: 0.5
 

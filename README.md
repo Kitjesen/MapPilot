@@ -54,7 +54,7 @@ local/simulation verification from physical robot qualification.
   - *Save & Self-Audit*: `SaveMap` commits PGO-aligned maps, runs pure-Rust automatic audit (`map_audit.json`, isolated floating-ghost cleanup with safe rollback), and prebuilds offline `.nav/` multi-level surface caches.
   - *Isolated Offline Repair*: Abnormal maps or depth-fusion / glass-labeling jobs hand off cleanly to [`pcd-map-surgeon`](https://github.com/Kitjesen/pcd-map-surgeon) without bloating online navigation code.
 - **Modular 5-Layer 3D Navigation (`src/kernels/nav/`)** ([Navigation stack](src/kernels/nav/README.md)):
-  - *Global*: `mls_core` builds multi-level 3D surface graphs (floors, ramps, switchback stairs) with online ALT/A* routing, metric wall-clearance gating, and no-go / temporary-block overlays.
+  - *Global*: `toponav` builds multi-level 3D surface graphs (floors, ramps, switchback stairs) with online ALT/A* routing, metric wall-clearance gating, and no-go / temporary-block overlays.
   - *Local & Control*: `nav_geom` + `nav_local` + `nav_ctrl` run 3D `ScanGrid` + lazy Z-band `LocalEsdf3d` + `MotionLayer` + `Mppi3dController` with 2D XY scanline / Z-bitmask OBB pre-filtering (`2.3–3.7 ms` per step in `--release`), real Mid-360 grazing-floor support continuity, orthogonal cross-traffic yield, switchback landing escape recovery, and online `flat ↔ stairs` gait switching.
 - **Semantic Glass Barriers & Depth Supplement**:
   - `glass.json` semantic layer with camera/depth/specular confirmation, openable door state tracking, and `wall ↔ door` switching in the 3D Web console, alongside optional near-field 16-bit depth supplementation.
@@ -90,7 +90,7 @@ mock Gateway and synthetic test cloud.
 
 ![Global planning pipeline: source PCD to 3D occupancy map, native search and path diagnostics](docs/assets/planning/pipeline.svg)
 
-Point clouds are compiled into a 3D multi-level surface graph (`mls_core`,
+Point clouds are compiled into a 3D multi-level surface graph (`toponav`,
 supporting offline `.nav/` cache prebuild at `SaveMap` time). Start/goal
 coordinates and robot geometry feed native 3D ALT/A* search with body
 clearance, support, step, slope, and edge-sweep verification.
@@ -115,7 +115,7 @@ robot qualification.
 
 | Layer | Scope | Latest verified status (`main`) |
 | --- | --- | --- |
-| **Native Rust unit tests** (`--release`) | `lingtu_mls_core`, `lingtu_nav_geom`, `lingtu_nav_local`, `lingtu_nav_ctrl`, `lingtu_nav_rt` | Pass (`176` + geom + `119` + `146` + `165` tests, 0 failures) |
+| **Native Rust unit tests** (`--release`) | `lingtu_toponav`, `lingtu_nav_geom`, `lingtu_nav_local`, `lingtu_nav_ctrl`, `lingtu_nav_rt` | Pass (`176` + geom + `119` + `146` + `165` tests, 0 failures) |
 | **Official real-PCD planner benchmark** | 7 pinned cases on `building2_9.pcd` & `plaza3_10.pcd` (incl. negative goals) | Pass (`7/7`, `ok=true`) |
 | **Multi-process native + MuJoCo RL acceptance** (Windows `--release`, ray-cast Mid-360) | `navigation.json` (7-process LTLIO + `mapd` + traversability + `navd` + `driver_bridge` + RL), `stairs_pcd.json`, `nav_3d_course.json`, `local_scan_pedestrian.json` | Pass (`4/4`, `entity_contacts=0`, 3-core isolated 100 Hz `deadline_miss_ratio=0.39%`) |
 | **Python runtime & sim contracts** | `tests/sim/test_mujoco_native_navigation_acceptance.py` (`271`), `test_mujoco_runtime.py`, `test_native_dds_publisher_lifecycle.py` | Pass (0 failures) |
@@ -141,7 +141,7 @@ lingtu mode map          # teleop | teleop_avoid | map | nav | explore
 lingtu down
 
 # 4. Run core native Rust navigation tests
-cargo test --release -p lingtu_mls_core -p lingtu_nav_geom -p lingtu_nav_local -p lingtu_nav_ctrl -p lingtu_nav_rt --lib
+cargo test --release -p lingtu_toponav -p lingtu_nav_geom -p lingtu_nav_local -p lingtu_nav_ctrl -p lingtu_nav_rt --lib
 ```
 
 | Task | Guide |
@@ -163,7 +163,7 @@ cargo test --release -p lingtu_mls_core -p lingtu_nav_geom -p lingtu_nav_local -
 LiDAR / IMU / Depth (+ GNSS) ──► slamd (LTLIO + 1° M-detector) ──► mapd (live voxels + SaveMap/audit)
                                              │                                    │
                                              ▼                                    ▼
-Operator goal / Mode API ──► navd (mls_core global + ScanGrid / ESDF / MotionLayer / Mppi3dController)
+Operator goal / Mode API ──► navd (toponav global + ScanGrid / ESDF / MotionLayer / Mppi3dController)
                                              │
                                              ▼
                              Final 3D pitched safety + arbitration ──► lingtu_driver ──► Robot / MuJoCo
@@ -176,7 +176,7 @@ paths:
 | --- | --- |
 | **Transport** | `transport/zenoh_bus` (`lingtu_zenoh_bus`: typed Zenoh 1.x + SHM + OMG XCDR1) |
 | **SLAM & Maps** | `slam/{lidar_frontend,map_opt_core,slam_rt}` (`slamd`), `maps/{map_core,map_dufo,map_io,map_occ,maps_rt}` (`mapd`, `lingtu-mapctl`) |
-| **3D Navigation** | `nav/{mls_core,nav_geom,nav_local,nav_ctrl,nav_core,nav_rt,nav_client,inspection_core}` (`navd`, `octoplanner3d_headless`, `lingtu_traversability_dds`, `lingtu_nav_control`) |
+| **3D Navigation** | `nav/{toponav,nav_geom,nav_local,nav_ctrl,nav_core,nav_rt,nav_client,inspection_core}` (`navd`, `toponav3d_headless`, `lingtu_traversability_dds`, `lingtu_nav_control`) |
 | **Explore & Record** | `explore/explore_core` (`lingtu_explore_dds`), `recording/{recording_core,recording_cli}` (`lingtu_recorder`) |
 | **Drivers, Media & Gateway** | `drivers/{livox_lidar,gnss,motion_core}`, `media/{camera_rt,whep_server}` (`lingtu_whep`), `gateway/{gateway_rt,pointcloud_codec}` (`lingtu_gateway`) |
 
@@ -199,14 +199,13 @@ inside `lingtu_driver --features go2` for Unitree's external `unitree_sdk2`).
 | FAST-LIO2 | Reference for the LingTu LTLIO frontend; original notices are retained. |
 | Zenoh 1.x | Pure-Rust native cross-process transport (SHM + OMG XCDR1 via `lingtu_zenoh_bus`). |
 | M-detector / Dynablox | Spherical online dynamic filtering in `slamd` and ever-free / open-sky ghost clearing. |
-| OctoPlanner3D / OctoMap, DUFOMap | 3D planning benchmarks, occupancy maps, and save-time cleanup. |
+| TopoNav3D / OctoMap, DUFOMap | 3D planning benchmarks, occupancy maps, and save-time cleanup. |
 | [pcd-map-surgeon](https://github.com/Kitjesen/pcd-map-surgeon) | Isolated stage-3 `.pcd` repair, depth back-projection fusion, and blind quality gate. |
 | Livox SDK2 / livox_ros_driver2, CycloneDDS | Sensor integration and Unitree `unitree_sdk2` (`go2`) compatibility. |
 | TARE / CMU exploration stack | Exploration reference and compatibility target. |
 | str0m | Pure-Rust WebRTC/WHEP server (`lingtu_whep`, zero GStreamer). |
 | MobileCLIP / CLIP, YOLO-World / YOLOE, Grounding DINO | Registry-selected semantic perception backends. |
 | MuJoCo, ROS 2 Humble | Physics simulation; explicit ROS compatibility and replay paths. |
-| [DimOS](https://github.com/dimensionalOS/dimos) | Multi-level surface graph and runtime validation inspiration. |
 
 ## Project License
 

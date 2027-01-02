@@ -13,12 +13,12 @@ use std::sync::{Arc, OnceLock};
 
 use crate::fast_grid::{fast_set_with_capacity, ColumnGrid};
 use crate::{
-    edges, query, route_check, Edge, GraphConfig, LtMlsPoint, MetricBounds, Node,
+    edges, query, route_check, Edge, GraphConfig, LtTopoPoint, MetricBounds, Node,
     PlannerArtifact, PlannerState, SurfaceCell, SurfaceConfig, SurfaceGraph, SurfaceMap,
-    LT_MLS_ABI_VERSION,
+    LT_TOPO_ABI_VERSION,
 };
 
-const MAGIC: &[u8; 5] = b"LTMLS";
+const MAGIC: &[u8; 5] = b"LTTN3";
 const FORMAT_VERSION: u32 = 11;
 const ENDIAN_MARKER: u32 = 0x0102_0304;
 const MAX_META_STR_LEN: usize = 4096;
@@ -142,7 +142,7 @@ fn dec_next<T: LePod>(src: &[u8], off: &mut usize) -> T {
 
 impl_le_struct!(SurfaceCell, 12, { x, y, z });
 impl_le_struct!(Node, 16, { id, cell });
-impl_le_struct!(LtMlsPoint, 24, { x, y, z });
+impl_le_struct!(LtTopoPoint, 24, { x, y, z });
 impl_le_struct!(MetricBounds, 48, { min, max });
 impl_le_struct!(SurfaceConfig, 12, { clearance_cells, closing_passes, closing_radius_cells });
 impl_le_struct!(GraphConfig, 36, {
@@ -240,7 +240,7 @@ fn header_tail(m: &CacheMeta<'_>) -> HeaderTail {
 
 fn write_header(w: &mut impl Write, meta: &CacheMeta<'_>) -> Result<(), CacheError> {
     w.write_all(MAGIC)?;
-    write_pod(w, &[FORMAT_VERSION, ENDIAN_MARKER, LT_MLS_ABI_VERSION])?;
+    write_pod(w, &[FORMAT_VERSION, ENDIAN_MARKER, LT_TOPO_ABI_VERSION])?;
     write_str(w, meta.map_id)?;
     write_pod(w, &meta.content_epoch)?;
     write_str(w, meta.frame_id)?;
@@ -254,7 +254,7 @@ fn write_header(w: &mut impl Write, meta: &CacheMeta<'_>) -> Result<(), CacheErr
 
 fn read_header_and_check(r: &mut impl Read, expected: &CacheMeta<'_>) -> Result<(), CacheError> {
     if &read_pod::<[u8; 5]>(r)? != MAGIC
-        || read_pod::<[u32; 3]>(r)? != [FORMAT_VERSION, ENDIAN_MARKER, LT_MLS_ABI_VERSION]
+        || read_pod::<[u32; 3]>(r)? != [FORMAT_VERSION, ENDIAN_MARKER, LT_TOPO_ABI_VERSION]
     {
         return Err(CacheError::Mismatch);
     }
@@ -364,7 +364,7 @@ pub(crate) fn save_to_file(
         fs::create_dir_all(parent)?;
     }
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let stem = path.file_name().and_then(|s| s.to_str()).unwrap_or("mls_cache");
+    let stem = path.file_name().and_then(|s| s.to_str()).unwrap_or("toponav_cache");
     let seq = NEXT_TEMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
     let temp = parent.join(format!(".{stem}.tmp-{}-{seq}", std::process::id()));
     let write_res = (|| -> Result<(), CacheError> {
@@ -516,7 +516,7 @@ pub(crate) fn load_from_file(
     };
     let bounds = match (s.has_bounds, s.bounds) {
         (0, _) => None,
-        (1, b) if route_check::LtMlsMetricRegion { min: b.min, max: b.max }.is_valid() => Some(b),
+        (1, b) if route_check::LtTopoMetricRegion { min: b.min, max: b.max }.is_valid() => Some(b),
         _ => return Err(CacheError::Corrupt),
     };
     let nonneg_f32 = |v: f32| v.is_finite() && v >= 0.0;
@@ -603,12 +603,12 @@ pub(crate) fn load_from_file(
 mod tests {
     use super::*;
     use std::path::PathBuf;
-    use crate::{LtMlsGroundConfig, LtMlsPose};
+    use crate::{LtTopoGroundConfig, LtTopoPose};
 
     fn test_temp_path(label: &str) -> PathBuf {
         let seq = NEXT_TEMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
         std::env::temp_dir().join(format!(
-            "lingtu_mls_cache_{label}_{}_{seq}.bin",
+            "lingtu_toponav_cache_{label}_{}_{seq}.bin",
             std::process::id()
         ))
     }
@@ -724,8 +724,8 @@ mod tests {
             assert_eq!(rest_qs.wall_dist(cell), orig_qs.wall_dist(cell));
         }
 
-        let start = LtMlsPose {
-            point: LtMlsPoint {
+        let start = LtTopoPose {
+            point: LtTopoPoint {
                 x: 0.5,
                 y: 0.9,
                 z: 0.0,
@@ -733,8 +733,8 @@ mod tests {
             yaw: 0.0,
             has_yaw: 0,
         };
-        let goal = LtMlsPose {
-            point: LtMlsPoint {
+        let goal = LtTopoPose {
+            point: LtTopoPoint {
                 x: 2.1,
                 y: 0.9,
                 z: 0.0,
@@ -742,7 +742,7 @@ mod tests {
             yaw: 0.5,
             has_yaw: 1,
         };
-        let gcfg = LtMlsGroundConfig::default();
+        let gcfg = LtTopoGroundConfig::default();
         let orig_route = original
             .query_ground(start, goal, gcfg, &[], || false)
             .expect("original route");
@@ -801,7 +801,7 @@ mod tests {
         // Corrupt ABI version (bytes 13..17).
         let abi_path = test_temp_path("bad_abi");
         let mut bad_abi = raw.clone();
-        bad_abi[13..17].copy_from_slice(&(LT_MLS_ABI_VERSION - 1).to_le_bytes());
+        bad_abi[13..17].copy_from_slice(&(LT_TOPO_ABI_VERSION - 1).to_le_bytes());
         fs::write(&abi_path, &bad_abi).unwrap();
         assert_eq!(load_from_file(&abi_path, &meta).err(), Some(CacheError::Mismatch));
         let _ = fs::remove_file(&abi_path);

@@ -349,7 +349,7 @@ def test_binary_provenance_covers_transitive_native_build_contracts(
         "traversability": (
             "src/kernels/nav/traversability_rt/Cargo.toml",
             "src/kernels/nav/traversability_rt/src",
-            "src/kernels/nav/mls_core/Cargo.toml",
+            "src/kernels/nav/toponav/Cargo.toml",
             "src/kernels/transport/zenoh_bus/Cargo.toml",
         ),
         "navigation_control": (

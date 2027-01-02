@@ -583,7 +583,7 @@ fn clear_observed_unlocks_door() {
     let mut state = PlannerState::from_occupied_test(occupied, surface_cfg, graph_cfg);
 
     // Before clearing: corridor is sealed, no route crosses x = 10.
-    let q_cfg = LtMlsGroundConfig {
+    let q_cfg = LtTopoGroundConfig {
         resolution: 0.20,
         robot_radius: 0.20,
         body_height: 0.80,
@@ -594,13 +594,13 @@ fn clear_observed_unlocks_door() {
         max_iterations: 50_000,
         smooth: 0,
     };
-    let start = LtMlsPose {
-        point: LtMlsPoint { x: 0.5, y: 1.0, z: 0.20 },
+    let start = LtTopoPose {
+        point: LtTopoPoint { x: 0.5, y: 1.0, z: 0.20 },
         yaw: 0.0,
         has_yaw: 0,
     };
-    let goal = LtMlsPose {
-        point: LtMlsPoint { x: 3.5, y: 1.0, z: 0.20 },
+    let goal = LtTopoPose {
+        point: LtTopoPoint { x: 3.5, y: 1.0, z: 0.20 },
         yaw: 0.0,
         has_yaw: 0,
     };
@@ -662,7 +662,7 @@ fn clear_observed_preserves_floor_voxel() {
     assert_eq!(cleared, 0, "static floor voxel must not be cleared");
     assert!(!rebuilt);
 
-    let q_cfg = LtMlsGroundConfig {
+    let q_cfg = LtTopoGroundConfig {
         resolution: 0.20,
         robot_radius: 0.20,
         body_height: 0.80,
@@ -673,13 +673,13 @@ fn clear_observed_preserves_floor_voxel() {
         max_iterations: 20_000,
         smooth: 0,
     };
-    let start = LtMlsPose {
-        point: LtMlsPoint { x: 0.5, y: 0.8, z: -0.40 },
+    let start = LtTopoPose {
+        point: LtTopoPoint { x: 0.5, y: 0.8, z: -0.40 },
         yaw: 0.0,
         has_yaw: 0,
     };
-    let goal = LtMlsPose {
-        point: LtMlsPoint { x: 1.3, y: 0.8, z: -0.40 },
+    let goal = LtTopoPose {
+        point: LtTopoPoint { x: 1.3, y: 0.8, z: -0.40 },
         yaw: 0.0,
         has_yaw: 0,
     };
@@ -753,7 +753,7 @@ fn clear_observed_preserves_multifloor_and_stairs() {
     assert!(cleared >= 25, "closed 1F door must still clear, cleared={cleared}");
     assert!(rebuilt);
 
-    let q_cfg = LtMlsGroundConfig {
+    let q_cfg = LtTopoGroundConfig {
         resolution: 0.20,
         robot_radius: 0.20,
         body_height: 0.80,
@@ -764,13 +764,13 @@ fn clear_observed_preserves_multifloor_and_stairs() {
         max_iterations: 50_000,
         smooth: 0,
     };
-    let p1 = LtMlsPose {
-        point: LtMlsPoint { x: 0.3, y: 0.9, z: 0.20 },
+    let p1 = LtTopoPose {
+        point: LtTopoPoint { x: 0.3, y: 0.9, z: 0.20 },
         yaw: 0.0,
         has_yaw: 0,
     };
-    let p2 = LtMlsPose {
-        point: LtMlsPoint { x: 3.1, y: 0.9, z: 1.40 },
+    let p2 = LtTopoPose {
+        point: LtTopoPoint { x: 3.1, y: 0.9, z: 1.40 },
         yaw: 0.0,
         has_yaw: 0,
     };
@@ -783,19 +783,18 @@ fn clear_observed_preserves_multifloor_and_stairs() {
     assert!(up.len() >= 2 && down.len() >= 2);
 }
 
-// --- Regression suites migrated from retired C++ test_mls_backend,
-//     test_grid_and_geometry, and test_route_smoothing ---
+// --- Regression suites covering surface backend, geometry, and route smoothing ---
 
 fn test_plan_route(
     state: &PlannerState,
-    cfg: &planner::LtMlsPlannerConfig,
+    cfg: &planner::LtTopoPlannerConfig,
     resolution: f64,
-    bounds: Option<LtMlsMetricRegion>,
-    start: LtMlsPose,
-    goal: LtMlsPose,
-    no_go_regions: &[LtMlsMetricRegion],
-    ext_regions: &[planner::LtMlsExternalBlockedRegion],
-) -> Result<(Vec<LtMlsPose>, planner::LtMlsPlanMeta), i32> {
+    bounds: Option<LtTopoMetricRegion>,
+    start: LtTopoPose,
+    goal: LtTopoPose,
+    no_go_regions: &[LtTopoMetricRegion],
+    ext_regions: &[planner::LtTopoExternalBlockedRegion],
+) -> Result<(Vec<LtTopoPose>, planner::LtTopoPlanMeta), i32> {
     planner::plan_route_with_live_and_cost(
         state,
         cfg,
@@ -813,9 +812,9 @@ fn test_plan_route(
 
 fn planner_state_from_cells(
     occupied: Vec<SurfaceCell>,
-    cfg: &planner::LtMlsPlannerConfig,
+    cfg: &planner::LtTopoPlannerConfig,
     resolution: f64,
-) -> (PlannerState, Option<LtMlsMetricRegion>) {
+) -> (PlannerState, Option<LtTopoMetricRegion>) {
     let (sc, gc) = planner::derive_surface_and_graph_config(cfg, resolution).unwrap();
     let state = PlannerState::from_occupied_test(occupied, sc, gc);
     let bounds = (!state.occupied().is_empty()).then(|| {
@@ -834,13 +833,13 @@ fn planner_state_from_cells(
             max_z = max_z.max(c.z);
         }
         let bh = planner::body_height(cfg, resolution);
-        LtMlsMetricRegion {
-            min: LtMlsPoint {
+        LtTopoMetricRegion {
+            min: LtTopoPoint {
                 x: f64::from(min_x) * resolution,
                 y: f64::from(min_y) * resolution,
                 z: f64::from(min_z) * resolution,
             },
-            max: LtMlsPoint {
+            max: LtTopoPoint {
                 x: f64::from(max_x + 1) * resolution,
                 y: f64::from(max_y + 1) * resolution,
                 z: f64::from(max_z + 1) * resolution + bh,
@@ -850,9 +849,9 @@ fn planner_state_from_cells(
     (state, bounds)
 }
 
-fn pt_pose(x: f64, y: f64, z: f64) -> LtMlsPose {
-    LtMlsPose {
-        point: LtMlsPoint { x, y, z },
+fn pt_pose(x: f64, y: f64, z: f64) -> LtTopoPose {
+    LtTopoPose {
+        point: LtTopoPoint { x, y, z },
         yaw: 0.0,
         has_yaw: 0,
     }
@@ -894,8 +893,7 @@ fn smoothing_keeps_wide_door() {
     }
 }
 
-// Migrated from test_mls_backend::runMlsBackendChecks (wall clearance & exact multiples)
-// and runSurfaceRepair (stacked floors, grazing free rays, narrow slots, exact headroom).
+// Wall clearance, exact multiples, stacked floors, grazing free rays, narrow slots, and exact headroom.
 #[test]
 fn surface_repair_and_headroom() {
     let mut cfg = session::default_planner_config();
@@ -931,16 +929,16 @@ fn surface_repair_and_headroom() {
 
     let (raw, raw_b) = planner_state_from_cells(occupied.clone(), &scfg, 0.05);
     assert!(!raw.artifact().surface.inferred.contains(&SurfaceCell::new(0, 0, -1)));
-    assert!(!planner::has_surface_support(&raw, &scfg, 0.05, raw_b, LtMlsPoint { x: 0.025, y: 0.025, z: 0.35 }));
+    assert!(!planner::has_surface_support(&raw, &scfg, 0.05, raw_b, LtTopoPoint { x: 0.025, y: 0.025, z: 0.35 }));
 
     scfg.surface_closing_radius_m = 0.20;
     let (rep, rep_b) = planner_state_from_cells(occupied.clone(), &scfg, 0.05);
     assert!(rep.artifact().surface.inferred.contains(&SurfaceCell::new(0, 0, -1)));
     assert!(rep.artifact().surface.inferred.contains(&SurfaceCell::new(0, 0, 39)));
     assert!(!rep.artifact().surface.inferred.contains(&SurfaceCell::new(22, 0, -1)));
-    assert!(planner::has_surface_support(&rep, &scfg, 0.05, rep_b, LtMlsPoint { x: 0.025, y: 0.025, z: 0.35 }));
-    assert!(planner::has_surface_support(&rep, &scfg, 0.05, rep_b, LtMlsPoint { x: 0.025, y: 0.025, z: 2.35 }));
-    assert!(!planner::has_surface_support(&rep, &scfg, 0.05, rep_b, LtMlsPoint { x: 0.025, y: 0.025, z: 1.35 }));
+    assert!(planner::has_surface_support(&rep, &scfg, 0.05, rep_b, LtTopoPoint { x: 0.025, y: 0.025, z: 0.35 }));
+    assert!(planner::has_surface_support(&rep, &scfg, 0.05, rep_b, LtTopoPoint { x: 0.025, y: 0.025, z: 2.35 }));
+    assert!(!planner::has_surface_support(&rep, &scfg, 0.05, rep_b, LtTopoPoint { x: 0.025, y: 0.025, z: 1.35 }));
 
     // Headroom obstacle at z=6 blocks inferred surface repair.
     let mut obstructed = occupied.clone();
@@ -960,11 +958,11 @@ fn surface_repair_and_headroom() {
     let mut clear_ceil = base_floor.clone();
     clear_ceil.push(SurfaceCell::new(0, 0, 11));
     let (cs, cb) = planner_state_from_cells(clear_ceil, &exact, 0.05);
-    assert!(planner::has_surface_support(&cs, &exact, 0.05, cb, LtMlsPoint { x: 0.025, y: 0.025, z: 0.35 }));
+    assert!(planner::has_surface_support(&cs, &exact, 0.05, cb, LtTopoPoint { x: 0.025, y: 0.025, z: 0.35 }));
     let mut low_ceil = base_floor;
     low_ceil.push(SurfaceCell::new(0, 0, 10));
     let (ls, lb) = planner_state_from_cells(low_ceil, &exact, 0.05);
-    assert!(!planner::has_surface_support(&ls, &exact, 0.05, lb, LtMlsPoint { x: 0.025, y: 0.025, z: 0.35 }));
+    assert!(!planner::has_surface_support(&ls, &exact, 0.05, lb, LtTopoPoint { x: 0.025, y: 0.025, z: 0.35 }));
 
     // 20 cm closing radius must not bridge an 85 cm gap.
     let gap: Vec<_> = (-20_i32..=20)
@@ -974,7 +972,7 @@ fn surface_repair_and_headroom() {
     assert!(!gs.artifact().surface.inferred.contains(&SurfaceCell::new(0, 0, -1)));
 }
 
-// Migrated from test_mls_backend::runSurfaceRouteChecks (wall, gap, no-go, stairs, doorway crack).
+// Surface route checks (wall, gap, no-go, stairs, doorway crack).
 #[test]
 fn surface_routes_and_doorways() {
     let build_scene = |wall: bool, gap: bool, stairs: bool| -> Vec<SurfaceCell> {
@@ -1007,7 +1005,7 @@ fn surface_routes_and_doorways() {
     cfg.direct_support_only = 1;
     cfg.surface_closing_radius_m = 0.0;
 
-    let plan_scene = |occ: Vec<SurfaceCell>, a: LtMlsPose, b: LtMlsPose, nogo: &[LtMlsMetricRegion]| {
+    let plan_scene = |occ: Vec<SurfaceCell>, a: LtTopoPose, b: LtTopoPose, nogo: &[LtTopoMetricRegion]| {
         let (st, bounds) = planner_state_from_cells(occ, &cfg, 0.10);
         let (poses, _) = test_plan_route(&st, &cfg, 0.10, bounds, a, b, nogo, &[]).unwrap();
         assert!(poses.iter().all(|p| planner::has_surface_support(&st, &cfg, 0.10, bounds, p.point)));
@@ -1021,19 +1019,19 @@ fn surface_routes_and_doorways() {
     assert!(plan_scene(build_scene(true, false, false), a, b, &[]).is_empty());
     assert!(plan_scene(build_scene(false, true, false), a, b, &[]).is_empty());
 
-    let detour_box = [LtMlsMetricRegion {
-        min: LtMlsPoint { x: -0.1, y: -0.1, z: 0.2 },
-        max: LtMlsPoint { x: 0.1, y: 0.2, z: 0.6 },
+    let detour_box = [LtTopoMetricRegion {
+        min: LtTopoPoint { x: -0.1, y: -0.1, z: 0.2 },
+        max: LtTopoPoint { x: 0.1, y: 0.2, z: 0.6 },
     }];
     assert!(plan_scene(floor.clone(), a, b, &detour_box).len() > 2);
-    let barrier = [LtMlsMetricRegion {
-        min: LtMlsPoint { x: -0.1, y: -2.0, z: 0.2 },
-        max: LtMlsPoint { x: 0.1, y: 2.0, z: 0.6 },
+    let barrier = [LtTopoMetricRegion {
+        min: LtTopoPoint { x: -0.1, y: -2.0, z: 0.2 },
+        max: LtTopoPoint { x: 0.1, y: 2.0, z: 0.6 },
     }];
     assert!(plan_scene(floor.clone(), a, b, &barrier).is_empty());
-    let upper = [LtMlsMetricRegion {
-        min: LtMlsPoint { x: -0.1, y: -0.1, z: 2.0 },
-        max: LtMlsPoint { x: 0.1, y: 0.2, z: 3.0 },
+    let upper = [LtTopoMetricRegion {
+        min: LtTopoPoint { x: -0.1, y: -0.1, z: 2.0 },
+        max: LtTopoPoint { x: 0.1, y: 0.2, z: 3.0 },
     }];
     assert!(!plan_scene(floor, a, b, &upper).is_empty());
     assert!(!plan_scene(build_scene(false, false, true), pt_pose(-1.15, 0.05, 0.385), pt_pose(1.05, 0.05, 0.785), &[]).is_empty());
@@ -1066,7 +1064,7 @@ fn surface_routes_and_doorways() {
     ccfg.obstacle_clearance_weight = 0.0;
     ccfg.snap_search_radius_cells = 4;
 
-    let plan_open = |world: Vec<SurfaceCell>, s: LtMlsPose, g: LtMlsPose| {
+    let plan_open = |world: Vec<SurfaceCell>, s: LtTopoPose, g: LtTopoPose| {
         let (st, bounds) = planner_state_from_cells(world, &ccfg, 0.20);
         test_plan_route(&st, &ccfg, 0.20, bounds, s, g, &[], &[]).unwrap().0
     };
@@ -1143,29 +1141,29 @@ fn grid_geometry_and_steps() {
     two_cfg.body_clearance_below_m = 0.10;
     two_cfg.body_clearance_above_m = 0.10;
     let bh = planner::body_height(&two_cfg, 0.05);
-    let ext = LtMlsMetricRegion {
-        min: LtMlsPoint { x: -0.075, y: -0.075, z: 0.0 },
-        max: LtMlsPoint { x: 0.125, y: 0.125, z: 0.05 },
+    let ext = LtTopoMetricRegion {
+        min: LtTopoPoint { x: -0.075, y: -0.075, z: 0.0 },
+        max: LtTopoPoint { x: 0.125, y: 0.125, z: 0.05 },
     };
-    let low_pt = LtMlsPoint { x: 0.025, y: 0.025, z: 0.025 - two_cfg.support_height_m };
-    let high_pt = LtMlsPoint { x: 0.025, y: 0.025, z: 1.025 - two_cfg.support_height_m };
+    let low_pt = LtTopoPoint { x: 0.025, y: 0.025, z: 0.025 - two_cfg.support_height_m };
+    let high_pt = LtTopoPoint { x: 0.025, y: 0.025, z: 1.025 - two_cfg.support_height_m };
     assert!(ground_query::region_blocks_segment(ext, low_pt, low_pt, two_cfg.robot_radius, bh));
     assert!(!ground_query::region_blocks_segment(ext, high_pt, high_pt, two_cfg.robot_radius, bh));
-    let nogo = LtMlsMetricRegion {
-        min: LtMlsPoint { x: -0.05, y: -0.05, z: -0.05 },
-        max: LtMlsPoint { x: 0.05, y: 0.05, z: 0.10 },
+    let nogo = LtTopoMetricRegion {
+        min: LtTopoPoint { x: -0.05, y: -0.05, z: -0.05 },
+        max: LtTopoPoint { x: 0.05, y: 0.05, z: 0.10 },
     };
     assert!(ground_query::region_blocks_segment(
         nogo,
-        LtMlsPoint { x: -0.2, y: 0.0, z: 0.025 - two_cfg.support_height_m },
-        LtMlsPoint { x: 0.2, y: 0.0, z: 0.025 - two_cfg.support_height_m },
+        LtTopoPoint { x: -0.2, y: 0.0, z: 0.025 - two_cfg.support_height_m },
+        LtTopoPoint { x: 0.2, y: 0.0, z: 0.025 - two_cfg.support_height_m },
         0.155,
         bh,
     ));
     assert!(!ground_query::region_blocks_segment(
         nogo,
-        LtMlsPoint { x: -0.2, y: 0.0, z: 1.025 - two_cfg.support_height_m },
-        LtMlsPoint { x: 0.2, y: 0.0, z: 1.025 - two_cfg.support_height_m },
+        LtTopoPoint { x: -0.2, y: 0.0, z: 1.025 - two_cfg.support_height_m },
+        LtTopoPoint { x: 0.2, y: 0.0, z: 1.025 - two_cfg.support_height_m },
         0.155,
         bh,
     ));
@@ -1299,7 +1297,7 @@ fn snap_blocks_diagonal_wall_tunnel() {
             ..GraphConfig::default()
         },
     );
-    let cfg = LtMlsGroundConfig {
+    let cfg = LtTopoGroundConfig {
         resolution: 0.20,
         robot_radius: 0.20,
         body_height: 0.60,
@@ -1383,8 +1381,8 @@ fn thunder_doorway_plan_route() {
     cfg.body_clearance_below_m = 0.05;
 
     let (state, bounds) = planner_state_from_cells(occupied, &cfg, 0.20);
-    let ext = [planner::LtMlsExternalBlockedRegion {
-        center: LtMlsPoint { x: 0.10, y: 0.55, z: 0.45 },
+    let ext = [planner::LtTopoExternalBlockedRegion {
+        center: LtTopoPoint { x: 0.10, y: 0.55, z: 0.45 },
         radius_xy_m: 0.10,
         min_z: 0.25,
         max_z: 0.85,
@@ -1400,7 +1398,7 @@ fn thunder_doorway_plan_route() {
         &ext,
     )
     .expect("plan_route succeeds");
-    assert_eq!(meta.outcome, planner::LT_MLS_OUTCOME_FOUND, "doorway route must succeed");
+    assert_eq!(meta.outcome, planner::LT_TOPO_OUTCOME_FOUND, "doorway route must succeed");
     assert!(route.len() >= 2);
 }
 
@@ -1444,7 +1442,7 @@ fn stair_smoothing_clears_treads() {
         }
     }
     let state = PlannerState::from_occupied_test(occ, scfg, gcfg);
-    let base_cfg = LtMlsGroundConfig {
+    let base_cfg = LtTopoGroundConfig {
         resolution: 0.20,
         robot_radius: 0.31,
         body_height: 0.74,
@@ -1455,11 +1453,11 @@ fn stair_smoothing_clears_treads() {
         max_iterations: 200_000,
         smooth: 0,
     };
-    let smooth_cfg = LtMlsGroundConfig {
+    let smooth_cfg = LtTopoGroundConfig {
         smooth: 1,
         ..base_cfg
     };
-    let route_len = |route: &[LtMlsPose]| -> f64 {
+    let route_len = |route: &[LtTopoPose]| -> f64 {
         route
             .windows(2)
             .map(|w| {
@@ -1469,13 +1467,13 @@ fn stair_smoothing_clears_treads() {
             .sum()
     };
     // Diagonal start->goal across the wide 45 deg (1 cell/cell) staircase requires chord smoothing.
-    let start = LtMlsPose {
-        point: LtMlsPoint { x: 0.9, y: 0.7, z: 0.2 },
+    let start = LtTopoPose {
+        point: LtTopoPoint { x: 0.9, y: 0.7, z: 0.2 },
         yaw: 0.0,
         has_yaw: 0,
     };
-    let goal = LtMlsPose {
-        point: LtMlsPoint { x: 4.5, y: 1.5, z: 1.8 },
+    let goal = LtTopoPose {
+        point: LtTopoPoint { x: 4.5, y: 1.5, z: 1.8 },
         yaw: 0.0,
         has_yaw: 0,
     };
@@ -1525,7 +1523,7 @@ fn box_blocks_two_hop_disk() {
         }
     }
     let state = PlannerState::from_occupied_test(occ, scfg, gcfg);
-    let qcfg = LtMlsGroundConfig {
+    let qcfg = LtTopoGroundConfig {
         resolution: 0.20,
         robot_radius: 0.31,
         body_height: 0.74,
@@ -1536,13 +1534,13 @@ fn box_blocks_two_hop_disk() {
         max_iterations: 200_000,
         smooth: 1,
     };
-    let start = LtMlsPose {
-        point: LtMlsPoint { x: 0.9, y: 1.3, z: 0.2 },
+    let start = LtTopoPose {
+        point: LtTopoPoint { x: 0.9, y: 1.3, z: 0.2 },
         yaw: 0.0,
         has_yaw: 0,
     };
-    let goal = LtMlsPose {
-        point: LtMlsPoint { x: 3.3, y: 1.3, z: 0.2 },
+    let goal = LtTopoPose {
+        point: LtTopoPoint { x: 3.3, y: 1.3, z: 0.2 },
         yaw: 0.0,
         has_yaw: 0,
     };
@@ -1562,7 +1560,7 @@ fn box_blocks_two_hop_disk() {
     }
 }
 
-fn prod_planner_cfg(thunder_v4: bool) -> crate::planner::LtMlsPlannerConfig {
+fn prod_planner_cfg(thunder_v4: bool) -> crate::planner::LtTopoPlannerConfig {
     let mut cfg = crate::session::default_planner_config();
     if thunder_v4 {
         cfg.robot_radius = 0.31;
@@ -1583,7 +1581,7 @@ fn prod_planner_cfg(thunder_v4: bool) -> crate::planner::LtMlsPlannerConfig {
     crate::session::sanitize_planner_config(&cfg)
 }
 
-fn build_pcd_state(pcd: &str, cfg: &crate::planner::LtMlsPlannerConfig, res: f64) -> PlannerState {
+fn build_pcd_state(pcd: &str, cfg: &crate::planner::LtTopoPlannerConfig, res: f64) -> PlannerState {
     let (sc, gc, step_limit_m, clearance_m, _wall_clearance_cells) =
         crate::planner::derive_pcd_surface_and_graph_config(cfg, res).expect("pcd config");
     PlannerState::from_pcd_bytes_with_metric_test(
@@ -1696,13 +1694,13 @@ fn pcd_stair_z_phase_sweep() {
             let pcd = ascii_pcd_from_points(&pts);
             let state = build_pcd_state(&pcd, &cfg, res);
             let bounds = crate::planner::compute_metric_bounds(&state, &cfg, res);
-            let start = LtMlsPose {
-                point: LtMlsPoint { x: sf.0, y: sf.1, z: sf.2 + cfg.support_height_m },
+            let start = LtTopoPose {
+                point: LtTopoPoint { x: sf.0, y: sf.1, z: sf.2 + cfg.support_height_m },
                 yaw: 0.0,
                 has_yaw: 0,
             };
-            let goal = LtMlsPose {
-                point: LtMlsPoint { x: gf.0, y: gf.1, z: gf.2 + cfg.support_height_m },
+            let goal = LtTopoPose {
+                point: LtTopoPoint { x: gf.0, y: gf.1, z: gf.2 + cfg.support_height_m },
                 yaw: 0.0,
                 has_yaw: 0,
             };
@@ -1711,7 +1709,7 @@ fn pcd_stair_z_phase_sweep() {
                     .expect("plan_route");
             assert_eq!(
                 meta.outcome,
-                crate::planner::LT_MLS_OUTCOME_FOUND,
+                crate::planner::LT_TOPO_OUTCOME_FOUND,
                 "rise={rise:.2} z_off={z_off:.2} failed: stage={}",
                 meta.failure_stage
             );
@@ -1733,13 +1731,13 @@ fn pcd_rotated_noisy_stair_plans() {
             let cfg = prod_planner_cfg(thunder_v4);
             let state = build_pcd_state(&pcd, &cfg, res);
             let bounds = crate::planner::compute_metric_bounds(&state, &cfg, res);
-            let start = LtMlsPose {
-                point: LtMlsPoint { x: sf.0, y: sf.1, z: sf.2 + cfg.support_height_m },
+            let start = LtTopoPose {
+                point: LtTopoPoint { x: sf.0, y: sf.1, z: sf.2 + cfg.support_height_m },
                 yaw: 0.0,
                 has_yaw: 0,
             };
-            let goal = LtMlsPose {
-                point: LtMlsPoint { x: gf.0, y: gf.1, z: gf.2 + cfg.support_height_m },
+            let goal = LtTopoPose {
+                point: LtTopoPoint { x: gf.0, y: gf.1, z: gf.2 + cfg.support_height_m },
                 yaw: 0.0,
                 has_yaw: 0,
             };
@@ -1748,7 +1746,7 @@ fn pcd_rotated_noisy_stair_plans() {
                     .expect("plan_route");
             assert_eq!(
                 meta.outcome,
-                crate::planner::LT_MLS_OUTCOME_FOUND,
+                crate::planner::LT_TOPO_OUTCOME_FOUND,
                 "yaw={yaw_deg} thunder_v4={thunder_v4} failed: stage={}",
                 meta.failure_stage
             );
@@ -1767,25 +1765,25 @@ fn endpoint_z_snap_and_cross_floor() {
     let state = build_pcd_state(&pcd, &cfg, res);
     let bounds = crate::planner::compute_metric_bounds(&state, &cfg, res);
     let sh = cfg.support_height_m;
-    let start = LtMlsPose {
-        point: LtMlsPoint { x: sf.0, y: sf.1, z: sf.2 + sh },
+    let start = LtTopoPose {
+        point: LtTopoPoint { x: sf.0, y: sf.1, z: sf.2 + sh },
         yaw: 0.0,
         has_yaw: 0,
     };
     let ok_goals = [
-        ("edge raw PCD Z", LtMlsPoint { x: gf.0, y: 1.45, z: gf.2 }),
-        ("mid-stair wall raw Z", LtMlsPoint { x: 1.65, y: 0.85, z: 0.90 }),
-        ("mid-stair wall body Z", LtMlsPoint { x: 1.65, y: 0.85, z: 0.90 + sh }),
-        ("slightly off-edge body Z", LtMlsPoint { x: gf.0, y: 1.55, z: gf.2 + sh }),
+        ("edge raw PCD Z", LtTopoPoint { x: gf.0, y: 1.45, z: gf.2 }),
+        ("mid-stair wall raw Z", LtTopoPoint { x: 1.65, y: 0.85, z: 0.90 }),
+        ("mid-stair wall body Z", LtTopoPoint { x: 1.65, y: 0.85, z: 0.90 + sh }),
+        ("slightly off-edge body Z", LtTopoPoint { x: gf.0, y: 1.55, z: gf.2 + sh }),
     ];
     for (label, gp) in ok_goals {
-        let goal = LtMlsPose { point: gp, yaw: 0.0, has_yaw: 0 };
+        let goal = LtTopoPose { point: gp, yaw: 0.0, has_yaw: 0 };
         let (path, meta) =
             test_plan_route(&state, &cfg, res, bounds, start, goal, &[], &[])
                 .expect("plan_route");
         assert_eq!(
             meta.outcome,
-            crate::planner::LT_MLS_OUTCOME_FOUND,
+            crate::planner::LT_TOPO_OUTCOME_FOUND,
             "{label} must attach cleanly, got stage={}",
             meta.failure_stage
         );
@@ -1793,8 +1791,8 @@ fn endpoint_z_snap_and_cross_floor() {
     }
     // Cross-floor Z (1F Z at 2F XY) must still be rejected.
     for bad_z in [0.0, sh] {
-        let bad_goal = LtMlsPose {
-            point: LtMlsPoint { x: gf.0, y: gf.1, z: bad_z },
+        let bad_goal = LtTopoPose {
+            point: LtTopoPoint { x: gf.0, y: gf.1, z: bad_z },
             yaw: 0.0,
             has_yaw: 0,
         };
@@ -1803,10 +1801,10 @@ fn endpoint_z_snap_and_cross_floor() {
                 .expect("plan_route");
         assert_eq!(
             meta.outcome,
-            crate::planner::LT_MLS_OUTCOME_EXHAUSTED,
+            crate::planner::LT_TOPO_OUTCOME_EXHAUSTED,
             "cross-floor z={bad_z} must be rejected"
         );
-        assert_eq!(meta.endpoint_failure, crate::planner::LT_MLS_ENDPOINT_FAIL_GOAL_SNAP);
+        assert_eq!(meta.endpoint_failure, crate::planner::LT_TOPO_ENDPOINT_FAIL_GOAL_SNAP);
     }
 }
 
@@ -1836,14 +1834,14 @@ fn pcd_high_box_rejected_and_cached() {
         }
         let state = build_pcd_state(&ascii_pcd_from_points(&pts), &cfg, res);
         let bounds = crate::planner::compute_metric_bounds(&state, &cfg, res);
-        let start = LtMlsPose { point: LtMlsPoint { x: 0.8, y: 1.0, z: sh }, yaw: 0.0, has_yaw: 0 };
-        let goal = LtMlsPose { point: LtMlsPoint { x: 3.2, y: 1.0, z: sh }, yaw: 0.0, has_yaw: 0 };
+        let start = LtTopoPose { point: LtTopoPoint { x: 0.8, y: 1.0, z: sh }, yaw: 0.0, has_yaw: 0 };
+        let goal = LtTopoPose { point: LtTopoPoint { x: 3.2, y: 1.0, z: sh }, yaw: 0.0, has_yaw: 0 };
         let (_, meta) =
             test_plan_route(&state, &cfg, res, bounds, start, goal, &[], &[])
                 .expect("plan_route");
         assert_eq!(
             meta.outcome,
-            crate::planner::LT_MLS_OUTCOME_EXHAUSTED,
+            crate::planner::LT_TOPO_OUTCOME_EXHAUSTED,
             "full-width {curb_h:.2} m curb must not be climbed"
         );
     }
@@ -1864,12 +1862,12 @@ fn pcd_high_box_rejected_and_cached() {
     }
     let state = build_pcd_state(&ascii_pcd_from_points(&box_pts), &cfg, res);
     let bounds = crate::planner::compute_metric_bounds(&state, &cfg, res);
-    let start = LtMlsPose { point: LtMlsPoint { x: 0.8, y: 1.3, z: sh }, yaw: 0.0, has_yaw: 0 };
-    let goal = LtMlsPose { point: LtMlsPoint { x: 3.4, y: 1.3, z: sh }, yaw: 0.0, has_yaw: 0 };
+    let start = LtTopoPose { point: LtTopoPoint { x: 0.8, y: 1.3, z: sh }, yaw: 0.0, has_yaw: 0 };
+    let goal = LtTopoPose { point: LtTopoPoint { x: 3.4, y: 1.3, z: sh }, yaw: 0.0, has_yaw: 0 };
     let (route, meta) =
         test_plan_route(&state, &cfg, res, bounds, start, goal, &[], &[])
             .expect("detour plan");
-    assert_eq!(meta.outcome, crate::planner::LT_MLS_OUTCOME_FOUND);
+    assert_eq!(meta.outcome, crate::planner::LT_TOPO_OUTCOME_FOUND);
     for p in &route {
         let dx = (1.80 - p.point.x).max(0.0).max(p.point.x - 2.40);
         let dy = (1.00 - p.point.y).max(0.0).max(p.point.y - 1.60);
@@ -1887,19 +1885,19 @@ fn pcd_high_box_rejected_and_cached() {
     }
     // Goal placed on top of the 0.40 m box must fail instead of snapping to the floor.
     let top_goal =
-        LtMlsPose { point: LtMlsPoint { x: 2.10, y: 1.30, z: 0.40 + sh }, yaw: 0.0, has_yaw: 0 };
+        LtTopoPose { point: LtTopoPoint { x: 2.10, y: 1.30, z: 0.40 + sh }, yaw: 0.0, has_yaw: 0 };
     let (_, top_meta) =
         test_plan_route(&state, &cfg, res, bounds, start, top_goal, &[], &[])
             .expect("box top plan");
     assert_eq!(
         top_meta.outcome,
-        crate::planner::LT_MLS_OUTCOME_EXHAUSTED,
+        crate::planner::LT_TOPO_OUTCOME_EXHAUSTED,
         "goal atop 0.40 m box must be rejected"
     );
 
     // C) v5 cache round-trip preserves occupied_z, metric_step_limit_m, and exact route parity.
     let cache_path = std::env::temp_dir().join(format!(
-        "lingtu_mls_v5_box_{}.bin",
+        "lingtu_toponav_v5_box_{}.bin",
         std::process::id()
     ));
     let profile = crate::session::preparation_profile(&cfg);
@@ -1926,12 +1924,12 @@ fn pcd_high_box_rejected_and_cached() {
     let (r_route, r_meta) =
         test_plan_route(&restored, &cfg, res, bounds, start, goal, &[], &[])
             .expect("cached detour");
-    assert_eq!(r_meta.outcome, crate::planner::LT_MLS_OUTCOME_FOUND);
+    assert_eq!(r_meta.outcome, crate::planner::LT_TOPO_OUTCOME_FOUND);
     assert_eq!(r_route.len(), route.len());
     let (_, r_top_meta) =
         test_plan_route(&restored, &cfg, res, bounds, start, top_goal, &[], &[])
             .expect("cached box top");
-    assert_eq!(r_top_meta.outcome, crate::planner::LT_MLS_OUTCOME_EXHAUSTED);
+    assert_eq!(r_top_meta.outcome, crate::planner::LT_TOPO_OUTCOME_EXHAUSTED);
 }
 
 // Flat-floor voxel max_z jitter with max_slope enabled must not reject wall-adjacent hops.
@@ -1952,12 +1950,12 @@ fn flat_jitter_with_slope_limit() {
     }
     let state = build_pcd_state(&ascii_pcd_from_points(&pts), &cfg, res);
     let bounds = crate::planner::compute_metric_bounds(&state, &cfg, res);
-    let start = LtMlsPose { point: LtMlsPoint { x: 0.45, y: 0.95, z: 0.0 }, yaw: 0.0, has_yaw: 0 };
-    let goal = LtMlsPose { point: LtMlsPoint { x: 3.65, y: 0.95, z: 0.0 }, yaw: 0.0, has_yaw: 0 };
+    let start = LtTopoPose { point: LtTopoPoint { x: 0.45, y: 0.95, z: 0.0 }, yaw: 0.0, has_yaw: 0 };
+    let goal = LtTopoPose { point: LtTopoPoint { x: 3.65, y: 0.95, z: 0.0 }, yaw: 0.0, has_yaw: 0 };
     let (route, meta) =
         test_plan_route(&state, &cfg, res, bounds, start, goal, &[], &[])
             .expect("plan flat jitter");
-    assert_eq!(meta.outcome, crate::planner::LT_MLS_OUTCOME_FOUND);
+    assert_eq!(meta.outcome, crate::planner::LT_TOPO_OUTCOME_FOUND);
     assert!(route.len() >= 2);
 }
 
@@ -1981,7 +1979,7 @@ fn metric_waypoint_z_no_phantom_jump() {
     let bounds = crate::planner::compute_metric_bounds(&state, &cfg, res);
 
     // Unsmoothed ground query outputs real metric elevations (~0.09 -> ~0.31), never 0.00 -> 0.40.
-    let gcfg = LtMlsGroundConfig {
+    let gcfg = LtTopoGroundConfig {
         resolution: res,
         robot_radius: cfg.robot_radius,
         body_height: 0.70,
@@ -1994,8 +1992,8 @@ fn metric_waypoint_z_no_phantom_jump() {
     };
     let raw = state
         .query_ground(
-            LtMlsPose { point: LtMlsPoint { x: 0.6, y: 1.0, z: 0.09 }, yaw: 0.0, has_yaw: 0 },
-            LtMlsPose { point: LtMlsPoint { x: 3.4, y: 1.0, z: 0.31 }, yaw: 0.0, has_yaw: 0 },
+            LtTopoPose { point: LtTopoPoint { x: 0.6, y: 1.0, z: 0.09 }, yaw: 0.0, has_yaw: 0 },
+            LtTopoPose { point: LtTopoPoint { x: 3.4, y: 1.0, z: 0.31 }, yaw: 0.0, has_yaw: 0 },
             gcfg,
             &[],
             || false,
@@ -2009,12 +2007,12 @@ fn metric_waypoint_z_no_phantom_jump() {
     }
 
     // Smoothed lifted plan_route keeps exact metric elevation + support_height_m.
-    let start = LtMlsPose { point: LtMlsPoint { x: 0.6, y: 1.0, z: 0.09 + sh }, yaw: 0.0, has_yaw: 0 };
-    let goal = LtMlsPose { point: LtMlsPoint { x: 3.4, y: 1.0, z: 0.31 + sh }, yaw: 0.0, has_yaw: 0 };
+    let start = LtTopoPose { point: LtTopoPoint { x: 0.6, y: 1.0, z: 0.09 + sh }, yaw: 0.0, has_yaw: 0 };
+    let goal = LtTopoPose { point: LtTopoPoint { x: 3.4, y: 1.0, z: 0.31 + sh }, yaw: 0.0, has_yaw: 0 };
     let (route, meta) =
         test_plan_route(&state, &cfg, res, bounds, start, goal, &[], &[])
             .expect("plan_route");
-    assert_eq!(meta.outcome, crate::planner::LT_MLS_OUTCOME_FOUND);
+    assert_eq!(meta.outcome, crate::planner::LT_TOPO_OUTCOME_FOUND);
     assert!((route.first().unwrap().point.z - (0.09 + sh)).abs() < 0.02);
     assert!((route.last().unwrap().point.z - (0.31 + sh)).abs() < 0.02);
     for w in route.windows(2) {
@@ -2049,7 +2047,7 @@ fn clear_observed_keeps_metric_floor_z() {
         }
     }
     let pcd_path = std::env::temp_dir().join(format!(
-        "lingtu_mls_p12_clear_{}.pcd",
+        "lingtu_toponav_p12_clear_{}.pcd",
         std::process::id()
     ));
     std::fs::write(&pcd_path, ascii_pcd_from_points(&pts)).expect("write temp pcd");
@@ -2060,8 +2058,8 @@ fn clear_observed_keeps_metric_floor_z() {
     };
     let session = crate::session::PlannerSession::new(None);
     let mut req = crate::session::PlanRequest {
-        start: LtMlsPose { point: LtMlsPoint { x: 0.6, y: 1.0, z: 0.125 + sh }, yaw: 0.0, has_yaw: 0 },
-        goal: LtMlsPose { point: LtMlsPoint { x: 3.4, y: 1.0, z: 0.425 + sh }, yaw: 0.0, has_yaw: 0 },
+        start: LtTopoPose { point: LtTopoPoint { x: 0.6, y: 1.0, z: 0.125 + sh }, yaw: 0.0, has_yaw: 0 },
+        goal: LtTopoPose { point: LtTopoPoint { x: 3.4, y: 1.0, z: 0.425 + sh }, yaw: 0.0, has_yaw: 0 },
         options: cfg,
         temporary_overlay: Default::default(),
     };
@@ -2086,7 +2084,7 @@ fn clear_observed_keeps_metric_floor_z() {
     let after = session.run(&pcd_path, &id, &req, &[], || false).expect("after curb plan");
     assert!(!after.ok, "0.300 m curb must remain rejected after clear_observed");
     // Cleared 0.125 m region itself must now be reachable.
-    req.goal.point = LtMlsPoint { x: 1.70, y: 1.0, z: 0.125 + sh };
+    req.goal.point = LtTopoPoint { x: 1.70, y: 1.0, z: 0.125 + sh };
     let cleared_ok = session.run(&pcd_path, &id, &req, &[], || false).expect("cleared floor plan");
     assert!(cleared_ok.ok, "cleared floor must be reachable");
     let _ = std::fs::remove_file(&pcd_path);
@@ -2111,20 +2109,20 @@ fn off_surface_rejects_upward_platform() {
     let bounds = crate::planner::compute_metric_bounds(&state, &cfg, res);
 
     // Goal in unsupported void at z = 0.00 + sh, 0.15 m off the 0.40 m platform edge -> rejected.
-    let plat_pose = LtMlsPose { point: LtMlsPoint { x: 3.0, y: 1.0, z: 0.40 + sh }, yaw: 0.0, has_yaw: 0 };
-    let void_low = LtMlsPose { point: LtMlsPoint { x: 1.85, y: 1.0, z: 0.00 + sh }, yaw: 0.0, has_yaw: 0 };
+    let plat_pose = LtTopoPose { point: LtTopoPoint { x: 3.0, y: 1.0, z: 0.40 + sh }, yaw: 0.0, has_yaw: 0 };
+    let void_low = LtTopoPose { point: LtTopoPoint { x: 1.85, y: 1.0, z: 0.00 + sh }, yaw: 0.0, has_yaw: 0 };
     let (_, g_meta) =
         test_plan_route(&state, &cfg, res, bounds, plat_pose, void_low, &[], &[])
             .expect("void goal plan");
-    assert_eq!(g_meta.outcome, crate::planner::LT_MLS_OUTCOME_EXHAUSTED);
-    assert_eq!(g_meta.endpoint_failure, crate::planner::LT_MLS_ENDPOINT_FAIL_GOAL_SNAP);
+    assert_eq!(g_meta.outcome, crate::planner::LT_TOPO_OUTCOME_EXHAUSTED);
+    assert_eq!(g_meta.endpoint_failure, crate::planner::LT_TOPO_ENDPOINT_FAIL_GOAL_SNAP);
 
     // Symmetric unsupported start 0.40 m below the platform edge -> rejected.
     let (_, s_meta) =
         test_plan_route(&state, &cfg, res, bounds, void_low, plat_pose, &[], &[])
             .expect("void start plan");
-    assert_eq!(s_meta.outcome, crate::planner::LT_MLS_OUTCOME_EXHAUSTED);
-    assert_eq!(s_meta.endpoint_failure, crate::planner::LT_MLS_ENDPOINT_FAIL_START_SNAP);
+    assert_eq!(s_meta.outcome, crate::planner::LT_TOPO_OUTCOME_EXHAUSTED);
+    assert_eq!(s_meta.endpoint_failure, crate::planner::LT_TOPO_ENDPOINT_FAIL_START_SNAP);
 
     // Session reached_goal must enforce terminal_goal_z_tolerance_m alongside XY tolerance.
     let mut floor_pts = Vec::new();
@@ -2134,7 +2132,7 @@ fn off_surface_rejects_upward_platform() {
         }
     }
     let pcd_path = std::env::temp_dir().join(format!(
-        "lingtu_mls_p13_ztol_{}.pcd",
+        "lingtu_toponav_p13_ztol_{}.pcd",
         std::process::id()
     ));
     std::fs::write(&pcd_path, ascii_pcd_from_points(&floor_pts)).expect("write floor pcd");
@@ -2147,9 +2145,9 @@ fn off_surface_rejects_upward_platform() {
     let mut loose_cfg = cfg;
     loose_cfg.terminal_goal_z_tolerance_m = 0.75;
     let mut req = crate::session::PlanRequest {
-        start: LtMlsPose { point: LtMlsPoint { x: 0.5, y: 0.5, z: sh }, yaw: 0.0, has_yaw: 0 },
+        start: LtTopoPose { point: LtTopoPoint { x: 0.5, y: 0.5, z: sh }, yaw: 0.0, has_yaw: 0 },
         // Wall-adjacent raw-PCD goal at z=0.0 lifts to z=sh (0.35 m Z error).
-        goal: LtMlsPose { point: LtMlsPoint { x: 1.95, y: 0.5, z: 0.0 }, yaw: 0.0, has_yaw: 0 },
+        goal: LtTopoPose { point: LtTopoPoint { x: 1.95, y: 0.5, z: 0.0 }, yaw: 0.0, has_yaw: 0 },
         options: loose_cfg,
         temporary_overlay: Default::default(),
     };
@@ -2189,14 +2187,14 @@ fn coarse_res_rejects_same_layer_curb() {
         "coarse res=0.40 > limit=0.26 must activate flat metric edge checks"
     );
     let bounds = crate::planner::compute_metric_bounds(&state, &cfg, res);
-    let start = LtMlsPose { point: LtMlsPoint { x: 0.8, y: 1.2, z: 0.21 + sh }, yaw: 0.0, has_yaw: 0 };
-    let goal = LtMlsPose { point: LtMlsPoint { x: 4.0, y: 1.2, z: 0.56 + sh }, yaw: 0.0, has_yaw: 0 };
+    let start = LtTopoPose { point: LtTopoPoint { x: 0.8, y: 1.2, z: 0.21 + sh }, yaw: 0.0, has_yaw: 0 };
+    let goal = LtTopoPose { point: LtTopoPoint { x: 4.0, y: 1.2, z: 0.56 + sh }, yaw: 0.0, has_yaw: 0 };
     let (_, meta) =
         test_plan_route(&state, &cfg, res, bounds, start, goal, &[], &[])
             .expect("coarse curb plan");
     assert_eq!(
         meta.outcome,
-        crate::planner::LT_MLS_OUTCOME_EXHAUSTED,
+        crate::planner::LT_TOPO_OUTCOME_EXHAUSTED,
         "same-layer 0.35 m curb at res=0.40 must not be traversed"
     );
 
@@ -2212,8 +2210,8 @@ fn coarse_res_rejects_same_layer_curb() {
     }
     let box_state = build_pcd_state(&ascii_pcd_from_points(&box_pts), &cfg, res);
     let box_bounds = crate::planner::compute_metric_bounds(&box_state, &cfg, res);
-    let b_start = LtMlsPose { point: LtMlsPoint { x: 0.8, y: 2.4, z: 0.21 + sh }, yaw: 0.0, has_yaw: 0 };
-    let b_goal = LtMlsPose { point: LtMlsPoint { x: 5.6, y: 2.4, z: 0.21 + sh }, yaw: 0.0, has_yaw: 0 };
+    let b_start = LtTopoPose { point: LtTopoPoint { x: 0.8, y: 2.4, z: 0.21 + sh }, yaw: 0.0, has_yaw: 0 };
+    let b_goal = LtTopoPose { point: LtTopoPoint { x: 5.6, y: 2.4, z: 0.21 + sh }, yaw: 0.0, has_yaw: 0 };
     let (detour, d_meta) = test_plan_route(
         &box_state,
         &cfg,
@@ -2225,7 +2223,7 @@ fn coarse_res_rejects_same_layer_curb() {
         &[],
     )
     .expect("coarse island detour");
-    assert_eq!(d_meta.outcome, crate::planner::LT_MLS_OUTCOME_FOUND);
+    assert_eq!(d_meta.outcome, crate::planner::LT_TOPO_OUTCOME_FOUND);
     assert!(detour.len() > 2, "must detour around same-layer 0.35 m island");
     for wp in &detour {
         let on_island = (2.4..=3.6).contains(&wp.point.x) && (1.6..=3.2).contains(&wp.point.y);
@@ -2252,9 +2250,9 @@ fn nogo_respects_body_offset() {
     cfg.body_clearance_below_m = 0.10;
     cfg.body_clearance_above_m = 0.24;
     let (state, bounds) = planner_state_from_cells(occupied, &cfg, res);
-    let no_go = [LtMlsMetricRegion {
-        min: LtMlsPoint { x: -0.20, y: -0.20, z: 0.0 },
-        max: LtMlsPoint { x: 0.20, y: 0.20, z: 1.0 },
+    let no_go = [LtTopoMetricRegion {
+        min: LtTopoPoint { x: -0.20, y: -0.20, z: 0.0 },
+        max: LtTopoPoint { x: 0.20, y: 0.20, z: 1.0 },
     }];
     let reach = cfg.robot_radius + cfg.body_offset_m;
 
@@ -2270,7 +2268,7 @@ fn nogo_respects_body_offset() {
         &[],
     )
     .expect("plan_route succeeds");
-    assert_eq!(meta.outcome, planner::LT_MLS_OUTCOME_FOUND);
+    assert_eq!(meta.outcome, planner::LT_TOPO_OUTCOME_FOUND);
     for wp in &route {
         let dx = (no_go[0].min.x - wp.point.x).max(0.0).max(wp.point.x - no_go[0].max.x);
         let dy = (no_go[0].min.y - wp.point.y).max(0.0).max(wp.point.y - no_go[0].max.y);
@@ -2294,16 +2292,16 @@ fn nogo_respects_body_offset() {
     )
     .expect("plan_route returns blocked meta");
     assert!(blocked_route.is_empty());
-    assert_eq!(blocked_meta.outcome, planner::LT_MLS_OUTCOME_EXHAUSTED);
+    assert_eq!(blocked_meta.outcome, planner::LT_TOPO_OUTCOME_EXHAUSTED);
     assert_eq!(
         blocked_meta.start_failure,
-        planner::LT_MLS_TRAV_FAIL_EXTERNAL_PREBLOCKED_BODY
+        planner::LT_TOPO_TRAV_FAIL_EXTERNAL_PREBLOCKED_BODY
     );
 }
 
 #[test]
 #[ignore]
-fn bench_lane2_mls() {
+fn bench_lane2_toponav() {
     use std::hint::black_box;
     use std::time::Instant;
 
@@ -2340,7 +2338,7 @@ fn bench_lane2_mls() {
         }
     }
     let state = PlannerState::from_occupied_test(occ.clone(), scfg, gcfg);
-    let qcfg = LtMlsGroundConfig {
+    let qcfg = LtTopoGroundConfig {
         resolution: 0.20,
         robot_radius: 0.31,
         body_height: 0.74,
@@ -2351,20 +2349,20 @@ fn bench_lane2_mls() {
         max_iterations: 200_000,
         smooth: 1,
     };
-    let start = LtMlsPose {
-        point: LtMlsPoint { x: 1.5, y: 16.0, z: 0.2 },
+    let start = LtTopoPose {
+        point: LtTopoPoint { x: 1.5, y: 16.0, z: 0.2 },
         yaw: 0.0,
         has_yaw: 0,
     };
-    let goal = LtMlsPose {
-        point: LtMlsPoint { x: 30.5, y: 16.0, z: 0.2 },
+    let goal = LtTopoPose {
+        point: LtTopoPoint { x: 30.5, y: 16.0, z: 0.2 },
         yaw: 0.0,
         has_yaw: 0,
     };
     let _ = state.query_ground(start, goal, qcfg, &[], || false).expect("warmup");
 
     // 1. Cache save + load round-trip on 160x160 state.
-    let cache_path = std::env::temp_dir().join(format!("lingtu_bench_mls_{}.bin", std::process::id()));
+    let cache_path = std::env::temp_dir().join(format!("lingtu_bench_topo_{}.bin", std::process::id()));
     let profile = [0.20_f64, 0.31, 0.74, 0.23];
     let cmeta = CacheMeta {
         map_id: "bench_160",
@@ -2410,8 +2408,8 @@ fn bench_lane2_mls() {
         }
     }
     let corr_state = PlannerState::from_occupied_test(corr, scfg, gcfg_dense);
-    let cs = LtMlsPose { point: LtMlsPoint { x: 0.7, y: 0.7, z: 0.2 }, yaw: 0.0, has_yaw: 0 };
-    let cg = LtMlsPose { point: LtMlsPoint { x: 119.1, y: 0.7, z: 0.2 }, yaw: 0.0, has_yaw: 0 };
+    let cs = LtTopoPose { point: LtTopoPoint { x: 0.7, y: 0.7, z: 0.2 }, yaw: 0.0, has_yaw: 0 };
+    let cg = LtTopoPose { point: LtTopoPoint { x: 119.1, y: 0.7, z: 0.2 }, yaw: 0.0, has_yaw: 0 };
     let _ = corr_state.query_ground(cs, cg, qcfg, &[], || false).expect("corr warmup");
     let t_corr = Instant::now();
     for _ in 0..10 {
@@ -2421,7 +2419,7 @@ fn bench_lane2_mls() {
     let corr_smooth_ms = t_corr.elapsed().as_secs_f64() * 1e3 / 10.0;
 
     println!(
-        "[LANE2_BENCH mls_core] cache_save={cache_save_ms:.3}ms | cache_load={cache_load_ms:.3}ms | corr_smooth_600={corr_smooth_ms:.3}ms"
+        "[LANE2_BENCH toponav] cache_save={cache_save_ms:.3}ms | cache_load={cache_load_ms:.3}ms | corr_smooth_600={corr_smooth_ms:.3}ms"
     );
 }
 
@@ -2475,7 +2473,7 @@ fn narrow_45deg_stair_hole_and_slope() {
     for p in &pts {
         pcd.push_str(&format!("{:.4} {:.4} {:.4}\n", p[0], p[1], p[2]));
     }
-    let dir = std::env::temp_dir().join(format!("lingtu_mls_narrow45_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("lingtu_toponav_narrow45_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let map_path = dir.join("map.pcd");
@@ -2581,7 +2579,7 @@ fn narrow_walled_stair_soft_clearance() {
             horizontal_hop_cells: 2,
         },
     );
-    let cfg = LtMlsGroundConfig {
+    let cfg = LtTopoGroundConfig {
         resolution: res,
         robot_radius: 0.30,
         body_height: 0.60,
@@ -2641,12 +2639,12 @@ fn narrow_walled_stair_soft_clearance() {
             ..GraphConfig::default()
         },
     );
-    let flat_cfg = LtMlsGroundConfig {
+    let flat_cfg = LtTopoGroundConfig {
         resolution: 0.20,
         robot_radius: 0.20,
         body_height: 0.60,
         max_snap_cells: 2,
-        ..LtMlsGroundConfig::default()
+        ..LtTopoGroundConfig::default()
     };
     assert!(
         flat_state
@@ -2705,7 +2703,7 @@ fn cross_z_stair_gap_bridge() {
             },
         )
     };
-    let cfg = LtMlsGroundConfig {
+    let cfg = LtTopoGroundConfig {
         resolution: 0.20,
         robot_radius: 0.15,
         body_height: 0.60,
@@ -2866,7 +2864,7 @@ fn stride2_keeps_narrow_stair() {
             occupied.push(SurfaceCell::new(x, y, 6));
         }
     }
-    let cfg = LtMlsGroundConfig {
+    let cfg = LtTopoGroundConfig {
         resolution: 0.20,
         robot_radius: 0.20,
         body_height: 0.60,
@@ -2963,7 +2961,7 @@ fn prewarm_alt_cold_and_cache() {
         voxel_resolution_override_m: 0.0,
     };
     let path = std::env::temp_dir().join(format!(
-        "lingtu_mls_prewarm_alt_{}_{}.bin",
+        "lingtu_toponav_prewarm_alt_{}_{}.bin",
         std::process::id(),
         state.artifact().graph.nodes.len()
     ));
@@ -2975,7 +2973,7 @@ fn prewarm_alt_cold_and_cache() {
     assert!(rqs.has_warm_landmarks(), "warm cache load must pre-warm ALT landmarks before query #1");
     assert!(rqs.has_warm_stair_exempt(), "warm cache load must pre-warm stair_exempt");
 
-    let gcfg = LtMlsGroundConfig {
+    let gcfg = LtTopoGroundConfig {
         resolution: 0.20,
         robot_radius: 0.25,
         body_height: 0.60,
@@ -3056,7 +3054,7 @@ fn ramp_pinch_stair_exempt() {
     )
     .expect("build ramp pinch state");
 
-    let gcfg = LtMlsGroundConfig {
+    let gcfg = LtTopoGroundConfig {
         resolution: 0.20,
         robot_radius: 0.25,
         body_height: 0.60,
@@ -3184,20 +3182,20 @@ fn metric_headroom_z_phase_invariant() {
             for (label, cfg, expect_ok) in [("go2", &go2, go2_expect), ("v4", &v4, v4_expect)] {
                 let state = build_pcd_state(&pcd, cfg, res);
                 let bounds = crate::planner::compute_metric_bounds(&state, cfg, res);
-                let start = LtMlsPose {
-                    point: LtMlsPoint { x: 0.6, y: 1.0, z: dz + cfg.support_height_m },
+                let start = LtTopoPose {
+                    point: LtTopoPoint { x: 0.6, y: 1.0, z: dz + cfg.support_height_m },
                     yaw: 0.0,
                     has_yaw: 0,
                 };
-                let goal = LtMlsPose {
-                    point: LtMlsPoint { x: 3.4, y: 1.0, z: dz + cfg.support_height_m },
+                let goal = LtTopoPose {
+                    point: LtTopoPoint { x: 3.4, y: 1.0, z: dz + cfg.support_height_m },
                     yaw: 0.0,
                     has_yaw: 0,
                 };
                 let (_, meta) =
                     test_plan_route(&state, cfg, res, bounds, start, goal, &[], &[])
                         .expect("plan_route");
-                let ok = meta.outcome == crate::planner::LT_MLS_OUTCOME_FOUND;
+                let ok = meta.outcome == crate::planner::LT_TOPO_OUTCOME_FOUND;
                 assert_eq!(
                     ok, expect_ok,
                     "{label} gap={gap_m:.2}m shift={dz:.2}m: expected ok={expect_ok}, got outcome={}",
@@ -3224,13 +3222,13 @@ fn metric_headroom_z_phase_invariant() {
         }
         let state = build_pcd_state(&ascii_pcd_from_points(&pts), &go2, res);
         let bounds = crate::planner::compute_metric_bounds(&state, &go2, res);
-        let start = LtMlsPose {
-            point: LtMlsPoint { x: 0.6, y: 1.0, z: dz + go2.support_height_m },
+        let start = LtTopoPose {
+            point: LtTopoPoint { x: 0.6, y: 1.0, z: dz + go2.support_height_m },
             yaw: 0.0,
             has_yaw: 0,
         };
-        let goal = LtMlsPose {
-            point: LtMlsPoint { x: 3.4, y: 1.0, z: dz + go2.support_height_m },
+        let goal = LtTopoPose {
+            point: LtTopoPoint { x: 3.4, y: 1.0, z: dz + go2.support_height_m },
             yaw: 0.0,
             has_yaw: 0,
         };
@@ -3239,7 +3237,7 @@ fn metric_headroom_z_phase_invariant() {
                 .expect("plan_route");
         assert_eq!(
             meta.outcome,
-            crate::planner::LT_MLS_OUTCOME_EXHAUSTED,
+            crate::planner::LT_TOPO_OUTCOME_EXHAUSTED,
             "0.35 m curb must remain blocked at shift={dz:.2}m"
         );
     }
@@ -3310,7 +3308,7 @@ fn ghost_cleared_lintel_table_blocked() {
         let (_, meta) =
             test_plan_route(&state, &cfg, res, bounds, start, goal, &[], &[])
                 .expect("plan_route");
-        meta.outcome == crate::planner::LT_MLS_OUTCOME_FOUND
+        meta.outcome == crate::planner::LT_TOPO_OUTCOME_FOUND
     };
 
     // (a) Isolated floating ghost spanning hallway center (0.65..1.45 m) -> filtered -> PASSES!
@@ -3367,7 +3365,7 @@ fn ghost_cleared_lintel_table_blocked() {
 fn offline_prebuild_and_stacked_stair_poses() {
     use std::fmt::Write as _;
     let tmp = std::env::temp_dir().join(format!(
-        "lingtu_mls_offline_stair_{}",
+        "lingtu_toponav_offline_stair_{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&tmp);

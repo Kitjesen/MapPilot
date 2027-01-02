@@ -1,4 +1,4 @@
-//! Fast zero-dependency integer hashing and flat 2D column grids for `mls_core`.
+//! Fast zero-dependency integer hashing and flat 2D column grids for `toponav`.
 
 pub(crate) use lingtu_map_io::common::{
     fast_map_with_capacity, fast_set_with_capacity, FastHashMap, FastHashSet,
@@ -119,7 +119,7 @@ impl RadixHeap {
 /// so hyperthreads do not halve private L2 caches.
 pub(crate) fn compute_workers() -> usize {
     let hw = std::thread::available_parallelism().map_or(1, |n| n.get()).max(1);
-    match std::env::var("LINGTU_MLS_THREADS")
+    match std::env::var("LINGTU_TOPO_THREADS")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
     {
@@ -134,7 +134,7 @@ pub(crate) fn compute_workers() -> usize {
 /// where SMT hides L2/L3 miss latency without OS thread-creation overhead.
 pub(crate) fn compute_workers_smt() -> usize {
     let hw = std::thread::available_parallelism().map_or(1, |n| n.get()).max(1);
-    match std::env::var("LINGTU_MLS_THREADS")
+    match std::env::var("LINGTU_TOPO_THREADS")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
     {

@@ -2,7 +2,7 @@
 """Full-stack MuJoCo 4.1 multi-point navigation evaluation in the 3,000 m2 corporate office.
 
 Wires real ThunderV4 RL quadruped physics + Mid-360 raycast LiDAR (`native_dds_sensors.py`)
-<-> Zenoh <-> native Rust `navd` (3D MLS + MPPI-3D + SCAN) <-> native Rust `lingtu_gateway`
+<-> Zenoh <-> native Rust `navd` (TopoNav3D + MPPI-3D + SCAN) <-> native Rust `lingtu_gateway`
 <-> HTTP `LingTuClient` multi-point APIs.
 
 Scenarios:
@@ -444,7 +444,7 @@ def run_scenario(
         return p
 
     try:
-        # 1. Native Rust navd (3D MLS + MPPI-3D + SCAN + multi-point waypoint mission controller)
+        # 1. Native Rust navd (TopoNav3D + MPPI-3D + SCAN + multi-point waypoint mission controller)
         spawn(
             "navd",
             [
@@ -455,14 +455,14 @@ def run_scenario(
                 "--map", str(map_pcd.resolve()),
                 "--collision-cylinder-radius-m", "0.32",
                 "--collision-cylinder-offset-m", "0.0",
-                "--octo-max-iterations", "400000",
-                "--octo-ground-support", "true",
-                "--octo-support-height-m", "0.45",
-                "--octo-support-height-tolerance-m", "0.14",
-                "--octo-support-depth-cells", "2",
-                "--octo-max-step-height-m", "0.25",
-                "--octo-terminal-goal-xy-tolerance-m", "0.55",
-                "--octo-terminal-goal-z-tolerance-m", "0.75",
+                "--topo-max-iterations", "400000",
+                "--topo-ground-support", "true",
+                "--topo-support-height-m", "0.45",
+                "--topo-support-height-tolerance-m", "0.14",
+                "--topo-support-depth-cells", "2",
+                "--topo-max-step-height-m", "0.25",
+                "--topo-terminal-goal-xy-tolerance-m", "0.55",
+                "--topo-terminal-goal-z-tolerance-m", "0.75",
                 "--max-speed-mps", "1.15",
                 "--max-accel-mps2", "1.2",
                 "--tick-hz", "100",

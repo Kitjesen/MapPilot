@@ -2450,8 +2450,8 @@ pub(crate) fn prune_points_to_trajectory_envelope_in_place(
     orig_len - total_kept
 }
 
-fn resolve_mls_prebuild_binary() -> Result<Option<PathBuf>, &'static str> {
-    if let Ok(raw) = std::env::var("LINGTU_MLS_PREBUILD_BIN") {
+fn resolve_toponav_prebuild_binary() -> Result<Option<PathBuf>, &'static str> {
+    if let Ok(raw) = std::env::var("LINGTU_TOPO_PREBUILD_BIN") {
         let trimmed = raw.trim();
         if matches!(
             trimmed.to_ascii_lowercase().as_str(),
@@ -2468,7 +2468,7 @@ fn resolve_mls_prebuild_binary() -> Result<Option<PathBuf>, &'static str> {
             };
         }
     }
-    let bin_name = format!("octoplanner3d_headless{}", std::env::consts::EXE_SUFFIX);
+    let bin_name = format!("toponav3d_headless{}", std::env::consts::EXE_SUFFIX);
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let direct = dir.join(&bin_name);
@@ -2486,11 +2486,11 @@ fn resolve_mls_prebuild_binary() -> Result<Option<PathBuf>, &'static str> {
     Ok(None)
 }
 
-/// Invoke sibling `octoplanner3d_headless --prebuild` on the staged `map.pcd` (+ sibling
+/// Invoke sibling `toponav3d_headless --prebuild` on the staged `map.pcd` (+ sibling
 /// `poses.txt`) to populate `staging_dir/.nav/` before atomic commit. Keeps `maps_rt`
 /// acyclic (no crate dependency on `nav/`) and fails soft so map saving never blocks if
 /// the optional planner binary is unavailable.
-fn prebuild_mls_nav_cache(
+fn prebuild_toponav_cache(
     staging_dir: &Path,
     map_id: &str,
     frame_id: &str,
@@ -2505,10 +2505,10 @@ fn prebuild_mls_nav_cache(
     if !map_pcd.is_file() {
         return json!({ "performed": false, "skipped_reason": "missing_map_pcd" });
     }
-    let bin = match resolve_mls_prebuild_binary() {
+    let bin = match resolve_toponav_prebuild_binary() {
         Ok(Some(path)) => path,
         Ok(None) => PathBuf::from(format!(
-            "octoplanner3d_headless{}",
+            "toponav3d_headless{}",
             std::env::consts::EXE_SUFFIX
         )),
         Err(reason) => return json!({ "performed": false, "skipped_reason": reason }),
@@ -3045,24 +3045,24 @@ where
     }
     let orientation = estimate_map_orientation_json(&pts, &staging_dir.join("poses.txt"));
     on_phase("PREBUILD", 0.88, "prebuilding 3D navigation cache");
-    let mls_prebuild = prebuild_mls_nav_cache(&staging_dir, &id, &frame, &is_cancelled);
+    let toponav_prebuild = prebuild_toponav_cache(&staging_dir, &id, &frame, &is_cancelled);
     if is_cancelled() {
         return Err("cancelled".into());
     }
-    if mls_prebuild
+    if toponav_prebuild
         .get("performed")
         .and_then(Value::as_bool)
         .unwrap_or(false)
     {
-        artifacts["mls_nav_cache"] = json!({
+        artifacts["toponav_cache"] = json!({
             "path": ".nav",
             "frame_id": frame,
-            "data_source": "octoplanner3d_headless",
+            "data_source": "toponav3d_headless",
             "source_profile": "save_map",
-            "resolution_m": mls_prebuild.get("resolution_m"),
-            "nodes": mls_prebuild.get("nodes"),
-            "edges": mls_prebuild.get("edges"),
-            "trajectory_poses": mls_prebuild.get("trajectory_poses"),
+            "resolution_m": toponav_prebuild.get("resolution_m"),
+            "nodes": toponav_prebuild.get("nodes"),
+            "edges": toponav_prebuild.get("edges"),
+            "trajectory_poses": toponav_prebuild.get("trajectory_poses"),
         });
     }
     let mut metadata = json!({
@@ -3077,7 +3077,7 @@ where
         "capture": capture_json_val.clone(),
         "orientation": orientation,
         "floor_leveling": floor_leveling,
-        "mls_prebuild": mls_prebuild.clone(),
+        "toponav_prebuild": toponav_prebuild.clone(),
         "pgo": {
             "performed": pgo_outcome.performed,
             "code": pgo_outcome.code,
@@ -3206,7 +3206,7 @@ where
             "vertical_glass_skip_reason": vertical_glass_skip_reason.as_deref(),
         },
         "envelope_prune": envelope_prune,
-        "mls_prebuild": mls_prebuild,
+        "toponav_prebuild": toponav_prebuild,
         "scene_type": scene_type.as_str(),
         "capture": capture_json_val,
         "audit": audit_json_val,
@@ -4679,7 +4679,7 @@ mod tests {
     }
 
     #[test]
-    fn save_commit_prebuilds_mls_nav_cache() {
+    fn save_commit_prebuilds_toponav_cache() {
         let tmp = std::env::temp_dir().join(format!(
             "lingtu_save_prebuild_{}_{}",
             std::process::id(),
@@ -4722,15 +4722,15 @@ mod tests {
         let meta_text = fs::read_to_string(map_dir.join("metadata.json"))
             .expect("metadata written");
         let meta: Value = serde_json::from_str(&meta_text).expect("valid metadata json");
-        assert!(meta.get("mls_prebuild").is_some(), "metadata records mls_prebuild");
+        assert!(meta.get("toponav_prebuild").is_some(), "metadata records toponav_prebuild");
         assert!(
-            summary.source_report.get("mls_prebuild").is_some(),
-            "source_report records mls_prebuild"
+            summary.source_report.get("toponav_prebuild").is_some(),
+            "source_report records toponav_prebuild"
         );
-        // When octoplanner3d_headless is built in the cargo target dir, `.nav/profile-*.bin`
+        // When toponav3d_headless is built in the cargo target dir, `.nav/profile-*.bin`
         // is compiled and committed atomically alongside `map.pcd`.
-        if resolve_mls_prebuild_binary().ok().flatten().is_some() {
-            assert_eq!(meta["mls_prebuild"]["performed"], json!(true));
+        if resolve_toponav_prebuild_binary().ok().flatten().is_some() {
+            assert_eq!(meta["toponav_prebuild"]["performed"], json!(true));
             let nav_dir = map_dir.join(".nav");
             let has_bin = fs::read_dir(&nav_dir)
                 .ok()

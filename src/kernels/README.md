@@ -29,7 +29,7 @@ src/kernels/       = Rust compute kernels and native runtime binaries
 | `gateway/` | Native Rust gateway/CLI (`gateway_rt`) & PCLD/voxel codec (`pointcloud_codec`) |
 | `maps/` | Map I/O, DUFOMap cleanup, occupancy, core & `mapd`/`prune` service (`map_io`, `map_dufo`, `map_occ`, `map_core`, `maps_rt`) |
 | `media/` | Camera DDS runtime & WHEP/WebRTC streaming (`camera_rt`, `whep_server`) |
-| `nav/` | Geometry, local map, ESDF-MPPI/FSM control, MLS global planner, inspection, client FFI & runtime (`nav_geom`, `nav_local`, `nav_ctrl`, `nav_core`, `mls_core`, `inspection_core`, `nav_client`, `nav_rt` incl. `navd`, `lingtu_explore_dds`, `lingtu_traversability_dds`) |
+| `nav/` | Geometry, local map, ESDF-MPPI/FSM control, MLS global planner, inspection, client FFI & runtime (`nav_geom`, `nav_local`, `nav_ctrl`, `nav_core`, `toponav`, `inspection_core`, `nav_client`, `nav_rt` incl. `navd`, `lingtu_explore_dds`, `lingtu_traversability_dds`) |
 | `perception/` | Follow core/runtime, surface runtime & PyO3 zero-copy perception kernel (`follow_core`, `follow_rt`, `surface_rt`, `vision_core`) |
 | `recording/` | Native MCAP/DDS recording core & CLI (`recording_core`, `recording_cli`) |
 | `sim/` | Simulation adapters (`sim_adapters`) |

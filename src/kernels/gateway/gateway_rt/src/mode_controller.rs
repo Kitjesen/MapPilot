@@ -1496,7 +1496,7 @@ impl RuntimeModeController {
 
                 // 2) slamd mode switch (default 90 s for large-map localization / restore-mapping).
                 // Overlap navd PREWARM_MAP concurrently with slamd's cold PCD load so navd's
-                // OctoPlanner map build hides behind localization startup.
+                // TopoNav3D map build hides behind localization startup.
                 let slam_timeout_s =
                     if matches!(slam_action, "start-localization" | "restore-mapping") {
                         slam_load_timeout_s()

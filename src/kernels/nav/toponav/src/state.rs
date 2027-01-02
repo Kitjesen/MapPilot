@@ -7,8 +7,8 @@ use crate::nodes::{MetricOccClearance, MIN_COMPONENT_CELLS};
 use crate::pcd::{self, MetricBounds};
 use crate::surfaces::MetricOccupied;
 use crate::{
-    edges, query, route_check, surfaces, GraphConfig, LtMlsGroundConfig, LtMlsMetricRegion,
-    LtMlsPose, PlannerArtifact, SurfaceCell, SurfaceConfig, SurfaceMap,
+    edges, query, route_check, surfaces, GraphConfig, LtTopoGroundConfig, LtTopoMetricRegion,
+    LtTopoPose, PlannerArtifact, SurfaceCell, SurfaceConfig, SurfaceMap,
 };
 
 /// Persistent Rust-side planner state for map updates.
@@ -55,7 +55,7 @@ fn retain_in_sorted(cells: &mut Vec<SurfaceCell>, keep_sorted: &[SurfaceCell]) {
 }
 
 /// Prune tiny isolated surface components with `< MIN_COMPONENT_CELLS` connected
-/// cells (matching DimOS `MIN_COMPONENT_CELLS = 4`) before Voronoi node placement
+/// cells (`MIN_COMPONENT_CELLS = 4`) before Voronoi node placement
 /// and `.nav/` cache serialization, remapping CSR adjacency in O(V + E).
 fn prune_small_surface_components(
     surface: &mut SurfaceMap,
@@ -319,24 +319,24 @@ impl PlannerState {
     /// together via `blocked_regions` without rebuilding the map or graph.
     pub fn query_ground(
         &self,
-        start: LtMlsPose,
-        goal: LtMlsPose,
-        config: LtMlsGroundConfig,
-        blocked_regions: &[LtMlsMetricRegion],
+        start: LtTopoPose,
+        goal: LtTopoPose,
+        config: LtTopoGroundConfig,
+        blocked_regions: &[LtTopoMetricRegion],
         cancel: impl FnMut() -> bool,
-    ) -> Result<Vec<LtMlsPose>, GroundQueryFailure> {
+    ) -> Result<Vec<LtTopoPose>, GroundQueryFailure> {
         ground_query::query_ground(self, start, goal, config, blocked_regions, cancel)
     }
 
     pub fn query_ground_with_cost(
         &self,
-        start: LtMlsPose,
-        goal: LtMlsPose,
-        config: LtMlsGroundConfig,
-        blocked_regions: &[LtMlsMetricRegion],
+        start: LtTopoPose,
+        goal: LtTopoPose,
+        config: LtTopoGroundConfig,
+        blocked_regions: &[LtTopoMetricRegion],
         cost_scale: Option<&dyn Fn([f64; 3]) -> f32>,
         cancel: impl FnMut() -> bool,
-    ) -> Result<Vec<LtMlsPose>, GroundQueryFailure> {
+    ) -> Result<Vec<LtTopoPose>, GroundQueryFailure> {
         ground_query::query_ground_with_cost(
             self,
             start,
@@ -1135,8 +1135,8 @@ mod tests {
             occupied_min_z: occ_z.clone(),
             occupied_max_z: occ_z,
             bounds: MetricBounds {
-                min: crate::LtMlsPoint { x: 0.0, y: 0.0, z: 0.0 },
-                max: crate::LtMlsPoint { x: 5.6, y: 1.3, z: 2.0 },
+                min: crate::LtTopoPoint { x: 0.0, y: 0.0, z: 0.0 },
+                max: crate::LtTopoPoint { x: 5.6, y: 1.3, z: 2.0 },
             },
             point_count: 100,
         };
@@ -1271,8 +1271,8 @@ mod tests {
             occupied_min_z: idx.iter().map(|&k| occ_min_z[k]).collect(),
             occupied_max_z: idx.iter().map(|&k| occ_max_z[k]).collect(),
             bounds: MetricBounds {
-                min: crate::LtMlsPoint { x: 0.0, y: 0.0, z: -0.1 },
-                max: crate::LtMlsPoint { x: 1.1, y: 0.7, z: 0.9 },
+                min: crate::LtTopoPoint { x: 0.0, y: 0.0, z: -0.1 },
+                max: crate::LtTopoPoint { x: 1.1, y: 0.7, z: 0.9 },
             },
             point_count: occupied.len(),
         };

@@ -6,7 +6,7 @@ use lingtu_map_core_rs::exploration_projection::LtMapExplorationProjectionConfig
 use lingtu_map_core_rs::rolling_occupancy::{
     LtMapRollingOccConfig, LtMapRollingOccFrameParams, RollingOccupancyGrid,
 };
-use lingtu_mls_core::{extract_surfaces_with_free, SurfaceCell, SurfaceConfig};
+use lingtu_toponav::{extract_surfaces_with_free, SurfaceCell, SurfaceConfig};
 use lingtu_zenoh_bus::generated::messages as msg;
 
 pub use lingtu_nav_sensors::transform::{Pose6D, RigidTransform, TransformBuffer};
@@ -180,7 +180,7 @@ impl RollingExplorationMap {
     }
 
     /// Extracts 3D multi-level standable surfaces directly from the rolling 3D occupancy
-    /// bitmaps via `mls_core::extract_surfaces_with_free`, computing per-layer plane-fit
+    /// bitmaps via `toponav::extract_surfaces_with_free`, computing per-layer plane-fit
     /// slope, single-step risk, per-layer 3D wall clearance, and 3D frontier/stair tags.
     fn extract_multi_level_surfaces_with_base(&self) -> (Vec<msg::SurfaceNode3D>, Vec<u8>, f64) {
         let cfg = self.occ.config();
@@ -1056,7 +1056,7 @@ mod tests {
     // 3D surface nodes once both headrooms are observed, ceiling-only hits from Floor 1 do not
     // falsely extract unvisited Floor 2, and a Floor 1 wall does not block Floor 2 directly above it.
     #[test]
-    fn mls_surfaces_stacked_floors() {
+    fn topo_surfaces_stacked_floors() {
         let mut rolling = RollingExplorationMap::new(24, 32, 0.2, 8.0, 0.10, 1.80, 0.25).unwrap();
         let mut xyz_f1 = Vec::new();
         let mut xyz_f2 = Vec::new();
@@ -1131,7 +1131,7 @@ mod tests {
 
     // Smooth 18-deg ramp stays low-cost while irregular jagged rubble gets penalized via plane-fit RMS roughness.
     #[test]
-    fn mls_ramp_rubble() {
+    fn topo_ramp_rubble() {
         let mut rolling = RollingExplorationMap::new(28, 24, 0.2, 8.0, 0.10, 1.80, 0.0).unwrap();
         let mut xyz = Vec::new();
         for ix in -8i32..=8 {
@@ -1181,7 +1181,7 @@ mod tests {
     // 0.6 m tabletop must still inflate adjacent floor cells; unobserved floor under
     // observed free air still emits FRONTIER; confirmed drop-off lip gets blocked without FRONTIER.
     #[test]
-    fn mls_table_and_drop() {
+    fn topo_table_and_drop() {
         let mut rolling = RollingExplorationMap::new(28, 32, 0.2, 8.0, 0.10, 1.80, 0.25).unwrap();
         let mut xyz = Vec::new();
         // Elevated deck at z=1.6 m over x in [-1.2, 1.0], y in [-1.2, 1.2].
@@ -1242,7 +1242,7 @@ mod tests {
     // Grazing-ray shadow (2 cells = 0.40 m) on a flat landing closes cleanly without bridging a
     // 0.60 m ditch, and 1.9 cm noise above a 1.80 m voxel boundary preserves stair continuity.
     #[test]
-    fn mls_stair_noise_and_shadow() {
+    fn topo_stair_noise_and_shadow() {
         let mut rolling = RollingExplorationMap::new(32, 32, 0.2, 8.0, 0.10, 1.80, 0.25).unwrap();
         let mut xyz = Vec::new();
         // Flat landing at z = 0.90 m with a 2-cell shadow gap at x in {0.5, 0.7} (grazed by rays
@@ -1326,7 +1326,7 @@ mod tests {
     // Confirmed 0.40 m wide solid-ground trench with known_free rays inside must NOT be bridged
     // by closing, and flat opposite bank (dz=0) must NOT fire uphill_stair/FRONTIER on the lip.
     #[test]
-    fn mls_trench_not_bridged() {
+    fn topo_trench_not_bridged() {
         for depth_m in [0.40_f32, 0.60_f32] {
             let mut rolling =
                 RollingExplorationMap::new(32, 32, 0.2, 8.0, 0.10, 1.80, 0.25).unwrap();
@@ -1386,7 +1386,7 @@ mod tests {
     // Floating staircase mid-landing with open Floor 1 air beneath the entire slab must still
     // close its 2-cell (0.40 m) grazing-ray shadow cleanly via the slab_over_air invariant.
     #[test]
-    fn mls_floating_landing_closes() {
+    fn topo_floating_landing_closes() {
         let mut rolling = RollingExplorationMap::new(32, 32, 0.2, 8.0, 0.10, 1.80, 0.25).unwrap();
 
         // Scan 1 from Floor 1 below: carves known_free air underneath the floating landing slab
@@ -1470,7 +1470,7 @@ mod tests {
     // opposite bank at k=3 (+0.20 m / lz+1, or +0.40 m / lz+2) must trigger confirmed_drop
     // (risk >= 95, NOT FRONTIER) instead of letting uphill_stair override the trench drop.
     #[test]
-    fn mls_trench_raised_bank_drop() {
+    fn topo_trench_raised_bank_drop() {
         for opp_z in [0.20_f32, 0.40_f32] {
             let mut rolling =
                 RollingExplorationMap::new(32, 32, 0.2, 8.0, 0.10, 1.80, 0.25).unwrap();

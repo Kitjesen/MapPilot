@@ -1,8 +1,7 @@
-//! Dependency-free multi-level surface and sparse graph core.
+//! Dependency-free 3D multi-level surface and sparse topology graph core (`TopoNav3D`).
 //!
-//! The data model follows the useful ownership split from the DimOS MLS
-//! planner. LingTu keeps map I/O and process ownership outside this crate.
-//! Metric route checks consume explicit robot geometry and raw map evidence.
+//! Keeps map I/O and process ownership outside this crate while metric route
+//! checks consume explicit robot geometry and raw map evidence.
 
 mod adjacency;
 mod cache;
@@ -23,22 +22,22 @@ mod surfaces;
 mod tests;
 
 pub use cache::CacheMeta;
-pub use ground_query::{GroundQueryFailure, LtMlsGroundConfig};
+pub use ground_query::{GroundQueryFailure, LtTopoGroundConfig};
 pub use pcd::{MetricBounds, PcdError, PcdVoxelMap};
 pub use query::{QueryError, QueryStage};
-pub use route_check::{LtMlsMetricRegion, LtMlsPoint, LtMlsPose};
+pub use route_check::{LtTopoMetricRegion, LtTopoPoint, LtTopoPose};
 pub use state::PlannerState;
 pub use surfaces::{extract_surfaces, extract_surfaces_with_free};
 
-pub const LT_MLS_ABI_VERSION: u32 = 15;
+pub const LT_TOPO_ABI_VERSION: u32 = 15;
 
-pub const LT_MLS_QUERY_NONE: u32 = 0;
-pub const LT_MLS_QUERY_GOAL_ATTACH: u32 = 1;
-pub const LT_MLS_QUERY_START_ATTACH: u32 = 2;
-pub const LT_MLS_QUERY_ENDPOINT_ATTACH: u32 = 3;
-pub const LT_MLS_QUERY_EDGE_SEARCH: u32 = 4;
-pub const LT_MLS_QUERY_BUDGET: u32 = 6;
-pub const LT_MLS_QUERY_CANCELLED: u32 = 7;
+pub const LT_TOPO_QUERY_NONE: u32 = 0;
+pub const LT_TOPO_QUERY_GOAL_ATTACH: u32 = 1;
+pub const LT_TOPO_QUERY_START_ATTACH: u32 = 2;
+pub const LT_TOPO_QUERY_ENDPOINT_ATTACH: u32 = 3;
+pub const LT_TOPO_QUERY_EDGE_SEARCH: u32 = 4;
+pub const LT_TOPO_QUERY_BUDGET: u32 = 6;
+pub const LT_TOPO_QUERY_CANCELLED: u32 = 7;
 
 /// An occupied or standable voxel expressed in integer map coordinates.
 #[repr(C)]

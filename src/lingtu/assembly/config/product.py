@@ -407,8 +407,8 @@ def resolve_product_host_runtime(
                 "collision_cylinder_offset_m": geometry.collision_cylinder_offset,
                 "collision_clearance_below_m": geometry.collision_clearance_below,
                 "collision_clearance_above_m": geometry.collision_clearance_above,
-                "octoplanner3d_support_height_m": geometry.support_height,
-                "octoplanner3d_support_height_tolerance_m": geometry.support_height_tolerance,
+                "toponav3d_support_height_m": geometry.support_height,
+                "toponav3d_support_height_tolerance_m": geometry.support_height_tolerance,
                 # Keep global stair/slope planning decoupled from driver tilt_limit_deg;
                 # global.yaml defaults max_slope to 0.0 (step-height gated) unless overridden.
                 "sensor_offset_x_m": lidar.offset_x,

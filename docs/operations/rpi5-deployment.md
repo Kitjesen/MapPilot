@@ -47,7 +47,7 @@ If ThinLTO linking approaches the 8 GiB RAM ceiling during an on-device build, l
 | `LINGTU_SLAM_THREADS` | `1` | Caps `slamd` frontend worker pool (`lidar_frontend`). |
 | `LINGTU_NAV_THREADS` | `1` | Caps `navd` local-planning worker pool (`nav_local`). |
 | `LINGTU_MAP_THREADS` | `1` | Caps `mapd` rolling-occupancy worker pool (`map_occ`). |
-| `LINGTU_MLS_THREADS` | `1` | Caps `mls_core` surface-closing fan-out. |
+| `LINGTU_TOPO_THREADS` | `1` | Caps `toponav` surface-closing fan-out. |
 | `LINGTU_GATEWAY_WORKER_THREADS` | `2` | Caps `lingtu_gateway` Tokio multi-thread runtime workers. |
 | `LINGTU_ZENOH_SHM_POOL_MB` | `4` | Caps per-process Zenoh POSIX SHM pool size (units keep `LimitMEMLOCK=256M`). |
 | `LINGTU_SLAM_ONLINE_DUFO` | `0` | Disables the background online DUFO worker during mapping; save-time `prune` still cleans saved maps. |
@@ -79,7 +79,7 @@ Installed `lt-*.service` units load `EnvironmentFile=-/etc/lingtu/stack.env` bef
 LINGTU_SLAM_THREADS=1
 LINGTU_NAV_THREADS=1
 LINGTU_MAP_THREADS=1
-LINGTU_MLS_THREADS=1
+LINGTU_TOPO_THREADS=1
 ```
 
 and load that file from a systemd drop-in under `/etc/systemd/system/lt-{slam,nav,maps,terrain}.service.d/99-rpi5.conf`:

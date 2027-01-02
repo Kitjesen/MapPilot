@@ -39,8 +39,8 @@ def test_yaml_values_reach_map_service_environment():
     assert environment["LINGTU_MAP_SAVE_PROFILE"] == "native_dds"
     assert "LINGTU_PROFILE" not in environment
     assert environment["LINGTU_MAPD_QUERY_MAX_JSON_BYTES"] == str(4 * 1024 * 1024)
-    assert "LINGTU_NAV_OCTO_SURFACE_MAX_HOLE_AREA_M2" not in environment
-    assert "LINGTU_NAV_OCTO_SURFACE_MAX_SLOPE" not in environment
+    assert "LINGTU_NAV_TOPO_SURFACE_MAX_HOLE_AREA_M2" not in environment
+    assert "LINGTU_NAV_TOPO_SURFACE_MAX_SLOPE" not in environment
     assert not any(key.startswith("LINGTU_MAPD_SURFACE_") for key in environment)
     assert settings == before
 

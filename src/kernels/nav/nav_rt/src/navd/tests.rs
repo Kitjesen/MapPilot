@@ -741,10 +741,10 @@ fn software_handoff_respects_motion_and_takeover() {
 
 // Verifies default step height and floor-change penalty alignment in NavdConfig.
 #[test]
-fn octo_defaults_align_with_global_settings() {
+fn topo_defaults_align_with_global_settings() {
     let cfg = NavdConfig::default();
-    assert_eq!(cfg.octo_options.max_step_height, 0.25);
-    assert_eq!(cfg.octo_options.floor_change_penalty, 1.5);
+    assert_eq!(cfg.topo_options.max_step_height, 0.25);
+    assert_eq!(cfg.topo_options.floor_change_penalty, 1.5);
 }
 
 // Verifies AsyncObstacleScene ingests clouds off-thread and drops stale snapshots on clear().
@@ -2150,7 +2150,7 @@ fn body_pose_dynamic_separation() {
     cfg.sensor_offset_x_m = 0.40;
     cfg.sensor_offset_y_m = 0.0;
     cfg.sensor_offset_z_m = 0.06;
-    cfg.octo_options.support_height_m = 0.45;
+    cfg.topo_options.support_height_m = 0.45;
     let mut scene = ObstacleScene3D::new(&cfg);
     let geofence = GeofenceStore::new(None);
 
@@ -2249,7 +2249,7 @@ fn chassis_core_filters_self_hit() {
     cfg.sensor_offset_x_m = 0.40;
     cfg.sensor_offset_y_m = 0.0;
     cfg.sensor_offset_z_m = 0.06;
-    cfg.octo_options.support_height_m = 0.45;
+    cfg.topo_options.support_height_m = 0.45;
     let mut scene = ObstacleScene3D::new(&cfg);
     let geofence = GeofenceStore::new(None);
 
@@ -2516,7 +2516,7 @@ fn hold_after_expiry_rejected() {
 fn uphill_oob_path_not_blocked() {
     let mut cfg = NavdConfig::default();
     cfg.sensor_offset_z_m = 0.45;
-    cfg.octo_options.support_height_m = 0.45;
+    cfg.topo_options.support_height_m = 0.45;
     let mut scene = ObstacleScene3D::new(&cfg);
     let geofence = GeofenceStore::new(None);
 
@@ -2740,7 +2740,7 @@ fn body_profile_explicit_bounds() {
     go2.collision_cylinder_offset_m = 0.19;
     go2.collision_clearance_below_m = 0.10;
     go2.collision_clearance_above_m = 0.24;
-    go2.octo_options.support_height_m = 0.35;
+    go2.topo_options.support_height_m = 0.35;
     go2.lower_body_half_length_m = 0.38;
     go2.lower_body_half_width_m = 0.17;
     go2.wheelbase_half_length_m = 0.22;
@@ -2767,7 +2767,7 @@ fn body_profile_explicit_bounds() {
     th.collision_cylinder_offset_m = 0.17;
     th.collision_clearance_below_m = 0.05;
     th.collision_clearance_above_m = 0.35;
-    th.octo_options.support_height_m = 0.39;
+    th.topo_options.support_height_m = 0.39;
     th.lower_body_half_length_m = 0.50;
     th.lower_body_half_width_m = 0.31;
     th.wheelbase_half_length_m = 0.35;

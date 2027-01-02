@@ -20,7 +20,7 @@ def native_gateway(monkeypatch, tmp_path):
     gateway._compiled_run_plan = SimpleNamespace(
         product="nav",
         lifecycle={"product": "nav", "session_mode": "navigating", "slam_mode": "localization", "requires_map": True},
-        native_nav={"control_mode": "autonomy", "global_planner": "octoplanner3d"},
+        native_nav={"control_mode": "autonomy", "global_planner": "toponav3d"},
         required_capabilities=(),
         has_process=lambda role: role == "nav",
     )
@@ -47,7 +47,7 @@ def native_gateway(monkeypatch, tmp_path):
         "active_cmd_source": "autonomy",
         "control_authority": {"owner": "native_endpoint"},
         "control_mode": "autonomy",
-        "global_planner": "octoplanner3d",
+        "global_planner": "toponav3d",
         "planner_map": "/maps/yard/octomap.ot",
         "publish_cmd_vel": True,
         "navigation_ready": True,

@@ -31,7 +31,7 @@ sync with root [`Cargo.toml`](../../Cargo.toml)).
 | `media/camera_rt/` | `lingtu_camera_rt` | Camera SHM/Zenoh publisher, H.264 encoder & WebRTC supervisor (`lingtu_camera_dds`, `lingtu_video_enc`, `lingtu_camera_webrtc`) |
 | `media/whep_server/` | `lingtu_whep` | Pure-Rust `str0m` + Zenoh WHEP live streaming server (`lingtu_whep`) |
 | `nav/inspection_core/` | `lingtu_inspection_core_rs` | Zero-dep inspection mission state machine, outbox & store (`rlib`/`cdylib`) |
-| `nav/mls_core/` | `lingtu_mls_core` | Multi-level surface (MLS) global route graph & planner (`octoplanner3d_headless`) |
+| `nav/toponav/` | `lingtu_toponav` | Multi-level surface (MLS) global route graph & planner (`toponav3d_headless`) |
 | `nav/nav_client/` | `lingtu_nav_client` | Pure-Rust Zenoh navigation client & C ABI library (`rlib`/`cdylib`) |
 | `nav/nav_geom/` | `lingtu_nav_geom` | 3D collision body, voxel, terrain & SCAN grid geometry primitives |
 | `nav/nav_local/` | `lingtu_nav_local` | Rolling 3D local obstacle map, motion layer, dynamic clear & ESDF |

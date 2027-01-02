@@ -248,7 +248,7 @@ RUNTIME_DATA_FLOW = (
         outputs=(TOPICS.global_path, TOPICS.nav_way_point),
         owner="lingtu_navigation_or_planner_backend",
         frame_role=FRAMES.map,
-        map_dependency=("octoplanner3d_uses_headless_octomap_or_point_cloud"),
+        map_dependency=("toponav3d_uses_headless_octomap_or_point_cloud"),
         producer="Navigation_global_planner",
         consumers=("LocalPlanner", "GatewayModule", "lingtu-nav-dds"),
         frequency="on_goal_or_replan",
@@ -333,7 +333,7 @@ ARTIFACT_FORMATS = {
         frame_role=FRAMES.map,
         required_fields=("occupancy_tree",),
         required_metadata=("source_profile", "data_source", "frame_id"),
-        note="OctoMap full-tree artifact consumed by the OctoPlanner3D headless backend.",
+        note="OctoMap full-tree artifact consumed by the TopoNav3D headless backend.",
     ),
     "point_cloud": ArtifactFormat(
         name="point_cloud",
@@ -342,7 +342,7 @@ ARTIFACT_FORMATS = {
         frame_role=FRAMES.map,
         required_fields=("x", "y", "z"),
         required_metadata=("source_profile", "data_source", "frame_id", "point_count"),
-        note="Point cloud .pcd artifact convertible to OctoMap for OctoPlanner3D.",
+        note="Point cloud .pcd artifact convertible to OctoMap for TopoNav3D.",
     ),
     "occupancy_grid": ArtifactFormat(
         name="occupancy_grid",
@@ -435,17 +435,17 @@ ALGORITHM_INTERFACES = {
         inputs=(TOPICS.odometry, TOPICS.map_cloud, TOPICS.exploration_way_point, TOPICS.nav_command_request),
         outputs=(TOPICS.global_path, TOPICS.nav_way_point),
         owner="lingtu_navigation",
-        map_dependency="planner_specific_octoplanner3d_octomap",
+        map_dependency="planner_specific_toponav3d_octomap",
     ),
-    "octoplanner3d_global_planning": AlgorithmInterface(
-        name="octoplanner3d_global_planning",
+    "toponav3d_global_planning": AlgorithmInterface(
+        name="toponav3d_global_planning",
         inputs=(
             TOPICS.odometry,
             "artifact:octomap",
             TOPICS.nav_command_request,
         ),
         outputs=(TOPICS.global_path, TOPICS.nav_way_point),
-        owner="lingtu_octoplanner3d",
+        owner="lingtu_toponav3d",
         map_dependency="saved_octomap_ot_or_bt",
     ),
     "local_planning_and_following": AlgorithmInterface(
@@ -472,7 +472,7 @@ RUNTIME_DATA_FLOW_STAGE_ALGORITHM_INTERFACES = {
     "rolling_map_segment_execution": ("rolling_map_segment_execution",),
     "global_planning": (
         "global_planning",
-        "octoplanner3d_global_planning",
+        "toponav3d_global_planning",
     ),
     "local_planning_and_following": ("local_planning_and_following",),
 }

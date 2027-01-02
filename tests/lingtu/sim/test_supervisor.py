@@ -196,7 +196,7 @@ def _published_plan(
         simulation=_simulation_snapshot(),
         native_nav={
             "control_mode": "test",
-            "global_planner": "octoplanner3d",
+            "global_planner": "toponav3d",
             "publish_cmd_vel": False,
             "check_obstacle": False,
             "allow_teleop_takeover": False,
@@ -314,7 +314,7 @@ def _owned_process_plan(
         simulation=_simulation_snapshot(),
         native_nav={
             "control_mode": "test",
-            "global_planner": "octoplanner3d",
+            "global_planner": "toponav3d",
             "publish_cmd_vel": False,
             "check_obstacle": False,
             "allow_teleop_takeover": False,

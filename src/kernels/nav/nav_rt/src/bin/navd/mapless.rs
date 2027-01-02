@@ -167,7 +167,7 @@ impl NavdRuntime {
             |frame, request_id, start, reason| {
                 let _ = pubs.plan_result.publish(&msg::PlanResult {
                     header: now_header(frame), request_id, reason: reason.to_owned(),
-                    planner: "octoplanner3d_rs".to_owned(), start: msg_point(start), goal: goal_pt,
+                    planner: "toponav3d_rs".to_owned(), start: msg_point(start), goal: goal_pt,
                     ..Default::default()
                 });
             },
@@ -182,7 +182,7 @@ impl NavdRuntime {
                 &self.planner, &mut self.plan_query_inflight, &req_id, mono_s,
                 PlanWorkerJob::PlanQuery {
                     request_id: req.request_id, common,
-                    goal: mls_pose([req.goal.x, req.goal.y, req.goal.z], 0.0),
+                    goal: topo_pose([req.goal.x, req.goal.y, req.goal.z], 0.0),
                 },
             );
         } else {

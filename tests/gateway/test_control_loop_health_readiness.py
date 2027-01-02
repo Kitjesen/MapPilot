@@ -21,7 +21,7 @@ def _write_native_status(path, loop_health, *, hold=False):
                     "hold_reason": "motion_fault" if hold else "",
                 },
                 "control_mode": "autonomy",
-                "global_planner": "octoplanner3d",
+                "global_planner": "toponav3d",
                 "planner_map": "/maps/active/octomap.ot",
                 "publish_cmd_vel": True,
                 "navigation_ready": not hold,

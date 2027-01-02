@@ -15,7 +15,7 @@
 | 子目录约定 | 存放内容 | 对应入库研究报告 |
 | --- | --- | --- |
 | `artifacts/research/` | 室外/全地形规划对比、视觉情景记忆、具身搜索与检索交互实验室原始输出 | [outdoor-navigation-2026-12-26.md](../docs/research/outdoor-navigation-2026-12-26.md)、[episodic-spatial-memory.md](../docs/research/episodic-spatial-memory.md)、[visual-memory-design.md](../docs/research/visual-memory-design.md)、[memory-exploration-synthesis.md](../docs/research/memory-exploration-synthesis.md)、[embodied-search-memory.md](../docs/research/embodied-search-memory.md) |
-| `artifacts/nav/` | MLS / DimOS 路由对比、3D 导航回放与场景门禁产物 | [rolling-risk-inspection-2026-12-13.md](../docs/research/rolling-risk-inspection-2026-12-13.md) |
+| `artifacts/nav/` | TopoNav3D 路由对比、3D 导航回放与场景门禁产物 | [rolling-risk-inspection-2026-12-13.md](../docs/research/rolling-risk-inspection-2026-12-13.md) |
 | `artifacts/maps/` | DUFO/离群点/墙体修复/表面补全/No-Go 与房间建图诊断归档 | [go2-offline-mapping.md](../docs/operations/go2-offline-mapping.md) |
 | `artifacts/localization/` | 建图与重定位恢复验证快照 | [go2-offline-mapping.md](../docs/operations/go2-offline-mapping.md) |
 | `artifacts/mujoco_*`、`artifacts/linux_e2e_*` | MuJoCo 原生导航验收与 Linux 全链路闭环快照 | [docs/testing.md](../docs/testing.md) |

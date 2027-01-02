@@ -1536,7 +1536,7 @@ mod tests {
         assert_eq!(fsm_def.build_overlay(2, 0).blocked_regions.len(), 1);
     }
 
-    // 45-deg diagonal blockages clamp by L-infinity distance so mls_core square AABB
+    // 45-deg diagonal blockages clamp by L-infinity distance so toponav square AABB
     // inflation (center +/- (radius + robot_radius_m)) never self-blocks the start pose.
     #[test]
     fn diag_blockage_clears_start_linf() {

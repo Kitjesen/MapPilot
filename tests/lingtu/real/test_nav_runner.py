@@ -121,7 +121,7 @@ def test_nav_runner_accepts_pcd_only_localization_session_without_octomap(tmp_pa
         available_processes=(nav_process,),
         stop_before_start=("lt-nav.service",),
         required_topics=(),
-        required_capabilities=("saved_map_relocalization", "octoplanner3d_global_planning"),
+        required_capabilities=("saved_map_relocalization", "toponav3d_global_planning"),
         critical_modules=(),
         process_environment={
             "LINGTU_NAV_VEHICLE_LENGTH_M": "0.70",
@@ -151,7 +151,7 @@ def test_nav_runner_accepts_pcd_only_localization_session_without_octomap(tmp_pa
         },
         native_nav={
             "control_mode": "autonomy",
-            "global_planner": "octoplanner3d",
+            "global_planner": "toponav3d",
             "local_planner": "scan",
             "publish_cmd_vel": True,
             "check_obstacle": True,
@@ -169,9 +169,9 @@ def test_nav_runner_accepts_pcd_only_localization_session_without_octomap(tmp_pa
     )
     session["LINGTU_SLAM_MODE"] = "localization"
     session["LINGTU_SLAM_MAP"] = "/maps/plant-a/map.pcd"
-    session["OCTOPLANNER_MAP_PATH"] = "/maps/plant-a/map.pcd"
+    session["TOPONAV_MAP_PATH"] = "/maps/plant-a/map.pcd"
     assert session["LINGTU_SLAM_MAP"] == "/maps/plant-a/map.pcd"
-    assert session["OCTOPLANNER_MAP_PATH"] == "/maps/plant-a/map.pcd"
+    assert session["TOPONAV_MAP_PATH"] == "/maps/plant-a/map.pcd"
 
     runtime_env = DEPLOY / "runtime-env.sh"
     runner = (DEPLOY / "run_nav_dds.sh").read_text(encoding="utf-8").replace(
@@ -182,7 +182,7 @@ def test_nav_runner_accepts_pcd_only_localization_session_without_octomap(tmp_pa
     script.write_text(runner, encoding="utf-8", newline="\n")
     endpoint = tmp_path / "navd"
     endpoint.write_text(
-        '#!/usr/bin/env bash\nprintf "nav-started:%s:%s:%s\\n" "$LINGTU_NAV_LOCAL_PLANNER_BACKEND" "$OCTOPLANNER_MAP_PATH" "$LINGTU_SLAM_MAP"\n',
+        '#!/usr/bin/env bash\nprintf "nav-started:%s:%s:%s\\n" "$LINGTU_NAV_LOCAL_PLANNER_BACKEND" "$TOPONAV_MAP_PATH" "$LINGTU_SLAM_MAP"\n',
         encoding="utf-8",
         newline="\n",
     )

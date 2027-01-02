@@ -107,7 +107,7 @@ def test_public_python_surfaces_import() -> None:
         "sim.adapters.shm",
         "sim.diagnostics",
         "sim.evaluation.navigation_replay",
-        "sim.tools.planning.octoplanner3d_route_viz",
+        "sim.tools.planning.toponav3d_route_viz",
     )
 
     for name in modules:

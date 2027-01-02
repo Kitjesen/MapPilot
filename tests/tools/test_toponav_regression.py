@@ -1,7 +1,7 @@
 import runpy
 from pathlib import Path
 
-assess = runpy.run_path(str(Path(__file__).parents[2] / "tools/bench/mls_regression.py"))["assess"]
+assess = runpy.run_path(str(Path(__file__).parents[2] / "tools/bench/toponav_regression.py"))["assess"]
 
 
 def test_only_checked_repeatable_rust_routes_pass():

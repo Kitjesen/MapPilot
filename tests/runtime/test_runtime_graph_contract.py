@@ -327,9 +327,9 @@ def test_grouped_navigation_merges_shared_files_before_inline_overrides(settings
         "teleop_max_yaw_rate_rad_s": 1.0,
         "teleop_planner_horizon_m": 3.5,
         "teleop_planner_max_deviation_deg": 55,
-        "octoplanner3d_terminal_goal_tolerance_m": 0.15,
-        "octoplanner3d_terminal_goal_xy_tolerance_m": 0.2,
-        "octoplanner3d_terminal_goal_z_tolerance_m": 0.3,
+        "toponav3d_terminal_goal_tolerance_m": 0.15,
+        "toponav3d_terminal_goal_xy_tolerance_m": 0.2,
+        "toponav3d_terminal_goal_z_tolerance_m": 0.3,
         "recovery": {"max_attempts": 2},
     }
     assert (root / "products/demo.yaml").read_text(encoding="utf-8") == source
@@ -373,7 +373,7 @@ def test_shared_navigation_topics_join_product_in_order(settings_root: Path) -> 
     )
     (root / "settings/global.yaml").write_text(
         "topics: [/maps/state, /tf]\n"
-        "native_nav: {global: {planner: octoplanner3d, support_patch_radius_cells: 2, support_patch_min_samples: 3}}\n",
+        "native_nav: {global: {planner: toponav3d, support_patch_radius_cells: 2, support_patch_min_samples: 3}}\n",
         encoding="utf-8",
     )
     (root / "settings/extra.yaml").write_text(
@@ -384,10 +384,10 @@ def test_shared_navigation_topics_join_product_in_order(settings_root: Path) -> 
 
     assert product["topics"] == ["/maps/state", "/tf", "/nav/global_path", "/nav/state"]
     assert product["native_nav"] == {
-        "global_planner": "octoplanner3d",
-        "octoplanner3d_support_patch_radius_cells": 2,
-        "octoplanner3d_support_patch_min_samples": 3,
-        "octoplanner3d_enable_preblocked_costmap": False,
+        "global_planner": "toponav3d",
+        "toponav3d_support_patch_radius_cells": 2,
+        "toponav3d_support_patch_min_samples": 3,
+        "toponav3d_enable_preblocked_costmap": False,
     }
 
 
@@ -606,7 +606,7 @@ def test_inspection_reuses_scan_navigation_without_traversability_process() -> N
 
     assert "inspection" not in graph.products
     assert "tracking" not in graph.products
-    assert semantic_nav["native_nav"]["global_planner"] == "octoplanner3d"
+    assert semantic_nav["native_nav"]["global_planner"] == "toponav3d"
     assert semantic_nav["native_nav"]["local_planner"] == "scan"
     assert "local_planner_collision_scoring" in semantic_nav["capabilities"]
     assert "local_planner_collision_and_traversability_scoring" not in semantic_nav["capabilities"]

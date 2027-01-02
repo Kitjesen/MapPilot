@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate a tiny MuJoCo saved map and validate OctoPlanner3D planning."""
+"""Generate a tiny MuJoCo saved map and validate TopoNav3D planning."""
 
 from __future__ import annotations
 
@@ -183,12 +183,12 @@ def _planner_executable(override: str = "") -> Path:
         path = Path(override).expanduser().resolve()
         if path.is_file():
             return path
-        raise FileNotFoundError(f"OctoPlanner3D executable is unavailable: {path}")
+        raise FileNotFoundError(f"TopoNav3D executable is unavailable: {path}")
     return _first_executable(
-        "LINGTU_OCTOPLANNER3D_BIN",
+        "LINGTU_TOPONAV3D_BIN",
         (
-            "build/nav-cpp/windows-x64-nav-endpoint/Release/octoplanner3d_headless.exe",
-            "build/octoplanner3d_headless/octoplanner3d_headless",
+            "build/nav-cpp/windows-x64-nav-endpoint/Release/toponav3d_headless.exe",
+            "build/toponav3d_headless/toponav3d_headless",
         ),
     )
 
@@ -302,7 +302,7 @@ def _plan_native(
     timeout_s: float,
 ) -> dict[str, Any]:
     payload = {
-        "planner": "octoplanner3d",
+        "planner": "toponav3d",
         "protocol_version": 1,
         "map_path": str(map_path.resolve()),
         "map_source": {
@@ -2768,7 +2768,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "corridor keeps the tiny gate map; building reuses "
             "sim/packages/worlds/building/physics/building_scene.xml; stair_* and multifloor_* "
-            "are named multilevel acceptance scenes for OctoPlanner3D validation"
+            "are named multilevel acceptance scenes for TopoNav3D validation"
         ),
     )
     parser.add_argument("--length", type=float, default=3.0, action=_ExplicitClipAction)
@@ -2824,13 +2824,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--planner-max-step-height-m",
         type=float,
         default=0.0,
-        help="Override OctoPlanner3D max_step_height. Multilevel scenes default to 0.23m.",
+        help="Override TopoNav3D max_step_height. Multilevel scenes default to 0.23m.",
     )
     parser.add_argument(
         "--planner-max-slope",
         type=float,
         default=0.0,
-        help="Override OctoPlanner3D dz/dxy slope limit. Multilevel scenes default to 0.65.",
+        help="Override TopoNav3D dz/dxy slope limit. Multilevel scenes default to 0.65.",
     )
     parser.add_argument("--start", nargs=3, type=float, default=CORRIDOR_DEFAULT_START)
     parser.add_argument("--goal", nargs=3, type=float, default=CORRIDOR_DEFAULT_GOAL)

@@ -106,7 +106,7 @@ plan = RunPlan.create(
     lifecycle={},
     native_nav={
         "control_mode": "test",
-        "global_planner": "octoplanner3d",
+        "global_planner": "toponav3d",
         "publish_cmd_vel": False,
         "check_obstacle": False,
         "use_traversability_cost": False,

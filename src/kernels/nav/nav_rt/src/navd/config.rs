@@ -4,8 +4,8 @@ use std::env;
 use std::path::{Path, PathBuf};
 
 use lingtu_map_core_rs::terrain_semantics::{TerrainCostParams, DEFAULT_MIN_OBSERVED};
-use lingtu_mls_core::planner::LtMlsPlannerConfig;
-use lingtu_mls_core::session::default_planner_config;
+use lingtu_toponav::planner::LtTopoPlannerConfig;
+use lingtu_toponav::session::default_planner_config;
 use lingtu_nav_core::control::{LtNavAxisLimits, LtNavCmdSafetyConfig, LtNavSmootherConfig};
 use lingtu_nav_core::mppi_3d::Mppi3dConfig;
 use lingtu_nav_core::nav_fsm::LtNavFsmConfig;
@@ -259,7 +259,7 @@ define_navd_config! {
         control_mode: i32 = enums::NavigationControlMode::TELEOP_AVOID => env(mode "LINGTU_NAV_CONTROL_MODE") cli(mode "--control-mode");
         product: String = String::new() => env(str "LINGTU_PRODUCT") cli(str "--product");
         product_session_id: String = String::new() => env(str "LINGTU_PRODUCT_SESSION_ID");
-        map_path: String = String::new() => env(str "OCTOPLANNER_MAP_PATH") cli(str "--map");
+        map_path: String = String::new() => env(str "TOPONAV_MAP_PATH") cli(str "--map");
         map_id: String = String::new() => env(str "LINGTU_MAP_ID") cli(str "--map-id");
         map_content_epoch: i64 = 1 => env(parse "LINGTU_MAP_CONTENT_EPOCH") cli(i64 "--map-content-epoch");
         map_frame: String = "map".to_owned() => env(str "LINGTU_MAP_FRAME") cli(str "--map-frame");
@@ -341,7 +341,7 @@ define_navd_config! {
         depth_supplement: DepthConfig = DepthConfig::default();
         glass_depth_enabled: bool = true => env(bool "LINGTU_NAV_GLASS_DEPTH_ENABLED");
         glass_spec_intensity_min: f32 = DEFAULT_SPEC_INTENSITY_MIN => env(f32_nonneg "LINGTU_NAV_GLASS_SPEC_INTENSITY_MIN");
-        octo_options: LtMlsPlannerConfig = default_planner_config();
+        topo_options: LtTopoPlannerConfig = default_planner_config();
         terrain_semantics_enabled: bool = true => env(bool "LINGTU_TERRAIN_SEMANTICS_ENABLED");
         terrain_cost_params: TerrainCostParams = TerrainCostParams::default();
     }
@@ -355,23 +355,23 @@ define_navd_config! {
         depth_supplement.ttl_s                       => env(f64 "LINGTU_NAV_DEPTH_TTL_S") clamp(0.10, 2.0);
         depth_supplement.depth_scale                 => env(f64_pos "LINGTU_NAV_DEPTH_SCALE");
         depth_supplement.shm_name                    => env(opt_str_alias "LINGTU_NAV_DEPTH_SHM" | "LINGTU_CAMERA_DEPTH_SHM");
-        octo_options.search_resolution_m             => env(f64 "LINGTU_NAV_OCTO_SEARCH_RESOLUTION_M") cli(f64 "--octo-search-resolution-m");
-        octo_options.surface_closing_radius_m        => env(f64 "LINGTU_NAV_OCTO_SURFACE_CLOSING_RADIUS_M") cli(f64 "--octo-surface-closing-radius-m");
-        octo_options.floor_change_penalty            => env(f64 "LINGTU_NAV_OCTO_FLOOR_CHANGE_PENALTY") cli(f64 "--octo-floor-change-penalty");
-        octo_options.max_step_height                 => env(f64 "LINGTU_NAV_OCTO_MAX_STEP_HEIGHT_M") cli(f64 "--octo-max-step-height-m");
-        octo_options.max_slope                       => env(f64 "LINGTU_NAV_OCTO_MAX_SLOPE") cli(f64 "--octo-max-slope");
-        octo_options.max_iterations                  => env(parse "LINGTU_NAV_OCTO_MAX_ITERATIONS") cli(i32 "--octo-max-iterations");
-        octo_options.ground_support                  => env(u8_bool "LINGTU_NAV_OCTO_GROUND_SUPPORT") cli(u8_bool "--octo-ground-support");
-        octo_options.support_height_m                => env(f64 "LINGTU_NAV_OCTO_SUPPORT_HEIGHT_M") cli(f64 "--octo-support-height-m");
-        octo_options.support_height_tolerance_m      => env(f64 "LINGTU_NAV_OCTO_SUPPORT_HEIGHT_TOLERANCE_M") cli(f64 "--octo-support-height-tolerance-m");
-        octo_options.snap_search_radius_cells        => env(parse "LINGTU_NAV_OCTO_SNAP_RADIUS_CELLS") cli(i32 "--octo-snap-radius-cells");
-        octo_options.terminal_goal_tolerance_m       => env(f64 "LINGTU_NAV_OCTO_TERMINAL_GOAL_TOLERANCE_M") cli(f64 "--octo-terminal-goal-tolerance-m");
-        octo_options.terminal_goal_xy_tolerance_m    => env(f64 "LINGTU_NAV_OCTO_TERMINAL_GOAL_XY_TOLERANCE_M") cli(f64 "--octo-terminal-goal-xy-tolerance-m");
-        octo_options.terminal_goal_z_tolerance_m     => env(f64 "LINGTU_NAV_OCTO_TERMINAL_GOAL_Z_TOLERANCE_M") cli(f64 "--octo-terminal-goal-z-tolerance-m");
-        octo_options.body_collision                  => env(u8_bool "LINGTU_NAV_OCTO_BODY_COLLISION") cli(u8_bool "--octo-body-collision");
-        octo_options.direct_support_only             => env(u8_bool "LINGTU_NAV_OCTO_DIRECT_SUPPORT_ONLY") cli(u8_bool "--octo-direct-support-only");
-        octo_options.obstacle_clearance_radius_cells => env(parse "LINGTU_NAV_OCTO_OBSTACLE_CLEARANCE_RADIUS_CELLS") cli(i32 "--octo-obstacle-clearance-radius-cells");
-        octo_options.obstacle_clearance_weight       => env(f64 "LINGTU_NAV_OCTO_OBSTACLE_CLEARANCE_WEIGHT") cli(f64 "--octo-obstacle-clearance-weight");
+        topo_options.search_resolution_m             => env(f64 "LINGTU_NAV_TOPO_SEARCH_RESOLUTION_M") cli(f64 "--topo-search-resolution-m");
+        topo_options.surface_closing_radius_m        => env(f64 "LINGTU_NAV_TOPO_SURFACE_CLOSING_RADIUS_M") cli(f64 "--topo-surface-closing-radius-m");
+        topo_options.floor_change_penalty            => env(f64 "LINGTU_NAV_TOPO_FLOOR_CHANGE_PENALTY") cli(f64 "--topo-floor-change-penalty");
+        topo_options.max_step_height                 => env(f64 "LINGTU_NAV_TOPO_MAX_STEP_HEIGHT_M") cli(f64 "--topo-max-step-height-m");
+        topo_options.max_slope                       => env(f64 "LINGTU_NAV_TOPO_MAX_SLOPE") cli(f64 "--topo-max-slope");
+        topo_options.max_iterations                  => env(parse "LINGTU_NAV_TOPO_MAX_ITERATIONS") cli(i32 "--topo-max-iterations");
+        topo_options.ground_support                  => env(u8_bool "LINGTU_NAV_TOPO_GROUND_SUPPORT") cli(u8_bool "--topo-ground-support");
+        topo_options.support_height_m                => env(f64 "LINGTU_NAV_TOPO_SUPPORT_HEIGHT_M") cli(f64 "--topo-support-height-m");
+        topo_options.support_height_tolerance_m      => env(f64 "LINGTU_NAV_TOPO_SUPPORT_HEIGHT_TOLERANCE_M") cli(f64 "--topo-support-height-tolerance-m");
+        topo_options.snap_search_radius_cells        => env(parse "LINGTU_NAV_TOPO_SNAP_RADIUS_CELLS") cli(i32 "--topo-snap-radius-cells");
+        topo_options.terminal_goal_tolerance_m       => env(f64 "LINGTU_NAV_TOPO_TERMINAL_GOAL_TOLERANCE_M") cli(f64 "--topo-terminal-goal-tolerance-m");
+        topo_options.terminal_goal_xy_tolerance_m    => env(f64 "LINGTU_NAV_TOPO_TERMINAL_GOAL_XY_TOLERANCE_M") cli(f64 "--topo-terminal-goal-xy-tolerance-m");
+        topo_options.terminal_goal_z_tolerance_m     => env(f64 "LINGTU_NAV_TOPO_TERMINAL_GOAL_Z_TOLERANCE_M") cli(f64 "--topo-terminal-goal-z-tolerance-m");
+        topo_options.body_collision                  => env(u8_bool "LINGTU_NAV_TOPO_BODY_COLLISION") cli(u8_bool "--topo-body-collision");
+        topo_options.direct_support_only             => env(u8_bool "LINGTU_NAV_TOPO_DIRECT_SUPPORT_ONLY") cli(u8_bool "--topo-direct-support-only");
+        topo_options.obstacle_clearance_radius_cells => env(parse "LINGTU_NAV_TOPO_OBSTACLE_CLEARANCE_RADIUS_CELLS") cli(i32 "--topo-obstacle-clearance-radius-cells");
+        topo_options.obstacle_clearance_weight       => env(f64 "LINGTU_NAV_TOPO_OBSTACLE_CLEARANCE_WEIGHT") cli(f64 "--topo-obstacle-clearance-weight");
         terrain_cost_params.risk_weight              => env(f64_nonneg "LINGTU_TERRAIN_SEMANTICS_RISK_WEIGHT");
         terrain_cost_params.non_pref_weight          => env(f64_nonneg "LINGTU_TERRAIN_SEMANTICS_NON_PREF_WEIGHT");
         terrain_cost_params.unsteppable_bonus        => env(f64_nonneg "LINGTU_TERRAIN_SEMANTICS_UNSTEPPABLE_BONUS");
@@ -382,11 +382,11 @@ define_navd_config! {
         "--use-traversability-cost", "--corridor-lookahead-m", "--max-obstacle-points",
         "--local-planner-obstacle-height-max-m", "--traversability-max-age-s",
         "--terrain-map-max-age-s", "--cloud-pose-max-gap-s", "--input-future-tolerance-s",
-        "--waypoint-reached-m", "--path-follower-lookahead-m", "--octo-support-depth-cells",
-        "--octo-support-patch-radius-cells", "--octo-support-patch-min-samples",
-        "--octo-enable-preblocked-costmap", "--octo-preblocked-radius-cells",
-        "--octo-preblocked-weight", "--octo-lowest-traversable-only",
-        "--octo-same-floor-preference", "--octo-same-floor-z-tolerance-m",
+        "--waypoint-reached-m", "--path-follower-lookahead-m", "--topo-support-depth-cells",
+        "--topo-support-patch-radius-cells", "--topo-support-patch-min-samples",
+        "--topo-enable-preblocked-costmap", "--topo-preblocked-radius-cells",
+        "--topo-preblocked-weight", "--topo-lowest-traversable-only",
+        "--topo-same-floor-preference", "--topo-same-floor-z-tolerance-m",
     ]
 }
 
@@ -459,8 +459,8 @@ impl NavdConfig {
                     }
                     "--global-planner" => {
                         let low = next_arg(args, &mut i, a)?.to_ascii_lowercase();
-                        if low != "octoplanner3d" && low != "octo" {
-                            return Err("--global-planner expects octoplanner3d".to_owned());
+                        if low != "toponav3d" && low != "topo" {
+                            return Err("--global-planner expects toponav3d".to_owned());
                         }
                     }
                     "--local-planner" => {
@@ -513,20 +513,20 @@ impl NavdConfig {
             .depth_supplement
             .max_range_m
             .clamp(cfg.depth_supplement.min_range_m + 0.20, 5.0);
-        cfg.octo_options.robot_radius = cfg.collision_cylinder_radius_m.max(0.10);
-        cfg.octo_options.body_offset_m = cfg.collision_cylinder_offset_m.max(0.0);
-        cfg.octo_options.body_clearance_below_m = cfg.collision_clearance_below_m.max(0.0);
-        cfg.octo_options.body_clearance_above_m = cfg.collision_clearance_above_m.max(0.0);
-        if !(cfg.octo_options.support_height_m.is_finite()
-            && cfg.octo_options.support_height_m > 0.05)
+        cfg.topo_options.robot_radius = cfg.collision_cylinder_radius_m.max(0.10);
+        cfg.topo_options.body_offset_m = cfg.collision_cylinder_offset_m.max(0.0);
+        cfg.topo_options.body_clearance_below_m = cfg.collision_clearance_below_m.max(0.0);
+        cfg.topo_options.body_clearance_above_m = cfg.collision_clearance_above_m.max(0.0);
+        if !(cfg.topo_options.support_height_m.is_finite()
+            && cfg.topo_options.support_height_m > 0.05)
         {
-            cfg.octo_options.support_height_m = cfg.effective_support_height_m();
+            cfg.topo_options.support_height_m = cfg.effective_support_height_m();
         }
-        if !max_step_height_explicit && pos_f64(cfg.octo_options.max_step_height).is_some() {
-            cfg.max_step_height_m = cfg.octo_options.max_step_height;
+        if !max_step_height_explicit && pos_f64(cfg.topo_options.max_step_height).is_some() {
+            cfg.max_step_height_m = cfg.topo_options.max_step_height;
         }
-        if !terrain_support_explicit && cfg.octo_options.support_height_m > 0.0 {
-            cfg.terrain_cost_params.support_height_m = cfg.octo_options.support_height_m;
+        if !terrain_support_explicit && cfg.topo_options.support_height_m > 0.0 {
+            cfg.terrain_cost_params.support_height_m = cfg.topo_options.support_height_m;
         }
         if cfg.map_id.is_empty() && !cfg.map_path.is_empty() {
             cfg.map_id = Path::new(&cfg.map_path)
@@ -604,10 +604,10 @@ impl NavdConfig {
     }
 
     pub fn effective_support_height_m(&self) -> f64 {
-        if self.octo_options.support_height_m.is_finite()
-            && self.octo_options.support_height_m > 0.05
+        if self.topo_options.support_height_m.is_finite()
+            && self.topo_options.support_height_m > 0.05
         {
-            self.octo_options.support_height_m
+            self.topo_options.support_height_m
         } else {
             self.collision_clearance_below_m + 0.18
         }

@@ -28,9 +28,9 @@ fn profile() -> NavdConfig {
         "0.08",
         "--live-obstacle-min-hits",
         "2",
-        "--octo-support-height-m",
+        "--topo-support-height-m",
         "0.39",
-        "--octo-max-step-height-m",
+        "--topo-max-step-height-m",
         "0.25",
         "--check-obstacle",
         "true",
@@ -265,7 +265,7 @@ fn main() {
     let cfg = profile();
     eprintln!(
         "global_step={} local_step={} chassis_step={} res={} min_hits={}",
-        cfg.octo_options.max_step_height,
+        cfg.topo_options.max_step_height,
         cfg.local_surface_config().max_step_height_m,
         cfg.body_profile_3d().max_step_height_m,
         cfg.obstacle_voxel_size_m,

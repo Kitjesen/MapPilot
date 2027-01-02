@@ -22,7 +22,7 @@ _LEGACY_NAV_PARAMETER_KEYS = frozenset(
         "path_follower_max_accel",
     }
 )
-_GLOBAL_PLANNERS = frozenset({"octoplanner3d"})
+_GLOBAL_PLANNERS = frozenset({"toponav3d"})
 _LOCAL_PLANNERS = frozenset({"scan"})
 NATIVE_NAV_ENVIRONMENT = {
     "control_mode": "LINGTU_NAV_CONTROL_MODE",
@@ -54,24 +54,24 @@ _TUNING_INTEGER_FIELDS = frozenset({
     "local_map_debug_points",
     "live_obstacle_min_hits",
 })
-_OCTOPLANNER_ENVIRONMENT = {
-    "octoplanner3d_max_iterations": "LINGTU_NAV_OCTO_MAX_ITERATIONS",
-    "octoplanner3d_snap_search_radius_cells": "LINGTU_NAV_OCTO_SNAP_RADIUS_CELLS",
-    "octoplanner3d_body_collision": "LINGTU_NAV_OCTO_BODY_COLLISION",
-    "octoplanner3d_ground_support": "LINGTU_NAV_OCTO_GROUND_SUPPORT",
-    "octoplanner3d_direct_support_only": "LINGTU_NAV_OCTO_DIRECT_SUPPORT_ONLY",
-    "octoplanner3d_search_resolution_m": "LINGTU_NAV_OCTO_SEARCH_RESOLUTION_M",
-    "octoplanner3d_surface_closing_radius_m": "LINGTU_NAV_OCTO_SURFACE_CLOSING_RADIUS_M",
-    "octoplanner3d_support_height_m": "LINGTU_NAV_OCTO_SUPPORT_HEIGHT_M",
-    "octoplanner3d_support_height_tolerance_m": "LINGTU_NAV_OCTO_SUPPORT_HEIGHT_TOLERANCE_M",
-    "octoplanner3d_floor_change_penalty": "LINGTU_NAV_OCTO_FLOOR_CHANGE_PENALTY",
-    "octoplanner3d_max_step_height": "LINGTU_NAV_OCTO_MAX_STEP_HEIGHT_M",
-    "octoplanner3d_max_slope": "LINGTU_NAV_OCTO_MAX_SLOPE",
-    "octoplanner3d_obstacle_clearance_radius_cells": "LINGTU_NAV_OCTO_OBSTACLE_CLEARANCE_RADIUS_CELLS",
-    "octoplanner3d_obstacle_clearance_weight": "LINGTU_NAV_OCTO_OBSTACLE_CLEARANCE_WEIGHT",
-    "octoplanner3d_terminal_goal_tolerance_m": "LINGTU_NAV_OCTO_TERMINAL_GOAL_TOLERANCE_M",
-    "octoplanner3d_terminal_goal_xy_tolerance_m": "LINGTU_NAV_OCTO_TERMINAL_GOAL_XY_TOLERANCE_M",
-    "octoplanner3d_terminal_goal_z_tolerance_m": "LINGTU_NAV_OCTO_TERMINAL_GOAL_Z_TOLERANCE_M",
+_TOPONAV_ENVIRONMENT = {
+    "toponav3d_max_iterations": "LINGTU_NAV_TOPO_MAX_ITERATIONS",
+    "toponav3d_snap_search_radius_cells": "LINGTU_NAV_TOPO_SNAP_RADIUS_CELLS",
+    "toponav3d_body_collision": "LINGTU_NAV_TOPO_BODY_COLLISION",
+    "toponav3d_ground_support": "LINGTU_NAV_TOPO_GROUND_SUPPORT",
+    "toponav3d_direct_support_only": "LINGTU_NAV_TOPO_DIRECT_SUPPORT_ONLY",
+    "toponav3d_search_resolution_m": "LINGTU_NAV_TOPO_SEARCH_RESOLUTION_M",
+    "toponav3d_surface_closing_radius_m": "LINGTU_NAV_TOPO_SURFACE_CLOSING_RADIUS_M",
+    "toponav3d_support_height_m": "LINGTU_NAV_TOPO_SUPPORT_HEIGHT_M",
+    "toponav3d_support_height_tolerance_m": "LINGTU_NAV_TOPO_SUPPORT_HEIGHT_TOLERANCE_M",
+    "toponav3d_floor_change_penalty": "LINGTU_NAV_TOPO_FLOOR_CHANGE_PENALTY",
+    "toponav3d_max_step_height": "LINGTU_NAV_TOPO_MAX_STEP_HEIGHT_M",
+    "toponav3d_max_slope": "LINGTU_NAV_TOPO_MAX_SLOPE",
+    "toponav3d_obstacle_clearance_radius_cells": "LINGTU_NAV_TOPO_OBSTACLE_CLEARANCE_RADIUS_CELLS",
+    "toponav3d_obstacle_clearance_weight": "LINGTU_NAV_TOPO_OBSTACLE_CLEARANCE_WEIGHT",
+    "toponav3d_terminal_goal_tolerance_m": "LINGTU_NAV_TOPO_TERMINAL_GOAL_TOLERANCE_M",
+    "toponav3d_terminal_goal_xy_tolerance_m": "LINGTU_NAV_TOPO_TERMINAL_GOAL_XY_TOLERANCE_M",
+    "toponav3d_terminal_goal_z_tolerance_m": "LINGTU_NAV_TOPO_TERMINAL_GOAL_Z_TOLERANCE_M",
 }
 _ALL_TERRAIN_GEOMETRY_ENVIRONMENT = {
     "lower_body_half_length_m": "LINGTU_NAV_LOWER_BODY_HALF_LENGTH_M",
@@ -145,10 +145,10 @@ def _env_bool(value: bool) -> str:
     return "1" if value else "0"
 
 
-def _octoplanner_environment(config: Mapping[str, Any]) -> dict[str, str]:
+def _toponav3d_environment(config: Mapping[str, Any]) -> dict[str, str]:
     return {
         env_name: _env_bool(value) if isinstance(value, bool) else str(value)
-        for config_key, env_name in _OCTOPLANNER_ENVIRONMENT.items()
+        for config_key, env_name in _TOPONAV_ENVIRONMENT.items()
         for value in (config[config_key],)
     }
 
@@ -212,7 +212,7 @@ class NativeNavConfig:
         parameters = self.parameters
         native_nav = self.native_nav
         recovery = native_nav["recovery"]
-        octo = native_nav["octoplanner3d"]
+        octo = native_nav["toponav3d"]
         env = {
             **render_native_nav_environment(native_nav),
             **self.tuning_environment,
@@ -261,7 +261,7 @@ class NativeNavConfig:
         for param_key, env_key in _ALL_TERRAIN_GEOMETRY_ENVIRONMENT.items():
             if param_key in parameters:
                 env[env_key] = _env_number(parameters[param_key])
-        env.update(_octoplanner_environment(octo))
+        env.update(_toponav3d_environment(octo))
         return env
 
     def as_dict(self) -> dict[str, Any]:
@@ -311,7 +311,7 @@ def compile_native_nav_config(
         raise ValueError("native_control_mode must be autonomy, teleop, or teleop_avoid")
     global_planner = str(native_nav_config.get("global_planner") or defaults["global_planner"]).strip().lower()
     if global_planner not in _GLOBAL_PLANNERS:
-        raise ValueError("native_nav.global_planner must be octoplanner3d")
+        raise ValueError("native_nav.global_planner must be toponav3d")
     try:
         local_planner = local_planner_name(native_nav_config.get("local_planner") or defaults["local_planner"])
     except ValueError as exc:
@@ -361,28 +361,28 @@ def compile_native_nav_config(
         )
         if robot_max_step_height_m <= 0.0:
             raise ValueError("max_step_height_m must be positive")
-    native_nav["octoplanner3d"] = {
+    native_nav["toponav3d"] = {
         key: explicit.get(key, config.get(key, defaults[key]))
-        for key in _OCTOPLANNER_ENVIRONMENT
+        for key in _TOPONAV_ENVIRONMENT
     }
-    # Explicit global.max_step_height_m wins for 0.20 m MLS graphs; fall back to robot geometry when unset/0.
-    raw_octo_step = explicit.get(
-        "octoplanner3d_max_step_height", config.get("octoplanner3d_max_step_height")
+    # Explicit global.max_step_height_m wins for 0.20 m TopoNav3D graphs; fall back to robot geometry when unset/0.
+    raw_topo_step = explicit.get(
+        "toponav3d_max_step_height", config.get("toponav3d_max_step_height")
     )
-    if raw_octo_step is None or (
-        isinstance(raw_octo_step, (int, float))
-        and not isinstance(raw_octo_step, bool)
-        and raw_octo_step <= 0.0
+    if raw_topo_step is None or (
+        isinstance(raw_topo_step, (int, float))
+        and not isinstance(raw_topo_step, bool)
+        and raw_topo_step <= 0.0
     ):
-        native_nav["octoplanner3d"]["octoplanner3d_max_step_height"] = (
+        native_nav["toponav3d"]["toponav3d_max_step_height"] = (
             robot_max_step_height_m
             if robot_max_step_height_m is not None
-            else defaults["octoplanner3d_max_step_height"]
+            else defaults["toponav3d_max_step_height"]
         )
     max_step_height_m = (
         robot_max_step_height_m
         if robot_max_step_height_m is not None
-        else _finite_number(native_nav["octoplanner3d"], "octoplanner3d_max_step_height")
+        else _finite_number(native_nav["toponav3d"], "toponav3d_max_step_height")
     )
     default_cylinder_radius_m = math.hypot(0.25 * vehicle_length_m, 0.5 * vehicle_width_m)
     goal_reached_m = _finite_number(native_nav_config, "goal_reached_m")

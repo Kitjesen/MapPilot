@@ -472,7 +472,7 @@ Important artifacts:
 | `poses.txt` | patch poses |
 | `trajectory.txt` | per-keyframe odometry path written by native save-map |
 | `occupancy.npz` | 2D occupancy/cost artifact |
-| `octomap.ot` | OctoPlanner3D artifact |
+| `octomap.ot` | TopoNav3D artifact |
 
 Useful gates:
 

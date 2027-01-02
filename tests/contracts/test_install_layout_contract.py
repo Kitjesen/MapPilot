@@ -128,13 +128,13 @@ def test_native_release_owners_install_only_published_executables() -> None:
     assert 'name = "lingtu_driver"' in motion_cargo
     assert 'name = "livox_sdk2_stream"' in livox_cargo
 
-    mls_cargo = _read("src/kernels/nav/mls_core/Cargo.toml")
+    mls_cargo = _read("src/kernels/nav/toponav/Cargo.toml")
     assert not (ROOT / "src/nav/cpp").exists()
     assert not (ROOT / "src/maps/CMakeLists.txt").exists()
     assert not (ROOT / "src/maps/cpp").exists()
-    assert 'name = "octoplanner3d_headless"' in mls_cargo
-    assert "octoplanner3d_verify_path" not in mls_cargo
-    assert "octoplanner3d_pcd_to_octomap" not in mls_cargo
+    assert 'name = "toponav3d_headless"' in mls_cargo
+    assert "toponav3d_verify_path" not in mls_cargo
+    assert "toponav3d_pcd_to_octomap" not in mls_cargo
 
     map_opt_cargo = _read("src/kernels/slam/map_opt_core/Cargo.toml")
     maps_rt_cargo = _read("src/kernels/maps/maps_rt/Cargo.toml")

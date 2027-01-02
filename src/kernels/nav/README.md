@@ -7,10 +7,10 @@ motion arbitration run natively inside `navd` over typed Zenoh/XCDR1 topics.
 ## 5-Layer Architecture & Acyclic Crate DAG
 
 ```text
-  Saved map (.pcd + .mls cache)          Live LiDAR + Depth + Odom/TF + Glass
+  Saved map (.pcd + .nav cache)          Live LiDAR + Depth + Odom/TF + Glass
                │                                          │
                ▼                                          ▼
-  [1] Global Planner (mls_core)          [2] 3D Sensors, Geometry & Local Scene
+  [1] Global Planner (toponav)          [2] 3D Sensors, Geometry & Local Scene
       Multi-level surface graph              nav_sensors: TransformBuffer, DepthSupplement,
       ALT / A* + no-go / block overlays                   DepthShmReader, GlassBarrierTracker
                │                             nav_geom:    BodyProfile3d, ScanGrid
@@ -49,7 +49,7 @@ nav_sensors ──┬───────────────────�
               ├──► traversability_rt (bin)    │
               └──► explore_rt (../explore/)   │
 nav_mission ──────────────────────────────────┤
-mls_core ─────────────────────────────────────┤
+toponav ─────────────────────────────────────┤
 inspection_core ──────────────────────────────┤
 nav_client (CLI + C ABI) ─────────────────────┴──► operator_keyboard (bin)
 ```
@@ -58,7 +58,7 @@ nav_client (CLI + C ABI) ──────────────────�
 
 | Crate | Path | Responsibility | Does Not Own |
 | --- | --- | --- | --- |
-| `lingtu_mls_core` | `mls_core/` | Split into `mls_core::offline` (`.pcd` + `poses.txt` trajectory prior -> `.nav/` cache compiler, invoked by `octoplanner3d_headless --prebuild` and automatically on `SaveMap` commit in `maps_rt`) and `mls_core::online` (`PlannerSession`, ALT/A* global route search, ground query, no-go & temporary blockage overlays) | Live sensor fusion, local velocity control, Zenoh I/O |
+| `lingtu_toponav` | `toponav/` | Split into `toponav::offline` (`.pcd` + `poses.txt` trajectory prior -> `.nav/` cache compiler, invoked by `toponav3d_headless --prebuild` and automatically on `SaveMap` commit in `maps_rt`) and `toponav::online` (`PlannerSession`, ALT/A* global route search, ground query, no-go & temporary blockage overlays) | Live sensor fusion, local velocity control, Zenoh I/O |
 | `lingtu_nav_sensors` | `nav_sensors/` | `transform` (`RigidTransform`, `TransformBuffer`, `is_tf_jump_at_body`, `is_tf_jump_thresh`), `depth_shm` (`DepthShmReader`), `depth_supplement` (`DepthSupplementFilter`, `DepthFrame`, `DepthIntrinsics`), `glass_barrier` (`GlassBarrierTracker`) | Voxel maps, planning, motion arbitration |
 | `lingtu_nav_geom` | `nav_geom/` | `BodyProfile3d` (quadruped upper/lower body, 4-wheel support, stair pitch) and `scan_grid/` (`LtScanGridConfig`, `grid`, `view`, `view_braking`, `support_cache`, `obb`: pure-Rust 3D occupancy, braking sweep, sub-voxel `hit_bounds`, dropoff checks) | Map lifecycle, trajectory optimization |
 | `lingtu_nav_local` | `nav_local/` | `local_map/` (`hit_bounds`, `bitops`, `raycast`, `roll`, `pack`: rolling 3D voxel ring + lazy inflation), `LocalSurfaceClassifier` (support/stairs/cliffs), `LocalEsdf3d` (lazy Z-band EDT), `MotionLayer` (dynamic velocity prediction), `DynAStar` | Global map storage, final command output |
@@ -76,7 +76,7 @@ nav_client (CLI + C ABI) ──────────────────�
 
 1. **Sensor Ingest (`nav_sensors` + `navd/scene/`)**: Ingest map-frame LiDAR clouds + optional depth supplement + glass barrier segments into `LocalObstacleMap`, update `MotionLayer` dynamic clusters, run `LocalSurfaceClassifier` directly over `u128` Z-columns (lazy inflation buffers stay 0 bytes on all classified 3D surface and empty scenes), and expose zero-copy `ScanGridView` + borrowed sub-voxel `hit_bounds`.
 2. **Authority & Gates (`navd/gates.rs`)**: Enforce E-STOP latch, physical RC preemption over Web/Autonomy, and input freshness (`odom`, `TF`, `cloud`, `localization`, `driver`). Fail closed to zero velocity on any stale or faulted gate.
-3. **Global Plan (`GlobalPlanWorker` -> `mls_core`)**: Run asynchronously off the control tick; output a map-frame 3D polyline cached on disk under `.nav/` and re-planned on bounded `NavFsm` blockage triggers with temporary overlays.
+3. **Global Plan (`GlobalPlanWorker` -> `toponav`)**: Run asynchronously off the control tick; output a map-frame 3D polyline cached on disk under `.nav/` and re-planned on bounded `NavFsm` blockage triggers with temporary overlays.
 4. **Local Execution (`bin/navd/autonomy_step.rs`)**:
    - Normal following: update lazy Z-band `LocalEsdf3d` -> step `Mppi3dController` over `ScanGridView + LocalEsdf3d + MotionLayer`.
    - Recovery: step `RotateRecovery` against the exact same 3D `ScanGridView` (no 2D fallback).
@@ -87,7 +87,7 @@ nav_client (CLI + C ABI) ──────────────────�
 
 Tests in `src/kernels/nav/` target **invariant and motion-safety coverage** rather than exhaustive micro-scenario permutations:
 
-- **Global (`mls_core`)**: multi-floor column separation, vertical jump rejection, wall-tunnel prevention, dynamic door clearing, stair PCD routing, no-go offset.
+- **Global (`toponav`)**: multi-floor column separation, vertical jump rejection, wall-tunnel prevention, dynamic door clearing, stair PCD routing, no-go offset.
 - **Sensors (`nav_sensors`)**: TF ring buffer interpolation & body-frame jump detection, depth SHM framing, depth-never-erases-lidar, glass barrier tracking.
 - **3D Geometry (`nav_geom`)**: no-go braking, stair vs obstacle box discrimination, stair-side dropoff rejection, pinhole vs cliff, overhang `hit_bounds`.
 - **3D Local (`nav_local`)**: floor/overhang/ray-clear invariants, rolling ring parity, sub-voxel `hit_bounds`, multi-level decks, 3D ESDF accuracy + overhang clearance, moving vs static separation.
@@ -95,5 +95,5 @@ Tests in `src/kernels/nav/` target **invariant and motion-safety coverage** rath
 - **Runtime (`nav_rt`, `traversability_rt`, `explore_rt`)**: E-STOP & RC preemption, driver readiness & disconnect timeout, stale-cloud hard stop, localization gate, and core `navd_e2e` / `traversability_e2e` full-stack smoke.
 
 ```bash
-cargo test -p lingtu_mls_core -p lingtu_nav_sensors -p lingtu_nav_geom -p lingtu_nav_local -p lingtu_nav_ctrl -p lingtu_nav_mission -p lingtu_nav_client -p lingtu_nav_rt -p lingtu_traversability_rt -p lingtu_explore_rt -p lingtu_operator_keyboard --lib --bins
+cargo test -p lingtu_toponav -p lingtu_nav_sensors -p lingtu_nav_geom -p lingtu_nav_local -p lingtu_nav_ctrl -p lingtu_nav_mission -p lingtu_nav_client -p lingtu_nav_rt -p lingtu_traversability_rt -p lingtu_explore_rt -p lingtu_operator_keyboard --lib --bins
 ```

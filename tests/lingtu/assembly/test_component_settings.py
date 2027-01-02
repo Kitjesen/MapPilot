@@ -61,7 +61,7 @@ def test_component_yaml_changes_reach_native_launch(tmp_path, monkeypatch):
     assert float(environment["LINGTU_NAV_SMOOTHER_X_DECEL_MPS2"]) == 5.0
     assert float(environment["LINGTU_NAV_SMOOTHER_Y_DECEL_MPS2"]) == 5.0
     assert environment["LINGTU_NAV_OBSTACLE_VOXEL_SIZE_M"] == "0.1"
-    assert environment["LINGTU_NAV_OCTO_SNAP_RADIUS_CELLS"] == "13"
+    assert environment["LINGTU_NAV_TOPO_SNAP_RADIUS_CELLS"] == "13"
     assert float(environment["LINGTU_NAV_RECOVERY_TRANSLATION_SPEED_MPS"]) == 0.3
 
 

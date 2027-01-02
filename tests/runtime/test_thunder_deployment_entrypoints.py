@@ -218,8 +218,8 @@ def test_thunder_main_lingtu_service_consumes_product_control_runtime() -> None:
     assert "LINGTU_MODULE_TRANSPORT=local" in text
     assert "NAV_MAP_DIR=" not in text
     assert "LINGTU_INSPECTION_DIR=/var/lib/lingtu/inspection" in text
-    assert "LINGTU_OCTOPLANNER3D_MAP=" not in text
-    assert "LINGTU_OCTOPLANNER3D_EXECUTABLE=" not in text
+    assert "LINGTU_TOPONAV3D_MAP=" not in text
+    assert "LINGTU_TOPONAV3D_EXECUTABLE=" not in text
     assert "LINGTU_PROFILE=standard" in text
     assert "LINGTU_PROFILE_ADAPTER=" not in text
     assert "LINGTU_PRODUCT=" not in text
@@ -456,13 +456,13 @@ def test_native_mapd_service_is_packaged_as_a_strict_cpp_boundary() -> None:
     assert 'CMAKE_BUILD_TYPE="${BUILD_TYPE}" \\' in build
     assert 'bash "${ROOT}/scripts/build/build_prune.sh"' in build
     assert "native map prune runtime is missing after build" in build
-    assert "build_octoplanner3d.sh" not in build
-    assert "octoplanner3d_pcd_to_octomap" not in build
+    assert "build_toponav3d.sh" not in build
+    assert "toponav3d_pcd_to_octomap" not in build
     assert "build/prune/prune" in package_release
     assert "packager accepted a mapd bundle without prune" in package_release
     assert "native-release/build/prune/prune" in package_release
-    assert "octoplanner3d_pcd_to_octomap" not in package_release
-    assert "build/octoplanner3d_headless" not in package_release
+    assert "toponav3d_pcd_to_octomap" not in package_release
+    assert "build/toponav3d_headless" not in package_release
 
     assert "--manifest-path \"${ROOT}/src/kernels/maps/maps_rt/Cargo.toml\"" in build
     assert "cargo build" in build
@@ -583,7 +583,7 @@ def test_thunder_traversability_dds_service_runs_cpp_runtime() -> None:
     assert "rolling_exp.update(&xyz, sensor_origin, floor_z, stamp_ns)" in source
     assert 'name = "lingtu_traversability_dds"' in cargo
     assert 'path = "src/bin/lingtu_traversability_dds.rs"' in cargo
-    assert "lingtu_mls_core" in cargo
+    assert "lingtu_toponav" in cargo
     assert "lingtu_nav_sensors" in cargo
     assert "lingtu_map_core_rs" in cargo
     assert "lingtu_zenoh_bus" in cargo
@@ -799,7 +799,7 @@ def test_nav_runner_uses_product_bound_map_artifacts_without_a_map_root() -> Non
     runner = _read("scripts/deploy/thunder/run_nav_dds.sh")
 
     assert "NAV_GLOBAL_PLANNER" in runner
-    assert "OCTOPLANNER_MAP_PATH" in runner
+    assert "TOPONAV_MAP_PATH" in runner
     assert "FAR_OCCUPANCY_PATH" not in runner
     assert "NAV_MAP_DIR" not in runner
 
@@ -812,13 +812,13 @@ def test_real_nav_preflight_and_runner_support_pcd_only_maps_without_octomap(tmp
     from lingtu.switch_contracts import SwitchRequest
 
     runner = _read("scripts/deploy/thunder/run_nav_dds.sh")
-    gate = _read("src/kernels/nav/mls_core/src/session.rs")
+    gate = _read("src/kernels/nav/toponav/src/session.rs")
     operator_cli = _read("scripts/lingtu")
 
     assert "octomap.ot" not in runner
     assert "octomap.ot" not in operator_cli
     assert 'Some("pcd") | Some("PCD")' in gate
-    assert "OctoPlanner3D requires a .pcd point-cloud map" in gate
+    assert "TopoNav3D requires a .pcd point-cloud map" in gate
 
     nav_process = ProcessSpec(
         name="nav",
@@ -840,7 +840,7 @@ def test_real_nav_preflight_and_runner_support_pcd_only_maps_without_octomap(tmp
         available_processes=(nav_process,),
         stop_before_start=("lt-nav.service",),
         required_topics=(),
-        required_capabilities=("saved_map_relocalization", "octoplanner3d_global_planning"),
+        required_capabilities=("saved_map_relocalization", "toponav3d_global_planning"),
         critical_modules=(),
         route_contract="robot",
         host_config={
@@ -863,7 +863,7 @@ def test_real_nav_preflight_and_runner_support_pcd_only_maps_without_octomap(tmp
         },
         native_nav={
             "control_mode": "autonomy",
-            "global_planner": "octoplanner3d",
+            "global_planner": "toponav3d",
             "local_planner": "scan",
             "publish_cmd_vel": True,
             "check_obstacle": True,
@@ -891,7 +891,7 @@ def test_real_nav_preflight_and_runner_support_pcd_only_maps_without_octomap(tmp
         product_session_id="product-pcd-only-1",
     )
     assert session["LINGTU_SLAM_MODE"] == "odometry"
-    assert session["OCTOPLANNER_MAP_PATH"] == ""
+    assert session["TOPONAV_MAP_PATH"] == ""
 
 
 def test_thunder_nav_dds_service_diagnoses_missing_endpoint_binary() -> None:
@@ -910,8 +910,8 @@ def test_thunder_nav_dds_service_diagnoses_missing_endpoint_binary() -> None:
         "EnvironmentFile=-/etc/lingtu/nav.env",
     ]
     assert "run_nav_dds.sh" in text
-    assert "NAV_GLOBAL_PLANNER=octoplanner3d" in text
-    assert "OCTOPLANNER_MAP_PATH=" not in text
+    assert "NAV_GLOBAL_PLANNER=toponav3d" in text
+    assert "TOPONAV_MAP_PATH=" not in text
     assert "FAR_OCCUPANCY_PATH=" not in text
     assert "LINGTU_NAV_CONTROL_MODE=teleop_avoid" in text
     assert "LINGTU_TELEOP_LOCAL_PLANNER=1" in text
@@ -924,11 +924,11 @@ def test_thunder_nav_dds_service_diagnoses_missing_endpoint_binary() -> None:
     assert "LINGTU_NAV_GEOFENCE_FILE=/var/lib/lingtu/nav_geofences.dat" in text
     assert "Environment=LINGTU_NAV_STATUS_S=" not in text
     assert "NAV_GLOBAL_PLANNER" in runner
-    assert "OCTOPLANNER_MAP_PATH" in runner
+    assert "TOPONAV_MAP_PATH" in runner
     assert "FAR_OCCUPANCY_PATH" not in runner
     assert 'case "${LINGTU_SLAM_MODE}" in' in runner
     assert "odometry|mapping|none)" in runner
-    assert 'OCTOPLANNER_MAP_PATH=""' in runner
+    assert 'TOPONAV_MAP_PATH=""' in runner
     assert 'FAR_OCCUPANCY_PATH=""' not in runner
     assert "LINGTU_ACTIVE_" not in runner
     assert "--max-speed-mps" in config_source
@@ -1141,7 +1141,7 @@ def test_native_dds_build_scripts_check_service_binaries() -> None:
     assert not (ROOT / "src/nav/cpp").exists()
     assert not (ROOT / "tests/nav/cpp").exists()
     assert (ROOT / "src/kernels/nav/nav_core/Cargo.toml").is_file()
-    assert (ROOT / "src/kernels/nav/mls_core/Cargo.toml").is_file()
+    assert (ROOT / "src/kernels/nav/toponav/Cargo.toml").is_file()
 
 
 def test_motion_mock_dds_closes_cmd_vel_to_odom_loop_without_hardware() -> None:
@@ -1222,7 +1222,7 @@ def test_native_nav_endpoint_uses_shared_dds_qos_catalog() -> None:
     assert 'name = "navd"' in cargo
     assert "lingtu_zenoh_bus" in cargo
     assert "lingtu_nav_core" in cargo
-    assert "lingtu_mls_core" in cargo
+    assert "lingtu_toponav" in cargo
     assert (ROOT / "src/kernels/nav/nav_rt/tests/integration/navd_e2e.rs").is_file()
 
 
@@ -1263,7 +1263,7 @@ def test_retired_ota_tree_is_absent_and_native_release_is_canonical() -> None:
     assert "local_planner terrain_analysis terrain_analysis_ext" not in combined
     if build_guide:
         assert "(../scripts/build/README.md)" in build_guide
-    assert not (ROOT / "scripts/build/build_octoplanner3d.sh").exists()
+    assert not (ROOT / "scripts/build/build_toponav3d.sh").exists()
     assert "build directly via Cargo" in component_build_guide
     assert "the native camera does not use a ROS2" in component_build_guide
     if build_guide:
@@ -1447,7 +1447,7 @@ def test_sync_stack_target(tmp_path: Path, monkeypatch) -> None:
         lifecycle={"product_variant": "standard"},
         native_nav={
             "control_mode": "autonomy",
-            "global_planner": "octoplanner3d",
+            "global_planner": "toponav3d",
             "local_planner": "scan",
             "publish_cmd_vel": True,
             "check_obstacle": True,

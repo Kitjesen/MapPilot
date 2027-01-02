@@ -2,7 +2,7 @@
   "schema_version": "lingtu.mujoco.native_navigation_acceptance.v1",
   "extends": "navigation.json",
   "name": "mujoco_multifloor_native_navigation",
-  "description": "Three-level ThunderV4 planning-motion acceptance using MuJoCo truth pose, OctoPlanner3D, SCAN, native tracking, and the RL locomotion chain.",
+  "description": "Three-level ThunderV4 planning-motion acceptance using MuJoCo truth pose, TopoNav3D, SCAN, native tracking, and the RL locomotion chain.",
   "localization": "mujoco_truth",
   "simulation_session": "sim/sessions/examples/thunderv4_multifloor_stack_3/session.yaml",
   "collision_geometry": {
@@ -162,7 +162,7 @@
   "acceptance_scope": {
     "coverage": "component",
     "claims": [
-      "the same three-level scene and route are planned by OctoPlanner3D and locally replanned by SCAN",
+      "the same three-level scene and route are planned by TopoNav3D and locally replanned by SCAN",
       "MuJoCo truth pose isolates planning and tracking from localization error",
       "Mapd supplies the live robot-centred collision window without a traversability hard gate",
       "the report contains elapsed motion time, travelled distance, XY/Z/3D terminal error, truth-to-local-trajectory error, and video",

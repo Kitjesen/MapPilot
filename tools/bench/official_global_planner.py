@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run reproducible OctoPlanner3D regressions on pinned upstream PCD files."""
+"""Run reproducible TopoNav3D regressions on pinned upstream PCD files."""
 
 from __future__ import annotations
 
@@ -364,7 +364,7 @@ def _lingtu_source_provenance() -> dict[str, Any]:
     if revision.returncode != 0:
         raise RegressionError("could not read the LingTu source revision")
     tracked_surfaces = [
-        "src/kernels/nav/mls_core",
+        "src/kernels/nav/toponav",
         "src/kernels/maps/map_core",
         "tools/bench/official_global_planner.py",
         "config/acceptance/official_global_planner.json",
@@ -391,7 +391,7 @@ def run_manifest(args: argparse.Namespace) -> dict[str, Any]:
     output_dir.mkdir(parents=True, exist_ok=True)
     _json_dump(output_dir / "manifest.json", manifest)
 
-    planner = _require_binary(build_dir, "octoplanner3d_headless")
+    planner = _require_binary(build_dir, "toponav3d_headless")
     verifier = args.verifier.resolve() if getattr(args, "verifier", None) else None
     dataset = manifest["dataset"]
     options = manifest["planner_options"]

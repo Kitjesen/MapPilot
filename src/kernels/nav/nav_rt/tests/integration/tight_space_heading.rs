@@ -504,7 +504,7 @@ fn mppi_lidar_dynamic_e2e() {
         cfg.collision_clearance_below_m = 0.05;
         cfg.collision_clearance_above_m = 0.35;
         cfg.sensor_offset_z_m = 0.39;
-        cfg.octo_options.support_height_m = 0.39;
+        cfg.topo_options.support_height_m = 0.39;
         cfg.max_speed_mps = 0.85;
         cfg.max_accel_mps2 = 1.0;
         cfg.max_yaw_rate_rad_s = 1.1;
@@ -692,7 +692,7 @@ fn mppi_lidar_dynamic_e2e() {
         cfg.collision_clearance_below_m = 0.05;
         cfg.collision_clearance_above_m = 0.35;
         cfg.sensor_offset_z_m = 0.39;
-        cfg.octo_options.support_height_m = 0.39;
+        cfg.topo_options.support_height_m = 0.39;
         cfg.max_speed_mps = 0.85;
         cfg.max_accel_mps2 = 1.0;
         cfg.max_yaw_rate_rad_s = 1.1;

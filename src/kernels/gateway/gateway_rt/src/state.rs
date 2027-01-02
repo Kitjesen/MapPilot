@@ -848,7 +848,7 @@ pub trait RuntimeBackend: Send + Sync {
             start_valid: true,
             reason: "preview_ok".to_owned(),
             elapsed_ms: 0.5,
-            planner: "octoplanner3d".to_owned(),
+            planner: "toponav3d".to_owned(),
             start: [0.0, 0.0, 0.0],
             goal: [x, y, z],
             path: vec![[0.0, 0.0, 0.0], [x, y, z]],
@@ -1963,7 +1963,7 @@ impl GatewayState {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "persistent".to_owned());
-        let configured_support_height_m = env_nonempty(&["LINGTU_NAV_OCTO_SUPPORT_HEIGHT_M"])
+        let configured_support_height_m = env_nonempty(&["LINGTU_NAV_TOPO_SUPPORT_HEIGHT_M"])
             .and_then(|raw| raw.parse::<f64>().ok())
             .filter(|v| v.is_finite() && (0.0..=3.0).contains(v))
             .or_else(|| load_robot_support_height_m(&config.robots_dir, &config.robot_model));

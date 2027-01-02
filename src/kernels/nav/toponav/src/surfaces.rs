@@ -6,10 +6,10 @@ use crate::{SurfaceCell, SurfaceConfig, SurfaceMap};
 const MAX_LAYER_GRID_AREA: i64 = 64_000_000;
 const PARALLEL_CLOSE_CELLS: usize = 8_192;
 const MAX_CLOSE_THREADS: usize = 8;
-const MLS_THREADS_ENV: &str = "LINGTU_MLS_THREADS";
+const TOPO_THREADS_ENV: &str = "LINGTU_TOPO_THREADS";
 
 // Cap default fan-out to 2 workers on <= 4-core SBCs (e.g. RPi 5) so hole closing
-// leaves headroom for SLAM/navd, while honoring LINGTU_MLS_THREADS in 1..=hw.
+// leaves headroom for SLAM/navd, while honoring LINGTU_TOPO_THREADS in 1..=hw.
 fn close_thread_budget(hw: usize, env_val: Option<&str>) -> usize {
     let hw = hw.max(1);
     match env_val.and_then(|s| s.trim().parse::<usize>().ok()) {
@@ -22,7 +22,7 @@ fn close_thread_budget(hw: usize, env_val: Option<&str>) -> usize {
 fn parallel_budget(work_items: usize) -> usize {
     if work_items >= PARALLEL_CLOSE_CELLS {
         let hw = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let env_val = std::env::var(MLS_THREADS_ENV).ok();
+        let env_val = std::env::var(TOPO_THREADS_ENV).ok();
         close_thread_budget(hw, env_val.as_deref()).max(1)
     } else {
         1
@@ -87,7 +87,7 @@ where
     })
 }
 
-/// Extract observed surfaces and inferred cells using the DimOS surface rules.
+/// Extract observed surfaces and bounded inferred surface support cells.
 pub fn extract_surfaces(occupied: &[SurfaceCell], config: SurfaceConfig) -> SurfaceMap {
     let mut sorted = occupied.to_vec();
     sorted.sort_unstable();

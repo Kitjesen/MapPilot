@@ -13,7 +13,7 @@
 ```mermaid
 flowchart LR
     S1["1. 采集\n室内: LiDAR + IMU + 深度图\n室外: LiDAR + IMU + 深度图 + GPS/RTK"] -->|"原始点云 + 轨迹 + 深度关键帧\n(室外附 GNSS)"| S2["2. 存图\nSaveMap + PGO + map_audit"]
-    S2 -->|"建图合格 / 已自动修复"| S4["4. 规划\nmls_core + MPPI 3D + 楼梯步态"]
+    S2 -->|"建图合格 / 已自动修复"| S4["4. 规划\ntoponav + MPPI 3D + 楼梯步态"]
     S2 -->|"存在空洞 / 残影偏多 / 需标玻璃 / 需融合"| S3["3. 精修与融合\npcd-map-surgeon Agent / 单图脚本"]
     S3 -->|"盲审 PASS\n回写 map.pcd + glass.json"| S4
 ```
@@ -47,7 +47,7 @@ flowchart LR
 | **1. 采集** | `slamd` + `camera_rt`（室外含 GNSS） | 实时建图与 `1°` 球面在线动态过滤；按关键帧同步抓取深度图；室外同步记录 GNSS 先验与地理锚点 | 离线补洞、玻璃语义标注、单图特例规则 |
 | **2. 存图** | `maps_rt::SaveMap` + `map_audit` | PGO 闭环（室外联合 GNSS 先验）→ 同步归档深度关键帧与 `georef.json` → `< 1 s` 纯 Rust 体检与零误伤独立浮空残影清理 → 原子写盘 `map_audit.json` 并透出 `/api/v1/maps` | 猜贴墙融合人影、修发胖门洞、判开关门 |
 | **3. 精修与融合** | `pcd-map-surgeon` Agent / 单图脚本 | 仅针对异常图或融合需求介入：利用 `map.pcd` + `depth/`（室外加 `georef.json`）做 4 类精准手术（删融合残影、深度融合补盲洞、玻璃 `wall ↔ door` 标注进 `glass.json`、门洞净宽核查）；复杂个案可为该图写一次性脚本 | **不改主程序代码**；不直接覆盖未备份原图 |
-| **4. 规划与控制** | `mls_core` + `mppi_3d` + `lingtu_driver` | 消费干净的 `map.pcd` + `glass.json`（室外含 `georef.json`）：3D 多层搜路、5 cm 垂向 ESDF 避障、有界微退脱困、`flat ↔ stairs` 楼梯步态切换 | 不在每次加载地图时反复猜脏点云与重影 |
+| **4. 规划与控制** | `toponav` + `mppi_3d` + `lingtu_driver` | 消费干净的 `map.pcd` + `glass.json`（室外含 `georef.json`）：3D 多层搜路、5 cm 垂向 ESDF 避障、有界微退脱困、`flat ↔ stairs` 楼梯步态切换 | 不在每次加载地图时反复猜脏点云与重影 |
 
 ---
 
@@ -86,4 +86,4 @@ flowchart LR
 | 录制器无损深度流（阶段 1） | **已落地** | `lingtu_camera_recorder --stream depth` + `lingtu_recorder` 支持 `16UC1 → gray16le / ffv1 .mkv` + `camera_depth.mcap`，拒绝有损编码 |
 | `SaveMap` 自动盲审 `map_audit.json` + `/api/v1/maps` 透出（阶段 2） | **已落地** | 纯 Rust `0.2–0.6 s`，独立残影安全切除 + 越线整图回滚 |
 | `pcd-map-surgeon v1.1.0` 交接与深度融合（阶段 3） | **已落地并上线 GitHub** | `handoff <map_dir>`（冻结 `map.raw.pcd` + 按图 `--custom-script` + 盲审 `PASS/REJECT` 原子回写）+ `fuse-depth`（近场盲洞补全拒跨悬崖 + `glass_hints.json` 检测） |
-| 规划与楼梯控制（阶段 4） | **已落地并瘦身收口** | `mls_core` 剥离纯 `.pcd` 启发式修图 `-1,365` 行，带轨迹保持双车型 `80/80 (100%)` + `118/118`（冷建图 `6.4–6.9 s`）；`mppi_3d` 微退 + 5 cm ESDF + 盲区后退支撑修复后 Wave-8 闭环 **`19/19 (100%)`** 零碰撞；`navd ↔ lingtu_driver` 楼梯步态切换 + `45°` 俯仰保护与坡度阈值已打通 |
+| 规划与楼梯控制（阶段 4） | **已落地并瘦身收口** | `toponav` 剥离纯 `.pcd` 启发式修图 `-1,365` 行，带轨迹保持双车型 `80/80 (100%)` + `118/118`（冷建图 `6.4–6.9 s`）；`mppi_3d` 微退 + 5 cm ESDF + 盲区后退支撑修复后 Wave-8 闭环 **`19/19 (100%)`** 零碰撞；`navd ↔ lingtu_driver` 楼梯步态切换 + `45°` 俯仰保护与坡度阈值已打通 |

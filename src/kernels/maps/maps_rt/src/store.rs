@@ -114,7 +114,7 @@ const ARTIFACT_SPECS: &[ArtifactSpec] = &[
         filename: "octomap.ot",
         kind: ArtifactType::Octomap3D,
         capability: "navigation_safety_3d",
-        role: "octoplanner3d_global_planning",
+        role: "toponav3d_global_planning",
         map_class: "global_3d_occupancy",
     },
     ArtifactSpec {
@@ -796,7 +796,7 @@ fn has_navigation_artifacts(dir: &Path) -> bool {
     {
         return true;
     }
-    // PCD-native OctoPlanner3D activates directly from map.pcd + valid metadata.json.
+    // PCD-native TopoNav3D activates directly from map.pcd + valid metadata.json.
     if dir.join("map.pcd").is_file() {
         if let Some(meta) = read_metadata_json(dir) {
             let invalidated = meta

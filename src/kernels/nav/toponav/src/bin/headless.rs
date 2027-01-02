@@ -1,4 +1,4 @@
-//! Headless JSON CLI for OctoPlanner3D global planning and session benchmarks.
+//! Headless JSON CLI for TopoNav3D global planning and session benchmarks.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -9,11 +9,11 @@ use std::time::Instant;
 
 use lingtu_map_io::common::{format_f64_json, json_escape_into, parse_json, JsonVal};
 use lingtu_map_io::no_go::parse_no_go_regions_json;
-use lingtu_mls_core::planner::LtMlsPlannerConfig;
-use lingtu_mls_core::session::{
+use lingtu_toponav::planner::LtTopoPlannerConfig;
+use lingtu_toponav::session::{
     default_planner_config, run_plan_once, MapIdentity, PlanRequest, PlanResult, PlannerSession,
 };
-use lingtu_mls_core::{LtMlsMetricRegion, LtMlsPoint, LtMlsPose};
+use lingtu_toponav::{LtTopoMetricRegion, LtTopoPoint, LtTopoPose};
 
 fn write_json_f64(out: &mut String, value: f64) {
     if !value.is_finite() {
@@ -60,7 +60,7 @@ fn req_str<'a>(obj: &'a BTreeMap<String, JsonVal>, key: &str) -> Result<&'a str,
     }
 }
 
-fn parse_point(obj: &BTreeMap<String, JsonVal>, key: &str) -> Result<LtMlsPoint, String> {
+fn parse_point(obj: &BTreeMap<String, JsonVal>, key: &str) -> Result<LtTopoPoint, String> {
     let items = match obj.get(key) {
         Some(JsonVal::Array(a)) => a,
         Some(_) => return Err(format!("invalid numeric array field: {key}")),
@@ -78,7 +78,7 @@ fn parse_point(obj: &BTreeMap<String, JsonVal>, key: &str) -> Result<LtMlsPoint,
     let x = coord(0)?;
     let y = coord(1)?;
     let z = if items.len() >= 3 { coord(2)? } else { 0.0 };
-    Ok(LtMlsPoint { x, y, z })
+    Ok(LtTopoPoint { x, y, z })
 }
 
 fn opt_f64(obj: &BTreeMap<String, JsonVal>, key: &str, default: f64) -> Result<f64, String> {
@@ -123,16 +123,16 @@ macro_rules! for_planner_fields {
             (i32, snap_search_radius_cells),
             (bool, body_collision),
             (bool, ground_support),
-            (bool, direct_support_only, "LINGTU_NAV_OCTO_DIRECT_SUPPORT_ONLY"),
-            (f64, search_resolution_m, "LINGTU_NAV_OCTO_SEARCH_RESOLUTION_M"),
-            (f64, surface_closing_radius_m, "LINGTU_NAV_OCTO_SURFACE_CLOSING_RADIUS_M"),
-            (f64, support_height_m, "LINGTU_NAV_OCTO_SUPPORT_HEIGHT_M"),
+            (bool, direct_support_only, "LINGTU_NAV_TOPO_DIRECT_SUPPORT_ONLY"),
+            (f64, search_resolution_m, "LINGTU_NAV_TOPO_SEARCH_RESOLUTION_M"),
+            (f64, surface_closing_radius_m, "LINGTU_NAV_TOPO_SURFACE_CLOSING_RADIUS_M"),
+            (f64, support_height_m, "LINGTU_NAV_TOPO_SUPPORT_HEIGHT_M"),
             (f64, support_height_tolerance_m),
-            (f64, floor_change_penalty, "LINGTU_NAV_OCTO_FLOOR_CHANGE_PENALTY"),
-            (f64, max_step_height, "LINGTU_NAV_OCTO_MAX_STEP_HEIGHT_M"),
-            (f64, max_slope, "LINGTU_NAV_OCTO_MAX_SLOPE"),
-            (i32, obstacle_clearance_radius_cells, "LINGTU_NAV_OCTO_OBSTACLE_CLEARANCE_RADIUS_CELLS"),
-            (f64, obstacle_clearance_weight, "LINGTU_NAV_OCTO_OBSTACLE_CLEARANCE_WEIGHT"),
+            (f64, floor_change_penalty, "LINGTU_NAV_TOPO_FLOOR_CHANGE_PENALTY"),
+            (f64, max_step_height, "LINGTU_NAV_TOPO_MAX_STEP_HEIGHT_M"),
+            (f64, max_slope, "LINGTU_NAV_TOPO_MAX_SLOPE"),
+            (i32, obstacle_clearance_radius_cells, "LINGTU_NAV_TOPO_OBSTACLE_CLEARANCE_RADIUS_CELLS"),
+            (f64, obstacle_clearance_weight, "LINGTU_NAV_TOPO_OBSTACLE_CLEARANCE_WEIGHT"),
             (f64, terminal_goal_tolerance_m),
             (f64, terminal_goal_xy_tolerance_m),
             (f64, terminal_goal_z_tolerance_m),
@@ -173,7 +173,7 @@ macro_rules! for_planner_fields {
 }
 
 fn apply_options(
-    opts: &mut LtMlsPlannerConfig,
+    opts: &mut LtTopoPlannerConfig,
     body: &BTreeMap<String, JsonVal>,
 ) -> Result<(), String> {
     for_planner_fields!(json, opts, body);
@@ -198,8 +198,8 @@ fn parse_request(input: &str) -> Result<HeadlessRequest, String> {
     let (goal_yaw, goal_has_yaw) = parse_optional_yaw(obj, "goal_yaw")?;
 
     let mut plan = PlanRequest {
-        start: LtMlsPose { point: start_pt, yaw: start_yaw, has_yaw: start_has_yaw },
-        goal: LtMlsPose { point: goal_pt, yaw: goal_yaw, has_yaw: goal_has_yaw },
+        start: LtTopoPose { point: start_pt, yaw: start_yaw, has_yaw: start_has_yaw },
+        goal: LtTopoPose { point: goal_pt, yaw: goal_yaw, has_yaw: goal_has_yaw },
         ..PlanRequest::default()
     };
 
@@ -234,7 +234,7 @@ fn parse_request(input: &str) -> Result<HeadlessRequest, String> {
     Ok(HeadlessRequest { map_path, plan, benchmark })
 }
 
-fn load_no_go_regions(map_path: &Path) -> Result<Vec<LtMlsMetricRegion>, String> {
+fn load_no_go_regions(map_path: &Path) -> Result<Vec<LtTopoMetricRegion>, String> {
     let no_go_path = map_path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
@@ -246,9 +246,9 @@ fn load_no_go_regions(map_path: &Path) -> Result<Vec<LtMlsMetricRegion>, String>
     parse_no_go_regions_json(&text)
         .map(|regs| {
             regs.into_iter()
-                .map(|r| LtMlsMetricRegion {
-                    min: LtMlsPoint { x: r.min[0], y: r.min[1], z: r.min[2] },
-                    max: LtMlsPoint { x: r.max[0], y: r.max[1], z: r.max[2] },
+                .map(|r| LtTopoMetricRegion {
+                    min: LtTopoPoint { x: r.min[0], y: r.min[1], z: r.min[2] },
+                    max: LtTopoPoint { x: r.max[0], y: r.max[1], z: r.max[2] },
                 })
                 .collect()
         })
@@ -288,7 +288,7 @@ fn write_str_kv(out: &mut String, key: &str, value: &str) {
 fn run_benchmark(
     request: &HeadlessRequest,
     bench: &BenchmarkOptions,
-    no_go: &[LtMlsMetricRegion],
+    no_go: &[LtTopoMetricRegion],
 ) -> Result<(PlanResult, BenchmarkResult), String> {
     if bench.cache_directory.exists()
         && std::fs::read_dir(&bench.cache_directory)
@@ -351,7 +351,7 @@ fn run_benchmark(
     ))
 }
 
-fn write_constraints(out: &mut String, opts: &LtMlsPlannerConfig) {
+fn write_constraints(out: &mut String, opts: &LtTopoPlannerConfig) {
     out.push_str("\"constraints\":{");
     for_planner_fields!(write, out, opts);
     out.push('}');
@@ -359,10 +359,10 @@ fn write_constraints(out: &mut String, opts: &LtMlsPlannerConfig) {
 
 fn format_error(message: &str) -> String {
     let mut out = String::with_capacity(512 + message.len());
-    out.push_str("{\"planner\":\"octoplanner3d\",\"protocol_version\":1,\"ok\":false");
+    out.push_str("{\"planner\":\"toponav3d\",\"protocol_version\":1,\"ok\":false");
     write_str_kv(&mut out, "error", message);
     out.push_str(
-        ",\"diagnostics\":{\"source\":\"octoplanner3d_headless\",\"ros2_required\":false,\"pcd_conversion\":false,\"octomap_file\":false,",
+        ",\"diagnostics\":{\"source\":\"toponav3d_headless\",\"ros2_required\":false,\"pcd_conversion\":false,\"octomap_file\":false,",
     );
     write_constraints(&mut out, &default_planner_config());
     out.push_str("}}");
@@ -371,7 +371,7 @@ fn format_error(message: &str) -> String {
 
 fn format_success(result: &PlanResult, benchmark: Option<&BenchmarkResult>) -> String {
     let mut out = String::with_capacity(1024 + result.path.len() * 48);
-    let _ = write!(out, "{{\"planner\":\"octoplanner3d\",\"protocol_version\":1,\"ok\":{}", result.ok);
+    let _ = write!(out, "{{\"planner\":\"toponav3d\",\"protocol_version\":1,\"ok\":{}", result.ok);
     if !result.ok {
         let err = if result.failure_reason.is_empty() { "empty_path" } else { &result.failure_reason };
         write_str_kv(&mut out, "error", err);
@@ -391,7 +391,7 @@ fn format_success(result: &PlanResult, benchmark: Option<&BenchmarkResult>) -> S
     }
     let _ = write!(
         out,
-        "],\"reached_goal\":{},\"diagnostics\":{{\"source\":\"octoplanner3d_headless\",\"ros2_required\":false,\"pcd_conversion\":false,\"octomap_file\":false,\"path_points\":{},\"used_surface_graph\":{},\"used_rust_graph\":{},\"rust_fallback\":{}",
+        "],\"reached_goal\":{},\"diagnostics\":{{\"source\":\"toponav3d_headless\",\"ros2_required\":false,\"pcd_conversion\":false,\"octomap_file\":false,\"path_points\":{},\"used_surface_graph\":{},\"used_rust_graph\":{},\"rust_fallback\":{}",
         result.reached_goal,
         result.path.len(),
         result.meta.used_surface_graph != 0,
@@ -504,7 +504,7 @@ fn run_prebuild(args: &[String]) -> ExitCode {
     let identity = MapIdentity::new(resolved_id, 1, frame_id);
     let mut cfg = default_planner_config();
     for_planner_fields!(env, cfg);
-    match lingtu_mls_core::offline::compile_map_to_cache(
+    match lingtu_toponav::offline::compile_map_to_cache(
         &map_path, &identity, &cfg, cache_dir.as_deref(), force,
     ) {
         Ok(rep) => {

@@ -24,7 +24,7 @@ Environment=LINGTU_NAV_ESTOP_LATCH_FILE=/var/lib/lingtu/nav_estop_latched
 Environment=LINGTU_NAV_GEOFENCE_FILE=/var/lib/lingtu/nav_geofences.dat
 Environment=LINGTU_INSPECTION_DIR=/var/lib/lingtu/inspection
 Environment=LINGTU_NAV_LOCAL_PLANNER_BACKEND=scan
-Environment=NAV_GLOBAL_PLANNER=octoplanner3d
+Environment=NAV_GLOBAL_PLANNER=toponav3d
 Environment=LINGTU_NAV_CONTROL_MODE=teleop_avoid
 Environment=LINGTU_TELEOP_LOCAL_PLANNER=1
 Environment=LINGTU_SLAM_MODE=odometry

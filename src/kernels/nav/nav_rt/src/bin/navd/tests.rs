@@ -1739,7 +1739,7 @@ fn mapless_vertical_goal_rejected() {
     cfg.collision_cylinder_offset_m = 0.19;
     cfg.collision_clearance_below_m = 0.10;
     cfg.collision_clearance_above_m = 0.24;
-    cfg.octo_options.support_height_m = 0.35;
+    cfg.topo_options.support_height_m = 0.35;
 
     let mut rt_empty = NavdRuntime::new(cfg.clone());
     let (feas_v0, reason_v0, _, pts_v0) = evaluate_mapless_plan_preview(
@@ -1918,7 +1918,7 @@ fn mode_switch_tf_and_resets() {
 fn mapless_preview_stair_parity() {
     let mut cfg = NavdConfig::default();
     cfg.obstacle_voxel_size_m = 0.05;
-    cfg.octo_options.support_height_m = 0.35;
+    cfg.topo_options.support_height_m = 0.35;
     let mut rt = NavdRuntime::new(cfg);
     let mut pts = Vec::new();
     for ix in -12..=56 {
@@ -2707,7 +2707,7 @@ fn live_grid_path_snaps_blindspot_only_when_3d_clear() {
     cfg.collision_cylinder_offset_m = 0.19;
     cfg.collision_clearance_below_m = 0.10;
     cfg.collision_clearance_above_m = 0.24;
-    cfg.octo_options.support_height_m = 0.45;
+    cfg.topo_options.support_height_m = 0.45;
     let mut rt = NavdRuntime::new(cfg);
 
     // Floor cloud with clean clearance around origin (0, 0, 0.45).
@@ -3845,7 +3845,7 @@ fn semantic_replan_requested_radius() {
     let mut cfg = NavdConfig::default();
     cfg.control_mode = enums::NavigationControlMode::AUTONOMY;
     cfg.require_localization_health = Some(false);
-    cfg.octo_options.support_height_m = 0.35;
+    cfg.topo_options.support_height_m = 0.35;
     cfg.map_path = pcd.to_string_lossy().into_owned();
     cfg.map_id = "n2_map".into();
     let mut rt = NavdRuntime::new(cfg);

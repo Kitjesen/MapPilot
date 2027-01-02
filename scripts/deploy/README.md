@@ -138,7 +138,7 @@ the complete build above. A mode-scoped checkout deployment is not a substitute
 for that build.
 
 The planning core is linked into `navd`; mapd builds and edits OctoMap in its
-own process. Standalone OctoPlanner3D PCD conversion tools remain offline
+own process. Standalone TopoNav3D PCD conversion tools remain offline
 developer tools and are not required inputs to the field release.
 
 Package only after the required build trees are available. Use the release

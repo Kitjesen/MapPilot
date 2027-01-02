@@ -2005,13 +2005,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "lingtu_mls_core"
-version = "0.1.0"
-dependencies = [
- "lingtu_map_io",
-]
-
-[[package]]
 name = "lingtu_motion_core_rs"
 version = "0.1.0"
 dependencies = [
@@ -2081,11 +2074,11 @@ dependencies = [
  "lingtu_explore_core_rs",
  "lingtu_inspection_core_rs",
  "lingtu_map_core_rs",
- "lingtu_mls_core",
  "lingtu_nav_client",
  "lingtu_nav_core",
  "lingtu_nav_mission",
  "lingtu_nav_sensors",
+ "lingtu_toponav",
  "lingtu_zenoh_bus",
  "serde",
  "serde_json",
@@ -2170,6 +2163,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lingtu_toponav"
+version = "0.1.0"
+dependencies = [
+ "lingtu_map_io",
+]
+
+[[package]]
 name = "lingtu_traversability_rt"
 version = "0.1.0"
 dependencies = [
@@ -2177,8 +2177,8 @@ dependencies = [
  "lingtu_explore_core_rs",
  "lingtu_explore_rt",
  "lingtu_map_core_rs",
- "lingtu_mls_core",
  "lingtu_nav_sensors",
+ "lingtu_toponav",
  "lingtu_zenoh_bus",
  "serde",
  "serde_json",

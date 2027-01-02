@@ -1,7 +1,7 @@
 {
   "extends": "stairs.json",
   "name": "mujoco_stairs_cts_moe_v39_pcd",
-  "description": "ThunderV4 stair-showcase closed-loop navigation using direct map.pcd global planning via Rust MLS ground_query (zero octomap.ot loaded by navd).",
+  "description": "ThunderV4 stair-showcase closed-loop navigation using direct map.pcd global planning via Rust TopoNav3D ground_query (zero octomap.ot loaded by navd).",
   "domain_id_base": 222,
   "world": "sim/compat/engine/worlds/thunderv4_stair_showcase.xml",
   "start": [-1.0, 0.0, 0.49, 0.0],
@@ -273,8 +273,8 @@
   "acceptance_scope": {
     "coverage": "component",
     "claims": [
-      "OctoPlanner3D loads and plans directly on same_source_map/map.pcd across the 12-step stair showcase without loading octomap.ot",
-      "Rust MLS ground_query aligns stair landings and treads with LiDAR noise-cap suppression and lifts by support_height_m=0.43 m for SCAN",
+      "TopoNav3D loads and plans directly on same_source_map/map.pcd across the 12-step stair showcase without loading octomap.ot",
+      "Rust TopoNav3D ground_query aligns stair landings and treads with LiDAR noise-cap suppression and lifts by support_height_m=0.43 m for SCAN",
       "MuJoCo truth pose isolates stair planning and tracking from localization error",
       "terminal exact Driver stop acknowledgement, zero command, authority clear, and owned-process cleanup"
     ],

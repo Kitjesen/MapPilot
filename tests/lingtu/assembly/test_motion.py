@@ -106,7 +106,7 @@ def test_teleop_avoid_compiles_native_motion_settings() -> None:
 
     expected_native = {
         "control_mode": "teleop_avoid",
-        "global_planner": "octoplanner3d",
+        "global_planner": "toponav3d",
         "local_planner": "scan",
         "publish_cmd_vel": True,
         "check_obstacle": True,
@@ -144,9 +144,9 @@ def test_nav_uses_practical_terminal_tolerances(monkeypatch) -> None:
 
     expected_tolerances = {
         "LINGTU_NAV_GOAL_REACHED_M": "0.28",
-        "LINGTU_NAV_OCTO_TERMINAL_GOAL_TOLERANCE_M": "0.5",
-        "LINGTU_NAV_OCTO_TERMINAL_GOAL_XY_TOLERANCE_M": "0.35",
-        "LINGTU_NAV_OCTO_TERMINAL_GOAL_Z_TOLERANCE_M": "0.75",
+        "LINGTU_NAV_TOPO_TERMINAL_GOAL_TOLERANCE_M": "0.5",
+        "LINGTU_NAV_TOPO_TERMINAL_GOAL_XY_TOLERANCE_M": "0.35",
+        "LINGTU_NAV_TOPO_TERMINAL_GOAL_Z_TOLERANCE_M": "0.75",
     }
     assert {
         name: plan.native_process_environment[name] for name in expected_tolerances

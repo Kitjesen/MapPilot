@@ -12,7 +12,7 @@ def test_nav_portable_presets_cover_supported_build_hosts() -> None:
     cargo = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
     for member in (
         "src/kernels/nav/nav_core",
-        "src/kernels/nav/mls_core",
+        "src/kernels/nav/toponav",
         "src/kernels/nav/nav_rt",
         "src/kernels/nav/nav_client",
         "src/kernels/nav/inspection_core",

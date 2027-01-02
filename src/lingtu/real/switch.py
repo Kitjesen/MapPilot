@@ -85,7 +85,7 @@ def build_session_environment(
         "LINGTU_HARDWARE_CONTROL_BOUNDARY": hardware_control_boundary,
         "LINGTU_SLAM_MODE": "odometry",
         "LINGTU_SLAM_MAP": "",
-        "OCTOPLANNER_MAP_PATH": "",
+        "TOPONAV_MAP_PATH": "",
         "EXPLORE_OCCUPANCY_PATH": "",
     }
     if gateway_impl is not None:
@@ -104,7 +104,7 @@ def build_session_environment(
     environment.setdefault("MKL_NUM_THREADS", "1")
     environment.setdefault("LINGTU_SLAM_THREADS", "3")
     environment.setdefault("LINGTU_NAV_THREADS", "3")
-    environment.setdefault("LINGTU_MLS_THREADS", "2")
+    environment.setdefault("LINGTU_TOPO_THREADS", "2")
     environment.setdefault("LINGTU_MAP_THREADS", "2")
     environment.setdefault("LINGTU_GATEWAY_THREADS", "1")
     environment.setdefault("LINGTU_GATEWAY_WORKER_THREADS", "2")

@@ -472,7 +472,7 @@ def _binary_source_provenance(
     traversability_rt = ROOT / "src" / "kernels" / "nav" / "traversability_rt"
     explore_rt = ROOT / "src" / "kernels" / "explore" / "explore_rt"
     nav_core_rs = ROOT / "src" / "kernels" / "nav" / "nav_core"
-    mls_core_rs = ROOT / "src" / "kernels" / "nav" / "mls_core"
+    toponav_rs = ROOT / "src" / "kernels" / "nav" / "toponav"
     inspection_core_rs = ROOT / "src" / "kernels" / "nav" / "inspection_core"
     explore_core_rs = ROOT / "src" / "kernels" / "explore" / "explore_core"
     map_core_rs = ROOT / "src" / "kernels" / "maps" / "map_core"
@@ -499,8 +499,8 @@ def _binary_source_provenance(
             nav_rt / "src",
             nav_core_rs / "Cargo.toml",
             nav_core_rs / "src",
-            mls_core_rs / "Cargo.toml",
-            mls_core_rs / "src",
+            toponav_rs / "Cargo.toml",
+            toponav_rs / "src",
             explore_core_rs / "Cargo.toml",
             explore_core_rs / "src",
             map_core_rs / "Cargo.toml",
@@ -539,8 +539,8 @@ def _binary_source_provenance(
             traversability_rt / "src",
             explore_core_rs / "Cargo.toml",
             explore_core_rs / "src",
-            mls_core_rs / "Cargo.toml",
-            mls_core_rs / "src",
+            toponav_rs / "Cargo.toml",
+            toponav_rs / "src",
             nav_sensors / "Cargo.toml",
             nav_sensors / "src",
             map_core_rs / "Cargo.toml",

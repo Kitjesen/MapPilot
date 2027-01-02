@@ -60,7 +60,7 @@ export function navigationPreviewIsCurrent(
 
 export function navigationSupportHeightFromRunPlan(plan: unknown): number | null {
   const config = (plan as { host?: { config?: Record<string, unknown> } } | null)?.host?.config
-  const value = config?.octoplanner3d_support_height_m
+  const value = config?.toponav3d_support_height_m
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null
 }
 

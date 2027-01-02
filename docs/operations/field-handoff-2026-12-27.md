@@ -25,7 +25,7 @@
 | 归属子代理 / 批次 | 独占目录 | 已修改文件（04:41 快照） | 当前状态（04:46 更新） |
 | --- | --- | --- | --- |
 | **V2-SaveMap-Dufo-Fixer**（已完成） | `src/kernels/maps/` | `map_dufo/src/dufo.rs` (+201/-), `maps_rt/src/save_coord.rs`, `maps_rt/src/service.rs`, `map_core/src/bin/prune.rs` | **已收口**（`107/107 PASS`，0 警告） |
-| **V2-MLS-All-Fixer**（运行中） | `src/kernels/nav/mls_core/` | `adjacency.rs`, `cache.rs`, `edges.rs`, `ground_query.rs`, `nodes.rs`, `pcd.rs`, `planner.rs`, `query.rs`, `session.rs`, `state.rs`, `surfaces.rs`, `tests.rs` | **未收口**（前次 `153/154`，修复后复测尚无结果） |
+| **V2-MLS-All-Fixer**（运行中） | `src/kernels/nav/toponav/` | `adjacency.rs`, `cache.rs`, `edges.rs`, `ground_query.rs`, `nodes.rs`, `pcd.rs`, `planner.rs`, `query.rs`, `session.rs`, `state.rs`, `surfaces.rs`, `tests.rs` | **未收口**（前次 `153/154`，修复后复测尚无结果） |
 | **Phase1-NavGeom-Surgeon**（运行中） | `src/kernels/nav/nav_geom/` | `body.rs`, `scan_grid.rs` (`2,597` 变更，含大量删除) | **未收口**（`50 passed / 10 failed`） |
 | **Phase1-NavLocal-Surgeon**（运行中） | `src/kernels/nav/nav_local/` | `esdf_3d.rs`, `local_map.rs`, `surface_classify.rs` | **未收口**（修完 `E0609` 后该次单测 `FAILED: 99 passed / 8 failed`） |
 | **Phase12-NavCtrl-Surgeon**（运行中） | `src/kernels/nav/nav_ctrl/` | `mppi_3d/{mod.rs, rollout.rs, seeds.rs, tests.rs}`, `nav_fsm.rs`, `recovery.rs` | **未收口**（该次复测已结束：`FAILED: 167 passed / 20 failed`，`172.88s`） |
@@ -42,7 +42,7 @@
 | 模块 / 套件 | 命令（子代理当次运行） | 当次可见结果（04:46） | 备注 / 已知失败 |
 | --- | --- | --- | --- |
 | `lingtu_map_dufo` + `lingtu_maps_rt` | `cargo test -p lingtu_map_dufo -p lingtu_maps_rt -j 2 --offline` | **PASS（107/107，0 警告）** | `50` dufo + `48` maps_rt lib + `2` mapctl + `6` mapd + `1` maps_e2e；`prune.rs` 已同步新增 `skip_removed_and_backup_write: false`（全仓编译待复核） |
-| `lingtu_mls_core`（V2-MLS-All-Fixer） | `cargo test -p lingtu_mls_core --lib --bin octoplanner3d_headless -j 2 --offline` | **前次 FAILED（153/154）；修复后复测无结果** | 前次 1 项阶梯保留断言失败；修复后的复测仍在运行/等锁，尚未完成 release 构建与 `official_global_planner.py` 复测 |
+| `lingtu_toponav`（V2-MLS-All-Fixer） | `cargo test -p lingtu_toponav --lib --bin toponav3d_headless -j 2 --offline` | **前次 FAILED（153/154）；修复后复测无结果** | 前次 1 项阶梯保留断言失败；修复后的复测仍在运行/等锁，尚未完成 release 构建与 `official_global_planner.py` 复测 |
 | `lingtu_nav_geom`（Phase1-NavGeom-Surgeon） | `cargo test -p lingtu_nav_geom -j 2 --offline` | **FAILED（50 passed / 10 failed）** | 35° 上楼运动学、`hit_bounds` 接入与去冗余改动后存在 10 项测试未对齐，子代理正在处理 |
 | `lingtu_nav_local`（Phase1-NavLocal-Surgeon） | `cargo test -p lingtu_nav_local -j 2 --offline` | **FAILED（99 passed / 8 failed）** | 此前 `E0609` 编译错误已修，修后该次单测汇总 **99 passed / 8 failed**，尚待排查修复 |
 | `lingtu_nav_ctrl`（Phase12-NavCtrl-Surgeon） | `cargo test -p lingtu_nav_ctrl --lib -j 2 --offline` | **FAILED（167 passed / 20 failed，172.88s）** | `task-117` 已结束；20 项失败涵盖**楼梯恢复、障碍、绕行、虚空和逆行**等核心安全与控速用例，收口后须逐项核对根因、检查测试覆盖并在最终工作区复测 |
@@ -54,7 +54,7 @@
 以下结果为**本轮未提交改动之前**（`d40940dd`）的实测记录，**不代表当前脏工作区已通过**：
 - `cargo check --workspace --bins --offline -j 2`：34/34 crate PASS，0 警告
 - `lingtu_slam_core` + `lingtu_slam_rt`：172/172 PASS；Python 定位契约：20/20 PASS
-- `lingtu_mls_core`：150/150 PASS；`official_global_planner.py`：7/7 PASS
+- `lingtu_toponav`：150/150 PASS；`official_global_planner.py`：7/7 PASS
 - `lingtu_nav_geom` (60/60)、`lingtu_nav_ctrl` (191/191)、`lingtu_nav_rt --lib` (155/155)、`glass_eval` (19/19)
 - `outdoor_local` 144 组步高：0–25 cm 12/12 放行，28–48 cm 0/12 全部阻断
 - `local_avoidance_ab_bench` (17 场景)：0 碰撞，15/15 可通全到点
@@ -79,7 +79,7 @@
 
 ## 4. 当前阻塞风险
 
-1. **【P0 阻塞】5 个核心导航 crate 尚未全部编译与单测通过**：当前存在多项明确失败或无复测结果（`mls_core` 前次 `153/154` 复测待出、`nav_geom` `50 passed / 10 failed`、`nav_local` `99 passed / 8 failed`、`nav_ctrl` 已结束为 **`FAILED: 167 passed / 20 failed`（`172.88s`，涵盖楼梯恢复、障碍、绕行、虚空与逆行等）**、`nav_rt` 修完 `E0560` 后等锁尚无结果），在全仓清零失败、核对根因与覆盖并复跑安全专项前**严禁打包上机**。
+1. **【P0 阻塞】5 个核心导航 crate 尚未全部编译与单测通过**：当前存在多项明确失败或无复测结果（`toponav` 前次 `153/154` 复测待出、`nav_geom` `50 passed / 10 failed`、`nav_local` `99 passed / 8 failed`、`nav_ctrl` 已结束为 **`FAILED: 167 passed / 20 failed`（`172.88s`，涵盖楼梯恢复、障碍、绕行、虚空与逆行等）**、`nav_rt` 修完 `E0560` 后等锁尚无结果），在全仓清零失败、核对根因与覆盖并复跑安全专项前**严禁打包上机**。
 2. **【P0 风险】跨 crate 语义联动风险**：本次同时修改了 `nav_local`（`kf_cols` 分离、`L_HIT/L_MAX`、Pass 2/4）、`nav_geom`（35° 上楼盒、`hit_bounds`、去冗余）、`nav_ctrl`（真随机 MPPI、放开 `vx<0`、自适应 ESS、去 `eval_batch4`/`act_bias_vy`）与 `nav_rt`（`ref_route_on_stair`、`scene.rs`、`scan_blocked` 减速），单 crate 通过不代表联合闭环安全，必须通过 `outdoor_local` + `glass_eval` + `local_avoidance_ab_bench` + `barn_routes` + `nav_invariants_fuzz` 联合验真。
 3. **【P1 风险】Thunder V4 后顶 `lidar2` 净空未现场核对**：当前 `config/robots/doso/thunder_v4/robot.yaml` 保持保守配置 `collision_clearance_above: 0.35 m`（`h = 0.74 m`），上机前需核对目标机物理最高点（含后顶雷达/天线/顶载）是否 `<= 0.74 m`；若高于 `0.74 m` 必须先调大配置再跑。
 4. **【P1 风险】实时动态/悬空障碍未经过真机闭环验证**：所有避障与楼梯结果仍为离线实扫或仿真，真机 Mid-360 振动、反光玻璃、低矮台阶与底盘延迟需按第 7 节分阶段受监管实测。

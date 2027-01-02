@@ -200,7 +200,7 @@ def test_prewarm_map_builds_nav_cache_without_disrupting_mode_and_speeds_up_swit
             )
             warm_ms = (time.perf_counter() - t_warm0) * 1000.0
             assert warm_ack["accepted"] is True, warm_ack
-            assert "OctoPlanner3D restored prepared map:" in nav_log.read_text(errors="replace")
+            assert "TopoNav3D restored prepared map:" in nav_log.read_text(errors="replace")
 
             # 5. Switch back to teleop_avoid, clear .nav/, and measure cold ConfigureMode -> nav latency.
             standby_ack = client.configure_mode(

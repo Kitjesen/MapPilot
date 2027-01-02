@@ -18,7 +18,7 @@ members = [
     "src/kernels/media/camera_rt",
     "src/kernels/media/whep_server",
     "src/kernels/nav/inspection_core",
-    "src/kernels/nav/mls_core",
+    "src/kernels/nav/toponav",
     "src/kernels/nav/nav_client",
     "src/kernels/nav/nav_geom",
     "src/kernels/nav/nav_local",
@@ -61,7 +61,7 @@ default-members = [
     "src/kernels/media/camera_rt",
     "src/kernels/media/whep_server",
     "src/kernels/nav/inspection_core",
-    "src/kernels/nav/mls_core",
+    "src/kernels/nav/toponav",
     "src/kernels/nav/nav_client",
     "src/kernels/nav/nav_geom",
     "src/kernels/nav/nav_local",
@@ -158,7 +158,7 @@ opt-level = 1
 [profile.test.package.lingtu_nav_ctrl]
 opt-level = 1
 
-[profile.test.package.lingtu_mls_core]
+[profile.test.package.lingtu_toponav]
 # O0 cuts clean test compile ~8x (316s -> 38s) with +0.35s test run (1.32s -> 1.67s);
 # use `--profile nav-opt` (O2) for heavy multi-map/sim benchmarks.
 opt-level = 0
@@ -181,7 +181,7 @@ opt-level = 2
 [profile.nav-opt.package.lingtu_nav_ctrl]
 opt-level = 2
 
-[profile.nav-opt.package.lingtu_mls_core]
+[profile.nav-opt.package.lingtu_toponav]
 opt-level = 2
 
 [profile.nav-opt.package.lingtu_nav_rt]

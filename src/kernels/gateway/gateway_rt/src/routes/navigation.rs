@@ -2275,7 +2275,7 @@ mod tests {
             start_valid: true,
             reason: "ok".to_owned(),
             elapsed_ms: 1.25,
-            planner: "octoplanner3d_rs".to_owned(),
+            planner: "toponav3d_rs".to_owned(),
             start: [1.0, 2.0, 0.45],
             goal: [4.0, 6.0, 0.45],
             path: vec![[1.0, 2.0, 0.45], [4.0, 6.0, 0.45]],

@@ -8,7 +8,7 @@ inspection review, and exploration heuristics.
 It is not the robot's geometric map. LiDAR accumulation, map save/reload,
 localization, traversability, global planning, and final motion remain owned by
 the native map, SLAM, and navigation services. A memory result can suggest or
-resolve a semantic target; it cannot authorize motion or replace OctoPlanner3D
+resolve a semantic target; it cannot authorize motion or replace TopoNav3D
 and the local planner.
 
 The [episodic and spatial memory notes](../../docs/research/episodic-spatial-memory.md)
@@ -159,7 +159,7 @@ until name/alias migration and map-change behavior are complete. See
 - Point-cloud or occupancy-map ownership
 - SLAM or `map ← odom` correction
 - Relocalization health and degraded-state transitions
-- OctoPlanner3D global paths, local collision checks, or `cmd_vel`
+- TopoNav3D global paths, local collision checks, or `cmd_vel`
 
 Keeping these boundaries explicit prevents semantic history from being used as
 navigation truth. The next useful memory work is to finish the map-bound place

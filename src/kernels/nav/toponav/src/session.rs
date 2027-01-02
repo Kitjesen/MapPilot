@@ -1,4 +1,4 @@
-//! Single-source-of-truth OctoPlanner3D planning session, `.nav/` disk cache,
+//! Single-source-of-truth TopoNav3D planning session, `.nav/` disk cache,
 //! temporary-overlay validation, and live obstacle clearing.
 
 use std::fmt;
@@ -8,15 +8,15 @@ use std::time::Instant;
 
 use crate::offline::{build_state_from_pcd, file_cache_stamp, CacheSlot};
 use crate::planner::{
-    self, LtMlsExternalBlockedRegion, LtMlsPlanMeta, LtMlsPlannerConfig,
-    LT_MLS_ENDPOINT_FAIL_GOAL_SNAP, LT_MLS_ENDPOINT_FAIL_START_SNAP, LT_MLS_OUTCOME_CANCELLED,
-    LT_MLS_OUTCOME_EXHAUSTED, LT_MLS_OUTCOME_FOUND, LT_MLS_OUTCOME_ITERATION_LIMIT,
-    LT_MLS_TRAV_FAIL_EXTERNAL_PREBLOCKED_BODY,
+    self, LtTopoExternalBlockedRegion, LtTopoPlanMeta, LtTopoPlannerConfig,
+    LT_TOPO_ENDPOINT_FAIL_GOAL_SNAP, LT_TOPO_ENDPOINT_FAIL_START_SNAP, LT_TOPO_OUTCOME_CANCELLED,
+    LT_TOPO_OUTCOME_EXHAUSTED, LT_TOPO_OUTCOME_FOUND, LT_TOPO_OUTCOME_ITERATION_LIMIT,
+    LT_TOPO_TRAV_FAIL_EXTERNAL_PREBLOCKED_BODY,
 };
-use crate::route_check::{LtMlsMetricRegion, LtMlsPoint, LtMlsPose};
+use crate::route_check::{LtTopoMetricRegion, LtTopoPoint, LtTopoPose};
 use crate::{
-    PlannerState, LT_MLS_QUERY_BUDGET, LT_MLS_QUERY_CANCELLED, LT_MLS_QUERY_EDGE_SEARCH,
-    LT_MLS_QUERY_ENDPOINT_ATTACH, LT_MLS_QUERY_GOAL_ATTACH, LT_MLS_QUERY_START_ATTACH,
+    PlannerState, LT_TOPO_QUERY_BUDGET, LT_TOPO_QUERY_CANCELLED, LT_TOPO_QUERY_EDGE_SEARCH,
+    LT_TOPO_QUERY_ENDPOINT_ATTACH, LT_TOPO_QUERY_GOAL_ATTACH, LT_TOPO_QUERY_START_ATTACH,
 };
 
 pub const MAX_TEMPORARY_BLOCKED_REGIONS: usize = 64;
@@ -72,7 +72,7 @@ pub struct TemporaryOverlay {
     pub revision: u64,
     pub frame_epoch: u64,
     pub obstacle_generation: u64,
-    pub blocked_regions: Vec<LtMlsExternalBlockedRegion>,
+    pub blocked_regions: Vec<LtTopoExternalBlockedRegion>,
 }
 
 impl TemporaryOverlay {
@@ -84,17 +84,17 @@ impl TemporaryOverlay {
 /// Global planning request consumed by [`PlannerSession::run`] and [`run_plan_once`].
 #[derive(Clone, Debug)]
 pub struct PlanRequest {
-    pub start: LtMlsPose,
-    pub goal: LtMlsPose,
-    pub options: LtMlsPlannerConfig,
+    pub start: LtTopoPose,
+    pub goal: LtTopoPose,
+    pub options: LtTopoPlannerConfig,
     pub temporary_overlay: TemporaryOverlay,
 }
 
 impl Default for PlanRequest {
     fn default() -> Self {
         Self {
-            start: LtMlsPose::default(),
-            goal: LtMlsPose::default(),
+            start: LtTopoPose::default(),
+            goal: LtTopoPose::default(),
             options: default_planner_config(),
             temporary_overlay: TemporaryOverlay::default(),
         }
@@ -108,13 +108,13 @@ pub struct PlanResult {
     pub reached_goal: bool,
     pub cancelled: bool,
     pub failure_reason: String,
-    pub path: Vec<LtMlsPose>,
+    pub path: Vec<LtTopoPose>,
     pub goal_error_m: f64,
     pub goal_xy_error_m: f64,
     pub goal_z_error_m: f64,
     pub elapsed_ms: f64,
-    pub options: LtMlsPlannerConfig,
-    pub meta: LtMlsPlanMeta,
+    pub options: LtTopoPlannerConfig,
+    pub meta: LtTopoPlanMeta,
     pub rust_fallback: bool,
     pub rust_failure_kind: &'static str,
     pub rust_failure: String,
@@ -125,7 +125,7 @@ pub struct PlanResult {
 /// World-frame cleared column passed to [`PlannerSession::clear_observed`].
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct LtMlsObservedClearColumn {
+pub struct LtTopoObservedClearColumn {
     pub x: f64,
     pub y: f64,
     pub floor_z: f64,
@@ -133,7 +133,7 @@ pub struct LtMlsObservedClearColumn {
     pub clear_max_z: f64,
 }
 
-pub type ObservedClearColumn = LtMlsObservedClearColumn;
+pub type ObservedClearColumn = LtTopoObservedClearColumn;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LiveClearResult {
@@ -145,18 +145,18 @@ pub struct LiveClearResult {
 /// Session lifecycle counters exposed for observability and benchmarks.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct LtMlsSessionStats {
+pub struct LtTopoSessionStats {
     pub map_load_count: u64,
     pub prepare_count: u64,
     pub cache_load_count: u64,
 }
 
-pub type SessionStats = LtMlsSessionStats;
+pub type SessionStats = LtTopoSessionStats;
 
 /// Default runtime options matching `config/system/settings/global.yaml` and
 /// `lingtu::nav::plan::GlobalPlannerOptions`.
-pub fn default_planner_config() -> LtMlsPlannerConfig {
-    LtMlsPlannerConfig {
+pub fn default_planner_config() -> LtTopoPlannerConfig {
+    LtTopoPlannerConfig {
         surface_closing_radius_m: 0.60,
         search_resolution_m: 0.40,
         robot_radius: 0.25,
@@ -194,10 +194,10 @@ fn positive_or_default(value: f64, fallback: f64) -> f64 {
 }
 
 /// Sanitize raw caller options with finite/nonnegative clamping matching
-/// legacy `octoplanner3d_core.cpp:192-272`.
-pub fn sanitize_planner_config(options: &LtMlsPlannerConfig) -> LtMlsPlannerConfig {
+/// legacy `toponav3d_core.cpp:192-272`.
+pub fn sanitize_planner_config(options: &LtTopoPlannerConfig) -> LtTopoPlannerConfig {
     let terminal_goal_tolerance_m = nonnegative_or_default(options.terminal_goal_tolerance_m, 0.5);
-    LtMlsPlannerConfig {
+    LtTopoPlannerConfig {
         surface_closing_radius_m: nonnegative_or_default(options.surface_closing_radius_m, 0.60),
         search_resolution_m: nonnegative_or_default(options.search_resolution_m, 0.40),
         robot_radius: positive_or_default(options.robot_radius, DEFAULT_ROBOT_RADIUS_FALLBACK_M),
@@ -243,7 +243,7 @@ pub fn sanitize_planner_config(options: &LtMlsPlannerConfig) -> LtMlsPlannerConf
 /// Effective-only 13-element preparation profile key covering every parameter
 /// that affects surface extraction, sparse graph build, or voxelization.
 /// Inert legacy fields are excluded so changing them never invalidates cache.
-pub fn preparation_profile(cfg: &LtMlsPlannerConfig) -> [f64; PREPARATION_PROFILE_LEN] {
+pub fn preparation_profile(cfg: &LtTopoPlannerConfig) -> [f64; PREPARATION_PROFILE_LEN] {
     let norm = |v: f64| if v == 0.0 { 0.0 } else { v };
     [
         norm(cfg.surface_closing_radius_m),
@@ -281,7 +281,7 @@ pub fn require_pcd_map_path(path: &Path) -> Result<(), SessionError> {
     }
     if !is_pcd_map_path(path) {
         return Err(SessionError(format!(
-            "OctoPlanner3D requires a .pcd point-cloud map (OctoMap .ot/.bt is no longer supported): {}",
+            "TopoNav3D requires a .pcd point-cloud map (OctoMap .ot/.bt is no longer supported): {}",
             path.display()
         )));
     }
@@ -316,17 +316,17 @@ pub fn validate_temporary_overlay(overlay: &TemporaryOverlay) -> Option<&'static
 
 pub fn query_stage_name(stage: u32) -> &'static str {
     match stage {
-        LT_MLS_QUERY_GOAL_ATTACH => "goal_attach",
-        LT_MLS_QUERY_START_ATTACH => "start_attach",
-        LT_MLS_QUERY_ENDPOINT_ATTACH => "endpoint_attach",
-        LT_MLS_QUERY_EDGE_SEARCH => "edge_search",
-        LT_MLS_QUERY_BUDGET => "budget",
-        LT_MLS_QUERY_CANCELLED => "cancelled",
+        LT_TOPO_QUERY_GOAL_ATTACH => "goal_attach",
+        LT_TOPO_QUERY_START_ATTACH => "start_attach",
+        LT_TOPO_QUERY_ENDPOINT_ATTACH => "endpoint_attach",
+        LT_TOPO_QUERY_EDGE_SEARCH => "edge_search",
+        LT_TOPO_QUERY_BUDGET => "budget",
+        LT_TOPO_QUERY_CANCELLED => "cancelled",
         _ => "none",
     }
 }
 
-fn validate_pose(pose: LtMlsPose) -> Result<(), SessionError> {
+fn validate_pose(pose: LtTopoPose) -> Result<(), SessionError> {
     if !pose.point.finite() || (pose.has_yaw != 0 && !pose.yaw.is_finite()) {
         return Err(SessionError("point contains non-finite value".to_string()));
     }
@@ -354,7 +354,7 @@ fn failed_plan_result(
         goal_z_error_m: -1.0,
         elapsed_ms: elapsed_ms_since(started),
         options: req.options,
-        meta: LtMlsPlanMeta { failure_segment: -1, ..LtMlsPlanMeta::default() },
+        meta: LtTopoPlanMeta { failure_segment: -1, ..LtTopoPlanMeta::default() },
         rust_fallback: false,
         rust_failure_kind: "none",
         rust_failure: String::new(),
@@ -364,7 +364,7 @@ fn failed_plan_result(
 }
 
 enum PlanStart {
-    Ready(Instant, LtMlsPlannerConfig),
+    Ready(Instant, LtTopoPlannerConfig),
     Early(PlanResult),
 }
 
@@ -386,24 +386,24 @@ fn begin_plan_request(
     Ok(PlanStart::Ready(started, sanitize_planner_config(&req.options)))
 }
 
-fn endpoint_failure_reason(meta: &LtMlsPlanMeta) -> &'static str {
+fn endpoint_failure_reason(meta: &LtTopoPlanMeta) -> &'static str {
     match meta.endpoint_failure {
-        LT_MLS_ENDPOINT_FAIL_START_SNAP if meta.start_raw_outside_bounds != 0 => {
+        LT_TOPO_ENDPOINT_FAIL_START_SNAP if meta.start_raw_outside_bounds != 0 => {
             "start_outside_static_map"
         }
-        LT_MLS_ENDPOINT_FAIL_START_SNAP
-            if meta.start_failure == LT_MLS_TRAV_FAIL_EXTERNAL_PREBLOCKED_BODY =>
+        LT_TOPO_ENDPOINT_FAIL_START_SNAP
+            if meta.start_failure == LT_TOPO_TRAV_FAIL_EXTERNAL_PREBLOCKED_BODY =>
         {
             "start_temporary_obstacle"
         }
-        LT_MLS_ENDPOINT_FAIL_START_SNAP => "start_snap_exhausted",
-        LT_MLS_ENDPOINT_FAIL_GOAL_SNAP if meta.goal_raw_outside_bounds != 0 => {
+        LT_TOPO_ENDPOINT_FAIL_START_SNAP => "start_snap_exhausted",
+        LT_TOPO_ENDPOINT_FAIL_GOAL_SNAP if meta.goal_raw_outside_bounds != 0 => {
             "goal_outside_static_map"
         }
-        LT_MLS_ENDPOINT_FAIL_GOAL_SNAP => "goal_snap_exhausted",
+        LT_TOPO_ENDPOINT_FAIL_GOAL_SNAP => "goal_snap_exhausted",
         _ => match meta.failure_stage {
-            LT_MLS_QUERY_START_ATTACH => "start_snap_exhausted",
-            LT_MLS_QUERY_GOAL_ATTACH => "goal_snap_exhausted",
+            LT_TOPO_QUERY_START_ATTACH => "start_snap_exhausted",
+            LT_TOPO_QUERY_GOAL_ATTACH => "goal_snap_exhausted",
             _ => "empty_path",
         },
     }
@@ -413,11 +413,11 @@ fn endpoint_failure_reason(meta: &LtMlsPlanMeta) -> &'static str {
 fn execute_prepared_plan(
     state: &PlannerState,
     resolution: f64,
-    bounds: Option<LtMlsMetricRegion>,
-    sanitized_cfg: &LtMlsPlannerConfig,
+    bounds: Option<LtTopoMetricRegion>,
+    sanitized_cfg: &LtTopoPlannerConfig,
     req: &PlanRequest,
-    no_go: &[LtMlsMetricRegion],
-    live_aabbs: &[LtMlsMetricRegion],
+    no_go: &[LtTopoMetricRegion],
+    live_aabbs: &[LtTopoMetricRegion],
     cost_scale: Option<&dyn Fn([f64; 3]) -> f32>,
     mut cancel: impl FnMut() -> bool,
     started: Instant,
@@ -458,30 +458,30 @@ fn execute_prepared_plan(
         Ok((poses, meta)) => {
             result.meta = meta;
             result.rust_failure_stage = query_stage_name(meta.failure_stage);
-            if meta.outcome == LT_MLS_OUTCOME_CANCELLED || cancel() {
+            if meta.outcome == LT_TOPO_OUTCOME_CANCELLED || cancel() {
                 return Ok(failed_plan_result(req, "cancelled", true, started));
             }
             match meta.outcome {
-                LT_MLS_OUTCOME_ITERATION_LIMIT => {
+                LT_TOPO_OUTCOME_ITERATION_LIMIT => {
                     result.rust_failure_kind = "query";
                     result.rust_failure = "Rust ground route budget exhausted".to_string();
                     result.failure_reason = "search_iteration_limit".to_string();
                 }
-                LT_MLS_OUTCOME_EXHAUSTED => {
+                LT_TOPO_OUTCOME_EXHAUSTED => {
                     result.rust_failure_kind = "query";
                     result.rust_query_failures = 1;
                     result.rust_failure = match meta.endpoint_failure {
-                        LT_MLS_ENDPOINT_FAIL_GOAL_SNAP => {
+                        LT_TOPO_ENDPOINT_FAIL_GOAL_SNAP => {
                             "Rust goal has no admissible surface".to_string()
                         }
-                        LT_MLS_ENDPOINT_FAIL_START_SNAP => {
+                        LT_TOPO_ENDPOINT_FAIL_START_SNAP => {
                             "Rust start has no admissible surface".to_string()
                         }
                         _ => format!("Rust ground route exhausted at {}", result.rust_failure_stage),
                     };
                     result.failure_reason = endpoint_failure_reason(&meta).to_string();
                 }
-                LT_MLS_OUTCOME_FOUND if !poses.is_empty() => {
+                LT_TOPO_OUTCOME_FOUND if !poses.is_empty() => {
                     let last = poses.last().unwrap().point;
                     result.goal_error_m = last.dist_3d(req.goal.point);
                     result.goal_xy_error_m = last.dist_xy(req.goal.point);
@@ -507,7 +507,7 @@ fn execute_prepared_plan(
 struct PreparedState {
     state: PlannerState,
     resolution: f64,
-    bounds: Option<LtMlsMetricRegion>,
+    bounds: Option<LtTopoMetricRegion>,
     profile: [f64; PREPARATION_PROFILE_LEN],
     traj_stamp: (u8, u64, i64, bool),
     res_override_m: f64,
@@ -551,7 +551,7 @@ impl SessionInner {
 
     fn prepare_state(
         &mut self,
-        sanitized_cfg: &LtMlsPlannerConfig,
+        sanitized_cfg: &LtTopoPlannerConfig,
         mut cancel: impl FnMut() -> bool,
     ) -> Result<bool, SessionError> {
         let profile = preparation_profile(sanitized_cfg);
@@ -640,7 +640,7 @@ impl SessionInner {
     }
 }
 
-/// Thread-safe planning session that reuses the prepared MLS state while the
+/// Thread-safe planning session that reuses the prepared TopoNav3D state while the
 /// map identity and effective preparation profile remain unchanged.
 ///
 /// Cancellation callbacks are strictly per-call and never stored on the session.
@@ -730,7 +730,7 @@ fn collect_live_cells(
 fn merge_live_cells_to_aabbs(
     filtered: &std::collections::HashMap<(i32, i32), (f64, f64)>,
     res: f64,
-) -> Vec<LtMlsMetricRegion> {
+) -> Vec<LtTopoMetricRegion> {
     let merge_z = |lo: &mut f64, hi: &mut f64, min_z: f64, max_z: f64| -> bool {
         if *lo <= max_z + res && min_z <= *hi + res {
             *lo = lo.min(min_z);
@@ -771,20 +771,20 @@ fn merge_live_cells_to_aabbs(
 
     rects
         .into_iter()
-        .map(|(x0, x1, y0, y1, min_z, max_z)| LtMlsMetricRegion {
-            min: LtMlsPoint { x: x0 as f64 * res, y: y0 as f64 * res, z: min_z - 0.05 },
-            max: LtMlsPoint { x: (x1 + 1) as f64 * res, y: (y1 + 1) as f64 * res, z: max_z + 0.05 },
+        .map(|(x0, x1, y0, y1, min_z, max_z)| LtTopoMetricRegion {
+            min: LtTopoPoint { x: x0 as f64 * res, y: y0 as f64 * res, z: min_z - 0.05 },
+            max: LtTopoPoint { x: (x1 + 1) as f64 * res, y: (y1 + 1) as f64 * res, z: max_z + 0.05 },
         })
         .collect()
 }
 
 #[inline]
-fn axis_bounds(r: LtMlsMetricRegion, is_x: bool) -> (f64, f64) {
+fn axis_bounds(r: LtTopoMetricRegion, is_x: bool) -> (f64, f64) {
     if is_x { (r.min.x, r.max.x) } else { (r.min.y, r.max.y) }
 }
 
 #[inline]
-fn set_axis_bounds(r: &mut LtMlsMetricRegion, is_x: bool, lo: f64, hi: f64) {
+fn set_axis_bounds(r: &mut LtTopoMetricRegion, is_x: bool, lo: f64, hi: f64) {
     if is_x {
         r.min.x = lo;
         r.max.x = hi;
@@ -797,20 +797,20 @@ fn set_axis_bounds(r: &mut LtMlsMetricRegion, is_x: bool, lo: f64, hi: f64) {
 // Keep `start` clear of an AABB inflated by `reach` without punching a hole through adjacent
 // narrow-corridor side walls: split long strips around `start`, then push only the near face.
 fn trim_aabb_clear_of_start(
-    reg: LtMlsMetricRegion,
-    start: LtMlsPoint,
+    reg: LtTopoMetricRegion,
+    start: LtTopoPoint,
     reach: f64,
     body_below: f64,
     body_above: f64,
     res: f64,
-    out: &mut Vec<LtMlsMetricRegion>,
+    out: &mut Vec<LtTopoMetricRegion>,
 ) {
     if start.z - body_below > reg.max.z || start.z + body_above < reg.min.z {
         out.push(reg);
         return;
     }
     let pad = reach + 0.02;
-    let overlaps = |r: LtMlsMetricRegion| {
+    let overlaps = |r: LtTopoMetricRegion| {
         start.x >= r.min.x - pad
             && start.x <= r.max.x + pad
             && start.y >= r.min.y - pad
@@ -849,7 +849,7 @@ fn trim_aabb_clear_of_start(
         return;
     }
 
-    let push_axis = |is_x: bool| -> (f64, LtMlsMetricRegion) {
+    let push_axis = |is_x: bool| -> (f64, LtTopoMetricRegion) {
         let (lo, hi) = axis_bounds(mid, is_x);
         let sc = if is_x { start.x } else { start.y };
         let mut c = mid;
@@ -876,7 +876,7 @@ fn trim_aabb_clear_of_start(
     }
 }
 
-fn aabb_dist_sq_xy(reg: LtMlsMetricRegion, p: LtMlsPoint) -> f64 {
+fn aabb_dist_sq_xy(reg: LtTopoMetricRegion, p: LtTopoPoint) -> f64 {
     let dx = (reg.min.x - p.x).max(p.x - reg.max.x).max(0.0);
     let dy = (reg.min.y - p.y).max(p.y - reg.max.y).max(0.0);
     dx * dx + dy * dy
@@ -914,7 +914,7 @@ impl PlannerSession {
         &self,
         map_path: impl AsRef<Path>,
         identity: &MapIdentity,
-        options: &LtMlsPlannerConfig,
+        options: &LtTopoPlannerConfig,
         cancel: impl FnMut() -> bool,
     ) -> Result<bool, SessionError> {
         let map_path = map_path.as_ref();
@@ -936,7 +936,7 @@ impl PlannerSession {
         map_path: impl AsRef<Path>,
         identity: &MapIdentity,
         req: &PlanRequest,
-        no_go: &[LtMlsMetricRegion],
+        no_go: &[LtTopoMetricRegion],
         cancel: impl FnMut() -> bool,
     ) -> Result<PlanResult, SessionError> {
         self.run_with_live_and_cost_scale(map_path, identity, req, no_go, &[], None, cancel)
@@ -948,8 +948,8 @@ impl PlannerSession {
         map_path: impl AsRef<Path>,
         identity: &MapIdentity,
         req: &PlanRequest,
-        no_go: &[LtMlsMetricRegion],
-        live_aabbs: &[LtMlsMetricRegion],
+        no_go: &[LtTopoMetricRegion],
+        live_aabbs: &[LtTopoMetricRegion],
         cost_scale: Option<&dyn Fn([f64; 3]) -> f32>,
         mut cancel: impl FnMut() -> bool,
     ) -> Result<PlanResult, SessionError> {
@@ -1041,16 +1041,16 @@ impl PlannerSession {
     }
 
     /// Filter live obstacle columns against the static map and merge them into compact
-    /// non-puncturing AABBs (`LtMlsMetricRegion`) that preserve adjacent narrow-corridor walls.
+    /// non-puncturing AABBs (`LtTopoMetricRegion`) that preserve adjacent narrow-corridor walls.
     pub fn filter_live_obstacles_to_aabbs(
         &self,
         map_id: &str,
         content_epoch: i64,
-        start: LtMlsPoint,
-        options: &LtMlsPlannerConfig,
+        start: LtTopoPoint,
+        options: &LtTopoPlannerConfig,
         live_cols: &[[f64; 4]],
         max_regions: usize,
-    ) -> Vec<LtMlsMetricRegion> {
+    ) -> Vec<LtTopoMetricRegion> {
         if map_id.is_empty()
             || content_epoch <= 0
             || live_cols.is_empty()
@@ -1106,7 +1106,7 @@ impl PlannerSession {
 pub fn run_plan_once(
     map_path: impl AsRef<Path>,
     req: &PlanRequest,
-    no_go: &[LtMlsMetricRegion],
+    no_go: &[LtTopoMetricRegion],
     mut cancel: impl FnMut() -> bool,
 ) -> Result<PlanResult, SessionError> {
     let map_path = map_path.as_ref();
@@ -1147,7 +1147,7 @@ mod tests {
     fn temp_dir(label: &str) -> PathBuf {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "lingtu_mls_session_{label}_{}_{seq}",
+            "lingtu_toponav_session_{label}_{}_{seq}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1182,15 +1182,15 @@ mod tests {
         pts
     }
 
-    fn pose(x: f64, y: f64, z: f64) -> LtMlsPose {
-        LtMlsPose {
-            point: LtMlsPoint { x, y, z },
+    fn pose(x: f64, y: f64, z: f64) -> LtTopoPose {
+        LtTopoPose {
+            point: LtTopoPoint { x, y, z },
             yaw: 0.0,
             has_yaw: 0,
         }
     }
 
-    fn test_cfg() -> LtMlsPlannerConfig {
+    fn test_cfg() -> LtTopoPlannerConfig {
         let mut cfg = default_planner_config();
         cfg.robot_radius = 0.15;
         cfg.body_clearance_below_m = 0.10;
@@ -1213,7 +1213,7 @@ mod tests {
     // Verifies finite/nonnegative clamping and fallback defaults in sanitize_planner_config.
     #[test]
     fn sanitize_config_clamps_invalid() {
-        let raw = LtMlsPlannerConfig {
+        let raw = LtTopoPlannerConfig {
             surface_closing_radius_m: f64::NAN,
             search_resolution_m: -1.0,
             robot_radius: 0.0,
@@ -1332,7 +1332,7 @@ mod tests {
         )
         .unwrap()
         .path;
-        std::fs::write(&slot, b"LTMLS").expect("corrupt slot");
+        std::fs::write(&slot, b"LTTN3").expect("corrupt slot");
         let healed = PlannerSession::new(Some(cache_dir.clone()));
         assert!(healed.prepare(&pcd, &id2, &cfg, || false).unwrap());
         assert_eq!(healed.stats(), SessionStats { map_load_count: 1, prepare_count: 1, cache_load_count: 0 });
@@ -1375,8 +1375,8 @@ mod tests {
         let id = MapIdentity::new("errs", 1, "map");
         let session = PlannerSession::new(None);
         let cfg = test_cfg();
-        let base_reg = LtMlsExternalBlockedRegion {
-            center: LtMlsPoint { x: 0.0, y: 0.1, z: 0.35 },
+        let base_reg = LtTopoExternalBlockedRegion {
+            center: LtTopoPoint { x: 0.0, y: 0.1, z: 0.35 },
             radius_xy_m: 0.3,
             min_z: -0.2,
             max_z: 1.0,
@@ -1388,7 +1388,7 @@ mod tests {
             ("temporary_overlay_frame_epoch_missing", TemporaryOverlay { revision: 1, frame_epoch: 0, obstacle_generation: 1, blocked_regions: vec![base_reg] }),
             ("temporary_overlay_obstacle_generation_missing", TemporaryOverlay { revision: 1, frame_epoch: 1, obstacle_generation: 0, blocked_regions: vec![base_reg] }),
             ("temporary_overlay_region_limit_exceeded", TemporaryOverlay { revision: 1, frame_epoch: 1, obstacle_generation: 1, blocked_regions: vec![base_reg; MAX_TEMPORARY_BLOCKED_REGIONS + 1] }),
-            ("temporary_overlay_region_invalid", TemporaryOverlay { revision: 1, frame_epoch: 1, obstacle_generation: 1, blocked_regions: vec![LtMlsExternalBlockedRegion { radius_xy_m: 0.0, ..base_reg }] }),
+            ("temporary_overlay_region_invalid", TemporaryOverlay { revision: 1, frame_epoch: 1, obstacle_generation: 1, blocked_regions: vec![LtTopoExternalBlockedRegion { radius_xy_m: 0.0, ..base_reg }] }),
         ];
         for (expected, overlay) in cases {
             let req = PlanRequest {
@@ -1407,8 +1407,8 @@ mod tests {
             revision: 1,
             frame_epoch: 1,
             obstacle_generation: 1,
-            blocked_regions: vec![LtMlsExternalBlockedRegion {
-                center: LtMlsPoint { x: 0.0, y: 50.8, z: 0.0 },
+            blocked_regions: vec![LtTopoExternalBlockedRegion {
+                center: LtTopoPoint { x: 0.0, y: 50.8, z: 0.0 },
                 radius_xy_m: 50.0,
                 min_z: -50.0,
                 max_z: 50.0,
@@ -1457,8 +1457,8 @@ mod tests {
                 revision: 2,
                 frame_epoch: 1,
                 obstacle_generation: 1,
-                blocked_regions: vec![LtMlsExternalBlockedRegion {
-                    center: LtMlsPoint { x: -1.5, y: 0.1, z: 0.35 },
+                blocked_regions: vec![LtTopoExternalBlockedRegion {
+                    center: LtTopoPoint { x: -1.5, y: 0.1, z: 0.35 },
                     radius_xy_m: 0.3,
                     min_z: -0.2,
                     max_z: 1.0,
@@ -1569,7 +1569,7 @@ mod tests {
         // sits at cz=4 (inside old z_lo + clearance_cells = 4, outside live box z_hi = 2).
         cfg.body_clearance_above_m = 0.45;
         session.prepare(&pcd, &id, &cfg, || false).unwrap();
-        let start = LtMlsPoint { x: -1.5, y: 0.1, z: 0.35 };
+        let start = LtTopoPoint { x: -1.5, y: 0.1, z: 0.35 };
 
         // Dynamic box (z in [0.25, 0.55]) directly under the 1.00 m lintel must be kept.
         let under_lintel = session.filter_live_obstacles_to_aabbs(
@@ -1634,8 +1634,8 @@ mod tests {
         }
 
         for start_pt in [
-            LtMlsPoint { x: 8.26, y: 0.11, z: 0.35 },
-            LtMlsPoint { x: 8.26, y: 0.25, z: 0.35 },
+            LtTopoPoint { x: 8.26, y: 0.11, z: 0.35 },
+            LtTopoPoint { x: 8.26, y: 0.25, z: 0.35 },
         ] {
             let aabbs = session.filter_live_obstacles_to_aabbs(
                 "utrap_room",
@@ -1754,7 +1754,7 @@ mod tests {
         write_ascii_pcd(&pcd, &floor_points(10, 5, None));
 
         let cfg = test_cfg();
-        let start = LtMlsPoint { x: -1.5, y: 0.1, z: 0.0 };
+        let start = LtTopoPoint { x: -1.5, y: 0.1, z: 0.0 };
         let live_cols = [[0.50, 0.10, 0.25, 0.80]];
 
         // filter_live_obstacles_to_aabbs accepts metadata-only bump (1 -> 2) and rejects stale (1).
@@ -1782,7 +1782,7 @@ mod tests {
     fn live_obstacles_keep_floor_standing() {
         let dir = temp_dir("floor_standing_live");
         let cfg = test_cfg();
-        let start = LtMlsPoint { x: -1.5, y: 0.05, z: 0.35 };
+        let start = LtTopoPoint { x: -1.5, y: 0.05, z: 0.35 };
         let live_box = [[0.35, 0.05, 0.04, 1.10]];
         let live_wall = [[1.15, 0.05, 0.04, 1.10]];
 

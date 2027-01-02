@@ -2,7 +2,7 @@
 //! - `NavdConfig`: CLI and environment configuration (`navd::config`)
 //! - `OperatorAuthority`: lease-based teleop claim/hold/release + deadman/freshness gating
 //! - `ObstacleScene3D`: 3D `LocalObstacleMap` + `ScanGrid` + `evaluate_final_safety_with_grid`
-//! - `GlobalPlanWorker`: async background `PlannerSession` (OctoPlanner3D + `.nav/` cache)
+//! - `GlobalPlanWorker`: async background `PlannerSession` (TopoNav3D + `.nav/` cache)
 //! - `ExecutionGrid`: A* corridor planner over live `ExplorationExecutionGrid` (`navd::execution_grid`)
 //! - `ActiveRoute`: active waypoint polyline and heading-alignment state
 
@@ -18,14 +18,14 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use lingtu_map_core_rs::terrain_semantics::{CombinedTerrainSemantics, TerrainCostParams};
-use lingtu_mls_core::planner::{LtMlsExternalBlockedRegion, LtMlsPlannerConfig};
+use lingtu_toponav::planner::{LtTopoExternalBlockedRegion, LtTopoPlannerConfig};
 #[cfg(test)]
-use lingtu_mls_core::session::default_planner_config;
-use lingtu_mls_core::session::{
-    MapIdentity as MlsMapIdentity, ObservedClearColumn, PlanRequest as MlsPlanRequest,
-    PlanResult as MlsPlanResult, PlannerSession, TemporaryOverlay,
+use lingtu_toponav::session::default_planner_config;
+use lingtu_toponav::session::{
+    MapIdentity as TopoMapIdentity, ObservedClearColumn, PlanRequest as TopoPlanRequest,
+    PlanResult as TopoPlanResult, PlannerSession, TemporaryOverlay,
 };
-use lingtu_mls_core::{LtMlsMetricRegion, LtMlsPoint, LtMlsPose};
+use lingtu_toponav::{LtTopoMetricRegion, LtTopoPoint, LtTopoPose};
 use lingtu_nav_client::client::now_header;
 use lingtu_nav_core::control::{
     evaluate_final_safety_with_grid_pitched, linear_speed, LtNavCmdSafetyDecision,
@@ -481,7 +481,7 @@ pub fn build_final_eval_input(
     }
 }
 
-pub fn fsm_overlay_to_mls(ov: &NavOverlay) -> TemporaryOverlay {
+pub fn fsm_overlay_to_topo(ov: &NavOverlay) -> TemporaryOverlay {
     TemporaryOverlay {
         revision: ov.revision,
         frame_epoch: ov.frame_epoch,
@@ -489,8 +489,8 @@ pub fn fsm_overlay_to_mls(ov: &NavOverlay) -> TemporaryOverlay {
         blocked_regions: ov
             .blocked_regions
             .iter()
-            .map(|r| LtMlsExternalBlockedRegion {
-                center: LtMlsPoint { x: r.center_x, y: r.center_y, z: r.center_z },
+            .map(|r| LtTopoExternalBlockedRegion {
+                center: LtTopoPoint { x: r.center_x, y: r.center_y, z: r.center_z },
                 radius_xy_m: r.radius_xy_m,
                 min_z: r.min_z,
                 max_z: r.max_z,
@@ -499,8 +499,8 @@ pub fn fsm_overlay_to_mls(ov: &NavOverlay) -> TemporaryOverlay {
     }
 }
 
-pub fn mls_pose(pos: [f64; 3], yaw: f64) -> LtMlsPose {
-    LtMlsPose { point: LtMlsPoint { x: pos[0], y: pos[1], z: pos[2] }, yaw, has_yaw: 1 }
+pub fn topo_pose(pos: [f64; 3], yaw: f64) -> LtTopoPose {
+    LtTopoPose { point: LtTopoPoint { x: pos[0], y: pos[1], z: pos[2] }, yaw, has_yaw: 1 }
 }
 
 pub fn is_tf_jump(prev: &RigidTransform, next: &RigidTransform) -> bool {

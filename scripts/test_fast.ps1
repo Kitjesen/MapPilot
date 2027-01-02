@@ -2,7 +2,7 @@
 # Examples:
 #   .\scripts\test_fast.ps1                             # Fast non-sim Python unit suite (auto physical-core workers, cap 8)
 #   .\scripts\test_fast.ps1 tests/nav/ tests/memory/    # Specific Python paths
-#   .\scripts\test_fast.ps1 -RustCrate lingtu_mls_core -FastCompile # Fast O0 Rust lib tests (sccache + nextest)
+#   .\scripts\test_fast.ps1 -RustCrate lingtu_toponav -FastCompile # Fast O0 Rust lib tests (sccache + nextest)
 [CmdletBinding(PositionalBinding = $false)]
 param(
     [string]$RustCrate = "",
@@ -39,7 +39,7 @@ if (-not [string]::IsNullOrWhiteSpace($RustCrate)) {
         }
         elseif ($FastCompile) {
             # Override per-crate test opt-level=1 back to 0 for rapid edit-compile-test loops
-            # (e.g. lingtu_mls_core drops from ~316s clean compile to ~38s with +0.35s test run).
+            # (e.g. lingtu_toponav drops from ~316s clean compile to ~38s with +0.35s test run).
             $Cmd += @("--config", "profile.test.package.$RustCrate.opt-level=0")
         }
         if ($ExtraArgs) {

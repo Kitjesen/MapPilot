@@ -40,7 +40,7 @@ _GROUPS = {
     },
     "global": {
         **{
-            key: f"octoplanner3d_{key}"
+            key: f"toponav3d_{key}"
             for key in (
                 "max_iterations", "snap_search_radius_cells", "body_collision", "ground_support",
                 "direct_support_only", "support_depth_cells",
@@ -51,14 +51,14 @@ _GROUPS = {
             )
         },
         "planner": "global_planner",
-        "max_step_height_m": "octoplanner3d_max_step_height",
-        "same_floor_z_tolerance_m": "octoplanner3d_same_floor_z_tolerance",
-        "preblocked": "octoplanner3d_enable_preblocked_costmap",
-        "preblocked_radius_cells": "octoplanner3d_preblocked_costmap_radius_cells",
-        "preblocked_weight": "octoplanner3d_preblocked_costmap_weight",
-        "terminal_tolerance_m": "octoplanner3d_terminal_goal_tolerance_m",
-        "terminal_xy_tolerance_m": "octoplanner3d_terminal_goal_xy_tolerance_m",
-        "terminal_z_tolerance_m": "octoplanner3d_terminal_goal_z_tolerance_m",
+        "max_step_height_m": "toponav3d_max_step_height",
+        "same_floor_z_tolerance_m": "toponav3d_same_floor_z_tolerance",
+        "preblocked": "toponav3d_enable_preblocked_costmap",
+        "preblocked_radius_cells": "toponav3d_preblocked_costmap_radius_cells",
+        "preblocked_weight": "toponav3d_preblocked_costmap_weight",
+        "terminal_tolerance_m": "toponav3d_terminal_goal_tolerance_m",
+        "terminal_xy_tolerance_m": "toponav3d_terminal_goal_xy_tolerance_m",
+        "terminal_z_tolerance_m": "toponav3d_terminal_goal_z_tolerance_m",
     },
 }
 

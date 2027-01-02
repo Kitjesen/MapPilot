@@ -17,7 +17,7 @@ path = "src/bin/lingtu_traversability_dds.rs"
 [dependencies]
 lingtu_explore_core_rs = { path = "../../explore/explore_core" }
 lingtu_map_core_rs = { path = "../../maps/map_core" }
-lingtu_mls_core = { path = "../mls_core" }
+lingtu_toponav = { path = "../toponav" }
 lingtu_nav_sensors = { path = "../nav_sensors" }
 lingtu_zenoh_bus = { path = "../../transport/zenoh_bus" }
 serde.workspace = true

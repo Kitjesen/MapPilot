@@ -36,8 +36,8 @@ def test_tora_envelope_compiles_with_existing_navigation_fields() -> None:
         "collision_hard_margin_m": geometry.collision_hard_margin,
         "collision_clearance_below_m": geometry.collision_clearance_below,
         "collision_clearance_above_m": geometry.collision_clearance_above,
-        "octoplanner3d_support_height_m": geometry.support_height,
-        "octoplanner3d_support_height_tolerance_m": geometry.support_height_tolerance,
+        "toponav3d_support_height_m": geometry.support_height,
+        "toponav3d_support_height_tolerance_m": geometry.support_height_tolerance,
     }
     compiled = compile_native_nav_config("nav", config)
     environment = compiled.environment
@@ -46,7 +46,7 @@ def test_tora_envelope_compiles_with_existing_navigation_fields() -> None:
     assert float(environment["LINGTU_NAV_COLLISION_CYLINDER_OFFSET_M"]) == 0.0
     assert float(environment["LINGTU_NAV_COLLISION_CLEARANCE_BELOW_M"]) == .14
     assert float(environment["LINGTU_NAV_COLLISION_CLEARANCE_ABOVE_M"]) == 1.57
-    assert float(environment["LINGTU_NAV_OCTO_SUPPORT_HEIGHT_M"]) == pytest.approx(.178000853265161)
+    assert float(environment["LINGTU_NAV_TOPO_SUPPORT_HEIGHT_M"]) == pytest.approx(.178000853265161)
     map_environment = mapd_environment(default_map_settings(), environment)
     assert float(map_environment["LINGTU_MAPD_INFLATION_RADIUS_M"]) == .52
     assert float(map_environment["LINGTU_MAPD_INFLATION_Z_UP_M"]) == .14

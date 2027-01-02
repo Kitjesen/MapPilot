@@ -1,4 +1,4 @@
-//! Async 3D MLS global planner worker (single-goal, waypoint chain, multi-query).
+//! Async TopoNav3D global planner worker (single-goal, waypoint chain, multi-query).
 
 use super::*;
 use lingtu_nav_mission::{optimize_waypoint_order, ChunkStep};
@@ -24,7 +24,7 @@ fn densify_leg_points(raw: &[[f64; 3]], max_step_m: f64) -> Vec<[f64; 3]> {
     out
 }
 
-pub fn mls_plan_failure_reason(pr: &MlsPlanResult, fallback: &str) -> String {
+pub fn topo_plan_failure_reason(pr: &TopoPlanResult, fallback: &str) -> String {
     if !pr.failure_reason.is_empty() {
         pr.failure_reason.clone()
     } else if pr.ok && !pr.reached_goal {
@@ -48,7 +48,7 @@ pub fn append_stitched_leg(stitched: &mut Vec<[f64; 3]>, leg_pts: &[[f64; 3]]) -
     (start_i, slice.len() as u32)
 }
 
-fn append_stitched_mls_leg(stitched: &mut Vec<[f64; 3]>, raw_path: &[LtMlsPose]) -> (u32, u32, f64) {
+fn append_stitched_topo_leg(stitched: &mut Vec<[f64; 3]>, raw_path: &[LtTopoPose]) -> (u32, u32, f64) {
     let raw_pts: Vec<[f64; 3]> = raw_path.iter().map(|p| [p.point.x, p.point.y, p.point.z]).collect();
     let leg_pts = densify_leg_points(&raw_pts, 0.50);
     let leg_dist: f64 = leg_pts
@@ -64,7 +64,7 @@ fn sync_and_prepare<F: Fn() -> bool>(
     fixed_cache_dir: &Option<PathBuf>,
     common: &PlanCommon,
     is_cancelled: &F,
-) -> Vec<LtMlsMetricRegion> {
+) -> Vec<LtTopoMetricRegion> {
     if fixed_cache_dir.is_none() {
         session.set_cache_dir(common.map_path.parent().map(|p| p.join(".nav")));
     }
@@ -82,14 +82,14 @@ fn sync_and_prepare<F: Fn() -> bool>(
 fn run_common_plan<F: Fn() -> bool>(
     session: &PlannerSession,
     common: &PlanCommon,
-    start: LtMlsPose,
-    goal: LtMlsPose,
-    options: LtMlsPlannerConfig,
+    start: LtTopoPose,
+    goal: LtTopoPose,
+    options: LtTopoPlannerConfig,
     temporary_overlay: TemporaryOverlay,
-    live_aabbs: &[LtMlsMetricRegion],
+    live_aabbs: &[LtTopoMetricRegion],
     is_cancelled: &F,
-) -> Result<MlsPlanResult, String> {
-    let req = MlsPlanRequest { start, goal, options, temporary_overlay };
+) -> Result<TopoPlanResult, String> {
+    let req = TopoPlanRequest { start, goal, options, temporary_overlay };
     let res = match common.terrain_semantics.as_ref() {
         Some((sem, params)) if !sem.is_empty() => {
             let cost_scale = |xyz: [f64; 3]| sem.hazard_footprint_cost_at_surface(xyz, params) as f32;
@@ -104,8 +104,8 @@ fn run_common_plan<F: Fn() -> bool>(
     res.map_err(|e| e.0)
 }
 
-fn mls_pose_opt_yaw(xyz: [f64; 3], yaw: Option<f64>) -> LtMlsPose {
-    LtMlsPose { point: LtMlsPoint { x: xyz[0], y: xyz[1], z: xyz[2] }, yaw: yaw.unwrap_or(0.0), has_yaw: u8::from(yaw.is_some()) }
+fn topo_pose_opt_yaw(xyz: [f64; 3], yaw: Option<f64>) -> LtTopoPose {
+    LtTopoPose { point: LtTopoPoint { x: xyz[0], y: xyz[1], z: xyz[2] }, yaw: yaw.unwrap_or(0.0), has_yaw: u8::from(yaw.is_some()) }
 }
 
 pub struct LegStepErr {
@@ -114,7 +114,7 @@ pub struct LegStepErr {
     pub abort_all: bool,
 }
 
-/// Shared stitched polyline leg-by-leg chain planner (static MLS & mapless waypoint chains).
+/// Shared stitched polyline leg-by-leg chain planner (static TopoNav3D & mapless waypoint chains).
 pub fn plan_chain_steps<S, F>(
     chunk: &[ChunkStep],
     failure_policy: i32,
@@ -149,7 +149,7 @@ where
     Ok(ChainPlanOutcome { path: stitched, milestones, skipped, elapsed_ms: t0.elapsed().as_secs_f64() * 1e3 })
 }
 
-/// Shared ordered multi-leg preview planner (static MLS & mapless multi-plan RPCs).
+/// Shared ordered multi-leg preview planner (static TopoNav3D & mapless multi-plan RPCs).
 pub fn plan_multi_legs<S, F>(
     start_xyz: [f64; 3],
     waypoints: &[[f64; 3]],
@@ -208,10 +208,10 @@ where
 
 pub struct PlanCommon {
     pub map_path: PathBuf,
-    pub identity: MlsMapIdentity,
-    pub start: LtMlsPose,
-    pub options: LtMlsPlannerConfig,
-    pub no_go: Vec<LtMlsMetricRegion>,
+    pub identity: TopoMapIdentity,
+    pub start: LtTopoPose,
+    pub options: LtTopoPlannerConfig,
+    pub no_go: Vec<LtTopoMetricRegion>,
     pub live_obstacles: Vec<[f64; 4]>,
     pub terrain_semantics: Option<(Arc<CombinedTerrainSemantics>, TerrainCostParams)>,
 }
@@ -244,26 +244,26 @@ pub struct MultiQueryOutcome {
 }
 
 pub enum PlanWorkerJob {
-    Prewarm { request_id: String, map_path: PathBuf, identity: MlsMapIdentity, options: LtMlsPlannerConfig },
+    Prewarm { request_id: String, map_path: PathBuf, identity: TopoMapIdentity, options: LtTopoPlannerConfig },
     ClearObserved { map_id: String, content_epoch: i64, columns: Vec<ObservedClearColumn> },
     PlanGoal {
         goal_epoch: u64, task_id: String, request_id: String, common: PlanCommon,
-        goal: LtMlsPose, temporary_overlay: TemporaryOverlay, cancel: Arc<AtomicBool>,
+        goal: LtTopoPose, temporary_overlay: TemporaryOverlay, cancel: Arc<AtomicBool>,
     },
     PlanWaypointChain {
         goal_epoch: u64, task_id: String, request_id: String, common: PlanCommon,
         chunk: Vec<ChunkStep>, failure_policy: i32, temporary_overlay: TemporaryOverlay, cancel: Arc<AtomicBool>,
     },
-    PlanQuery { request_id: String, common: PlanCommon, goal: LtMlsPose },
+    PlanQuery { request_id: String, common: PlanCommon, goal: LtTopoPose },
     PlanMultiQuery { request_id: String, common: PlanCommon, waypoints: Vec<[f64; 3]>, optimize_order: bool, closed_loop: bool },
     Shutdown,
 }
 
 pub enum PlanWorkerReply {
     Prewarmed { request_id: String, ok: bool, reason: String },
-    GoalPlanned { goal_epoch: u64, task_id: String, request_id: String, result: Result<MlsPlanResult, String> },
+    GoalPlanned { goal_epoch: u64, task_id: String, request_id: String, result: Result<TopoPlanResult, String> },
     ChainPlanned { goal_epoch: u64, task_id: String, request_id: String, result: Result<ChainPlanOutcome, String> },
-    QueryPlanned { request_id: String, start: [f64; 3], goal: [f64; 3], result: Result<MlsPlanResult, String> },
+    QueryPlanned { request_id: String, start: [f64; 3], goal: [f64; 3], result: Result<TopoPlanResult, String> },
     MultiQueryPlanned { request_id: String, start: [f64; 3], result: Result<MultiQueryOutcome, String> },
 }
 
@@ -400,20 +400,20 @@ impl GlobalPlanWorker {
                             opts.terminal_goal_tolerance_m = r;
                             opts.terminal_goal_xy_tolerance_m = r;
                             match run_common_plan(
-                                &session, &common, *cur, mls_pose_opt_yaw(step.xyz, step.yaw),
+                                &session, &common, *cur, topo_pose_opt_yaw(step.xyz, step.yaw),
                                 opts, temporary_overlay.clone(), &live_aabbs, &is_cancelled,
                             ) {
                                 Ok(pr) if pr.ok && pr.reached_goal && !pr.path.is_empty() => {
-                                    let _ = append_stitched_mls_leg(stitched, &pr.path);
+                                    let _ = append_stitched_topo_leg(stitched, &pr.path);
                                     let snapped = *stitched.last().unwrap_or(&step.xyz);
-                                    *cur = LtMlsPose {
-                                        point: LtMlsPoint { x: snapped[0], y: snapped[1], z: snapped[2] },
+                                    *cur = LtTopoPose {
+                                        point: LtTopoPoint { x: snapped[0], y: snapped[1], z: snapped[2] },
                                         yaw: step.yaw.unwrap_or(cur.yaw),
                                         has_yaw: u8::from(step.yaw.is_some()),
                                     };
                                     Ok((step.clone(), snapped))
                                 }
-                                Ok(pr) => Err((mls_plan_failure_reason(&pr, "plan_failed"), false)),
+                                Ok(pr) => Err((topo_plan_failure_reason(&pr, "plan_failed"), false)),
                                 Err(e) => Err((e, false)),
                             }
                         });
@@ -425,7 +425,7 @@ impl GlobalPlanWorker {
                         let live_aabbs = sync_and_prepare(&session, &fixed_cache_dir, &common, &is_cancelled);
                         let start_xyz = [common.start.point.x, common.start.point.y, common.start.point.z];
                         let outcome = plan_multi_legs(start_xyz, &waypoints, optimize_order, closed_loop, common.start, |cur, stitched, leg_idx, tgt| {
-                            let goal = mls_pose_opt_yaw(tgt, None);
+                            let goal = topo_pose_opt_yaw(tgt, None);
                             let leg_res = if is_cancelled() {
                                 Err("plan_query_timeout".to_owned())
                             } else {
@@ -437,14 +437,14 @@ impl GlobalPlanWorker {
                             let (reason, start_invalid) = match leg_res {
                                 Ok(pr) => {
                                     let bad_start = leg_idx == 0
-                                        && (pr.meta.endpoint_failure == lingtu_mls_core::planner::LT_MLS_ENDPOINT_FAIL_START_SNAP
+                                        && (pr.meta.endpoint_failure == lingtu_toponav::planner::LT_TOPO_ENDPOINT_FAIL_START_SNAP
                                             || pr.meta.start_raw_outside_bounds != 0);
                                     if pr.ok && pr.reached_goal && !pr.path.is_empty() {
-                                        let res = append_stitched_mls_leg(stitched, &pr.path);
-                                        *cur = mls_pose_opt_yaw(*stitched.last().unwrap_or(&tgt), None);
+                                        let res = append_stitched_topo_leg(stitched, &pr.path);
+                                        *cur = topo_pose_opt_yaw(*stitched.last().unwrap_or(&tgt), None);
                                         return Ok(res);
                                     }
-                                    (mls_plan_failure_reason(&pr, "empty_path"), bad_start)
+                                    (topo_plan_failure_reason(&pr, "empty_path"), bad_start)
                                 }
                                 Err(e) => (e.clone(), leg_idx == 0 && e != "plan_query_timeout"),
                             };

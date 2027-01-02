@@ -1,7 +1,7 @@
 {
   "extends": "multifloor.json",
   "name": "mujoco_multifloor_native_navigation_pcd",
-  "description": "Three-level ThunderV4 planning-motion acceptance using direct map.pcd global planning via Rust MLS ground_query (zero octomap.ot loaded by navd).",
+  "description": "Three-level ThunderV4 planning-motion acceptance using direct map.pcd global planning via Rust TopoNav3D ground_query (zero octomap.ot loaded by navd).",
   "map_files": {
     "slam": "map.pcd",
     "planner": "map.pcd",
@@ -20,8 +20,8 @@
   "acceptance_scope": {
     "coverage": "component",
     "claims": [
-      "OctoPlanner3D loads and plans directly on same_source_map/map.pcd across three stacked floors without loading octomap.ot",
-      "Rust MLS ground_query preserves distinct floor levels at exact Z with LiDAR noise-cap suppression and lifts by support_height_m=0.435 m for SCAN",
+      "TopoNav3D loads and plans directly on same_source_map/map.pcd across three stacked floors without loading octomap.ot",
+      "Rust TopoNav3D ground_query preserves distinct floor levels at exact Z with LiDAR noise-cap suppression and lifts by support_height_m=0.435 m for SCAN",
       "MuJoCo truth pose isolates three-level planning and tracking from localization error",
       "terminal exact Driver stop acknowledgement, zero command, authority clear, and owned-process cleanup"
     ],

@@ -662,7 +662,7 @@ SCAN 已接通行人运动预测。本轮建议是验收和修正这些已有能
 OctoMap 只由 mapd 进程内构建；无射线时的采样点路径与离线工具共用
 `sampled_octomap.hpp` 的支撑/净空逻辑。有保存扫描时按射线回放并保留 log-odds，
 `octomap.ot` 以无损格式保存。`navigation_ready: true` 仅记录射线来源；激活只要求完整
-OctoMap 制品和一致的元数据，能否通行交给 OctoPlanner3D 和 SCAN 的三维检查。
+OctoMap 制品和一致的元数据，能否通行交给 TopoNav3D 和 SCAN 的三维检查。
 语义与验证见 `src/maps/README.md`。
 
 优先顺序：先统一支撑/净空与地图转换语义、核对实际阻挡来源；再验收自主恢复和
@@ -1641,7 +1641,7 @@ RunPlan**；在线仍保留原全局参数，不能声称已限制所有后续�
 验证：NX 支撑/栅格/台阶/邻域三项回归通过（0.86 s），转换器两项通过（0.14 s）；
 Windows 对应五项通过（2.96 s）。实机 `navd` 已重新链接全局规划库。
 通过现有原生 release 安装器安装 `v2.3.0-go2.20260914.14`，替换 `navd` 与
-`octoplanner3d_pcd_to_octomap` 及其兼容构建路径；其他二进制沿用 `.13`。
+`toponav3d_pcd_to_octomap` 及其兼容构建路径；其他二进制沿用 `.13`。
 原始地图 `go2_bidirectional_20260914_0044` 未修改，复制后以正式
 `lingtu-mapctl build --build-mode external_pcl_converter` 生成新地图
 `go2_corridor_fixed_20260914`。必须指定 build-mode；单独传 converter 不会切换
@@ -1727,7 +1727,7 @@ artifact is empty or unreadable`，ProductControl 报告 rollback_failed。随�
 已在 NX 用部署转换器独立复现：14,842 点 -> 每体素至少 3 点过滤后 38 体素 ->
 最小 4 体素连通簇过滤后 0 体素，仍退出成功并写出 129 字节、size=0 的 OctoMap。
 SLAM 保存地图已降采样，原始点数密度不能再当作观测置信度。
-已修改 `src/nav/cpp/planning/global/octoplanner/pcd_to_octomap.cpp`：ASCII/PCL
+已修改 `src/nav/cpp/planning/global/toponav3d/pcd_to_octomap.cpp`：ASCII/PCL
 输入共用保留已采样占据体素的构建流程，去除第二次点数/连通簇过滤；仅从支撑
 表面生成上方自由空间，无有效占据体素时报错。保存清理继续由原有 pruning 负责。
 
@@ -4396,7 +4396,7 @@ The `parts` physics benchmark uses Thunder and does not qualify a Go2 sim preset
 [architecture](../../../../docs/architecture.md).
 
 The real RobotConfig selects [`body/go2_raised_nominal.body2`](body/go2_raised_nominal.body2)
-for OctoPlanner3D, SCAN and final body/braking queries. It contains 16 upper-body collision
+for TopoNav3D, SCAN and final body/braking queries. It contains 16 upper-body collision
 primitives from `go2_mid360_raised_frame.urdf`, including the raised 35-degree
 MID-360 mount, plus one explicitly named conservative upper payload cover.
 The metadata records its source and every nominal joint angle.

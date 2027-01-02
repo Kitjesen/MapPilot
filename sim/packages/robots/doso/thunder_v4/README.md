@@ -64,7 +64,7 @@ with `0.10 m` allowance for body heave and voxelization. This is not a stair
 climbing qualification of the policy.
 
 The simulation resolver carries these values into the physics plan. Product
-assembly uses that already-resolved geometry for native navigation: OctoPlanner
+assembly uses that already-resolved geometry for native navigation: TopoNav3D
 checks ground support separately from the torso envelope; Mapd uses the same
 below/above envelope for obstacle inflation. Inflation above an obstacle equals
 the body's clearance **below** its origin, and vice versa. With an explicit Body,

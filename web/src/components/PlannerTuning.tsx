@@ -90,7 +90,7 @@ interface MapValidatePlanResponse extends PlanPreviewResponse {
   elapsed_client_ms?: number
 }
 
-const STORAGE_KEY = 'lingtu.octoplanner3d.tuning'
+const STORAGE_KEY = 'lingtu.toponav3d.tuning'
 
 const PRODUCT_DEFAULTS: TuningState = {
   robot_radius: 0.4,
@@ -382,24 +382,24 @@ function formatPoint(point: { x: number; y: number; z: number } | null | undefin
 
 function makeProfileOverrides(values: TuningState): Record<string, number | boolean> {
   return {
-    octoplanner3d_robot_radius: values.robot_radius,
-    octoplanner3d_obstacle_clearance_radius_cells: values.obstacle_clearance_radius_cells,
-    octoplanner3d_obstacle_clearance_weight: values.obstacle_clearance_weight,
-    octoplanner3d_floor_change_penalty: values.floor_change_penalty,
-    octoplanner3d_max_step_height: values.max_step_height,
-    octoplanner3d_max_slope: values.max_slope,
-    octoplanner3d_same_floor_z_tolerance: values.same_floor_z_tolerance,
-    octoplanner3d_max_same_floor_z_excursion: values.max_same_floor_z_excursion,
-    octoplanner3d_snap_search_radius_cells: values.snap_search_radius_cells,
-    octoplanner3d_support_radius_cells: values.support_radius_cells,
-    octoplanner3d_support_depth_cells: values.support_depth_cells,
-    octoplanner3d_preblocked_costmap_radius_cells: values.preblocked_costmap_radius_cells,
-    octoplanner3d_preblocked_costmap_weight: values.preblocked_costmap_weight,
-    octoplanner3d_ground_support: values.ground_support,
-    octoplanner3d_direct_support_only: values.direct_support_only,
-    octoplanner3d_enable_preblocked_costmap: values.enable_preblocked_costmap,
-    octoplanner3d_same_floor_preference: values.same_floor_preference,
-    octoplanner3d_lowest_traversable_only: values.lowest_traversable_only,
+    toponav3d_robot_radius: values.robot_radius,
+    toponav3d_obstacle_clearance_radius_cells: values.obstacle_clearance_radius_cells,
+    toponav3d_obstacle_clearance_weight: values.obstacle_clearance_weight,
+    toponav3d_floor_change_penalty: values.floor_change_penalty,
+    toponav3d_max_step_height: values.max_step_height,
+    toponav3d_max_slope: values.max_slope,
+    toponav3d_same_floor_z_tolerance: values.same_floor_z_tolerance,
+    toponav3d_max_same_floor_z_excursion: values.max_same_floor_z_excursion,
+    toponav3d_snap_search_radius_cells: values.snap_search_radius_cells,
+    toponav3d_support_radius_cells: values.support_radius_cells,
+    toponav3d_support_depth_cells: values.support_depth_cells,
+    toponav3d_preblocked_costmap_radius_cells: values.preblocked_costmap_radius_cells,
+    toponav3d_preblocked_costmap_weight: values.preblocked_costmap_weight,
+    toponav3d_ground_support: values.ground_support,
+    toponav3d_direct_support_only: values.direct_support_only,
+    toponav3d_enable_preblocked_costmap: values.enable_preblocked_costmap,
+    toponav3d_same_floor_preference: values.same_floor_preference,
+    toponav3d_lowest_traversable_only: values.lowest_traversable_only,
   }
 }
 
@@ -630,7 +630,7 @@ export function PlannerTuning({ showToast }: PlannerTuningProps) {
   }
 
   const handleDownload = () => {
-    downloadJson('octoplanner3d-profile-overrides.json', profileJson)
+    downloadJson('toponav3d-profile-overrides.json', profileJson)
     showToast?.('已导出调参配置', 'success')
   }
 
@@ -670,7 +670,7 @@ export function PlannerTuning({ showToast }: PlannerTuningProps) {
       <div className={styles.main}>
         <header className={styles.header}>
           <div>
-            <p className={styles.kicker}>OctoPlanner3D</p>
+            <p className={styles.kicker}>TopoNav3D</p>
             <h1>全局规划调参</h1>
             <p>安全包络、贴边代价、楼层切换和三维路径异常校验。</p>
           </div>
@@ -841,7 +841,7 @@ export function PlannerTuning({ showToast }: PlannerTuningProps) {
             <Clipboard size={16} />
             <h2>配置输出</h2>
           </div>
-          <p className={styles.outputHint}>profile 使用 `octoplanner3d_*` 字段；C++ 运行时使用去前缀字段。</p>
+          <p className={styles.outputHint}>profile 使用 `toponav3d_*` 字段；C++ 运行时使用去前缀字段。</p>
           <textarea className={styles.output} readOnly value={profileJson} aria-label="profile overrides JSON" />
           <details className={styles.details}>
             <summary>查看底层运行时字段</summary>

@@ -17,7 +17,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | **System 2** | Remote OpenAI-compatible VLM | 0–1 Hz async | **VLM Adjudicator**: NL selection (`RunVlmSelect`), Yellow-zone Re-ID (`RunVlmVerify`), selection poster review (`RunCandidateReview`) | Optional; `2.0 s` RTT budget, `<= 1` auto request in flight globally, `>= 1.0 s` cooldown |
 | **System 1** | Edge Rust (`lingtu_followd` / `lingtu_follow_core` / `lingtu_vision_core` PyO3 bridge) | 15–30 Hz target *(live SHM/Zenoh intake configurable via `--target-fps`, default `30 Hz` / `33 ms`, with `--dino-refresh-s` cache and local TensorRT YOLO & DINO engines)* | **1. Perceive & Track** -> **2. Tri-Zone Gate & Memory** -> **3. Motion & Recovery** | `#![forbid(unsafe_code)]` in `lingtu_follow_core` & `lingtu_vision_core` (`lingtu_follow_rt` isolates `unsafe` to FFI/SHM), zero `pyo3` inside `lingtu_follow_rt` / `lingtu_gateway`, zero new Cargo deps |
-| **System 0** | Native C++ (`navd` + `SCAN` + `lingtu-driver`) | 50+ Hz | **3D OctoPlanner + SCAN** -> **Driver Arbitration & E-STOP** -> **Quadruped Robot** | Owns 3D voxel collision, final stop, and executable velocity; no 2D costmap override |
+| **System 0** | Native C++ (`navd` + `SCAN` + `lingtu-driver`) | 50+ Hz | **TopoNav3D + SCAN** -> **Driver Arbitration & E-STOP** -> **Quadruped Robot** | Owns 3D voxel collision, final stop, and executable velocity; no 2D costmap override |
 
 ---
 

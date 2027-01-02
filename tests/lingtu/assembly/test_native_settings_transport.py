@@ -109,13 +109,13 @@ _REQUIRED_SETTINGS_FIELDS = frozenset(
         "odom_max_age_s",
         "cloud_max_age_s",
         "recovery_translation_speed_mps",
-        "octo_options.search_resolution_m",
-        "octo_options.surface_closing_radius_m",
-        "octo_options.floor_change_penalty",
-        "octo_options.max_step_height",
-        "octo_options.max_slope",
-        "octo_options.max_iterations",
-        "octo_options.ground_support",
+        "topo_options.search_resolution_m",
+        "topo_options.surface_closing_radius_m",
+        "topo_options.floor_change_penalty",
+        "topo_options.max_step_height",
+        "topo_options.max_slope",
+        "topo_options.max_iterations",
+        "topo_options.ground_support",
     }
 )
 

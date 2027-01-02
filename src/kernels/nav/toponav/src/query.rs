@@ -2641,11 +2641,11 @@ mod tests {
 
     #[test]
     #[ignore]
-    fn bench_w6_mls_core() {
+    fn bench_w6_toponav() {
         use std::hint::black_box;
         use std::time::Instant;
-        use crate::ground_query::{query_ground, LtMlsGroundConfig};
-        use crate::route_check::{LtMlsPoint, LtMlsPose};
+        use crate::ground_query::{query_ground, LtTopoGroundConfig};
+        use crate::route_check::{LtTopoPoint, LtTopoPose};
 
         fn median_us<F: FnMut()>(warmup: usize, samples: usize, inner_iters: usize, mut f: F) -> f64 {
             for _ in 0..warmup {
@@ -2717,31 +2717,31 @@ mod tests {
         let n_edges = pstate.artifact.graph.edges.len();
 
         let res = 0.20;
-        let start = LtMlsPose {
-            point: LtMlsPoint { x: 5.0 * res, y: 5.0 * res, z: 1.0 * res },
+        let start = LtTopoPose {
+            point: LtTopoPoint { x: 5.0 * res, y: 5.0 * res, z: 1.0 * res },
             yaw: 0.0,
             has_yaw: 0,
         };
-        let goal_same = LtMlsPose {
-            point: LtMlsPoint { x: 132.0 * res, y: 132.0 * res, z: 1.0 * res },
+        let goal_same = LtTopoPose {
+            point: LtTopoPoint { x: 132.0 * res, y: 132.0 * res, z: 1.0 * res },
             yaw: 0.0,
             has_yaw: 0,
         };
-        let goal_upper = LtMlsPose {
-            point: LtMlsPoint { x: 22.0 * res, y: 122.0 * res, z: 11.0 * res },
+        let goal_upper = LtTopoPose {
+            point: LtTopoPoint { x: 22.0 * res, y: 122.0 * res, z: 11.0 * res },
             yaw: 0.0,
             has_yaw: 0,
         };
 
-        let cfg_raw = LtMlsGroundConfig {
+        let cfg_raw = LtTopoGroundConfig {
             resolution: res,
             smooth: 0,
-            ..LtMlsGroundConfig::default()
+            ..LtTopoGroundConfig::default()
         };
-        let cfg_smooth = LtMlsGroundConfig {
+        let cfg_smooth = LtTopoGroundConfig {
             resolution: res,
             smooth: 1,
-            ..LtMlsGroundConfig::default()
+            ..LtTopoGroundConfig::default()
         };
 
         // Prime lazy Surface + Index
@@ -2789,7 +2789,7 @@ mod tests {
         });
 
         println!(
-            "[W6_BENCH mls_core] cells={n_cells} nodes={n_nodes} edges={n_edges} | sparse_astar_1floor={astar_same_us:.1}us | sparse_astar_2floor={astar_multi_us:.1}us | ground_query_smoothed={smooth_same_us:.1}us | dense_surface_astar={dense_astar_us:.1}us"
+            "[W6_BENCH toponav] cells={n_cells} nodes={n_nodes} edges={n_edges} | sparse_astar_1floor={astar_same_us:.1}us | sparse_astar_2floor={astar_multi_us:.1}us | ground_query_smoothed={smooth_same_us:.1}us | dense_surface_astar={dense_astar_us:.1}us"
         );
     }
 

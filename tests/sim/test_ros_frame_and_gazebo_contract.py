@@ -125,7 +125,7 @@ def test_runtime_interface_is_single_source_for_frames_topics_formats_and_algori
         "exploration_strategy",
     )
     global_stage = next(stage for stage in RUNTIME_DATA_FLOW if stage.name == "global_planning")
-    assert "octoplanner3d_uses_headless_octomap_or_point_cloud" in global_stage.map_dependency
+    assert "toponav3d_uses_headless_octomap_or_point_cloud" in global_stage.map_dependency
     assert ARTIFACT_FORMATS["map_pcd"].path == "map.pcd"
     assert product_data_source("map").data_source == "field"
     real_lidar = lidar_extrinsic("go2_mid360")

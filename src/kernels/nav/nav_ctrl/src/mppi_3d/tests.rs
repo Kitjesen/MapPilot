@@ -3460,14 +3460,14 @@ fn open_hall_multi_threat_escapes_without_freeze() {
     }
 }
 
-// Static MLS-vs-odom Z offset on a 3D slope must not levitate rollouts over a low rock ledge.
+// Static TopoNav3D-vs-odom Z offset on a 3D slope must not levitate rollouts over a low rock ledge.
 #[test]
 fn near_z_anchor_blocks_ledge_jump() {
     let slope = 0.05_f64;
     let mut pts = Vec::new();
     // Low protruding rock ledge sitting on the slope (z = 0.33 + x*slope, inflates +0.20 m to
     // 0.53 + x*slope: hits robot body at 0.45 + x*slope, but would be missed if rollouts jumped
-    // +0.10 m/step toward an elevated MLS z_ref).
+    // +0.10 m/step toward an elevated TopoNav3D z_ref).
     let mut x = 1.00_f32;
     while x <= 1.35 {
         let lz = 0.33 + x * slope as f32;
@@ -4244,7 +4244,7 @@ fn stair_approach_no_false_bypass() {
         x += 0.05;
     }
 
-    // Tread-center linear MLS reference path: flat up to x=2.00, then sloped up the stairs.
+    // Tread-center linear TopoNav3D reference path: flat up to x=2.00, then sloped up the stairs.
     let ref_z = |rx: f64| -> f64 {
         0.35 + ((rx - stair_x0 + 0.5 * tread) * (riser / tread)).clamp(0.0, 8.0 * riser)
     };
@@ -4361,7 +4361,7 @@ fn stair_approach_no_false_bypass() {
     );
 }
 
-// Mid-stair flat-tread MLS vertices and descending bottom crests must derive start_z_half across
+// Mid-stair flat-tread TopoNav3D vertices and descending bottom crests must derive start_z_half across
 // the wheelbase (including ref_back_z) rather than a 15 cm forward-only slope, while flat walls
 // still block as start_in_collision.
 #[test]
@@ -4394,8 +4394,8 @@ fn stair_entry_wheelbase_pitch() {
         x += 0.05;
     }
 
-    // Tread-center MLS path (0.10 m spacing) with a 0.20 m horizontal single-tread plateau on
-    // [1.03, 1.23] (mimicking two adjacent 0.20 m MLS cells landing on step 2): at x=1.08
+    // Tread-center TopoNav3D path (0.10 m spacing) with a 0.20 m horizontal single-tread plateau on
+    // [1.03, 1.23] (mimicking two adjacent 0.20 m TopoNav3D cells landing on step 2): at x=1.08
     // ref_local[0..1] = [1.08, 1.23] share z=0.623 while the front cylinder reaches step 4
     // (x=1.50, z=0.52, inflated to 0.62). Wheelbase pitch bridges [0.89, 1.27] cleanly.
     let slope = riser / tread;
@@ -4421,7 +4421,7 @@ fn stair_entry_wheelbase_pitch() {
         measured: &meas,
     });
 
-    // Ascent on flat-tread MLS plateau: confirm unpitched start_z_half=0 collides on step 4,
+    // Ascent on flat-tread TopoNav3D plateau: confirm unpitched start_z_half=0 collides on step 4,
     // while wheelbase pitch (and symmetric ref_local[0] slope) clears start_margin and advances.
     let mid_pos = [1.08, 0.0, plateau_z];
     let mut ctrl = Mppi3dController::new();
@@ -6000,7 +6000,7 @@ fn mppi_unobs_void_caution() {
         assert!(ev_obs.feasible && ev_void.feasible);
         assert!(
             ev_void.cost > ev_obs.cost + 1.0,
-            "unobserved arc must stay feasible with DimOS soft unseen cost: obs={:.2} void={:.2}",
+            "unobserved arc must stay feasible with soft unseen cost: obs={:.2} void={:.2}",
             ev_obs.cost, ev_void.cost
         );
         let ex_void = c0.eval_exact(&s_void, &ctx, false);
@@ -6196,7 +6196,7 @@ fn steep_wet_traction_stall() {
 }
 
 // Confirmed drop-off cliffs (known_free rays piercing below floor -> SupportQuery::Blocked)
-// must hard-stop before the edge, while purely unobserved shadows use DimOS soft unseen_cost
+// must hard-stop before the edge, while purely unobserved shadows use soft unseen_cost
 // (steering onto observed ground when available and creeping cautiously when walled).
 #[test]
 fn mppi_moving_blocks_unobs_cliff() {
@@ -6310,7 +6310,7 @@ fn mppi_moving_blocks_unobs_cliff() {
     );
 
     // Case B: Unobserved void ahead on centerline & right (wx > 0.10 && wy < 0.25, kf == 0), with
-    // observed ground on the left (wy >= 0.25) — DimOS soft unseen_cost steers onto observed left.
+    // observed ground on the left (wy >= 0.25) — soft unseen_cost steers onto observed left.
     let mut pos_b = [0.0, 0.0, 0.45];
     let mut yaw_b = 0.0_f64;
     let (gb0, inf_b, meas_b, mut esdf_b) = build_scene(&hall_pts, pos_b, yaw_b, Vec::new(), 0.0);
@@ -6389,7 +6389,7 @@ fn dyn_cost_monotonic() {
     );
 }
 
-// DimOS soft-unseen vs confirmed-cliff contract when support_bits is all-zero:
+// Soft-unseen vs confirmed-cliff contract when support_bits is all-zero:
 // 1) Purely unobserved ground (kf == 0) stays feasible with soft unseen cost + speed cap
 //    (exact batch4/scalar parity) instead of deadlocking over sparse asphalt / Z drift.
 // 2) Confirmed drop-off void (known_free rays below floor ahead) strictly hard-rejects

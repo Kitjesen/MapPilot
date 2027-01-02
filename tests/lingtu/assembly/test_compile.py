@@ -94,14 +94,14 @@ def test_thunder_real_and_sim_share_twin_cylinder_geometry() -> None:
         assert float(environment["LINGTU_NAV_COLLISION_CLEARANCE_BELOW_M"]) == .05
         assert float(environment["LINGTU_MAPD_INFLATION_Z_UP_M"]) == .05
         assert float(environment["LINGTU_MAPD_INFLATION_Z_DOWN_M"]) == .35
-        assert float(environment["LINGTU_NAV_OCTO_MAX_SLOPE"]) == 0.0
+        assert float(environment["LINGTU_NAV_TOPO_MAX_SLOPE"]) == 0.0
 
 
 @pytest.mark.parametrize("slope", [0.0, 0.25])
 def test_sim_slope_override(slope: float) -> None:
     plan = compile_run_plan("nav", "sim", local_planner="scan",
-                            overrides={"octoplanner3d_max_slope": slope})
-    assert float(plan.native_process_environment["LINGTU_NAV_OCTO_MAX_SLOPE"]) == slope
+                            overrides={"toponav3d_max_slope": slope})
+    assert float(plan.native_process_environment["LINGTU_NAV_TOPO_MAX_SLOPE"]) == slope
 
 
 @pytest.mark.parametrize("product", ["map", "nav"])
@@ -113,11 +113,11 @@ def test_real_support_height_reaches_run_plan(product, robot, height, tolerance)
     plan = compile_run_plan(product, "real", robot=robot)
     environment = RunPlan.from_dict(plan.as_dict()).native_process_environment
 
-    assert float(environment["LINGTU_NAV_OCTO_SUPPORT_HEIGHT_M"]) == height
-    assert float(environment["LINGTU_NAV_OCTO_SUPPORT_HEIGHT_TOLERANCE_M"]) == tolerance
-    assert float(environment["LINGTU_NAV_OCTO_SURFACE_CLOSING_RADIUS_M"]) == .6
-    assert "LINGTU_NAV_OCTO_SURFACE_MAX_HOLE_AREA_M2" not in environment
-    assert "LINGTU_NAV_OCTO_SURFACE_MAX_SLOPE" not in environment
+    assert float(environment["LINGTU_NAV_TOPO_SUPPORT_HEIGHT_M"]) == height
+    assert float(environment["LINGTU_NAV_TOPO_SUPPORT_HEIGHT_TOLERANCE_M"]) == tolerance
+    assert float(environment["LINGTU_NAV_TOPO_SURFACE_CLOSING_RADIUS_M"]) == .6
+    assert "LINGTU_NAV_TOPO_SURFACE_MAX_HOLE_AREA_M2" not in environment
+    assert "LINGTU_NAV_TOPO_SURFACE_MAX_SLOPE" not in environment
 
 
 def test_compile_resolves_env_implementation_once(monkeypatch) -> None:
@@ -381,7 +381,7 @@ def test_sim_motion_budget_uses_its_package_without_real_robot_limits() -> None:
     assert float(plan.native_process_environment["LINGTU_TELEOP_MAX_SPEED_MPS"]) == 1.0
     assert float(plan.native_process_environment["LINGTU_NAV_PATH_FOLLOWER_MAX_SPEED_MPS"]) == pytest.approx(1.0)
     geometry = plan.simulation["physics_plan"]["robots"][0]["navigation_geometry"]
-    assert float(plan.native_process_environment["LINGTU_NAV_OCTO_MAX_SLOPE"]) == geometry["max_slope"]
+    assert float(plan.native_process_environment["LINGTU_NAV_TOPO_MAX_SLOPE"]) == geometry["max_slope"]
 
 
 def test_low_physical_budget_preserves_smaller_motion_deadband() -> None:
@@ -736,7 +736,7 @@ def test_saved_map_nav_decouples_go2_global_slope_from_driver_tilt_limit() -> No
     plan = compile_run_plan("nav", "real", robot="unitree/go2")
 
     assert float(plan.native_process_environment["LINGTU_DRIVER_TILT_LIMIT_DEG"]) == 30.0
-    assert float(plan.native_process_environment["LINGTU_NAV_OCTO_MAX_SLOPE"]) == 0.0
+    assert float(plan.native_process_environment["LINGTU_NAV_TOPO_MAX_SLOPE"]) == 0.0
 
 
 def test_real_run_plan_selects_go2_mid360_config() -> None:
@@ -762,7 +762,7 @@ def test_real_run_plan_selects_go2_mid360_config() -> None:
     assert "LINGTU_NAV_BODY_FILE" not in plan.native_process_environment
     assert plan.native_process_environment["LINGTU_NAV_LOCAL_PLANNER_BACKEND"] == "scan"
     assert float(plan.native_process_environment["LINGTU_DRIVER_TILT_LIMIT_DEG"]) == 30.0
-    assert float(plan.native_process_environment["LINGTU_NAV_OCTO_MAX_SLOPE"]) == 0.0
+    assert float(plan.native_process_environment["LINGTU_NAV_TOPO_MAX_SLOPE"]) == 0.0
     assert "LINGTU_LOCAL_PLANNER_PATHS" not in plan.native_process_environment
     assert plan.native_process_environment["LINGTU_MAPD_OCCUPANCY_RESOLUTION_M"] == "0.05"
     assert plan.native_process_environment["LINGTU_NAV_VEHICLE_LENGTH_M"] == "0.76"
@@ -2037,8 +2037,8 @@ def test_sim_mujoco_saved_map_navigation_products_compile_exact_native_chain(
     assert plan.native_process_environment["LINGTU_NAV_COLLISION_CYLINDER_OFFSET_M"] == "0.23"
     assert plan.native_process_environment["LINGTU_NAV_COLLISION_CLEARANCE_BELOW_M"] == "0.05"
     assert plan.native_process_environment["LINGTU_NAV_COLLISION_CLEARANCE_ABOVE_M"] == "0.35"
-    assert plan.native_process_environment["LINGTU_NAV_OCTO_SUPPORT_HEIGHT_M"] == "0.435"
-    assert plan.native_process_environment["LINGTU_NAV_OCTO_SUPPORT_HEIGHT_TOLERANCE_M"] == "0.1"
+    assert plan.native_process_environment["LINGTU_NAV_TOPO_SUPPORT_HEIGHT_M"] == "0.435"
+    assert plan.native_process_environment["LINGTU_NAV_TOPO_SUPPORT_HEIGHT_TOLERANCE_M"] == "0.1"
     expected_processes = [
         *(["camera_publisher"] if product in {"inspection", "tracking"} else []),
         "driver_bridge",
@@ -2554,7 +2554,7 @@ def test_compiled_run_plan_returns_defensive_config_copies() -> None:
 def test_nav_global_body_comes_only_from_the_collision_cylinder() -> None:
     plan = compile_run_plan("nav", "sim", env_config={"backend": "mujoco"})
 
-    assert "LINGTU_NAV_OCTO_ROBOT_RADIUS_M" not in plan.native_process_environment
+    assert "LINGTU_NAV_TOPO_ROBOT_RADIUS_M" not in plan.native_process_environment
     assert float(plan.native_process_environment["LINGTU_NAV_COLLISION_CYLINDER_RADIUS_M"]) > 0
 
 

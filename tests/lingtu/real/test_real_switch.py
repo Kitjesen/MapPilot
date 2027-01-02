@@ -72,7 +72,7 @@ def test_build_session_environment_defaults_to_persistent_teleop_avoid(tmp_path:
     assert env["LINGTU_MODE"] == "teleop_avoid"
     assert env["LINGTU_SLAM_MODE"] == "odometry"
     assert env["LINGTU_SLAM_MAP"] == ""
-    assert env["OCTOPLANNER_MAP_PATH"] == ""
+    assert env["TOPONAV_MAP_PATH"] == ""
     assert env["LINGTU_NAV_SENSOR_OFFSET_Z_M"]
 
 

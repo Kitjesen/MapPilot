@@ -1291,7 +1291,7 @@ mod bench_lane2 {
             start_valid: true,
             reason: "ok".into(),
             elapsed_ms: 1.25,
-            planner: "octoplanner3d".into(),
+            planner: "toponav3d".into(),
             start: Point { x: 0.0, y: 0.0, z: 0.0 },
             goal: Point { x: 50.0, y: 20.0, z: 3.0 },
             path: (0..2_000)

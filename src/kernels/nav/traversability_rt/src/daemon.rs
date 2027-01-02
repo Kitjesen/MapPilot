@@ -109,7 +109,7 @@ fn parse_args(args: &[String]) -> Result<Option<CliConfig>, String> {
         obstacle_min_z: 0.10,
         support_height_m: env_str("LINGTU_NAV_SUPPORT_HEIGHT_M")
             .parse::<f64>()
-            .or_else(|_| env_str("LINGTU_NAV_OCTO_SUPPORT_HEIGHT_M").parse::<f64>())
+            .or_else(|_| env_str("LINGTU_NAV_TOPO_SUPPORT_HEIGHT_M").parse::<f64>())
             .or_else(|_| env_str("LINGTU_TERRAIN_SEMANTICS_SUPPORT_HEIGHT_M").parse::<f64>())
             .ok()
             .filter(|v| v.is_finite() && *v >= 0.0)
@@ -250,7 +250,7 @@ fn should_process_cloud(
         None => true,
         // Teleop / teleop_avoid / map modes use navd's own 3D LocalObstacleMap directly.
         Some(m) if m != enums::NavigationControlMode::AUTONOMY => false,
-        // Static-map nav plans on MLS; stay idle unless explore mode is configured/running.
+        // Static-map nav plans on TopoNav3D; stay idle unless explore mode is configured/running.
         Some(_) if nav_has_static_map => explore_active,
         // Mapless autonomy and live explore consume ExplorationExecutionGrid.
         Some(_) => true,
@@ -565,7 +565,7 @@ fn run(cfg: CliConfig) -> Result<(), String> {
             }
         }
 
-        // Skip cloud decoding, 3D raycasting, and MLS extraction during non-explore modes
+        // Skip cloud decoding, 3D raycasting, and multi-level surface extraction during non-explore modes
         // so navd's LocalObstacleMap never suffers multi-pool tail contention.
         let now_inst = Instant::now();
         let due = last_pub_inst.is_none_or(|t| now_inst.duration_since(t) >= pub_period.mul_f64(0.75));

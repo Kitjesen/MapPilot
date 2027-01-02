@@ -283,7 +283,7 @@ fn dead_end_settles() {
         smoother_y_decel_mps2: Some(4.0),
         ..NavdConfig::default()
     };
-    cfg.octo_options.support_height_m = 0.35;
+    cfg.topo_options.support_height_m = 0.35;
     let mut scene = ObstacleScene3D::new(&cfg);
     let fence = GeofenceStore::new(None);
     let mut planner = TestTeleopPlanner::default();
@@ -404,7 +404,7 @@ fn wide_body_config() -> NavdConfig {
         teleop_max_yaw_rate: 1.0,
         ..NavdConfig::default()
     };
-    cfg.octo_options.support_height_m = 0.39;
+    cfg.topo_options.support_height_m = 0.39;
     cfg
 }
 
@@ -1179,7 +1179,7 @@ fn uphill_ramp_stays_passthrough() {
     let mut cfg = NavdConfig::default();
     cfg.collision_cylinder_radius_m = 0.31;
     cfg.collision_cylinder_offset_m = 0.17;
-    cfg.octo_options.support_height_m = 0.39;
+    cfg.topo_options.support_height_m = 0.39;
     let mut scene = ObstacleScene3D::new(&cfg);
     let geofence = GeofenceStore::new(None);
     let mut planner = TestTeleopPlanner::default();
@@ -1224,7 +1224,7 @@ fn dropoff_edge_blocks_forward_carrot() {
     let mut cfg = NavdConfig::default();
     cfg.collision_cylinder_radius_m = 0.31;
     cfg.collision_cylinder_offset_m = 0.17;
-    cfg.octo_options.support_height_m = 0.39;
+    cfg.topo_options.support_height_m = 0.39;
     let mut scene = ObstacleScene3D::new(&cfg);
     let geofence = GeofenceStore::new(None);
     let mut planner = TestTeleopPlanner::default();
@@ -1357,7 +1357,7 @@ fn stair_slope_teleop_follows_elevation() {
     cfg.collision_cylinder_radius_m = 0.31;
     cfg.collision_cylinder_offset_m = 0.17;
     cfg.collision_clearance_below_m = 0.05;
-    cfg.octo_options.support_height_m = 0.39;
+    cfg.topo_options.support_height_m = 0.39;
     let mut scene = ObstacleScene3D::new(&cfg);
     let geofence = GeofenceStore::new(None);
     let mut planner = TestTeleopPlanner::default();
@@ -1403,7 +1403,7 @@ fn discrete_stairs_climb_and_block_box() {
     cfg.collision_cylinder_radius_m = 0.31;
     cfg.collision_cylinder_offset_m = 0.17;
     cfg.collision_clearance_below_m = 0.05;
-    cfg.octo_options.support_height_m = 0.39;
+    cfg.topo_options.support_height_m = 0.39;
     let geofence = GeofenceStore::new(None);
 
     let mut pts = Vec::new();
@@ -1626,7 +1626,7 @@ fn discrete_16cm_stair_passthrough_and_box_blocked() {
     cfg.collision_cylinder_offset_m = 0.17;
     cfg.collision_clearance_below_m = 0.05;
     cfg.collision_clearance_above_m = 0.35;
-    cfg.octo_options.support_height_m = 0.426;
+    cfg.topo_options.support_height_m = 0.426;
     let geofence = GeofenceStore::new(None);
     let mut pts = Vec::new();
     for ix in -30..=16 {
@@ -1798,7 +1798,7 @@ fn wide_stair_detour_and_margin_escape_pitched() {
     cfg.collision_cylinder_offset_m = 0.17;
     cfg.collision_clearance_below_m = 0.05;
     cfg.collision_clearance_above_m = 0.35;
-    cfg.octo_options.support_height_m = 0.426;
+    cfg.topo_options.support_height_m = 0.426;
     let geofence = GeofenceStore::new(None);
     let mut pts = Vec::new();
     for ix in -10..=16 {
@@ -1876,7 +1876,7 @@ fn dead_end_stair_latches_stop_without_rocking() {
     cfg.collision_cylinder_offset_m = 0.17;
     cfg.collision_clearance_below_m = 0.05;
     cfg.collision_clearance_above_m = 0.35;
-    cfg.octo_options.support_height_m = 0.426;
+    cfg.topo_options.support_height_m = 0.426;
     let geofence = GeofenceStore::new(None);
     let mut pts = Vec::new();
     for ix in -10..=44 {
@@ -1948,7 +1948,7 @@ fn moving_miss_never_latches_dead_end() {
     cfg.collision_cylinder_offset_m = 0.17;
     cfg.collision_clearance_below_m = 0.05;
     cfg.collision_clearance_above_m = 0.35;
-    cfg.octo_options.support_height_m = 0.426;
+    cfg.topo_options.support_height_m = 0.426;
     let geofence = GeofenceStore::new(None);
     let mut pts = Vec::new();
     for ix in -10..=44 {
@@ -2006,7 +2006,7 @@ fn wide_stair_center_box_emits_flanking_stair_detour() {
     cfg.collision_cylinder_offset_m = 0.17;
     cfg.collision_clearance_below_m = 0.05;
     cfg.collision_clearance_above_m = 0.35;
-    cfg.octo_options.support_height_m = 0.426;
+    cfg.topo_options.support_height_m = 0.426;
     let geofence = GeofenceStore::new(None);
     let mut pts = Vec::new();
     for ix in -16..=68 {
@@ -2180,7 +2180,7 @@ fn wide_stair_realigns_after_detour() {
     cfg.collision_cylinder_offset_m = 0.17;
     cfg.collision_clearance_below_m = 0.05;
     cfg.collision_clearance_above_m = 0.35;
-    cfg.octo_options.support_height_m = 0.43;
+    cfg.topo_options.support_height_m = 0.43;
     cfg.lower_body_half_length_m = 0.52;
     cfg.lower_body_half_width_m = 0.30;
     cfg.wheelbase_half_length_m = 0.40;
@@ -2265,7 +2265,7 @@ fn stair_crest_preview_levels_on_unobserved_landing() {
     cfg.collision_cylinder_offset_m = 0.17;
     cfg.collision_clearance_below_m = 0.05;
     cfg.collision_clearance_above_m = 0.35;
-    cfg.octo_options.support_height_m = 0.437;
+    cfg.topo_options.support_height_m = 0.437;
     cfg.lower_body_half_length_m = 0.52;
     cfg.lower_body_half_width_m = 0.30;
     cfg.wheelbase_half_length_m = 0.40;
@@ -2330,7 +2330,7 @@ fn go2_stair_cfg() -> NavdConfig {
     cfg.collision_cylinder_offset_m = 0.19;
     cfg.collision_clearance_below_m = 0.10;
     cfg.collision_clearance_above_m = 0.24;
-    cfg.octo_options.support_height_m = 0.35;
+    cfg.topo_options.support_height_m = 0.35;
     cfg
 }
 
@@ -2375,14 +2375,14 @@ fn gate_stair_cmd(
 #[test]
 fn teleop_reverse_anchor_and_gentle() {
     let mut cfg = NavdConfig::default();
-    cfg.octo_options.support_height_m = 0.178;
+    cfg.topo_options.support_height_m = 0.178;
     cfg.collision_clearance_below_m = 0.14;
     assert!((cfg.effective_support_height_m() - 0.178).abs() < 1e-9);
-    cfg.octo_options.support_height_m = 0.0;
+    cfg.topo_options.support_height_m = 0.0;
     assert!((cfg.effective_support_height_m() - 0.32).abs() < 1e-9);
 
     let mut cfg_go2 = go2_stair_cfg();
-    cfg_go2.octo_options.support_height_m = 0.35;
+    cfg_go2.topo_options.support_height_m = 0.35;
     let support_h = cfg_go2.effective_support_height_m();
     let mut scene = ObstacleScene3D::new(&cfg_go2);
     let geofence = GeofenceStore::new(None);
@@ -2450,7 +2450,7 @@ fn corridor_detour_box_surface_layers() {
     cfg.collision_cylinder_offset_m = 0.17;
     cfg.collision_clearance_below_m = 0.05;
     cfg.collision_clearance_above_m = 0.35;
-    cfg.octo_options.support_height_m = 0.39;
+    cfg.topo_options.support_height_m = 0.39;
     cfg.teleop_max_speed_mps = 1.0;
     cfg.teleop_max_yaw_rate = 1.0;
 
@@ -2515,7 +2515,7 @@ fn dead_end_latch_holds_when_angled_at_blocked_corridor() {
     let mut cfg = NavdConfig::default();
     cfg.collision_cylinder_radius_m = 0.31;
     cfg.collision_cylinder_offset_m = 0.17;
-    cfg.octo_options.support_height_m = 0.39;
+    cfg.topo_options.support_height_m = 0.39;
     let geofence = GeofenceStore::new(None);
     let mut scene = ObstacleScene3D::new(&cfg);
     let mut planner = TestTeleopPlanner::default();
@@ -2563,7 +2563,7 @@ fn dead_end_latch_releases_when_flank_opens() {
     let mut cfg = NavdConfig::default();
     cfg.collision_cylinder_radius_m = 0.31;
     cfg.collision_cylinder_offset_m = 0.17;
-    cfg.octo_options.support_height_m = 0.39;
+    cfg.topo_options.support_height_m = 0.39;
     let geofence = GeofenceStore::new(None);
     let mut scene = ObstacleScene3D::new(&cfg);
     let mut planner = TestTeleopPlanner::default();
@@ -2805,7 +2805,7 @@ fn wide_desk_passable_surface_layers() {
     cfg.collision_cylinder_offset_m = 0.17;
     cfg.collision_clearance_below_m = 0.05;
     cfg.collision_clearance_above_m = 0.35;
-    cfg.octo_options.support_height_m = 0.39;
+    cfg.topo_options.support_height_m = 0.39;
     cfg.teleop_max_speed_mps = 1.0;
     cfg.teleop_max_yaw_rate = 1.0;
 
@@ -2877,7 +2877,7 @@ fn wide_desk_occluded_surface_layers() {
     cfg.collision_cylinder_offset_m = 0.17;
     cfg.collision_clearance_below_m = 0.05;
     cfg.collision_clearance_above_m = 0.35;
-    cfg.octo_options.support_height_m = 0.39;
+    cfg.topo_options.support_height_m = 0.39;
     cfg.teleop_max_speed_mps = 1.0;
     cfg.teleop_max_yaw_rate = 1.0;
     cfg.tick_hz = 100.0;
@@ -2995,7 +2995,7 @@ fn descending_stair_teleop_no_detour_or_lock() {
     cfg.collision_cylinder_offset_m = 0.19;
     cfg.collision_clearance_below_m = 0.10;
     cfg.collision_clearance_above_m = 0.24;
-    cfg.octo_options.support_height_m = 0.35;
+    cfg.topo_options.support_height_m = 0.35;
     cfg.teleop_max_speed_mps = 0.8;
     let geofence = GeofenceStore::new(None);
 
@@ -3089,7 +3089,7 @@ fn sticky_latch_fast_release() {
     let mut cfg = NavdConfig::default();
     cfg.collision_cylinder_radius_m = 0.31;
     cfg.collision_cylinder_offset_m = 0.17;
-    cfg.octo_options.support_height_m = 0.39;
+    cfg.topo_options.support_height_m = 0.39;
     let geofence = GeofenceStore::new(None);
     let pos = [0.0, 0.0, 0.437];
     let op = LtNavTwist { vx: 0.50, vy: 0.0, wz: 0.0 };

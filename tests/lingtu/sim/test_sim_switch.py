@@ -56,7 +56,7 @@ def _sim_plan(product: str = "teleop_avoid") -> RunPlan:
         native_nav={
             "control_mode": "teleop_avoid",
             "local_planner": "scan",
-            "global_planner": "octoplanner3d",
+            "global_planner": "toponav3d",
             "publish_cmd_vel": True,
             "check_obstacle": True,
             "allow_teleop_takeover": True,
@@ -181,7 +181,7 @@ def test_execute_locked_switch_injects_saved_map_env(tmp_path: Path) -> None:
     committed = _load_committed_plan(tmp_path.resolve(), {})
     assert committed is not None
     assert committed.plan.process_environment["LINGTU_SLAM_MAP"] == "/maps/factory/map.pcd"
-    assert committed.plan.process_environment["OCTOPLANNER_MAP_PATH"] == "/maps/factory/map.pcd"
+    assert committed.plan.process_environment["TOPONAV_MAP_PATH"] == "/maps/factory/map.pcd"
     assert committed.plan.process_environment["LINGTU_SLAM_TRACK_INITIAL_X"] == "1"
     current = json.loads((tmp_path / "current.json").read_text(encoding="utf-8"))
     assert current["map_name"] == "factory"

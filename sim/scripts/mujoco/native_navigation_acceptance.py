@@ -2400,33 +2400,33 @@ def _planner_constraint_args(manifest: dict[str, Any]) -> list[str]:
         "collision_cylinder_offset_m": ("--collision-cylinder-offset-m", float),
         "collision_clearance_below_m": ("--collision-clearance-below-m", float),
         "collision_clearance_above_m": ("--collision-clearance-above-m", float),
-        "max_iterations": ("--octo-max-iterations", int),
-        "snap_radius_cells": ("--octo-snap-radius-cells", int),
-        "ground_support": ("--octo-ground-support", bool),
-        "direct_support_only": ("--octo-direct-support-only", bool),
-        "support_depth_cells": ("--octo-support-depth-cells", int),
-        "support_height_m": ("--octo-support-height-m", float),
-        "support_height_tolerance_m": ("--octo-support-height-tolerance-m", float),
-        "support_patch_radius_cells": ("--octo-support-patch-radius-cells", int),
-        "support_patch_min_samples": ("--octo-support-patch-min-samples", int),
-        "enable_preblocked_costmap": ("--octo-enable-preblocked-costmap", bool),
-        "preblocked_radius_cells": ("--octo-preblocked-radius-cells", int),
-        "preblocked_weight": ("--octo-preblocked-weight", float),
-        "lowest_traversable_only": ("--octo-lowest-traversable-only", bool),
-        "floor_change_penalty": ("--octo-floor-change-penalty", float),
-        "max_step_height_m": ("--octo-max-step-height-m", float),
-        "max_slope": ("--octo-max-slope", float),
-        "same_floor_preference": ("--octo-same-floor-preference", bool),
-        "same_floor_z_tolerance_m": ("--octo-same-floor-z-tolerance-m", float),
-        "obstacle_clearance_radius_cells": ("--octo-obstacle-clearance-radius-cells", int),
-        "obstacle_clearance_weight": ("--octo-obstacle-clearance-weight", float),
-        "terminal_goal_tolerance_m": ("--octo-terminal-goal-tolerance-m", float),
-        "terminal_goal_xy_tolerance_m": ("--octo-terminal-goal-xy-tolerance-m", float),
-        "terminal_goal_z_tolerance_m": ("--octo-terminal-goal-z-tolerance-m", float),
+        "max_iterations": ("--topo-max-iterations", int),
+        "snap_radius_cells": ("--topo-snap-radius-cells", int),
+        "ground_support": ("--topo-ground-support", bool),
+        "direct_support_only": ("--topo-direct-support-only", bool),
+        "support_depth_cells": ("--topo-support-depth-cells", int),
+        "support_height_m": ("--topo-support-height-m", float),
+        "support_height_tolerance_m": ("--topo-support-height-tolerance-m", float),
+        "support_patch_radius_cells": ("--topo-support-patch-radius-cells", int),
+        "support_patch_min_samples": ("--topo-support-patch-min-samples", int),
+        "enable_preblocked_costmap": ("--topo-enable-preblocked-costmap", bool),
+        "preblocked_radius_cells": ("--topo-preblocked-radius-cells", int),
+        "preblocked_weight": ("--topo-preblocked-weight", float),
+        "lowest_traversable_only": ("--topo-lowest-traversable-only", bool),
+        "floor_change_penalty": ("--topo-floor-change-penalty", float),
+        "max_step_height_m": ("--topo-max-step-height-m", float),
+        "max_slope": ("--topo-max-slope", float),
+        "same_floor_preference": ("--topo-same-floor-preference", bool),
+        "same_floor_z_tolerance_m": ("--topo-same-floor-z-tolerance-m", float),
+        "obstacle_clearance_radius_cells": ("--topo-obstacle-clearance-radius-cells", int),
+        "obstacle_clearance_weight": ("--topo-obstacle-clearance-weight", float),
+        "terminal_goal_tolerance_m": ("--topo-terminal-goal-tolerance-m", float),
+        "terminal_goal_xy_tolerance_m": ("--topo-terminal-goal-xy-tolerance-m", float),
+        "terminal_goal_z_tolerance_m": ("--topo-terminal-goal-z-tolerance-m", float),
     }
     unknown = sorted(set(config) - set(options))
     if unknown:
-        raise ValueError(f"unknown OctoPlanner3D constraints: {', '.join(unknown)}")
+        raise ValueError(f"unknown TopoNav3D constraints: {', '.join(unknown)}")
     arguments: list[str] = []
     for key, (option, value_type) in options.items():
         if key not in config:
@@ -2794,7 +2794,7 @@ def _evaluate_phase(
         if evidence.max_traversability_published <= 0:
             blockers.append("traversability_not_published")
     if not evidence.plan_accepted:
-        blockers.append("octoplanner3d_plan_not_accepted")
+        blockers.append("toponav3d_plan_not_accepted")
     if evidence.max_global_path_points < int(thresholds.get("min_global_path_points") or 2):
         blockers.append("global_path_too_short")
     if not evidence.local_path_found:
@@ -4645,7 +4645,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "chain": [
             "existing saved map",
             "navd",
-            "OctoPlanner3D -> LocalPlanner -> embedded PathFollower",
+            "TopoNav3D -> LocalPlanner -> embedded PathFollower",
             "native command limits + input freshness",
             "rt/nav/cmd_vel",
             "C++ typed-DDS physical driver bridge",

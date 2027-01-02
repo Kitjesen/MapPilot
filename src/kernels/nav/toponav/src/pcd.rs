@@ -13,7 +13,7 @@ use lingtu_map_io::pcd::load_pcd_file;
 use crate::fast_grid::{
     fast_map_with_capacity, fast_set_with_capacity, ColumnGrid, FastHashMap, FastHashSet,
 };
-use crate::{LtMlsPoint, SurfaceCell};
+use crate::{LtTopoPoint, SurfaceCell};
 
 const MAX_COORD_ABS: f64 = 100_000.0;
 const PACK_BIAS: i64 = 1 << 20;
@@ -34,12 +34,12 @@ fn metric_bounds(point_count: usize, min: [f64; 3], max: [f64; 3]) -> MetricBoun
         MetricBounds::default()
     } else {
         MetricBounds {
-            min: LtMlsPoint {
+            min: LtTopoPoint {
                 x: min[0],
                 y: min[1],
                 z: min[2],
             },
-            max: LtMlsPoint {
+            max: LtTopoPoint {
                 x: max[0],
                 y: max[1],
                 z: max[2],
@@ -63,8 +63,8 @@ impl std::error::Error for PcdError {}
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct MetricBounds {
-    pub min: LtMlsPoint,
-    pub max: LtMlsPoint,
+    pub min: LtTopoPoint,
+    pub max: LtTopoPoint,
 }
 
 /// Voxelized point cloud and metric bounds produced directly from a PCD file.
@@ -903,9 +903,9 @@ pub(crate) fn voxelize_loaded_points(
     Ok(map)
 }
 
-/// Explicit voxel resolution override from `LINGTU_MLS_VOXEL_RESOLUTION_M` in `[0.05, 0.50]`.
+/// Explicit voxel resolution override from `LINGTU_TOPO_VOXEL_RESOLUTION_M` in `[0.05, 0.50]`.
 pub(crate) fn env_voxel_resolution_override() -> Option<f64> {
-    let raw = std::env::var("LINGTU_MLS_VOXEL_RESOLUTION_M").ok()?;
+    let raw = std::env::var("LINGTU_TOPO_VOXEL_RESOLUTION_M").ok()?;
     let v = raw.trim().parse::<f64>().ok()?;
     (v.is_finite() && (0.05..=0.50).contains(&v)).then_some(v)
 }
@@ -914,7 +914,7 @@ pub(crate) fn env_voxel_resolution_override() -> Option<f64> {
 /// - `0.10 m` for dense buildings/stairs/courtyards (`occupied_m2 <= 3500`, `>= 50k` pts)
 /// - `0.15 m` for medium urban blocks (`occupied_m2 <= 14000`, `>= 50k` pts)
 /// - `0.20 m` for huge campuses or sparse/synthetic maps (`< 50k` pts)
-/// Honors `LINGTU_MLS_VOXEL_RESOLUTION_M` when explicitly set in `[0.05, 0.50]`.
+/// Honors `LINGTU_TOPO_VOXEL_RESOLUTION_M` when explicitly set in `[0.05, 0.50]`.
 pub(crate) fn select_adaptive_voxel_resolution(points: &[LtMapPointXyz]) -> f64 {
     if let Some(v) = env_voxel_resolution_override() {
         return v;
@@ -951,9 +951,9 @@ pub(crate) fn select_adaptive_voxel_resolution(points: &[LtMapPointXyz]) -> f64 
     }
 }
 
-/// True unless `LINGTU_MLS_DISABLE_TRAJ_PRIOR` explicitly disables trajectory priors.
+/// True unless `LINGTU_TOPO_DISABLE_TRAJ_PRIOR` explicitly disables trajectory priors.
 pub(crate) fn traj_prior_enabled() -> bool {
-    !std::env::var("LINGTU_MLS_DISABLE_TRAJ_PRIOR")
+    !std::env::var("LINGTU_TOPO_DISABLE_TRAJ_PRIOR")
         .ok()
         .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
 }
@@ -1573,7 +1573,7 @@ DATA binary_compressed\n"
     #[test]
     fn sibling_traj_falls_through_empty_poses() {
         let dir = std::env::temp_dir().join(format!(
-            "lingtu_mls_traj_fallback_{}",
+            "lingtu_toponav_traj_fallback_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);

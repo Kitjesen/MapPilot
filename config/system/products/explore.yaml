@@ -53,7 +53,7 @@ variants:
     capabilities:
       - saved_map_relocalization
       - tare_frontier_or_viewpoint_goal_source
-      - octoplanner3d_global_planning
+      - toponav3d_global_planning
       - rolling_map_segment_execution
       - local_planner_collision_scoring
       - final_cmd_vel_single_writer

@@ -53,7 +53,7 @@
 
 ### 楼梯坡道的地表图对高度取整敏感
 
-当前 [MLS 体素化](../../src/kernels/nav/mls_core/src/session.rs#L335) 固定为 20 cm。[建图参数](../../src/kernels/nav/mls_core/src/planner.rs#L260)把站立高度和上净空转成整数格。Go2 的 0.35 + 0.24 m 取 3 格，V4 的 0.39 + 0.35 m 取 4 格。原始点、遮挡、立面和补面落在哪一格，会改变哪些地面能相连。两台的物理外形不宜互换。
+当前 [MLS 体素化](../../src/kernels/nav/toponav/src/session.rs#L335) 固定为 20 cm。[建图参数](../../src/kernels/nav/toponav/src/planner.rs#L260)把站立高度和上净空转成整数格。Go2 的 0.35 + 0.24 m 取 3 格，V4 的 0.39 + 0.35 m 取 4 格。原始点、遮挡、立面和补面落在哪一格，会改变哪些地面能相连。两台的物理外形不宜互换。
 
 | 保持场景不变的试验 | Go2 室外 | V4 室外 | 能说明什么 |
 |---|---:|---:|---|
@@ -71,7 +71,7 @@
 
 强制在**同一份准备好的地表**上绕过稀疏图的提前结束，保留原端点候选，重跑两张 Go2 地图的全部 34 条 empty_path，完整地表搜索恢复 **0/34**。[探针日志](../../build/outdoor-audit/snapshot-1610/search/probe.log)排除了这批查询中「提前剪枝漏掉现有地表路径」的解释。仍需区分原图缺证据、支撑提取错误和合法的净空限制，不能保证每条都该通。
 
-另有明确的诊断错误。室内两机型各 10 条 empty_path 已经接上两端并执行过搜索，第二轮没有新增候选时 [query.rs](../../src/kernels/nav/mls_core/src/query.rs#L3101) 重新写成 endpoint_attach。应保留已进入搜索的阶段，真正的 start_attach 和 goal_attach 可以继续区分。这个修正只改善诊断。
+另有明确的诊断错误。室内两机型各 10 条 empty_path 已经接上两端并执行过搜索，第二轮没有新增候选时 [query.rs](../../src/kernels/nav/toponav/src/query.rs#L3101) 重新写成 endpoint_attach。应保留已进入搜索的阶段，真正的 start_attach 和 goal_attach 可以继续区分。这个修正只改善诊断。
 
 ### 失败阶段在交互查看器中分开显示
 

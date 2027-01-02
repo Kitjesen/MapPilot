@@ -128,7 +128,7 @@ impl NavdRuntime {
             "teleop_local_planner": self.cfg.teleop_local_planner,
             "check_obstacle": self.cfg.check_obstacle,
             "use_traversability_cost": false,
-            "global_planner": "octoplanner3d",
+            "global_planner": "toponav3d",
             "planner_map": self.map_path,
             "local_planner": "scan",
             "local_controller": "mppi_3d",

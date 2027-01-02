@@ -1,5 +1,5 @@
 [package]
-name = "lingtu_mls_core"
+name = "lingtu_toponav"
 version.workspace = true
 edition.workspace = true
 description = "LingTu multi-level surface and sparse graph core"
@@ -10,7 +10,7 @@ autobins = false
 crate-type = ["rlib"]
 
 [[bin]]
-name = "octoplanner3d_headless"
+name = "toponav3d_headless"
 path = "src/bin/headless.rs"
 
 [dependencies]

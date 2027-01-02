@@ -356,7 +356,7 @@ def _run_plan(
             initial_keyframe=initial_keyframe,
         ),
         native_nav={
-            "global_planner": "octoplanner3d",
+            "global_planner": "toponav3d",
             "control_mode": "test",
             "publish_cmd_vel": False,
             "check_obstacle": False,

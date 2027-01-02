@@ -2,8 +2,7 @@
 
 //! Pure-Rust 3D surface index and bounded-hole support completion kernel.
 //!
-//! Adapted from LingTu's C++ `SurfaceIndex` (see `src/maps/SURFACE_NOTICE`):
-//! ingests 3D point clouds or multi-resolution voxel spans into compressed
+//! Ingests 3D point clouds or multi-resolution voxel spans into compressed
 //! per-column sorted height levels and 8x8 XY bitmask acceleration blocks,
 //! extracts headroom-cleared surfaces, fills bounded planar holes with exact
 //! 2D squared Euclidean distance checks, and supports deterministic binary

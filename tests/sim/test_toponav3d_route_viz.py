@@ -5,7 +5,7 @@ import struct
 from pathlib import Path
 
 import pytest
-from sim.tools.planning import octoplanner3d_route_viz as viz
+from sim.tools.planning import toponav3d_route_viz as viz
 
 
 def _write_binary_pcd(path: Path) -> None:
@@ -34,11 +34,11 @@ def _write_binary_pcd(path: Path) -> None:
     path.write_bytes(header + payload)
 
 
-def test_default_route_viz_uses_octoplanner3d_pcd():
+def test_default_route_viz_uses_toponav3d_pcd():
     default_pcd = viz.DEFAULT_PCD.as_posix()
 
     assert default_pcd.endswith(
-        "sim/evaluation/data/octoplanner3d/building2_9.pcd"
+        "sim/evaluation/data/toponav3d/building2_9.pcd"
     )
 def test_load_pcd_xyz_reads_binary_xyz_with_extra_fields(tmp_path: Path):
     pcd = tmp_path / "tiny.pcd"
@@ -51,7 +51,7 @@ def test_load_pcd_xyz_reads_binary_xyz_with_extra_fields(tmp_path: Path):
     assert pts[1].tolist() == pytest.approx([-1.5, 0.25, 4.5])
 
 
-def test_load_route_map_reads_octoplanner3d_route_list(tmp_path: Path):
+def test_load_route_map_reads_toponav3d_route_list(tmp_path: Path):
     route_json = tmp_path / "routes.json"
     route_json.write_text(
         json.dumps(

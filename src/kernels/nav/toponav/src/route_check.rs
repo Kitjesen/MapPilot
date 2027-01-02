@@ -5,13 +5,13 @@ use crate::PlannerState;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct LtMlsPoint {
+pub struct LtTopoPoint {
     pub x: f64,
     pub y: f64,
     pub z: f64,
 }
 
-impl LtMlsPoint {
+impl LtTopoPoint {
     pub(crate) fn finite(self) -> bool {
         self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
     }
@@ -29,12 +29,12 @@ impl LtMlsPoint {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct LtMlsMetricRegion {
-    pub min: LtMlsPoint,
-    pub max: LtMlsPoint,
+pub struct LtTopoMetricRegion {
+    pub min: LtTopoPoint,
+    pub max: LtTopoPoint,
 }
 
-impl LtMlsMetricRegion {
+impl LtTopoMetricRegion {
     #[inline]
     pub(crate) fn is_valid(self) -> bool {
         self.min.finite()
@@ -47,8 +47,8 @@ impl LtMlsMetricRegion {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct LtMlsPose {
-    pub point: LtMlsPoint,
+pub struct LtTopoPose {
+    pub point: LtTopoPoint,
     pub yaw: f64,
     pub has_yaw: u8,
 }

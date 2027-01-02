@@ -1,7 +1,7 @@
 //! 3D Full-Body / Twin-Cylinder MPPI Local Controller (`Mppi3dController`).
 //!
 //! Pure safe Rust (`#[forbid(unsafe_code)]`, `std`-only), zero heap allocations inside rollouts.
-//! Aligned with ROS2 Nav2 MPPI + DimOS 3D surface safety:
+//! Combines Nav2-style MPPI sampling with 3D multi-level surface safety:
 //! - Warm-start + uniform motion primitives + AR(1) Gaussian sampling.
 //! - Unified exact 3D collision & support evaluation across search and verification.
 //! - Fixed-temperature softmax + 5-pt Savitzky-Golay filter + clean rate-limited command shaper.
@@ -743,7 +743,7 @@ impl Mppi3dController {
         // 1. Local 3D reference polyline & slope detection.
         let (start_s, progress) = self.extract_local_reference(pos, reference_path, goal_xyz);
         let (start_sy, start_cy) = yaw.sin_cos();
-        // Use chassis-scale chord slope (~0.80 m) so isolated 1-waypoint MLS Z quantization
+        // Use chassis-scale chord slope (~0.80 m) so isolated 1-waypoint TopoNav3D Z quantization
         // bumps on flat roads never falsely trigger `on_slope` (physical 4-wheel pitch still
         // triggers independently below).
         let macro_slope_sin = if !self.ref_is_flat && self.ref_len > 0 {

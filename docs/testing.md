@@ -37,7 +37,7 @@ failed native build. Component test locations are indexed in
 [tests/README.md](../tests/README.md).
 
 The [official point-cloud regression](../tools/bench/README.md) retains pinned
-OctoPlanner3D PCD inputs, fixed routes, missing-evidence/obstacle/support
+TopoNav3D PCD inputs, fixed routes, missing-evidence/obstacle/support
 rejections, and native path verification. Run it when changing saved-point
 conversion or global planning. It is offline algorithm evidence; its inferred
 free-space fixture does not qualify field map construction or robot motion.
@@ -234,7 +234,7 @@ figure. Failure and unmeasured cells remain visible. Paper figures use Arial
 10 pt. Install Arial before generating paper exports.
 The [current comparison record](../build/algorithm-comparison-20261021/README.md)
 separates official Elevator-LIO/GenZ-LIO, LingTu revisions, historical PCT and
-OctoPlanner3D results, and the missing same-condition planning baselines.
+TopoNav3D results, and the missing same-condition planning baselines.
 
 ## Current claim boundary
 

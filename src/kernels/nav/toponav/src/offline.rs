@@ -1,11 +1,11 @@
-//! Offline 3D MLS map compiler: `.pcd` (+ optional sibling `poses.txt` /
+//! Offline TopoNav3D map compiler: `.pcd` (+ optional sibling `poses.txt` /
 //! `trajectory.txt`) -> prepared multi-level surface graph & `.nav/` cache file.
 
 use std::path::{Path, PathBuf};
 use std::time::{Instant, UNIX_EPOCH};
 
 use crate::cache::{self, CacheMeta};
-use crate::planner::{self, LtMlsPlannerConfig};
+use crate::planner::{self, LtTopoPlannerConfig};
 use crate::session::{
     preparation_profile, require_pcd_map_path, sanitize_planner_config, MapIdentity, SessionError,
     PREPARATION_PROFILE_LEN,
@@ -158,7 +158,7 @@ impl CacheSlot {
 /// into an in-memory [`PlannerState`] and selected voxel resolution.
 pub fn build_state_from_pcd(
     map_path: &Path,
-    sanitized_cfg: &LtMlsPlannerConfig,
+    sanitized_cfg: &LtTopoPlannerConfig,
 ) -> Result<(PlannerState, f64), SessionError> {
     let points =
         crate::pcd::load_pcd_points_from_path(map_path).map_err(|e| SessionError(e.0))?;
@@ -173,7 +173,7 @@ pub fn build_state_from_pcd(
     .map_err(|e| SessionError(e.0))?;
     let (sc, gc, step_limit_m, clearance_m, wall_clearance_cells) =
         planner::derive_pcd_surface_and_graph_config(sanitized_cfg, resolution)
-            .map_err(|code| SessionError(format!("invalid MLS surface/graph config: {code}")))?;
+            .map_err(|code| SessionError(format!("invalid TopoNav3D surface/graph config: {code}")))?;
     let state = PlannerState::from_voxel_map_with_metric_and_traj(
         voxel_map,
         resolution,
@@ -194,7 +194,7 @@ pub fn build_state_from_pcd(
 pub fn compile_map_to_cache(
     map_path: impl AsRef<Path>,
     identity: &MapIdentity,
-    options: &LtMlsPlannerConfig,
+    options: &LtTopoPlannerConfig,
     cache_dir: Option<&Path>,
     force_rebuild: bool,
 ) -> Result<OfflineBuildReport, SessionError> {
@@ -227,7 +227,7 @@ pub fn compile_map_to_cache(
 
     let (state, resolution_m) = build_state_from_pcd(map_path, &sanitized)?;
     slot.save(&state, 1, identity)
-        .map_err(|e| SessionError(format!("failed to write MLS cache: {e:?}")))?;
+        .map_err(|e| SessionError(format!("failed to write TopoNav3D cache: {e:?}")))?;
     Ok(OfflineBuildReport::from_state(
         map_path, slot.path, &state, resolution_m, false, started,
     ))

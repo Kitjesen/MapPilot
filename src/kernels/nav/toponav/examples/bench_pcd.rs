@@ -1,19 +1,19 @@
 use std::path::Path;
 use std::time::Instant;
 
-use lingtu_mls_core::offline::build_state_from_pcd;
-use lingtu_mls_core::session::{default_planner_config, sanitize_planner_config};
-use lingtu_mls_core::{LtMlsGroundConfig, LtMlsMetricRegion, LtMlsPoint, LtMlsPose};
+use lingtu_toponav::offline::build_state_from_pcd;
+use lingtu_toponav::session::{default_planner_config, sanitize_planner_config};
+use lingtu_toponav::{LtTopoGroundConfig, LtTopoMetricRegion, LtTopoPoint, LtTopoPose};
 
-fn pose(x: f64, y: f64, z: f64) -> LtMlsPose {
-    LtMlsPose {
-        point: LtMlsPoint { x, y, z },
+fn pose(x: f64, y: f64, z: f64) -> LtTopoPose {
+    LtTopoPose {
+        point: LtTopoPoint { x, y, z },
         yaw: 0.0,
         has_yaw: 0,
     }
 }
 
-fn path_length(route: &[LtMlsPose]) -> f64 {
+fn path_length(route: &[LtTopoPose]) -> f64 {
     route
         .windows(2)
         .map(|w| {
@@ -28,7 +28,7 @@ fn run_map(
     label: &str,
     pcd_path: &Path,
     queries: &[(&str, [f64; 3], [f64; 3])],
-    test_dynamic_block: Option<([f64; 3], [f64; 3], LtMlsMetricRegion)>,
+    test_dynamic_block: Option<([f64; 3], [f64; 3], LtTopoMetricRegion)>,
 ) -> Vec<String> {
     if !pcd_path.exists() {
         eprintln!("[skip] {label}: {} not found", pcd_path.display());
@@ -63,7 +63,7 @@ fn run_map(
         bounds.max.x, bounds.max.y, bounds.max.z,
     );
 
-    let gcfg = LtMlsGroundConfig {
+    let gcfg = LtTopoGroundConfig {
         resolution: res,
         robot_radius: 0.155,
         body_height: 0.60,
@@ -154,9 +154,9 @@ fn main() {
         Some((
             [-10.0, 0.0, 0.05],
             [10.0, 0.0, 0.05],
-            LtMlsMetricRegion {
-                min: LtMlsPoint { x: -1.0, y: -3.0, z: -0.5 },
-                max: LtMlsPoint { x: 1.0, y: 0.5, z: 2.0 },
+            LtTopoMetricRegion {
+                min: LtTopoPoint { x: -1.0, y: -3.0, z: -0.5 },
+                max: LtTopoPoint { x: 1.0, y: 0.5, z: 2.0 },
             },
         )),
     ));

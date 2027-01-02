@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plot OctoPlanner3D route JSON over the real building2_9 PCD cloud."""
+"""Plot TopoNav3D route JSON over the real building2_9 PCD cloud."""
 
 from __future__ import annotations
 
@@ -17,11 +17,11 @@ import numpy as np
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_PCD = (
     REPO_ROOT
-    / "sim/evaluation/data/octoplanner3d/building2_9.pcd"
+    / "sim/evaluation/data/toponav3d/building2_9.pcd"
 )
-DEFAULT_ROUTES_JSON = REPO_ROOT / "artifacts/octoplanner3d_building2_route_tests.json"
+DEFAULT_ROUTES_JSON = REPO_ROOT / "artifacts/toponav3d_building2_route_tests.json"
 DEFAULT_OUTPUT = (
-    REPO_ROOT / "artifacts/generated_route_cloud/building2_9_pcd_octoplanner3d_routes.png"
+    REPO_ROOT / "artifacts/generated_route_cloud/building2_9_pcd_toponav3d_routes.png"
 )
 DEFAULT_ROUTE_NAMES = ("cross_floor_up", "mid_to_top")
 
@@ -172,7 +172,7 @@ def plot_routes(
         raise ValueError(f"Missing route(s) {missing}; available={sorted(routes)}")
 
     fig = plt.figure(figsize=(17, 8.5), dpi=180)
-    fig.suptitle("building2_9 PCD + OctoPlanner3D planned paths", fontsize=20, weight="bold")
+    fig.suptitle("building2_9 PCD + TopoNav3D planned paths", fontsize=20, weight="bold")
     cmap = plt.get_cmap("RdYlGn_r")
     z = points[:, 2]
     scatter_handle = None
@@ -229,7 +229,7 @@ def plot_routes(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Plot OctoPlanner3D routes over the real building2_9 PCD cloud."
+        description="Plot TopoNav3D routes over the real building2_9 PCD cloud."
     )
     parser.add_argument("--pcd", type=Path, default=DEFAULT_PCD)
     parser.add_argument("--routes-json", type=Path, default=DEFAULT_ROUTES_JSON)

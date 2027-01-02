@@ -731,7 +731,7 @@ fn base_cfg() -> NavdConfig {
     cfg.sensor_offset_x_m = SENSOR_X;
     cfg.sensor_offset_y_m = 0.0;
     cfg.sensor_offset_z_m = SENSOR_Z;
-    cfg.octo_options.support_height_m = SENSOR_Z;
+    cfg.topo_options.support_height_m = SENSOR_Z;
     cfg.goal_reached_m = 0.30;
     cfg.goal_height_tolerance_m = 0.75;
     cfg.depth_supplement.enabled = true;

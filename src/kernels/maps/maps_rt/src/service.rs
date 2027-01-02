@@ -633,7 +633,7 @@ impl MapsService {
         let artifacts = json!({
             "map_pcd": {"filename":"map.pcd","map_class":"saved_point_cloud","role":"saved_map_source","type":"POINTCLOUD","capability":"source_pointcloud"},
             "occupancy_grid": {"filename":"occupancy.npz","map_class":"static_2d_occupancy","role":"static_grid_helper","type":"OCCUPANCY_2D","capability":"path_planning_2d"},
-            "octomap": {"filename":"octomap.ot","map_class":"global_3d_occupancy","role":"octoplanner3d_global_planning","type":"OCTOMAP_3D","capability":"navigation_safety_3d"},
+            "octomap": {"filename":"octomap.ot","map_class":"global_3d_occupancy","role":"toponav3d_global_planning","type":"OCTOMAP_3D","capability":"navigation_safety_3d"},
             "metadata": {"filename":"metadata.json","map_class":"map_metadata","role":"artifact_provenance","type":"MAP_METADATA","capability":"artifact_provenance"},
             "esdf": {"filename":"esdf.npz","map_class":"esdf","role":"future_local_planner_constraint","type":"ESDF","capability":"trajectory_optimization"},
             "traversability": {"filename":"traversability.npz","map_class":"traversability","role":"navigation_cost_layer","type":"TRAVERSABILITY","capability":"traversability"},
@@ -1740,7 +1740,7 @@ impl MapsService {
                 }
             }
             // Source edits preserve the source map frame; copy non-empty trajectory files
-            // so edited maps retain the walked ground prior for downstream 3D MLS planning.
+            // so edited maps retain the walked ground prior for downstream TopoNav3D planning.
             for traj_name in ["poses.txt", "trajectory.txt"] {
                 let src_traj = dir.join(traj_name);
                 if fs::metadata(&src_traj).is_ok_and(|m| m.is_file() && m.len() > 0) {
@@ -4376,7 +4376,7 @@ mod tests {
     }
 
     // Verifies save_edited_source copies non-empty poses.txt / trajectory.txt alongside no_go.json
-    // and skips empty 0-byte trajectory files so mls_core fallback lookup is never shadowed.
+    // and skips empty 0-byte trajectory files so toponav fallback lookup is never shadowed.
     #[test]
     fn edited_map_preserves_trajectory() {
         let tmp = temp_dir("edit_preserve_traj");

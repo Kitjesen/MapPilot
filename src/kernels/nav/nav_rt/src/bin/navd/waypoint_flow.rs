@@ -392,7 +392,7 @@ impl NavdRuntime {
         (!remaining.is_empty()).then_some((remaining, failure_policy))
     }
 
-    /// Dispatch the current continuous through-waypoint chunk (static 3D MLS or mapless 3D detour).
+    /// Dispatch the current continuous through-waypoint chunk (static TopoNav3D or mapless 3D detour).
     pub(super) fn dispatch_waypoint_chunk(
         &mut self,
         continue_motion: bool,
@@ -510,7 +510,7 @@ impl NavdRuntime {
         let publish_err = |frame: &str, request_id: String, reason: &str, start_valid: bool, start: [f64; 3]| {
             let _ = pubs.multi_plan_res.publish(&msg::MultiPlanResult {
                 header: now_header(frame), request_id, start_valid, reason: reason.to_owned(),
-                planner: "octoplanner3d_rs".to_owned(), start: msg_point(start), ..Default::default()
+                planner: "toponav3d_rs".to_owned(), start: msg_point(start), ..Default::default()
             });
         };
         let Some((start_pos, start_yaw)) = begin_plan_query(

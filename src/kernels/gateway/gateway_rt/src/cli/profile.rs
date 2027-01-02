@@ -29,23 +29,23 @@ const NAV_TUNING_FIELDS: &[(&str, &str)] = &[
 ];
 
 const OCTO_FIELDS: &[(&str, &str)] = &[
-    ("max_iterations", "LINGTU_NAV_OCTO_MAX_ITERATIONS"),
-    ("snap_search_radius_cells", "LINGTU_NAV_OCTO_SNAP_RADIUS_CELLS"),
-    ("body_collision", "LINGTU_NAV_OCTO_BODY_COLLISION"),
-    ("ground_support", "LINGTU_NAV_OCTO_GROUND_SUPPORT"),
-    ("direct_support_only", "LINGTU_NAV_OCTO_DIRECT_SUPPORT_ONLY"),
-    ("search_resolution_m", "LINGTU_NAV_OCTO_SEARCH_RESOLUTION_M"),
-    ("surface_closing_radius_m", "LINGTU_NAV_OCTO_SURFACE_CLOSING_RADIUS_M"),
-    ("support_height_m", "LINGTU_NAV_OCTO_SUPPORT_HEIGHT_M"),
-    ("support_height_tolerance_m", "LINGTU_NAV_OCTO_SUPPORT_HEIGHT_TOLERANCE_M"),
-    ("floor_change_penalty", "LINGTU_NAV_OCTO_FLOOR_CHANGE_PENALTY"),
-    ("max_step_height_m", "LINGTU_NAV_OCTO_MAX_STEP_HEIGHT_M"),
-    ("max_slope", "LINGTU_NAV_OCTO_MAX_SLOPE"),
-    ("obstacle_clearance_radius_cells", "LINGTU_NAV_OCTO_OBSTACLE_CLEARANCE_RADIUS_CELLS"),
-    ("obstacle_clearance_weight", "LINGTU_NAV_OCTO_OBSTACLE_CLEARANCE_WEIGHT"),
-    ("terminal_tolerance_m", "LINGTU_NAV_OCTO_TERMINAL_GOAL_TOLERANCE_M"),
-    ("terminal_xy_tolerance_m", "LINGTU_NAV_OCTO_TERMINAL_GOAL_XY_TOLERANCE_M"),
-    ("terminal_z_tolerance_m", "LINGTU_NAV_OCTO_TERMINAL_GOAL_Z_TOLERANCE_M"),
+    ("max_iterations", "LINGTU_NAV_TOPO_MAX_ITERATIONS"),
+    ("snap_search_radius_cells", "LINGTU_NAV_TOPO_SNAP_RADIUS_CELLS"),
+    ("body_collision", "LINGTU_NAV_TOPO_BODY_COLLISION"),
+    ("ground_support", "LINGTU_NAV_TOPO_GROUND_SUPPORT"),
+    ("direct_support_only", "LINGTU_NAV_TOPO_DIRECT_SUPPORT_ONLY"),
+    ("search_resolution_m", "LINGTU_NAV_TOPO_SEARCH_RESOLUTION_M"),
+    ("surface_closing_radius_m", "LINGTU_NAV_TOPO_SURFACE_CLOSING_RADIUS_M"),
+    ("support_height_m", "LINGTU_NAV_TOPO_SUPPORT_HEIGHT_M"),
+    ("support_height_tolerance_m", "LINGTU_NAV_TOPO_SUPPORT_HEIGHT_TOLERANCE_M"),
+    ("floor_change_penalty", "LINGTU_NAV_TOPO_FLOOR_CHANGE_PENALTY"),
+    ("max_step_height_m", "LINGTU_NAV_TOPO_MAX_STEP_HEIGHT_M"),
+    ("max_slope", "LINGTU_NAV_TOPO_MAX_SLOPE"),
+    ("obstacle_clearance_radius_cells", "LINGTU_NAV_TOPO_OBSTACLE_CLEARANCE_RADIUS_CELLS"),
+    ("obstacle_clearance_weight", "LINGTU_NAV_TOPO_OBSTACLE_CLEARANCE_WEIGHT"),
+    ("terminal_tolerance_m", "LINGTU_NAV_TOPO_TERMINAL_GOAL_TOLERANCE_M"),
+    ("terminal_xy_tolerance_m", "LINGTU_NAV_TOPO_TERMINAL_GOAL_XY_TOLERANCE_M"),
+    ("terminal_z_tolerance_m", "LINGTU_NAV_TOPO_TERMINAL_GOAL_Z_TOLERANCE_M"),
 ];
 
 const ALL_TERRAIN_GEOM_FIELDS: &[(&str, &str)] = &[
@@ -654,7 +654,7 @@ fn add_nav_env(repo: &Path, robot_yaml: &Value, env: &mut BTreeMap<String, Strin
         "NAV_GLOBAL_PLANNER".into(),
         octo.get("planner")
             .and_then(Value::as_str)
-            .unwrap_or("octoplanner3d")
+            .unwrap_or("toponav3d")
             .into(),
     );
     env.insert("LINGTU_NAV_LOCAL_PLANNER_BACKEND".into(), "scan".into());
@@ -695,7 +695,7 @@ fn add_nav_env(repo: &Path, robot_yaml: &Value, env: &mut BTreeMap<String, Strin
             .and_then(Value::as_f64)
             .is_none_or(|n| !n.is_finite() || n <= 0.0);
         if octo_step_missing {
-            env.insert("LINGTU_NAV_OCTO_MAX_STEP_HEIGHT_M".into(), fmt_num(step));
+            env.insert("LINGTU_NAV_TOPO_MAX_STEP_HEIGHT_M".into(), fmt_num(step));
         }
     } else if let Some(v) = octo.get("max_step_height_m") {
         env.insert("LINGTU_NAV_MAX_STEP_HEIGHT_M".into(), scalar_text(v)?);
@@ -934,7 +934,7 @@ pub fn compile_profile(
         ("LINGTU_HARDWARE_CONTROL_BOUNDARY", "driver"),
         ("LINGTU_SLAM_MODE", "odometry"),
         ("LINGTU_SLAM_MAP", ""),
-        ("OCTOPLANNER_MAP_PATH", ""),
+        ("TOPONAV_MAP_PATH", ""),
         ("EXPLORE_OCCUPANCY_PATH", ""),
         ("LINGTU_WEBRTC_URL", ""),
         ("OMP_NUM_THREADS", "1"),
@@ -942,7 +942,7 @@ pub fn compile_profile(
         ("MKL_NUM_THREADS", "1"),
         ("LINGTU_SLAM_THREADS", "3"),
         ("LINGTU_NAV_THREADS", "3"),
-        ("LINGTU_MLS_THREADS", "2"),
+        ("LINGTU_TOPO_THREADS", "2"),
         ("LINGTU_MAP_THREADS", "2"),
         ("LINGTU_GATEWAY_THREADS", "1"),
         ("LINGTU_GATEWAY_WORKER_THREADS", "2"),
@@ -1083,7 +1083,7 @@ mod tests {
         assert!(out.is_file());
         let bundle: JsonValue = serde_json::from_slice(&fs::read(&out).unwrap()).unwrap();
         assert_eq!(bundle["plan"]["identity"]["robot"], "unitree/go2");
-        assert_eq!(bundle["environment"]["NAV_GLOBAL_PLANNER"], "octoplanner3d");
+        assert_eq!(bundle["environment"]["NAV_GLOBAL_PLANNER"], "toponav3d");
         fs::remove_dir_all(tmp).unwrap();
     }
 
@@ -1104,7 +1104,7 @@ mod tests {
         assert_eq!(env["LINGTU_NAV_OBSTACLE_VOXEL_SIZE_M"], "0.08");
         assert_eq!(env["LINGTU_NAV_GOAL_HEIGHT_TOLERANCE_M"], "0.75");
         assert_eq!(env["LINGTU_NAV_MAX_STEP_HEIGHT_M"], "0.23");
-        assert_eq!(env["LINGTU_NAV_OCTO_MAX_STEP_HEIGHT_M"], "0.25");
+        assert_eq!(env["LINGTU_NAV_TOPO_MAX_STEP_HEIGHT_M"], "0.25");
         assert!(
             !env.contains_key("LINGTU_EXPLORE_ROUTE"),
             "persistent boot must not lock LINGTU_EXPLORE_ROUTE"
@@ -1122,7 +1122,7 @@ mod tests {
         assert_eq!(env_g["LINGTU_NAV_MAX_CLIMB_PITCH_RAD"], "0.72");
         assert_eq!(env_g["LINGTU_NAV_MIN_TREAD_DEPTH_M"], "0.2");
         assert_eq!(env_g["LINGTU_NAV_MAX_STEP_HEIGHT_M"], "0.23");
-        assert_eq!(env_g["LINGTU_NAV_OCTO_MAX_STEP_HEIGHT_M"], "0.25");
+        assert_eq!(env_g["LINGTU_NAV_TOPO_MAX_STEP_HEIGHT_M"], "0.25");
 
         let (_, env_t) =
             compile_profile(&repo(), "doso/thunder_v4", "standard").expect("compile thunder");
@@ -1133,7 +1133,7 @@ mod tests {
         assert_eq!(env_t["LINGTU_NAV_MAX_CLIMB_PITCH_RAD"], "0.65");
         assert_eq!(env_t["LINGTU_NAV_MIN_TREAD_DEPTH_M"], "0.22");
         assert_eq!(env_t["LINGTU_NAV_MAX_STEP_HEIGHT_M"], "0.25");
-        assert_eq!(env_t["LINGTU_NAV_OCTO_MAX_STEP_HEIGHT_M"], "0.25");
+        assert_eq!(env_t["LINGTU_NAV_TOPO_MAX_STEP_HEIGHT_M"], "0.25");
 
         let minimal: Value = serde_yaml::from_str(
             "geometry:\n  vehicle_length: 0.8\n  vehicle_width: 0.4\nspeed:\n  max_linear: 1.0\n  max_angular: 1.0\n",
@@ -1145,7 +1145,7 @@ mod tests {
             assert!(!env_m.contains_key(key), "optional {key} must be omitted when unset");
         }
         assert_eq!(env_m["LINGTU_NAV_MAX_STEP_HEIGHT_M"], "0.25");
-        assert_eq!(env_m["LINGTU_NAV_OCTO_MAX_STEP_HEIGHT_M"], "0.25");
+        assert_eq!(env_m["LINGTU_NAV_TOPO_MAX_STEP_HEIGHT_M"], "0.25");
     }
 
     // Verify add_maps_env keeps mapd inflation/layers while leaving LINGTU_EXPLORE_ROUTE unset.

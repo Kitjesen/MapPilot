@@ -323,7 +323,7 @@ def _native_environment(**extra: str) -> dict[str, str]:
         "LINGTU_NAV_CHECK_OBSTACLE": "0",
         "LINGTU_NAV_ALLOW_TELEOP_TAKEOVER": "0",
         "LINGTU_TELEOP_LOCAL_PLANNER": "0",
-        "NAV_GLOBAL_PLANNER": "octoplanner3d",
+        "NAV_GLOBAL_PLANNER": "toponav3d",
         **extra,
     }
 
@@ -404,7 +404,7 @@ def _plan(
             "check_obstacle": False,
             "allow_teleop_takeover": False,
             "teleop_local_planner": False,
-            "global_planner": "octoplanner3d",
+            "global_planner": "toponav3d",
         },
     )
 

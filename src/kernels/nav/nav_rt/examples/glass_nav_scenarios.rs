@@ -2,7 +2,7 @@
 //!
 //! Covers real hardware geometry (DOSO Thunder V4 -20 deg downward pitch + floor
 //! glare), re-closed lobby doors past trail TTL, 10 m storefront glass, elevated
-//! open-doorway transoms, end-to-end global OctoPlanner3D (`mls_core`) corridor
+//! open-doorway transoms, end-to-end global TopoNav3D (`toponav`) corridor
 //! replan under solid overhead door headers, boot-default `teleop_avoid` glass
 //! braking, and foreground-occluded survival + door-open eviction.
 
@@ -14,9 +14,9 @@ use std::f64::consts::FRAC_PI_2;
 use std::path::Path;
 use std::time::Instant;
 
-use lingtu_mls_core::planner::LtMlsPlannerConfig;
-use lingtu_mls_core::session::{default_planner_config, MapIdentity, PlanRequest, PlannerSession};
-use lingtu_mls_core::{LtMlsPoint, LtMlsPose};
+use lingtu_toponav::planner::LtTopoPlannerConfig;
+use lingtu_toponav::session::{default_planner_config, MapIdentity, PlanRequest, PlannerSession};
+use lingtu_toponav::{LtTopoPoint, LtTopoPose};
 use lingtu_nav_core::control::{linear_speed, LtNavTwist};
 use lingtu_nav_core::esdf_3d::LocalEsdf3d;
 use lingtu_nav_core::mppi_3d::{Mppi3dController, Mppi3dStepOutcome};
@@ -132,7 +132,7 @@ fn make_empty_json(stamp_s: f64) -> Vec<u8> {
 
 fn make_nav_cfg(cam_pose: [f64; 6], support_h: f64) -> NavdConfig {
     let mut cfg = NavdConfig::default();
-    cfg.octo_options.support_height_m = support_h;
+    cfg.topo_options.support_height_m = support_h;
     cfg.depth_supplement.enabled = true;
     cfg.depth_supplement.camera_to_body = cam_pose;
     cfg.depth_supplement.min_range_m = 0.30;
@@ -654,15 +654,15 @@ fn write_ascii_pcd(path: &Path, points: &[[f64; 3]]) {
     std::fs::write(path, out).expect("write S24 pcd");
 }
 
-fn mls_pose(x: f64, y: f64, z: f64) -> LtMlsPose {
-    LtMlsPose {
-        point: LtMlsPoint { x, y, z },
+fn topo_pose(x: f64, y: f64, z: f64) -> LtTopoPose {
+    LtTopoPose {
+        point: LtTopoPoint { x, y, z },
         yaw: 0.0,
         has_yaw: 0,
     }
 }
 
-fn crossing_y_at_x(path: &[LtMlsPose], x_wall: f64) -> Option<f64> {
+fn crossing_y_at_x(path: &[LtTopoPose], x_wall: f64) -> Option<f64> {
     for w in path.windows(2) {
         let x0 = w[0].point.x;
         let x1 = w[1].point.x;
@@ -674,7 +674,7 @@ fn crossing_y_at_x(path: &[LtMlsPose], x_wall: f64) -> Option<f64> {
     None
 }
 
-fn s24_global_octoplanner_header_replan() -> Row {
+fn s24_global_toponav3d_header_replan() -> Row {
     let t0 = Instant::now();
     // Build a 2-corridor 3D office map (x in [0, 8], y in [-2, 4.4]):
     // Solid dividing wall at x=4.0 with TWO doorways:
@@ -707,7 +707,7 @@ fn s24_global_octoplanner_header_replan() -> Row {
 
     let session = PlannerSession::new(None);
     let id = MapIdentity::new("s24_office_glass", 1, "map");
-    let mut opts: LtMlsPlannerConfig = default_planner_config();
+    let mut opts: LtTopoPlannerConfig = default_planner_config();
     opts.robot_radius = 0.20;
     opts.body_clearance_below_m = 0.10;
     opts.body_clearance_above_m = 0.35;
@@ -723,8 +723,8 @@ fn s24_global_octoplanner_header_replan() -> Row {
 
     session.prepare(&pcd_path, &id, &opts, || false).expect("prepare S24");
     let req = PlanRequest {
-        start: mls_pose(1.0, 0.0, 0.45),
-        goal: mls_pose(7.0, 0.0, 0.45),
+        start: topo_pose(1.0, 0.0, 0.45),
+        goal: topo_pose(7.0, 0.0, 0.45),
         options: opts,
         ..PlanRequest::default()
     };
@@ -770,7 +770,7 @@ fn s24_global_octoplanner_header_replan() -> Row {
         32,
     );
 
-    // 3. Replan with fixed glass live_aabbs -> OctoPlanner3D MUST reroute via Doorway B (y > 2.0)!
+    // 3. Replan with fixed glass live_aabbs -> TopoNav3D MUST reroute via Doorway B (y > 2.0)!
     let post = session
         .run_with_live_and_cost_scale(&pcd_path, &id, &req, &[], &fixed_aabbs, None, || false)
         .expect("post plan");
@@ -786,7 +786,7 @@ fn s24_global_octoplanner_header_replan() -> Row {
         && post_y > 2.0;
     Row {
         id: "S24_octo_header",
-        layer: "GlobalMLS3D",
+        layer: "TopoNav3D",
         pass,
         reached: post.ok,
         collisions: if post_y > 2.0 { 0 } else { 1 },
@@ -1024,7 +1024,7 @@ fn main() {
         s21_reclosed_lobby_door(),
         s22_long_range_10m_storefront(),
         s23_elevated_transom_open_doorway(),
-        s24_global_octoplanner_header_replan(),
+        s24_global_toponav3d_header_replan(),
         s25_teleop_avoid_boot_mode_glass(),
         s26_occluded_then_door_opens(),
     ];

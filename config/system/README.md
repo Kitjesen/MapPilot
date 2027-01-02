@@ -153,7 +153,7 @@ remain defined once in `src/message/topics/`. Variant whole-field replacement
 still applies: a variant with its own navigation topic list replaces the base
 list; use the existing `topics_add` for an incremental variant.
 
-`global.yaml` lists all 23 platform-independent OctoPlanner algorithm settings and the
+`global.yaml` lists all 23 platform-independent TopoNav3D algorithm settings and the
 selected planner, plus `/nav/global_path` and the existing preview request/result
 topics. `nav` and both `explore` variants load it.
 The `nav` Product explicitly keeps its existing 0.15 m terminal tolerances;

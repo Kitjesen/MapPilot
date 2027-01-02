@@ -7,7 +7,7 @@
 //! walks the prepared 2D surface grid without 3D occupied-voxel torso sweeping.
 
 use crate::query::{self, Budget, QueryError, QueryStage};
-use crate::route_check::{Index, LtMlsMetricRegion, LtMlsPoint, LtMlsPose};
+use crate::route_check::{Index, LtTopoMetricRegion, LtTopoPoint, LtTopoPose};
 use crate::{PlannerState, SurfaceCell};
 
 const EPS: f64 = 1e-6;
@@ -15,7 +15,7 @@ const EPS: f64 = 1e-6;
 /// Configuration for ground-hugging (`ground_z`) global queries.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LtMlsGroundConfig {
+pub struct LtTopoGroundConfig {
     pub resolution: f64,
     pub robot_radius: f64,
     pub body_height: f64,
@@ -30,7 +30,7 @@ pub struct LtMlsGroundConfig {
     pub smooth: u8,
 }
 
-impl Default for LtMlsGroundConfig {
+impl Default for LtTopoGroundConfig {
     fn default() -> Self {
         Self {
             resolution: 0.20,
@@ -46,7 +46,7 @@ impl Default for LtMlsGroundConfig {
     }
 }
 
-impl LtMlsGroundConfig {
+impl LtTopoGroundConfig {
     #[inline]
     fn effective_z_tol(&self) -> f64 {
         if self.z_tolerance > 0.0 {
@@ -68,9 +68,9 @@ pub struct GroundQueryFailure {
 /// Unified query-time AABB filter for both `no_go` zones and temporary
 /// `NavFsm` blockage regions (handles both point `a == b` and segment `a -> b`).
 pub(crate) fn region_blocks_segment(
-    region: LtMlsMetricRegion,
-    a: LtMlsPoint,
-    b: LtMlsPoint,
+    region: LtTopoMetricRegion,
+    a: LtTopoPoint,
+    b: LtTopoPoint,
     radius: f64,
     body_height: f64,
 ) -> bool {
@@ -88,12 +88,12 @@ pub(crate) fn region_blocks_segment(
 
 #[derive(Clone, Copy)]
 struct BlockedRegions<'a> {
-    regions: &'a [LtMlsMetricRegion],
-    union: Option<LtMlsMetricRegion>,
+    regions: &'a [LtTopoMetricRegion],
+    union: Option<LtTopoMetricRegion>,
 }
 
 impl<'a> BlockedRegions<'a> {
-    fn new(regions: &'a [LtMlsMetricRegion]) -> Self {
+    fn new(regions: &'a [LtTopoMetricRegion]) -> Self {
         let union = regions.first().copied().map(|mut u| {
             for r in &regions[1..] {
                 u.min.x = u.min.x.min(r.min.x);
@@ -114,7 +114,7 @@ impl<'a> BlockedRegions<'a> {
     }
 
     #[inline]
-    fn blocks(self, a: LtMlsPoint, b: LtMlsPoint, radius: f64, body_height: f64) -> bool {
+    fn blocks(self, a: LtTopoPoint, b: LtTopoPoint, radius: f64, body_height: f64) -> bool {
         let Some(u) = self.union else {
             return false;
         };
@@ -131,8 +131,8 @@ impl<'a> BlockedRegions<'a> {
 }
 
 pub(crate) fn validate_config(
-    config: &LtMlsGroundConfig,
-    blocked_regions: &[LtMlsMetricRegion],
+    config: &LtTopoGroundConfig,
+    blocked_regions: &[LtTopoMetricRegion],
 ) -> bool {
     config.resolution.is_finite()
         && config.resolution > 0.0
@@ -145,8 +145,8 @@ pub(crate) fn validate_config(
 }
 
 #[inline]
-fn cell_surface_point(surface: &query::Surface, cell: SurfaceCell, resolution: f64) -> LtMlsPoint {
-    LtMlsPoint {
+fn cell_surface_point(surface: &query::Surface, cell: SurfaceCell, resolution: f64) -> LtTopoPoint {
+    LtTopoPoint {
         x: (cell.x as f64 + 0.5) * resolution,
         y: (cell.y as f64 + 0.5) * resolution,
         z: surface.cell_z_m_by_cell(cell, resolution),
@@ -208,7 +208,7 @@ fn column_ground_surface_at_col(
 fn column_ground_surface_indexed(
     index: &Index,
     surface: &query::Surface,
-    point: LtMlsPoint,
+    point: LtTopoPoint,
     resolution: f64,
     z_tol: f64,
 ) -> Option<(SurfaceCell, usize)> {
@@ -221,20 +221,20 @@ fn column_ground_surface_indexed(
 fn ground_point_at(
     index: &Index,
     surface: &query::Surface,
-    point: LtMlsPoint,
+    point: LtTopoPoint,
     resolution: f64,
     z_tol: f64,
-) -> (Option<SurfaceCell>, LtMlsPoint) {
+) -> (Option<SurfaceCell>, LtTopoPoint) {
     match column_ground_surface_indexed(index, surface, point, resolution, z_tol) {
         Some((c, idx)) => (
             Some(c),
-            LtMlsPoint { x: point.x, y: point.y, z: surface.cell_z_m(idx, resolution) },
+            LtTopoPoint { x: point.x, y: point.y, z: surface.cell_z_m(idx, resolution) },
         ),
         None => (None, point),
     }
 }
 
-fn step_limits_for_surface(config: &LtMlsGroundConfig, has_metric_z: bool) -> (f64, i32) {
+fn step_limits_for_surface(config: &LtTopoGroundConfig, has_metric_z: bool) -> (f64, i32) {
     let res = config.resolution;
     if config.max_step > 0.0 {
         let limit = crate::planner::metric_step_limit(config.max_step, res, has_metric_z);
@@ -246,9 +246,9 @@ fn step_limits_for_surface(config: &LtMlsGroundConfig, has_metric_z: bool) -> (f
 }
 
 fn step_and_slope_ok_limit(
-    a: LtMlsPoint,
-    b: LtMlsPoint,
-    config: &LtMlsGroundConfig,
+    a: LtTopoPoint,
+    b: LtTopoPoint,
+    config: &LtTopoGroundConfig,
     step_limit: f64,
     has_surface_z: bool,
 ) -> bool {
@@ -312,8 +312,8 @@ fn dda_axis(a: f64, b: f64, res: f64) -> (i32, i32, i32, f64, f64) {
 /// Calls `on_cell(cx, cy, t_cur, t_next, is_last)` for each cell and
 /// `on_tie(cx, cy, step_x, step_y, t_next)` on exact diagonal grid-corner crossings.
 fn walk_dda_2d(
-    a: LtMlsPoint,
-    b: LtMlsPoint,
+    a: LtTopoPoint,
+    b: LtTopoPoint,
     res: f64,
     mut on_cell: impl FnMut(i32, i32, f64, f64, bool) -> bool,
     mut on_tie: impl FnMut(i32, i32, i32, i32, f64) -> bool,
@@ -395,9 +395,9 @@ fn endpoint_surface_line_clear(
     state: &PlannerState,
     index: &Index,
     surface: &query::Surface,
-    raw_end: LtMlsPoint,
-    surface_pt: LtMlsPoint,
-    config: &LtMlsGroundConfig,
+    raw_end: LtTopoPoint,
+    surface_pt: LtTopoPoint,
+    config: &LtTopoGroundConfig,
     step_limit: f64,
     step_cells: i32,
     require_first: bool,
@@ -508,10 +508,10 @@ fn endpoint_surface_line_clear(
 fn surface_chord_cost(
     index: &Index,
     surface: &query::Surface,
-    a: LtMlsPoint,
-    b: LtMlsPoint,
+    a: LtTopoPoint,
+    b: LtTopoPoint,
     min_buf_wall: f32,
-    config: &LtMlsGroundConfig,
+    config: &LtTopoGroundConfig,
     blocked: BlockedRegions<'_>,
     cost_scale: Option<&dyn Fn([f64; 3]) -> f32>,
 ) -> Option<(f64, f64, f32)> {
@@ -687,12 +687,12 @@ fn surface_chord_cost(
 fn string_pull_surface(
     index: &Index,
     surface: &query::Surface,
-    route: &[LtMlsPose],
-    config: &LtMlsGroundConfig,
+    route: &[LtTopoPose],
+    config: &LtTopoGroundConfig,
     blocked: BlockedRegions<'_>,
     cost_scale: Option<&dyn Fn([f64; 3]) -> f32>,
     cancel: &mut impl FnMut() -> bool,
-) -> Result<Vec<LtMlsPose>, QueryError> {
+) -> Result<Vec<LtTopoPose>, QueryError> {
     if route.len() <= 2 {
         return Ok(route.to_vec());
     }
@@ -803,7 +803,7 @@ fn wall_floor_for(raw_min: f32, clearance: f32) -> f32 {
 }
 
 #[inline]
-fn xy_turn_deg(a: LtMlsPoint, b: LtMlsPoint, c: LtMlsPoint) -> f64 {
+fn xy_turn_deg(a: LtTopoPoint, b: LtTopoPoint, c: LtTopoPoint) -> f64 {
     let (u1x, u1y) = (b.x - a.x, b.y - a.y);
     let (u2x, u2y) = (c.x - b.x, c.y - b.y);
     let (l1, l2) = (u1x.hypot(u1y), u2x.hypot(u2y));
@@ -822,11 +822,11 @@ fn xy_turn_deg(a: LtMlsPoint, b: LtMlsPoint, c: LtMlsPoint) -> f64 {
 fn refine_ground_route(
     index: &Index,
     surface: &query::Surface,
-    mut pts: Vec<LtMlsPose>,
-    config: &LtMlsGroundConfig,
+    mut pts: Vec<LtTopoPose>,
+    config: &LtTopoGroundConfig,
     blocked: BlockedRegions<'_>,
     cost_scale: Option<&dyn Fn([f64; 3]) -> f32>,
-) -> Vec<LtMlsPose> {
+) -> Vec<LtTopoPose> {
     if pts.len() <= 2 {
         return pts;
     }
@@ -846,21 +846,21 @@ fn refine_ground_route(
         + f64::from(crate::edges::wall_penalty_per_unit(
             0.0, 1.0, 0.0, gcfg.wall_buffer_weight.max(0.0),
         ));
-    let allowed_surface = |p: LtMlsPoint| -> Option<(f32, f64)> {
+    let allowed_surface = |p: LtTopoPoint| -> Option<(f32, f64)> {
         let (_, idx) = column_ground_surface_indexed(index, surface, p, res, dev_tol)?;
         surface
             .allowed(idx)
             .then_some((surface.wall_at(idx), surface.cell_z_m(idx, res)))
     };
-    let chord = |p: LtMlsPoint, q: LtMlsPoint, min_w: f32| {
+    let chord = |p: LtTopoPoint, q: LtTopoPoint, min_w: f32| {
         surface_chord_cost(index, surface, p, q, min_w, config, blocked, cost_scale)
     };
     // Evaluate `(a -> b -> c)` returning `(wb, min_w, old_cost, net_dz, old_wasted)`.
     // Uses actual minimum wall distance along both existing chords (not only endpoint `w`)
     // so stair-exempt legs whose endpoints have `w >= clearance` stay relaxable and filletable.
-    let eval_triplet = |a: LtMlsPoint, b: LtMlsPoint, c: LtMlsPoint| -> Option<(f32, f32, f64, f64, f64)> {
+    let eval_triplet = |a: LtTopoPoint, b: LtTopoPoint, c: LtTopoPoint| -> Option<(f32, f32, f64, f64, f64)> {
         let ((wa, _), (wb, _), (wc, _)) = (allowed_surface(a)?, allowed_surface(b)?, allowed_surface(c)?);
-        let seg_eval = |u: LtMlsPoint, v: LtMlsPoint, wu: f32, wv: f32| -> Option<(f64, f64, f32)> {
+        let seg_eval = |u: LtTopoPoint, v: LtTopoPoint, wu: f32, wv: f32| -> Option<(f64, f64, f32)> {
             if let Some(crw) = chord(u, v, -1.0) {
                 return Some(crw);
             }
@@ -880,7 +880,7 @@ fn refine_ground_route(
     };
 
     // 1. Prune micro-segments (< 0.25 m) and near-collinear bends (< 6 deg).
-    let prune_pass = |pts: &mut Vec<LtMlsPose>| {
+    let prune_pass = |pts: &mut Vec<LtTopoPose>| {
         let mut i = 1usize;
         while i + 1 < pts.len() {
             let (a, b, c) = (pts[i - 1].point, pts[i].point, pts[i + 1].point);
@@ -909,7 +909,7 @@ fn refine_ground_route(
     // Cache current vertex wall/z and segment (cost, rise, min_wall) across passes and skip
     // interior vertices whose local `(i-1, i, i+1)` neighborhood did not move on the prior pass.
     let relax_slack = if cost_scale.is_some() { 1.0 } else { 1.02 };
-    let seg_eval_raw = |u: LtMlsPoint, v: LtMlsPoint, wu: f32, wv: f32| -> Option<(f64, f64, f32)> {
+    let seg_eval_raw = |u: LtTopoPoint, v: LtTopoPoint, wu: f32, wv: f32| -> Option<(f64, f64, f32)> {
         if let Some(crw) = chord(u, v, -1.0) {
             return Some(crw);
         }
@@ -960,7 +960,7 @@ fn refine_ground_route(
             if wb < outer_wall - 1e-3 {
                 let probe = |ox: f64, oy: f64| -> f32 {
                     column_ground_surface_indexed(
-                        index, surface, LtMlsPoint { x: tx + ox, y: ty + oy, z: cur.z }, res, dev_tol,
+                        index, surface, LtTopoPoint { x: tx + ox, y: ty + oy, z: cur.z }, res, dev_tol,
                     )
                     .map_or(0.0, |(_, idx)| surface.wall_at(idx).min(outer_wall))
                 };
@@ -987,13 +987,13 @@ fn refine_ground_route(
                 } else {
                     cur.z
                 };
-                let Some((cw, cz)) = allowed_surface(LtMlsPoint { x: cx, y: cy, z: z_ref }) else {
+                let Some((cw, cz)) = allowed_surface(LtTopoPoint { x: cx, y: cy, z: z_ref }) else {
                     continue;
                 };
                 if min_w >= 0.0 && cw + 1e-4 < min_w {
                     continue;
                 }
-                let cand = LtMlsPoint { x: cx, y: cy, z: cz };
+                let cand = LtTopoPoint { x: cx, y: cy, z: cz };
                 let (Some((c1_new, r1_new, mw1_new)), Some((c2_new, r2_new, mw2_new))) =
                     (chord(a, cand, min_w), chord(cand, c, min_w))
                 else {
@@ -1041,7 +1041,7 @@ fn refine_ground_route(
 
     // 3. Safety-verified Quadratic Bezier corner fillets for interior bends (> 10 deg).
     // Straight corridors and stair flights stay minimal; every curved sub-segment is verified
-    // against 3D MLS support, hard wall clearance (`min_w`), step/slope limits, blocked regions,
+    // against TopoNav3D support, hard wall clearance (`min_w`), step/slope limits, blocked regions,
     // and semantic `cost_scale`.
     let mut rounded = Vec::with_capacity(pts.len() * 3);
     rounded.push(pts[0]);
@@ -1057,19 +1057,19 @@ fn refine_ground_route(
             if let Some((_, min_w, old_cost, net_dz, old_wasted)) = eval_triplet(a, cur, c) {
                 let old_len = a.dist_3d(cur) + cur.dist_3d(c);
                 let segs = ((turn / 20.0).ceil() as usize).clamp(2, 5);
-                let mut arc_buf: Vec<LtMlsPoint> = Vec::with_capacity(segs + 1);
+                let mut arc_buf: Vec<LtTopoPoint> = Vec::with_capacity(segs + 1);
                 for &frac in &[1.0_f64, 0.70, 0.45, 0.25] {
                     let d = d_max * frac;
                     if d < 0.10 {
                         continue;
                     }
                     let (f1, f2) = (d / l1, d / l2);
-                    let p0 = LtMlsPoint {
+                    let p0 = LtTopoPoint {
                         x: cur.x + f1 * (a.x - cur.x),
                         y: cur.y + f1 * (a.y - cur.y),
                         z: cur.z + f1 * (a.z - cur.z),
                     };
-                    let p2 = LtMlsPoint {
+                    let p2 = LtTopoPoint {
                         x: cur.x + f2 * (c.x - cur.x),
                         y: cur.y + f2 * (c.y - cur.y),
                         z: cur.z + f2 * (c.z - cur.z),
@@ -1079,7 +1079,7 @@ fn refine_ground_route(
                     for k in 0..=segs {
                         let t = (k as f64) / (segs as f64);
                         let mt = 1.0 - t;
-                        let raw = LtMlsPoint {
+                        let raw = LtTopoPoint {
                             x: mt * mt * p0.x + 2.0 * mt * t * cur.x + t * t * p2.x,
                             y: mt * mt * p0.y + 2.0 * mt * t * cur.y + t * t * p2.y,
                             z: mt * mt * p0.z + 2.0 * mt * t * cur.z + t * t * p2.z,
@@ -1092,7 +1092,7 @@ fn refine_ground_route(
                             all_ok = false;
                             break;
                         }
-                        arc_buf.push(LtMlsPoint { x: raw.x, y: raw.y, z: z_pt });
+                        arc_buf.push(LtTopoPoint { x: raw.x, y: raw.y, z: z_pt });
                     }
                     if !all_ok {
                         continue;
@@ -1122,7 +1122,7 @@ fn refine_ground_route(
                     if all_ok && accepted {
                         for &ap in &arc_buf {
                             if rounded.last().unwrap().point.dist_xy(ap) >= 0.03 {
-                                rounded.push(LtMlsPose { point: ap, yaw: 0.0, has_yaw: 0 });
+                                rounded.push(LtTopoPose { point: ap, yaw: 0.0, has_yaw: 0 });
                             }
                         }
                         did_fillet = true;
@@ -1147,7 +1147,7 @@ fn refine_ground_route(
             column_ground_surface_at_col(index, surface, cx, cy, z_ref, res, dev_tol)
                 .is_some_and(|(_, idx)| surface.allowed(idx))
         };
-        let dda_allowed = |a: LtMlsPoint, b: LtMlsPoint| {
+        let dda_allowed = |a: LtTopoPoint, b: LtTopoPoint| {
             !blocked.blocks(a, b, config.robot_radius, config.body_height)
                 && walk_dda_2d(
                     a,
@@ -1182,12 +1182,12 @@ fn smooth_ground_route(
     state: &PlannerState,
     index: &Index,
     surface: &query::Surface,
-    route: Vec<LtMlsPose>,
-    config: &LtMlsGroundConfig,
+    route: Vec<LtTopoPose>,
+    config: &LtTopoGroundConfig,
     blocked: BlockedRegions<'_>,
     cost_scale: Option<&dyn Fn([f64; 3]) -> f32>,
     cancel: &mut impl FnMut() -> bool,
-) -> Result<Vec<LtMlsPose>, QueryError> {
+) -> Result<Vec<LtTopoPose>, QueryError> {
     if route.len() <= 2 {
         return Ok(route);
     }
@@ -1242,9 +1242,9 @@ fn smooth_ground_route(
 /// blocked by `blocked_regions` under the exact geometry used by `query_ground`.
 pub(crate) fn point_blocked_by_regions(
     state: &PlannerState,
-    point: LtMlsPoint,
-    config: &LtMlsGroundConfig,
-    blocked_regions: &[LtMlsMetricRegion],
+    point: LtTopoPoint,
+    config: &LtTopoGroundConfig,
+    blocked_regions: &[LtTopoMetricRegion],
 ) -> bool {
     if blocked_regions.is_empty() {
         return false;
@@ -1264,30 +1264,30 @@ pub(crate) fn point_blocked_by_regions(
 /// via `blocked_regions`.
 pub(crate) fn query_ground(
     state: &PlannerState,
-    start: LtMlsPose,
-    goal: LtMlsPose,
-    config: LtMlsGroundConfig,
-    blocked_regions: &[LtMlsMetricRegion],
+    start: LtTopoPose,
+    goal: LtTopoPose,
+    config: LtTopoGroundConfig,
+    blocked_regions: &[LtTopoMetricRegion],
     cancel: impl FnMut() -> bool,
-) -> Result<Vec<LtMlsPose>, GroundQueryFailure> {
+) -> Result<Vec<LtTopoPose>, GroundQueryFailure> {
     query_ground_with_cost(state, start, goal, config, blocked_regions, None, cancel)
 }
 
 pub(crate) fn query_ground_with_cost(
     state: &PlannerState,
-    start: LtMlsPose,
-    goal: LtMlsPose,
-    config: LtMlsGroundConfig,
-    blocked_regions: &[LtMlsMetricRegion],
+    start: LtTopoPose,
+    goal: LtTopoPose,
+    config: LtTopoGroundConfig,
+    blocked_regions: &[LtTopoMetricRegion],
     cost_scale: Option<&dyn Fn([f64; 3]) -> f32>,
     mut cancel: impl FnMut() -> bool,
-) -> Result<Vec<LtMlsPose>, GroundQueryFailure> {
+) -> Result<Vec<LtTopoPose>, GroundQueryFailure> {
     let res = config.resolution;
     let z_tol = config.effective_z_tol();
     let surface = state.query_surface();
     let index = state.geometry_index.get_or_init(|| Index::new(state));
     let has_surface_z = surface.surface_z().is_some();
-    let quantize = |p: LtMlsPoint| {
+    let quantize = |p: LtTopoPoint| {
         SurfaceCell::new(
             (p.x / res).floor() as i32,
             (p.y / res).floor() as i32,
@@ -1309,7 +1309,7 @@ pub(crate) fn query_ground_with_cost(
         });
     }
 
-    let on_surface = |attach: Option<SurfaceCell>, ground: LtMlsPoint, is_goal: bool| {
+    let on_surface = |attach: Option<SurfaceCell>, ground: LtTopoPoint, is_goal: bool| {
         attach.filter(|&c| {
             let p = cell_surface_point(surface, c, res);
             let (u, v) = if is_goal { (p, ground) } else { (ground, p) };
@@ -1345,7 +1345,7 @@ pub(crate) fn query_ground_with_cost(
     let mut budget = Budget { remaining: max_iterations };
     let mut stage = QueryStage::None;
     let endpoint_snap_allowed = |cell: SurfaceCell,
-                                 raw_pt: LtMlsPoint,
+                                 raw_pt: LtTopoPoint,
                                  on_surf: Option<SurfaceCell>,
                                  attached: bool,
                                  is_goal: bool|
@@ -1413,11 +1413,11 @@ pub(crate) fn query_ground_with_cost(
     })?;
 
     let mut poses = Vec::with_capacity(path.len() + 2);
-    poses.push(LtMlsPose { point: start_ground, yaw: start.yaw, has_yaw: start.has_yaw });
+    poses.push(LtTopoPose { point: start_ground, yaw: start.yaw, has_yaw: start.has_yaw });
     for &cell in &path {
         let p = cell_surface_point(surface, cell, res);
         if poses.last().unwrap().point.dist_3d(p) > 1e-4 {
-            poses.push(LtMlsPose { point: p, yaw: 0.0, has_yaw: 0 });
+            poses.push(LtTopoPose { point: p, yaw: 0.0, has_yaw: 0 });
         }
     }
     let last_cell = *path.last().unwrap();
@@ -1430,7 +1430,7 @@ pub(crate) fn query_ground_with_cost(
             tail.yaw = goal.yaw;
             tail.has_yaw = goal.has_yaw;
         } else {
-            poses.push(LtMlsPose { point: goal_ground, yaw: goal.yaw, has_yaw: goal.has_yaw });
+            poses.push(LtTopoPose { point: goal_ground, yaw: goal.yaw, has_yaw: goal.has_yaw });
         }
     }
 
@@ -1460,12 +1460,12 @@ mod tests {
     use super::*;
     use crate::{GraphConfig, SurfaceConfig};
 
-    fn pt(x: f64, y: f64, z: f64) -> LtMlsPoint {
-        LtMlsPoint { x, y, z }
+    fn pt(x: f64, y: f64, z: f64) -> LtTopoPoint {
+        LtTopoPoint { x, y, z }
     }
 
-    fn pose(x: f64, y: f64, z: f64) -> LtMlsPose {
-        LtMlsPose {
+    fn pose(x: f64, y: f64, z: f64) -> LtTopoPose {
+        LtTopoPose {
             point: pt(x, y, z),
             yaw: 0.0,
             has_yaw: 0,
@@ -1495,7 +1495,7 @@ mod tests {
                 ..GraphConfig::default()
             },
         );
-        let cfg = LtMlsGroundConfig::default();
+        let cfg = LtTopoGroundConfig::default();
         let route = state
             .query_ground(pose(0.1, 0.5, 0.20), pose(1.9, 0.5, 0.20), cfg, &[], || {
                 false
@@ -1535,10 +1535,10 @@ mod tests {
                 ..GraphConfig::default()
             },
         );
-        let cfg = LtMlsGroundConfig {
+        let cfg = LtTopoGroundConfig {
             robot_radius: 0.15,
             body_height: 0.60,
-            ..LtMlsGroundConfig::default()
+            ..LtTopoGroundConfig::default()
         };
         let start = pose(0.1, 0.7, 0.20);
         let goal = pose(2.1, 0.7, 0.20);
@@ -1548,7 +1548,7 @@ mod tests {
             .expect("unblocked route");
         assert_eq!(clear.len(), 2);
 
-        let nogo = LtMlsMetricRegion {
+        let nogo = LtTopoMetricRegion {
             min: pt(0.8, 0.4, 0.0),
             max: pt(1.4, 1.0, 1.2),
         };
@@ -1577,7 +1577,7 @@ mod tests {
             .expect("upper floor unaffected by lower no_go");
         assert_eq!(upper.len(), 2);
 
-        let wall_block = LtMlsMetricRegion {
+        let wall_block = LtTopoMetricRegion {
             min: pt(0.9, -1.0, 0.0),
             max: pt(1.3, 3.0, 1.2),
         };
@@ -1649,7 +1649,7 @@ mod tests {
             .query_ground(
                 pose(0.3, 0.5, 0.00),
                 pose(6.1, 0.5, 1.20),
-                LtMlsGroundConfig::default(),
+                LtTopoGroundConfig::default(),
                 &[],
                 || false,
             )
@@ -1693,12 +1693,12 @@ mod tests {
                 },
             )
         };
-        let cfg = LtMlsGroundConfig {
+        let cfg = LtTopoGroundConfig {
             resolution: 0.20,
             robot_radius: 0.20,
             body_height: 0.60,
             max_snap_cells: 4,
-            ..LtMlsGroundConfig::default()
+            ..LtTopoGroundConfig::default()
         };
         let room_left = pose(0.5, 0.9, 0.20);
         let room_right = pose(2.5, 0.9, 0.20);
@@ -1732,10 +1732,10 @@ mod tests {
 
     #[test]
     fn step_limits_handle_ieee754_multiples() {
-        let mut cfg = LtMlsGroundConfig {
+        let mut cfg = LtTopoGroundConfig {
             resolution: 0.10,
             max_step: 0.30,
-            ..LtMlsGroundConfig::default()
+            ..LtTopoGroundConfig::default()
         };
         assert_eq!(step_limits_for_surface(&cfg, false).1, 3);
         cfg.resolution = 0.05;
@@ -1765,7 +1765,7 @@ mod tests {
                 ..GraphConfig::default()
             },
         );
-        let step_cfg = LtMlsGroundConfig {
+        let step_cfg = LtTopoGroundConfig {
             resolution: 0.10,
             robot_radius: 0.08,
             body_height: 0.50,
@@ -1773,7 +1773,7 @@ mod tests {
             max_slope: 0.0,
             z_tolerance: 0.30,
             smooth: 1,
-            ..LtMlsGroundConfig::default()
+            ..LtTopoGroundConfig::default()
         };
         let route = step_state
             .query_ground(
@@ -1813,7 +1813,7 @@ mod tests {
             },
         );
         let cache_path = std::env::temp_dir().join(format!(
-            "lingtu_mls_comp_sc_{}.bin",
+            "lingtu_toponav_comp_sc_{}.bin",
             std::process::id()
         ));
         let profile = [0.20_f64];
@@ -1836,10 +1836,10 @@ mod tests {
 
         let qs = restored.query_surface.get().expect("cached query_surface");
         assert!(!qs.has_materialized_adjacency());
-        let cfg = LtMlsGroundConfig {
+        let cfg = LtTopoGroundConfig {
             resolution: 0.20,
             max_snap_cells: 2,
-            ..LtMlsGroundConfig::default()
+            ..LtTopoGroundConfig::default()
         };
         let err = restored
             .query_ground(
@@ -1887,7 +1887,7 @@ mod tests {
                 ..GraphConfig::default()
             },
         );
-        let cfg = LtMlsGroundConfig {
+        let cfg = LtTopoGroundConfig {
             resolution: 0.20,
             robot_radius: 0.48,
             body_height: 0.80,
@@ -1899,7 +1899,7 @@ mod tests {
             smooth: 1,
         };
         let start = pose(0.50, 0.90, 0.20);
-        let live_box = LtMlsMetricRegion {
+        let live_box = LtTopoMetricRegion {
             min: pt(2.0, 0.6, 0.0),
             max: pt(2.4, 1.0, 1.2),
         };
@@ -1944,7 +1944,7 @@ mod tests {
                 ..GraphConfig::default()
             },
         );
-        let cfg = LtMlsGroundConfig {
+        let cfg = LtTopoGroundConfig {
             resolution: 0.125,
             robot_radius: 0.0,
             body_height: 0.5,
@@ -2008,7 +2008,7 @@ mod tests {
                 horizontal_hop_cells: 4,
             },
         );
-        let cfg = LtMlsGroundConfig {
+        let cfg = LtTopoGroundConfig {
             resolution: res,
             robot_radius: 0.30,
             body_height: 0.95,
@@ -2073,13 +2073,13 @@ mod tests {
         );
         let c_idx = Index::new(&cliff_state);
         let c_surf = cliff_state.query_surface();
-        let cliff_cfg = LtMlsGroundConfig {
+        let cliff_cfg = LtTopoGroundConfig {
             resolution: 0.10,
             robot_radius: 0.05,
             body_height: 0.40,
             max_step: 0.24,
             max_slope: 0.68,
-            ..LtMlsGroundConfig::default()
+            ..LtTopoGroundConfig::default()
         };
         assert!(
             surface_chord_cost(
@@ -2120,12 +2120,12 @@ mod tests {
                 ..GraphConfig::default()
             },
         );
-        let cfg = LtMlsGroundConfig {
+        let cfg = LtTopoGroundConfig {
             resolution: 0.20,
             robot_radius: 0.20,
             max_snap_cells: 3,
             smooth: 1,
-            ..LtMlsGroundConfig::default()
+            ..LtTopoGroundConfig::default()
         };
         let start = pose(0.5, 0.1, 0.20);
         let goal = pose(6.5, 0.1, 0.20);
@@ -2199,7 +2199,7 @@ mod tests {
             0.0,
         )
         .unwrap();
-        let cfg = LtMlsGroundConfig {
+        let cfg = LtTopoGroundConfig {
             resolution: 0.20,
             robot_radius: 0.0,
             body_height: 0.50,
@@ -2261,7 +2261,7 @@ mod tests {
         .expect("build 20m smooth ramp PCD state");
         assert!(state.query_surface.get().unwrap().surface_z().is_some());
 
-        let cfg = LtMlsGroundConfig {
+        let cfg = LtTopoGroundConfig {
             resolution: res,
             robot_radius: 0.25,
             body_height: 0.70,
@@ -2329,7 +2329,7 @@ mod tests {
             0.0,
         )
         .expect("build noisy 0.10 m corridor");
-        let cfg = LtMlsGroundConfig {
+        let cfg = LtTopoGroundConfig {
             resolution: res,
             robot_radius: 0.25,
             body_height: 0.59,
@@ -2381,14 +2381,14 @@ mod tests {
         );
         // Cell (10, 3, 0) spans x=[2.00, 2.20] with center x=2.10; inflated min.x is 2.15,
         // so the cell center is clear while goal x=2.18 sits inside robot_radius margin.
-        let region = LtMlsMetricRegion {
+        let region = LtTopoMetricRegion {
             min: pt(2.40, 0.00, 0.00),
             max: pt(3.00, 1.40, 1.00),
         };
         let start = pose(0.50, 0.70, 0.20);
         let goal = pose(2.18, 0.70, 0.20);
         for smooth in [0u8, 1u8] {
-            let cfg = LtMlsGroundConfig {
+            let cfg = LtTopoGroundConfig {
                 resolution: 0.20,
                 robot_radius: 0.25,
                 body_height: 0.60,
@@ -2460,12 +2460,12 @@ mod tests {
                 ..GraphConfig::default()
             },
         );
-        let cfg = LtMlsGroundConfig {
+        let cfg = LtTopoGroundConfig {
             resolution: 0.20,
             robot_radius: 0.20,
             body_height: 0.60,
             smooth: 1,
-            ..LtMlsGroundConfig::default()
+            ..LtTopoGroundConfig::default()
         };
         let route = state
             .query_ground(pose(0.7, 1.3, 0.20), pose(2.9, 4.1, 0.20), cfg, &[], || false)
@@ -2510,14 +2510,14 @@ mod tests {
                 ..GraphConfig::default()
             },
         );
-        let cfg = LtMlsGroundConfig {
+        let cfg = LtTopoGroundConfig {
             resolution: 0.10,
             robot_radius: 0.20,
             body_height: 0.60,
             max_step: 0.25,
             max_slope: 0.85,
             smooth: 1,
-            ..LtMlsGroundConfig::default()
+            ..LtTopoGroundConfig::default()
         };
         // Goal cell (16, 5) has center (1.65, 0.55); exact goal (1.615, 0.55) lies 3.5 cm
         // back along the approach inside the same voxel.

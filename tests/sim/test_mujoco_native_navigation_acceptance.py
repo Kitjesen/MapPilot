@@ -3953,7 +3953,7 @@ def test_sensor_runtime_can_use_only_observed_lidar():
     assert parsed.navigation_fixture_synthetic_ground is False
 
 
-def test_multifloor_merged_manifest_locks_runtime_octoplanner3d_constraints():
+def test_multifloor_merged_manifest_locks_runtime_toponav3d_constraints():
     manifest = acceptance._load_manifest(
         ROOT / "config" / "acceptance" / "mujoco" / "multifloor.json"
     )
@@ -3973,8 +3973,8 @@ def test_multifloor_merged_manifest_locks_runtime_octoplanner3d_constraints():
     assert constraints["max_step_height_m"] == 0.23
     assert constraints["max_slope"] == 0.0
     args = acceptance._planner_constraint_args(manifest)
-    assert args[args.index("--octo-max-step-height-m") + 1] == "0.23"
-    assert args[args.index("--octo-support-height-m") + 1] == "0.435"
+    assert args[args.index("--topo-max-step-height-m") + 1] == "0.23"
+    assert args[args.index("--topo-support-height-m") + 1] == "0.435"
     sensor_args = acceptance._sensor_runtime_args(manifest)
     assert sensor_args[sensor_args.index("--publish-hz") + 1] == "10.0"
     assert sensor_args[sensor_args.index("--mid360-samples-per-frame") + 1] == "6000"
@@ -4668,7 +4668,7 @@ def test_deferred_wsl_goal_command_prestarts_wsl_relay_before_trigger(
     assert command[-4:] == ["--domain-id", "229", "--timeout-ms", "20000"]
 
 
-def test_multifloor_manifest_locks_runtime_octoplanner3d_constraints():
+def test_multifloor_manifest_locks_runtime_toponav3d_constraints():
     manifest = json.loads(
         (ROOT / "config" / "acceptance" / "mujoco" / "multifloor.json").read_text(
             encoding="utf-8"
@@ -4686,8 +4686,8 @@ def test_multifloor_manifest_locks_runtime_octoplanner3d_constraints():
     assert constraints["max_step_height_m"] == 0.23
     assert constraints["max_slope"] == 0.0
     args = acceptance._planner_constraint_args(manifest)
-    assert args[args.index("--octo-max-step-height-m") + 1] == "0.23"
-    assert args[args.index("--octo-support-height-m") + 1] == "0.435"
+    assert args[args.index("--topo-max-step-height-m") + 1] == "0.23"
+    assert args[args.index("--topo-support-height-m") + 1] == "0.435"
 
 
 def test_acceptance_prepares_same_source_assets_when_manifest_paths_are_empty(tmp_path, monkeypatch):

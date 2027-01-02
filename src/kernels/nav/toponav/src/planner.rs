@@ -1,54 +1,54 @@
-//! Upper-layer OctoPlanner3D planning, surface-support geometry, and no-go /
+//! Upper-layer TopoNav3D planning, surface-support geometry, and no-go /
 //! external-preblocked policy filtering.
 //!
-//! Consolidates the remaining C++ orchestration logic from `octoplanner/`
+//! Consolidates the remaining C++ orchestration logic from `toponav3d/`
 //! (`planner.cpp`, `planner_geometry.cpp`, and `rustGraphConfig`) behind a
 //! non-unwinding C ABI while preserving exact metric/policy semantics.
 
-use crate::ground_query::{self, LtMlsGroundConfig};
+use crate::ground_query::{self, LtTopoGroundConfig};
 use crate::query::{QueryError, QueryStage};
-use crate::route_check::{self, LtMlsMetricRegion, LtMlsPoint, LtMlsPose};
+use crate::route_check::{self, LtTopoMetricRegion, LtTopoPoint, LtTopoPose};
 use crate::{
-    GraphConfig, PlannerState, SurfaceCell, SurfaceConfig, LT_MLS_QUERY_BUDGET,
-    LT_MLS_QUERY_CANCELLED, LT_MLS_QUERY_EDGE_SEARCH, LT_MLS_QUERY_ENDPOINT_ATTACH,
-    LT_MLS_QUERY_GOAL_ATTACH, LT_MLS_QUERY_NONE, LT_MLS_QUERY_START_ATTACH,
+    GraphConfig, PlannerState, SurfaceCell, SurfaceConfig, LT_TOPO_QUERY_BUDGET,
+    LT_TOPO_QUERY_CANCELLED, LT_TOPO_QUERY_EDGE_SEARCH, LT_TOPO_QUERY_ENDPOINT_ATTACH,
+    LT_TOPO_QUERY_GOAL_ATTACH, LT_TOPO_QUERY_NONE, LT_TOPO_QUERY_START_ATTACH,
 };
 
 const METRIC_EPS: f64 = 1e-6;
 
-pub const LT_MLS_ENDPOINT_FAIL_NONE: u32 = 0;
-pub const LT_MLS_ENDPOINT_FAIL_START_SNAP: u32 = 1;
-pub const LT_MLS_ENDPOINT_FAIL_GOAL_SNAP: u32 = 2;
+pub const LT_TOPO_ENDPOINT_FAIL_NONE: u32 = 0;
+pub const LT_TOPO_ENDPOINT_FAIL_START_SNAP: u32 = 1;
+pub const LT_TOPO_ENDPOINT_FAIL_GOAL_SNAP: u32 = 2;
 
-pub const LT_MLS_TRAV_FAIL_EXTERNAL_PREBLOCKED_BODY: u32 = 5;
+pub const LT_TOPO_TRAV_FAIL_EXTERNAL_PREBLOCKED_BODY: u32 = 5;
 
-pub const LT_MLS_OUTCOME_FOUND: u32 = 1;
-pub const LT_MLS_OUTCOME_EXHAUSTED: u32 = 2;
-pub const LT_MLS_OUTCOME_ITERATION_LIMIT: u32 = 3;
-pub const LT_MLS_OUTCOME_CANCELLED: u32 = 4;
+pub const LT_TOPO_OUTCOME_FOUND: u32 = 1;
+pub const LT_TOPO_OUTCOME_EXHAUSTED: u32 = 2;
+pub const LT_TOPO_OUTCOME_ITERATION_LIMIT: u32 = 3;
+pub const LT_TOPO_OUTCOME_CANCELLED: u32 = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct LtMlsExternalBlockedRegion {
-    pub center: LtMlsPoint,
+pub struct LtTopoExternalBlockedRegion {
+    pub center: LtTopoPoint,
     pub radius_xy_m: f64,
     pub min_z: f64,
     pub max_z: f64,
 }
 
-impl LtMlsExternalBlockedRegion {
+impl LtTopoExternalBlockedRegion {
     #[inline]
-    pub(crate) fn to_metric_region(self) -> Option<LtMlsMetricRegion> {
+    pub(crate) fn to_metric_region(self) -> Option<LtTopoMetricRegion> {
         if !self.radius_xy_m.is_finite() || self.radius_xy_m <= 0.0 {
             return None;
         }
-        let reg = LtMlsMetricRegion {
-            min: LtMlsPoint {
+        let reg = LtTopoMetricRegion {
+            min: LtTopoPoint {
                 x: self.center.x - self.radius_xy_m,
                 y: self.center.y - self.radius_xy_m,
                 z: self.min_z,
             },
-            max: LtMlsPoint {
+            max: LtTopoPoint {
                 x: self.center.x + self.radius_xy_m,
                 y: self.center.y + self.radius_xy_m,
                 z: self.max_z,
@@ -65,7 +65,7 @@ fn fine_cell_scale(resolution: f64) -> i32 {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct LtMlsPlannerConfig {
+pub struct LtTopoPlannerConfig {
     pub surface_closing_radius_m: f64,
     pub search_resolution_m: f64,
     pub robot_radius: f64,
@@ -93,7 +93,7 @@ pub struct LtMlsPlannerConfig {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct LtMlsPlanMeta {
+pub struct LtTopoPlanMeta {
     pub outcome: u32,
     pub endpoint_failure: u32,
     pub start_failure: u32,
@@ -106,7 +106,7 @@ pub struct LtMlsPlanMeta {
     pub used_rust_graph: u8,
 }
 
-pub(crate) fn body_height(cfg: &LtMlsPlannerConfig, resolution: f64) -> f64 {
+pub(crate) fn body_height(cfg: &LtTopoPlannerConfig, resolution: f64) -> f64 {
     if cfg.support_height_m > 0.0 {
         cfg.support_height_m + resolution.max(cfg.body_clearance_above_m)
     } else if cfg.body_clearance_below_m > 0.0 || cfg.body_clearance_above_m > 0.0 {
@@ -116,7 +116,7 @@ pub(crate) fn body_height(cfg: &LtMlsPlannerConfig, resolution: f64) -> f64 {
     }
 }
 
-fn surface_query_window(cfg: &LtMlsPlannerConfig, resolution: f64) -> (f64, f64) {
+fn surface_query_window(cfg: &LtTopoPlannerConfig, resolution: f64) -> (f64, f64) {
     let stand_height = if cfg.support_height_m > 0.0 {
         cfg.support_height_m
     } else {
@@ -129,7 +129,7 @@ fn surface_query_window(cfg: &LtMlsPlannerConfig, resolution: f64) -> (f64, f64)
     (stand_height, window)
 }
 
-pub(crate) fn is_inside_metric_bounds(bounds: LtMlsMetricRegion, p: LtMlsPoint) -> bool {
+pub(crate) fn is_inside_metric_bounds(bounds: LtTopoMetricRegion, p: LtTopoPoint) -> bool {
     p.x >= bounds.min.x - METRIC_EPS
         && p.x <= bounds.max.x + METRIC_EPS
         && p.y >= bounds.min.y - METRIC_EPS
@@ -171,14 +171,14 @@ pub(crate) fn step_cells_for_surface(max_step: f64, resolution: f64, has_metric_
 }
 
 pub(crate) fn derive_pcd_surface_and_graph_config(
-    cfg: &LtMlsPlannerConfig,
+    cfg: &LtTopoPlannerConfig,
     resolution: f64,
 ) -> Result<(SurfaceConfig, GraphConfig, f32, f32, f32), i32> {
     derive_surface_and_graph_config_inner(cfg, resolution, true)
 }
 
 fn derive_surface_and_graph_config_inner(
-    cfg: &LtMlsPlannerConfig,
+    cfg: &LtTopoPlannerConfig,
     resolution: f64,
     has_metric_z: bool,
 ) -> Result<(SurfaceConfig, GraphConfig, f32, f32, f32), i32> {
@@ -243,9 +243,9 @@ fn derive_surface_and_graph_config_inner(
 
 pub(crate) fn compute_metric_bounds(
     state: &PlannerState,
-    cfg: &LtMlsPlannerConfig,
+    cfg: &LtTopoPlannerConfig,
     resolution: f64,
-) -> Option<LtMlsMetricRegion> {
+) -> Option<LtTopoMetricRegion> {
     if !resolution.is_finite() || resolution <= 0.0 {
         return None;
     }
@@ -256,13 +256,13 @@ pub(crate) fn compute_metric_bounds(
     let snap_max = |v: f64| ((v / resolution).floor() + 1.0) * resolution;
     let min_z = (bounds.min.z / resolution - 0.5).floor() * resolution;
     let max_z = ((bounds.max.z / resolution - 0.5).floor() + 1.5) * resolution + bh;
-    Some(LtMlsMetricRegion {
-        min: LtMlsPoint {
+    Some(LtTopoMetricRegion {
+        min: LtTopoPoint {
             x: snap_min(bounds.min.x),
             y: snap_min(bounds.min.y),
             z: min_z,
         },
-        max: LtMlsPoint {
+        max: LtTopoPoint {
             x: snap_max(bounds.max.x),
             y: snap_max(bounds.max.y),
             z: max_z,
@@ -272,8 +272,8 @@ pub(crate) fn compute_metric_bounds(
 
 pub(crate) fn query_column_surface(
     state: &PlannerState,
-    cfg: &LtMlsPlannerConfig,
-    point: LtMlsPoint,
+    cfg: &LtTopoPlannerConfig,
+    point: LtTopoPoint,
     resolution: f64,
 ) -> Option<f64> {
     if !point.finite() || !resolution.is_finite() || resolution <= 0.0 {
@@ -312,10 +312,10 @@ pub(crate) fn query_column_surface(
 
 pub(crate) fn has_surface_support(
     state: &PlannerState,
-    cfg: &LtMlsPlannerConfig,
+    cfg: &LtTopoPlannerConfig,
     resolution: f64,
-    bounds: Option<LtMlsMetricRegion>,
-    point: LtMlsPoint,
+    bounds: Option<LtTopoMetricRegion>,
+    point: LtTopoPoint,
 ) -> bool {
     if !point.finite() || !resolution.is_finite() || resolution <= 0.0 {
         return false;
@@ -334,10 +334,10 @@ pub(crate) fn has_surface_support(
 
 pub(crate) fn metric_connection_within_limits(
     state: &PlannerState,
-    cfg: &LtMlsPlannerConfig,
+    cfg: &LtTopoPlannerConfig,
     resolution: f64,
-    from: LtMlsPoint,
-    to: LtMlsPoint,
+    from: LtTopoPoint,
+    to: LtTopoPoint,
 ) -> bool {
     let (dx, dy, dz) = (to.x - from.x, to.y - from.y, to.z - from.z);
     let rise = dz.abs();
@@ -375,23 +375,23 @@ pub(crate) fn metric_connection_within_limits(
     }
 }
 
-/// Complete `OctoPlanner3D::startPlan` route query over `state`: bounds check,
+/// Complete `TopoNav3D::startPlan` route query over `state`: bounds check,
 /// unified no-go + live + external-preblocked region filtering, ground-hugging sparse
 /// A* search with smoothing, standing-height lift, and terminal endpoint Z clamp.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_route_with_live_and_cost(
     state: &PlannerState,
-    cfg: &LtMlsPlannerConfig,
+    cfg: &LtTopoPlannerConfig,
     resolution: f64,
-    bounds: Option<LtMlsMetricRegion>,
-    start: LtMlsPose,
-    goal: LtMlsPose,
-    no_go_regions: &[LtMlsMetricRegion],
-    live_regions: &[LtMlsMetricRegion],
-    ext_regions: &[LtMlsExternalBlockedRegion],
+    bounds: Option<LtTopoMetricRegion>,
+    start: LtTopoPose,
+    goal: LtTopoPose,
+    no_go_regions: &[LtTopoMetricRegion],
+    live_regions: &[LtTopoMetricRegion],
+    ext_regions: &[LtTopoExternalBlockedRegion],
     cost_scale: Option<&dyn Fn([f64; 3]) -> f32>,
     mut cancel: impl FnMut() -> bool,
-) -> Result<(Vec<LtMlsPose>, LtMlsPlanMeta), i32> {
+) -> Result<(Vec<LtTopoPose>, LtTopoPlanMeta), i32> {
     if !resolution.is_finite()
         || resolution <= 0.0
         || !start.point.finite()
@@ -401,17 +401,17 @@ pub fn plan_route_with_live_and_cost(
     {
         return Err(-2);
     }
-    let mut meta = LtMlsPlanMeta {
+    let mut meta = LtTopoPlanMeta {
         failure_segment: -1,
-        ..LtMlsPlanMeta::default()
+        ..LtTopoPlanMeta::default()
     };
     meta.start_raw_outside_bounds =
         u8::from(!bounds.is_some_and(|b| is_inside_metric_bounds(b, start.point)));
     meta.goal_raw_outside_bounds =
         u8::from(!bounds.is_some_and(|b| is_inside_metric_bounds(b, goal.point)));
     if cancel() {
-        meta.outcome = LT_MLS_OUTCOME_CANCELLED;
-        meta.failure_stage = LT_MLS_QUERY_CANCELLED;
+        meta.outcome = LT_TOPO_OUTCOME_CANCELLED;
+        meta.failure_stage = LT_TOPO_QUERY_CANCELLED;
         return Ok((Vec::new(), meta));
     }
 
@@ -420,7 +420,7 @@ pub fn plan_route_with_live_and_cost(
     query_start.point.z -= lift_z;
     query_goal.point.z -= lift_z;
 
-    let ground_cfg = LtMlsGroundConfig {
+    let ground_cfg = LtTopoGroundConfig {
         resolution,
         robot_radius: cfg.robot_radius,
         body_height: body_height(cfg, resolution),
@@ -449,9 +449,9 @@ pub fn plan_route_with_live_and_cost(
         if !reg.is_valid() {
             return Err(-2);
         }
-        blocked_regions.push(LtMlsMetricRegion {
-            min: LtMlsPoint { x: reg.min.x - body_pad, y: reg.min.y - body_pad, z: reg.min.z },
-            max: LtMlsPoint { x: reg.max.x + body_pad, y: reg.max.y + body_pad, z: reg.max.z },
+        blocked_regions.push(LtTopoMetricRegion {
+            min: LtTopoPoint { x: reg.min.x - body_pad, y: reg.min.y - body_pad, z: reg.min.z },
+            max: LtTopoPoint { x: reg.max.x + body_pad, y: reg.max.y + body_pad, z: reg.max.z },
         });
     }
     blocked_regions.extend(live_regions.iter().copied().filter(|r| r.is_valid()));
@@ -471,26 +471,26 @@ pub fn plan_route_with_live_and_cost(
         Err(fail) => {
             meta.failure_cell = fail.cell;
             meta.failure_stage = match fail.error {
-                QueryError::Cancelled => LT_MLS_QUERY_CANCELLED,
-                QueryError::Budget => LT_MLS_QUERY_BUDGET,
-                QueryError::StartUnreachable => LT_MLS_QUERY_START_ATTACH,
-                QueryError::GoalUnreachable => LT_MLS_QUERY_GOAL_ATTACH,
+                QueryError::Cancelled => LT_TOPO_QUERY_CANCELLED,
+                QueryError::Budget => LT_TOPO_QUERY_BUDGET,
+                QueryError::StartUnreachable => LT_TOPO_QUERY_START_ATTACH,
+                QueryError::GoalUnreachable => LT_TOPO_QUERY_GOAL_ATTACH,
                 QueryError::Exhausted => match fail.stage {
-                    QueryStage::StartAttach => LT_MLS_QUERY_START_ATTACH,
-                    QueryStage::GoalAttach => LT_MLS_QUERY_GOAL_ATTACH,
-                    QueryStage::EndpointAttach => LT_MLS_QUERY_ENDPOINT_ATTACH,
-                    QueryStage::EdgeSearch => LT_MLS_QUERY_EDGE_SEARCH,
-                    QueryStage::None => LT_MLS_QUERY_NONE,
+                    QueryStage::StartAttach => LT_TOPO_QUERY_START_ATTACH,
+                    QueryStage::GoalAttach => LT_TOPO_QUERY_GOAL_ATTACH,
+                    QueryStage::EndpointAttach => LT_TOPO_QUERY_ENDPOINT_ATTACH,
+                    QueryStage::EdgeSearch => LT_TOPO_QUERY_EDGE_SEARCH,
+                    QueryStage::None => LT_TOPO_QUERY_NONE,
                 },
             };
             meta.outcome = match fail.error {
-                QueryError::Cancelled => LT_MLS_OUTCOME_CANCELLED,
-                QueryError::Budget => LT_MLS_OUTCOME_ITERATION_LIMIT,
-                _ => LT_MLS_OUTCOME_EXHAUSTED,
+                QueryError::Cancelled => LT_TOPO_OUTCOME_CANCELLED,
+                QueryError::Budget => LT_TOPO_OUTCOME_ITERATION_LIMIT,
+                _ => LT_TOPO_OUTCOME_EXHAUSTED,
             };
-            if meta.outcome == LT_MLS_OUTCOME_EXHAUSTED {
-                if meta.failure_stage == LT_MLS_QUERY_START_ATTACH {
-                    meta.endpoint_failure = LT_MLS_ENDPOINT_FAIL_START_SNAP;
+            if meta.outcome == LT_TOPO_OUTCOME_EXHAUSTED {
+                if meta.failure_stage == LT_TOPO_QUERY_START_ATTACH {
+                    meta.endpoint_failure = LT_TOPO_ENDPOINT_FAIL_START_SNAP;
                     if meta.start_raw_outside_bounds == 0
                         && ground_query::point_blocked_by_regions(
                             state,
@@ -499,10 +499,10 @@ pub fn plan_route_with_live_and_cost(
                             &blocked_regions,
                         )
                     {
-                        meta.start_failure = LT_MLS_TRAV_FAIL_EXTERNAL_PREBLOCKED_BODY;
+                        meta.start_failure = LT_TOPO_TRAV_FAIL_EXTERNAL_PREBLOCKED_BODY;
                     }
-                } else if meta.failure_stage == LT_MLS_QUERY_GOAL_ATTACH {
-                    meta.endpoint_failure = LT_MLS_ENDPOINT_FAIL_GOAL_SNAP;
+                } else if meta.failure_stage == LT_TOPO_QUERY_GOAL_ATTACH {
+                    meta.endpoint_failure = LT_TOPO_ENDPOINT_FAIL_GOAL_SNAP;
                 }
             }
             Ok((Vec::new(), meta))
@@ -519,9 +519,9 @@ pub fn plan_route_with_live_and_cost(
                     pose.point.z += lift_z;
                 }
                 let keep_endpoint_z =
-                    |end_pose: &mut LtMlsPose,
-                     requested: LtMlsPose,
-                     neighbor: LtMlsPose,
+                    |end_pose: &mut LtTopoPose,
+                     requested: LtTopoPose,
+                     neighbor: LtTopoPose,
                      allow_terminal_clamp: bool| {
                         let ground_z = end_pose.point.z - lift_z;
                         let dz = (end_pose.point.z - requested.point.z).abs();
@@ -554,7 +554,7 @@ pub fn plan_route_with_live_and_cost(
                 let penult = poses[last_idx - 1];
                 keep_endpoint_z(&mut poses[last_idx], goal, penult, true);
             }
-            meta.outcome = LT_MLS_OUTCOME_FOUND;
+            meta.outcome = LT_TOPO_OUTCOME_FOUND;
             meta.used_surface_graph = 1;
             meta.used_rust_graph = 1;
             Ok((poses, meta))
@@ -567,14 +567,14 @@ mod tests {
     use super::*;
 
     pub(crate) fn derive_surface_and_graph_config(
-        cfg: &LtMlsPlannerConfig,
+        cfg: &LtTopoPlannerConfig,
         resolution: f64,
     ) -> Result<(SurfaceConfig, GraphConfig), i32> {
         derive_surface_and_graph_config_inner(cfg, resolution, false).map(|(s, g, _, _, _)| (s, g))
     }
 
-    fn default_planner_cfg() -> LtMlsPlannerConfig {
-        LtMlsPlannerConfig {
+    fn default_planner_cfg() -> LtTopoPlannerConfig {
+        LtTopoPlannerConfig {
             surface_closing_radius_m: 0.0,
             search_resolution_m: 0.20,
             robot_radius: 0.20,
@@ -638,13 +638,13 @@ mod tests {
         let (sc, gc) = derive_surface_and_graph_config(&cfg, 0.20).unwrap();
         let state = PlannerState::from_pcd_bytes_test(pcd.as_bytes(), 0.20, sc, gc).unwrap();
         let bounds = compute_metric_bounds(&state, &cfg, 0.20).unwrap();
-        let start = LtMlsPose {
-            point: LtMlsPoint { x: -1.5, y: 0.1, z: 0.35 },
+        let start = LtTopoPose {
+            point: LtTopoPoint { x: -1.5, y: 0.1, z: 0.35 },
             yaw: 0.0,
             has_yaw: 0,
         };
-        let goal = LtMlsPose {
-            point: LtMlsPoint { x: 1.5, y: 0.1, z: 0.35 },
+        let goal = LtTopoPose {
+            point: LtTopoPoint { x: 1.5, y: 0.1, z: 0.35 },
             yaw: 0.5,
             has_yaw: 1,
         };
@@ -662,14 +662,14 @@ mod tests {
             || false,
         )
         .unwrap();
-        assert_eq!(meta.outcome, LT_MLS_OUTCOME_FOUND);
+        assert_eq!(meta.outcome, LT_TOPO_OUTCOME_FOUND);
         assert!(poses.len() >= 2);
         assert!((poses[0].point.z - 0.35).abs() < 1e-6);
         assert!((poses.last().unwrap().point.z - 0.35).abs() < 1e-6);
 
         // Start inside external preblocked box classifies as ExternalPreblockedBody.
-        let ext = [LtMlsExternalBlockedRegion {
-            center: LtMlsPoint { x: -1.5, y: 0.1, z: 0.35 },
+        let ext = [LtTopoExternalBlockedRegion {
+            center: LtTopoPoint { x: -1.5, y: 0.1, z: 0.35 },
             radius_xy_m: 0.30,
             min_z: -0.2,
             max_z: 1.0,
@@ -689,15 +689,15 @@ mod tests {
         )
         .unwrap();
         assert!(blocked_poses.is_empty());
-        assert_eq!(blocked_meta.outcome, LT_MLS_OUTCOME_EXHAUSTED);
-        assert_eq!(blocked_meta.endpoint_failure, LT_MLS_ENDPOINT_FAIL_START_SNAP);
-        assert_eq!(blocked_meta.start_failure, LT_MLS_TRAV_FAIL_EXTERNAL_PREBLOCKED_BODY);
+        assert_eq!(blocked_meta.outcome, LT_TOPO_OUTCOME_EXHAUSTED);
+        assert_eq!(blocked_meta.endpoint_failure, LT_TOPO_ENDPOINT_FAIL_START_SNAP);
+        assert_eq!(blocked_meta.start_failure, LT_TOPO_TRAV_FAIL_EXTERNAL_PREBLOCKED_BODY);
 
         // Square corner of a no-go zone and low floor-band obstacle both classify identically
         // to ground_query::region_blocks_segment (no start_snap_exhausted misclassification).
-        let corner_nogo = [LtMlsMetricRegion {
-            min: LtMlsPoint { x: -1.32, y: 0.28, z: 0.0 },
-            max: LtMlsPoint { x: -0.90, y: 0.70, z: 1.0 },
+        let corner_nogo = [LtTopoMetricRegion {
+            min: LtTopoPoint { x: -1.32, y: 0.28, z: 0.0 },
+            max: LtTopoPoint { x: -0.90, y: 0.70, z: 1.0 },
         }];
         let (_, corner_meta) = plan_route_with_live_and_cost(
             &state,
@@ -713,10 +713,10 @@ mod tests {
             || false,
         )
         .unwrap();
-        assert_eq!(corner_meta.start_failure, LT_MLS_TRAV_FAIL_EXTERNAL_PREBLOCKED_BODY);
+        assert_eq!(corner_meta.start_failure, LT_TOPO_TRAV_FAIL_EXTERNAL_PREBLOCKED_BODY);
 
-        let low_band = [LtMlsExternalBlockedRegion {
-            center: LtMlsPoint { x: -1.5, y: 0.1, z: 0.05 },
+        let low_band = [LtTopoExternalBlockedRegion {
+            center: LtTopoPoint { x: -1.5, y: 0.1, z: 0.05 },
             radius_xy_m: 0.30,
             min_z: 0.0,
             max_z: 0.15,
@@ -735,7 +735,7 @@ mod tests {
             || false,
         )
         .unwrap();
-        assert_eq!(low_meta.start_failure, LT_MLS_TRAV_FAIL_EXTERNAL_PREBLOCKED_BODY);
+        assert_eq!(low_meta.start_failure, LT_TOPO_TRAV_FAIL_EXTERNAL_PREBLOCKED_BODY);
     }
 
     // Raw metric points strictly inside bounds.max.z + bh must not be rejected by Z quantization
@@ -762,7 +762,7 @@ mod tests {
                 bounds.max.z,
                 raw_max_z + bh
             );
-            let inside = LtMlsPoint {
+            let inside = LtTopoPoint {
                 x: 0.5,
                 y: 0.5,
                 z: raw_max_z + bh - 0.01,
@@ -773,7 +773,7 @@ mod tests {
                 inside,
                 bounds
             );
-            let outside = LtMlsPoint {
+            let outside = LtTopoPoint {
                 x: 0.5,
                 y: 0.5,
                 z: bounds.max.z + 0.05,

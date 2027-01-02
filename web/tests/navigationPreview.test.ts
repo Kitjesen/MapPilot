@@ -91,7 +91,7 @@ test('an explicit 3D target keeps its elevation while missing height cannot beco
 
 test('surface picks use the selected RunPlan support height once across levels', () => {
   for (const support of [.435, .32, 0]) {
-    const height = navigationSupportHeightFromRunPlan({ host: { config: { octoplanner3d_support_height_m: support } } })
+    const height = navigationSupportHeightFromRunPlan({ host: { config: { toponav3d_support_height_m: support } } })
     for (const floor of [0, 1.8, 3.6]) {
       const target = sceneGoalHeight(.435, floor, 'surface', height)
       assert.equal(target, floor + support)
@@ -99,7 +99,7 @@ test('surface picks use the selected RunPlan support height once across levels',
     }
   }
   for (const value of [undefined, null, NaN, Infinity, -.1, '.435']) {
-    const height = navigationSupportHeightFromRunPlan({ host: { config: { octoplanner3d_support_height_m: value } } })
+    const height = navigationSupportHeightFromRunPlan({ host: { config: { toponav3d_support_height_m: value } } })
     assert.equal(height, null)
     assert.equal(sceneGoalHeight(.435, 3.6, 'surface', height), null)
   }

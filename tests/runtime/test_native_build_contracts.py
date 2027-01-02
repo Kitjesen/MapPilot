@@ -25,8 +25,8 @@ def test_retired_cpp_nav_maps_and_ffi_trees_are_absent():
         "src/maps/include",
         "src/kernels/nav/nav_core_ffi",
         "src/kernels/nav/nav_core/include",
-        "src/kernels/nav/mls_core/src/ffi",
-        "src/kernels/nav/mls_core/include",
+        "src/kernels/nav/toponav/src/ffi",
+        "src/kernels/nav/toponav/include",
         "src/kernels/maps/map_core/src/ffi",
         "src/kernels/maps/map_core/include",
         "src/localization/leg_odometry",
@@ -56,7 +56,7 @@ def test_retired_cpp_nav_maps_and_ffi_trees_are_absent():
 
 def test_pure_rust_nav_and_maps_crates_own_runtime_targets():
     nav_rt = _read_repo_file("src/kernels/nav/nav_rt/Cargo.toml")
-    mls_core = _read_repo_file("src/kernels/nav/mls_core/Cargo.toml")
+    toponav = _read_repo_file("src/kernels/nav/toponav/Cargo.toml")
     nav_core = _read_repo_file("src/kernels/nav/nav_core/Cargo.toml")
     map_core = _read_repo_file("src/kernels/maps/map_core/Cargo.toml")
     explore_core = _read_repo_file("src/kernels/explore/explore_core/Cargo.toml")
@@ -64,13 +64,13 @@ def test_pure_rust_nav_and_maps_crates_own_runtime_targets():
     livox_lidar = _read_repo_file("src/kernels/drivers/livox_lidar/Cargo.toml")
 
     assert 'name = "navd"' in nav_rt
-    assert 'name = "octoplanner3d_headless"' in mls_core
-    assert "octoplanner3d_verify_path" not in mls_core
+    assert 'name = "toponav3d_headless"' in toponav
+    assert "toponav3d_verify_path" not in toponav
     assert 'name = "prune"' in map_core
     assert 'name = "lingtu_driver"' in motion_core
     assert 'name = "livox_sdk2_stream"' in livox_lidar
     assert 'crate-type = ["rlib"]' in nav_core
-    assert 'crate-type = ["rlib"]' in mls_core
+    assert 'crate-type = ["rlib"]' in toponav
     assert 'crate-type = ["rlib"]' in map_core
     assert 'crate-type = ["rlib"]' in explore_core
     assert 'crate-type = ["rlib"]' in motion_core

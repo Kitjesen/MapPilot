@@ -9,7 +9,7 @@ This is a short index of the current navigation implementation.
 | Agent/MCP navigation surface | `skills/skills_module.py` |
 | Native client boundary | `adapters/native/`, `../kernels/nav/nav_client/` |
 | Inspection | `inspection/service.py`, `../kernels/nav/inspection_core/` |
-| Global planning (MLS / OctoPlanner3D) | `../kernels/nav/mls_core/` |
+| Global planning (MLS / TopoNav3D) | `../kernels/nav/toponav/` |
 | Geometry & local map / SCAN | `../kernels/nav/nav_geom/`, `../kernels/nav/nav_local/` |
 | Local control (ESDF-MPPI / FSM / tracking / recovery) | `../kernels/nav/nav_ctrl/`, `../kernels/nav/nav_core/` |
 | Exploration core & daemon | `../kernels/explore/explore_core/`, `../kernels/nav/nav_rt/src/bin/lingtu_explore_dds.rs` |

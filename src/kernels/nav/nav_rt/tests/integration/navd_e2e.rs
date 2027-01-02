@@ -5,7 +5,7 @@
 //! 1. `teleop_avoid` lease claim -> motion in mock -> 3D LiDAR obstacle wall triggers
 //!    `LocalObstacleMap` + `ScanGridView` + `evaluate_final_safety_with_grid` braking.
 //! 2. `lingtu_nav_control geofence add / list / remove`.
-//! 3. `lingtu_nav_control mode autonomy` + `goal` -> real 3D OctoPlanner3D (`PlannerSession`)
+//! 3. `lingtu_nav_control mode autonomy` + `goal` -> real TopoNav3D (`PlannerSession`)
 //!    over a temporary PCD floor -> `/nav/global_path` -> `NavigationGoalStatus::REACHED`.
 //! 4. `estop` latch rejection + `clear-estop`.
 //! 5. Live `ExplorationExecutionGrid` + `ExplorationSegmentRequest(EXECUTE)` -> `REACHED`.
@@ -78,7 +78,7 @@ fn wait_for_file(path: &Path, timeout: Duration) -> bool {
 }
 
 /// Write a flat 3D ground floor PCD (`x in [-1, 5]m, y in [-2, 2]m, z = 0.0`)
-/// dense enough (0.10m spacing) for `lingtu_mls_core_rs::PlannerSession` surface extraction.
+/// dense enough (0.10m spacing) for `lingtu_toponav_rs::PlannerSession` surface extraction.
 fn write_flat_floor_pcd(path: &Path) {
     let mut pts: Vec<[f32; 3]> = Vec::new();
     let mut x = -1.0_f32;
@@ -571,7 +571,7 @@ fn pure_rust_navd_full_stack_e2e() {
     assert_eq!(rm_out["accepted"].as_bool(), Some(true));
     assert_eq!(rm_out["zone_count"].as_u64(), Some(0));
 
-    // ---- Phase C: Mode switch to autonomy + 3D MLS PlannerSession goal ----
+    // ---- Phase C: Mode switch to autonomy + TopoNav3D PlannerSession goal ----
     let mode_out = run_navctl(domain, &["mode", "autonomy"]);
     assert_eq!(mode_out["accepted"].as_bool(), Some(true));
     wait_for_cloud_ready(&cloud_pub, &navd_status, Duration::from_secs(4));
@@ -583,7 +583,7 @@ fn pure_rust_navd_full_stack_e2e() {
 
     let goal_out = run_navctl(
         domain,
-        &["goal", "2.0", "0.0", "0.0", "0.0", "--task-id", "t_mls"],
+        &["goal", "2.0", "0.0", "0.0", "0.0", "--task-id", "t_topo"],
     );
     assert_eq!(goal_out["accepted"].as_bool(), Some(true));
 
@@ -598,13 +598,13 @@ fn pure_rust_navd_full_stack_e2e() {
             }
         }
         if let Ok(Some((gs, _))) = goal_status_sub.wait_take(Duration::from_millis(50)) {
-            if gs.task_id == "t_mls" && gs.state == enums::NavigationGoalState::REACHED {
+            if gs.task_id == "t_topo" && gs.state == enums::NavigationGoalState::REACHED {
                 reached = true;
             }
         }
     }
-    assert!(saw_path, "navd should publish 3D MLS /nav/global_path");
-    assert!(reached, "navd should reach MLS goal (2.0, 0.0)");
+    assert!(saw_path, "navd should publish TopoNav3D /nav/global_path");
+    assert!(reached, "navd should reach TopoNav3D goal (2.0, 0.0)");
 
     // ---- Phase D: ESTOP latch & clear ----
     let estop_out = run_navctl(domain, &["estop"]);

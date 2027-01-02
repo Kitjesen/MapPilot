@@ -158,15 +158,15 @@ imports. Machine-enforced ownership lives in
 - In `real`, native navigation owns final motion arbitration. Only
   `lingtu-driver` may forward the checked command to Brainstem. Do not bypass
   planning, safety, or the declared command owner.
-- Keep the OctoPlanner3D + SCAN navigation chain based on 3D geometry. Fix
+- Keep the TopoNav3D + SCAN navigation chain based on 3D geometry. Fix
   collision, swept-path, ground-support, and elevation queries in 3D; do not
   substitute a 2D cost or traversability map. Local surface fits must preserve
   distinct surfaces at the same XY. Retain observed ground, unknown-space
   evidence, and the robot's executable motion constraints. A projection may
   suggest candidates or aid inspection, but cannot authorize motion.
 - Global routes own support, step, slope and no-go regions. Support, step and
-  slope are encoded once in the prepared multi-level surface graph (as in
-  DimOS `mls_planner`); route queries search that graph and apply only policy
+  slope are encoded once in the prepared multi-level surface graph (`TopoNav3D`
+  / `lingtu_toponav`); route queries search that graph and apply only policy
   (bounds, no-go, temporary blocks) instead of re-sweeping every edge,
   connector and shortcut. Exact body-to-voxel collision belongs to SCAN, which
   checks the body against live data.

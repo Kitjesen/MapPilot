@@ -107,7 +107,7 @@ def test_architecture_layer_lookup_uses_most_specific_path_owner() -> None:
     assert architecture_layer_for_path(
         "src/kernels/nav/nav_core/src/mppi_3d/mod.rs"
     )["id"] == "L5_algorithm_kernels"
-    assert architecture_layer_for_path("src/kernels/nav/mls_core/src/lib.rs")["id"] == "L5_algorithm_kernels"
+    assert architecture_layer_for_path("src/kernels/nav/toponav/src/lib.rs")["id"] == "L5_algorithm_kernels"
     assert architecture_layer_for_path("src/runtime/adapters/dds/reader.py")["id"] == "L3_adapter_layer"
     assert architecture_layer_for_path("src/nav/adapters/dds/nav/map_out.py")["id"] == ("L3_adapter_layer")
 
@@ -480,7 +480,7 @@ def test_native_navigation_has_one_canonical_runtime_location() -> None:
     assert (nav_root / "nav_ctrl/src/nav_fsm.rs").is_file()
     assert (nav_root / "nav_geom/src/scan_grid/mod.rs").is_file()
     assert (nav_root / "nav_rt/src/bin/navd.rs").is_file()
-    assert (nav_root / "mls_core/src/bin/headless.rs").is_file()
+    assert (nav_root / "toponav/src/bin/headless.rs").is_file()
 
 
 def test_thunder_hardware_package_does_not_import_ros_compat_modules() -> None:

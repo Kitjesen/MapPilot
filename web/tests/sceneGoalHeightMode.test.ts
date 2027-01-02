@@ -224,7 +224,7 @@ test('surface height configuration is bound to the active native Product session
       api: {
         fetchRuntimeDataflow: async () => ({
           runtime_boundary: { product_session_id: responseSession },
-          run_plan: { host: { config: { octoplanner3d_support_height_m: .32 } } },
+          run_plan: { host: { config: { toponav3d_support_height_m: .32 } } },
         })
       },
       safetyEnvelopeFromRunPlan: () => null, navigationSupportHeightFromRunPlan,

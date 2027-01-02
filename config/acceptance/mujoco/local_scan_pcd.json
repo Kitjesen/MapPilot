@@ -1,7 +1,7 @@
 {
   "extends": "local_scan.json",
   "name": "mujoco_local_scan_pcd",
-  "description": "Long-range IndustrialPark SCAN navigation using direct map.pcd global planning via Rust MLS ground_query (zero octomap.ot loaded by navd).",
+  "description": "Long-range IndustrialPark SCAN navigation using direct map.pcd global planning via Rust TopoNav3D ground_query (zero octomap.ot loaded by navd).",
   "map_files": {
     "slam": "map.pcd",
     "planner": "map.pcd",
@@ -15,7 +15,7 @@
   "acceptance_scope": {
     "coverage": "component",
     "claims": [
-      "OctoPlanner3D loads and plans directly on same_source_map/map.pcd without loading octomap.ot",
+      "TopoNav3D loads and plans directly on same_source_map/map.pcd without loading octomap.ot",
       "centered PCD Z quantization aligns the z=0.00 m floor datum and lifts to support_height_m=0.45 m for SCAN",
       "MuJoCo truth odometry isolates local planning and tracking from SLAM error",
       "terminal exact Driver stop acknowledgement, zero command, authority clear, and owned-process cleanup"

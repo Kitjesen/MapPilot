@@ -1,4 +1,4 @@
-"""Keep native OctoPlanner3D defaults aligned with Product intent."""
+"""Keep native TopoNav3D defaults aligned with Product intent."""
 
 from __future__ import annotations
 
@@ -14,28 +14,28 @@ NAV_ENDPOINT_CONFIG = REPO_ROOT / "src" / "kernels" / "nav" / "nav_rt" / "src" /
 
 _CORE_OCTO_ENV_VARS = frozenset(
     {
-        "LINGTU_NAV_OCTO_SEARCH_RESOLUTION_M",
-        "LINGTU_NAV_OCTO_SURFACE_CLOSING_RADIUS_M",
-        "LINGTU_NAV_OCTO_FLOOR_CHANGE_PENALTY",
-        "LINGTU_NAV_OCTO_MAX_STEP_HEIGHT_M",
-        "LINGTU_NAV_OCTO_MAX_SLOPE",
-        "LINGTU_NAV_OCTO_MAX_ITERATIONS",
-        "LINGTU_NAV_OCTO_GROUND_SUPPORT",
+        "LINGTU_NAV_TOPO_SEARCH_RESOLUTION_M",
+        "LINGTU_NAV_TOPO_SURFACE_CLOSING_RADIUS_M",
+        "LINGTU_NAV_TOPO_FLOOR_CHANGE_PENALTY",
+        "LINGTU_NAV_TOPO_MAX_STEP_HEIGHT_M",
+        "LINGTU_NAV_TOPO_MAX_SLOPE",
+        "LINGTU_NAV_TOPO_MAX_ITERATIONS",
+        "LINGTU_NAV_TOPO_GROUND_SUPPORT",
     }
 )
 
 
-def test_native_navd_consumes_the_compiled_octoplanner_environment() -> None:
+def test_native_navd_consumes_the_compiled_toponav3d_environment() -> None:
     plan = compile_run_plan("nav", "real", robot="unitree/go2")
     env_names = {
         name
         for name in plan.native_process_environment
-        if name.startswith("LINGTU_NAV_OCTO_")
+        if name.startswith("LINGTU_NAV_TOPO_")
     }
     service = NAV_SERVICE.read_text(encoding="utf-8")
     runner = NAV_RUNNER.read_text(encoding="utf-8")
     endpoint_config = NAV_ENDPOINT_CONFIG.read_text(encoding="utf-8")
-    consumed_octo_envs = set(re.findall(r'"(LINGTU_NAV_OCTO_[A-Z0-9_]+)"', endpoint_config))
+    consumed_octo_envs = set(re.findall(r'"(LINGTU_NAV_TOPO_[A-Z0-9_]+)"', endpoint_config))
 
     assert env_names
     assert "run_nav_dds.sh" in service

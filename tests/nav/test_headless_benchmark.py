@@ -13,7 +13,7 @@ def find_headless() -> Path:
     if configured:
         candidates = [Path(configured)]
     else:
-        exe = "octoplanner3d_headless.exe" if os.name == "nt" else "octoplanner3d_headless"
+        exe = "toponav3d_headless.exe" if os.name == "nt" else "toponav3d_headless"
         candidates = [
             ROOT / "build/cargo-target/release" / exe,
             ROOT / "build/cargo-target/debug" / exe,
@@ -23,7 +23,7 @@ def find_headless() -> Path:
     for candidate in candidates:
         if candidate.is_file():
             return candidate
-    raise unittest.SkipTest("build octoplanner3d_headless or set LINGTU_HEADLESS_EXE")
+    raise unittest.SkipTest("build toponav3d_headless or set LINGTU_HEADLESS_EXE")
 
 
 def write_floor_pcd(path: Path) -> None:

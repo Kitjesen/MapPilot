@@ -68,7 +68,7 @@ impl NavdRuntime {
     pub(super) fn prune_cleared_fsm_blockages(
         &mut self,
         mono_s: f64,
-        clear_cols: Option<&[lingtu_mls_core::session::ObservedClearColumn]>,
+        clear_cols: Option<&[lingtu_toponav::session::ObservedClearColumn]>,
         allow_footprint_only: bool,
     ) {
         const BLOCKAGE_TTL_S: f64 = 120.0;
@@ -118,7 +118,7 @@ impl NavdRuntime {
         });
     }
 
-    // Feed live ray-cleared 3D columns into mls_core in memory so static obstacles
+    // Feed live ray-cleared 3D columns into toponav in memory so static obstacles
     // removed since mapping time stop blocking global routes without altering disk files.
     pub(super) fn submit_live_map_clear(&mut self, mono_s: f64, force: bool) {
         if !self.has_valid_static_map() || self.scene.cloud_count() == 0 || (mono_s - self.meta.last_tf_jump_mono_s) < 2.0 {
@@ -135,7 +135,7 @@ impl NavdRuntime {
             if let Some((pos, _)) = self.pose {
                 let (_, fresh) = self.scene.flush_plan_columns(self.last_sensor_origin, pos[2] - support_h, true, true);
                 if !fresh.is_empty() { columns = fresh; }
-                self.meta.last_mls_clear_s = mono_s;
+                self.meta.last_topo_clear_s = mono_s;
             }
         }
         if !columns.is_empty() {
@@ -145,10 +145,10 @@ impl NavdRuntime {
                 map_id: id.map_id, content_epoch: id.content_epoch, columns,
             });
         }
-        if !force && mono_s - self.meta.last_mls_clear_s >= 5.0 {
+        if !force && mono_s - self.meta.last_topo_clear_s >= 5.0 {
             if let Some((pos, _)) = self.pose {
                 self.scene.request_clear_columns(self.last_sensor_origin, pos[2] - support_h);
-                self.meta.last_mls_clear_s = mono_s;
+                self.meta.last_topo_clear_s = mono_s;
             }
         }
     }

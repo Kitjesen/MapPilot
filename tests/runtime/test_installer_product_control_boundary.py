@@ -57,7 +57,7 @@ def _write_current_run_plan(path: Path, current_path: Path) -> None:
         lifecycle={},
         native_nav={
             "control_mode": "mapping",
-            "global_planner": "octoplanner3d",
+            "global_planner": "toponav3d",
             "publish_cmd_vel": False,
             "check_obstacle": False,
             "allow_teleop_takeover": False,

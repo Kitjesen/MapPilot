@@ -75,7 +75,7 @@ def test_navd_build_wires_input_projector_and_endpoint_loop() -> None:
     cargo = _read(CARGO_TOML)
     assert 'name = "navd"' in cargo
     assert 'path = "src/bin/navd.rs"' in cargo
-    for dep in ("lingtu_nav_core", "lingtu_mls_core", "lingtu_zenoh_bus"):
+    for dep in ("lingtu_nav_core", "lingtu_toponav", "lingtu_zenoh_bus"):
         assert dep in cargo
 
 

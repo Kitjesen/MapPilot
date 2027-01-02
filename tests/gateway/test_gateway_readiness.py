@@ -523,7 +523,7 @@ def test_readiness_snapshot_includes_runtime_boundary_blockers(monkeypatch):
     assert flow["command_boundary"]["outputs"] == ["mujoco_velocity_adapter"]
     assert boundary["runtime_data_flow_stage_algorithm_interfaces"]["global_planning"] == [
         "global_planning",
-        "octoplanner3d_global_planning",
+        "toponav3d_global_planning",
     ]
     assert payload["runtime"]["summary"]["data_blockers"] == [
         "runtime_blocked:runtime_contract_data_source_mismatch",

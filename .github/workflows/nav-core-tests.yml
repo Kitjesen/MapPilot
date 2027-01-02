@@ -3,7 +3,7 @@ name: Navigation Rust tests
 on:
   push:
     paths:
-      - 'src/kernels/nav/mls_core/**'
+      - 'src/kernels/nav/toponav/**'
       - 'src/kernels/nav/nav_client/**'
       - 'src/kernels/nav/nav_core/**'
       - 'src/kernels/nav/nav_geom/**'
@@ -30,7 +30,7 @@ on:
       - '.github/workflows/nav-core-tests.yml'
   pull_request:
     paths:
-      - 'src/kernels/nav/mls_core/**'
+      - 'src/kernels/nav/toponav/**'
       - 'src/kernels/nav/nav_client/**'
       - 'src/kernels/nav/nav_core/**'
       - 'src/kernels/nav/nav_geom/**'
@@ -107,10 +107,10 @@ jobs:
           shared-key: nav-global
 
       - name: Test Rust MLS
-        run: cargo test -p lingtu_mls_core
+        run: cargo test -p lingtu_toponav
 
       - name: Build global planner binaries
-        run: cargo build --release -p lingtu_mls_core --bins
+        run: cargo build --release -p lingtu_toponav --bins
 
       # Real public point clouds with pinned endpoints; synthetic smokes alone
       # missed the 2026-11-17 vertex-pivot regression.

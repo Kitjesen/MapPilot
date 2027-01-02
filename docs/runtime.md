@@ -167,7 +167,7 @@ another planning timer or straight-line distance watchdog: the planner owns
 search termination, and the navigation executor owns motion progress and local
 recovery. Inspection owns settling, point actions, and the route failure policy.
 
-OctoPlanner owns the saved-map route and terrain constraints. LocalPlanner owns the
+TopoNav3D owns the saved-map route and terrain constraints. LocalPlanner owns the
 heading-dependent body envelope, live obstacle avoidance, and local trajectory.
 Product owns arrival tolerances; RobotConfig owns the physical body model.
 Executor supplies one identified map-frame reference, while LocalPlanner selects the

@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "dataset": {
-    "name": "OctoPlanner3D official sample point clouds",
-    "repository": "https://github.com/JackJu-HIT/OctoPlanner3D",
-    "raw_url_template": "https://raw.githubusercontent.com/JackJu-HIT/OctoPlanner3D/{commit}/{path}",
+    "name": "TopoNav3D official sample point clouds",
+    "repository": "https://github.com/JackJu-HIT/TopoNav3D",
+    "raw_url_template": "https://raw.githubusercontent.com/JackJu-HIT/TopoNav3D/{commit}/{path}",
     "commit": "9a9cc431ea905a5878975cc6fbbce6c9618b31a4",
     "license": "MIT",
     "license_path": "LICENSE"

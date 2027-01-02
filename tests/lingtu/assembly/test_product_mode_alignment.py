@@ -254,9 +254,9 @@ def test_product_claims_match_enabled_features() -> None:
     assert live_explore["requires_map"] is False
     assert live_explore["slam_mode"] == "mapping"
     assert "rolling_map_segment_execution" in tuple(explore_contract["capabilities"])
-    assert "octoplanner3d_global_planning" not in tuple(explore_contract["capabilities"])
+    assert "toponav3d_global_planning" not in tuple(explore_contract["capabilities"])
     assert mapped_explore["requires_map"] is True
     assert mapped_explore["slam_mode"] == "localization"
-    assert "octoplanner3d_global_planning" in tuple(mapped_explore_contract["capabilities"])
+    assert "toponav3d_global_planning" in tuple(mapped_explore_contract["capabilities"])
     assert "rolling_map_segment_execution" in tuple(mapped_explore_contract["capabilities"])
     assert TOPICS.exploration_snapshot in tuple(mapped_explore_contract["topics"])

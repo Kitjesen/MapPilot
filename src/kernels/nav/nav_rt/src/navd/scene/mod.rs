@@ -252,9 +252,9 @@ fn compute_local_point_heights(points_xyzh: &mut [f32], robot_ground_z: f32) {
     }
 }
 
-// Align column extraction with 0.10 m indoor MLS maps while still covering
-// 0.20 m outdoor MLS via floor-quantized deduplication in `mls_core`.
-const MLS_EXTRACT_RES_M: f64 = 0.10;
+// Align column extraction with 0.10 m indoor TopoNav3D maps while still covering
+// 0.20 m outdoor TopoNav3D via floor-quantized deduplication in `toponav`.
+const TOPO_EXTRACT_RES_M: f64 = 0.10;
 
 impl ObstacleScene3D {
     pub fn new(cfg: &NavdConfig) -> Self {
@@ -730,7 +730,7 @@ impl ObstacleScene3D {
         let body_height = (self.support_height_m + self.grid_params.clearance_above_m).max(0.55);
         self.local_map
             .extract_observed_clear_columns(
-                MLS_EXTRACT_RES_M, sensor_origin, self.max_ray_range_m.min(5.0), ground_z, body_height,
+                TOPO_EXTRACT_RES_M, sensor_origin, self.max_ray_range_m.min(5.0), ground_z, body_height,
             )
             .into_iter()
             // Fall back to ground_z when floor_z is NaN so another floor's glass never suppresses clearing.
@@ -755,7 +755,7 @@ impl ObstacleScene3D {
         let body_height = (self.support_height_m + self.grid_params.clearance_above_m).max(0.55);
         let mut cols = if self.cloud_count > 0 {
             self.local_map.extract_live_obstacle_columns_masked(
-                MLS_EXTRACT_RES_M, self.last_sensor_origin, self.max_ray_range_m.min(5.0),
+                TOPO_EXTRACT_RES_M, self.last_sensor_origin, self.max_ray_range_m.min(5.0),
                 self.last_ground_z, body_height, obstacle_bits,
             )
         } else {
@@ -767,7 +767,7 @@ impl ObstacleScene3D {
             let plane = meta.size_x * meta.size_y;
             let req_bytes = (plane * meta.size_z).div_ceil(8);
             self.depth_filter.live_obstacle_columns_filtered(
-                self.last_ground_z, body_height, MLS_EXTRACT_RES_M,
+                self.last_ground_z, body_height, TOPO_EXTRACT_RES_M,
                 |p| {
                     if obs.len() < req_bytes {
                         return true;
@@ -787,10 +787,10 @@ impl ObstacleScene3D {
                 },
             )
         } else {
-            self.depth_filter.live_obstacle_columns(self.last_ground_z, body_height, MLS_EXTRACT_RES_M)
+            self.depth_filter.live_obstacle_columns(self.last_ground_z, body_height, TOPO_EXTRACT_RES_M)
         };
         cols.extend(depth_cols);
-        cols.extend(self.glass.confirmed_columns_for_height(MLS_EXTRACT_RES_M, body_height));
+        cols.extend(self.glass.confirmed_columns_for_height(TOPO_EXTRACT_RES_M, body_height));
         cols
     }
 
@@ -1080,7 +1080,7 @@ mod grid_cache;
 
 pub use async_scene::AsyncObstacleScene;
 pub use global_worker::{
-    append_stitched_leg, mls_plan_failure_reason, plan_chain_steps, plan_multi_legs,
+    append_stitched_leg, topo_plan_failure_reason, plan_chain_steps, plan_multi_legs,
     ChainMilestone, ChainPlanOutcome, GlobalPlanWorker, LegStepErr, MultiQueryOutcome, PlanCommon,
     PlanWorkerJob, PlanWorkerReply,
 };

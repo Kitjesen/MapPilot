@@ -4,8 +4,8 @@
 use super::*;
 use lingtu_nav_mission::ChunkStep;
 
-// Require continuous grid blockage before aborting an active segment/grid goal
-// (matches DimOS `blocked_timeout_s = 2.0`), preventing single-tick flicker aborts.
+// Require continuous grid blockage (`blocked_timeout_s = 2.0`) before aborting an active
+// segment/grid goal, preventing single-tick flicker aborts.
 const GRID_GOAL_BLOCKED_TIMEOUT_S: f64 = 2.0;
 
 pub(super) fn snapped_acceptance_radius(
@@ -269,7 +269,7 @@ impl NavdRuntime {
         self.submit_live_map_clear(mono_s, true);
         let temporary_overlay = if use_fsm_overlay {
             self.prune_cleared_fsm_blockages(mono_s, None, true);
-            fsm_overlay_to_mls(&self.nav_fsm.build_overlay(self.counters.ticks, self.scene.generation()))
+            fsm_overlay_to_topo(&self.nav_fsm.build_overlay(self.counters.ticks, self.scene.generation()))
         } else {
             TemporaryOverlay::default()
         };
@@ -284,7 +284,7 @@ impl NavdRuntime {
         let job = match target {
             StaticPlanTarget::Goal { goal_xyz, goal_yaw, .. } => PlanWorkerJob::PlanGoal {
                 goal_epoch: plan_job_id, task_id, request_id, common,
-                goal: mls_pose(goal_xyz, goal_yaw), temporary_overlay, cancel,
+                goal: topo_pose(goal_xyz, goal_yaw), temporary_overlay, cancel,
             },
             StaticPlanTarget::WaypointChain { chunk, failure_policy, .. } => {
                 PlanWorkerJob::PlanWaypointChain {
@@ -1092,10 +1092,10 @@ impl NavdRuntime {
                 PlanWorkerReply::MultiQueryPlanned { request_id, start, result } => {
                     self.multi_plan_inflight.remove(&request_id);
                     let msg_out = match result {
-                        Ok(o) => self.multi_plan_result_msg(request_id.clone(), start, "octoplanner3d_rs", o),
+                        Ok(o) => self.multi_plan_result_msg(request_id.clone(), start, "toponav3d_rs", o),
                         Err(e) => msg::MultiPlanResult {
                             header: now_header(&self.map_frame), request_id: request_id.clone(),
-                            planner: "octoplanner3d_rs".to_owned(), start: msg_point(start), reason: e,
+                            planner: "toponav3d_rs".to_owned(), start: msg_point(start), reason: e,
                             ..Default::default()
                         },
                     };
@@ -1108,7 +1108,7 @@ impl NavdRuntime {
                     self.plan_query_inflight.remove(&request_id);
                     let mut msg_out = msg::PlanResult {
                         header: now_header(&self.map_frame), request_id: request_id.clone(),
-                        planner: "octoplanner3d_rs".to_owned(), start: msg_point(start), goal: msg_point(goal),
+                        planner: "toponav3d_rs".to_owned(), start: msg_point(start), goal: msg_point(goal),
                         ..Default::default()
                     };
                     match result {
@@ -1116,10 +1116,10 @@ impl NavdRuntime {
                             let ok = pr.ok && pr.reached_goal && !pr.path.is_empty();
                             msg_out.feasible = ok;
                             msg_out.start_valid = pr.meta.endpoint_failure
-                                != lingtu_mls_core::planner::LT_MLS_ENDPOINT_FAIL_START_SNAP
+                                != lingtu_toponav::planner::LT_TOPO_ENDPOINT_FAIL_START_SNAP
                                 && pr.meta.start_raw_outside_bounds == 0;
                             msg_out.elapsed_ms = pr.elapsed_ms;
-                            msg_out.reason = if ok { "ok".to_owned() } else { mls_plan_failure_reason(&pr, "empty_path") };
+                            msg_out.reason = if ok { "ok".to_owned() } else { topo_plan_failure_reason(&pr, "empty_path") };
                             if ok {
                                 msg_out.path = pr.path.iter().map(|p| msg_point([p.point.x, p.point.y, p.point.z])).collect();
                             }
@@ -1137,7 +1137,7 @@ impl NavdRuntime {
                             pts: pr.path.iter().map(|p| [p.point.x, p.point.y, p.point.z]).collect(),
                             milestones: Vec::new(), skipped: Vec::new(), is_chain: false,
                         }),
-                        Ok(pr) => Err(mls_plan_failure_reason(&pr, "plan_failed")),
+                        Ok(pr) => Err(topo_plan_failure_reason(&pr, "plan_failed")),
                         Err(reason) => Err(reason),
                     };
                     self.apply_plan_reply(plan_job_id, task_id, request_id, planned, mono_s, pubs);

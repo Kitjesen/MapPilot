@@ -1161,8 +1161,8 @@ fn runtime_run_plan_json() -> Value {
             .filter(|v| v.is_finite() && *v >= 0.0)
     };
     let mut cfg = serde_json::Map::new();
-    let support_height = env_nonneg("LINGTU_NAV_OCTO_SUPPORT_HEIGHT_M").unwrap_or(0.45);
-    cfg.insert("octoplanner3d_support_height_m".to_owned(), json!(support_height));
+    let support_height = env_nonneg("LINGTU_NAV_TOPO_SUPPORT_HEIGHT_M").unwrap_or(0.45);
+    cfg.insert("toponav3d_support_height_m".to_owned(), json!(support_height));
     for (env_key, cfg_key) in [
         ("LINGTU_NAV_COLLISION_CYLINDER_RADIUS_M", "collision_cylinder_radius_m"),
         ("LINGTU_NAV_COLLISION_CYLINDER_OFFSET_M", "collision_cylinder_offset_m"),

@@ -187,7 +187,7 @@ def _with_saved_map_env(
     updated = dict(plan.process_environment)
     updated["LINGTU_SLAM_MODE"] = "mapping" if plan.product == "map" else "localization"
     updated["LINGTU_SLAM_MAP"] = pcd_path
-    updated["OCTOPLANNER_MAP_PATH"] = "" if plan.product == "map" else pcd_path
+    updated["TOPONAV_MAP_PATH"] = "" if plan.product == "map" else pcd_path
     if plan.product == "explore":
         updated["EXPLORE_OCCUPANCY_PATH"] = (map_dir / "occupancy.npz").as_posix()
         updated["LINGTU_EXPLORE_ROUTE"] = "map"

@@ -4,7 +4,7 @@
 **Audience:** Documentation readers and planning researchers
 **Runs on:** Offline native planner evidence recorded on 2026-10-16
 
-Recorded on 2026-10-16. These six figures show LingTu's native OctoPlanner3D
+Recorded on 2026-10-16. These six figures show LingTu's native TopoNav3D
 global routes over the upstream sample point clouds. The root README uses
 200 dpi previews; each linked PDF retains the publication export with
 embedded Arial 10 pt text, vector routes and a 600 dpi raster point-cloud layer.
@@ -33,7 +33,7 @@ all Y coordinates onto one plane, so separate surfaces may overlap.
 
 ## Inputs and method
 
-The source maps are the OctoPlanner3D sample files at pinned upstream commit
+The source maps are the TopoNav3D sample files at pinned upstream commit
 `9a9cc431ea905a5878975cc6fbbce6c9618b31a4`:
 
 - `octomap/pcd_files/building2_9.pcd`: 853,227 source points;

@@ -486,7 +486,7 @@ def _make_agile_whiteboard(path: Path) -> None:
             dr.line([(x0 + 14, ny + 18), (x0 + 88, ny + 18)], fill=(66, 72, 82), width=3)
             dr.line([(x0 + 14, ny + 34), (x0 + 72, ny + 34)], fill=(96, 102, 112), width=2)
     # Right side hand-drawn robotics path diagram
-    dr.text((394, 50), "3D MLS PATH", font=f_s, fill=(42, 88, 128))
+    dr.text((394, 50), "TopoNav3D PATH", font=f_s, fill=(42, 88, 128))
     dr.ellipse((402, 84, 492, 166), outline=(42, 128, 186), width=3)
     dr.line([(406, 274), (434, 224), (464, 198), (492, 148)], fill=(214, 78, 56), width=4)
     dr.line([(402, 274), (496, 274)], fill=(62, 74, 88), width=2)
@@ -640,7 +640,7 @@ def _make_boardroom_deck(path: Path) -> None:
     draw.rectangle((0, 44, w, 47), fill=(48, 198, 242))
     draw.text((22, 9), "Q4 AUTONOMOUS NAVIGATION ARCHITECTURE", font=f_h, fill=(242, 248, 255))
     stages = [
-        ("01  3D MLS GRAPH", "Multi-level surface support", (46, 196, 242)),
+        ("01  TopoNav3D GRAPH", "Multi-level surface support", (46, 196, 242)),
         ("02  MPPI-3D + SCAN", "50 Hz collision-free rollouts", (42, 224, 152)),
         ("03  WAYPOINT FLEET", "Continuous pass-through tours", (246, 186, 56)),
     ]

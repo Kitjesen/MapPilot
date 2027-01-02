@@ -34,8 +34,8 @@ fi
 case "${LINGTU_SLAM_MODE}" in
     localization)
         case "${NAV_GLOBAL_PLANNER}" in
-            octoplanner3d)
-                : "${OCTOPLANNER_MAP_PATH:?OctoPlanner3D requires OCTOPLANNER_MAP_PATH}"
+            toponav3d)
+                : "${TOPONAV_MAP_PATH:?TopoNav3D requires TOPONAV_MAP_PATH}"
                 ;;
             *)
                 echo "ERROR: unsupported NAV_GLOBAL_PLANNER=${NAV_GLOBAL_PLANNER}" >&2
@@ -46,7 +46,7 @@ case "${LINGTU_SLAM_MODE}" in
     odometry|mapping|none)
         # Persistent unit defaults must never leak a previous saved map into a
         # map-free boot.
-        OCTOPLANNER_MAP_PATH=""
+        TOPONAV_MAP_PATH=""
         ;;
     *)
         echo "ERROR: unsupported LINGTU_SLAM_MODE=${LINGTU_SLAM_MODE}" >&2

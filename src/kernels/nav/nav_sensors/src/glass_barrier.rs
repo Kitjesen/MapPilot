@@ -1198,14 +1198,14 @@ impl GlassBarrierTracker {
 
     /// Emit `grid_m`-deduped `[x, y, z_lo, z_hi]` obstacle columns from confirmed segments.
     /// `z_lo = ground_z + 0.22` keeps columns clear of the static floor voxel band in
-    /// `mls_core::collect_live_cells` (res = 0.20 m).
+    /// `toponav::collect_live_cells` (res = 0.20 m).
     pub fn confirmed_columns(&self, grid_m: f64) -> Vec<[f64; 4]> {
         self.confirmed_columns_for_height(grid_m, 1.60)
     }
 
     /// Emit confirmed obstacle columns capped to `body_height_m` for floor-to-ceiling
     /// glass so overhead door headers/lintels above body height do not trigger
-    /// `in_static_map` suppression inside `mls_core::collect_live_cells`, while
+    /// `in_static_map` suppression inside `toponav::collect_live_cells`, while
     /// preserving elevated transom clearance (`z_lo >= ground_z + body_height_m`).
     pub fn confirmed_columns_for_height(&self, grid_m: f64, body_height_m: f64) -> Vec<[f64; 4]> {
         let (cell, h_cap) = (grid_m.max(0.10), body_height_m.clamp(0.55, 1.60));

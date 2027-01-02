@@ -294,7 +294,7 @@ impl NavdRuntime {
                             request_id: req.request_id.clone(),
                             map_path: PathBuf::from(&self.map_path),
                             identity: self.map_identity(),
-                            options: self.cfg.octo_options,
+                            options: self.cfg.topo_options,
                         });
                     }
                     self.meta.authority_label = control_mode_name(target_mode).to_owned();
@@ -322,8 +322,8 @@ impl NavdRuntime {
                     let _ = self.planner.submit(PlanWorkerJob::Prewarm {
                         request_id: req.request_id.clone(),
                         map_path: PathBuf::from(target_path),
-                        identity: MlsMapIdentity::new(target_id, target_epoch, target_frame),
-                        options: self.cfg.octo_options,
+                        identity: TopoMapIdentity::new(target_id, target_epoch, target_frame),
+                        options: self.cfg.topo_options,
                     });
                     (true, "prewarm_scheduled".to_owned())
                 } else {

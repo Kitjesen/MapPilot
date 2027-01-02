@@ -227,9 +227,9 @@ def _native_endpoint_readiness(
         (native_nav.get("global_planner") if isinstance(native_nav, Mapping) else None)
         or session.get("global_planner")
         or session.get("planner")
-        or "octoplanner3d"
+        or "toponav3d"
     ).strip().lower()
-    aliases = {"octo": "octoplanner3d", "octplanner": "octoplanner3d"}
+    aliases = {"octo": "toponav3d", "octplanner": "toponav3d"}
     global_planner = aliases.get(global_planner, global_planner)
     expected_global_planner = aliases.get(expected_global_planner, expected_global_planner)
     planner_map = str(snapshot.get("planner_map") or "").strip()
@@ -266,7 +266,7 @@ def _native_endpoint_readiness(
         else (
             plan is None
             or requires_map
-            or bool({"global_planning", "octoplanner3d_global_planning"} & required_capabilities)
+            or bool({"global_planning", "toponav3d_global_planning"} & required_capabilities)
         )
     )
     planner_map_required = requires_map if live_mode is not None else (plan is None or requires_map)

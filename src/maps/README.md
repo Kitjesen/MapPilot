@@ -19,6 +19,4 @@ bash scripts/build/build_mapd.sh
 cargo test --release -p lingtu_maps_rt -p lingtu_map_core_rs
 ```
 
-See [prune/README.md](prune/README.md) for DUFOMap cleanup details and
-[SURFACE_NOTICE](SURFACE_NOTICE) / [LICENSE-Apache-2.0](LICENSE-Apache-2.0) for
-surface-index attribution.
+See [prune/README.md](prune/README.md) for DUFOMap cleanup details.

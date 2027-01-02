@@ -12,11 +12,11 @@ def _read(path: str) -> str:
 def test_navigation_cpp_has_one_portable_build_entrypoint() -> None:
     nav_rt_toml = _read("src/kernels/nav/nav_rt/Cargo.toml")
     nav_core_toml = _read("src/kernels/nav/nav_core/Cargo.toml")
-    mls_core_toml = _read("src/kernels/nav/mls_core/Cargo.toml")
+    toponav_toml = _read("src/kernels/nav/toponav/Cargo.toml")
 
     assert 'name = "lingtu_nav_rt"' in nav_rt_toml
     assert 'name = "lingtu_nav_core"' in nav_core_toml
-    assert 'name = "lingtu_mls_core"' in mls_core_toml
+    assert 'name = "lingtu_toponav"' in toponav_toml
     assert not (ROOT / "src/nav/cpp").exists()
     assert not (ROOT / "tests/nav/cpp").exists()
     assert not (ROOT / "src/kernels/nav/nav_core_ffi").exists()
@@ -38,8 +38,8 @@ def test_navigation_runtime_install_does_not_publish_internal_headers() -> None:
         "src/maps/cpp",
         "src/maps/include",
         "src/kernels/nav/nav_core/include",
-        "src/kernels/nav/mls_core/include",
-        "src/kernels/nav/mls_core/src/ffi",
+        "src/kernels/nav/toponav/include",
+        "src/kernels/nav/toponav/src/ffi",
         "src/kernels/maps/map_core/include",
         "src/kernels/maps/map_core/src/ffi",
     ):
@@ -71,10 +71,10 @@ def test_navigation_runtime_install_does_not_publish_internal_headers() -> None:
     assert 'name = "mapd"' in maps_rt_toml
     assert 'name = "lingtu-mapctl"' in maps_rt_toml
 
-    mls_core_toml = _read("src/kernels/nav/mls_core/Cargo.toml")
-    assert "octomap_vendor" not in mls_core_toml
-    assert 'name = "octoplanner3d_headless"' in mls_core_toml
-    assert "octoplanner3d_verify_path" not in mls_core_toml
+    toponav_toml = _read("src/kernels/nav/toponav/Cargo.toml")
+    assert "octomap_vendor" not in toponav_toml
+    assert 'name = "toponav3d_headless"' in toponav_toml
+    assert "toponav3d_verify_path" not in toponav_toml
 
     package_release = _read("scripts/deploy/package_native_release.sh")
     assert "navigation runtime install must not contain C/C++ headers" in package_release
@@ -100,7 +100,7 @@ def test_endpoint_links_navigation_targets_instead_of_recompiling_sources() -> N
 
     for dep in (
         "lingtu_nav_core",
-        "lingtu_mls_core",
+        "lingtu_toponav",
         "lingtu_inspection_core_rs",
         "lingtu_explore_core_rs",
         "lingtu_map_core_rs",
@@ -111,7 +111,7 @@ def test_endpoint_links_navigation_targets_instead_of_recompiling_sources() -> N
         assert decoupled_dep not in nav_rt_toml
     for crate in (
         "src/kernels/nav/nav_core/Cargo.toml",
-        "src/kernels/nav/mls_core/Cargo.toml",
+        "src/kernels/nav/toponav/Cargo.toml",
         "src/kernels/maps/map_core/Cargo.toml",
     ):
         assert 'crate-type = ["rlib"]' in _read(crate)
@@ -119,7 +119,7 @@ def test_endpoint_links_navigation_targets_instead_of_recompiling_sources() -> N
 
 def test_navigation_algorithms_follow_domain_boundaries() -> None:
     assert not (ROOT / "src/nav/cpp").exists()
-    assert (ROOT / "src/kernels/nav/mls_core/src/session.rs").is_file()
+    assert (ROOT / "src/kernels/nav/toponav/src/session.rs").is_file()
     assert (ROOT / "src/kernels/nav/nav_local/src/local_map/mod.rs").is_file()
     assert (ROOT / "src/kernels/nav/nav_ctrl/src/mppi_3d/mod.rs").is_file()
     assert (ROOT / "src/kernels/nav/nav_ctrl/src/teleop_avoid.rs").is_file()
@@ -217,7 +217,7 @@ def test_driver_build_can_omit_test_sources_from_a_runtime_staging_tree() -> Non
 
 
 def test_global_planner_contract_does_not_expose_octomap_storage() -> None:
-    mls_session = _read("src/kernels/nav/mls_core/src/session.rs")
+    mls_session = _read("src/kernels/nav/toponav/src/session.rs")
     navd_core = _read("src/kernels/nav/nav_rt/src/navd.rs")
     map_identity = mls_session.split("pub struct MapIdentity", 1)[1].split("}", 1)[0]
 
@@ -226,7 +226,7 @@ def test_global_planner_contract_does_not_expose_octomap_storage() -> None:
     assert "octomap" not in map_identity.lower()
     assert "octomap .ot/.bt is no longer supported" in mls_session.lower()
     assert "PlannerSession" in navd_core
-    assert "MlsMapIdentity" in navd_core
+    assert "TopoMapIdentity" in navd_core
 
 
 def test_endpoint_rejects_stale_plans_and_reuses_validated_maps() -> None:
@@ -236,7 +236,7 @@ def test_endpoint_rejects_stale_plans_and_reuses_validated_maps() -> None:
     assert "PlannerSession" in navd_core
     assert "GoalReplanIdentity" in navd_bin
     assert "goal_epoch" in navd_bin
-    assert "MlsMapIdentity" in navd_bin
+    assert "TopoMapIdentity" in navd_bin
     assert "NavFsm" in navd_bin
 
 
@@ -255,14 +255,14 @@ def test_navigation_map_identity_is_runtime_bound_not_store_discovered() -> None
     assert "currentDeclaredIdentity" not in combined
 
 
-def test_only_octoplanner3d_is_the_native_global_backend() -> None:
-    mls_cargo = _read("src/kernels/nav/mls_core/Cargo.toml")
+def test_only_toponav3d_is_the_native_global_backend() -> None:
+    mls_cargo = _read("src/kernels/nav/toponav/Cargo.toml")
     navd_core = _read("src/kernels/nav/nav_rt/src/navd.rs")
 
     assert not (ROOT / "src/nav/cpp").exists()
     assert "lingtu_nav_far" not in mls_cargo
     assert "GlobalPlannerBackend::Far" not in navd_core
-    assert "lingtu_mls_core::session::" in navd_core
+    assert "lingtu_toponav::session::" in navd_core
     assert "PlannerSession" in navd_core
 
 
@@ -270,8 +270,8 @@ def test_far_cpp_namespace_avoids_windows_far_macro() -> None:
     assert not (ROOT / "src/nav/cpp").exists()
 
 
-def test_octoplanner_product_source_has_one_canonical_location() -> None:
-    canonical = ROOT / "src/kernels/nav/mls_core"
+def test_toponav3d_product_source_has_one_canonical_location() -> None:
+    canonical = ROOT / "src/kernels/nav/toponav"
 
     assert not (ROOT / "src/nav/cpp").exists()
     assert (canonical / "Cargo.toml").is_file()
@@ -311,7 +311,7 @@ def test_build_and_ci_use_the_canonical_navigation_cpp_root() -> None:
     assert native_ci.count("src/kernels/nav/nav_rt/**") == 2
     assert "cmake --install build/nav_endpoint" not in native_ci
     assert "-S src/nav/cpp" not in portable_ci
-    assert "cargo build --release -p lingtu_mls_core --bins" in portable_ci
+    assert "cargo build --release -p lingtu_toponav --bins" in portable_ci
     assert (
         "cargo test -p lingtu_nav_rt -p lingtu_nav_geom -p lingtu_nav_local "
         "-p lingtu_nav_ctrl -p lingtu_nav_core -p lingtu_inspection_core_rs "

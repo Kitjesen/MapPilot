@@ -5,7 +5,7 @@ and package qualification records.
 
 ## Contents
 
-- `data/`: retained SLAM datasets and OctoPlanner3D fixtures.
+- `data/`: retained SLAM datasets and TopoNav3D fixtures.
 - `slam/`: trajectory formats, metrics, dataset manifests, and inspection
   localization readiness checks.
 - `package_qualifications/`: versioned qualification records and their evidence.

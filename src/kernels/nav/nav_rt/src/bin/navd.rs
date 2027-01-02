@@ -1,5 +1,5 @@
 //! Pure-Rust `navd` navigation daemon directly backed by `lingtu_nav_core`,
-//! `lingtu_mls_core_rs`, `lingtu_inspection_core_rs`, and `lingtu_zenoh_bus`.
+//! `lingtu_toponav_rs`, `lingtu_inspection_core_rs`, and `lingtu_zenoh_bus`.
 
 #![recursion_limit = "256"]
 
@@ -22,7 +22,7 @@ use lingtu_map_core_rs::terrain_semantics::{
     decode_snapshot, read_terrain_semantics, CombinedTerrainSemantics, TerrainCostParams,
     TerrainSemanticsGrid, TERRAIN_SEMANTICS_FILENAME,
 };
-use lingtu_mls_core::session::{MapIdentity as MlsMapIdentity, TemporaryOverlay};
+use lingtu_toponav::session::{MapIdentity as TopoMapIdentity, TemporaryOverlay};
 use lingtu_nav_client::client::{now_header, now_unix_ns};
 use lingtu_nav_core::control::{
     cmd_safety_reason_cstr, linear_speed, LtNavSmootherConfig, LtNavSmootherState, LtNavTwist,
@@ -52,7 +52,7 @@ use lingtu_nav_core::teleop_avoid::{TeleopAvoidOutcome, TeleopAvoidPlanner};
 use lingtu_nav_rt::geofence::GeofenceStore;
 use lingtu_nav_rt::navd::{
     build_final_eval_input, build_path_msg, control_mode_name, flatten_path_xyz,
-    fsm_overlay_to_mls, is_tf_jump_thresh, load_estop_latch, mls_plan_failure_reason, mls_pose,
+    fsm_overlay_to_topo, is_tf_jump_thresh, load_estop_latch, topo_plan_failure_reason, topo_pose,
     normalize_angle, now_boottime_ns, optional_yaw_from_quat, plan_chain_steps,
     plan_execution_segment_3d, plan_multi_legs, read_host_boot_id, save_estop_latch, twist_to_msg,
     yaw_from_quat, ActiveRoute, AsyncObstacleScene, ChainMilestone, ExecutionGrid,
@@ -156,7 +156,7 @@ struct NavdMeta {
     last_odom_rel_s: f64,
     pending_cloud: Option<(msg::PointCloud2, u8)>,
     has_health_pub: bool,
-    last_mls_clear_s: f64,
+    last_topo_clear_s: f64,
     last_tf_jump_mono_s: f64,
     teleop_detour_path_active: bool,
     last_operator_takeover: bool,
@@ -199,7 +199,7 @@ impl NavdMeta {
             authority_label: control_mode_name(control_mode).to_owned(),
             semantic_view_frame_epoch: 1,
             loop_history_first_seq: 1,
-            last_mls_clear_s: -10.0,
+            last_topo_clear_s: -10.0,
             last_tf_jump_mono_s: -10.0,
             last_waypoint_status_pub_s: -10.0,
             last_local_path_pub_s: -10.0,
@@ -431,8 +431,8 @@ impl NavdRuntime {
         });
     }
 
-    fn octo_options_for_radius(&self, requested_radius_m: f64) -> lingtu_mls_core::planner::LtMlsPlannerConfig {
-        let mut opts = self.cfg.octo_options;
+    fn topo_options_for_radius(&self, requested_radius_m: f64) -> lingtu_toponav::planner::LtTopoPlannerConfig {
+        let mut opts = self.cfg.topo_options;
         if requested_radius_m.is_finite() && requested_radius_m > 0.01 {
             let max_snap = requested_radius_m.max(0.30);
             let base_xy = if opts.terminal_goal_xy_tolerance_m > 0.0 {
@@ -527,9 +527,9 @@ impl NavdRuntime {
         PlanCommon {
             map_path: PathBuf::from(&self.map_path),
             identity: self.map_identity(),
-            start: mls_pose(start.0, start.1),
-            options: self.octo_options_for_radius(radius_m),
-            no_go: self.geofence.mls_no_go_regions(),
+            start: topo_pose(start.0, start.1),
+            options: self.topo_options_for_radius(radius_m),
+            no_go: self.geofence.topo_no_go_regions(),
             live_obstacles: self.live_obstacle_columns_for_plan(),
             terrain_semantics: self.current_terrain_for_plan(),
         }
@@ -568,7 +568,7 @@ impl NavdRuntime {
         }
     }
 
-    // Proactively submit a background OctoPlanner3D replan when a newly confirmed
+    // Proactively submit a background TopoNav3D replan when a newly confirmed
     // glass segment intersects or blocks the active reference path ahead.
     fn check_glass_corridor_replan(&mut self, mono_s: f64) {
         let tel = self.scene.telemetry();
@@ -616,10 +616,10 @@ impl NavdRuntime {
         }
     }
 
-    fn map_identity(&self) -> MlsMapIdentity {
+    fn map_identity(&self) -> TopoMapIdentity {
         let id = if self.map_id.is_empty() { "active_map" } else { &self.map_id };
         let frame = if self.map_frame.is_empty() { "map" } else { &self.map_frame };
-        MlsMapIdentity::new(id, self.map_content_epoch.max(1), frame)
+        TopoMapIdentity::new(id, self.map_content_epoch.max(1), frame)
     }
 
     fn on_steep_stair(&self, pos: [f64; 3]) -> bool {

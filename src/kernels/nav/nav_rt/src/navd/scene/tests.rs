@@ -11,7 +11,7 @@ fn detour_avoids_pitched_front_dyn() {
     cfg.collision_cylinder_offset_m = 0.19;
     cfg.collision_clearance_below_m = 0.10;
     cfg.collision_clearance_above_m = 0.24;
-    cfg.octo_options.support_height_m = 0.35;
+    cfg.topo_options.support_height_m = 0.35;
 
     let n_bits = 120 * 80 * 40;
     let bytes = (n_bits + 7) / 8;
@@ -78,7 +78,7 @@ fn path_segment_uses_obs_layers() {
     cfg.collision_cylinder_offset_m = 0.19;
     cfg.collision_clearance_below_m = 0.10;
     cfg.collision_clearance_above_m = 0.24;
-    cfg.octo_options.support_height_m = 0.35;
+    cfg.topo_options.support_height_m = 0.35;
 
     let (sx, sy, sz, res) = (80usize, 40usize, 40usize, 0.05_f64);
     let plane = sx * sy;
@@ -166,7 +166,7 @@ fn detour_blocks_stair_cliff() {
     cfg.collision_cylinder_offset_m = 0.19;
     cfg.collision_clearance_below_m = 0.10;
     cfg.collision_clearance_above_m = 0.24;
-    cfg.octo_options.support_height_m = 0.35;
+    cfg.topo_options.support_height_m = 0.35;
 
     let (sx, sy, sz, res) = (120usize, 80usize, 48usize, 0.05_f64);
     let plane = sx * sy;
@@ -246,7 +246,7 @@ fn detour_target_approach_yaw() {
     cfg.lower_body_half_width_m = 0.22;
     cfg.collision_clearance_below_m = 0.10;
     cfg.collision_clearance_above_m = 0.30;
-    cfg.octo_options.support_height_m = 0.35;
+    cfg.topo_options.support_height_m = 0.35;
 
     let (sx, sy, sz, res) = (100usize, 100usize, 32usize, 0.05_f64);
     let plane = sx * sy;
@@ -377,11 +377,11 @@ fn plan_queue_priority_coalesce() {
         clear_min_z: 0.1,
         clear_max_z: 1.0,
     };
-    let id = MlsMapIdentity::new("m1", 1, "map");
+    let id = TopoMapIdentity::new("m1", 1, "map");
     let opts = default_planner_config();
-    let zero_pose = mls_pose([0.0, 0.0, 0.35], 0.0);
+    let zero_pose = topo_pose([0.0, 0.0, 0.35], 0.0);
 
-    let mk_common = |path: &str, identity: MlsMapIdentity| PlanCommon {
+    let mk_common = |path: &str, identity: TopoMapIdentity| PlanCommon {
         map_path: PathBuf::from(path),
         identity,
         start: zero_pose,
@@ -436,11 +436,11 @@ fn prewarm_runs_before_clear_observed() {
         clear_min_z: 0.22,
         clear_max_z: 0.99,
     };
-    let id = MlsMapIdentity::new("m2", 2, "map");
+    let id = TopoMapIdentity::new("m2", 2, "map");
     let opts = default_planner_config();
-    let zero_pose = mls_pose([0.0, 0.0, 0.35], 0.0);
+    let zero_pose = topo_pose([0.0, 0.0, 0.35], 0.0);
 
-    let mk_common = |path: &str, identity: MlsMapIdentity| PlanCommon {
+    let mk_common = |path: &str, identity: TopoMapIdentity| PlanCommon {
         map_path: PathBuf::from(path),
         identity,
         start: zero_pose,
@@ -561,7 +561,7 @@ fn support_cache_wired_scenes() {
     let mut cfg = NavdConfig::default();
     cfg.obstacle_voxel_size_m = 0.08;
     cfg.sensor_offset_z_m = 0.35;
-    cfg.octo_options.support_height_m = 0.35;
+    cfg.topo_options.support_height_m = 0.35;
 
     let mut pts = Vec::new();
     for ix in -12..=18 {
@@ -671,7 +671,7 @@ fn support_cache_wired_scenes() {
     });
 }
 
-// Column extractors must sample at 0.10 m resolution so adjacent 0.10 m indoor MLS cells
+// Column extractors must sample at 0.10 m resolution so adjacent 0.10 m indoor TopoNav3D cells
 // are both populated instead of leaving a 0.20 m checkerboard gap.
 #[test]
 fn extract_cols_use_ten_cm_res() {

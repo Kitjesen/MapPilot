@@ -144,7 +144,7 @@ pub(super) fn run(cfg: NavdConfig) -> Result<(), String> {
             request_id: "startup-prewarm".to_owned(),
             map_path: PathBuf::from(&rt.map_path),
             identity: rt.map_identity(),
-            options: rt.cfg.octo_options,
+            options: rt.cfg.topo_options,
         });
     }
 
@@ -460,7 +460,7 @@ pub(super) fn run(cfg: NavdConfig) -> Result<(), String> {
                         request_id: format!("maps_state_epoch_{}", rt.map_content_epoch),
                         map_path: PathBuf::from(&rt.map_path),
                         identity: rt.map_identity(),
-                        options: rt.cfg.octo_options,
+                        options: rt.cfg.topo_options,
                     });
                 }
             }

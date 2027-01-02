@@ -109,7 +109,7 @@ def test_nav_product_compiles_native_endpoint_motion_parameters() -> None:
         "LINGTU_NAV_GOAL_REACHED_M": "0.28",
         "LINGTU_NAV_GOAL_HEIGHT_TOLERANCE_M": "0.75",
         "LINGTU_NAV_CONTROL_MODE": "autonomy",
-        "NAV_GLOBAL_PLANNER": "octoplanner3d",
+        "NAV_GLOBAL_PLANNER": "toponav3d",
         "LINGTU_NAV_LOCAL_PLANNER_BACKEND": "scan",
         "LINGTU_NAV_PUBLISH_CMD_VEL": "1",
         "LINGTU_NAV_CHECK_OBSTACLE": "1",
@@ -129,7 +129,7 @@ def test_nav_product_compiles_native_endpoint_motion_parameters() -> None:
         "LINGTU_NAV_COLLISION_CYLINDER_RADIUS_M": "0.25",
         "LINGTU_NAV_COLLISION_CYLINDER_OFFSET_M": "0.19",
         "LINGTU_NAV_MAX_STEP_HEIGHT_M": "0.23",
-        "LINGTU_NAV_OCTO_MAX_STEP_HEIGHT_M": "0.25",
+        "LINGTU_NAV_TOPO_MAX_STEP_HEIGHT_M": "0.25",
         "LINGTU_NAV_LOWER_BODY_HALF_LENGTH_M": "0.38",
         "LINGTU_NAV_LOWER_BODY_HALF_WIDTH_M": "0.17",
         "LINGTU_NAV_WHEELBASE_HALF_LENGTH_M": "0.22",
@@ -141,7 +141,7 @@ def test_nav_product_compiles_native_endpoint_motion_parameters() -> None:
         "LINGTU_NAV_SENSOR_OFFSET_Z_M": "0.20262",
     }
     assert expected_environment.items() <= payload["environment"].items()
-    assert payload["native_nav"]["global_planner"] == "octoplanner3d"
+    assert payload["native_nav"]["global_planner"] == "toponav3d"
     assert payload["native_nav"]["local_planner"] == "scan"
     assert payload["native_nav"]["recovery"] == {"translation_speed_mps": 0.5}
     assert not any(
@@ -171,37 +171,37 @@ def test_go2_collision_hard_margin_reaches_native_endpoint() -> None:
 def test_go2_standing_height_reaches_native_planner() -> None:
     compiled = compile_native_nav_config("nav", _compiled_product_config("nav"))
 
-    assert compiled.environment["LINGTU_NAV_OCTO_SEARCH_RESOLUTION_M"] == "0.4"
-    assert compiled.environment["LINGTU_NAV_OCTO_SURFACE_CLOSING_RADIUS_M"] == "0.6"
-    assert compiled.environment["LINGTU_NAV_OCTO_SUPPORT_HEIGHT_M"] == "0.35"
-    assert compiled.environment["LINGTU_NAV_OCTO_SUPPORT_HEIGHT_TOLERANCE_M"] == "0.05"
-    assert compiled.environment["LINGTU_NAV_OCTO_DIRECT_SUPPORT_ONLY"] == "0"
-    assert "LINGTU_NAV_OCTO_SURFACE_MAX_HOLE_AREA_M2" not in compiled.environment
-    assert "LINGTU_NAV_OCTO_SURFACE_MAX_SLOPE" not in compiled.environment
-    assert "LINGTU_NAV_OCTO_ROBOT_RADIUS_M" not in compiled.environment
+    assert compiled.environment["LINGTU_NAV_TOPO_SEARCH_RESOLUTION_M"] == "0.4"
+    assert compiled.environment["LINGTU_NAV_TOPO_SURFACE_CLOSING_RADIUS_M"] == "0.6"
+    assert compiled.environment["LINGTU_NAV_TOPO_SUPPORT_HEIGHT_M"] == "0.35"
+    assert compiled.environment["LINGTU_NAV_TOPO_SUPPORT_HEIGHT_TOLERANCE_M"] == "0.05"
+    assert compiled.environment["LINGTU_NAV_TOPO_DIRECT_SUPPORT_ONLY"] == "0"
+    assert "LINGTU_NAV_TOPO_SURFACE_MAX_HOLE_AREA_M2" not in compiled.environment
+    assert "LINGTU_NAV_TOPO_SURFACE_MAX_SLOPE" not in compiled.environment
+    assert "LINGTU_NAV_TOPO_ROBOT_RADIUS_M" not in compiled.environment
     assert compiled.environment["LINGTU_NAV_COLLISION_CYLINDER_RADIUS_M"] == "0.25"
     assert compiled.environment["LINGTU_NAV_COLLISION_CYLINDER_OFFSET_M"] == "0.19"
-    assert compiled.environment["LINGTU_NAV_OCTO_TERMINAL_GOAL_TOLERANCE_M"] == "0.5"
-    assert compiled.environment["LINGTU_NAV_OCTO_TERMINAL_GOAL_XY_TOLERANCE_M"] == "0.35"
-    assert compiled.environment["LINGTU_NAV_OCTO_TERMINAL_GOAL_Z_TOLERANCE_M"] == "0.75"
+    assert compiled.environment["LINGTU_NAV_TOPO_TERMINAL_GOAL_TOLERANCE_M"] == "0.5"
+    assert compiled.environment["LINGTU_NAV_TOPO_TERMINAL_GOAL_XY_TOLERANCE_M"] == "0.35"
+    assert compiled.environment["LINGTU_NAV_TOPO_TERMINAL_GOAL_Z_TOLERANCE_M"] == "0.75"
 
 
 @pytest.mark.parametrize("tolerance", [0.25, 0.45])
 def test_snapped_global_goal_uses_explicit_planner_tolerance(tolerance: float) -> None:
     config = _compiled_product_config("nav")
-    config["native_nav"]["octoplanner3d_terminal_goal_xy_tolerance_m"] = tolerance
+    config["native_nav"]["toponav3d_terminal_goal_xy_tolerance_m"] = tolerance
     compiled = compile_native_nav_config("nav", config)
 
-    assert float(compiled.environment["LINGTU_NAV_OCTO_TERMINAL_GOAL_XY_TOLERANCE_M"]) == tolerance
+    assert float(compiled.environment["LINGTU_NAV_TOPO_TERMINAL_GOAL_XY_TOLERANCE_M"]) == tolerance
 
 
 def test_snapped_global_goal_does_not_change_execution_arrival_tolerance() -> None:
     config = _compiled_product_config("nav")
-    config["native_nav"]["octoplanner3d_terminal_goal_xy_tolerance_m"] = 0.35
+    config["native_nav"]["toponav3d_terminal_goal_xy_tolerance_m"] = 0.35
     compiled = compile_native_nav_config("nav", config)
 
     assert compiled.environment["LINGTU_NAV_GOAL_REACHED_M"] == "0.28"
-    assert compiled.environment["LINGTU_NAV_OCTO_TERMINAL_GOAL_XY_TOLERANCE_M"] == "0.35"
+    assert compiled.environment["LINGTU_NAV_TOPO_TERMINAL_GOAL_XY_TOLERANCE_M"] == "0.35"
 
 
 @pytest.mark.parametrize("env", ["real", "sim"])
@@ -330,18 +330,18 @@ def test_native_nav_config_accepts_scan_as_second_local_backend() -> None:
         )
 
 
-def test_scan_octoplanner_radius_follows_collision_cylinder_not_a_separate_override() -> None:
+def test_scan_toponav3d_radius_follows_collision_cylinder_not_a_separate_override() -> None:
     compiled = compile_native_nav_config(
         "nav",
         {
             "native_control_mode": "autonomy",
-            "octoplanner3d_robot_radius": 0.2,
+            "toponav3d_robot_radius": 0.2,
             "collision_cylinder_radius_m": 0.4,
         },
     )
 
     # navd derives the global body from the collision cylinder; no second radius is sent.
-    assert "LINGTU_NAV_OCTO_ROBOT_RADIUS_M" not in compiled.environment
+    assert "LINGTU_NAV_TOPO_ROBOT_RADIUS_M" not in compiled.environment
     assert compiled.environment["LINGTU_NAV_COLLISION_CYLINDER_RADIUS_M"] == "0.4"
 
 
@@ -352,7 +352,7 @@ def test_scan_octoplanner_radius_follows_collision_cylinder_not_a_separate_overr
         (0.25, 0.18),
     ],
 )
-def test_scan_octoplanner_radius_follows_the_collision_cylinder(
+def test_scan_toponav3d_radius_follows_the_collision_cylinder(
     radius: float, offset: float
 ) -> None:
     compiled = compile_native_nav_config(
@@ -396,20 +396,20 @@ def test_scan_global_corridor_uses_robot_width_and_vertical_clearance(
 def test_global_profile_keeps_platform_support_and_decouples_slope(product: str, robot: str) -> None:
     config = _compiled_product_config(product, robot)
     compiled = compile_native_nav_config(product, config)
-    assert "octoplanner3d_max_slope" not in config
-    assert float(compiled.environment["LINGTU_NAV_OCTO_MAX_SLOPE"]) == 0.0
+    assert "toponav3d_max_slope" not in config
+    assert float(compiled.environment["LINGTU_NAV_TOPO_MAX_SLOPE"]) == 0.0
     for field in ("support_height_m", "support_height_tolerance_m"):
-        env = "LINGTU_NAV_OCTO_" + field.upper()
-        assert float(compiled.environment[env]) == pytest.approx(config["octoplanner3d_" + field])
+        env = "LINGTU_NAV_TOPO_" + field.upper()
+        assert float(compiled.environment[env]) == pytest.approx(config["toponav3d_" + field])
 
 
 @pytest.mark.parametrize("requested", [0.1, 0.44, 0.7])
 def test_scan_uses_one_body_radius(requested: float) -> None:
     config = _compiled_product_config("nav")
-    config["native_nav"]["octoplanner3d_robot_radius"] = requested
+    config["native_nav"]["toponav3d_robot_radius"] = requested
     compiled = compile_native_nav_config("nav", config)
 
-    assert "LINGTU_NAV_OCTO_ROBOT_RADIUS_M" not in compiled.environment
+    assert "LINGTU_NAV_TOPO_ROBOT_RADIUS_M" not in compiled.environment
     assert compiled.parameters["collision_cylinder_radius_m"] == 0.25
     assert compiled.parameters["collision_cylinder_offset_m"] == 0.19
 
@@ -622,7 +622,7 @@ def test_teleop_avoid_compiles_assisted_planner_parameters() -> None:
                 "LINGTU_NAV_WHEELBASE_HALF_LENGTH_M": "0.22",
                 "LINGTU_NAV_TRACK_HALF_WIDTH_M": "0.14",
                 "LINGTU_NAV_MAX_STEP_HEIGHT_M": "0.23",
-                "LINGTU_NAV_OCTO_MAX_STEP_HEIGHT_M": "0.25",
+                "LINGTU_NAV_TOPO_MAX_STEP_HEIGHT_M": "0.25",
                 "LINGTU_NAV_MAX_CLIMB_PITCH_RAD": "0.72",
                 "LINGTU_NAV_MIN_TREAD_DEPTH_M": "0.2",
             },
@@ -635,7 +635,7 @@ def test_teleop_avoid_compiles_assisted_planner_parameters() -> None:
                 "LINGTU_NAV_WHEELBASE_HALF_LENGTH_M": "0.35",
                 "LINGTU_NAV_TRACK_HALF_WIDTH_M": "0.23",
                 "LINGTU_NAV_MAX_STEP_HEIGHT_M": "0.25",
-                "LINGTU_NAV_OCTO_MAX_STEP_HEIGHT_M": "0.25",
+                "LINGTU_NAV_TOPO_MAX_STEP_HEIGHT_M": "0.25",
                 "LINGTU_NAV_MAX_CLIMB_PITCH_RAD": "0.65",
                 "LINGTU_NAV_MIN_TREAD_DEPTH_M": "0.22",
             },
@@ -661,7 +661,7 @@ def test_bare_all_terrain_defaults() -> None:
     ):
         assert key not in env
     assert env["LINGTU_NAV_MAX_STEP_HEIGHT_M"] == "0.25"
-    assert env["LINGTU_NAV_OCTO_MAX_STEP_HEIGHT_M"] == "0.25"
+    assert env["LINGTU_NAV_TOPO_MAX_STEP_HEIGHT_M"] == "0.25"
 
 
 # Explicit native_nav step override wins; unset/0 octo step falls back to robot geometry.
@@ -670,18 +670,18 @@ def test_step_height_precedence() -> None:
     cfg["native_nav"]["max_step_height_m"] = 0.21
     overridden = compile_native_nav_config("nav", cfg).environment
     assert overridden["LINGTU_NAV_MAX_STEP_HEIGHT_M"] == "0.21"
-    assert overridden["LINGTU_NAV_OCTO_MAX_STEP_HEIGHT_M"] == "0.25"
+    assert overridden["LINGTU_NAV_TOPO_MAX_STEP_HEIGHT_M"] == "0.25"
 
     fallback = compile_native_nav_config(
         "nav",
         {
             "native_control_mode": "autonomy",
             "max_step_height_m": 0.23,
-            "native_nav": {"octoplanner3d_max_step_height": 0.0},
+            "native_nav": {"toponav3d_max_step_height": 0.0},
         },
     ).environment
     assert fallback["LINGTU_NAV_MAX_STEP_HEIGHT_M"] == "0.23"
-    assert fallback["LINGTU_NAV_OCTO_MAX_STEP_HEIGHT_M"] == "0.23"
+    assert fallback["LINGTU_NAV_TOPO_MAX_STEP_HEIGHT_M"] == "0.23"
 
 
 @pytest.mark.parametrize(

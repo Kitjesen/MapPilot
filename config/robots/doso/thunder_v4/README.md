@@ -32,9 +32,9 @@ not to the top of the robot or the LiDAR. The nominal matching band is
 a maximum pit depth or a qualified step-climbing capability.
 
 Real Product assembly passes these two fields through RunPlan to
-`LINGTU_NAV_OCTO_SUPPORT_HEIGHT_M` and
-`LINGTU_NAV_OCTO_SUPPORT_HEIGHT_TOLERANCE_M`. Previously both resolved to zero.
-OctoPlanner uses the height to find support and lift ground routes to body-origin
+`LINGTU_NAV_TOPO_SUPPORT_HEIGHT_M` and
+`LINGTU_NAV_TOPO_SUPPORT_HEIGHT_TOLERANCE_M`. Previously both resolved to zero.
+TopoNav3D uses the height to find support and lift ground routes to body-origin
 routes; SCAN consumes those routes through the existing height conversion.
 This configuration does not command the robot's standing posture. A newly
 compiled RunPlan is required; an already-running process retains its old values.
