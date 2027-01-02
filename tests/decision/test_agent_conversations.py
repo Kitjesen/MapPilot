@@ -157,17 +157,17 @@ def test_visual_timeline(agent, monkeypatch):
     assert not saved["approvals"] and not commands
 
 
-def test_conversation_exposes_owned_person_follow_tool(agent, monkeypatch):
+def test_conversation_exposes_owned_navigation_tools_without_legacy_follow(agent, monkeypatch):
     async def runner(tools, instructions, **kwargs):
         names = {tool["function"]["name"] for tool in tools}
-        assert "follow_person" in names
-        assert "Continuous following is available only through follow_person" in instructions
+        assert "follow_person" not in names
+        assert "find_object" in names
         assert "When a task is incomplete" in instructions
-        return TurnResult("reply", "可以跟随指定人员。", [])
+        return TurnResult("reply", "可以执行语义导航任务。", [])
 
     monkeypatch.setattr("decision.tasks.sdk_agent.run_turn", runner)
     cid = agent.create_conversation()["conversation_id"]
-    turn = submit(agent, cid, "follow-tool", "跟随穿红衣服的人", permission_mode="read_only")
+    turn = submit(agent, cid, "nav-tool", "找一下杯子", permission_mode="read_only")
     assert turn["state"] == "completed"
 
 

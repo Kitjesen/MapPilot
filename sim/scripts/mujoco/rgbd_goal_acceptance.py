@@ -22,12 +22,10 @@ from sim.compat.engine.core.sensor import CameraConfig
 from sim.compat.engine.mujoco.engine import MuJoCoEngine, resolve_scene_asset_paths
 from sim.scripts.mujoco import native_navigation_acceptance as native
 
-from decision.modules.visual_servo import VisualServoModule
 from lingtu.assembly.compile_plan import compile_run_plan
 from perception.backends import RgbdObservationSource
 from perception.detection.detector_base import Detection2D
 from runtime.msgs.geometry import Pose, PoseStamped, Quaternion, Vector3
-from runtime.msgs.semantic import Detection3D, SemanticObservation
 from runtime.msgs.sensor import CameraIntrinsics, Image, ImageFormat
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -112,47 +110,24 @@ def project_selected_goal(
     if len(detections) != 1:
         raise ValueError("selected_region_has_no_valid_depth")
     target = detections[0]
-    servo = VisualServoModule(product_session_id=product_session_id)
-    servo.setup()
-    goals = []
-    servo.goal_pose._add_callback(goals.append)
-    try:
-        servo._on_servo_target("find:selected_target")
-        servo.observation._deliver(
-            SemanticObservation(
-                product_session_id=product_session_id,
-                sequence=1,
-                source_ts=stamp,
-                completed_ts=time.time(),
-                source_generation=1,
-                map_id=map_id,
-                content_epoch=int(content_epoch),
-                status="positive",
-                image=color,
-                depth=depth,
-                camera_info=camera_info,
-                robot_pose=PoseStamped(
-                    pose=robot_pose.pose,
-                    frame_id=robot_pose.frame_id,
-                    ts=stamp,
-                ),
-                map_from_camera=np.asarray(map_from_camera, dtype=np.float64).copy(),
-                detections=(
-                    Detection3D(
-                        label=target.label,
-                        confidence=target.score,
-                        position=Vector3(*map(float, target.position)),
-                        bbox_2d=list(map(float, bbox)),
-                        ts=stamp,
-                    ),
-                ),
-            )
-        )
-        if len(goals) != 1:
-            raise ValueError("visual_servo_did_not_publish_one_goal")
-        return target, goals[0].goal
-    finally:
-        servo.stop()
+    target_distance = 1.5
+    rx, ry, rz = float(robot_pose.x), float(robot_pose.y), float(robot_pose.z)
+    tx, ty = float(target.position[0]), float(target.position[1])
+    dx, dy = tx - rx, ty - ry
+    dist = math.hypot(dx, dy)
+    if dist <= target_distance or dist < 1e-6:
+        gx, gy = rx, ry
+    else:
+        travel = dist - target_distance
+        gx = rx + dx / dist * travel
+        gy = ry + dy / dist * travel
+    yaw = math.atan2(gy - ry, gx - rx)
+    goal = PoseStamped(
+        pose=Pose(position=Vector3(gx, gy, rz), orientation=Quaternion.from_yaw(yaw)),
+        frame_id=robot_pose.frame_id or "map",
+        ts=stamp,
+    )
+    return target, goal
 
 
 def prepare(out: Path, map_dir: Path, case: str, bbox):

@@ -94,8 +94,7 @@ _AGENT_SKILL_BLOCKLIST = {
     "stop_navigation",
     "cancel_mission",
     "start_inspection",
-    "navigate_to_deg", "find_object", "guide_to", "follow_person", "stop_servo",
-    "start_follow", "cancel_follow_task",
+    "navigate_to_deg", "find_object", "guide_to",
     "run_agent_task", "cancel_agent_task",
     "vla_navigate", "go_to_tag",  # these adapters do not carry Agent task ownership
 }
@@ -109,11 +108,9 @@ class AgentRun:
     future: concurrent.futures.Future | None = None
     planner: Any = None
     planner_revision: int | None = None
-    follow_ref: dict[str, str] | None = None
     motion_attempted: bool = False
     motion_submitted: bool = False
     motion_success: bool = False
-    follow_submitted: bool = False
     persistent_task: bool = False
     domain_task_id: str = ""
     domain_task_type: str = ""
@@ -972,8 +969,8 @@ class AgentPlannerModule(Module, layer=4):
         domain_status: dict[str, Any] | None,
     ) -> bool:
         has_domain_task = bool(run.domain_task_id) and run.domain_task_type != "waypoints"
-        # Follow and inspection can dwell IDLE mid-task; reserve global nav fallback for plain nav/waypoints.
-        if run.follow_ref is None and not has_domain_task and self._nav_stop_confirmed(run):
+        # Inspection can dwell IDLE mid-task; reserve global nav fallback for plain nav/waypoints.
+        if not has_domain_task and self._nav_stop_confirmed(run):
             return True
         if (
             not has_domain_task
@@ -1146,7 +1143,7 @@ class AgentPlannerModule(Module, layer=4):
             if not self._nav_or_dom_stop_confirmed(run, navigation, domain_status):
                 return
             run.motion_submitted = False
-            if run.follow_ref is not None or (bool(run.domain_task_id) and run.domain_task_type != "waypoints"):
+            if bool(run.domain_task_id) and run.domain_task_type != "waypoints":
                 run.domain_completion_reported = True
             self._clear_stop_wait(run, confirmed=True)
 
@@ -1416,13 +1413,13 @@ class AgentPlannerModule(Module, layer=4):
             run is not None
             and not already_dom_stopped
             and not (self._guide.active and self._guide_owner_run_id == run.run_id)
-            and (run.motion_submitted or bool(run.domain_task_id) or run.follow_ref is not None)
+            and (run.motion_submitted or bool(run.domain_task_id))
         ):
             nav_st = self._motion_status(run)
             dom_st = self._domain_task_status(run)
             if self._nav_or_dom_stop_confirmed(run, nav_st, dom_st):
                 run.motion_submitted = False
-                if run.follow_ref is not None or (bool(run.domain_task_id) and run.domain_task_type != "waypoints"):
+                if bool(run.domain_task_id) and run.domain_task_type != "waypoints":
                     run.domain_completion_reported = True
                 self._clear_stop_wait(run, confirmed=True)
             else:
@@ -1525,8 +1522,7 @@ class AgentPlannerModule(Module, layer=4):
         ):
             return True
         if run.state in {"cancelled", "failed"} and (
-            run.follow_ref is not None
-            or (bool(run.domain_task_id) and run.domain_task_type != "waypoints")
+            bool(run.domain_task_id) and run.domain_task_type != "waypoints"
         ):
             return not self._run_stop_confirmed(run, self._motion_status(run))
         return False
@@ -1555,7 +1551,6 @@ class AgentPlannerModule(Module, layer=4):
                     return
                 if prev.state == "running" and (
                     (self._guide.active and self._guide_owner_run_id == prev.run_id)
-                    or prev.follow_ref is not None
                     or bool(prev.domain_task_id)
                 ):
                     self._cancel_active_run("agent_instruction_replaced")
@@ -1633,7 +1628,7 @@ class AgentPlannerModule(Module, layer=4):
     def _motion_was_superseded(run: AgentRun) -> bool:
         if run.domain_task_id:
             return False
-        if run.planner is None or run.follow_ref is not None:
+        if run.planner is None:
             return False
         if not run.motion_submitted:
             return run.planner.instruction_revision() != run.planner_revision
@@ -1643,21 +1638,7 @@ class AgentPlannerModule(Module, layer=4):
     def _motion_status(run: AgentRun) -> dict | None:
         if run.planner is None or not run.motion_submitted:
             return None
-        if run.follow_ref is None:
-            return run.planner.owned_instruction_status(run.run_id)
-        status = run.planner.get_follow_task(**run.follow_ref)
-        found = status.get("found") is True
-        terminal = found and status.get("terminal") is True
-        details = status.get("details") or {}
-        return {
-            **run.follow_ref, **status,
-            "owned": found, "terminal": terminal,
-            "state": status.get("state", "FOLLOW_UNKNOWN"),
-            "success": terminal and status.get("result") in {"success", "completed"},
-            # Follow ends only after its owned native navigation children end.
-            "stop_confirmed": terminal,
-            "task_id": details.get("navigation_task_id") or next(reversed(status.get("children", {})), ""),
-        }
+        return run.planner.owned_instruction_status(run.run_id)
 
     def _domain_task_status(self, run: AgentRun) -> dict | None:
         if not run.domain_task_id:
@@ -1764,7 +1745,7 @@ class AgentPlannerModule(Module, layer=4):
         if guide is not None and guide.active and getattr(self, "_guide_owner_run_id", "") == run.run_id:
             receipt = self._retire_guide(reason, owner_run_id=run.run_id)
             if run.domain_task_type == "waypoints" or (
-                isinstance(receipt, dict) and run.follow_ref is None and not run.domain_task_id
+                isinstance(receipt, dict) and not run.domain_task_id
             ):
                 return bool(isinstance(receipt, dict) and receipt.get("accepted"))
         if run.domain_task_type == "waypoints":
@@ -1774,8 +1755,6 @@ class AgentPlannerModule(Module, layer=4):
             return self._cancel_domain_task(run, reason)
         if run.planner is None:
             return False
-        if run.follow_ref is not None:
-            return run.planner.cancel_follow_task(**run.follow_ref, reason=reason).get("accepted") is True
         return run.planner.cancel_owned_instruction(run.run_id, reason)
 
     def _cancel_active_run(self, reason: str) -> bool:
@@ -1801,7 +1780,6 @@ class AgentPlannerModule(Module, layer=4):
             retire_receipt = self._retire_guide(reason, owner_run_id=run.run_id)
             if not (
                 isinstance(retire_receipt, dict)
-                and run.follow_ref is None
                 and (run.domain_task_type == "waypoints" or not run.domain_task_id)
             ):
                 self._cancel_run_motion(run, reason)
@@ -2066,13 +2044,6 @@ class AgentPlannerModule(Module, layer=4):
             run_cancelled = self._cancel_active_run(reason)
             if run_cancelled:
                 self.planner_status.publish("AGENT_CANCELLED")
-        servo = self._backends.get("VisualServoModule") if self._backends is not None else None
-        cancel_servo = getattr(servo, "cancel_for_estop", None) if servo is not None else None
-        if callable(cancel_servo):
-            try:
-                cancel_servo(reason)
-            except Exception:
-                logger.warning("Agent failed to cancel VisualServoModule on E-stop", exc_info=True)
         return {
             "cancelled_turns": len(cancelled_turns),
             "cancelled_approvals": total_approvals,
@@ -2310,8 +2281,6 @@ class AgentPlannerModule(Module, layer=4):
             "navigate_to_deg": partial(self._tool_navigate_to_deg, run=run),
             "find_object": partial(self._tool_find_object, run=run),
             "guide_to": partial(self._tool_guide_to, run=run),
-            "follow_person": partial(self._tool_follow_person, run=run),
-            "stop_servo": partial(self._tool_stop_servo, run=run),
             "detect_object": self._tool_detect_object,
             "query_memory": self._tool_query_memory,
             "plan_search": self.plan_search,
@@ -2353,7 +2322,7 @@ class AgentPlannerModule(Module, layer=4):
         if not run.requires_execution_evidence:
             return None
         if run.persistent_task:
-            return None if run.follow_ref is not None else "The native task is still running; query its status before completing."
+            return "The native task is still running; query its status before completing."
         if not run.motion_attempted:
             return "The task requires execution evidence, but no execution tool was called."
         if not run.motion_success:
@@ -2669,8 +2638,7 @@ class AgentPlannerModule(Module, layer=4):
             return False
         has_domain_task = bool(run.domain_task_id) and run.domain_task_type != "waypoints"
         non_guide_motion = (
-            run.follow_ref is not None
-            or has_domain_task
+            has_domain_task
             or (run.motion_submitted and run.domain_task_type != "waypoints")
         )
         if non_guide_motion:
@@ -2695,8 +2663,7 @@ class AgentPlannerModule(Module, layer=4):
             if self._active_run.state == "done":
                 return _json.dumps({"cancel_requested": False, "reason": "task_not_running"})
             if self._active_run.cancelled and (
-                self._active_run.follow_ref is not None
-                or self._active_run.domain_task_id
+                self._active_run.domain_task_id
                 or (self._guide.active and self._guide_owner_run_id == self._active_run.run_id)
             ):
                 self._cancel_run_motion(self._active_run, "agent_user_cancel")
@@ -2738,12 +2705,6 @@ class AgentPlannerModule(Module, layer=4):
             navigation = self._motion_status(run)
             domain_status = self._domain_task_status(run)
             self._sync_pending_guide_stop(run, navigation, domain_status)
-            if run.follow_ref is not None and run.state == "running" and navigation["terminal"]:
-                run.motion_success = navigation["success"]
-                run.state = ("done" if run.motion_success else
-                             "cancelled" if navigation.get("result") == "cancelled" else "failed")
-                run.cancelled = run.state == "cancelled"
-                run.failure_reason = str(navigation.get("reason") or "")
             native_goal = None
             if isinstance(navigation, dict):
                 request_id = str(navigation.get("request_id") or "")
@@ -2770,7 +2731,6 @@ class AgentPlannerModule(Module, layer=4):
                 "state": run.state, "motion_attempted": run.motion_attempted,
                 "motion_success": run.motion_success,
                 "completed_targets": run.completed_targets,
-                "follow_submitted": run.follow_submitted,
                 "persistent_task": run.persistent_task,
                 "domain_task_id": run.domain_task_id,
                 "domain_task_type": run.domain_task_type,
@@ -3054,7 +3014,7 @@ class AgentPlannerModule(Module, layer=4):
                 raise asyncio.CancelledError
             if self._waypoint_motion_pending(run, allow_fallback_guide=True):
                 return _json.dumps({"accepted": False, "reason": "waypoint_mission_pending"})
-            if run.follow_ref is not None or run.persistent_task:
+            if run.persistent_task:
                 return _json.dumps({"accepted": False, "reason": "task_active"})
             planner = self._backends.get("SemanticPlannerModule") if self._backends else None
             if planner is None:
@@ -3090,8 +3050,6 @@ class AgentPlannerModule(Module, layer=4):
             if getattr(self, "_guide_motion_active", False) and run.run_id == getattr(self, "_guide_owner_run_id", ""):
                 self._sync_guide_hold_status(result, run=run)
             if result.get("terminal") is True:
-                if run.follow_submitted and str(result.get("state") or "").lower() == "cancelled":
-                    raise asyncio.CancelledError
                 if expect_target and result.get("success") is True:
                     target = result.get("confirmed_target")
                     if target is None:
@@ -3665,87 +3623,6 @@ class AgentPlannerModule(Module, layer=4):
         self, target: str, *, run: AgentRun, snapshot_id: str = "", reference: dict[str, str] | None = None,
     ) -> str:
         return await self._tool_navigate_to_object(target, run=run, snapshot_id=snapshot_id, reference=reference)
-
-    def _start_owned_follow(
-        self,
-        run: AgentRun,
-        description: str,
-        *,
-        require_confirmation: bool,
-    ) -> tuple[dict, Any | None]:
-        """Admit a VisualServo follow task and bind its ownership to ``run``."""
-        with self._run_lock:
-            if not self._run_is_current(run) or self._motion_was_superseded(run):
-                raise asyncio.CancelledError
-            if self._waypoint_motion_pending(run):
-                return {"accepted": False, "reason": "waypoint_mission_pending"}, None
-            if (run.motion_submitted and not run.motion_success) or run.follow_ref is not None:
-                return {"accepted": False, "reason": "task_active"}, None
-            servo = self._backends.get("VisualServoModule") if self._backends else None
-            if servo is None:
-                return {"accepted": False, "reason": "visual_servo_unavailable"}, None
-            run.motion_attempted = True
-            run.motion_success = False
-            result = servo.start_follow(
-                description=description,
-                request_id=run.run_id,
-                client_id="agent",
-                require_confirmation=require_confirmation,
-            )
-            if result.get("accepted") is not True:
-                return result, None
-            run.planner = servo
-            run.follow_ref = {key: result[key] for key in ("follow_task_id", "product_session_id")}
-            run.motion_submitted = run.follow_submitted = True
-            run.persistent_task = not result["terminal"]
-            self._clear_stop_wait(run)
-            return result, servo
-
-    async def _tool_follow_person(self, description: str, *, run: AgentRun) -> str:
-        if self._backends is None or self._backends.get("VisualServoModule") is None:
-            if self._waypoint_motion_pending(run):
-                return _json.dumps({"accepted": False, "reason": "waypoint_mission_pending"})
-            run.motion_attempted, run.motion_success = True, False
-            run.follow_submitted = True
-            return await self._submit_motion(run, instruction=f"follow {description}")
-        result, servo = self._start_owned_follow(run, description, require_confirmation=False)
-        if servo is None:
-            return _json.dumps(result, ensure_ascii=False)
-        status = self._motion_status(run) or result
-        while True:
-            if not self._run_is_current(run):
-                raise asyncio.CancelledError
-            if status.get("terminal") is True:
-                run.motion_success = status.get("success") is True
-                run.persistent_task = False
-                if str(status.get("state") or "").lower() == "cancelled":
-                    raise asyncio.CancelledError
-                return _json.dumps(status, ensure_ascii=False)
-            await asyncio.sleep(0.05)
-            status = self._motion_status(run) or {"terminal": True, "state": "cancelled"}
-
-    async def _tool_start_follow_person(self, description: str, *, run: AgentRun) -> str:
-        """Start a persistent follow task for conversation turns.
-
-        The conversation turn must finish so a later control turn can stop the
-        follow task. The native visual task remains owned by this Agent run.
-        """
-        result, servo = self._start_owned_follow(run, description, require_confirmation=True)
-        if servo is None:
-            return _json.dumps(result, ensure_ascii=False)
-        return _json.dumps({
-            **result,
-            "phase": self._motion_status(run).get("phase", ""),
-            "managed_by": "agent",
-            "run_id": run.run_id,
-        }, ensure_ascii=False)
-
-    def _tool_stop_servo(self, *, run: AgentRun) -> str:
-        with self._run_lock:
-            if not self._run_is_current(run):
-                raise asyncio.CancelledError
-            requested = self._cancel_run_motion(run, "agent_stop_servo")
-            return _json.dumps({"cancel_requested": requested, "stop_confirmed": False})
 
     def _tool_detect_object(self, label: str) -> str:
         """Check whether an object label is visible in the current scene graph."""

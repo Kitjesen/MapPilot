@@ -32,8 +32,6 @@ from .nav import (
     OperatorMotionAction,
     OperatorMotionReceipt,
     Path,
-    VisualGoalCancel,
-    VisualGoalRequest,
 )
 from .semantic import (
     Detection3D,
@@ -90,6 +88,4 @@ __all__ = [
     "Twist",
     "TwistStamped",
     "Vector3",
-    "VisualGoalCancel",
-    "VisualGoalRequest",
 ]

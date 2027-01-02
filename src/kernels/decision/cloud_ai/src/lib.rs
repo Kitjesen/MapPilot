@@ -13,19 +13,35 @@
 pub mod agent;
 pub mod auth;
 pub mod client;
+pub mod conversations;
 pub mod geo;
 pub mod http_client;
+pub mod spatial_memory;
+pub mod spatial_raycast;
 
 pub use agent::{
-    AgentRunRecord, AgentRunState, AgentStep, BoxFuture, RobotAgentRuntime, RobotToolExecutor,
-    SubmitReceipt,
+    AgentLifecycleEvent, AgentRunRecord, AgentRunState, AgentStep, BoxFuture, RobotAgentRuntime,
+    RobotToolExecutor, SubmitReceipt,
 };
 pub use auth::{
     canonical_challenge_json, decode_signed_token_exp, sign_ed25519_pkcs8_pem, DosoAuthConfig,
     GatewayTokenCache,
 };
 pub use client::{
-    ChatMeta, ChatRequest, ChatResponse, CloudAiError, DosoGatewayClient, DosoGatewayConfig,
-    HealthzReport, StreamEvent, ToolCall, TokenUsage, DEFAULT_NAV_PURPOSE, DEFAULT_VISION_PURPOSE,
+    detect_image_mime, multimodal_user_message, multimodal_user_message_multi, ChatMeta,
+    ChatRequest, ChatResponse, CloudAiError, DosoGatewayClient, DosoGatewayConfig, HealthzReport,
+    StreamEvent, TokenUsage, ToolCall, DEFAULT_NAV_PURPOSE, DEFAULT_VISION_PURPOSE,
+};
+pub use conversations::{
+    ConversationForkRef, ConversationMessage, ConversationMetadata, ConversationRecord,
+    ConversationSearchHit, ConversationStore, ConversationTurn, TurnSubmission,
 };
 pub use http_client::{normalize_gateway_urls, GatewayUrls};
+pub use spatial_memory::{
+    MemoryQueryMatch, NavTraceLogger, SpatialMemoryStore, SpatialSite, SpatialSiteStatus,
+    PATROL_KEYFRAME_LABEL,
+};
+pub use spatial_raycast::{
+    plan_terminal_approach, project_pixel_to_3d, raycast_points_dda, CameraModel, RaycastConfig,
+    RaycastGoal, TerminalApproachPlan, DEFAULT_ARRIVAL_THRESHOLD_M, DEFAULT_WALL_STANDOFF_M,
+};

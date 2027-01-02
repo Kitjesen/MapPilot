@@ -522,7 +522,7 @@ NX 的 ext4 错误计数已到 52。已下载 8 份地图及配置的完整压�
 
 - [原生巡检说明](../../src/nav/inspection/README.md)、Point/Route 定义（`src/nav/inspection/inspection.hpp`，现迁至 `src/kernels/nav/inspection_core/`）、执行状态机（`src/nav/inspection/inspection.cpp`）。
 - [nav Product (`semantic` 变体)](../../config/system/products/nav.yaml)、[semantic Profile](../../config/system/profiles/semantic.yaml)、[Host 组成](../../src/lingtu/assembly/host/stacks/composition.py)。
-- [VisualServo](../../src/decision/modules/visual_servo.py)、[人员目标处理](../../src/decision/vision/person.py)、[RGB-D 时间与坐标处理](../../src/perception/frames.py)。
+- 原 VisualServo（`src/decision/modules/visual_servo.py`，已退役，迁至 `src/kernels/perception/follow_rt/`）、原人员目标处理（`src/decision/vision/person.py`，已退役，迁至 `src/kernels/perception/follow_core/`）、[RGB-D 时间与坐标处理](../../src/perception/frames.py)。
 - [检查证据桥](../../src/perception/inspection/bridge_module.py)、[证据动作契约](../../src/runtime/contracts/inspection_evidence.py)。
 - 巡检界面（`web/src/components/InspectionWorkbench.tsx`）、[现有地图/路径 API](../../src/gateway/maps/routes.py)。
 - [locations 点位入口](../../src/gateway/maps/locations.py)、[路线提交](../../src/gateway/routes/inspection.py)。

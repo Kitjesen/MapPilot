@@ -23,13 +23,6 @@ def planner(
     llm_api_key_env: str = "",
     llm_timeout_sec: float = 10.0,
     vision_service_url: str = "",
-    person_text_model_path: str = "",
-    person_text_device: str = "auto",
-    person_appearance_model: str = "",
-    person_appearance_device: str = "auto",
-    person_appearance_cpu_threads: int = 4,
-    person_appearance_min_similarity: float = 0.65,
-    person_appearance_margin: float = 0.03,
     visual_search: bool = False,
     allow_live_mapless: bool = False,
     approach_distance: float = 0.5,
@@ -44,7 +37,8 @@ def planner(
     scout_enabled: bool | None = None,
     **config,
 ) -> HostBuilder:
-    """Build visual following with optional semantic goal resolution."""
+    """Build LLM and optional semantic goal resolution modules."""
+    del vision_service_url
     bp = HostBuilder()
     save_dir = save_dir or DEFAULT_SEMANTIC_DIR
 
@@ -109,23 +103,5 @@ def planner(
             ))
         except ImportError as e:
             logger.warning("Semantic planner not available: %s", e)
-
-    VisualServoModule = stack_module(
-        "visual_servo",
-        "default",
-        seed_group="decision",
-        fallback="decision.modules.visual_servo.VisualServoModule",
-    )
-    bp.add(
-        VisualServoModule, alias="VisualServoModule",
-        vision_service_url=vision_service_url,
-        person_text_model_path=person_text_model_path,
-        person_text_device=person_text_device,
-        person_appearance_model=person_appearance_model,
-        person_appearance_device=person_appearance_device,
-        person_appearance_cpu_threads=person_appearance_cpu_threads,
-        person_appearance_min_similarity=person_appearance_min_similarity,
-        person_appearance_margin=person_appearance_margin,
-    )
 
     return bp

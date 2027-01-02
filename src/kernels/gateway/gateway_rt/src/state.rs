@@ -16,8 +16,11 @@ use lingtu_follow_rt::{
     CameraExtrinsics, FollowGoalSink, FollowRuntime, FollowRuntimeConfig, LiveIntakeHandle,
 };
 use lingtu_cloud_ai::{
-    DosoAuthConfig, DosoGatewayClient, DosoGatewayConfig, RobotAgentRuntime, DEFAULT_NAV_PURPOSE,
+    ConversationStore, DosoAuthConfig, DosoGatewayClient, DosoGatewayConfig, RobotAgentRuntime,
+    SpatialMemoryStore, DEFAULT_NAV_PURPOSE,
 };
+use lingtu_follow_core::DepthBuffer;
+use lingtu_follow_rt::DepthShmReader;
 use lingtu_pointcloud_codec::codec::{encode_v2_into, plan_v2_encode};
 use lingtu_pointcloud_codec::LtCloudSceneCache;
 use lingtu_recording_core_rs::recording_manager::{recording_state_name, RecordingState};
@@ -1892,7 +1895,13 @@ pub struct GatewayState {
     pub agent_upstream: Option<UpstreamTarget>,
     pub cloud_ai: Option<Arc<DosoGatewayClient>>,
     pub cloud_agent: Option<Arc<RobotAgentRuntime>>,
+    pub spatial_memory: Arc<SpatialMemoryStore>,
+    pub conversations: Arc<ConversationStore>,
+    pub camera_calibration: (CameraExtrinsics, Option<CameraIntrinsics>),
+    depth_reader: Mutex<Option<DepthShmReader>>,
+    pub latest_depth: Mutex<Option<(Arc<DepthBuffer>, Option<CameraIntrinsics>)>>,
     pub follow: Arc<FollowRuntime>,
+    pub follow_coord_lock: tokio::sync::Mutex<()>,
     pub follow_remote_vision: Option<Arc<RemoteVisionBackend>>,
     pub follow_intake: Mutex<Option<LiveIntakeHandle>>,
     pub backend: Arc<dyn RuntimeBackend>,
@@ -1967,13 +1976,19 @@ impl GatewayState {
             .and_then(|raw| raw.parse::<f64>().ok())
             .filter(|v| v.is_finite() && (0.0..=3.0).contains(v))
             .or_else(|| load_robot_support_height_m(&config.robots_dir, &config.robot_model));
+        let spatial_memory = Arc::new(SpatialMemoryStore::new(&config.maps_dir));
+        let conversations = Arc::new(ConversationStore::new(config.maps_dir.join("_conversations")));
+        let camera_calibration =
+            load_robot_camera_config(&config.robots_dir, &config.robot_model)
+                .unwrap_or_else(|| (CameraExtrinsics::default(), None));
+        let depth_reader = DepthShmReader::new(&config.depth_shm_name).ok();
 
         Arc::new_cyclic(|weak: &Weak<Self>| {
             let sink: Arc<dyn FollowGoalSink> = Arc::new(GatewayFollowSink {
                 state: weak.clone(),
             });
             let (follow, follow_remote_vision) =
-                build_follow_runtime(&config, &session_id, sink, cloud_ai.as_ref());
+                build_follow_runtime(&config, &product_session_id, sink, cloud_ai.as_ref());
             let cloud_agent = cloud_ai.as_ref().map(|client| {
                 let exec = Arc::new(GatewayToolExecutor {
                     state: weak.clone(),
@@ -1991,7 +2006,13 @@ impl GatewayState {
             agent_upstream,
             cloud_ai,
             cloud_agent,
+            spatial_memory,
+            conversations,
+            camera_calibration,
+            depth_reader: Mutex::new(depth_reader),
+            latest_depth: Mutex::new(None),
             follow,
+            follow_coord_lock: tokio::sync::Mutex::new(()),
             follow_remote_vision,
             follow_intake: Mutex::new(None),
             backend,
@@ -2074,6 +2095,305 @@ impl GatewayState {
 
     pub fn uptime_s(&self) -> f64 {
         self.started_at.elapsed().as_secs_f64()
+    }
+
+    /// Refresh aligned D435i depth from POSIX SHM (when available) and sample a robust
+    /// 5x5 median depth patch around normalized pixel `(u_norm, v_norm)`.
+    pub fn sample_aligned_depth(
+        &self,
+        u_norm: f64,
+        v_norm: f64,
+    ) -> (Option<f64>, Option<CameraIntrinsics>) {
+        let now_s = unix_now_s();
+        let now_ns = (now_s * 1e9) as u64;
+        if let Some(ref mut reader) = *self.depth_reader.lock() {
+            if let Some(sample) = reader.read_latest(now_ns, 500_000_000) {
+                *self.latest_depth.lock() = Some((sample.buffer, sample.intrinsics));
+            }
+        }
+        let guard = self.latest_depth.lock();
+        let Some((ref buf, ref intr)) = *guard else {
+            return (None, None);
+        };
+        if buf.ts > 0.0 && (!buf.ts.is_finite() || (now_s - buf.ts) > 1.5) {
+            return (None, intr.clone());
+        }
+        if !(u_norm.is_finite()
+            && v_norm.is_finite()
+            && (0.0..=1.0).contains(&u_norm)
+            && (0.0..=1.0).contains(&v_norm)
+            && buf.width >= 2
+            && buf.height >= 2)
+        {
+            return (None, intr.clone());
+        }
+        let cx = ((buf.width - 1) as f64 * u_norm).round() as isize;
+        let cy = ((buf.height - 1) as f64 * v_norm).round() as isize;
+        let mut vals = Vec::with_capacity(25);
+        for dy in -2..=2 {
+            for dx in -2..=2 {
+                let r = cy + dy;
+                let c = cx + dx;
+                if r >= 0 && c >= 0 && (r as u32) < buf.height && (c as u32) < buf.width {
+                    if let Some(z) = buf.depth_m_at(r as usize, c as usize) {
+                        if (0.25..=6.0).contains(&z) {
+                            vals.push(z);
+                        }
+                    }
+                }
+            }
+        }
+        if vals.is_empty() {
+            return (None, intr.clone());
+        }
+        vals.sort_by(|a, b| a.total_cmp(b));
+        (Some(vals[vals.len() / 2]), intr.clone())
+    }
+
+    /// Snapshot map-frame robot pose and active map epoch directly from gateway telemetry
+    /// so `lingtu_follow_rt` live intake avoids opening duplicate Zenoh subscriptions.
+    pub fn live_pose_map_snapshot(&self) -> lingtu_follow_rt::LivePoseMapSnapshot {
+        let tel = self.telemetry.read();
+        let pose_map = if tel.odom.is_fresh(Duration::from_secs(DEFAULT_FRESHNESS_SECS)) {
+            let (x, y, z, yaw, ori, frame_id) = Self::resolved_odom_pose(&tel);
+            if frame_id == "map" {
+                Some((
+                    lingtu_follow_core::RobotPose {
+                        x,
+                        y,
+                        z,
+                        yaw,
+                        frame_id: "map".to_owned(),
+                    },
+                    ori,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let map_id = tel
+            .map_runtime
+            .active_map_id
+            .clone()
+            .unwrap_or_default();
+        let content_epoch = tel.map_runtime.active_map_epoch;
+        lingtu_follow_rt::LivePoseMapSnapshot {
+            pose_map,
+            map_id,
+            content_epoch,
+        }
+    }
+
+    pub(crate) fn mirror_follow_task_id(body: &mut Value) {
+        if let Some(obj) = body.as_object_mut() {
+            if let Some(fid) = obj
+                .get("follow_task_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+            {
+                obj.entry("task_id".to_owned()).or_insert_with(|| json!(fid));
+            }
+        }
+    }
+
+    pub(crate) fn ensure_ok_field(body: &mut Value) {
+        let accepted = body.get("accepted").and_then(Value::as_bool).unwrap_or(false);
+        if let Some(obj) = body.as_object_mut() {
+            obj.entry("ok".to_owned()).or_insert_with(|| json!(accepted));
+        }
+    }
+
+    fn follow_reject_json(code: &str) -> Value {
+        json!({
+            "ok": false,
+            "accepted": false,
+            "status": "rejected",
+            "stage": "rejected",
+            "mode": "follow",
+            "error": code,
+            "reason": code,
+        })
+    }
+
+    /// Serialized follow start shared across HTTP `/api/v1/visual_servo` and cloud agent tools.
+    pub async fn start_follow_coordinated(
+        self: &Arc<Self>,
+        target: &str,
+        target_id: &str,
+        request_id: &str,
+        client_id: &str,
+        require_confirmation: bool,
+    ) -> Result<Value, (http::StatusCode, Value)> {
+        let _guard = self.follow_coord_lock.lock().await;
+        if self.is_estop_latched() {
+            return Err((
+                http::StatusCode::CONFLICT,
+                Self::follow_reject_json("estop_latched"),
+            ));
+        }
+
+        let tid = target_id.trim();
+        let trimmed = target.trim();
+        let effective_target = if trimmed.is_empty() && tid.is_empty() && require_confirmation {
+            "person"
+        } else {
+            trimmed
+        };
+
+        if let Some(mut early) = self.follow.precheck_start_follow(
+            effective_target,
+            tid,
+            request_id,
+            client_id,
+            require_confirmation,
+        ) {
+            Self::mirror_follow_task_id(&mut early);
+            Self::ensure_ok_field(&mut early);
+            return Ok(early);
+        }
+
+        if !self.follow.detector_ready() {
+            return Err((
+                http::StatusCode::SERVICE_UNAVAILABLE,
+                Self::follow_reject_json("detector_unavailable"),
+            ));
+        }
+
+        if let Some(blocker) = self.mode_controller.follow_mode_blocker() {
+            return Err((http::StatusCode::CONFLICT, Self::follow_reject_json(blocker)));
+        }
+
+        if tid.is_empty() && !require_confirmation && !self.follow.can_select_follow_target() {
+            return Err((
+                http::StatusCode::CONFLICT,
+                Self::follow_reject_json("target_selection_unavailable"),
+            ));
+        }
+
+        // Keep `require_confirmation == true` in standby mode until operator confirms a target.
+        let lease_token = if !require_confirmation {
+            match self
+                .mode_controller
+                .acquire_follow_autonomy_mode(self, None)
+                .await
+            {
+                Ok(tok) => tok,
+                Err(code) => {
+                    return Err((http::StatusCode::CONFLICT, Self::follow_reject_json(&code)));
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut receipt = self
+            .follow
+            .start_follow(
+                effective_target,
+                tid,
+                request_id,
+                client_id,
+                require_confirmation,
+            )
+            .await;
+
+        let accepted_active = receipt["accepted"].as_bool() == Some(true)
+            && receipt["terminal"].as_bool() != Some(true)
+            && receipt["reason"].as_str() != Some("replayed");
+        if let Some(tok) = lease_token {
+            if accepted_active {
+                if let Some(fid) = receipt["follow_task_id"].as_str() {
+                    self.mode_controller.bind_follow_autonomy_task(&tok, fid);
+                }
+            } else {
+                self.mode_controller
+                    .restore_follow_standby_mode(self, Some(&tok), None, "follow_start_rejected")
+                    .await;
+            }
+        }
+
+        Self::mirror_follow_task_id(&mut receipt);
+        Self::ensure_ok_field(&mut receipt);
+        Ok(receipt)
+    }
+
+    /// Serialized follow cancel/stop with consistent `teleop_avoid` standby restoration.
+    pub async fn stop_follow_coordinated(
+        self: &Arc<Self>,
+        follow_task_id: &str,
+        product_session_id: &str,
+        reason: &str,
+    ) -> Value {
+        self.stop_follow_coordinated_with_request(follow_task_id, product_session_id, reason, "")
+            .await
+    }
+
+    pub(crate) async fn stop_follow_coordinated_with_request(
+        self: &Arc<Self>,
+        follow_task_id: &str,
+        product_session_id: &str,
+        reason: &str,
+        request_id: &str,
+    ) -> Value {
+        let _guard = self.follow_coord_lock.lock().await;
+        let fid = follow_task_id.trim();
+        if !fid.is_empty() {
+            let sess = if product_session_id.trim().is_empty() {
+                self.product_session_id.as_str()
+            } else {
+                product_session_id.trim()
+            };
+            let mut res = self
+                .follow
+                .cancel_follow_task(fid, sess, reason, request_id)
+                .await;
+            if !self.follow.is_active_follow() {
+                self.mode_controller
+                    .restore_follow_standby_mode(self, None, Some(fid), reason)
+                    .await;
+            }
+            Self::mirror_follow_task_id(&mut res);
+            Self::ensure_ok_field(&mut res);
+            return res;
+        }
+
+        if let Some((active_id, active_sess)) = self.follow.active_follow_ref() {
+            let mut res = self
+                .follow
+                .cancel_follow_task(&active_id, &active_sess, reason, request_id)
+                .await;
+            if !self.follow.is_active_follow() {
+                self.mode_controller
+                    .restore_follow_standby_mode(self, None, Some(&active_id), reason)
+                    .await;
+            }
+            if let Some(obj) = res.as_object_mut() {
+                obj.insert("follow_task_id".to_owned(), json!(active_id));
+                obj.insert("task_id".to_owned(), json!(active_id));
+                obj.insert("product_session_id".to_owned(), json!(active_sess));
+            }
+            Self::ensure_ok_field(&mut res);
+            return res;
+        }
+
+        let _ = self.follow.stop_servo("", &self.product_session_id).await;
+        if !self.follow.is_active_follow() {
+            self.mode_controller
+                .restore_follow_standby_mode(self, None, None, reason)
+                .await;
+        }
+        json!({
+            "ok": true,
+            "accepted": true,
+            "status": "idle",
+            "stage": "noop",
+            "already_stopped": true,
+            "mode": "stop",
+            "servo_target": "stop",
+        })
     }
 
     /// Configured body-center height above ground (env override -> robot.yaml -> default).
@@ -4135,10 +4455,17 @@ fn build_cloud_ai_client(cfg: &GatewayConfig) -> Option<Arc<DosoGatewayClient>> 
     if let Some(ref tok) = cfg.cloud_gateway_token {
         auth.static_token = Some(tok.clone());
     }
+    if auth.static_token.is_none() && url.contains("googleapis.com") {
+        auth.static_token = env_nonempty(&["GEMINI_API_KEY"]);
+    }
+    let default_model =
+        env_nonempty(&["DOSO_NAV_LLM_MODEL"]).unwrap_or_else(|| DEFAULT_NAV_PURPOSE.to_owned());
+    let default_purpose =
+        env_nonempty(&["DOSO_NAV_LLM_PURPOSE"]).unwrap_or_else(|| DEFAULT_NAV_PURPOSE.to_owned());
     let client_cfg = DosoGatewayConfig {
         gateway_url: url.to_owned(),
-        default_model: DEFAULT_NAV_PURPOSE.to_owned(),
-        default_purpose: DEFAULT_NAV_PURPOSE.to_owned(),
+        default_model,
+        default_purpose,
         timeout: Duration::from_secs(90),
         auth,
     };
@@ -4357,7 +4684,7 @@ pub fn load_robot_camera_config(
 
 fn build_follow_runtime(
     cfg: &GatewayConfig,
-    session_id: &str,
+    product_session_id: &str,
     sink: Arc<dyn FollowGoalSink>,
     cloud_ai: Option<&Arc<DosoGatewayClient>>,
 ) -> (Arc<FollowRuntime>, Option<Arc<RemoteVisionBackend>>) {
@@ -4420,12 +4747,14 @@ fn build_follow_runtime(
             })
         });
 
-    let mut follow_cfg = FollowRuntimeConfig::default();
-    follow_cfg.follow = FollowConfig {
-        product_session_id: session_id.to_owned(),
-        follow_distance: cfg.follow_distance,
-        target_distance: cfg.follow_distance,
-        lost_timeout_s: cfg.follow_lost_timeout_s,
+    let follow_cfg = FollowRuntimeConfig {
+        follow: FollowConfig {
+            product_session_id: product_session_id.to_owned(),
+            follow_distance: cfg.follow_distance,
+            target_distance: cfg.follow_distance,
+            lost_timeout_s: cfg.follow_lost_timeout_s,
+            ..Default::default()
+        },
         ..Default::default()
     };
     (
@@ -4927,5 +5256,79 @@ mod tests {
                 .is_none(),
             "mission without explicit heartbeat timeout must not self-abort"
         );
+    }
+
+    // Stale cached depth frames (> 1.5 s old) must be ignored by sample_aligned_depth.
+    #[test]
+    fn sample_aligned_depth_rejects_stale_cache() {
+        use lingtu_follow_core::{DepthBuffer, DepthPixels};
+
+        let cfg = GatewayConfig {
+            no_zenoh: true,
+            ..Default::default()
+        };
+        let state = GatewayState::new(cfg, crate::zenoh_bridge::OfflineMockBackend::new());
+
+        let fresh = Arc::new(DepthBuffer {
+            width: 16,
+            height: 16,
+            ts: unix_now_s(),
+            scale_m: 0.001,
+            range_m: [0.25, 6.0],
+            pixels: DepthPixels::U16(vec![2000u16; 16 * 16]),
+        });
+        *state.latest_depth.lock() = Some((fresh, None));
+        let (d_fresh, _) = state.sample_aligned_depth(0.5, 0.5);
+        assert!((d_fresh.unwrap() - 2.0).abs() < 1e-6);
+
+        let stale = Arc::new(DepthBuffer {
+            width: 16,
+            height: 16,
+            ts: unix_now_s() - 3.0,
+            scale_m: 0.001,
+            range_m: [0.25, 6.0],
+            pixels: DepthPixels::U16(vec![2000u16; 16 * 16]),
+        });
+        *state.latest_depth.lock() = Some((stale, None));
+        let (d_stale, _) = state.sample_aligned_depth(0.5, 0.5);
+        assert!(d_stale.is_none());
+    }
+
+    // live_pose_map_snapshot surfaces map-frame pose + active map epoch only when odometry is fresh.
+    #[test]
+    fn pose_map_snapshot_respects_freshness_and_tf() {
+        let cfg = GatewayConfig {
+            no_zenoh: true,
+            ..Default::default()
+        };
+        let state = GatewayState::new(cfg, crate::zenoh_bridge::OfflineMockBackend::new());
+
+        let empty = state.live_pose_map_snapshot();
+        assert!(empty.pose_map.is_none());
+        assert!(empty.map_id.is_empty());
+
+        {
+            let mut tel = state.telemetry.write();
+            tel.odom.x = 1.5;
+            tel.odom.y = -0.5;
+            tel.odom.z = 0.4;
+            tel.odom.yaw = 0.2;
+            tel.odom.orientation = [0.0, 0.0, 0.1_f64.sin(), 0.1_f64.cos()];
+            tel.odom.frame_id = "map".to_owned();
+            tel.odom.updated_at = Some(Instant::now());
+            tel.map_runtime.active_map_id = Some("lab_f1".to_owned());
+            tel.map_runtime.active_map_epoch = 7;
+        }
+        let snap = state.live_pose_map_snapshot();
+        let (pose, ori) = snap.pose_map.expect("fresh map pose");
+        assert_eq!(pose.frame_id, "map");
+        assert!((pose.x - 1.5).abs() < 1e-6);
+        assert!((ori[3] - 0.1_f64.cos()).abs() < 1e-6);
+        assert_eq!(snap.map_id, "lab_f1");
+        assert_eq!(snap.content_epoch, 7);
+
+        // Untransformed odom without map_odom_tf must not masquerade as map frame.
+        state.telemetry.write().odom.frame_id = "odom".to_owned();
+        assert!(state.live_pose_map_snapshot().pose_map.is_none());
     }
 }

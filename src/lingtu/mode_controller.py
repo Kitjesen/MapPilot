@@ -519,7 +519,6 @@ class RuntimeModeController:
         recording_check: Callable[[], None] | None = None,
         estop_check: Callable[[], bool] | None = None,
         explore_stop: Callable[[str], None] | None = None,
-        visual_servo_stop: Callable[[str], None] | None = None,
         on_mode_changed: Callable[[ModeState], None] | None = None,
         on_map_cleared: Callable[[str], None] | None = None,
         environment: Mapping[str, str] | None = None,
@@ -554,7 +553,6 @@ class RuntimeModeController:
         self._recording_check = recording_check
         self._estop_check = estop_check
         self._explore_stop = explore_stop
-        self._visual_servo_stop = visual_servo_stop
         self._on_mode_changed = on_mode_changed
         self._on_map_cleared = on_map_cleared
         self._binary_cache: dict[tuple[str, str | None], Path | None] = {}
@@ -610,7 +608,6 @@ class RuntimeModeController:
         teleop_avoid: bool | None = None,
         reset_map: bool = False,
         allow_mapless: bool = False,
-        preserve_visual_servo: bool = False,
         preserve_odometry: bool = False,
         reason: str = "operator_switch",
         _confirm_stop_on_noop: bool = False,
@@ -697,11 +694,6 @@ class RuntimeModeController:
             )
             if same_mode_request and slam_in_sync and nav_in_sync and not native_explore_active:
                 if _confirm_stop_on_noop:
-                    if not preserve_visual_servo and self._visual_servo_stop is not None:
-                        try:
-                            self._visual_servo_stop(clean_reason)
-                        except Exception as exc:
-                            logger.warning("Stopping active visual servo on standby stop raised: %s", exc)
                     nav = self._nav_commands or (self._nav_commands_provider() if self._nav_commands_provider else None)
                     if nav is None:
                         raise ModeSwitchError(
@@ -737,15 +729,8 @@ class RuntimeModeController:
                 notify=True,
             )
 
-            # Step 2: Motion stop gate (stop active visual follow / exploration first, then zero-speed confirm).
-            # For map_avoid_toggle, mapd/slamd and visual tasks are untouched and navd's ConfigureMode
-            # stops motion atomically. For teleop <-> teleop_avoid, visual servo still cancels first
-            # while mapd/slamd stay untouched.
-            if self._visual_servo_stop is not None and not preserve_visual_servo and not (avoid_toggle_in_place and map_avoid_toggle):
-                try:
-                    self._visual_servo_stop(f"mode_switch:{target_mode}")
-                except Exception as exc:
-                    logger.warning("Stopping active visual servo before mode switch raised: %s", exc)
+            # Step 2: Motion stop gate (stop active exploration first, then zero-speed confirm).
+            # For map_avoid_toggle, mapd/slamd are untouched and navd's ConfigureMode stops motion atomically.
             if not skip_stop_motion:
                 if current.mode == "explore" or explore_running:
                     self._stop_active_exploration(nav, clean_reason)

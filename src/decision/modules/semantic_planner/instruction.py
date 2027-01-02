@@ -63,10 +63,9 @@ class _InstructionMixin:
         self._begin_symbolic_llm_instruction_epoch()
         self._instruction_owner = owner_id
         self._cancel_owned_goals("semantic_instruction_replaced")
-        self._stop_visual_handoff()
         self._active_goal = None
         # Scene resolution owns only instructions that reach that branch.
-        # Follow and symbolic routes must not retain an older scene goal.
+        # Symbolic routes must not retain an older scene goal.
         with self._lera_lock:
             self._current_instruction = ""
             self._current_goal_pose = None
@@ -81,7 +80,7 @@ class _InstructionMixin:
         self, text: str, *, owner_id: str = "", memory_view: ViewSnapshot | None = None,
         reference: ObjectReference | None = None,
     ) -> None:
-        """New instruction ->decompose ->resolve (or hand off person-following)."""
+        """New instruction -> decompose -> resolve."""
         with self._instruction_lock:
             self._replace_instruction(owner_id)
             self._memory_view = memory_view
@@ -94,28 +93,6 @@ class _InstructionMixin:
             self._process_instruction(text)
 
     def _process_instruction(self, text: str) -> None:
-        # Person-following intent ->VisualServo follow mode (bypass goal resolve).
-        follow_target = self._detect_follow_intent(text)
-        if follow_target is not None:
-            servo = self._backends.get("VisualServoModule") if self._backends else None
-            receipt = servo.start_follow(description=follow_target) if servo else {"accepted": False}
-            if receipt.get("accepted") is not True:
-                self._instruction_failure = str(receipt.get("reason") or "follow_unavailable")
-                if self._instruction_failure == "follow_target_ambiguous":
-                    self._chat(
-                        "assistant",
-                        "请描述要跟随的人的衣着，或在画面中选择目标。当前还未把“我／他”与具体人物绑定。",
-                        phase="follow_target",
-                    )
-                self.planner_status.publish("FAILED")
-                return
-            self._follow_ref = receipt
-            self._visual_handoff = True
-            self.planner_status.publish("FOLLOW")
-            self._chat("assistant", f"Following target: {follow_target}", phase="follow")
-            logger.info("Semantic planner: follow intent ->'%s'", follow_target)
-            return
-
         self.planner_status.publish("PROCESSING")
         self._chat("thinking", "Parsing instruction", phase="parse")
 
@@ -569,27 +546,3 @@ class _InstructionMixin:
         if isinstance(response, dict) and response.get("success") is True:
             return str(response.get("active") or response.get("map_id") or "")
         return ""
-
-    # Follow-verb patterns: explicit multi-character Chinese verbs plus "follow".
-    _FOLLOW_PATTERN = re.compile(
-        r"(\u8ddf\u968f|\u8ddf\u7740|\u8ddf\u4f4f|\u5c3e\u968f|follow)\s*(.*)",
-        re.IGNORECASE,
-    )
-
-    def _detect_follow_intent(self, text: str) -> str | None:
-        """Return the person description if `text` is a follow request, else None.
-
-        Examples::
-
-            "follow the person in red" -> "the person in red"
-            "tell me where the person is" -> None
-
-        """
-        raw = (text or "").strip()
-        if not raw:
-            return None
-        m = self._FOLLOW_PATTERN.search(raw)
-        if not m:
-            return None
-        target = m.group(2).strip(" \t\r\n.!,;:")
-        return target or "person"

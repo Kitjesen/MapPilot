@@ -44,7 +44,6 @@ class PerceptionModule(Module, layer=3):
     navigation_state: In[NavigationState]
 
     observation: Out[SemanticObservation]
-    follow_observation: Out[SemanticObservation]
     scene_graph: Out[SceneGraph]
     detections_3d: Out[list]
     robot_pose: Out[PoseStamped]
@@ -472,16 +471,11 @@ class PerceptionModule(Module, layer=3):
 
                 observe_frame = getattr(self._pipeline, "observe_frame", None)
                 finalize_scene_graph = getattr(self._pipeline, "finalize_scene_graph", None)
-                staged_follow = False
-                shared_sequence: int | None = None
 
                 try:
                     if callable(observe_frame) and callable(finalize_scene_graph):
                         stage = observe_frame(frame)
                         self._publish_glass_stage(frame, stage)
-                        if stage.outcome is None and stage.status in _PUBLISHABLE_OUTCOMES:
-                            shared_sequence = self._publish_follow_stage(frame, stage)
-                            staged_follow = True
                         outcome = finalize_scene_graph(stage)
                     else:
                         outcome = self._pipeline.process(frame)
@@ -529,8 +523,6 @@ class PerceptionModule(Module, layer=3):
                     detections,
                     detections_3d,
                     scene_graph,
-                    sequence=shared_sequence,
-                    publish_follow=not staged_follow,
                 )
         finally:
             glass_worker = self._glass_worker
@@ -642,25 +634,6 @@ class PerceptionModule(Module, layer=3):
                 if not instances:
                     self._last_empty_glass_pub_s = now
 
-    def _publish_follow_stage(self, frame: SynchronizedFrame, stage: Any) -> int | None:
-        with self._publish_lock:
-            if not self._can_publish():
-                return None
-            stale_reason = self._frame_stale_reason(frame)
-            if stale_reason:
-                self._record_failure(stale_reason)
-                return None
-            follow_obs = self._new_observation(
-                status=stage.status,
-                reason=stage.reason,
-                frame=frame,
-                robot_pose=stage.robot_pose,
-                detections=tuple(stage.runtime_all),
-                scene_graph=None,
-            )
-            self.follow_observation.publish(follow_obs)
-            return follow_obs.sequence
-
     def _publish_outputs(
         self,
         frame: SynchronizedFrame,
@@ -669,9 +642,6 @@ class PerceptionModule(Module, layer=3):
         detections: list[Any],
         detections_3d: list[Any],
         scene_graph: SceneGraph,
-        *,
-        sequence: int | None = None,
-        publish_follow: bool = True,
     ) -> None:
         with self._publish_lock:
             if not self._can_publish():
@@ -687,12 +657,9 @@ class PerceptionModule(Module, layer=3):
                 robot_pose=robot_pose,
                 detections=tuple(detections),
                 scene_graph=scene_graph,
-                sequence=sequence,
             )
             with self._condition:
                 self._latest_published_ts = float(frame.timestamp)
-            if publish_follow:
-                self.follow_observation.publish(observation)
             self.observation.publish(observation)
             if not self._can_publish():
                 return
@@ -727,7 +694,6 @@ class PerceptionModule(Module, layer=3):
                 reason=reason,
                 source_ts=source_ts,
             )
-            self.follow_observation.publish(observation)
             self.observation.publish(observation)
 
     def _new_observation(

@@ -3686,7 +3686,10 @@ class _GroundingMixin:
             self._queue_search_view(instruction, query, getattr(commands, "preview_plan", None))
             return
         if self._frontier_scorer is None:
-            self._fallback_visual_servo(instruction)
+            self._cancel_owned_goals("no_frontier")
+            self._current_goal_pose = None
+            self._active_goal = None
+            self._fail_instruction("NO_FRONTIER")
             return
         try:
             best = self._frontier_scorer.get_best_frontier()
@@ -3708,8 +3711,14 @@ class _GroundingMixin:
                         phase="frontier",
                     )
             else:
-                self._chat("assistant", "No frontier found; falling back to visual servo", phase="visual_servo")
-                self._fallback_visual_servo(instruction)
+                self._cancel_owned_goals("no_frontier")
+                self._current_goal_pose = None
+                self._active_goal = None
+                self._chat("assistant", "No frontier found to explore.", phase="frontier")
+                self._fail_instruction("NO_FRONTIER")
         except Exception:
             logger.exception("Frontier exploration failed")
-            self._fallback_visual_servo(instruction)
+            self._cancel_owned_goals("frontier_failed")
+            self._current_goal_pose = None
+            self._active_goal = None
+            self._fail_instruction("FRONTIER_FAILED")

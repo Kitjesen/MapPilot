@@ -51,7 +51,7 @@ def test_semantic_nav_preview_declares_camera_observation_and_preview_capability
         "/camera/color/camera_info",
     } <= set(plan.required_topics)
     assert "camera_preview" in plan.required_capabilities
-    assert {"PerceptionModule", "VisualServoModule"} <= set(plan.critical_modules)
+    assert {"PerceptionModule", "SemanticPlannerModule"} <= set(plan.critical_modules)
 
 
 def test_sim_nav_keeps_standard_observation_chain_without_native_preview():

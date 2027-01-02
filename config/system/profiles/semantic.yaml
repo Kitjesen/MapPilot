@@ -16,7 +16,7 @@ topics_add:
 capabilities_add:
   - inspection_evidence_capture_and_result_ack
 host:
-  # Visual tracking (VisualServoModule) is enabled as part of the semantic stack.
+  # Semantic perception, inspection evidence, and LLM planning capabilities.
   capabilities_add:
     - semantic
     - semantic_planning

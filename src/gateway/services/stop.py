@@ -23,14 +23,13 @@ logger = logging.getLogger(__name__)
 
 
 def cancel_active_tasks_for_estop(gw: Any, *, reason: str = "estop") -> None:
-    """Cancel active Agent turns/approvals and VisualServo follow on E-stop."""
+    """Cancel active Agent turns/approvals on E-stop."""
 
     modules = getattr(gw, "_all_modules", None)
     if not isinstance(modules, Mapping):
         return
     for module_name, method_name in (
         ("AgentPlannerModule", "cancel_all_for_estop"),
-        ("VisualServoModule", "cancel_for_estop"),
     ):
         module = modules.get(module_name)
         cancel_fn = getattr(module, method_name, None) if module is not None else None

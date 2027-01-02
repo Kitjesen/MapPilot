@@ -1,2 +1,2 @@
-"""Vision-grounded decision helpers for person tracking and visual servoing."""
+"""Vision-grounded decision helpers for scene understanding."""
 

@@ -305,7 +305,7 @@ def test_late_cancel_receipt(session):
     first, = planner.world_memory.recall_attempts(run_id="errand")
     assert first["events"][-1]["state"] == "cancel_requested"
     assert first["events"][-1]["reason"] == "operator_stop"
-    planner.submit_owned_instruction("find cup", "errand")
+    planner.submit_owned_instruction("find cup", "errand", snapshot_id="snap_01")
     planner.navigation_goal_status._deliver(NavigationGoalStatus(
         ts=time.time(), frame_id="map", boot_id="b1", sequence=1, goal_epoch=1,
         task_id=goal["task_id"], request_id=goal["request_id"], state=NavigationGoalState.CANCELLED,

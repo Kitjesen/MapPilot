@@ -2,6 +2,7 @@
 
 import json
 import threading
+import time
 from types import SimpleNamespace
 
 import numpy as np
@@ -22,8 +23,9 @@ def resolver(tmp_path):
 
 
 def _chairs():
-    return SceneGraph(objects=[
-        Detection3D(id=str(i), label="chair", confidence=0.99, position=Vector3(x, 0, 0))
+    ts = time.time()
+    return SceneGraph(ts=ts, objects=[
+        Detection3D(id=str(i), label="chair", confidence=0.99, position=Vector3(x, 0, 0), ts=ts)
         for i, x in [(1, 1.0), (2, 9.0)]
     ])
 
@@ -73,15 +75,13 @@ def test_planner_dispatches_actual_frontier_coordinates():
     assert expected is not None
     module = SemanticPlannerModule()
     module._frontier_scorer = scorer
-    goals, servo = [], []
+    goals = []
     module.nav_command.subscribe(lambda raw: goals.append(json.loads(raw)))
-    module.servo_target._add_callback(servo.append)
 
     module._explore_frontier("find chair")
 
     assert len(goals) == 1
     assert (goals[0]["x"], goals[0]["y"]) == pytest.approx(expected.center_world)
-    assert servo == []
 
 
 def test_planner_recovery_receives_configured_model_client(resolver, monkeypatch, observation_backend):

@@ -16,7 +16,7 @@ def test_standard_products_include_conversation_without_perception(robot, produc
     builder = host_builder_from_run_plan(plan)
     names = list(builder.module_names)
     assert names.count("AgentPlannerModule") == 1
-    assert not {"PerceptionModule", "SemanticPlannerModule", "VisualServoModule", "LLMModule"} & set(names)
+    assert not {"PerceptionModule", "SemanticPlannerModule", "LLMModule"} & set(names)
     assert plan.host_config["enable_conversation"] is True
     assert plan.host_config["enable_semantic"] is False
     agent = next(entry for entry in builder._entries if entry.name == "AgentPlannerModule")
@@ -31,7 +31,7 @@ def test_semantic_variant_keeps_one_agent():
 
 
 @pytest.mark.parametrize("env,robot", [("real", "unitree/go2"), ("sim", "doso/thunder_v4")])
-def test_semantic_profile_includes_visual_servo_and_conversation(env, robot, allow_unbuilt_process_artifacts):
+def test_semantic_profile_includes_perception_and_conversation(env, robot, allow_unbuilt_process_artifacts):
     plan = compile_profile_run_plan(
         "semantic",
         env,
@@ -40,7 +40,7 @@ def test_semantic_profile_includes_visual_servo_and_conversation(env, robot, all
     )
     names = list(host_builder_from_run_plan(plan).module_names)
     assert names.count("AgentPlannerModule") == 1
-    assert "VisualServoModule" in names and "PerceptionModule" in names
+    assert "SemanticPlannerModule" in names and "PerceptionModule" in names
     assert plan.host_config["enable_conversation"] is True
     assert names == list(plan.modules)
     assert plan.host_config["llm_timeout_sec"] == 30.0

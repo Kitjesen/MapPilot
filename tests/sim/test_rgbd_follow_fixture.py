@@ -2,7 +2,6 @@
 
 import json
 import math
-import time
 from io import StringIO
 from types import SimpleNamespace
 
@@ -15,18 +14,14 @@ from sim.compat.engine.mujoco.engine import MuJoCoEngine
 from sim.scripts.mujoco import native_navigation_acceptance as native
 from sim.scripts.mujoco import rgbd_follow_controllers
 from sim.scripts.mujoco.rgbd_follow_worker import (
-    FollowController,
     OnnxYoloPersonDetector,
     TrilockFollowController,
     observe_frame,
 )
 from sim.scripts.mujoco.rgbd_goal_acceptance import camera_optical_transform
 
-from decision.modules.visual_servo import VisualServoModule
 from perception.backends import RgbdObservationSource
 from perception.detection.detector_base import Detection2D
-from runtime.msgs.geometry import Pose, PoseStamped, Quaternion, Vector3
-from runtime.msgs.nav import VisualGoalCancel, VisualGoalRequest
 from runtime.msgs.sensor import CameraIntrinsics, Image, ImageFormat
 
 
@@ -64,60 +59,6 @@ def test_shirt_detector_uses_pixels_and_rejects_empty_image():
     assert np.count_nonzero(found[0].mask) == 2400
 
 
-def test_follow_controller_publishes_one_qualified_semantic_observation(monkeypatch):
-    monkeypatch.setenv("LINGTU_PRODUCT_SESSION_ID", "session-follow")
-    monkeypatch.setenv("LINGTU_MAP_ID", "building")
-    monkeypatch.setenv("LINGTU_MAP_CONTENT_EPOCH", "7")
-    received = []
-    original_observer = VisualServoModule._on_observation
-
-    def capture(servo, observation):
-        received.append(observation)
-        original_observer(servo, observation)
-
-    monkeypatch.setattr(VisualServoModule, "_on_observation", capture)
-    source_ts = time.time()
-    monkeypatch.setattr(rgbd_follow_controllers.time, "time", lambda: source_ts)
-    controller = FollowController("unused", 0, StringIO())
-    controller.dispatch = lambda: None
-    transform = np.eye(4, dtype=np.float64)
-    try:
-        controller.update(
-            {"t": source_ts, "x": 1.0, "y": 2.0, "z": 0.5, "yaw": 0.25},
-            Image(
-                data=np.zeros((16, 16, 3), dtype=np.uint8),
-                format=ImageFormat.RGB,
-                ts=source_ts,
-            ),
-            [
-                SimpleNamespace(
-                    score=0.9,
-                    position=np.array([3.0, 2.0, 1.0]),
-                    bbox_2d=np.array([0.0, 0.0, 16.0, 16.0]),
-                )
-            ],
-            transform,
-        )
-
-        observation = received[-1]
-        assert observation.product_session_id == "session-follow"
-        assert observation.map_id == "building"
-        assert observation.content_epoch == 7
-        assert observation.sequence == 1
-        assert observation.source_ts == source_ts
-        assert observation.image.ts == source_ts
-        assert observation.robot_pose.ts == source_ts
-        assert [
-            observation.robot_pose.x,
-            observation.robot_pose.y,
-            observation.robot_pose.z,
-        ] == pytest.approx([1.0, 2.0, 0.5])
-        assert np.array_equal(observation.map_from_camera, transform)
-        assert observation.detections[0].id == "person_0"
-    finally:
-        controller.servo.stop()
-
-
 def test_follow_controller_refuses_motion_without_runtime_map_identity(monkeypatch):
     for name in (
         "LINGTU_PRODUCT_SESSION_ID",
@@ -127,40 +68,7 @@ def test_follow_controller_refuses_motion_without_runtime_map_identity(monkeypat
         monkeypatch.delenv(name, raising=False)
 
     with pytest.raises(RuntimeError, match="requires_product_map_identity"):
-        FollowController("unused", 0, StringIO())
-
-
-def test_follow_controller_dispatches_visual_goal_request_pose(monkeypatch):
-    monkeypatch.setenv("LINGTU_PRODUCT_SESSION_ID", "session-follow")
-    monkeypatch.setenv("LINGTU_MAP_ID", "building")
-    monkeypatch.setenv("LINGTU_MAP_CONTENT_EPOCH", "7")
-    controller = FollowController("unused", 0, StringIO())
-    commands = []
-    controller.command = lambda arguments: commands.append(arguments) or {"ok": True, "stderr": ""}
-    goal = VisualGoalRequest(
-        goal=PoseStamped(
-            pose=Pose(
-                position=Vector3(3.0, 2.0, 0.5),
-                orientation=Quaternion.from_yaw(0.25),
-            ),
-            frame_id="map",
-        ),
-        task_id="follow-task",
-        request_id="follow-request",
-    )
-    try:
-        controller.queue_goal(goal)
-        controller.dispatch()
-        assert commands == [[
-            "goal", "3.0", "2.0", "0.5", "0.25", "--task-id", "follow-task",
-        ]]
-        assert controller.accepted == 1
-        assert controller.task == "follow-task"
-        controller.queue_cancel(VisualGoalCancel(task_ids=("follow-task",), reason="target_lost"))
-        controller.dispatch()
-        assert commands[-1] == ["cancel", "follow-task", "target_lost"]
-    finally:
-        controller.servo.stop()
+        TrilockFollowController("unused", 0, StringIO())
 
 
 def test_factory_camera_projects_visible_person_and_rejects_invalid_depth(tmp_path):
@@ -606,4 +514,33 @@ def test_onnx_box_fallback():
     found = det.detect(np.zeros((480, 640, 3), dtype=np.uint8), "person")
     assert len(found) == 1
     assert found[0].mask is None
+
+
+# Verify Windows invokes Linux ELF nav_control via WSL and guards None stderr.
+def test_nav_command_wsl_and_stderr(monkeypatch, tmp_path):
+    elf = tmp_path / "lingtu_nav_control"
+    elf.write_bytes(b"\x7fELF")
+    monkeypatch.setattr(rgbd_follow_controllers.os, "name", "nt")
+    monkeypatch.setattr(rgbd_follow_controllers.shutil, "which", lambda _n: "wsl.exe")
+
+    argv = rgbd_follow_controllers._nav_command_argv(str(elf), ["mode", "autonomy"], 226)
+    assert argv[:2] == ["wsl.exe", "-e"]
+    assert argv[2].startswith("/mnt/") and argv[2].endswith("/lingtu_nav_control")
+    assert argv[3:] == ["mode", "autonomy", "--domain-id", "226", "--timeout-ms", "2000"]
+
+    seen = {}
+
+    def fake_run(cmd, **kwargs):
+        seen["cmd"] = cmd
+        seen["kwargs"] = kwargs
+        return SimpleNamespace(returncode=0, stdout=None, stderr=None)
+
+    monkeypatch.setattr(rgbd_follow_controllers.subprocess, "run", fake_run)
+    res = rgbd_follow_controllers.run_nav_command(str(elf), 226, ["mode", "autonomy"])
+    assert res["ok"] is True
+    assert res["stdout"] == ""
+    assert res["stderr"] == ""
+    assert seen["kwargs"]["encoding"] == "utf-8"
+    assert seen["kwargs"]["errors"] == "replace"
+
 

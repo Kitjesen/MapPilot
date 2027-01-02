@@ -627,19 +627,6 @@ _SemanticPlannerModule mixin: ownership._
 | `decompose_task` | `_OwnershipMixin` | `instruction: str` | `str` | Parse an instruction into a symbolic task plan without grounding or motion. status=parsed returns task_plan.v1; status=needs_llm returns a prompt, not a completed model request. A parsed plan still needs scene grounding with resolve_task_step and explicit execution. |
 | `resolve_task_step` | `_OwnershipMixin` | `task_plan: str` | `str` | Ground the active symbolic task step against the current scene and map identity. Pass JSON from decompose_task or a validated task_plan.v1. This returns a candidate only; it neither checks an executable route nor publishes motion. Waiting, invalid or needs_llm results are not successful execution. |
 
-## src/decision/modules/visual_servo.py
-_Visual servo Module._
-
-| Tool | Module | Parameters | Returns | Description |
-| --- | --- | --- | --- | --- |
-| `start_follow` | `VisualServoModule` | `description: str`, `target_id: str`, `request_id: str`, `client_id: str`, `require_confirmation: bool` | `dict` | Start following one visually described person or an existing tracker identity. Provide description or target_id. accepted=true is only admission, not successful following. Unbound references such as me or him require a visual description or a selected target_id. Retain follow_task_id and product_session_id from the receipt and query get_follow_task; use cancel_follow_task with the same pair to stop this task. |
-| `get_follow_task` | `VisualServoModule` | `follow_task_id: str`, `product_session_id: str` | `dict` | Query one Follow execution using the exact follow_task_id and product_session_id from start_follow. When found=true, inspect phase for tracking progress and terminal/result/reason for completion. found=false is unknown, not success. Only the last 64 Host executions are retained; no restart recovery. |
-| `cancel_follow_task` | `VisualServoModule` | `follow_task_id: str`, `product_session_id: str`, `reason: str`, `request_id: str`, `client_id: str` | `dict` | Request cancellation of exactly the referenced Follow execution. accepted=true acknowledges the request; it does not prove motion has stopped. Query get_follow_task with the same IDs until terminal=true, after owned native children terminate. |
-| `find_object` | `VisualServoModule` | `target: str` | `str` | Find and approach a visual target. This returns a command result, not proof that the target was reached. Use get_servo_status for the current state. |
-| `follow_person` | `VisualServoModule` | `description: str`, `request_id: str`, `client_id: str` | `dict` | Start an Agent-owned continuous follow task. accepted=true means the task was admitted. Use the returned task reference and get_follow_task to inspect execution. |
-| `stop_servo` | `VisualServoModule` | `follow_task_id: str`, `product_session_id: str` | `dict` | Request cancellation of a visual task. The response confirms the cancellation request. Query the task or servo status until the terminal state is reported. |
-| `get_servo_status` | `VisualServoModule` | — | `dict` | Read the current visual task, target, navigation state, and machine-readable reason. |
-
 ## src/gateway/mcp_server.py
 _LingTu MCP Server -Model Context Protocol for AI agent control._
 
@@ -813,11 +800,6 @@ Each source file has one complete table; the rows are the route contract.
 | `GET /api/v1/agent/search-plan` | — | `—` | `plan_search` |
 | `GET /api/v1/agent/shares/{token}` | — | `—` | `get_shared_conversation` |
 | `POST /api/v1/estop/reset` | Explicitly release the native software emergency-stop latch | `ControlCommandResponse` | `post_estop_reset` |
-| `POST /api/v1/follow/stop_active` | Stop whichever Follow execution is currently active (mobile reconnect safe) | `ControlCommandResponse` | `stop_active_follow` |
-| `GET /api/v1/follow/{follow_task_id}` | Read one Follow execution | `—` | `get_follow_task` |
-| `POST /api/v1/follow/{follow_task_id}/cancel` | Cancel one Follow execution | `ControlCommandResponse` | `cancel_follow_task` |
-| `POST /api/v1/follow/{follow_task_id}/confirm` | Confirm the person selected by the operator | `—` | `confirm_follow_target` |
-| `GET /api/v1/follow/{follow_task_id}/selection` | Read the frame and candidates for operator confirmation | `—` | `get_follow_selection` |
 | `GET /api/v1/geography/map-config` | Read browser-safe Amap configuration state | `—` | `get_geography_map_config` |
 | `PUT /api/v1/geography/map-config` | Save local Amap JS and Web Service keys | `—` | `put_geography_map_config` |
 | `POST /api/v1/geography/poi-search` | Search Amap POIs by keyword | `—` | `post_geography_poi_search` |
@@ -830,7 +812,6 @@ Each source file has one complete table; the rows are the route contract.
 | `GET /api/v1/openxnav/status` | Inspect active OpenXNav navigation state | `—` | `get_openxnav_status` |
 | `POST /api/v1/openxnav/stop` | Stop active OpenXNav navigation run | `—` | `post_openxnav_stop` |
 | `POST /api/v1/stop` | Emergency stop | `ControlCommandResponse` | `post_stop` |
-| `POST /api/v1/visual_servo` | Set visual servo target | `ControlCommandResponse` | `post_visual_servo` |
 
 ### src/gateway/routes/health.py
 
@@ -883,6 +864,15 @@ Each source file has one complete table; the rows are the route contract.
 | `GET /_AMapService/{*path}` | — | `—` | `geography::proxy_amap_js_service` |
 | `ANY /api/v1/agent` | — | `—` | `realtime::proxy_agent_upstream` |
 | `POST /api/v1/agent/connections/test` | — | `—` | `agent::post_agent_connection_test` |
+| `GET /api/v1/agent/conversations` | — | `—` | `conversations::get_list_conversations` |
+| `POST /api/v1/agent/conversations` | — | `—` | `conversations::post_create_conversation` |
+| `GET /api/v1/agent/conversations/search` | — | `—` | `conversations::get_search_conversations` |
+| `GET /api/v1/agent/conversations/{conversation_id}` | — | `—` | `conversations::get_conversation` |
+| `PATCH /api/v1/agent/conversations/{conversation_id}` | — | `—` | `conversations::patch_conversation` |
+| `POST /api/v1/agent/conversations/{conversation_id}/fork` | — | `—` | `conversations::post_fork_conversation` |
+| `POST /api/v1/agent/conversations/{conversation_id}/messages` | — | `—` | `conversations::post_conversation_message` |
+| `POST /api/v1/agent/conversations/{conversation_id}/turns/{turn_id}/cancel` | — | `—` | `conversations::post_cancel_conversation_turn` |
+| `GET /api/v1/agent/memory` | — | `—` | `conversations::get_spatial_memory` |
 | `GET /api/v1/agent/options` | — | `—` | `agent::get_agent_options` |
 | `GET /api/v1/agent/runs/{run_id}` | — | `—` | `agent::get_agent_run` |
 | `POST /api/v1/agent/runs/{run_id}/cancel` | — | `—` | `agent::post_agent_run_cancel` |
@@ -897,7 +887,8 @@ Each source file has one complete table; the rows are the route contract.
 | `POST /api/v1/commands/motion` | — | `—` | `commands::post_command_motion` |
 | `POST /api/v1/commands/posture` | — | `—` | `commands::post_command_posture` |
 | `POST /api/v1/commands/speed` | — | `—` | `commands::post_command_speed` |
-| `ANY /api/v1/conversations` | — | `—` | `realtime::proxy_agent_upstream` |
+| `GET /api/v1/conversations` | — | `—` | `conversations::get_list_conversations` |
+| `POST /api/v1/conversations` | — | `—` | `conversations::post_create_conversation` |
 | `ANY /api/v1/conversations/{*path}` | — | `—` | `realtime::proxy_agent_upstream` |
 | `GET /api/v1/diagnostic_pack` | — | `—` | `diagnostics::get_diagnostic_pack` |
 | `GET /api/v1/diagnostics/field-check` | — | `—` | `diagnostics::handle_field_check` |
@@ -1063,7 +1054,7 @@ Each source file has one complete table; the rows are the route contract.
 | `POST /api/v1/navigation/waypoints/resume` | — | `—` | `waypoints::post_nav_waypoints_resume` |
 | `POST /api/v1/navigation/waypoints/resume-checkpoint` | — | `—` | `waypoints::post_nav_waypoints_resume_checkpoint` |
 | `POST /api/v1/navigation/waypoints/skip` | — | `—` | `waypoints::post_nav_waypoints_skip` |
-| `ANY /api/v1/observations` | — | `—` | `realtime::proxy_agent_upstream` |
+| `GET /api/v1/observations` | — | `—` | `conversations::get_observations` |
 | `ANY /api/v1/observations/{*path}` | — | `—` | `realtime::proxy_agent_upstream` |
 | `POST /api/v1/openxnav/start` | — | `—` | `geography::post_geo_navigate` |
 | `GET /api/v1/openxnav/status` | — | `—` | `geography::get_geo_status` |
@@ -1110,6 +1101,9 @@ Each source file has one complete table; the rows are the route contract.
 | `GET /api/v1/session` | — | `—` | `health::get_session` |
 | `GET /api/v1/slam/maps` | — | `—` | `maps::get_maps` |
 | `GET /api/v1/slam/status` | — | `—` | `localization::get_localization_status` |
+| `GET /api/v1/spatial-memory` | — | `—` | `conversations::get_spatial_memory` |
+| `POST /api/v1/spatial-memory/{site_id}/retire` | — | `—` | `conversations::post_retire_spatial_site` |
+| `GET /api/v1/spatial-memory/{site_id}/snapshot` | — | `—` | `conversations::get_spatial_memory_snapshot` |
 | `GET /api/v1/state` | — | `—` | `health::get_status` |
 | `GET /api/v1/status` | — | `—` | `health::get_status` |
 | `POST /api/v1/stop` | — | `—` | `safety::post_estop` |

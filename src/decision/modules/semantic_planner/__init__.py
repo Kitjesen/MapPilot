@@ -14,7 +14,7 @@ Ports:
   In:  instruction, observation,
        navigation_state, goal_status, navigation_goal_status,
        topo_summary, room_graph
-  Out: nav_command, task_plan, planner_status, servo_target, agent_message
+  Out: nav_command, task_plan, planner_status, agent_message
 
 Strategies:
   decomposer: "rules" | "llm"
@@ -136,7 +136,7 @@ class SemanticPlannerModule(
     SOFT_DEPENDS = ["VectorMemoryModule", "TemporalMemoryModule", "SemanticMapperModule", "LLMModule"]
 
     # -- Inputs --
-    instruction: In[str]  # single-shot resolve (Fast->Frontier->VisualServo)
+    instruction: In[str]  # single-shot resolve (Fast->Frontier)
     observation: In[SemanticObservation]
     navigation_state: In[NavigationState]
     goal_status: In[dict]
@@ -148,7 +148,6 @@ class SemanticPlannerModule(
     # -- Outputs --
     task_plan: Out[dict]
     planner_status: Out[str]
-    servo_target: Out[str]  # "find:<label>" ->VisualServoModule
     agent_message: Out[dict]
     nav_command: Out[str]  # symbolic inspection/building commands -> nav.goals
     llm_request: Out[LLMRequest]  # bounded symbolic semantic-intent request
@@ -271,8 +270,6 @@ class SemanticPlannerModule(
         self._last_published_goal_pose: PoseStamped | None = None
         self._navigation_goals: dict[str, GoalExecution] = {}
         self._active_goal: GoalExecution | None = None
-        self._visual_handoff = False
-        self._follow_ref: dict | None = None
         self._pending_observation: ObservationRequest | None = None
         self._observation_retry_after = 0.0
         self._observation_image: Image | None = None
@@ -386,7 +383,6 @@ class SemanticPlannerModule(
         self._begin_symbolic_llm_instruction_epoch()
         self._current_instruction = ""
         self._cancel_owned_goals("semantic_planner_stopped")
-        self._stop_visual_handoff()
         self._scene_memory.finish_visit()
         super().stop()
 

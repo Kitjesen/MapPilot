@@ -352,7 +352,7 @@ Slippage上的排序不同，不能以单场景替换整套系统。内部GenZ�
 | 验证范围 | 先补本轮装配和任务交互的定向回归，再用目标相机分辨率的连续输入，同时运行视频和感知/共同观测消费者，通过实际产品调用入口保存本地端到端记录；记录首帧/恢复耗时、帧龄 p50/p95、码率和 CPU/内存。替身、真实尺寸合成输入、连续真实回放分别标记，运动端点替身不计作运动或仿真验收 |
 | 本轮改动 | tracking 增加与 map/nav 相同的 standard/camera 变体，sim 保留 standard；同步/异步 SDK 增加开始、双 ID 查询和定向取消；新增 640×480 SHM→共同观测→Follow→Gateway 集成；原生限频从处理结束改为 SHM 读取开始，避免将校验/复制/提交耗时额外叠加 |
 | 结果 | 装配相关 26 项、MuJoCo 进程声明 1 项、SDK 81 项/21 subtests、新旧 Follow 观测集成 6 项、原生 GStreamer 2/2 通过；相同 20 秒输入解码帧数 254→373，双时钟确认轮 382（约 12.7→19.1 FPS）；确认轮无/有视频单调时钟处理 p95 为 92.73/96.61 ms。观测到的 wall-clock 秒级跳变及首帧长耗时均保留，不作为实机实时资格 |
-| 结果入口 | 本轮验收与过程（`build/tracking-video-check/README.md`）；[负载工具](../tools/bench/follow_camera.py)；[SHM 到 Follow API 集成](../tests/integration/semantic/test_follow_camera_api.py)；API 的 Follow 章节已同步 SDK 用法 |
+| 结果入口 | 本轮验收与过程（`build/tracking-video-check/README.md`）；原负载工具（`tools/bench/follow_camera.py`，已退役）；原 SHM 到 Follow API 集成（`tests/integration/semantic/test_follow_camera_api.py`，已退役）；API 的 Follow 章节已同步 SDK 用法 |
 | 下一动作 | 本地完成自然语言 Agent 入口和语义搜索的组合回归；机器人接入后测匹配架构的运行时、真实 RGB-D、相机外参、浏览器/感知并行负载和完整产品启停，再进行监督下的基础导航与跟随 |
 
 ### 已有结果：视频环境与产品启停基础

@@ -117,7 +117,10 @@ pub async fn get_visual_servo_target(State(state): State<Arc<GatewayState>>) -> 
             "target": status.get("target").cloned().unwrap_or(Value::Null),
             "target_id": status.get("target_id").cloned().unwrap_or(Value::Null),
             "follow_task_id": status.get("follow_task_id").cloned().unwrap_or(Value::Null),
-            "product_session_id": status.get("product_session_id").cloned().unwrap_or(json!(state.session_id)),
+            "product_session_id": status
+                .get("product_session_id")
+                .cloned()
+                .unwrap_or_else(|| json!(state.product_session_id)),
         }),
     )
 }
@@ -136,9 +139,29 @@ pub async fn post_visual_servo(
             return resp;
         }
     }
+    if matches!(raw_mode.as_str(), "status" | "find" | "stop") && !req.target_id.trim().is_empty() {
+        return json_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            with_ok(json!({
+                "accepted": false,
+                "error": "target_id_only_allowed_for_follow",
+                "reason": "target_id_only_allowed_for_follow",
+            })),
+        );
+    }
     match raw_mode.as_str() {
         "status" => json_response(StatusCode::OK, state.follow.status_json()),
         "find" => {
+            if req.target.trim().is_empty() {
+                return json_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    with_ok(json!({
+                        "accepted": false,
+                        "error": "find_target_required",
+                        "reason": "find_target_required",
+                    })),
+                );
+            }
             if state.is_estop_latched() {
                 return json_response(
                     StatusCode::CONFLICT,
@@ -151,17 +174,34 @@ pub async fn post_visual_servo(
             }
             let (ok, reason) = state.follow.start_find(&req.target).await;
             let code = if ok { StatusCode::OK } else { StatusCode::CONFLICT };
-            json_response(
-                code,
-                with_ok(json!({
-                    "accepted": ok,
-                    "mode": "find",
-                    "visual_target": req.target,
-                    "reason": reason,
-                })),
-            )
+            let mut body = json!({
+                "accepted": ok,
+                "mode": "find",
+                "visual_target": req.target,
+                "reason": reason,
+            });
+            if !ok {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert("error".to_owned(), json!(reason));
+                }
+            }
+            json_response(code, with_ok(body))
         }
-        "follow" => handle_start_follow(&state, req).await,
+        "follow" => {
+            match state
+                .start_follow_coordinated(
+                    &req.target,
+                    &req.target_id,
+                    &req.request_id,
+                    &req.client_id,
+                    req.require_confirmation,
+                )
+                .await
+            {
+                Ok(receipt) => json_response(StatusCode::OK, receipt),
+                Err((status, body)) => json_response(status, body),
+            }
+        }
         "stop" => handle_stop_servo(&state, req).await,
         other => json_response(
             StatusCode::BAD_REQUEST,
@@ -174,139 +214,34 @@ pub async fn post_visual_servo(
     }
 }
 
-async fn handle_start_follow(state: &Arc<GatewayState>, req: VisualServoRequest) -> Response {
-    if state.is_estop_latched() {
-        return json_response(
-            StatusCode::CONFLICT,
-            with_ok(json!({
-                "accepted": false,
-                "status": "rejected",
-                "stage": "rejected",
-                "mode": "follow",
-                "error": "estop_latched",
-                "reason": "estop_latched",
-            })),
-        );
-    }
-
-    if let Some(early) = state.follow.precheck_start_follow(
-        &req.target,
-        &req.target_id,
-        &req.request_id,
-        &req.client_id,
-        req.require_confirmation,
-    ) {
-        return json_response(StatusCode::OK, with_ok(early));
-    }
-
-    if !state.follow.detector_ready() {
-        return json_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            with_ok(json!({
-                "accepted": false,
-                "status": "rejected",
-                "stage": "rejected",
-                "mode": "follow",
-                "error": "detector_unavailable",
-                "reason": "detector_unavailable",
-            })),
-        );
-    }
-
-    if let Some(blocker) = state.mode_controller.follow_mode_blocker() {
-        return json_response(
-            StatusCode::CONFLICT,
-            with_ok(json!({
-                "accepted": false,
-                "status": "rejected",
-                "stage": "rejected",
-                "mode": "follow",
-                "error": blocker,
-                "reason": blocker,
-            })),
-        );
-    }
-
-    let lease_token = if !req.require_confirmation {
-        match state
-            .mode_controller
-            .acquire_follow_autonomy_mode(state, None)
-            .await
-        {
-            Ok(tok) => tok,
-            Err(code) => {
-                return json_response(
-                    StatusCode::CONFLICT,
-                    with_ok(json!({
-                        "accepted": false,
-                        "status": "rejected",
-                        "stage": "rejected",
-                        "mode": "follow",
-                        "error": code,
-                        "reason": code,
-                    })),
-                );
-            }
-        }
-    } else {
-        None
-    };
-
-    let receipt = state
-        .follow
-        .start_follow(
-            &req.target,
-            &req.target_id,
-            &req.request_id,
-            &req.client_id,
-            req.require_confirmation,
-        )
-        .await;
-
-    let accepted_active = receipt["accepted"].as_bool() == Some(true)
-        && receipt["terminal"].as_bool() != Some(true)
-        && receipt["reason"].as_str() != Some("replayed");
-    if let Some(tok) = lease_token {
-        if accepted_active {
-            if let Some(tid) = receipt["follow_task_id"].as_str() {
-                state.mode_controller.bind_follow_autonomy_task(&tok, tid);
-            }
-        } else {
-            state
-                .mode_controller
-                .restore_follow_standby_mode(state, Some(&tok), None, "follow_start_rejected")
-                .await;
-        }
-    }
-
-    json_response(StatusCode::OK, with_ok(receipt))
-}
-
 async fn handle_stop_servo(state: &Arc<GatewayState>, req: VisualServoRequest) -> Response {
     let reason = req.reason.as_deref().unwrap_or("operator_cancel");
-    if let Some(ref fid) = req.follow_task_id {
+    if let Some(fid) = req
+        .follow_task_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let sess = req
             .product_session_id
             .as_deref()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&state.session_id);
+            .unwrap_or(&state.product_session_id);
         let res = state
-            .follow
-            .cancel_follow_task(fid, sess, reason, &req.request_id)
+            .stop_follow_coordinated_with_request(fid, sess, reason, &req.request_id)
             .await;
-        if res["accepted"].as_bool() == Some(true) || !state.follow.is_active_follow() {
-            state
-                .mode_controller
-                .restore_follow_standby_mode(state, None, Some(fid), reason)
-                .await;
-        }
-        return json_response(StatusCode::OK, with_ok(res));
+        return json_response(StatusCode::OK, res);
     }
 
+    if req.force_active {
+        let res = state
+            .stop_follow_coordinated_with_request("", "", reason, &req.request_id)
+            .await;
+        return json_response(StatusCode::OK, res);
+    }
+
+    let _guard = state.follow_coord_lock.lock().await;
     if state.follow.is_active_follow() {
-        if req.force_active {
-            return stop_active_inner(state, reason, &req.request_id).await;
-        }
         return json_response(
             StatusCode::CONFLICT,
             with_ok(json!({
@@ -318,7 +253,13 @@ async fn handle_stop_servo(state: &Arc<GatewayState>, req: VisualServoRequest) -
         );
     }
 
-    let res = state.follow.stop_servo("", &state.session_id).await;
+    let res = state.follow.stop_servo("", &state.product_session_id).await;
+    if !state.follow.is_active_follow() {
+        state
+            .mode_controller
+            .restore_follow_standby_mode(state, None, None, reason)
+            .await;
+    }
     json_response(StatusCode::OK, with_ok(res))
 }
 
@@ -328,44 +269,10 @@ pub async fn post_follow_stop_active(
 ) -> Response {
     let reason = req.reason.as_deref().unwrap_or("operator_cancel");
     let request_id = req.request_id.as_deref().unwrap_or("");
-    stop_active_inner(&state, reason, request_id).await
-}
-
-async fn stop_active_inner(
-    state: &Arc<GatewayState>,
-    reason: &str,
-    request_id: &str,
-) -> Response {
-    if let Some((active_id, active_sess)) = state.follow.active_follow_ref() {
-        let mut res = state
-            .follow
-            .cancel_follow_task(&active_id, &active_sess, reason, request_id)
-            .await;
-        if !state.follow.is_active_follow() {
-            state
-                .mode_controller
-                .restore_follow_standby_mode(state, None, Some(&active_id), reason)
-                .await;
-        }
-        if let Some(obj) = res.as_object_mut() {
-            obj.insert("follow_task_id".to_owned(), json!(active_id));
-            obj.insert("product_session_id".to_owned(), json!(active_sess));
-        }
-        return json_response(StatusCode::OK, with_ok(res));
-    }
-
-    let _ = state.follow.stop_servo("", &state.session_id).await;
-    json_response(
-        StatusCode::OK,
-        with_ok(json!({
-            "accepted": true,
-            "status": "idle",
-            "stage": "noop",
-            "already_stopped": true,
-            "mode": "stop",
-            "servo_target": "stop",
-        })),
-    )
+    let res = state
+        .stop_follow_coordinated_with_request("", "", reason, request_id)
+        .await;
+    json_response(StatusCode::OK, res)
 }
 
 pub async fn get_follow_task(
@@ -378,7 +285,7 @@ pub async fn get_follow_task(
         .get("product_session_id")
         .map(String::as_str)
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or(&state.session_id);
+        .unwrap_or(&state.product_session_id);
     let payload = state.follow.get_follow_task(&follow_task_id, sess);
     json_response(StatusCode::OK, payload)
 }
@@ -393,7 +300,7 @@ pub async fn get_follow_selection(
         .get("product_session_id")
         .map(String::as_str)
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or(&state.session_id);
+        .unwrap_or(&state.product_session_id);
     let refresh = query
         .get("refresh")
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
@@ -420,16 +327,30 @@ pub async fn post_follow_confirm(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 with_ok(json!({
                     "accepted": false,
+                    "error": "follow_task_mismatch",
                     "reason": "follow_task_mismatch",
                 })),
             );
         }
     }
+    if body.observation_sequence == 0 {
+        return json_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            with_ok(json!({
+                "accepted": false,
+                "error": "invalid_observation_sequence",
+                "reason": "invalid_observation_sequence",
+            })),
+        );
+    }
+
+    let _guard = state.follow_coord_lock.lock().await;
     if state.is_estop_latched() {
         return json_response(
             StatusCode::CONFLICT,
             with_ok(json!({
                 "accepted": false,
+                "error": "estop_latched",
                 "reason": "estop_latched",
             })),
         );
@@ -439,16 +360,17 @@ pub async fn post_follow_confirm(
         .product_session_id
         .as_deref()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or(&state.session_id);
+        .unwrap_or(&state.product_session_id);
     let req_id = body.request_id.as_deref().unwrap_or("");
 
-    if let Some(early) = state.follow.precheck_confirm_follow(
+    if let Some(mut early) = state.follow.precheck_confirm_follow(
         &follow_task_id,
         sess,
         &body.target_id,
         body.observation_sequence,
         req_id,
     ) {
+        GatewayState::mirror_follow_task_id(&mut early);
         return json_response(StatusCode::OK, with_ok(early));
     }
 
@@ -463,6 +385,7 @@ pub async fn post_follow_confirm(
                 StatusCode::CONFLICT,
                 with_ok(json!({
                     "accepted": false,
+                    "error": code,
                     "reason": code,
                     "follow_task_id": follow_task_id,
                     "product_session_id": sess,
@@ -471,7 +394,7 @@ pub async fn post_follow_confirm(
         }
     };
 
-    let receipt = state
+    let mut receipt = state
         .follow
         .confirm_follow_target(
             &follow_task_id,
@@ -496,6 +419,7 @@ pub async fn post_follow_confirm(
         }
     }
 
+    GatewayState::mirror_follow_task_id(&mut receipt);
     json_response(StatusCode::OK, with_ok(receipt))
 }
 
@@ -508,20 +432,13 @@ pub async fn post_follow_cancel(
         .product_session_id
         .as_deref()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or(&state.session_id);
+        .unwrap_or(&state.product_session_id);
     let reason = body.reason.as_deref().unwrap_or("operator_cancel");
     let req_id = body.request_id.as_deref().unwrap_or("");
     let res = state
-        .follow
-        .cancel_follow_task(&follow_task_id, sess, reason, req_id)
+        .stop_follow_coordinated_with_request(&follow_task_id, sess, reason, req_id)
         .await;
-    if res["accepted"].as_bool() == Some(true) && !state.follow.is_active_follow() {
-        state
-            .mode_controller
-            .restore_follow_standby_mode(&state, None, Some(&follow_task_id), reason)
-            .await;
-    }
-    json_response(StatusCode::OK, with_ok(res))
+    json_response(StatusCode::OK, res)
 }
 
 #[cfg(test)]

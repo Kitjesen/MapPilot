@@ -22,7 +22,7 @@ def test_sim_host_builder_wires_real_semantic_pipeline():
     assert driver_name in system.modules
     assert camera_source in system.modules
     assert "PerceptionModule" in system.modules
-    assert "VisualServoModule" in system.modules
+    assert "VisualServoModule" not in system.modules
     assert "AgentPlannerModule" in system.modules
     assert "SemanticPlannerModule" in system.modules
 
@@ -38,11 +38,7 @@ def test_sim_host_builder_wires_real_semantic_pipeline():
     assert has_conn("PerceptionModule", "SemanticPlannerModule", "observation")
     for port in ("scene_graph", "robot_pose", "observation_image", "detections"):
         assert not has_conn("PerceptionModule", "SemanticPlannerModule", port)
-    assert has_conn("PerceptionModule", "VisualServoModule", "observation")
     assert has_conn("host.bus", "PerceptionModule", "navigation_state")
-    assert not has_conn("PerceptionModule", "VisualServoModule", "color_image")
-    assert not has_conn("PerceptionModule", "VisualServoModule", "detections_3d")
-    assert not has_conn(camera_source, "VisualServoModule", "color_image")
     assert has_conn("PerceptionModule", "AgentPlannerModule", "robot_pose")
     assert has_conn("PerceptionModule", "AgentPlannerModule", "observation_image")
     assert has_conn("SemanticMapperModule", "SemanticPlannerModule", "topo_summary")

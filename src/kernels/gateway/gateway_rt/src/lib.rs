@@ -20,6 +20,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use lingtu_follow_rt::backends::{AppearanceBackend, DetectorBackend};
 use tokio::net::TcpListener;
 
 pub use routes::build_router;
@@ -36,7 +37,7 @@ Usage: lingtu_gateway [OPTIONS]
   --robots-dir DIR            Robot configs root directory (default: config/robots)
   --recording-root DIR        Recordings storage directory (overrides LINGTU_RECORDING_ROOT)
   --inspection-dir DIR        Inspection storage directory (overrides LINGTU_INSPECTION_DIR)
-  --whep-url URL              Local WHEP server URL (default: http://127.0.0.1:8889)
+  --whep-url URL              Local WHEP server URL (default: http://127.0.0.1:9090)
   --agent-upstream URL        Optional Python semantic AI sidecar base URL
   --cloud-gateway-url URL     DOSO cloud AI gateway base URL (overrides DOSO_VOICE_GATEWAY_URL)
   --brainstem-admin-url URL   Brainstem admin HTTP base URL (default: http://127.0.0.1:5054)
@@ -291,30 +292,52 @@ where
         let probe_state = Arc::clone(&state);
         let probe_remote = Arc::clone(remote);
         rt_handle.spawn(async move {
-            for _ in 0..15 {
+            let mut prev_ready = probe_state.follow.detector_ready();
+            loop {
                 if probe_state.is_shutting_down() {
                     break;
                 }
                 match probe_remote.probe_health().await {
                     Ok(_) => {
                         probe_state.follow.refresh_capabilities();
-                        if probe_state.follow.detector_ready() {
-                            break;
-                        }
                     }
                     Err(err) => {
                         tracing::debug!("remote vision /health probe pending: {err}");
+                        if probe_remote.ready() {
+                            probe_remote.set_capabilities(
+                                false,
+                                probe_remote.has_dino(),
+                                probe_remote.has_clip(),
+                                probe_remote.has_internal_tracker(),
+                            );
+                            probe_state.follow.refresh_capabilities();
+                        }
                     }
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                let now_ready = probe_state.follow.detector_ready();
+                if now_ready != prev_ready {
+                    tracing::info!(
+                        detector_ready = now_ready,
+                        "remote vision detector readiness transitioned"
+                    );
+                    prev_ready = now_ready;
+                }
+                let delay = if now_ready {
+                    std::time::Duration::from_secs(10)
+                } else {
+                    std::time::Duration::from_secs(2)
+                };
+                tokio::time::sleep(delay).await;
             }
         });
     }
     if state.backend.is_live_zenoh() && state.follow.detector().is_some() {
+        let pose_state = Arc::clone(&state);
         let mut intake_cfg = lingtu_follow_rt::LiveIntakeConfig {
             domain_id: state.config.domain_id,
             color_shm_name: state.config.camera_shm_name.clone(),
             depth_shm_name: state.config.depth_shm_name.clone(),
+            pose_map_provider: Some(Arc::new(move || pose_state.live_pose_map_snapshot())),
             ..Default::default()
         };
         if let Some((ext, intr)) =

@@ -38,7 +38,6 @@ BASE_PLUGIN_MODULES: Mapping[str, tuple[str, ...]] = {
     ),
     "decision": (
         "decision.modules.semantic_planner",
-        "decision.modules.visual_servo",
     ),
     "llm": (
         "decision.llm.client",

@@ -4838,12 +4838,12 @@ async fn pure_rust_cloud_ai_agent_navigates_poi_inspects_camera_and_tests_health
     .await;
     srv.mock.set_camera_jpeg(vec![0xFF, 0xD8, 0xFF, 0xD9], 640, 480);
 
-    // 1. /api/v1/agent/options reports doso_gateway instruction support without conversations sidecar
+    // 1. /api/v1/agent/options reports native Rust multi-turn + instruction support
     let (st, opts) = http_json(srv.addr, Method::GET, "/api/v1/agent/options", &[], None).await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(opts["available"], false);
+    assert_eq!(opts["available"], true);
     assert_eq!(opts["instruction_available"], true);
-    assert_eq!(opts["reason"], "conversations_sidecar_not_configured");
+    assert_eq!(opts["reason"], "native_rust_agent");
     assert_eq!(opts["provider"], "doso_gateway");
     assert_eq!(opts["default_model"], "nav_plan");
 
@@ -5023,12 +5023,12 @@ async fn native_follow_offline_confirm() {
     let (_, pre_mode) = http_json(srv.addr, Method::GET, "/api/v1/mode", &[], None).await;
     assert_eq!(pre_mode["mode"], "teleop_avoid");
 
-    let obs = synthetic_follow_obs(&srv.state.session_id, 1);
+    let obs = synthetic_follow_obs(&srv.state.product_session_id, 1);
     srv.state.follow.on_observation(obs, None).await;
 
     let sel_path = format!(
         "/api/v1/follow/{task_id}/selection?product_session_id={}",
-        srv.state.session_id
+        srv.state.product_session_id
     );
     let (st, sel) = http_json(srv.addr, Method::GET, &sel_path, &[], None).await;
     assert_eq!(st, StatusCode::OK);
@@ -5043,7 +5043,7 @@ async fn native_follow_offline_confirm() {
         &[],
         Some(json!({
             "follow_task_id": task_id,
-            "product_session_id": srv.state.session_id,
+            "product_session_id": srv.state.product_session_id,
             "target_id": "p_1",
             "observation_sequence": 1,
             "request_id": "req-conf-2"
@@ -5058,7 +5058,7 @@ async fn native_follow_offline_confirm() {
 
     let task_path = format!(
         "/api/v1/follow/{task_id}?product_session_id={}",
-        srv.state.session_id
+        srv.state.product_session_id
     );
     let (st, view) = http_json(srv.addr, Method::GET, &task_path, &[], None).await;
     assert_eq!(st, StatusCode::OK);
@@ -5079,7 +5079,7 @@ async fn native_follow_estop_abort() {
     srv.mock.set_stop_confirmed(true);
     srv.state.follow.set_capabilities(true, false, false, false);
 
-    let obs = synthetic_follow_obs(&srv.state.session_id, 1);
+    let obs = synthetic_follow_obs(&srv.state.product_session_id, 1);
     srv.state.follow.on_observation(obs, None).await;
 
     let (st, start) = http_json(
@@ -5152,7 +5152,7 @@ async fn native_follow_trilock_red_and_standoff() {
     f_stranger[0] = 0.20;
     f_stranger[1] = (1.0_f32 - 0.04).sqrt();
 
-    let mut obs1 = synthetic_follow_obs(&srv.state.session_id, 1);
+    let mut obs1 = synthetic_follow_obs(&srv.state.product_session_id, 1);
     obs1.source_ts = 10.0;
     obs1.detections[0].position = Some([2.8, 0.0, 0.0]);
     obs1.detections[0].dino_feature = Some(f_anchor.clone());
@@ -5171,7 +5171,7 @@ async fn native_follow_trilock_red_and_standoff() {
     assert_eq!(start["accepted"], true);
 
     for (seq, ts) in [(2u64, 10.1_f64), (3u64, 10.2_f64)] {
-        let mut obs = synthetic_follow_obs(&srv.state.session_id, seq);
+        let mut obs = synthetic_follow_obs(&srv.state.product_session_id, seq);
         obs.source_ts = ts;
         obs.detections[0].id = "p_2".to_owned();
         obs.detections[0].dino_feature = Some(f_stranger.clone());
@@ -5195,7 +5195,7 @@ async fn native_follow_trilock_red_and_standoff() {
     .iter()
     .enumerate()
     {
-        let mut obs = synthetic_follow_obs(&srv.state.session_id, 4 + idx as u64);
+        let mut obs = synthetic_follow_obs(&srv.state.product_session_id, 4 + idx as u64);
         obs.source_ts = *ts;
         obs.detections[0].id = "p_1".to_owned();
         obs.detections[0].position = Some([*px, 0.0, 0.0]);
@@ -5217,7 +5217,7 @@ async fn native_follow_stop_cancels_follow() {
     srv.mock.set_stop_confirmed(true);
     srv.state.follow.set_capabilities(true, false, false, false);
 
-    let obs1 = synthetic_follow_obs(&srv.state.session_id, 1);
+    let obs1 = synthetic_follow_obs(&srv.state.product_session_id, 1);
     srv.state.follow.on_observation(obs1, None).await;
 
     let (st, start) = http_json(
@@ -5247,7 +5247,7 @@ async fn native_follow_stop_cancels_follow() {
     assert!(!srv.state.is_estop_latched());
 
     let goals_before = srv.mock.recorded_goals().len();
-    let obs2 = synthetic_follow_obs(&srv.state.session_id, 2);
+    let obs2 = synthetic_follow_obs(&srv.state.product_session_id, 2);
     srv.state.follow.on_observation(obs2, None).await;
     assert_eq!(srv.mock.recorded_goals().len(), goals_before);
 
@@ -5292,7 +5292,7 @@ async fn native_follow_accepts_web_null_payload_and_returns_ok() {
             "target": null,
             "target_id": null,
             "follow_task_id": task_id,
-            "product_session_id": srv.state.session_id
+            "product_session_id": srv.state.product_session_id
         })),
     )
     .await;
@@ -6452,8 +6452,8 @@ async fn nav_physical_settled_http_sse() {
     assert_eq!(sse["data"]["navigation"]["motion"]["physical_settled"], true);
 }
 
-// Verifies pure-Rust /api/v1/agent/options separates conversation availability (false without
-// --agent-upstream) from native instruction_available and exposes full UI schema when configured.
+// Verifies pure-Rust /api/v1/agent/options reports native Rust conversation + instruction
+// availability when cloud_ai is configured (and available=false when unconfigured).
 #[tokio::test]
 async fn agent_options_ui_schema() {
     let srv_off = spawn_server("agent_opts_off", |cfg, _| {
@@ -6477,9 +6477,9 @@ async fn agent_options_ui_schema() {
     .await;
     let (st, opts) = http_json(srv_on.addr, Method::GET, "/api/v1/agent/options", &[], None).await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(opts["available"], false);
+    assert_eq!(opts["available"], true);
     assert_eq!(opts["instruction_available"], true);
-    assert_eq!(opts["reason"], "conversations_sidecar_not_configured");
+    assert_eq!(opts["reason"], "native_rust_agent");
     assert_eq!(opts["provider"], "doso_gateway");
     assert!(opts["gateway_url"].is_string());
     assert!(opts["device_id"].is_string());
@@ -8791,4 +8791,688 @@ async fn pure_rust_geo_routes_and_navd_waypoint_dispatch() {
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
     std::env::remove_var("LINGTU_AMAP_CONFIG");
+}
+
+#[tokio::test]
+async fn pure_rust_conversations_spatial_memory_and_closeup_relocation() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let planner_calls = Arc::new(AtomicUsize::new(0));
+    let planner_calls_bg = Arc::clone(&planner_calls);
+
+    // Mock OpenAI-compatible Gemini endpoint serving both nav planning and vision closeup checks.
+    let mock_gemini = Router::new().route(
+        "/v1beta/openai/chat/completions",
+        post(move |body: Bytes| {
+            let calls = Arc::clone(&planner_calls_bg);
+            async move {
+                let req: Value = serde_json::from_slice(&body).unwrap_or_default();
+                // Vision closeup call has no `tools` array; must include both stored reference
+                // snapshot and live camera closeup when `site_id` is provided.
+                if req.get("tools").is_none() {
+                    let img_count = req["messages"][0]["content"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter(|p| p.get("type").and_then(Value::as_str) == Some("image_url"))
+                                .count()
+                        })
+                        .unwrap_or(0);
+                    assert_eq!(img_count, 2, "closeup verify must compare reference + live images: {req}");
+                    return (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json")],
+                        json!({
+                            "choices": [{
+                                "finish_reason": "stop",
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "{\"present\":false,\"matches\":false,\"empty_or_relocated\":true,\"u\":null,\"v\":null,\"summary\":\"原位电钢琴已搬走\"}"
+                                }
+                            }]
+                        })
+                        .to_string(),
+                    );
+                }
+                let step = calls.fetch_add(1, Ordering::SeqCst);
+                let resp = match step {
+                    // Turn 1 step 1: approach & remember digital piano at 2.6 m.
+                    0 => json!({
+                        "choices": [{
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": "tc1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "approach_target",
+                                        "arguments": "{\"u\":0.5,\"v\":0.5,\"label\":\"电钢琴\",\"description\":\"大厅墙边黑色电钢琴\"}"
+                                    }
+                                }]
+                            }
+                        }]
+                    }),
+                    // Turn 1 step 2: finish Turn 1.
+                    1 => json!({
+                        "choices": [{
+                            "finish_reason": "stop",
+                            "message": {"role": "assistant", "content": "已记录电钢琴位置并开始贴近。"}
+                        }]
+                    }),
+                    // Turn 2 step 1: query_spatial_memory -> verify_target_closeup (auto-retires) -> explore_toward.
+                    2 => {
+                        // Extract saved site_id from system prompt spatial memory summary.
+                        let sys = req["messages"][0]["content"].as_str().unwrap_or("");
+                        let sid = sys
+                            .split("site-")
+                            .nth(1)
+                            .and_then(|rest| rest.split('"').next())
+                            .map(|tail| format!("site-{tail}"))
+                            .unwrap_or_default();
+                        json!({
+                            "choices": [{
+                                "finish_reason": "tool_calls",
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "",
+                                    "tool_calls": [
+                                        {
+                                            "id": "tc2",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "verify_target_closeup",
+                                                "arguments": json!({"target": "大厅墙边黑色电钢琴", "site_id": sid}).to_string()
+                                            }
+                                        },
+                                        {
+                                            "id": "tc3",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "explore_toward",
+                                                "arguments": "{\"x\":7.0,\"y\":1.5,\"ttl_s\":30,\"reason\":\"piano_relocated\"}"
+                                            }
+                                        }
+                                    ]
+                                }
+                            }]
+                        })
+                    }
+                    _ => json!({
+                        "choices": [{
+                            "finish_reason": "stop",
+                            "message": {"role": "assistant", "content": "原位已空，已自动退休旧记忆并向 (7.0, 1.5) 方向继续探索。"}
+                        }]
+                    }),
+                };
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    resp.to_string(),
+                )
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cloud_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_gemini).await;
+    });
+
+    let srv = spawn_server("rust_conv_spatial", |cfg, _| {
+        cfg.agent_upstream = None;
+        cfg.cloud_gateway_url = Some(format!("http://{cloud_addr}/v1beta/openai"));
+        cfg.cloud_gateway_token = Some("fake-gemini-key".to_owned());
+    })
+    .await;
+
+    // Seed robot pose, live camera JPEG, and 3D LiDAR target cluster at x = 2.6 m.
+    {
+        let mut tel = srv.state.telemetry.write();
+        tel.odom.x = 0.0;
+        tel.odom.y = 0.0;
+        tel.odom.z = 0.35;
+        tel.odom.yaw = 0.0;
+        tel.odom.updated_at = Some(std::time::Instant::now());
+        tel.camera.latest_jpeg = Some(Bytes::from_static(b"\xff\xd8\xff\xe0\x00\x10JFIF"));
+    }
+    let mut pts = Vec::new();
+    for iy in -2..=2 {
+        for iz in 0..=4 {
+            pts.push([2.60_f32, iy as f32 * 0.10, 0.25 + iz as f32 * 0.10]);
+        }
+    }
+    srv.state.ingest_points_pcld_v2(1, "map", &pts, true);
+
+    // 1. Create conversation via native Rust endpoint.
+    let (st, created) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/agent/conversations?bot_id=lingtu-default",
+        &[],
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "created={created}");
+    let cid = created["conversation_id"].as_str().unwrap().to_owned();
+
+    // 2. Turn 1: approach & remember digital piano.
+    let (st, turn1) = http_json(
+        srv.addr,
+        Method::POST,
+        &format!("/api/v1/agent/conversations/{cid}/messages"),
+        &[],
+        Some(json!({"message_id": "m1", "text": "去找大厅墙边的黑色电钢琴"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "turn1={turn1}");
+    let t1_id = turn1["turn_id"].as_str().unwrap().to_owned();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (st, snap) = http_json(
+            srv.addr,
+            Method::GET,
+            &format!("/api/v1/agent/conversations/{cid}"),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let done = snap["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["turn_id"] == t1_id && t["state"] == "completed");
+        if done {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "turn 1 timed out");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 3. Verify spatial memory REST API & snapshot JPEG.
+    let (st, mem) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/spatial-memory?q=%E7%94%B5%E9%92%A2%E7%90%B4",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "mem={mem}");
+    assert_eq!(mem["count"], 1);
+    let site_id = mem["sites"][0]["site"]["site_id"].as_str().unwrap().to_owned();
+
+    let (st, _, jpeg_bytes) = http_req(
+        srv.addr,
+        Method::GET,
+        &format!("/api/v1/spatial-memory/{site_id}/snapshot"),
+        &[],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(jpeg_bytes.starts_with(b"\xff\xd8\xff"));
+
+    // 4. Turn 2: dynamic relocation — closeup verify finds spot empty, auto-retires site, and explores!
+    let (st, turn2) = http_json(
+        srv.addr,
+        Method::POST,
+        &format!("/api/v1/agent/conversations/{cid}/messages"),
+        &[],
+        Some(json!({"message_id": "m2", "text": "再去确认一下那台电钢琴还在不在"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "turn2={turn2}");
+    let t2_id = turn2["turn_id"].as_str().unwrap().to_owned();
+
+    let deadline2 = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_, snap) = http_json(
+            srv.addr,
+            Method::GET,
+            &format!("/api/v1/agent/conversations/{cid}"),
+            &[],
+            None,
+        )
+        .await;
+        let done = snap["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["turn_id"] == t2_id && t["state"] == "completed");
+        if done {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline2, "turn 2 timed out");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Confirm site was automatically retired from active spatial memory.
+    let (st, mem_after) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/spatial-memory?q=%E7%94%B5%E9%92%A2%E7%90%B4",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mem_after["count"], 0, "relocated site must be retired: {mem_after}");
+
+    // Confirm search & fork & observations endpoints work natively in Rust.
+    let (st, search) = http_json(
+        srv.addr,
+        Method::GET,
+        "/api/v1/agent/conversations/search?q=%E7%94%B5%E9%92%A2%E7%90%B4",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!search["results"].as_array().unwrap().is_empty());
+
+    let (st, forked) = http_json(
+        srv.addr,
+        Method::POST,
+        &format!("/api/v1/agent/conversations/{cid}/fork"),
+        &[],
+        Some(json!({"message_id": "m1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_ne!(forked["conversation_id"], cid);
+
+    let (st, obs) = http_json(srv.addr, Method::GET, "/api/v1/observations", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(obs["source"], "rust_spatial_memory");
+}
+
+// Verify visual_servo.product_session_id matches session.product_session_id,
+// bootstrap links advertise follow endpoints, and CLI_USAGE --whep-url default matches GatewayConfig.
+#[tokio::test]
+async fn follow_session_and_bootstrap_links() {
+    let srv = spawn_server("follow_session_parity", |_, _| {}).await;
+
+    let (st, snap) = http_json(srv.addr, Method::GET, "/api/v1/status", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        snap["visual_servo"]["product_session_id"],
+        snap["session"]["product_session_id"],
+    );
+    assert_eq!(
+        snap["visual_servo"]["product_session_id"],
+        srv.state.product_session_id,
+    );
+    assert_ne!(
+        srv.state.product_session_id, srv.state.session_id,
+        "test requires distinct product_session_id and runtime session_id"
+    );
+
+    let (st, target) =
+        http_json(srv.addr, Method::GET, "/api/v1/visual_servo/target", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(target["product_session_id"], snap["session"]["product_session_id"]);
+
+    let (st, boot) = http_json(srv.addr, Method::GET, "/api/v1/app/bootstrap", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(boot["links"]["visual_servo"], "/api/v1/visual_servo");
+    assert_eq!(boot["links"]["follow_stop_active"], "/api/v1/follow/stop_active");
+
+    assert!(lingtu_gateway::CLI_USAGE.contains("http://127.0.0.1:9090"));
+}
+
+// Verify confirm 409 carries `"error"` alongside `"reason"`, receipts mirror `"task_id"`,
+// and 422 validation rejects observation_sequence==0, target_id on non-follow, and empty find target.
+#[tokio::test]
+async fn follow_confirm_errors_and_validation() {
+    let srv = spawn_server("follow_contract_err", |_, _| {}).await;
+    srv.mock.set_stop_confirmed(true);
+    srv.state.follow.set_capabilities(true, false, false, false);
+
+    // Non-follow mode with target_id -> 422 with error field.
+    let (st, bad_tid) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/visual_servo",
+        &[],
+        Some(json!({"mode": "find", "target": "person", "target_id": "p_1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(bad_tid["error"], "target_id_only_allowed_for_follow");
+
+    // Empty target on find -> 422 with error field.
+    let (st, empty_find) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/visual_servo",
+        &[],
+        Some(json!({"mode": "find", "target": "   "})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(empty_find["error"], "find_target_required");
+
+    // Start follow with confirmation -> start receipt mirrors task_id.
+    let (st, start) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/visual_servo",
+        &[],
+        Some(json!({
+            "mode": "follow",
+            "target": "",
+            "require_confirmation": true,
+            "request_id": "req-err-1"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(start["accepted"], true);
+    let task_id = start["follow_task_id"].as_str().unwrap().to_owned();
+    assert_eq!(start["task_id"], task_id);
+
+    // observation_sequence == 0 on confirm -> 422 with error field.
+    let conf_path = format!("/api/v1/follow/{task_id}/confirm");
+    let (st, bad_seq) = http_json(
+        srv.addr,
+        Method::POST,
+        &conf_path,
+        &[],
+        Some(json!({
+            "follow_task_id": task_id,
+            "product_session_id": srv.state.product_session_id,
+            "target_id": "p_1",
+            "observation_sequence": 0
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(bad_seq["error"], "invalid_observation_sequence");
+
+    // Populate selection preview, then inject a mode-acquire failure (active save job -> 409).
+    let obs = synthetic_follow_obs(&srv.state.product_session_id, 1);
+    srv.state.follow.on_observation(obs, None).await;
+    let sel_path = format!(
+        "/api/v1/follow/{task_id}/selection?product_session_id={}",
+        srv.state.product_session_id
+    );
+    let (st, _) = http_json(srv.addr, Method::GET, &sel_path, &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+
+    srv.mock.set_active_save_job(Some("save-busy-1".to_owned()));
+    let (st, mode_err) = http_json(
+        srv.addr,
+        Method::POST,
+        &conf_path,
+        &[],
+        Some(json!({
+            "follow_task_id": task_id,
+            "product_session_id": srv.state.product_session_id,
+            "target_id": "p_1",
+            "observation_sequence": 1
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(mode_err["reason"], "map_save_in_progress");
+    assert_eq!(mode_err["error"], "map_save_in_progress");
+    srv.mock.set_active_save_job(None);
+
+    // E-stop latched on confirm -> 409 includes `"error": "estop_latched"` alongside `"reason"`.
+    srv.state.telemetry.write().safety.estop_latched = true;
+    let (st, estop_err) = http_json(
+        srv.addr,
+        Method::POST,
+        &conf_path,
+        &[],
+        Some(json!({
+            "follow_task_id": task_id,
+            "product_session_id": srv.state.product_session_id,
+            "target_id": "p_1",
+            "observation_sequence": 1
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(estop_err["reason"], "estop_latched");
+    assert_eq!(estop_err["error"], "estop_latched");
+    srv.state.telemetry.write().safety.estop_latched = false;
+
+    // Cancel receipt mirrors task_id.
+    let cancel_path = format!("/api/v1/follow/{task_id}/cancel");
+    let (st, cancel) = http_json(
+        srv.addr,
+        Method::POST,
+        &cancel_path,
+        &[],
+        Some(json!({"product_session_id": srv.state.product_session_id})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cancel["accepted"], true);
+    assert_eq!(cancel["follow_task_id"], task_id);
+    assert_eq!(cancel["task_id"], task_id);
+}
+
+// Verify empty target defaults to "person" when require_confirmation=true,
+// and descriptive follow without CLIP/VLM selector fails with 409 without switching mode.
+#[tokio::test]
+async fn follow_default_target_and_selector() {
+    let srv = spawn_server("follow_selector_gate", |_, _| {}).await;
+    srv.mock.set_stop_confirmed(true);
+    srv.state.follow.set_capabilities(true, false, false, false);
+
+    // Descriptive follow without selector -> 409 target_selection_unavailable, stays in teleop_avoid.
+    let (st, rejected) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/visual_servo",
+        &[],
+        Some(json!({
+            "mode": "follow",
+            "target": "person in red jacket",
+            "require_confirmation": false,
+            "request_id": "req-nosel-1"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(rejected["accepted"], false);
+    assert_eq!(rejected["error"], "target_selection_unavailable");
+    assert_eq!(rejected["reason"], "target_selection_unavailable");
+
+    let (_, mode_after) = http_json(srv.addr, Method::GET, "/api/v1/mode", &[], None).await;
+    assert_eq!(mode_after["mode"], "teleop_avoid");
+    assert!(!srv.state.follow.is_active_follow());
+
+    // Empty target with require_confirmation=true defaults to "person" and stays in standby.
+    let (st, started) = http_json(
+        srv.addr,
+        Method::POST,
+        "/api/v1/visual_servo",
+        &[],
+        Some(json!({
+            "mode": "follow",
+            "target": "",
+            "require_confirmation": true,
+            "request_id": "req-empty-conf-1"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(started["accepted"], true);
+    assert_eq!(started["confirmation_required"], true);
+    assert_eq!(started["task_id"], started["follow_task_id"]);
+
+    let (st, status) = http_json(srv.addr, Method::GET, "/api/v1/follow/status", &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(status["target"], "person");
+    let (_, pre_mode) = http_json(srv.addr, Method::GET, "/api/v1/mode", &[], None).await;
+    assert_eq!(pre_mode["mode"], "teleop_avoid");
+}
+
+// Verify cloud agent `follow_person` tool checks detector_ready, defaults to confirmation_required=true
+// for Web FollowSelectionCard parity, and `stop_follow` restores teleop_avoid standby.
+#[tokio::test]
+async fn agent_follow_person_lifecycle() {
+    use axum::http::HeaderName;
+    use axum::response::IntoResponse;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let call_idx = Arc::new(AtomicUsize::new(0));
+    let call_idx_bg = Arc::clone(&call_idx);
+
+    let mock_cloud = Router::new().route(
+        "/voice/v1/chat/completions",
+        post(move |body: Bytes| {
+            let call_idx = Arc::clone(&call_idx_bg);
+            async move {
+                let parsed: Value = serde_json::from_slice(&body).unwrap();
+                let tools = parsed["tools"].as_array().unwrap();
+                assert!(
+                    tools.iter().any(|t| t["function"]["name"] == "follow_person"),
+                    "tool definitions must expose follow_person"
+                );
+                let n = call_idx.fetch_add(1, Ordering::SeqCst);
+                let resp_body = match n {
+                    // Run 1 (detector unready): invoke follow_person
+                    0 => r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"f1","type":"function","function":{"name":"follow_person","arguments":"{\"target\":\"穿红衣的人\"}"}}]}}]}"#,
+                    1 => r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"检测服务未就绪"}}]}"#,
+                    // Run 2 (detector ready): invoke follow_person -> confirmation_required=true
+                    2 => r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"f2","type":"function","function":{"name":"follow_person","arguments":"{\"description\":\"穿红衣的人\"}"}}]}}]}"#,
+                    3 => r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"请在画面中确认人员"}}]}"#,
+                    // Run 3 (after confirm acquired nav): invoke stop_follow -> restores standby
+                    4 => r#"{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"f3","type":"function","function":{"name":"stop_follow","arguments":"{\"reason\":\"user_stopped\"}"}}]}}]}"#,
+                    _ => r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"已停止跟随"}}]}"#,
+                };
+                (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_TYPE, "application/json"),
+                        (HeaderName::from_static("x-doso-provider"), "dashscope"),
+                        (HeaderName::from_static("x-doso-model"), "kimi-k3.1-pro"),
+                        (HeaderName::from_static("x-doso-route-purpose"), "nav_plan"),
+                        (HeaderName::from_static("x-doso-failover"), "false"),
+                    ],
+                    resp_body,
+                )
+                    .into_response()
+            }
+        }),
+    );
+
+    let cloud_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cloud_addr = cloud_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(cloud_listener, mock_cloud).await;
+    });
+
+    let srv = spawn_server("agent_follow_person", |cfg, _| {
+        cfg.agent_upstream = None;
+        cfg.cloud_gateway_url = Some(format!("http://{cloud_addr}/voice"));
+        cfg.cloud_gateway_token = Some("rust-test-token".to_owned());
+    })
+    .await;
+    srv.mock.set_stop_confirmed(true);
+
+    let run_instruction = |addr: SocketAddr, text: &str| {
+        let text = text.to_owned();
+        async move {
+            let (st, sub) = http_json(
+                addr,
+                Method::POST,
+                "/api/v1/instruction",
+                &[],
+                Some(json!({"text": text})),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            let run_id = sub["run_id"].as_str().unwrap().to_owned();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let (st, run) = http_json(
+                    addr,
+                    Method::GET,
+                    &format!("/api/v1/agent/runs/{run_id}"),
+                    &[],
+                    None,
+                )
+                .await;
+                assert_eq!(st, StatusCode::OK);
+                if run["state"] != "running" {
+                    return run;
+                }
+                assert!(std::time::Instant::now() < deadline, "agent run timed out");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    };
+
+    // 1. Detector unready -> follow_person fails with detector_unavailable.
+    let run1 = run_instruction(srv.addr, "跟着穿红衣的人").await;
+    assert_eq!(run1["state"], "completed");
+    assert_eq!(run1["steps"][0]["tool"], "follow_person");
+    assert_eq!(run1["steps"][0]["ok"], false);
+    assert_eq!(run1["steps"][0]["result"]["error"], "detector_unavailable");
+
+    // 2. Detector ready -> follow_person starts with confirmation_required=true.
+    srv.state.follow.set_capabilities(true, false, false, false);
+    let run2 = run_instruction(srv.addr, "跟着穿红衣的人").await;
+    assert_eq!(run2["state"], "completed");
+    let step2 = &run2["steps"][0];
+    assert_eq!(step2["tool"], "follow_person");
+    assert_eq!(step2["ok"], true);
+    assert_eq!(step2["result"]["accepted"], true);
+    assert_eq!(step2["result"]["confirmation_required"], true);
+    assert_eq!(
+        step2["result"]["product_session_id"],
+        srv.state.product_session_id
+    );
+    let task_id = step2["result"]["follow_task_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(step2["result"]["task_id"], task_id);
+
+    // Confirm target -> mode transitions to nav.
+    let obs = synthetic_follow_obs(&srv.state.product_session_id, 1);
+    srv.state.follow.on_observation(obs, None).await;
+    let sel_path = format!(
+        "/api/v1/follow/{task_id}/selection?product_session_id={}",
+        srv.state.product_session_id
+    );
+    let (st, _) = http_json(srv.addr, Method::GET, &sel_path, &[], None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, conf) = http_json(
+        srv.addr,
+        Method::POST,
+        &format!("/api/v1/follow/{task_id}/confirm"),
+        &[],
+        Some(json!({
+            "follow_task_id": task_id,
+            "product_session_id": srv.state.product_session_id,
+            "target_id": "p_1",
+            "observation_sequence": 1
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(conf["accepted"], true);
+    let (_, nav_mode) = http_json(srv.addr, Method::GET, "/api/v1/mode", &[], None).await;
+    assert_eq!(nav_mode["mode"], "nav");
+
+    // 3. Agent stop_follow cancels active follow and restores teleop_avoid standby.
+    let run3 = run_instruction(srv.addr, "别跟了").await;
+    assert_eq!(run3["state"], "completed");
+    assert_eq!(run3["steps"][0]["tool"], "stop_follow");
+    assert_eq!(run3["steps"][0]["ok"], true);
+    assert_eq!(run3["steps"][0]["result"]["task_id"], task_id);
+    assert!(!srv.state.follow.is_active_follow());
+    let (_, restored) = http_json(srv.addr, Method::GET, "/api/v1/mode", &[], None).await;
+    assert_eq!(restored["mode"], "teleop_avoid");
 }

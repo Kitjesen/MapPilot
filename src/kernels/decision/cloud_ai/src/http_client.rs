@@ -110,10 +110,11 @@ pub struct GatewayUrls {
     pub healthz: String,
 }
 
-/// Normalizes any gateway URL form:
-/// - `https://api.dosorobotics.com/voice`
-/// - `https://api.dosorobotics.com/voice/v1`
-/// - `https://api.dosorobotics.com/voice/v1/chat/completions`
+/// Normalizes DOSO gateway and OpenAI-compatible provider URL forms:
+/// - `https://api.dosorobotics.com/voice` -> `.../voice/v1/chat/completions`
+/// - `https://api.dosorobotics.com/voice/v1` -> `.../voice/v1/chat/completions`
+/// - `https://api.dosorobotics.com/voice/v1/chat/completions` -> preserved
+/// - `https://generativelanguage.googleapis.com/v1beta/openai` -> `.../v1beta/openai/chat/completions`
 pub fn normalize_gateway_urls(raw: &str) -> Result<GatewayUrls, String> {
     let mut clean = raw.trim().trim_end_matches('/').to_owned();
     if clean.is_empty() {
@@ -121,6 +122,15 @@ pub fn normalize_gateway_urls(raw: &str) -> Result<GatewayUrls, String> {
     }
     if let Some(stripped) = clean.strip_suffix("/chat/completions") {
         clean = stripped.trim_end_matches('/').to_owned();
+    }
+    // Preserve provider-specific OpenAI-compatible prefixes (e.g. Gemini `/v1beta/openai`).
+    if clean.ends_with("/openai") || clean.ends_with("/v1beta") {
+        let _ = HttpEndpoint::parse(&clean)?;
+        return Ok(GatewayUrls {
+            chat_completions: format!("{clean}/chat/completions"),
+            healthz: format!("{clean}/models"),
+            root: clean,
+        });
     }
     let root = if let Some(stripped) = clean.strip_suffix("/v1") {
         stripped.trim_end_matches('/').to_owned()
@@ -448,6 +458,19 @@ mod tests {
             );
             assert_eq!(urls.healthz, "https://api.dosorobotics.com/voice/healthz");
         }
+        let gemini = normalize_gateway_urls(
+            "https://generativelanguage.googleapis.com/v1beta/openai/",
+        )
+        .unwrap();
+        assert_eq!(
+            gemini.chat_completions,
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        );
+        let gemini_full = normalize_gateway_urls(
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        )
+        .unwrap();
+        assert_eq!(gemini_full.chat_completions, gemini.chat_completions);
     }
 
     #[test]

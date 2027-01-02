@@ -102,7 +102,7 @@ def main():
     parser.add_argument("--with-map", action="store_true", help="Run saved-map localization follow instead of mapless odometry follow")
     parser.add_argument("--no-auto-switch-mode", action="store_true", help="Start directly in autonomy instead of standby teleop_avoid -> confirm -> autonomy")
     parser.add_argument("--lost-search-probe", action="store_true", help="Walk the person out of camera FOV to verify bounded in-place yaw search")
-    parser.add_argument("--engine", choices=("legacy", "trilock"), default="legacy", help="Select VisualServo engine: Python legacy or Rust TriLock")
+    parser.add_argument("--engine", choices=("trilock",), default="trilock", help="Select follow engine (Rust TriLock)")
     parser.add_argument("--depth-noise", choices=DEPTH_NOISE_PROFILES, default="orbbec_355", help="Inject realistic RGB-D depth degradation (none, orbbec_355, d435i, harsh)")
     args = parser.parse_args()
     out = args.out_dir.resolve()

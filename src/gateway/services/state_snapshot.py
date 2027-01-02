@@ -66,7 +66,6 @@ def build_state_snapshot(gw: Any) -> dict[str, Any]:
         "safety": safety_summary(facts["navigation_state"]),
         "localization": localization,
         "navigation": navigation,
-        "visual_servo": facts["visual_servo_status"],
         "robot_status": robot_status,
         "map": _map_summary(gw, session),
         "scene": {

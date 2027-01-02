@@ -24,7 +24,7 @@
   },
   "acceptance_scope": {
     "coverage": "component",
-    "claims": ["production detector registry wiring", "production VisualServo and PersonTracker", "native local collision checks", "physical locomotion and terminal stop"],
+    "claims": ["production detector registry wiring", "Rust TriLockFollowEngine and OcSortByteTracker", "native local collision checks", "physical locomotion and terminal stop"],
     "excluded_claims": ["detector accuracy on the rendered scene", "multi-person identity or reacquisition", "LTLIO", "Product/Gateway", "Go2 locomotion", "field motion"]
   }
 }

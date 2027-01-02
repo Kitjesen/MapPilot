@@ -58,13 +58,10 @@ def test_new_detection_does_not_replace_an_object_still_being_approached(harness
 def test_temporary_recognition_failure_keeps_admitted_object_task(harness, result):
     h = harness
     task = h.module._active_goal
-    servo = []
-    h.module.servo_target.subscribe(servo.append)
     h.module._goal_resolver.fast_resolve.return_value = result
     observe(h, 100.1)
     assert h.module._active_goal is task
     assert not task.cancel_request_id
-    assert servo == []
     assert len(h.goals) == 1
 
 

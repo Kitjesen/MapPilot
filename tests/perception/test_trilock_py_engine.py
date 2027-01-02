@@ -10,7 +10,7 @@ import cv2
 import numpy as np
 import pytest
 
-from kernels.perception.vision_core.loader import is_vision_core_disabled, load_vision_core
+from kernels.perception.vision_core.loader import is_vision_core_disabled, load_vision_core, vision_core_backend
 
 pytestmark = pytest.mark.skipif(
     is_vision_core_disabled() or load_vision_core() is None,
@@ -21,6 +21,24 @@ pytestmark = pytest.mark.skipif(
 def _norm_dino(vec: np.ndarray) -> list[float]:
     v = vec.astype(np.float32)
     return (v / np.linalg.norm(v)).tolist()
+
+
+def test_jpeg_encode_decodes_in_opencv():
+    mod = load_vision_core()
+    assert mod is not None
+    assert vision_core_backend() == "rust"
+
+    bgr = np.zeros((48, 64, 3), dtype=np.uint8)
+    bgr[:, :32] = [220, 40, 20]
+    bgr[:, 32:] = [20, 200, 30]
+    jpg = mod.encode_bgr_jpeg(bgr, 85)
+    assert jpg[:3] == b"\xff\xd8\xff"
+    assert jpg[-2:] == b"\xff\xd9"
+
+    decoded = cv2.imdecode(np.frombuffer(jpg, dtype=np.uint8), cv2.IMREAD_COLOR)
+    assert decoded is not None
+    assert decoded.shape == (48, 64, 3)
+    assert decoded[:24, :16, 0].mean() > 170
 
 
 def test_ocsort_byte_tracker_recovery_and_yaw_cmc():
