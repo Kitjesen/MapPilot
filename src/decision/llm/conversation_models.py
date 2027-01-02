@@ -7,14 +7,26 @@ from decision.llm.acp import ACP_AGENTS
 from decision.llm.client import LLMConfig, resolve_llm_backend
 
 KIMI_MODELS = {
+    "kimi-k3.2-flash": "Kimi K3.2 Flash",
     "kimi-k3.1-pro": "Kimi K3.1 Pro",
     "kimi-k3.1-pro-highspeed": "Kimi K3.1 Pro Fast",
     "kimi-k3": "Kimi K3",
     "kimi-k2.6": "Kimi K2.6",
 }
 
+CODEX_BASE_URL = "https://chatgpt.com/backend-api/codex"
+CODEX_MODELS = {
+    "codex:gpt-6.2-astra": "GPT-6.2 Astra · Codex",
+    "codex:gpt-6.2-sol": "GPT-6.2 Sol · Codex",
+    "codex:gpt-5.6-sol": "GPT-5.6 Sol · Codex",
+}
+
 PROVIDERS = {
     "moonshot": ("https://api.moonshot.cn/v1", "MOONSHOT_API_KEY", KIMI_MODELS),
+    "gemini": ("https://generativelanguage.googleapis.com/v1beta/openai/", "GEMINI_API_KEY", {
+        "gemini-2.5-flash": "Gemini 2.5 Flash",
+        "gemini-2.5-pro": "Gemini 2.5 Pro",
+    }),
     "qwen": ("https://dashscope.aliyuncs.com/compatible-mode/v1", "DASHSCOPE_API_KEY", {
         "qwen4-max": "Qwen4 Max",
         "qwen3.8-max": "Qwen3.8 Max",
@@ -45,10 +57,9 @@ ACP_MODELS = {model: spec["label"] for model, spec in ACP_AGENTS.items()}
 
 def conversation_config(default: LLMConfig, model: str | None) -> LLMConfig:
     from decision.llm.acp import acp_agent_config
-    from decision.llm.codex import BASE_URL, MODELS
 
-    if model in MODELS:
-        return replace(default, backend="codex", model=model.removeprefix("codex:"), base_url=BASE_URL,
+    if model in CODEX_MODELS:
+        return replace(default, backend="codex", model=model.removeprefix("codex:"), base_url=CODEX_BASE_URL,
                        api_key_env="", timeout_sec=120, max_retries=0)
     if model in ACP_AGENTS:
         return acp_agent_config(default, model)
@@ -69,13 +80,12 @@ def provider_choices(default: LLMConfig):
             config = conversation_config(default, model)
             yield config, model, label, bool(os.environ.get(config.api_key_env))
     from decision.llm.acp import acp_agent_choices
-    from decision.llm.codex import MODELS
     from decision.llm.codex_app_server import app_server
 
     try:
         connected = app_server.status()["connected"]
     except Exception:
         connected = False
-    for model, label in MODELS.items():
+    for model, label in CODEX_MODELS.items():
         yield conversation_config(default, model), model, label, connected
     yield from acp_agent_choices(default)

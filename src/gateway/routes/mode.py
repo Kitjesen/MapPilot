@@ -91,6 +91,25 @@ def _stop_gateway_exploration(gw: Any, reason: str) -> None:
     gw._exploring = False
 
 
+def _stop_gateway_pilot(gw: Any, reason: str) -> None:
+    modules = getattr(gw, "_all_modules", None)
+    pilot = modules.get("PilotModule") if isinstance(modules, Mapping) else None
+    if pilot is None:
+        pilot = getattr(gw, "_pilot_runtime", None) or getattr(gw, "_openxnav_runtime", None)
+    if pilot is None:
+        return
+    stop_fn = (
+        getattr(pilot, "stop_run", None)
+        or getattr(pilot, "cancel_all_for_estop", None)
+        or getattr(pilot, "stop", None)
+    )
+    if callable(stop_fn):
+        try:
+            stop_fn(reason)
+        except TypeError:
+            stop_fn()
+
+
 def _reset_modules_for_map_clear(gw: Any, reason: str) -> None:
     modules = getattr(gw, "_all_modules", None)
     if not isinstance(modules, Mapping):
@@ -345,6 +364,7 @@ def ensure_mode_controller(gw: Any) -> RuntimeModeController:
             map_save_check=lambda: _assert_gateway_map_save_idle(gw),
             estop_check=lambda: is_estop_active(gw),
             explore_stop=lambda reason: _stop_gateway_exploration(gw, reason),
+            pre_motion_stop=lambda reason: _stop_gateway_pilot(gw, reason),
             on_mode_changed=lambda state: _broadcast_mode_change(gw, state),
             on_map_cleared=lambda reason: _reset_modules_for_map_clear(gw, reason),
         )

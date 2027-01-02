@@ -222,7 +222,9 @@ def test_unavailable_default_does_not_block_codex_login(config, monkeypatch, con
     options = inputs.get_conversation_options(config)
     assert options["models"][0]["configured"] is False
     assert next(row for row in options["models"] if row["provider"] == "codex")["configured"] is connected
-    assert {row["provider"] for row in options["models"]} == {"moonshot", "openai", "claude", "qwen", "grok", "acp", "codex"}
+    assert {row["provider"] for row in options["models"]} == {
+        "moonshot", "gemini", "openai", "claude", "qwen", "grok", "acp", "codex",
+    }
 
 
 def test_custom_default_model_via_env_is_preserved_and_validated(monkeypatch):
@@ -344,7 +346,9 @@ def test_moonshot_provider_from_non_kimi_default(monkeypatch):
 
     options = inputs.get_conversation_options(qwen_default)
     moonshot = {row["id"]: row for row in options["models"] if row["provider"] == "moonshot"}
-    assert set(moonshot) == {"kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3", "kimi-k2.6"}
+    assert set(moonshot) == {
+        "kimi-k3.2-flash", "kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3", "kimi-k2.6",
+    }
     assert all(row["configured"] is True for row in moonshot.values())
     assert all(row["image_input"] is True for row in moonshot.values())
     assert [v["id"] for v in moonshot["kimi-k3.1-pro"]["reasoning"]] == ["default", "low", "high", "max"]

@@ -14,8 +14,7 @@ from pathlib import Path
 
 from decision.llm.acp import ACP_AGENTS
 from decision.llm.client import resolve_llm_backend
-from decision.llm.codex import MODELS as CODEX_MODELS
-from decision.llm.conversation_models import KIMI_MODELS, PROVIDERS
+from decision.llm.conversation_models import CODEX_MODELS, KIMI_MODELS, PROVIDERS
 
 _LOCK = threading.RLock()
 _ORIGINAL_ENV: dict[str, str | None] = {}

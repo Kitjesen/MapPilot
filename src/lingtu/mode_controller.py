@@ -519,6 +519,7 @@ class RuntimeModeController:
         recording_check: Callable[[], None] | None = None,
         estop_check: Callable[[], bool] | None = None,
         explore_stop: Callable[[str], None] | None = None,
+        pre_motion_stop: Callable[[str], None] | None = None,
         on_mode_changed: Callable[[ModeState], None] | None = None,
         on_map_cleared: Callable[[str], None] | None = None,
         environment: Mapping[str, str] | None = None,
@@ -553,6 +554,7 @@ class RuntimeModeController:
         self._recording_check = recording_check
         self._estop_check = estop_check
         self._explore_stop = explore_stop
+        self._pre_motion_stop = pre_motion_stop
         self._on_mode_changed = on_mode_changed
         self._on_map_cleared = on_map_cleared
         self._binary_cache: dict[tuple[str, str | None], Path | None] = {}
@@ -701,6 +703,7 @@ class RuntimeModeController:
                             "Resident navigation command client is unavailable for stop",
                             status_code=503,
                         )
+                    self._run_pre_motion_stop(clean_reason)
                     self._confirm_motion_stop(nav, clean_reason)
                 return current
             nav_resync_only = (
@@ -729,9 +732,10 @@ class RuntimeModeController:
                 notify=True,
             )
 
-            # Step 2: Motion stop gate (stop active exploration first, then zero-speed confirm).
+            # Step 2: Motion stop gate (stop higher-level pilots/exploration first, then zero-speed confirm).
             # For map_avoid_toggle, mapd/slamd are untouched and navd's ConfigureMode stops motion atomically.
             if not skip_stop_motion:
+                self._run_pre_motion_stop(f"mode_switch:{target_mode}")
                 if current.mode == "explore" or explore_running:
                     self._stop_active_exploration(nav, clean_reason)
                 self._confirm_motion_stop(nav, f"mode_switch:{target_mode}")
@@ -1772,6 +1776,14 @@ class RuntimeModeController:
         if state not in _TERMINAL_RECORDING_STATES:
             raise ModeSwitchError("recording_status_invalid", f"Unsupported native recorder state {state!r}", status_code=503)
 
+    def _run_pre_motion_stop(self, reason: str) -> None:
+        if self._pre_motion_stop is None:
+            return
+        try:
+            self._pre_motion_stop(reason)
+        except Exception as exc:
+            logger.warning("Pre-motion stop hook failed (%s): %s", reason, exc)
+
     def _release_mode_switch_hold(
         self,
         nav: Any,
@@ -2058,6 +2070,7 @@ class RuntimeModeController:
         if nav is None:
             failed_steps.append("nav_commands_unavailable")
         else:
+            self._run_pre_motion_stop("mode_switch_fallback")
             if self._native_explore_active():
                 try:
                     self._stop_active_exploration(nav, "mode_switch_fallback")

@@ -16,6 +16,8 @@ def attach_module_refs(gw: Any, modules: dict[str, Any]) -> None:
     gw._nav_commands = modules.get("nav.commands")
     gw._inspection = modules.get("nav.inspection")
     gw._sensor_control_module = modules.get("sensor.controls")
+    gw._pilot_runtime = modules.get("PilotModule")
+    gw._openxnav_runtime = gw._pilot_runtime
     bind_navigation_commands(gw, gw._nav_commands)
     relocalization_backend = next(
         (

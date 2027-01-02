@@ -15,11 +15,15 @@ from decision.openxnav import (
     CameraView,
     GnssSnapshot,
     LidarPixelRaycaster,
+    MotionPhase,
     ObservationTicket,
     OpenXNavActionPorts,
     OpenXNavAgent,
+    OpenXNavToolExecutor,
     Pose3D,
     PoseHistoryBuffer,
+    RobotMotionState,
+    RobotPosture,
     RollingLidarVoxelMap,
     build_camera_extrinsic,
     split_equirectangular_4views,
@@ -208,7 +212,7 @@ def test_two_timescale_async_loop_zero_wait_and_background_compaction() -> None:
     task_ids = {d["task_id"] for d in dispatched}
     assert len(task_ids) == 1
     assert all(d["continue_motion"] is True for d in dispatched)
-    assert "openxnav_stop" in stops
+    assert "pilot_stop" in stops
 
 
 def test_outdoor_daxuerd_amap_poi_route_image_and_gateway_route_e2e(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -492,3 +496,192 @@ def test_amap_workbench_config_verify_and_poi_flow(monkeypatch, tmp_path) -> Non
     finally:
         server.shutdown()
         server.server_close()
+
+
+# Verify low-level posture gates (DAMPING veto, SIT_IDLE stand-up, Wait brake hold & resume)
+# and read-only motion state feedback inside the VLM observation prompt.
+def test_state_gate_posture_and_brake_hold() -> None:
+    xs, ys = np.meshgrid(np.linspace(-1.0, 12.0, 100), np.linspace(-3.0, 3.0, 41))
+    floor_pts = np.column_stack([xs.ravel(), ys.ravel(), np.zeros(xs.size)])
+    vmap = RollingLidarVoxelMap(voxel_size_m=0.14)
+    vmap.ingest_world_points(floor_pts, robot_xyz=(0.0, 0.0, 0.45), stamp_s=0.0)
+    raycaster = LidarPixelRaycaster(vmap, support_height_m=0.45)
+
+    pose = Pose3D.from_xyz_rpy(1.0, 0.0, 0.0, 0.45, yaw=0.0)
+    dispatched: list[dict[str, Any]] = []
+    holds: list[tuple[str, bool]] = []
+    posture_reqs: list[tuple[str, str]] = []
+    stops: list[str] = []
+
+    def _make_ticket(obs_id: str, ms: RobotMotionState) -> ObservationTicket:
+        return ObservationTicket(
+            obs_id=obs_id,
+            capture_ts=1.0,
+            body_pose=pose,
+            views=(_make_blank_view(0, "front", pose, 0.0),),
+            motion_state=ms,
+        )
+
+    # 1. DAMPING hard-vetoes move_pixel without ever dispatching a goal.
+    ex = OpenXNavToolExecutor(
+        session_task_id="gate-test",
+        raycaster=raycaster,
+        ports=OpenXNavActionPorts(
+            dispatch_goal=lambda **kw: (dispatched.append(kw), {"ok": True})[1],
+            stop_motion=lambda r: (stops.append(r), {"ok": True})[1],
+            hold_motion=lambda r, lock: (holds.append((r, lock)), {"ok": True})[1],
+            set_posture=lambda p, r: (posture_reqs.append((p, r)), {"ok": True})[1],
+        ),
+    )
+    t_damp = _make_ticket("obs_damp", RobotMotionState(posture=RobotPosture.DAMPING, motion_phase=MotionPhase.STOPPED))
+    assert "posture=damping" in t_damp.pose_summary_text()
+    ex.register_ticket(t_damp)
+    res_damp = asyncio.run(ex.execute("move_pixel", {"obs_id": "obs_damp", "view_idx": 0, "u": 0.5, "v": 0.72}))
+    assert res_damp.ok is False
+    assert res_damp.payload["error"] == "robot_in_damping_state"
+    assert not dispatched and not posture_reqs
+
+    # 2. SIT_IDLE auto-stands via set_posture("stand") before dispatching.
+    t_sit = _make_ticket("obs_sit", RobotMotionState(posture=RobotPosture.SIT_IDLE, motion_phase=MotionPhase.IDLE))
+    ex.register_ticket(t_sit)
+    res_sit = asyncio.run(ex.execute("move_pixel", {"obs_id": "obs_sit", "view_idx": 0, "u": 0.5, "v": 0.72}))
+    assert res_sit.ok is True
+    assert posture_reqs == [("stand", "pilot_move")]
+    assert len(dispatched) == 1
+    assert ex.motion_state.posture is RobotPosture.WALKING
+
+    # 3. Wait engages active BRAKE_HOLD; invalid sky click must NOT release brake.
+    res_wait = asyncio.run(ex.execute("wait", {"seconds": 3.0, "reason": "elevator_ride"}))
+    assert res_wait.ok is True
+    assert res_wait.payload["brake_locked"] is True
+    assert holds[-1] == ("pilot_wait:elevator_ride", True)
+    assert ex.motion_state.posture is RobotPosture.BRAKE_HOLD
+
+    res_sky = asyncio.run(ex.execute("move_pixel", {"obs_id": "obs_sit", "view_idx": 0, "u": 0.5, "v": 0.10}))
+    assert res_sky.ok is False
+    assert ex.motion_state.brake_locked is True
+    assert len(holds) == 1  # Brake stayed locked on invalid sky click!
+
+    # 4. Valid move_pixel after Wait releases brake first, then dispatches goal.
+    res_resume = asyncio.run(ex.execute("move_pixel", {"obs_id": "obs_sit", "view_idx": 0, "u": 0.5, "v": 0.72}))
+    assert res_resume.ok is True
+    assert holds[-1] == ("pilot_resume_move", False)
+    assert ex.motion_state.brake_locked is False
+    assert len(dispatched) == 2
+
+    # 5. Stop halts to STAND_IDLE / STOPPED.
+    res_stop = asyncio.run(ex.execute("stop", {"success": True, "summary": "arrived"}))
+    assert res_stop.terminal is True
+    assert ex.motion_state.posture is RobotPosture.STAND_IDLE
+    assert ex.motion_state.motion_phase is MotionPhase.STOPPED
+    assert "pilot_stop" in stops
+
+
+# Verify vertical-surface voxels stop downward rays and distant scan-ring gaps bridge cleanly.
+def test_raycaster_vertical_wall_and_ring_gap() -> None:
+    vmap = RollingLidarVoxelMap(voxel_size_m=0.14)
+    # Build a vertical counter wall at x = 4.0 m, z in [0.4, 1.1] m and a far pillar at x = 9.5 m with ring gap.
+    ys = np.linspace(-1.0, 1.0, 30)
+    zs = np.linspace(0.42, 1.05, 10)
+    yy, zz = np.meshgrid(ys, zs)
+    wall = np.column_stack([np.full(yy.size, 4.0), yy.ravel(), zz.ravel()])
+    far_rings = np.vstack([
+        np.column_stack([np.full(15, 9.5), np.linspace(-0.5, 0.5, 15), np.full(15, 0.74)]),
+        np.column_stack([np.full(15, 9.5), np.linspace(-0.5, 0.5, 15), np.full(15, 1.02)]),
+    ])
+    vmap.ingest_world_points(np.vstack([wall, far_rings]), robot_xyz=(0.0, 0.0, 0.45), stamp_s=0.0)
+    rc = LidarPixelRaycaster(vmap, support_height_m=0.45)
+
+    pose = Pose3D.from_xyz_rpy(0.0, 0.0, 0.0, 0.45, yaw=0.0)
+    v0 = _make_blank_view(0, "front", pose, 0.0)
+    ticket = ObservationTicket("obs_w", 0.0, pose, (v0,))
+
+    # Downward ray aimed at vertical wall z = 0.65 m must stop at x ~ 4.0 m, not pass through.
+    rg_wall = rc.project_pixel_to_3d(ticket, 0, 0.5, 0.54, standoff_m=0.0)
+    assert rg_wall.ok and rg_wall.source == "lidar_voxel"
+    assert abs(rg_wall.hit_xyz[0] - 4.0) < 0.25
+
+    # Near-horizontal ray aimed into the 0.28 m Z gap between distant scan rings at x = 9.5 m.
+    pose_far = Pose3D.from_xyz_rpy(0.0, 0.0, 0.0, 0.43, yaw=0.0)
+    vf = _make_blank_view(0, "front", pose_far, 0.0)
+    t_far = ObservationTicket("obs_f", 0.0, pose_far, (vf,))
+    # Ray height at x=9.5 is z=0.88 m (midway between 0.74 and 1.02 m rings); clear near wall first.
+    vmap_far = RollingLidarVoxelMap(voxel_size_m=0.14)
+    vmap_far.ingest_world_points(far_rings, robot_xyz=(0.0, 0.0, 0.43), stamp_s=0.0)
+    rg_far = LidarPixelRaycaster(vmap_far, support_height_m=0.43).project_pixel_to_3d(t_far, 0, 0.5, 0.5, standoff_m=0.0)
+    assert rg_far.ok and rg_far.source == "lidar_voxel"
+    # With nbr_xy=1 at t>=6 m, hit lands within 2*voxel_size (0.28 m) of x=9.5 m.
+    assert abs(rg_far.hit_xyz[0] - 9.5) < 0.30
+
+
+# Verify VLM receives live motion_state text and Wait brake-hold transitions across OpenXNavAgent turns.
+def test_agent_loop_motion_feedback_and_wait_hold() -> None:
+    xs, ys = np.meshgrid(np.linspace(-1.0, 12.0, 100), np.linspace(-3.0, 3.0, 41))
+    vmap = RollingLidarVoxelMap(voxel_size_m=0.14)
+    vmap.ingest_world_points(np.column_stack([xs.ravel(), ys.ravel(), np.zeros(xs.size)]), robot_xyz=(0.0, 0.0, 0.45), stamp_s=0.0)
+    raycaster = LidarPixelRaycaster(vmap, support_height_m=0.45)
+
+    sim_state = {"brake": False, "phase": MotionPhase.IDLE, "posture": RobotPosture.STAND_IDLE}
+    seen_texts: list[str] = []
+    hold_log: list[bool] = []
+    n_obs = {"k": 0}
+
+    def capture_ticket() -> ObservationTicket:
+        k = n_obs["k"]
+        n_obs["k"] += 1
+        pose = Pose3D.from_xyz_rpy(float(k), 0.5 * k, 0.0, 0.45, yaw=0.0)
+        ms = RobotMotionState(
+            posture=sim_state["posture"],
+            motion_phase=sim_state["phase"],
+            speed_mps=0.0 if sim_state["brake"] else 0.8,
+            pitch_deg=6.5,
+            brake_locked=sim_state["brake"],
+        )
+        return ObservationTicket(f"obs_{k}", float(k), pose, (_make_blank_view(0, "front", pose, 0.0),), motion_state=ms)
+
+    def hold_motion(reason: str, lock: bool) -> dict[str, Any]:
+        hold_log.append(lock)
+        sim_state["brake"] = lock
+        sim_state["posture"] = RobotPosture.BRAKE_HOLD if lock else RobotPosture.STAND_IDLE
+        sim_state["phase"] = MotionPhase.WAITING if lock else MotionPhase.IDLE
+        return {"ok": True}
+
+    def dispatch_goal(**kw: Any) -> dict[str, Any]:
+        sim_state["brake"] = False
+        sim_state["posture"] = RobotPosture.WALKING
+        sim_state["phase"] = MotionPhase.MOVING
+        return {"ok": True}
+
+    turn = {"i": 0}
+
+    async def mock_vlm(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> dict[str, Any]:
+        last_parts = messages[-1]["content"]
+        seen_texts.append(last_parts[0]["text"])
+        i = turn["i"]
+        turn["i"] += 1
+        if i == 0:
+            return {"role": "assistant", "tool_calls": [{"id": "c0", "type": "function", "function": {"name": "wait", "arguments": '{"seconds": 0.5, "reason": "escalator_hold"}'}}]}
+        if i == 1:
+            return {"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "move_pixel", "arguments": '{"obs_id": "obs_1", "view_idx": 0, "u": 0.5, "v": 0.72}'}}]}
+        return {"role": "assistant", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "stop", "arguments": '{"success": true, "summary": "done"}'}}]}
+
+    agent = OpenXNavAgent(
+        capture_ticket=capture_ticket,
+        vlm_turn=mock_vlm,
+        raycaster=raycaster,
+        ports=OpenXNavActionPorts(
+            dispatch_goal=dispatch_goal,
+            stop_motion=lambda r: {"ok": True},
+            hold_motion=hold_motion,
+        ),
+        min_cycle_interval_s=0.0,
+    )
+    res = asyncio.run(agent.run("乘扶梯并在到达后前进"))
+    assert res.success is True
+    assert hold_log == [True, False]
+    assert "state=WAITING posture=brake_hold" in seen_texts[1]
+    assert "brake=LOCKED" in seen_texts[1]
+    assert "pitch=+6.5deg" in seen_texts[1]
+    assert "state=MOVING posture=walking" in seen_texts[2]
+    assert res.events[0].brake_locked is True
+    assert res.events[1].brake_locked is False

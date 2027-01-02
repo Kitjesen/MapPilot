@@ -389,8 +389,71 @@ def register_command_routes(app, gw, *, profile: str = "full") -> None:
         status_code = 200 if result.get("ok") else 503
         return JSONResponse(result, status_code=status_code, headers={"Cache-Control": "no-store"})
 
-    @app.post("/api/v1/openxnav/start", summary="Start OpenXNav open-world navigation run")
-    async def post_openxnav_start(body: dict[str, Any]):
+    def _pilot_runtime() -> Any:
+        return getattr(gw, "_pilot_runtime", None) or getattr(gw, "_openxnav_runtime", None)
+
+    def _pilot_guard(body: dict[str, Any]) -> JSONResponse | None:
+        if not hasattr(gw, "_run_control_command"):
+            return None
+        from types import SimpleNamespace
+
+        req_ctx = SimpleNamespace(
+            task_id=body.get("task_id"),
+            request_id=body.get("request_id"),
+            client_id=str(body.get("client_id") or "unknown"),
+        )
+        rejection = command_service.motion_safety_rejection("pilot_start", req_ctx)
+        if rejection is not None:
+            return rejection
+
+        ctrl = getattr(gw, "_mode_controller", None)
+        if ctrl is not None and callable(getattr(ctrl, "current_mode", None)):
+            st = ctrl.current_mode()
+            if getattr(st, "switching", False):
+                return command_service.rejected_response(
+                    "pilot_start",
+                    req_ctx,
+                    error="mode_switch_in_progress",
+                    message="Mode switch is in progress.",
+                    detail=command_service.command_error_detail(
+                        reason_code="mode_switch_in_progress",
+                        source="mode_controller",
+                        blockers=["mode_switch_in_progress"],
+                    ),
+                )
+            cur_mode = str(getattr(st, "mode", "") or "").strip().lower()
+            if cur_mode and cur_mode != "nav":
+                return command_service.rejected_response(
+                    "pilot_start",
+                    req_ctx,
+                    error="pilot_requires_nav_mode",
+                    message=f"Pilot requires nav mode (current: {cur_mode}).",
+                    detail=command_service.command_error_detail(
+                        reason_code="pilot_requires_nav_mode",
+                        source="mode_controller",
+                        blockers=[f"mode:{cur_mode}"],
+                    ),
+                )
+
+        from gateway.routes.mode import _assert_gateway_map_save_idle
+
+        try:
+            _assert_gateway_map_save_idle(gw)
+        except Exception as exc:
+            return command_service.rejected_response(
+                "pilot_start",
+                req_ctx,
+                error=str(getattr(exc, "code", None) or "map_save_in_progress"),
+                message=str(exc),
+                detail=command_service.command_error_detail(
+                    reason_code="map_save_in_progress",
+                    source="map_save",
+                    blockers=["map_save_in_progress"],
+                ),
+            )
+        return None
+
+    async def _handle_pilot_start(body: dict[str, Any]):
         instruction = str(body.get("instruction") or "").strip()
         dest = body.get("destination") if isinstance(body.get("destination"), dict) else None
         if not instruction and dest is not None:
@@ -402,34 +465,68 @@ def register_command_routes(app, gw, *, profile: str = "full") -> None:
         if not instruction:
             raise HTTPException(status_code=422, detail="instruction or destination is required")
 
-        runtime = getattr(gw, "_openxnav_runtime", None)
-        if runtime is not None and callable(getattr(runtime, "start", None)):
-            result = await asyncio.to_thread(runtime.start, instruction, body)
-            return JSONResponse(result, headers={"Cache-Control": "no-store"})
+        guard = await asyncio.to_thread(_pilot_guard, body)
+        if guard is not None:
+            return guard
+
+        runtime = _pilot_runtime()
+        start_fn = getattr(runtime, "start_run", None) or getattr(runtime, "start", None)
+        if runtime is not None and callable(start_fn):
+            result = await asyncio.to_thread(start_fn, instruction, body)
+            code = 200 if result.get("ok", True) else 409
+            return JSONResponse(result, status_code=code, headers={"Cache-Control": "no-store"})
 
         # Fallback: dispatch through existing Agent instruction boundary so Host handles it cleanly.
         req = InstructionRequest(text=instruction)
         resp = await asyncio.to_thread(send, gw, req)
         return resp
 
-    @app.post("/api/v1/openxnav/stop", summary="Stop active OpenXNav navigation run")
-    async def post_openxnav_stop():
-        runtime = getattr(gw, "_openxnav_runtime", None)
-        if runtime is not None and callable(getattr(runtime, "stop", None)):
-            result = await asyncio.to_thread(runtime.stop)
+    async def _handle_pilot_stop(body: dict[str, Any] | None = None):
+        runtime = _pilot_runtime()
+        stop_fn = getattr(runtime, "stop_run", None) or getattr(runtime, "stop", None)
+        if runtime is not None and callable(stop_fn):
+            reason = str((body or {}).get("reason") or "operator_stop")
+            if getattr(runtime, "stop_run", None) is not None:
+                result = await asyncio.to_thread(stop_fn, reason)
+            else:
+                result = await asyncio.to_thread(stop_fn)
             return JSONResponse(result, headers={"Cache-Control": "no-store"})
         return await asyncio.to_thread(stop, gw, None)
 
-    @app.get("/api/v1/openxnav/status", summary="Inspect active OpenXNav navigation state")
-    async def get_openxnav_status():
-        runtime = getattr(gw, "_openxnav_runtime", None)
-        if runtime is not None and callable(getattr(runtime, "status", None)):
-            result = await asyncio.to_thread(runtime.status)
+    async def _handle_pilot_status():
+        runtime = _pilot_runtime()
+        status_fn = getattr(runtime, "run_status", None) or getattr(runtime, "status", None)
+        if runtime is not None and callable(status_fn):
+            result = await asyncio.to_thread(status_fn)
             return JSONResponse(result, headers={"Cache-Control": "no-store"})
         return JSONResponse(
             {"running": False, "run_id": None, "last_event": None},
             headers={"Cache-Control": "no-store"},
         )
+
+    @app.post("/api/v1/agent/pilot/start", summary="Start LingTu NavPilot open-world navigation run")
+    async def post_pilot_start(body: dict[str, Any]):
+        return await _handle_pilot_start(body)
+
+    @app.post("/api/v1/agent/pilot/stop", summary="Stop active LingTu NavPilot navigation run")
+    async def post_pilot_stop(body: dict[str, Any] | None = None):
+        return await _handle_pilot_stop(body)
+
+    @app.get("/api/v1/agent/pilot/status", summary="Inspect active LingTu NavPilot navigation state")
+    async def get_pilot_status():
+        return await _handle_pilot_status()
+
+    @app.post("/api/v1/openxnav/start", summary="Start OpenXNav open-world navigation run (legacy alias)")
+    async def post_openxnav_start(body: dict[str, Any]):
+        return await _handle_pilot_start(body)
+
+    @app.post("/api/v1/openxnav/stop", summary="Stop active OpenXNav navigation run (legacy alias)")
+    async def post_openxnav_stop():
+        return await _handle_pilot_stop(None)
+
+    @app.get("/api/v1/openxnav/status", summary="Inspect active OpenXNav navigation state (legacy alias)")
+    async def get_openxnav_status():
+        return await _handle_pilot_status()
 
     @app.get("/api/v1/agent/runs/{run_id}", summary="Read the current Agent run by identity")
     async def get_agent_run(run_id: str):

@@ -26,6 +26,7 @@ ODOMETRY_CONSUMERS = (
     "TemporalMemoryModule",
     "InspectionEvidenceModule",
     "MCPServerModule",
+    "PilotModule",
 )
 
 TOPIC_SLAM_ODOMETRY = TOPICS.odometry

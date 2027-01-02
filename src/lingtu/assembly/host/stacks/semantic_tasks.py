@@ -101,6 +101,21 @@ def planner(
                 agent_timeout_sec=agent_timeout_sec,
                 scout_enabled=eff_scout,
             ))
+            PilotModule = stack_module(
+                "pilot",
+                "default",
+                seed_group="decision",
+                fallback="decision.pilot.module.PilotModule",
+            )
+            bp.add(
+                PilotModule,
+                alias="PilotModule",
+                llm_backend=llm,
+                llm_model=llm_model,
+                llm_base_url=llm_base_url,
+                llm_api_key_env=llm_api_key_env,
+                llm_timeout_sec=max(15.0, float(llm_timeout_sec)),
+            )
         except ImportError as e:
             logger.warning("Semantic planner not available: %s", e)
 

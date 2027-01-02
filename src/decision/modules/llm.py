@@ -102,6 +102,8 @@ class LLMModule(Module, layer=4):
         self._call_count = 0
         self._total_latency_ms = 0.0
         self._error_count = 0
+        self._prompt_tokens = 0
+        self._completion_tokens = 0
         self._backend_lock = threading.RLock()
         self._in_flight = 0
 
@@ -163,9 +165,10 @@ class LLMModule(Module, layer=4):
         defaults = {
             "doso_gateway": {"model": "nav_plan", "api_key_env": ""},
             "moonshot": {"api_key_env": "MOONSHOT_API_KEY"},
+            "gemini": {"model": "gemini-2.5-flash", "api_key_env": "GEMINI_API_KEY"},
             "openai": {"model": "gpt-4o-mini", "api_key_env": "OPENAI_API_KEY"},
             "claude": {"model": "claude-3-5-sonnet-20241022", "api_key_env": "ANTHROPIC_API_KEY"},
-            "qwen": {"model": "qwen-turbo", "api_key_env": "DASHSCOPE_API_KEY"},
+            "qwen": {"model": "qwen3.8-flash", "api_key_env": "DASHSCOPE_API_KEY"},
             "mock": {"model": "mock", "api_key_env": ""},
         }
         if backend == "auto" and os.environ.get("DOSO_VOICE_GATEWAY_URL", "").strip():
@@ -226,9 +229,92 @@ class LLMModule(Module, layer=4):
             "connection",
             "temporary",
             "unavailable",
+            "500",
+            "502",
             "503",
+            "504",
         )
         return any(p in msg for p in transient_patterns)
+
+    async def chat_with_tools(
+        self,
+        messages: list[dict],
+        tools: list[dict],
+        *,
+        temperature: float | None = None,
+        reasoning_effort: str = "",
+        thinking_mode: str = "",
+        timeout_sec: float | None = None,
+    ) -> dict[str, Any]:
+        """Thread-safe multimodal tool call routed through circuit breaker and in-flight tracking."""
+        from decision.llm.client import LLMError
+
+        with self._backend_lock:
+            client = self._client
+            if client is None:
+                raise LLMError("LLM client not initialized")
+            now = time.time()
+            if self._consecutive_failures >= self._cb_threshold and now < self._circuit_open_until:
+                raise LLMError(
+                    f"Circuit breaker open ({self._consecutive_failures} consecutive failures)"
+                )
+            self._in_flight += 1
+
+        started_at = time.monotonic()
+        eff_timeout = float(timeout_sec) if timeout_sec is not None else max(15.0, float(self._timeout_sec))
+        try:
+            coro = client.chat_with_tools(
+                messages,
+                tools,
+                temperature=temperature,
+                reasoning_effort=reasoning_effort,
+                thinking_mode=thinking_mode,
+            )
+            reply = await asyncio.wait_for(coro, timeout=eff_timeout)
+            latency_ms = (time.monotonic() - started_at) * 1000.0
+            usage = getattr(client, "last_usage", None) or {}
+            with self._backend_lock:
+                self._call_count += 1
+                self._total_latency_ms += latency_ms
+                self._prompt_tokens += int(usage.get("prompt_tokens", 0) or 0)
+                self._completion_tokens += int(usage.get("completion_tokens", 0) or 0)
+                self._consecutive_failures = 0
+                self._circuit_open_until = 0.0
+            return reply
+        except Exception as exc:
+            with self._backend_lock:
+                self._error_count += 1
+                if self._is_transient_error(exc):
+                    self._consecutive_failures += 1
+                else:
+                    self._consecutive_failures = self._cb_threshold
+                if self._consecutive_failures >= self._cb_threshold:
+                    self._circuit_open_until = time.time() + self._cb_cooldown
+            raise
+        finally:
+            with self._backend_lock:
+                self._in_flight = max(0, self._in_flight - 1)
+
+    def telemetry_snapshot(self) -> dict[str, Any]:
+        with self._backend_lock:
+            avg_ms = self._total_latency_ms / self._call_count if self._call_count > 0 else 0.0
+            circuit_state = "closed"
+            if self._consecutive_failures >= self._cb_threshold:
+                circuit_state = "half-open" if time.time() >= self._circuit_open_until else "open"
+            fallback_count = int(getattr(self._client, "fallback_count", 0) or 0)
+            return {
+                **self._backend_status.as_health_fields(),
+                "canonical_backend": self._canonical_backend_name,
+                "model": self._resolved_model,
+                "calls": self._call_count,
+                "errors": self._error_count,
+                "avg_ms": round(avg_ms, 1),
+                "prompt_tokens": self._prompt_tokens,
+                "completion_tokens": self._completion_tokens,
+                "fallback_count": fallback_count,
+                "circuit_breaker": circuit_state,
+                "consecutive_failures": self._consecutive_failures,
+            }
 
     async def _async_chat(self, req: LLMRequest) -> str:
         """Run the actual LLM call with enforced timeout."""
@@ -418,18 +504,5 @@ class LLMModule(Module, layer=4):
 
     def health(self) -> dict[str, Any]:
         info = super().port_summary()
-        avg_ms = self._total_latency_ms / self._call_count if self._call_count > 0 else 0.0
-        circuit_state = "closed"
-        if self._consecutive_failures >= self._cb_threshold:
-            circuit_state = "half-open" if time.time() >= self._circuit_open_until else "open"
-        info["llm"] = {
-            **self._backend_status.as_health_fields(),
-            "canonical_backend": self._canonical_backend_name,
-            "model": self._resolved_model,
-            "calls": self._call_count,
-            "errors": self._error_count,
-            "avg_ms": round(avg_ms, 1),
-            "circuit_breaker": circuit_state,
-            "consecutive_failures": self._consecutive_failures,
-        }
+        info["llm"] = self.telemetry_snapshot()
         return info
