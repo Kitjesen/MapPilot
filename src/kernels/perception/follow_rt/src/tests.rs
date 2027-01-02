@@ -1052,3 +1052,963 @@ async fn dino_refresh_cache_skips_redundant() {
     let _ = pipe.process_frame(bgr, Some(depth), None, Some(pose), 1, 10.65, "person", 0.45, Some(&det_dyn), Some(&app)).await;
     assert_eq!(app_raw.calls.load(std::sync::atomic::Ordering::Relaxed), 3);
 }
+
+// Verify separated multi-person scenes reuse cached DINO and stagger stale refreshes,
+// while overlapping crossings still trigger immediate pre-track ReID to prevent swaps.
+#[tokio::test]
+async fn multi_person_dino_throttle_and_crossing() {
+    let det = Arc::new(MockDetectorBackend::new(
+        true,
+        vec![
+            Detection2D { bbox: [60.0, 100.0, 120.0, 300.0], score: 0.9, label: "person".into(), class_id: 0, track_id: None, dino_feature: None },
+            Detection2D { bbox: [280.0, 100.0, 340.0, 300.0], score: 0.9, label: "person".into(), class_id: 0, track_id: None, dino_feature: None },
+            Detection2D { bbox: [500.0, 100.0, 560.0, 300.0], score: 0.9, label: "person".into(), class_id: 0, track_id: None, dino_feature: None },
+        ],
+    ));
+    let app_raw = Arc::new(BrightnessDinoBackend::new());
+    let app: Arc<dyn AppearanceBackend> = app_raw.clone();
+    let det_dyn: Arc<dyn DetectorBackend> = det.clone();
+    let mut pipe = RgbDPerceptionPipeline::new(CameraExtrinsics::default(), "sess-multi-cache", Some(pinholes()));
+    pipe.set_dino_refresh_interval_s(0.25);
+    let pose = RobotPose { x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, frame_id: "map".into() };
+    let bgr = striped_bgr(640, 480, true);
+    let depth = synthetic_depth(640, 480, 2000);
+
+    // Frame 0: all 3 brand-new separated tracks encode in one batch call.
+    let obs0 = pipe.process_frame(bgr.clone(), Some(depth.clone()), None, Some(pose.clone()), 1, 10.0, "person", 0.45, Some(&det_dyn), Some(&app)).await;
+    assert_eq!(obs0.detections.len(), 3);
+    assert!(obs0.detections.iter().all(|d| d.dino_feature.is_some()));
+    assert_eq!(app_raw.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+    // Fresh frames (< 0.25s): zero DINO calls for all 3 separated people.
+    for ts in [10.05, 10.10, 10.15, 10.20] {
+        let obs = pipe.process_frame(bgr.clone(), Some(depth.clone()), None, Some(pose.clone()), 1, ts, "person", 0.45, Some(&det_dyn), Some(&app)).await;
+        assert!(obs.detections.iter().all(|d| d.dino_feature.is_some()));
+    }
+    assert_eq!(app_raw.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+    // After 0.25s expiry: staggered refresh runs 1 call per frame across the next 3 frames, then pauses again.
+    let _ = pipe.process_frame(bgr.clone(), Some(depth.clone()), None, Some(pose.clone()), 1, 10.26, "person", 0.45, Some(&det_dyn), Some(&app)).await;
+    let _ = pipe.process_frame(bgr.clone(), Some(depth.clone()), None, Some(pose.clone()), 1, 10.30, "person", 0.45, Some(&det_dyn), Some(&app)).await;
+    let _ = pipe.process_frame(bgr.clone(), Some(depth.clone()), None, Some(pose.clone()), 1, 10.34, "person", 0.45, Some(&det_dyn), Some(&app)).await;
+    assert_eq!(app_raw.calls.load(std::sync::atomic::Ordering::Relaxed), 4);
+    let _ = pipe.process_frame(bgr.clone(), Some(depth.clone()), None, Some(pose.clone()), 1, 10.38, "person", 0.45, Some(&det_dyn), Some(&app)).await;
+    assert_eq!(app_raw.calls.load(std::sync::atomic::Ordering::Relaxed), 4);
+
+    // Overlapping pair inside cache window must immediately trigger pre-track ReID without swapping IDs.
+    let mut cross_pipe = RgbDPerceptionPipeline::new(CameraExtrinsics::default(), "sess-cross-cache", Some(pinholes()));
+    cross_pipe.set_dino_refresh_interval_s(0.5);
+    det.set_detections(vec![
+        Detection2D { bbox: [100.0, 100.0, 160.0, 300.0], score: 0.9, label: "person".into(), class_id: 0, track_id: None, dino_feature: None },
+        Detection2D { bbox: [125.0, 100.0, 185.0, 300.0], score: 0.9, label: "person".into(), class_id: 0, track_id: None, dino_feature: None },
+    ]);
+    let c0 = cross_pipe.process_frame(bgr.clone(), Some(depth.clone()), None, Some(pose.clone()), 1, 20.0, "person", 0.45, Some(&det_dyn), Some(&app)).await;
+    let bright0 = c0.detections.iter().find(|d| d.dino_feature.as_deref().is_some_and(|v| v[0] > 0.9)).unwrap().id.clone();
+    det.set_detections(vec![
+        Detection2D { bbox: [122.0, 100.0, 182.0, 300.0], score: 0.9, label: "person".into(), class_id: 0, track_id: None, dino_feature: None },
+        Detection2D { bbox: [103.0, 100.0, 163.0, 300.0], score: 0.85, label: "person".into(), class_id: 0, track_id: None, dino_feature: None },
+    ]);
+    let c1 = cross_pipe.process_frame(bgr, Some(depth), None, Some(pose), 1, 20.1, "person", 0.45, Some(&det_dyn), Some(&app)).await;
+    let bright1 = c1.detections.iter().find(|d| d.dino_feature.as_deref().is_some_and(|v| v[0] > 0.9)).unwrap().id.clone();
+    assert_eq!(bright1, bright0);
+}
+
+// Verify apply_map_odom_tf composes map->odom translation/rotation and preserves odom without TF.
+#[test]
+fn map_odom_tf_compose() {
+    use crate::intake::live::apply_map_odom_tf;
+
+    let mut odom = msg::Odometry::default();
+    odom.header.frame_id = "odom".to_owned();
+    odom.pose.pose.position.x = 1.0;
+    odom.pose.pose.position.y = 0.0;
+    odom.pose.pose.position.z = 0.44;
+    let half_yaw = 0.125_f64; // yaw = 0.25 rad
+    odom.pose.pose.orientation.z = half_yaw.sin();
+    odom.pose.pose.orientation.w = half_yaw.cos();
+
+    // Missing TF keeps raw odom frame so pipeline rejects non-map coordinates.
+    let (raw_pose, _) = apply_map_odom_tf(&odom, None);
+    assert_eq!(raw_pose.frame_id, "odom");
+    assert!((raw_pose.x - 1.0).abs() < 1e-9);
+
+    // 90 deg CCW map->odom TF at (10, 20, 2): (1, 0, 0.44) -> (10, 21, 2.44), yaw -> pi/2 + 0.25.
+    let mut tf = msg::TransformStamped::default();
+    tf.header.frame_id = "map".to_owned();
+    tf.child_frame_id = "odom".to_owned();
+    tf.transform.translation.x = 10.0;
+    tf.transform.translation.y = 20.0;
+    tf.transform.translation.z = 2.0;
+    let half_90 = std::f64::consts::FRAC_PI_4;
+    tf.transform.rotation.z = half_90.sin();
+    tf.transform.rotation.w = half_90.cos();
+
+    let (mapped, q_map) = apply_map_odom_tf(&odom, Some(&tf));
+    assert_eq!(mapped.frame_id, "map");
+    assert!((mapped.x - 10.0).abs() < 1e-6);
+    assert!((mapped.y - 21.0).abs() < 1e-6);
+    assert!((mapped.z - 2.44).abs() < 1e-6);
+    assert!((mapped.yaw - (std::f64::consts::FRAC_PI_2 + 0.25)).abs() < 1e-6);
+    let q_norm = (q_map[0].powi(2) + q_map[1].powi(2) + q_map[2].powi(2) + q_map[3].powi(2)).sqrt();
+    assert!((q_norm - 1.0).abs() < 1e-9);
+
+    // Wrong TF edge (base_link -> laser) must be ignored.
+    let mut wrong_tf = tf.clone();
+    wrong_tf.header.frame_id = "base_link".to_owned();
+    wrong_tf.child_frame_id = "laser".to_owned();
+    let (ignored, _) = apply_map_odom_tf(&odom, Some(&wrong_tf));
+    assert_eq!(ignored.frame_id, "odom");
+
+    // Already map-framed odometry passes through untouched.
+    odom.header.frame_id = "/map".to_owned();
+    let (pass, _) = apply_map_odom_tf(&odom, Some(&tf));
+    assert_eq!(pass.frame_id, "map");
+    assert!((pass.x - 1.0).abs() < 1e-9);
+}
+
+struct CountingDetector {
+    calls: std::sync::atomic::AtomicUsize,
+    detections: Vec<Detection2D>,
+}
+
+impl DetectorBackend for CountingDetector {
+    fn ready(&self) -> bool {
+        true
+    }
+
+    fn detect<'a>(
+        &'a self,
+        _bgr: &'a ImageBgr,
+        _prompt: &'a str,
+        _confidence: f32,
+        _source_ts: f64,
+        _stream_id: &'a str,
+        _source_generation: u64,
+    ) -> BoxFuture<'a, Result<Vec<Detection2D>, String>> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let out = self.detections.clone();
+        Box::pin(async move { Ok(out) })
+    }
+}
+
+// Verify intake skips frame capture and detector inference while FollowRuntime is Idle.
+#[tokio::test]
+async fn idle_intake_gating() {
+    use crate::intake::live::{ingest_if_needed, CapturedFrame};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let det_raw = Arc::new(CountingDetector {
+        calls: AtomicUsize::new(0),
+        detections: vec![Detection2D {
+            bbox: [260.0, 120.0, 380.0, 420.0],
+            score: 0.9,
+            label: "person".into(),
+            class_id: 0,
+            track_id: None,
+            dino_feature: None,
+        }],
+    });
+    let det: Arc<dyn DetectorBackend> = det_raw.clone();
+    let cfg = FollowRuntimeConfig {
+        follow: FollowConfig {
+            product_session_id: "sess-idle".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let rt = FollowRuntime::new(cfg, Some(det), None, None, Arc::new(NoopGoalSink::default()));
+    let mut pipe = RgbDPerceptionPipeline::new(
+        CameraExtrinsics::default(),
+        "sess-idle",
+        Some(pinholes()),
+    );
+
+    assert!(!rt.needs_observations());
+    let capture_calls = AtomicUsize::new(0);
+    for _ in 0..5 {
+        let ran = ingest_if_needed(&rt, &mut pipe, || {
+            capture_calls.fetch_add(1, Ordering::Relaxed);
+            None
+        })
+        .await;
+        assert!(!ran);
+    }
+    assert_eq!(capture_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(det_raw.calls.load(Ordering::Relaxed), 0);
+
+    // Activate follow task -> needs_observations flips true and pipeline runs with map context.
+    let receipt = rt.start_follow("person", "", "req-idle", "cli", true).await;
+    assert_eq!(receipt["accepted"], true);
+    assert!(rt.needs_observations());
+
+    let ran = ingest_if_needed(&rt, &mut pipe, || {
+        capture_calls.fetch_add(1, Ordering::Relaxed);
+        Some(CapturedFrame {
+            bgr: synthetic_bgr(640, 480),
+            source_generation: 2,
+            source_ts: 10.0,
+            depth: Some(Arc::new(synthetic_depth(640, 480, 2500))),
+            intrinsics: Some(pinholes()),
+            pose: Some(RobotPose {
+                x: 1.0,
+                y: 2.0,
+                z: 0.0,
+                yaw: 0.0,
+                frame_id: "map".into(),
+            }),
+            pose_quat: Some([0.0, 0.0, 0.0, 1.0]),
+            pose_ts: None,
+            map_id: "campus_a".into(),
+            content_epoch: 7,
+        })
+    })
+    .await;
+    assert!(ran);
+    assert_eq!(capture_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(det_raw.calls.load(Ordering::Relaxed), 1);
+
+    let task_id = receipt["follow_task_id"].as_str().unwrap();
+    let sel = rt.get_follow_selection(task_id, "sess-idle", false).await;
+    assert_eq!(sel["observation_sequence"], 1);
+    assert_eq!(sel["candidates"].as_array().unwrap().len(), 1);
+}
+
+// Verify SHM depth takes precedence over DDS depth while fresh and falls back after MAX_SHM_AGE_NS.
+#[test]
+fn depth_shm_precedence() {
+    use crate::depth_shm::DepthFrameSample;
+    use crate::intake::live::next_depth;
+
+    let stamp = 10_000_000_000u64;
+    let shm_buf = Arc::new(synthetic_depth(2, 2, 2000));
+    let mut last_shm_ts = 0u64;
+    let dds_img = || {
+        Some(msg::Image {
+            width: 2,
+            height: 2,
+            step: 4,
+            encoding: "16UC1".into(),
+            data: vec![1, 0, 2, 0, 3, 0, 4, 0],
+            ..Default::default()
+        })
+    };
+
+    let sample = DepthFrameSample {
+        sequence: 1,
+        source_generation: 9,
+        timestamp_ns: stamp,
+        buffer: Arc::clone(&shm_buf),
+        intrinsics: None,
+    };
+    let (got, _) = next_depth(Some(sample), &mut last_shm_ts, stamp, 0.001, dds_img).unwrap();
+    assert!(Arc::ptr_eq(&got, &shm_buf));
+    assert_eq!(last_shm_ts, stamp);
+
+    // Fresh SHM suppresses DDS fallback even when no new SHM frame arrived this tick.
+    assert!(next_depth(None, &mut last_shm_ts, stamp + 500_000_000, 0.001, dds_img).is_none());
+
+    // Once SHM ages past 2 s, DDS fallback activates.
+    let (fallback, _) =
+        next_depth(None, &mut last_shm_ts, stamp + 2_000_000_001, 0.001, dds_img).unwrap();
+    assert_eq!(fallback.pixels, DepthPixels::U16(vec![1, 2, 3, 4]));
+}
+
+// Verify single-person post-occlusion Round-4 GIoU+DINO Re-Link works with dino_refresh_interval_s.
+#[tokio::test]
+async fn single_person_occlusion_relink() {
+    let det = Arc::new(MockDetectorBackend::new(
+        true,
+        vec![Detection2D {
+            bbox: [100.0, 100.0, 160.0, 300.0],
+            score: 0.92,
+            label: "person".into(),
+            class_id: 0,
+            track_id: None,
+            dino_feature: None,
+        }],
+    ));
+    let app_raw = Arc::new(BrightnessDinoBackend::new());
+    let app: Arc<dyn AppearanceBackend> = app_raw.clone();
+    let det_dyn: Arc<dyn DetectorBackend> = det.clone();
+
+    let mut pipe = RgbDPerceptionPipeline::new(
+        CameraExtrinsics::default(),
+        "sess-relink",
+        Some(pinholes()),
+    );
+    pipe.set_dino_refresh_interval_s(0.25);
+
+    let pose = RobotPose {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+        yaw: 0.0,
+        frame_id: "map".into(),
+    };
+    let bgr = striped_bgr(640, 480, true);
+    let depth = synthetic_depth(640, 480, 2000);
+
+    // Frame 0: single person seen; post-track DINO feeds appearance back into ByteTracker2D.
+    let obs0 = pipe
+        .process_frame(
+            bgr.clone(),
+            Some(depth.clone()),
+            None,
+            Some(pose.clone()),
+            1,
+            10.0,
+            "person",
+            0.45,
+            Some(&det_dyn),
+            Some(&app),
+        )
+        .await;
+    assert_eq!(obs0.detections.len(), 1);
+    let orig_id = obs0.detections[0].id.clone();
+
+    // Frames 1..3: complete occlusion (0 detections) so track becomes missed with appearance.
+    det.set_detections(Vec::new());
+    for ts in [10.1, 10.2, 10.3] {
+        let obs = pipe
+            .process_frame(
+                bgr.clone(),
+                Some(depth.clone()),
+                None,
+                Some(pose.clone()),
+                1,
+                ts,
+                "person",
+                0.45,
+                Some(&det_dyn),
+                Some(&app),
+            )
+            .await;
+        assert!(obs.detections.is_empty());
+    }
+
+    // Frame 4: person reappears shifted horizontally (IoU=0, GIoU=-0.111 >= -0.25, HIoU=1.0).
+    // Pre-track DINO must run for this single detection so Round-4 Re-Link preserves orig_id.
+    det.set_detections(vec![Detection2D {
+        bbox: [175.0, 100.0, 235.0, 300.0],
+        score: 0.90,
+        label: "person".into(),
+        class_id: 0,
+        track_id: None,
+        dino_feature: None,
+    }]);
+    let obs4 = pipe
+        .process_frame(
+            bgr,
+            Some(depth),
+            None,
+            Some(pose),
+            1,
+            10.4,
+            "person",
+            0.45,
+            Some(&det_dyn),
+            Some(&app),
+        )
+        .await;
+    assert_eq!(obs4.detections.len(), 1);
+    assert_eq!(obs4.detections[0].id, orig_id);
+}
+
+// Verify DosoGatewayVlmBackend routes vision chat to a local mock gateway server and parses replies.
+#[tokio::test]
+async fn doso_gateway_vlm_roundtrip() {
+    use crate::backends::DosoGatewayVlmBackend;
+    use lingtu_cloud_ai::{DosoAuthConfig, DosoGatewayClient, DosoGatewayConfig};
+
+    let captured_headers: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let hdr_state = Arc::clone(&captured_headers);
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |headers: http::HeaderMap, raw: String| {
+            let hdr_state = Arc::clone(&hdr_state);
+            async move {
+                let purpose = headers
+                    .get("x-voice-purpose")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned();
+                let auth = headers
+                    .get(http::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned();
+                hdr_state.lock().push((purpose, auth));
+                if raw.contains("sidecar_text") {
+                    json_ok(json!({"text": "MATCH"}))
+                } else {
+                    json_ok(json!({
+                        "choices": [{"message": {"content": "2"}}]
+                    }))
+                }
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let cfg = DosoGatewayConfig {
+        gateway_url: format!("http://{addr}"),
+        default_model: "vision".into(),
+        default_purpose: "vision".into(),
+        timeout: Duration::from_secs(2),
+        auth: DosoAuthConfig {
+            device_id: "test-go2".into(),
+            static_token: Some("doso-test-secret".into()),
+            token_url: None,
+            token_apikey: None,
+            signing_key_path: None,
+        },
+    };
+    let client = Arc::new(DosoGatewayClient::new(cfg).unwrap());
+    let backend = DosoGatewayVlmBackend::new(client).with_timeout(Duration::from_secs(2));
+    assert!(backend.is_available());
+
+    let r1 = backend
+        .chat(json!([{"role": "user", "content": "select"}]), 0.1)
+        .await
+        .unwrap();
+    assert_eq!(r1, "2");
+
+    let r2 = backend
+        .chat(json!([{"role": "user", "content": "sidecar_text"}]), 0.1)
+        .await
+        .unwrap();
+    assert_eq!(r2, "MATCH");
+
+    let seen = captured_headers.lock().clone();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0], ("vision".to_owned(), "Bearer doso-test-secret".to_owned()));
+
+    server.abort();
+}
+
+struct CountingListener {
+    inner: tokio::net::TcpListener,
+    accepts: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl axum::serve::Listener for CountingListener {
+    type Io = tokio::net::TcpStream;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            if let Ok(pair) = self.inner.accept().await {
+                self.accepts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return pair;
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
+}
+
+// Verify RemoteVisionBackend reuses one HTTP/1.1 keep-alive connection and filters non-finite dino_feature.
+#[tokio::test]
+async fn remote_keepalive_and_nan_filter() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route("/health", get(mock_health))
+        .route(
+            "/observe",
+            post(|| async {
+                json_ok(json!({
+                    "detections": [
+                        {
+                            "bbox_xyxy": [10.0, 20.0, 100.0, 220.0],
+                            "score": 0.9,
+                            "label": "person",
+                            "track_id": 1,
+                            "dino_feature": [0.5, 0.25]
+                        },
+                        {
+                            "bbox_xyxy": [120.0, 20.0, 220.0, 220.0],
+                            "score": 0.85,
+                            "label": "person",
+                            "track_id": 2,
+                            "dino_feature": [1.0, 1e40]
+                        },
+                        {
+                            "bbox_xyxy": [240.0, 20.0, 340.0, 220.0],
+                            "score": 0.80,
+                            "label": "person",
+                            "track_id": 3,
+                            "dino_feature": [1.0, "NaN"]
+                        }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/embed",
+            post(|raw: String| async move {
+                if raw.contains("bad_embed") {
+                    json_ok(json!({"features": [[1.0, 1e40]]}))
+                } else {
+                    json_ok(json!({"features": [[0.25, 0.75]]}))
+                }
+            }),
+        );
+
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let listener = CountingListener {
+        inner: tcp,
+        accepts: Arc::clone(&accepts),
+    };
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let remote =
+        RemoteVisionBackend::new(&format!("http://{addr}"), Duration::from_secs(2)).unwrap();
+    let bgr = synthetic_bgr(32, 32);
+
+    remote.probe_health().await.unwrap();
+    let dets = remote.detect(&bgr, "person", 0.35, 1.0, "default", 0).await.unwrap();
+    assert_eq!(dets.len(), 3);
+    assert_eq!(dets[0].dino_feature, Some(vec![0.5, 0.25]));
+    assert!(dets[1].dino_feature.is_none());
+    assert!(dets[2].dino_feature.is_none());
+
+    let feat = remote.encode_dino(std::slice::from_ref(&bgr)).await.unwrap();
+    assert_eq!(feat, vec![vec![0.25, 0.75]]);
+
+    let bad = remote.encode_clip_text(&["bad_embed".to_owned()]).await;
+    assert!(bad.is_err());
+
+    // All 4 HTTP requests must share a single TCP connection via HTTP/1.1 keep-alive.
+    assert_eq!(accepts.load(Ordering::Relaxed), 1);
+
+    server.abort();
+}
+
+// Verify DepthRing reuses its scratch buffer and rejects future timestamps and corrupted headers.
+#[test]
+fn depth_ring_validation_and_scratch() {
+    use crate::depth_shm::ring::DepthRing;
+    use lingtu_camera_rt::shm::{
+        ring_byte_size, FrameMetadata, RingWriterCore, SharedHeader, SlotHeader, StreamKind,
+    };
+    use std::mem::size_of;
+
+    #[repr(align(64))]
+    struct Region([u8; 1024]);
+
+    let mut region = Region([0; 1024]);
+    let cap = 32u32;
+    let len = ring_byte_size(2, cap).unwrap();
+    let base = region.0[..len].as_mut_ptr();
+    let mut writer = unsafe { RingWriterCore::init(base, len, 2, cap, 7) }.unwrap();
+    let mut reader = DepthRing::default();
+
+    let payload = [10u8, 0, 20, 0, 30, 0, 40, 0];
+    let frame1 = FrameMetadata {
+        width: 2,
+        height: 2,
+        stride: 4,
+        encoding: "16UC1",
+        stream_kind: StreamKind::Depth,
+        timestamp_ns: 1_000_000_000,
+        depth_scale: 0.001,
+        ..Default::default()
+    };
+    unsafe { writer.publish(base, &frame1, &payload) }.unwrap();
+
+    // Future timestamp (now_ns < slot.timestamp_ns) must be rejected.
+    assert!(unsafe { reader.read_latest(base, len, frame1.timestamp_ns - 1, 100) }.is_none());
+
+    let s1 = unsafe { reader.read_latest(base, len, frame1.timestamp_ns, 100) }.unwrap();
+    assert_eq!(s1.buffer.pixels, DepthPixels::U16(vec![10, 20, 30, 40]));
+    let cap_after_first = reader.scratch_capacity();
+    assert!(cap_after_first >= payload.len());
+
+    // Second frame of same size reuses scratch without reallocation.
+    let frame2 = FrameMetadata {
+        timestamp_ns: 2_000_000_000,
+        ..frame1
+    };
+    unsafe { writer.publish(base, &frame2, &payload) }.unwrap();
+    let s2 = unsafe { reader.read_latest(base, len, frame2.timestamp_ns, 100) }.unwrap();
+    assert_eq!(s2.sequence, 2);
+    assert_eq!(reader.scratch_capacity(), cap_after_first);
+
+    // Corrupt slot fields one by one and confirm fresh reader rejects each.
+    let slot_stride = size_of::<SlotHeader>() + cap as usize;
+    let slot1_offset = size_of::<SharedHeader>() + slot_stride; // seq=2 -> slot index 1
+    let mut fresh = DepthRing::default();
+
+    let saved_slot = unsafe { std::ptr::read_unaligned(base.add(slot1_offset) as *const SlotHeader) };
+    let mut bad_schema = saved_slot;
+    bad_schema.schema_version = 99;
+    unsafe { std::ptr::write_unaligned(base.add(slot1_offset) as *mut SlotHeader, bad_schema) };
+    assert!(unsafe { fresh.read_latest(base, len, frame2.timestamp_ns, 100) }.is_none());
+
+    let mut bad_hdr_sz = saved_slot;
+    bad_hdr_sz.header_size = 128;
+    unsafe { std::ptr::write_unaligned(base.add(slot1_offset) as *mut SlotHeader, bad_hdr_sz) };
+    assert!(unsafe { fresh.read_latest(base, len, frame2.timestamp_ns, 100) }.is_none());
+
+    let mut bad_cap = saved_slot;
+    bad_cap.payload_capacity = cap + 1;
+    unsafe { std::ptr::write_unaligned(base.add(slot1_offset) as *mut SlotHeader, bad_cap) };
+    assert!(unsafe { fresh.read_latest(base, len, frame2.timestamp_ns, 100) }.is_none());
+
+    // Restore valid slot and verify fresh reader accepts again.
+    unsafe { std::ptr::write_unaligned(base.add(slot1_offset) as *mut SlotHeader, saved_slot) };
+    assert!(unsafe { fresh.read_latest(base, len, frame2.timestamp_ns, 100) }.is_some());
+}
+
+// Verify CLIP-only selection locks a target when VLM is absent and appearance supports CLIP.
+#[tokio::test]
+async fn clip_only_selection() {
+    let app: Arc<dyn AppearanceBackend> = Arc::new(MockAppearanceBackend::new(false, true));
+    let sink = Arc::new(NoopGoalSink::default());
+    let cfg = FollowRuntimeConfig {
+        follow: FollowConfig {
+            product_session_id: "sess-clip".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let rt = FollowRuntime::new(cfg, None, Some(app), None, sink);
+    rt.set_runtime_handle(tokio::runtime::Handle::current());
+    assert!(rt.can_select_follow_target());
+
+    let mut obs = person_observation("sess-clip", 1);
+    obs.image = Some(synthetic_bgr(64, 48));
+    obs.detections.push(lingtu_follow_core::Detection3D {
+        id: "p_2".into(),
+        label: "person".into(),
+        confidence: 0.85,
+        bbox_2d: [24.0, 2.0, 48.0, 22.0],
+        position: Some([3.2, 0.4, 0.9]),
+        dino_feature: None,
+        ts: 1.0,
+    });
+    rt.on_observation(obs, None).await;
+
+    let start = rt
+        .start_follow("red jacket", "", "req-clip", "cli", false)
+        .await;
+    assert_eq!(start["accepted"], true);
+
+    // Feed a second observation so engine emits RunVlmSelect and CLIP scores lock p_1.
+    let mut obs2 = person_observation("sess-clip", 2);
+    obs2.image = Some(synthetic_bgr(64, 48));
+    obs2.detections.push(lingtu_follow_core::Detection3D {
+        id: "p_2".into(),
+        label: "person".into(),
+        confidence: 0.85,
+        bbox_2d: [24.0, 2.0, 48.0, 22.0],
+        position: Some([3.2, 0.4, 0.9]),
+        dino_feature: None,
+        ts: 2.0,
+    });
+    rt.on_observation(obs2, None).await;
+
+    let mut locked = false;
+    for _ in 0..30 {
+        let st = rt.status_json();
+        if st["select"] == "clip" && st["person"]["id"] == "p_1" {
+            locked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(locked, "expected CLIP-only lock, status={}", rt.status_json());
+}
+
+// Verify blocking FollowGoalSink RPCs run on spawn_blocking and never stall Tokio workers.
+#[tokio::test(flavor = "current_thread")]
+async fn goal_sink_offloaded() {
+    use std::sync::{Condvar, Mutex as StdMutex};
+
+    struct GatedSink {
+        entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        gate: Arc<(StdMutex<bool>, Condvar)>,
+    }
+
+    impl crate::FollowGoalSink for GatedSink {
+        fn dispatch_goal(
+            &self,
+            _x: f64,
+            _y: f64,
+            _z: f64,
+            _yaw: f64,
+            task_id: &str,
+            request_id: &str,
+            _session: &str,
+        ) -> Result<lingtu_follow_core::GoalAdmissionUpdate, String> {
+            if let Some(tx) = self.entered.lock().take() {
+                let _ = tx.send(());
+            }
+            let (lock, cv) = &*self.gate;
+            let guard = lock.lock().unwrap();
+            let (released, _) = cv
+                .wait_timeout_while(guard, Duration::from_secs(1), |ready| !*ready)
+                .unwrap();
+            assert!(*released, "Tokio current_thread worker was blocked by dispatch_goal");
+            Ok(lingtu_follow_core::GoalAdmissionUpdate {
+                action: "visual_servo".into(),
+                task_id: task_id.into(),
+                request_id: request_id.into(),
+                accepted: true,
+                admission_unconfirmed: false,
+                state: "accepted".into(),
+                reason: "accepted".into(),
+            })
+        }
+
+        fn cancel_goals(&self, _task_ids: &[String], _reason: &str, _session: &str) {}
+    }
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let gate = Arc::new((StdMutex::new(false), Condvar::new()));
+    let sink = Arc::new(GatedSink {
+        entered: Mutex::new(Some(tx)),
+        gate: Arc::clone(&gate),
+    });
+    let rt = FollowRuntime::new(FollowRuntimeConfig::default(), None, None, None, sink);
+    let session = rt.product_session_id();
+    rt.on_observation(person_observation(&session, 1), None).await;
+
+    // This task runs on the same single-threaded Tokio worker; it can only run if dispatch_goal
+    // was offloaded to spawn_blocking.
+    let release = tokio::spawn(async move {
+        rx.await.unwrap();
+        let (lock, cv) = &*gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_one();
+    });
+
+    let receipt = rt.start_follow("person", "p_1", "req-offload", "cli", false).await;
+    assert_eq!(receipt["accepted"], true);
+    release.await.unwrap();
+}
+
+// Verify KeepAliveClient automatically reconnects once if peer drops an idle keep-alive socket.
+#[tokio::test]
+async fn keepalive_reconnect_after_drop() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_srv = Arc::clone(&accepts);
+
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            accepts_srv.fetch_add(1, Ordering::Relaxed);
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{\"ready\":true}";
+            let _ = sock.write_all(resp).await;
+            let _ = sock.flush().await;
+            // Immediately drop socket without Connection: close to simulate idle peer reset.
+            drop(sock);
+        }
+    });
+
+    let remote =
+        RemoteVisionBackend::new(&format!("http://{addr}"), Duration::from_secs(2)).unwrap();
+    remote.probe_health().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    remote.probe_health().await.unwrap();
+    assert_eq!(accepts.load(Ordering::Relaxed), 2);
+    server.abort();
+}
+
+// Verify on_navigation_state_sync latches and clears E-stop edges even while idle.
+#[tokio::test]
+async fn estop_sync_idle_gating() {
+    let sink = Arc::new(NoopGoalSink::default());
+    let rt = FollowRuntime::new(
+        FollowRuntimeConfig::default(),
+        None,
+        None,
+        None,
+        sink.clone(),
+    );
+    rt.set_runtime_handle(tokio::runtime::Handle::current());
+    let session = rt.product_session_id();
+
+    // Latch E-stop while idle -> must still reach FollowEngine and block goal publish.
+    let estop_nav = msg::NavigationState {
+        authority: "estop".into(),
+        hold_reason: "estop_active".into(),
+        ..Default::default()
+    };
+    rt.on_navigation_state_sync(&estop_nav);
+    rt.on_observation(person_observation(&session, 1), None).await;
+    let start = rt.start_follow("person", "p_1", "req-e1", "cli", false).await;
+    assert_eq!(start["accepted"], true);
+    assert!(sink.recorded_goals().is_empty());
+
+    // Cancel task back to idle, then clear E-stop while idle -> next follow can publish goals.
+    let tid = start["follow_task_id"].as_str().unwrap();
+    let _ = rt.cancel_follow_task(tid, &session, "clear", "req-c1").await;
+    assert!(!rt.needs_observations());
+
+    let clear_nav = msg::NavigationState {
+        authority: "nav".into(),
+        hold_reason: String::new(),
+        ..Default::default()
+    };
+    rt.on_navigation_state_sync(&clear_nav);
+    rt.on_observation(person_observation(&session, 2), None).await;
+    let start2 = rt.start_follow("person", "p_1", "req-e2", "cli", false).await;
+    assert_eq!(start2["accepted"], true);
+    assert_eq!(sink.recorded_goals().len(), 1);
+}
+
+// Verify pipeline shares one ImageBgr buffer via detect_arc + encode_dino_rois with zero clones.
+#[tokio::test]
+async fn zero_copy_arc_and_roi_dispatch() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct PtrRecorder {
+        det_ptr: AtomicUsize,
+        roi_ptr: AtomicUsize,
+        roi_batches: Mutex<Vec<usize>>,
+    }
+
+    impl DetectorBackend for PtrRecorder {
+        fn ready(&self) -> bool {
+            true
+        }
+
+        fn detect<'a>(
+            &'a self,
+            _bgr: &'a ImageBgr,
+            _prompt: &'a str,
+            _confidence: f32,
+            _source_ts: f64,
+            _stream_id: &'a str,
+            _source_generation: u64,
+        ) -> BoxFuture<'a, Result<Vec<Detection2D>, String>> {
+            Box::pin(async { Err("expected detect_arc fast path".to_owned()) })
+        }
+
+        fn detect_arc<'a>(
+            &'a self,
+            bgr: Arc<ImageBgr>,
+            _prompt: &'a str,
+            _confidence: f32,
+            _source_ts: f64,
+            _stream_id: &'a str,
+            _source_generation: u64,
+        ) -> BoxFuture<'a, Result<Vec<Detection2D>, String>> {
+            self.det_ptr.store(bgr.data.as_ptr() as usize, Ordering::Relaxed);
+            Box::pin(async move {
+                Ok(vec![
+                    Detection2D {
+                        bbox: [40.0, 40.0, 120.0, 260.0],
+                        score: 0.92,
+                        label: "person".into(),
+                        class_id: 0,
+                        track_id: None,
+                        dino_feature: None,
+                    },
+                    Detection2D {
+                        bbox: [200.0, 40.0, 280.0, 260.0],
+                        score: 0.90,
+                        label: "person".into(),
+                        class_id: 0,
+                        track_id: None,
+                        dino_feature: None,
+                    },
+                ])
+            })
+        }
+    }
+
+    impl AppearanceBackend for PtrRecorder {
+        fn has_dino(&self) -> bool {
+            true
+        }
+
+        fn encode_dino<'a>(
+            &'a self,
+            _crops_bgr: &'a [ImageBgr],
+        ) -> BoxFuture<'a, Result<Vec<Vec<f32>>, String>> {
+            Box::pin(async { Err("expected encode_dino_rois fast path".to_owned()) })
+        }
+
+        fn encode_dino_rois<'a>(
+            &'a self,
+            frame: Arc<ImageBgr>,
+            bboxes: Vec<lingtu_follow_core::BBox2D>,
+        ) -> BoxFuture<'a, Result<Vec<Vec<f32>>, String>> {
+            self.roi_ptr.store(frame.data.as_ptr() as usize, Ordering::Relaxed);
+            self.roi_batches.lock().push(bboxes.len());
+            Box::pin(async move {
+                Ok(bboxes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| {
+                        let mut v = vec![0.0_f32; 384];
+                        v[i] = 1.0;
+                        v
+                    })
+                    .collect())
+            })
+        }
+    }
+
+    let rec = Arc::new(PtrRecorder {
+        det_ptr: AtomicUsize::new(0),
+        roi_ptr: AtomicUsize::new(0),
+        roi_batches: Mutex::new(Vec::new()),
+    });
+    let det: Arc<dyn DetectorBackend> = rec.clone();
+    let app: Arc<dyn AppearanceBackend> = rec.clone();
+    let mut pipe = RgbDPerceptionPipeline::new(CameraExtrinsics::default(), "sess-zc", Some(pinholes()));
+    let frame = synthetic_bgr(640, 480);
+    let orig_ptr = frame.data.as_ptr() as usize;
+
+    let obs = pipe
+        .process_frame(
+            frame,
+            Some(synthetic_depth(640, 480, 2000)),
+            None,
+            Some(RobotPose {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                yaw: 0.0,
+                frame_id: "map".into(),
+            }),
+            1,
+            10.0,
+            "person",
+            0.35,
+            Some(&det),
+            Some(&app),
+        )
+        .await;
+
+    assert_eq!(rec.det_ptr.load(Ordering::Relaxed), orig_ptr);
+    assert_eq!(rec.roi_ptr.load(Ordering::Relaxed), orig_ptr);
+    assert_eq!(obs.image.as_ref().unwrap().data.as_ptr() as usize, orig_ptr);
+    assert_eq!(obs.detections.len(), 2);
+    assert!(obs.detections.iter().all(|d| d.dino_feature.is_some()));
+    assert_eq!(*rec.roi_batches.lock(), vec![2]);
+}

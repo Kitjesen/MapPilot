@@ -422,6 +422,10 @@ impl PersonReviewCache {
         !self.rejected.is_empty() || !self.current.is_empty()
     }
 
+    pub fn has_rejected(&self) -> bool {
+        !self.rejected.is_empty()
+    }
+
     pub fn is_rejected(&self, id: &str) -> bool {
         self.rejected.contains_key(id)
     }

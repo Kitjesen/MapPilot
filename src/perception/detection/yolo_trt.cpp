@@ -1,9 +1,9 @@
 #include <NvInfer.h>
 #include <cuda_runtime_api.h>
 
-#include <algorithm>
 #include <cstdio>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <memory>
 #include <stdexcept>
@@ -14,6 +14,8 @@ namespace {
 constexpr std::int64_t kInputElements = 1LL * 3 * 640 * 640;
 constexpr std::int64_t kOutputElements = 1LL * 5 * 8400;
 constexpr std::int64_t kCandidates = 8400;
+constexpr std::size_t kInputBytes = static_cast<std::size_t>(kInputElements) * sizeof(float);
+constexpr std::size_t kOutputBytes = static_cast<std::size_t>(kOutputElements) * sizeof(float);
 
 class Logger final : public nvinfer1::ILogger {
  public:
@@ -89,7 +91,6 @@ class YoloEngine {
           throw std::runtime_error("unexpected YOLO TensorRT output contract");
         }
         output_index_ = binding;
-        output_channels_ = dims.d[1];
       }
     }
     if (input_index_ < 0 || output_index_ < 0) {
@@ -103,56 +104,64 @@ class YoloEngine {
                                    Volume(engine_->getBindingDimensions(binding))) *
                                sizeof(float);
       if (cudaMalloc(&bindings_[binding], bytes_count) != cudaSuccess) {
-        for (void* allocated : bindings_) {
-          if (allocated != nullptr) cudaFree(allocated);
-        }
-        bindings_.clear();
-        cudaStreamDestroy(stream_);
-        stream_ = nullptr;
+        ReleaseCuda();
         throw std::runtime_error("cannot allocate YOLO TensorRT binding");
       }
     }
+    if (cudaHostAlloc(reinterpret_cast<void**>(&host_input_), kInputBytes, cudaHostAllocDefault) !=
+            cudaSuccess ||
+        cudaHostAlloc(reinterpret_cast<void**>(&host_output_), kOutputBytes,
+                      cudaHostAllocDefault) != cudaSuccess) {
+      ReleaseCuda();
+      throw std::runtime_error("cannot allocate YOLO pinned host buffers");
+    }
   }
 
-  ~YoloEngine() {
-    for (void* binding : bindings_) {
-      if (binding != nullptr) cudaFree(binding);
-    }
-    if (stream_ != nullptr) cudaStreamDestroy(stream_);
-  }
+  ~YoloEngine() { ReleaseCuda(); }
+
+  float* InputBuffer() noexcept { return host_input_; }
 
   int Infer(const float* pixels, float* output) noexcept {
     if (pixels == nullptr || output == nullptr) return 1;
-    if (cudaMemcpyAsync(bindings_[input_index_], pixels,
-                        static_cast<std::size_t>(kInputElements) * sizeof(float),
+    if (pixels != host_input_) {
+      std::memcpy(host_input_, pixels, kInputBytes);
+    }
+    if (cudaMemcpyAsync(bindings_[input_index_], host_input_, kInputBytes,
                         cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
       return 2;
     }
     if (!context_->enqueueV2(bindings_.data(), stream_, nullptr)) return 3;
-    raw_output_.resize(static_cast<std::size_t>(output_channels_) * kCandidates);
-    if (cudaMemcpyAsync(raw_output_.data(), bindings_[output_index_],
-                        raw_output_.size() * sizeof(float),
+    // In both [1, 5, 8400] and COCO [1, 84, 8400] layouts, the 4 box rows + class-0 (person)
+    // row occupy the first contiguous 5 * 8400 floats (168 KB vs 2.82 MB full copy).
+    if (cudaMemcpyAsync(host_output_, bindings_[output_index_], kOutputBytes,
                         cudaMemcpyDeviceToHost, stream_) != cudaSuccess) {
       return 4;
     }
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return 5;
-    if (output_channels_ == 5) {
-      std::copy(raw_output_.begin(), raw_output_.end(), output);
-    } else {
-      // Standard YOLO exports use 4 box channels plus COCO class scores.
-      // Expose the person class as the fixed 5th channel expected by Host.
-      for (std::int64_t candidate = 0; candidate < kCandidates; ++candidate) {
-        output[candidate] = raw_output_[candidate];
-        output[kCandidates + candidate] = raw_output_[kCandidates + candidate];
-        output[2 * kCandidates + candidate] = raw_output_[2 * kCandidates + candidate];
-        output[3 * kCandidates + candidate] = raw_output_[3 * kCandidates + candidate];
-        output[4 * kCandidates + candidate] = raw_output_[4 * kCandidates + candidate];
-      }
-    }
+    std::memcpy(output, host_output_, kOutputBytes);
     return 0;
   }
 
  private:
+  void ReleaseCuda() noexcept {
+    if (host_input_ != nullptr) {
+      cudaFreeHost(host_input_);
+      host_input_ = nullptr;
+    }
+    if (host_output_ != nullptr) {
+      cudaFreeHost(host_output_);
+      host_output_ = nullptr;
+    }
+    for (void* binding : bindings_) {
+      if (binding != nullptr) cudaFree(binding);
+    }
+    bindings_.clear();
+    if (stream_ != nullptr) {
+      cudaStreamDestroy(stream_);
+      stream_ = nullptr;
+    }
+  }
+
   Logger logger_;
   std::unique_ptr<nvinfer1::IRuntime, TrtDestroy<nvinfer1::IRuntime>> runtime_;
   std::unique_ptr<nvinfer1::ICudaEngine, TrtDestroy<nvinfer1::ICudaEngine>> engine_;
@@ -160,8 +169,8 @@ class YoloEngine {
   std::vector<void*> bindings_;
   int input_index_ = -1;
   int output_index_ = -1;
-  int output_channels_ = 0;
-  std::vector<float> raw_output_;
+  float* host_input_ = nullptr;
+  float* host_output_ = nullptr;
   cudaStream_t stream_ = nullptr;
 };
 
@@ -177,6 +186,11 @@ extern "C" void* yolo_create(const char* engine_path) noexcept {
   } catch (...) {
     return nullptr;
   }
+}
+
+extern "C" float* yolo_input_buffer(void* handle) noexcept {
+  if (handle == nullptr) return nullptr;
+  return static_cast<YoloEngine*>(handle)->InputBuffer();
 }
 
 extern "C" int yolo_infer(void* handle, const float* pixels, float* output) noexcept {

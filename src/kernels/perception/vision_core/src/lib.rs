@@ -82,14 +82,9 @@ fn lingtu_vision_core(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyRes
     m.add_function(wrap_pyfunction!(structural_mesh::build_structural_glb, m)?)?;
     m.add_function(wrap_pyfunction!(structural_mesh::build_structural_glb_from_pcd, m)?)?;
     m.add_function(wrap_pyfunction!(splat_io::ply_to_splat, m)?)?;
-    m.add_function(wrap_pyfunction!(follow_py::wrap_angle, m)?)?;
-    m.add_class::<follow_py::PyFollowGoalPolicy>()?;
-    m.add_class::<follow_py::PyLostTargetSearch>()?;
     m.add_class::<follow_py::PyPersonTrackCounter>()?;
     m.add_class::<follow_py::PyOcSortByteTracker>()?;
     m.add_class::<follow_py::PyTriLockFollowEngine>()?;
-    m.add_function(wrap_pyfunction!(follow_py::parse_person_review, m)?)?;
-    m.add_function(wrap_pyfunction!(follow_py::candidate_depth_stats, m)?)?;
     m.add_function(wrap_pyfunction!(follow_py::encode_bgr_jpeg, m)?)?;
     m.add_function(wrap_pyfunction!(follow_py::decode_yolo_person, m)?)?;
     m.add_function(wrap_pyfunction!(follow_py::preprocess_dino_crop, m)?)?;

@@ -44,6 +44,7 @@ class DinoEncoder:
         self._model = None
         self._trt_library = None
         self._trt_handle = None
+        self._trt_encode_batch = None
         self.backend = "unloaded"
 
     def load_model(self) -> None:
@@ -66,12 +67,27 @@ class DinoEncoder:
                 library.dino_encode.restype = ctypes.c_int
                 library.dino_destroy.argtypes = [ctypes.c_void_p]
                 library.dino_destroy.restype = None
+                encode_batch_fn = getattr(library, "dino_encode_batch", None)
+                if encode_batch_fn is not None:
+                    encode_batch_fn.argtypes = [
+                        ctypes.c_void_p,
+                        ctypes.POINTER(ctypes.c_float),
+                        ctypes.c_int,
+                        ctypes.POINTER(ctypes.c_float),
+                    ]
+                    encode_batch_fn.restype = ctypes.c_int
+                input_size_fn = getattr(library, "dino_input_size", None)
+                if input_size_fn is not None:
+                    input_size_fn.argtypes = [ctypes.c_void_p]
+                    input_size_fn.restype = ctypes.c_int
                 handle = library.dino_create(str(model_path).encode())
                 if not handle:
                     raise RuntimeError("DINO TensorRT engine could not be loaded")
                 self._trt_library = library
                 self._trt_handle = handle
-                self.input_size = 336
+                self._trt_encode_batch = encode_batch_fn
+                queried_size = int(input_size_fn(handle)) if input_size_fn is not None else 0
+                self.input_size = queried_size if queried_size > 0 else 336
                 self.backend = "TensorRT"
             elif model_path.suffix == ".onnx":
                 import onnxruntime as ort
@@ -190,7 +206,19 @@ class DinoEncoder:
             self.load_model()
             pixels = [self._preprocess(crop) for crop in crops_bgr]
             if self._trt_handle is not None:
-                features = np.stack([self._encode_trt(item) for item in pixels])
+                if self._trt_encode_batch is not None and len(pixels) > 1:
+                    batch = np.ascontiguousarray(np.concatenate(pixels, axis=0), dtype=np.float32)
+                    features = np.empty((len(pixels), 384), dtype=np.float32)
+                    status = self._trt_encode_batch(
+                        self._trt_handle,
+                        batch.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                        ctypes.c_int(len(pixels)),
+                        features.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    )
+                    if status != 0:
+                        raise RuntimeError(f"DINO TensorRT batch inference failed: {status}")
+                else:
+                    features = np.stack([self._encode_trt(item) for item in pixels])
             elif self._session is not None:
                 inp = self._session.get_inputs()[0]
                 input_name = inp.name
@@ -253,6 +281,7 @@ class DinoEncoder:
                 self._trt_library.dino_destroy(self._trt_handle)
                 self._trt_handle = None
             self._trt_library = None
+            self._trt_encode_batch = None
 
     def _preprocess(self, crop_bgr: np.ndarray) -> np.ndarray:
         """Apply the existing BGR-to-normalized-tensor crop transform."""

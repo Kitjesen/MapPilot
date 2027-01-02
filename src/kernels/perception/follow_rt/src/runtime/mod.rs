@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lingtu_follow_core::{
-    CandidateSnapshot, FollowAction, FollowConfig, FollowEngine, GoalAdmissionUpdate, ImageBgr,
-    NavGoalUpdate, NavStateUpdate, SemanticObservation,
+    FollowAction, FollowConfig, FollowEngine, GoalAdmissionUpdate, ImageBgr, NavGoalUpdate,
+    NavStateUpdate, SemanticObservation,
 };
 use lingtu_zenoh_bus::generated::{enums, messages as msg};
 use parking_lot::Mutex;
@@ -130,6 +130,8 @@ impl Default for FollowRuntimeConfig {
 pub struct FollowRuntime {
     pub config: FollowRuntimeConfig,
     engine: Mutex<FollowEngine>,
+    needs_obs: AtomicBool,
+    last_estop_latched: AtomicBool,
     start_mono: Instant,
     detector: Option<Arc<dyn DetectorBackend>>,
     appearance: Option<Arc<dyn AppearanceBackend>>,
@@ -155,10 +157,13 @@ impl FollowRuntime {
         let has_dino = appearance.as_ref().is_some_and(|a| a.has_dino());
         let has_vlm = vlm.as_ref().is_some_and(|v| v.is_available());
         engine.set_capabilities(det_ready, has_clip, has_dino, has_vlm);
+        let initial_needs_obs = engine.needs_observations();
 
         Arc::new(Self {
             config,
             engine: Mutex::new(engine),
+            needs_obs: AtomicBool::new(initial_needs_obs),
+            last_estop_latched: AtomicBool::new(false),
             start_mono: Instant::now(),
             detector,
             appearance,
@@ -169,6 +174,14 @@ impl FollowRuntime {
             rt_handle: Mutex::new(None),
             stop_flag: AtomicBool::new(false),
         })
+    }
+
+    pub(crate) fn with_engine_mut<R>(&self, f: impl FnOnce(&mut FollowEngine) -> R) -> R {
+        let mut eng = self.engine.lock();
+        let out = f(&mut eng);
+        self.needs_obs
+            .store(eng.needs_observations(), Ordering::Release);
+        out
     }
 
     pub fn set_runtime_handle(&self, handle: tokio::runtime::Handle) {
@@ -195,9 +208,15 @@ impl FollowRuntime {
     }
 
     fn cancel_stale_verify_task(&self) {
+        let Some(active_id) = self.active_verify.lock().as_ref().map(|(id, _)| *id) else {
+            return;
+        };
         if !self.engine.lock().has_verify_in_flight() {
-            if let Some((_, abort)) = self.active_verify.lock().take() {
-                abort.abort();
+            let mut slot = self.active_verify.lock();
+            if slot.as_ref().is_some_and(|(id, _)| *id == active_id) {
+                if let Some((_, abort)) = slot.take() {
+                    abort.abort();
+                }
             }
         }
     }
@@ -208,10 +227,6 @@ impl FollowRuntime {
 
     pub fn appearance(&self) -> Option<&Arc<dyn AppearanceBackend>> {
         self.appearance.as_ref()
-    }
-
-    pub fn vlm(&self) -> Option<&Arc<dyn VlmBackend>> {
-        self.vlm.as_ref()
     }
 
     pub fn product_session_id(&self) -> String {
@@ -240,16 +255,16 @@ impl FollowRuntime {
             .set_capabilities(detector_ready, has_clip, has_dino, has_vlm);
     }
 
-    pub fn set_visual_tasks_ready(&self, ready: bool) {
-        self.engine.lock().set_visual_tasks_ready(ready);
-    }
-
     pub fn detector_ready(&self) -> bool {
         self.engine.lock().detector_ready()
     }
 
     pub fn can_select_follow_target(&self) -> bool {
         self.engine.lock().can_select_follow_target()
+    }
+
+    pub fn needs_observations(&self) -> bool {
+        self.needs_obs.load(Ordering::Acquire)
     }
 
     pub fn is_active_follow(&self) -> bool {
@@ -296,26 +311,25 @@ impl FollowRuntime {
         require_confirmation: bool,
     ) -> Value {
         let (now_wall, now_mono) = self.now_times();
-        let (receipt, actions) = {
-            let mut eng = self.engine.lock();
+        let (receipt, actions) = self.with_engine_mut(|eng| {
             eng.start_follow(
                 description,
                 target_id,
                 request_id,
                 client_id,
                 require_confirmation,
-                None,
                 now_wall,
                 now_mono,
             )
-        };
+        });
         self.execute_actions(actions).await;
         receipt
     }
 
     pub async fn start_find(self: &Arc<Self>, target: &str) -> (bool, String) {
         let (now_wall, now_mono) = self.now_times();
-        let (ok, reason, actions) = self.engine.lock().start_find(target, now_wall, now_mono);
+        let (ok, reason, actions) =
+            self.with_engine_mut(|eng| eng.start_find(target, now_wall, now_mono));
         self.execute_actions(actions).await;
         (ok, reason)
     }
@@ -326,10 +340,9 @@ impl FollowRuntime {
         product_session_id: &str,
     ) -> Value {
         let (now_wall, now_mono) = self.now_times();
-        let (res, actions) =
-            self.engine
-                .lock()
-                .stop_servo(follow_task_id, product_session_id, now_wall, now_mono);
+        let (res, actions) = self.with_engine_mut(|eng| {
+            eng.stop_servo(follow_task_id, product_session_id, now_wall, now_mono)
+        });
         self.execute_actions(actions).await;
         res
     }
@@ -348,14 +361,16 @@ impl FollowRuntime {
         refresh: bool,
     ) -> Value {
         let (now_wall, now_mono) = self.now_times();
-        let (payload, actions) = self.engine.lock().get_follow_selection(
-            follow_task_id,
-            product_session_id,
-            refresh,
-            now_wall,
-            now_mono,
-        );
-        self.execute_actions_with_background_vlm(actions);
+        let (payload, actions) = self.with_engine_mut(|eng| {
+            eng.get_follow_selection(
+                follow_task_id,
+                product_session_id,
+                refresh,
+                now_wall,
+                now_mono,
+            )
+        });
+        self.execute_actions_with_background_vlm(actions).await;
         payload
     }
 
@@ -388,16 +403,17 @@ impl FollowRuntime {
         request_id: &str,
     ) -> Value {
         let (now_wall, now_mono) = self.now_times();
-        let (receipt, actions) = self.engine.lock().confirm_follow_target(
-            follow_task_id,
-            product_session_id,
-            target_id,
-            observation_sequence,
-            request_id,
-            None,
-            now_wall,
-            now_mono,
-        );
+        let (receipt, actions) = self.with_engine_mut(|eng| {
+            eng.confirm_follow_target(
+                follow_task_id,
+                product_session_id,
+                target_id,
+                observation_sequence,
+                request_id,
+                now_wall,
+                now_mono,
+            )
+        });
         self.execute_actions(actions).await;
         receipt
     }
@@ -410,64 +426,59 @@ impl FollowRuntime {
         request_id: &str,
     ) -> Value {
         let (now_wall, now_mono) = self.now_times();
-        let (receipt, actions) = self.engine.lock().cancel_follow_task(
-            follow_task_id,
-            product_session_id,
-            reason,
-            request_id,
-            now_wall,
-            now_mono,
-        );
+        let (receipt, actions) = self.with_engine_mut(|eng| {
+            eng.cancel_follow_task(
+                follow_task_id,
+                product_session_id,
+                reason,
+                request_id,
+                now_wall,
+                now_mono,
+            )
+        });
         self.execute_actions(actions).await;
         receipt
     }
 
     pub async fn cancel_for_estop(self: &Arc<Self>, reason: &str) -> Value {
+        self.last_estop_latched.store(true, Ordering::Release);
         let (now_wall, now_mono) = self.now_times();
-        let (receipt, actions) = self
-            .engine
-            .lock()
-            .cancel_for_estop(reason, now_wall, now_mono);
+        let (receipt, actions) =
+            self.with_engine_mut(|eng| eng.cancel_for_estop(reason, now_wall, now_mono));
         self.execute_actions(actions).await;
-        receipt
-    }
-
-    pub fn cancel_for_estop_sync(self: &Arc<Self>, reason: &str) -> Value {
-        let (now_wall, now_mono) = self.now_times();
-        let (receipt, actions) = self
-            .engine
-            .lock()
-            .cancel_for_estop(reason, now_wall, now_mono);
-        self.dispatch_sync_actions(actions);
         receipt
     }
 
     pub async fn cancel_for_mode_switch(self: &Arc<Self>, reason: &str) -> bool {
         let (now_wall, now_mono) = self.now_times();
-        let (cancelled, actions) = self
-            .engine
-            .lock()
-            .cancel_for_mode_switch(reason, now_wall, now_mono);
+        let (cancelled, actions) =
+            self.with_engine_mut(|eng| eng.cancel_for_mode_switch(reason, now_wall, now_mono));
         self.execute_actions(actions).await;
         cancelled
     }
 
     pub fn on_navigation_state_sync(self: &Arc<Self>, nav: &msg::NavigationState) {
+        let estop = is_estop_nav_state(nav);
+        let prev_estop = self.last_estop_latched.swap(estop, Ordering::AcqRel);
+        if !self.needs_observations() && estop == prev_estop {
+            return;
+        }
         let (now_wall, now_mono) = self.now_times();
         let update = NavStateUpdate {
             authority: nav.authority.clone(),
             hold_reason: nav.hold_reason.clone(),
         };
-        let actions = self
-            .engine
-            .lock()
-            .on_navigation_state(&update, now_wall, now_mono);
+        let actions =
+            self.with_engine_mut(|eng| eng.on_navigation_state(&update, now_wall, now_mono));
         self.dispatch_sync_actions(actions);
     }
 
     pub fn on_navigation_goal_status_sync(self: &Arc<Self>, st: &msg::NavigationGoalStatus) {
         let (now_wall, now_mono) = self.now_times();
         let (state_name, terminal) = map_nav_goal_state(st.state);
+        if terminal && is_estop_reason(&st.reason) {
+            self.last_estop_latched.store(true, Ordering::Release);
+        }
         let update = NavGoalUpdate {
             task_id: st.task_id.clone(),
             request_id: st.request_id.clone(),
@@ -476,10 +487,8 @@ impl FollowRuntime {
             terminal,
             ts: now_wall,
         };
-        let actions = self
-            .engine
-            .lock()
-            .on_navigation_goal_status(&update, now_wall, now_mono);
+        let actions =
+            self.with_engine_mut(|eng| eng.on_navigation_goal_status(&update, now_wall, now_mono));
         self.dispatch_sync_actions(actions);
     }
 
@@ -492,16 +501,13 @@ impl FollowRuntime {
         if obs.image.is_none() {
             obs.image = bgr;
         }
-        let actions = self
-            .engine
-            .lock()
-            .on_observation(obs, None, now_wall, now_mono);
-        self.execute_actions_with_background_vlm(actions);
+        let actions = self.with_engine_mut(|eng| eng.on_observation(obs, now_wall, now_mono));
+        self.execute_actions_with_background_vlm(actions).await;
     }
 
     pub async fn tick_watchdog(self: &Arc<Self>) {
         let (now_wall, now_mono) = self.now_times();
-        let actions = self.engine.lock().tick_watchdog(now_wall, now_mono);
+        let actions = self.with_engine_mut(|eng| eng.tick_watchdog(now_wall, now_mono));
         self.execute_actions(actions).await;
     }
 
@@ -518,7 +524,11 @@ impl FollowRuntime {
         if actions.is_empty() {
             return;
         }
-        let handle = self.rt_handle.lock().clone();
+        let handle = self
+            .rt_handle
+            .lock()
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok());
         if let Some(h) = handle {
             let rt = Arc::clone(self);
             h.spawn(async move {
@@ -527,11 +537,11 @@ impl FollowRuntime {
             return;
         }
         for act in actions {
-            self.run_sync_action(act);
+            self.run_sync_action_blocking(act);
         }
     }
 
-    fn execute_actions_with_background_vlm(self: &Arc<Self>, actions: Vec<FollowAction>) {
+    async fn execute_actions_with_background_vlm(self: &Arc<Self>, actions: Vec<FollowAction>) {
         self.cancel_stale_verify_task();
         if actions.is_empty() {
             return;
@@ -564,7 +574,7 @@ impl FollowRuntime {
                         });
                     }
                 }
-                sync_act => self.run_sync_action(sync_act),
+                sync_act => self.run_sync_action(sync_act).await,
             }
         }
     }
@@ -578,12 +588,88 @@ impl FollowRuntime {
                 | FollowAction::RunCandidateReview { .. }) => {
                     self.run_vlm_action(vlm_act).await;
                 }
-                sync_act => self.run_sync_action(sync_act),
+                sync_act => self.run_sync_action(sync_act).await,
             }
         }
     }
 
-    fn run_sync_action(self: &Arc<Self>, act: FollowAction) {
+    async fn run_sync_action(self: &Arc<Self>, act: FollowAction) {
+        match act {
+            FollowAction::PublishGoal {
+                x,
+                y,
+                z,
+                yaw,
+                task_id,
+                request_id,
+                product_session_id,
+            } => {
+                let sink = Arc::clone(&self.sink);
+                let tid = task_id.clone();
+                let rid = request_id.clone();
+                let sid = product_session_id.clone();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    sink.dispatch_goal(x, y, z, yaw, &tid, &rid, &sid)
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("goal_dispatch_join_error:{e}")));
+                let update = match outcome {
+                    Ok(u) => u,
+                    Err(err) => GoalAdmissionUpdate {
+                        action: "visual_servo".to_owned(),
+                        task_id,
+                        request_id,
+                        accepted: false,
+                        admission_unconfirmed: true,
+                        state: "unknown".to_owned(),
+                        reason: err,
+                    },
+                };
+                if !update.accepted && is_estop_reason(&update.reason) {
+                    self.last_estop_latched.store(true, Ordering::Release);
+                }
+                let (now_wall, now_mono) = self.now_times();
+                let follow_ups = self
+                    .with_engine_mut(|eng| eng.on_goal_admission(&update, now_wall, now_mono));
+                for f in follow_ups {
+                    if !matches!(
+                        f,
+                        FollowAction::PublishGoal { .. }
+                            | FollowAction::RunVlmSelect { .. }
+                            | FollowAction::RunVlmVerify { .. }
+                            | FollowAction::RunCandidateReview { .. }
+                    ) {
+                        Box::pin(self.run_sync_action(f)).await;
+                    }
+                }
+            }
+            FollowAction::CancelGoals {
+                task_ids,
+                reason,
+                product_session_id,
+            } => {
+                let sink = Arc::clone(&self.sink);
+                let _ = tokio::task::spawn_blocking(move || {
+                    sink.cancel_goals(&task_ids, &reason, &product_session_id);
+                })
+                .await;
+            }
+            FollowAction::PublishStatus(status) => {
+                self.sink.on_status(status);
+            }
+            FollowAction::TaskTerminated {
+                follow_task_id,
+                reason,
+            } => {
+                self.sink.on_task_terminated(&follow_task_id, &reason);
+            }
+            FollowAction::RunVlmSelect { .. }
+            | FollowAction::RunVlmVerify { .. }
+            | FollowAction::RunCandidateReview { .. } => {}
+        }
+    }
+
+    fn run_sync_action_blocking(self: &Arc<Self>, act: FollowAction) {
         match act {
             FollowAction::PublishGoal {
                 x,
@@ -615,11 +701,12 @@ impl FollowRuntime {
                         reason: err,
                     },
                 };
+                if !update.accepted && is_estop_reason(&update.reason) {
+                    self.last_estop_latched.store(true, Ordering::Release);
+                }
                 let (now_wall, now_mono) = self.now_times();
                 let follow_ups = self
-                    .engine
-                    .lock()
-                    .on_goal_admission(&update, now_wall, now_mono);
+                    .with_engine_mut(|eng| eng.on_goal_admission(&update, now_wall, now_mono));
                 for f in follow_ups {
                     if !matches!(
                         f,
@@ -628,7 +715,7 @@ impl FollowRuntime {
                             | FollowAction::RunVlmVerify { .. }
                             | FollowAction::RunCandidateReview { .. }
                     ) {
-                        self.run_sync_action(f);
+                        self.run_sync_action_blocking(f);
                     }
                 }
             }
@@ -654,27 +741,20 @@ impl FollowRuntime {
             | FollowAction::RunCandidateReview { .. } => {}
         }
     }
+}
 
-    pub fn build_candidate_snapshot(
-        id: String,
-        label: String,
-        position: Option<[f64; 3]>,
-        bbox: [f64; 4],
-        confidence: f64,
-        ts: f64,
-    ) -> CandidateSnapshot {
-        CandidateSnapshot {
-            id,
-            label,
-            position,
-            bbox,
-            confidence,
-            dino_feature: None,
-            clip_feature: None,
-            description_score: None,
-            ts,
-        }
-    }
+#[inline]
+fn is_estop_reason(reason: &str) -> bool {
+    let text = reason.trim().to_ascii_lowercase();
+    matches!(
+        text.as_str(),
+        "estop" | "estop_active" | "estop_latched" | "safety_stop"
+    ) || text.starts_with("estop_")
+}
+
+#[inline]
+fn is_estop_nav_state(nav: &msg::NavigationState) -> bool {
+    nav.authority.trim().eq_ignore_ascii_case("estop") || is_estop_reason(&nav.hold_reason)
 }
 
 pub fn map_nav_goal_state(state: i32) -> (&'static str, bool) {

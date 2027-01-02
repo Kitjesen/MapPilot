@@ -202,10 +202,18 @@ impl FollowEngine {
         let Some(det) = target else {
             self.target_visible = false;
             if (self.goal_published || !self.navigation_tasks.is_empty())
-                && self.target_last_seen > 0.0
-                && now_mono - self.target_last_seen > self.config.lost_timeout_s
+                && self.navigation_state != "cancel_requested"
             {
-                self.cancel_navigation_goal(actions, "visual_servo_target_lost");
+                if !self.motion_observation_ready
+                    && self.last_fresh_pos_mono > 0.0
+                    && now_mono - self.last_fresh_pos_mono >= self.config.missing_grace_s
+                {
+                    self.cancel_navigation_goal(actions, "visual_servo_position_stale");
+                } else if self.target_last_seen > 0.0
+                    && now_mono - self.target_last_seen > self.config.lost_timeout_s
+                {
+                    self.cancel_navigation_goal(actions, "visual_servo_target_lost");
+                }
             }
             self.push_status(actions, false, now_wall, now_mono);
             return;
@@ -213,28 +221,33 @@ impl FollowEngine {
 
         self.target_visible = true;
         self.target_last_seen = now_mono;
-        let Some(pos) = det.position else {
+        let fresh_pos = det
+            .position
+            .filter(|p| self.motion_observation_ready && p.iter().all(|v| v.is_finite()));
+        let Some(pos) = fresh_pos else {
+            if self.last_fresh_pos_mono > 0.0
+                && now_mono - self.last_fresh_pos_mono >= self.config.missing_grace_s
+                && (self.goal_published || !self.navigation_tasks.is_empty())
+                && self.navigation_state != "cancel_requested"
+            {
+                self.cancel_navigation_goal(actions, "visual_servo_position_stale");
+            }
             self.push_status(actions, false, now_wall, now_mono);
             return;
         };
-        if !pos.iter().all(|v| v.is_finite()) {
-            self.push_status(actions, false, now_wall, now_mono);
-            return;
-        }
+        self.last_fresh_pos_mono = now_mono;
         let dist = (pos[0] - self.robot_pose[0]).hypot(pos[1] - self.robot_pose[1]);
         if dist <= self.config.target_distance {
             self.cancel_tracking(actions, "visual_servo_stop", true, now_wall, now_mono);
             return;
         }
-        if self.motion_observation_ready {
-            let standoff = FollowGoalPolicy::standoff_position(
-                self.robot_pose,
-                self.robot_ground_z,
-                pos,
-                self.config.target_distance,
-            );
-            self.publish_goal_from_3d(actions, standoff, None, now_mono);
-        }
+        let standoff = FollowGoalPolicy::standoff_position(
+            self.robot_pose,
+            self.robot_ground_z,
+            pos,
+            self.config.target_distance,
+        );
+        self.publish_goal_from_3d(actions, standoff, None, now_mono);
         self.push_status(actions, false, now_wall, now_mono);
     }
 
@@ -302,18 +315,7 @@ impl FollowEngine {
             SearchAction::Exhausted => {
                 self.cancel_navigation_goal(actions, "visual_servo_search_exhausted")
             }
-            SearchAction::Rotate(mut yaw) => {
-                if !was_active {
-                    // A verification pause must not shift the sweep's original anchor.
-                    let anchor = *self
-                        .lost_episode_anchor_yaw
-                        .get_or_insert(self.lost_search.anchor_yaw);
-                    self.lost_search.anchor_yaw = anchor;
-                    if self.lost_search.step > 0 {
-                        let offset = self.lost_search.step as f64 * self.lost_search.step_rad;
-                        yaw = wrap_angle(anchor + self.lost_search.exit_sign as f64 * offset);
-                    }
-                }
+            SearchAction::Rotate(yaw) => {
                 let goal = [self.robot_pose[0], self.robot_pose[1], self.robot_ground_z];
                 if self.publish_goal_from_3d(actions, goal, Some(yaw), now_mono) {
                     self.lost_search.record_goal_sent(yaw, now_mono);
@@ -363,7 +365,7 @@ impl FollowEngine {
         };
         self.last_fresh_pos_mono = now_mono;
         self.breadcrumb_trail.push(pp, now_mono);
-        let (standoff_state, entered_hold) = self.standoff_hysteresis.update(
+        let (standoff_state, _) = self.standoff_hysteresis.update(
             [self.robot_pose[0], self.robot_pose[1]],
             [pp[0], pp[1]],
             self.config.follow_distance,
@@ -381,7 +383,7 @@ impl FollowEngine {
                     (lp[0] - self.robot_pose[0]).hypot(lp[1] - self.robot_pose[1])
                         > self.config.goal_deadband_m
                 });
-            if entered_hold && active_distant_goal {
+            if active_distant_goal {
                 if self.navigation_state != "cancel_requested" {
                     self.cancel_navigation_goal(actions, "visual_servo_standoff_hold");
                 }
@@ -432,7 +434,6 @@ impl FollowEngine {
         self.lost_episode_deadline = None;
         self.lost_episode_pause_used = false;
         self.lost_episode_pause_until = None;
-        self.lost_episode_anchor_yaw = None;
     }
 
     pub(super) fn cancel_navigation_goal(&mut self, actions: &mut Vec<FollowAction>, reason: &str) {
@@ -480,8 +481,9 @@ impl FollowEngine {
             .tasks
             .finish_cancel(&self.follow_task_id, details, now_wall)
         {
+            let terminated_id = std::mem::take(&mut self.follow_task_id);
             actions.push(FollowAction::TaskTerminated {
-                follow_task_id: self.follow_task_id.clone(),
+                follow_task_id: terminated_id,
                 reason,
             });
         }

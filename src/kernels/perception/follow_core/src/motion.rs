@@ -107,6 +107,7 @@ pub struct LostTargetSearch {
     pub step_dwell_s: f64,
     pub yaw_tolerance_rad: f64,
     pub active: bool,
+    pub paused: bool,
     pub completed: bool,
     pub started_at: f64,
     pub step_started_at: f64,
@@ -134,6 +135,7 @@ impl LostTargetSearch {
             step_dwell_s,
             yaw_tolerance_rad,
             active: false,
+            paused: false,
             completed: false,
             started_at: 0.0,
             step_started_at: 0.0,
@@ -147,6 +149,7 @@ impl LostTargetSearch {
 
     pub fn clear_search(&mut self) {
         self.active = false;
+        self.paused = false;
         self.completed = false;
         self.started_at = 0.0;
         self.step_started_at = 0.0;
@@ -228,6 +231,8 @@ impl LostTargetSearch {
         if paused {
             if self.active {
                 self.active = false;
+                self.paused = true;
+                self.goal_yaw = None;
                 return SearchAction::Pause;
             }
             return SearchAction::None;
@@ -238,16 +243,24 @@ impl LostTargetSearch {
                 return SearchAction::None;
             }
             self.active = true;
-            self.started_at = now_mono;
-            self.step_started_at = now_mono;
-            self.anchor_yaw = robot_pose[2];
-            self.goal_yaw = None;
-            let bearing_err = wrap_angle(last_bearing - robot_pose[2]).abs();
-            self.step = if bearing_err > 15.0 * PI / 180.0 { 0 } else { 1 };
+            if self.paused {
+                // Resume mid-sweep preserving step, anchor_yaw, and episode started_at.
+                self.paused = false;
+                self.step_started_at = now_mono;
+                self.goal_yaw = None;
+            } else {
+                self.started_at = now_mono;
+                self.step_started_at = now_mono;
+                self.anchor_yaw = robot_pose[2];
+                self.goal_yaw = None;
+                let bearing_err = wrap_angle(last_bearing - robot_pose[2]).abs();
+                self.step = if bearing_err > 15.0 * PI / 180.0 { 0 } else { 1 };
+            }
         }
 
         if now_mono - self.started_at >= self.timeout_s {
             self.active = false;
+            self.paused = false;
             self.completed = true;
             return SearchAction::Exhausted;
         }
@@ -257,6 +270,10 @@ impl LostTargetSearch {
             let yaw_err = wrap_angle(goal_yaw - ryaw).abs();
             let step_elapsed = now_mono - self.step_started_at;
             if yaw_err <= self.yaw_tolerance_rad || step_elapsed >= self.step_dwell_s {
+                if self.step == 0 {
+                    // Anchor subsequent sweep steps from last_bearing rather than snapping back.
+                    self.anchor_yaw = last_bearing;
+                }
                 self.step += 1;
                 self.step_started_at = now_mono;
                 self.goal_yaw = None;
@@ -269,6 +286,7 @@ impl LostTargetSearch {
             let offset = (self.step as f64) * self.step_rad;
             if offset > self.max_angle_rad + 1e-6 {
                 self.active = false;
+                self.paused = false;
                 self.completed = true;
                 return SearchAction::Exhausted;
             }
@@ -479,7 +497,22 @@ impl BreadcrumbTrail {
 
         while self.cursor <= cutoff_seg_idx {
             let wp = self.points[self.cursor].0;
-            if (wp[0] - robot_pose[0]).hypot(wp[1] - robot_pose[1]) <= Self::REACH_RADIUS_M {
+            let near =
+                (wp[0] - robot_pose[0]).hypot(wp[1] - robot_pose[1]) <= Self::REACH_RADIUS_M;
+            let passed = self.cursor + 1 < self.points.len() && {
+                let next = self.points[self.cursor + 1].0;
+                let out_dot = (robot_pose[0] - wp[0]) * (next[0] - wp[0])
+                    + (robot_pose[1] - wp[1]) * (next[1] - wp[1]);
+                // Require crossing the incoming half-plane too so lateral offsets never cut corners.
+                let in_ok = self.cursor == 0 || {
+                    let prev = self.points[self.cursor - 1].0;
+                    (robot_pose[0] - wp[0]) * (wp[0] - prev[0])
+                        + (robot_pose[1] - wp[1]) * (wp[1] - prev[1])
+                        >= 0.0
+                };
+                out_dot > 0.0 && in_ok
+            };
+            if near || passed {
                 self.cursor += 1;
             } else {
                 break;

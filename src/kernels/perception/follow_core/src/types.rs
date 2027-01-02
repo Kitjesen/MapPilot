@@ -1,15 +1,111 @@
 //! Core value types, contracts, and configuration for person following.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub type BBox2D = [f32; 4];
 
+#[inline]
+fn vec_norm(v: &[f32]) -> Option<f64> {
+    if v.is_empty() {
+        return None;
+    }
+    let mut s0 = 0.0_f64;
+    let mut s1 = 0.0_f64;
+    let mut s2 = 0.0_f64;
+    let mut s3 = 0.0_f64;
+    let chunks = v.chunks_exact(4);
+    let rem = chunks.remainder();
+    for c in chunks {
+        let (a, b, d, e) = (c[0] as f64, c[1] as f64, c[2] as f64, c[3] as f64);
+        s0 += a * a;
+        s1 += b * b;
+        s2 += d * d;
+        s3 += e * e;
+    }
+    for &x in rem {
+        let xf = x as f64;
+        s0 += xf * xf;
+    }
+    let norm = ((s0 + s1) + (s2 + s3)).sqrt();
+    (norm.is_finite() && norm > 1e-12).then_some(norm)
+}
+
+pub fn normalize_vec(v: &[f32]) -> Option<Vec<f32>> {
+    let inv = (1.0 / vec_norm(v)?) as f32;
+    Some(v.iter().map(|&x| x * inv).collect())
+}
+
+pub fn normalize_vec_in_place(v: &mut [f32]) -> bool {
+    let Some(norm) = vec_norm(v) else {
+        return false;
+    };
+    let inv = (1.0 / norm) as f32;
+    for x in v.iter_mut() {
+        *x *= inv;
+    }
+    true
+}
+
+#[inline]
+pub fn cosine_dot(a: &[f32], b: &[f32]) -> f64 {
+    if a.is_empty() || a.len() != b.len() {
+        return 0.0;
+    }
+    let mut s0 = 0.0_f64;
+    let mut s1 = 0.0_f64;
+    let mut s2 = 0.0_f64;
+    let mut s3 = 0.0_f64;
+    let ac = a.chunks_exact(4);
+    let bc = b.chunks_exact(4);
+    let ar = ac.remainder();
+    let br = bc.remainder();
+    for (x, y) in ac.zip(bc) {
+        s0 += (x[0] as f64) * (y[0] as f64);
+        s1 += (x[1] as f64) * (y[1] as f64);
+        s2 += (x[2] as f64) * (y[2] as f64);
+        s3 += (x[3] as f64) * (y[3] as f64);
+    }
+    for (&x, &y) in ar.iter().zip(br.iter()) {
+        s0 += (x as f64) * (y as f64);
+    }
+    (s0 + s1) + (s2 + s3)
+}
+
+pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
+    if a.is_empty() || a.len() != b.len() {
+        return 0.0;
+    }
+    let mut dot = 0.0_f64;
+    let mut na2 = 0.0_f64;
+    let mut nb2 = 0.0_f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        if !x.is_finite() || !y.is_finite() {
+            return 0.0;
+        }
+        let xf = x as f64;
+        let yf = y as f64;
+        dot += xf * yf;
+        na2 += xf * xf;
+        nb2 += yf * yf;
+    }
+    let denom = (na2 * nb2).sqrt();
+    if !denom.is_finite() || denom <= 1e-12 {
+        0.0
+    } else {
+        dot / denom
+    }
+}
+
+#[inline]
 pub fn is_person_label(label: &str) -> bool {
-    matches!(
-        label.trim().to_ascii_lowercase().as_str(),
-        "person" | "people" | "human" | "pedestrian"
-    )
+    let s = label.trim();
+    s.eq_ignore_ascii_case("person")
+        || s.eq_ignore_ascii_case("people")
+        || s.eq_ignore_ascii_case("human")
+        || s.eq_ignore_ascii_case("pedestrian")
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -122,6 +218,114 @@ impl DepthBuffer {
     }
 }
 
+#[allow(clippy::too_many_arguments, reason = "canonical depth frame decoder")]
+pub fn decode_depth_image(
+    width: u32,
+    height: u32,
+    step: u32,
+    encoding: &str,
+    is_bigendian: bool,
+    data: &[u8],
+    ts: f64,
+    depth_scale_m: f64,
+    range_m: [f64; 2],
+) -> Option<DepthBuffer> {
+    if width == 0 || height == 0 || width > 4096 || height > 4096 {
+        return None;
+    }
+    if !range_m[0].is_finite()
+        || !range_m[1].is_finite()
+        || range_m[0] < 0.0
+        || range_m[1] <= range_m[0]
+    {
+        return None;
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let npx = w.checked_mul(h)?;
+
+    let checked_layout = |bpp: usize| -> Option<(usize, usize)> {
+        let row_bytes = w.checked_mul(bpp)?;
+        let stride = if step == 0 { row_bytes } else { step as usize };
+        if stride < row_bytes {
+            return None;
+        }
+        let required = (h - 1).checked_mul(stride)?.checked_add(row_bytes)?;
+        (data.len() >= required).then_some((row_bytes, stride))
+    };
+
+    let enc = encoding.trim();
+    if enc.eq_ignore_ascii_case("16uc1")
+        || enc.eq_ignore_ascii_case("mono16")
+        || enc.eq_ignore_ascii_case("z16")
+    {
+        let (row_bytes, stride) = checked_layout(2)?;
+        let mut pixels = Vec::with_capacity(npx);
+        let decode_row = |dst: &mut Vec<u16>, row: &[u8]| {
+            if is_bigendian {
+                dst.extend(row.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])));
+            } else {
+                dst.extend(row.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])));
+            }
+        };
+        if stride == row_bytes {
+            decode_row(&mut pixels, &data[..npx * 2]);
+        } else {
+            for y in 0..h {
+                let start = y * stride;
+                decode_row(&mut pixels, &data[start..start + row_bytes]);
+            }
+        }
+        let scale_m = if depth_scale_m.is_finite() && depth_scale_m > 0.0 {
+            depth_scale_m
+        } else {
+            0.001
+        };
+        Some(DepthBuffer {
+            width,
+            height,
+            ts,
+            scale_m,
+            range_m,
+            pixels: DepthPixels::U16(pixels),
+        })
+    } else if enc.eq_ignore_ascii_case("32fc1") {
+        let (row_bytes, stride) = checked_layout(4)?;
+        let mut pixels = Vec::with_capacity(npx);
+        let decode_row = |dst: &mut Vec<f32>, row: &[u8]| {
+            if is_bigendian {
+                dst.extend(
+                    row.chunks_exact(4)
+                        .map(|c| f32::from_be_bytes([c[0], c[1], c[2], c[3]])),
+                );
+            } else {
+                dst.extend(
+                    row.chunks_exact(4)
+                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+                );
+            }
+        };
+        if stride == row_bytes {
+            decode_row(&mut pixels, &data[..npx * 4]);
+        } else {
+            for y in 0..h {
+                let start = y * stride;
+                decode_row(&mut pixels, &data[start..start + row_bytes]);
+            }
+        }
+        Some(DepthBuffer {
+            width,
+            height,
+            ts,
+            scale_m: 1.0,
+            range_m,
+            pixels: DepthPixels::F32(pixels),
+        })
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ObservationStatus {
@@ -172,7 +376,7 @@ pub struct SemanticObservation {
     pub map_from_camera: Option<Transform3D>,
     pub camera_info: Option<CameraIntrinsics>,
     pub image: Option<ImageBgr>,
-    pub depth: Option<DepthBuffer>,
+    pub depth: Option<Arc<DepthBuffer>>,
     pub detections: Vec<Detection3D>,
 }
 

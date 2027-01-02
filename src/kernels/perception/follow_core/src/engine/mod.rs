@@ -6,8 +6,9 @@ mod selection;
 use crate::candidates::{PersonEvidence, PersonReviewCache};
 use crate::codec::crop_bgr;
 use crate::motion::{BreadcrumbTrail, FollowGoalPolicy, LostTargetSearch, StandoffHysteresis};
-use crate::person_tracker::{cosine_dot, normalize_vec, PersonTracker};
+use crate::person_tracker::PersonTracker;
 use crate::tasks::FollowTaskLedger;
+pub use crate::types::cosine_similarity;
 use crate::types::{
     is_person_label, CandidateSnapshot, Detection3D, FollowAction, FollowConfig, ImageBgr,
     SemanticObservation,
@@ -100,13 +101,14 @@ pub struct FollowEngine {
     selection_preview: Option<FollowSelectionPreview>,
     follow_select_pending: bool,
     follow_select_running: bool,
+    last_select_retry_mono: f64,
+    last_select_ids: HashSet<String>,
     verify_flight: Option<VerifyFlight>,
     next_vlm_request_id: u64,
     last_auto_vlm_launch_mono: f64,
     lost_episode_deadline: Option<f64>,
     lost_episode_pause_used: bool,
     lost_episode_pause_until: Option<f64>,
-    lost_episode_anchor_yaw: Option<f64>,
     breadcrumb_trail: BreadcrumbTrail,
     standoff_hysteresis: StandoffHysteresis,
     follow_select_method: String,
@@ -115,7 +117,6 @@ pub struct FollowEngine {
 
     has_vlm: bool,
     detector_ready: bool,
-    visual_tasks_ready: bool,
     estop_active: bool,
 }
 
@@ -190,13 +191,14 @@ impl FollowEngine {
             selection_preview: None,
             follow_select_pending: false,
             follow_select_running: false,
+            last_select_retry_mono: 0.0,
+            last_select_ids: HashSet::new(),
             verify_flight: None,
             next_vlm_request_id: 0,
             last_auto_vlm_launch_mono: 0.0,
             lost_episode_deadline: None,
             lost_episode_pause_used: false,
             lost_episode_pause_until: None,
-            lost_episode_anchor_yaw: None,
             breadcrumb_trail: BreadcrumbTrail::default(),
             standoff_hysteresis,
             follow_select_method: String::new(),
@@ -204,7 +206,6 @@ impl FollowEngine {
             intent_generation: 0,
             has_vlm: false,
             detector_ready: false,
-            visual_tasks_ready: true,
             estop_active: false,
         }
     }
@@ -230,10 +231,6 @@ impl FollowEngine {
         self.verify_flight.is_some()
     }
 
-    pub fn set_visual_tasks_ready(&mut self, ready: bool) {
-        self.visual_tasks_ready = ready;
-    }
-
     pub fn detector_ready(&self) -> bool {
         self.detector_ready
     }
@@ -242,10 +239,20 @@ impl FollowEngine {
         self.tracker.has_image_selector() || self.has_vlm
     }
 
+    fn has_active_follow_task(&self) -> bool {
+        !self.follow_task_id.is_empty()
+            && self
+                .tasks
+                .get(&self.follow_task_id)
+                .is_some_and(|t| !t.terminal)
+    }
+
     pub fn is_active_follow(&self) -> bool {
-        let task = self.tasks.get(&self.follow_task_id);
-        self.mode == ServoMode::Follow
-            || (!self.follow_task_id.is_empty() && task.is_some_and(|t| !t.terminal))
+        self.mode == ServoMode::Follow || self.has_active_follow_task()
+    }
+
+    pub fn needs_observations(&self) -> bool {
+        self.mode != ServoMode::Idle || self.has_active_follow_task()
     }
 
     pub fn is_search_active(&self) -> bool {
@@ -303,6 +310,19 @@ impl FollowEngine {
         out
     }
 
+    fn resolve_follow_target<'a>(
+        description: &'a str,
+        target_id: &str,
+        require_confirmation: bool,
+    ) -> &'a str {
+        let trimmed = description.trim();
+        if trimmed.is_empty() && target_id.is_empty() && require_confirmation {
+            "person"
+        } else {
+            trimmed
+        }
+    }
+
     fn validate_follow_start(
         &self,
         description: &str,
@@ -343,9 +363,6 @@ impl FollowEngine {
         {
             return Some(self.follow_receipt(false, request_id, "follow_target_ambiguous", None));
         }
-        if !self.visual_tasks_ready {
-            return Some(self.follow_receipt(false, request_id, "recovering_visual_tasks", None));
-        }
         if let Some(cur) = self.tasks.get(&self.follow_task_id) {
             if !cur.terminal {
                 return Some(self.follow_receipt(
@@ -370,13 +387,9 @@ impl FollowEngine {
         client_id: &str,
         require_confirmation: bool,
     ) -> Option<Value> {
-        self.validate_follow_start(
-            description.trim(),
-            target_id.trim(),
-            request_id,
-            client_id,
-            require_confirmation,
-        )
+        let tid = target_id.trim();
+        let desc = Self::resolve_follow_target(description, tid, require_confirmation);
+        self.validate_follow_start(desc, tid, request_id, client_id, require_confirmation)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -387,12 +400,11 @@ impl FollowEngine {
         request_id: &str,
         client_id: &str,
         require_confirmation: bool,
-        prepared: Option<&[CandidateSnapshot]>,
         now_wall: f64,
         now_mono: f64,
     ) -> (Value, Vec<FollowAction>) {
-        let desc = description.trim();
         let tid = target_id.trim();
+        let desc = Self::resolve_follow_target(description, tid, require_confirmation);
         if let Some(early) =
             self.validate_follow_start(desc, tid, request_id, client_id, require_confirmation)
         {
@@ -433,15 +445,8 @@ impl FollowEngine {
         let receipt = self.follow_receipt(true, &req_id, "accepted", Some(&f_id));
 
         if !tid.is_empty() {
-            let owned_snaps;
-            let snaps = match prepared {
-                Some(s) => s,
-                None => {
-                    owned_snaps = self.snapshot_filtered_detections();
-                    &owned_snaps
-                }
-            };
-            self.tick_follow(&mut actions, false, snaps, now_wall, now_mono);
+            let snaps = self.snapshot_filtered_detections();
+            self.tick_follow(&mut actions, false, &snaps, now_wall, now_mono);
         }
         (receipt, actions)
     }
@@ -507,6 +512,7 @@ impl FollowEngine {
                 );
             }
         }
+        self.follow_task_id.clear();
         let mut actions = Vec::new();
         self.cancel_tracking(&mut actions, "visual_servo_stop", true, now_wall, now_mono);
         (
@@ -537,15 +543,19 @@ impl FollowEngine {
         let phase = if current { self.runtime_state() } else { "" };
         let reason = if current {
             if !self.navigation_reason.is_empty() {
-                self.navigation_reason.clone()
+                self.navigation_reason.as_str()
             } else {
-                self.tracking_reason(now_mono)
+                details
+                    .as_ref()
+                    .and_then(|d| d.get("reason"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
             }
         } else {
-            String::new()
+            ""
         };
         self.tasks
-            .snapshot(follow_task_id, current, details.as_ref(), phase, &reason)
+            .snapshot(follow_task_id, current, details.as_ref(), phase, reason)
             .unwrap_or_else(|| json!({"found": false, "reason": "follow_task_not_found"}))
     }
 
@@ -630,6 +640,7 @@ impl FollowEngine {
                 Vec::new(),
             );
         }
+        let follow_task_id = self.follow_task_id.clone();
         if let Some(task) = self.tasks.get_mut(&self.follow_task_id) {
             if !task.terminal {
                 task.state = "cancelling".to_owned();
@@ -642,7 +653,7 @@ impl FollowEngine {
             json!({
                 "cancelled": true,
                 "reason": reason,
-                "follow_task_id": if self.follow_task_id.is_empty() { Value::Null } else { json!(self.follow_task_id) },
+                "follow_task_id": if follow_task_id.is_empty() { Value::Null } else { json!(follow_task_id) },
             }),
             actions,
         )
@@ -709,45 +720,10 @@ impl FollowEngine {
         actions
     }
 
-    pub fn prepare_context(
-        &self,
-    ) -> (
-        u64,
-        u64,
-        bool,
-        Vec<CandidateSnapshot>,
-        Option<ImageBgr>,
-        Option<String>,
-    ) {
-        let should_run = self.mode == ServoMode::Follow
-            && !self
-                .tasks
-                .get(&self.follow_task_id)
-                .is_some_and(|t| t.confirmation_required)
-            && !self.follow_select_running;
-        let snaps = self.snapshot_filtered_detections();
-        let frame = if should_run && self.selection_image_matches() {
-            self.latest_bgr.as_ref().map(|arc| (**arc).clone())
-        } else {
-            None
-        };
-        let desc = (self.follow_select_pending && self.target_id.is_none())
-            .then(|| self.target_label.clone());
-        (
-            self.intent_generation,
-            self.latest_observation_sequence,
-            should_run,
-            snaps,
-            frame,
-            desc,
-        )
-    }
-
-    /// Ingest one observation synchronously or with pre-extracted `prepared` snapshots.
+    /// Ingest one observation and advance the follow/find state machine.
     pub fn on_observation(
         &mut self,
         mut observation: SemanticObservation,
-        prepared: Option<&[CandidateSnapshot]>,
         now_wall: f64,
         now_mono: f64,
     ) -> Vec<FollowAction> {
@@ -839,9 +815,11 @@ impl FollowEngine {
         self.motion_observation_ready = pose_valid;
         self.latest_observation = Some(observation);
 
-        if self.mode == ServoMode::Follow
-            || !self.follow_task_id.is_empty()
-            || self.reviews.has_cached()
+        if self.is_active_follow()
+            && (self.tracker.current_obj_id().is_none()
+                || self.selection_preview.is_some()
+                || self.follow_select_pending
+                || self.reviews.has_rejected())
         {
             self.reviews.update(
                 &self.latest_detections,
@@ -873,15 +851,8 @@ impl FollowEngine {
                         self.target_visible = false;
                         self.push_status(&mut actions, false, now_wall, now_mono);
                     } else {
-                        let owned_snaps;
-                        let snaps = match prepared {
-                            Some(s) => s,
-                            None => {
-                                owned_snaps = self.snapshot_filtered_detections();
-                                &owned_snaps
-                            }
-                        };
-                        self.tick_follow(&mut actions, single_confirmed, snaps, now_wall, now_mono);
+                        let snaps = self.snapshot_filtered_detections();
+                        self.tick_follow(&mut actions, single_confirmed, &snaps, now_wall, now_mono);
                     }
                 }
             }
@@ -900,12 +871,19 @@ impl FollowEngine {
 
     pub fn build_status(&self, now_wall: f64, now_mono: f64) -> Value {
         let task = self.tasks.get(&self.follow_task_id);
-        let select_state = if self.follow_select_running || self.follow_select_pending {
+        let select_state = if self.follow_select_running {
             "selecting"
+        } else if self.follow_select_pending {
+            if self.follow_select_method == "no_match_yet" {
+                "no_match_yet"
+            } else {
+                "selecting"
+            }
         } else {
             self.follow_select_method.as_str()
         };
         let person = self.tracker.status_json();
+        let reason = self.tracking_reason(&person, now_mono);
         let robot_position = [self.robot_pose[0], self.robot_pose[1], self.robot_ground_z];
         let goal_position = self.goal_policy.last_position;
         let distance_m = person
@@ -952,7 +930,7 @@ impl FollowEngine {
             "standoff_state": self.standoff_hysteresis.state().as_str(),
             "breadcrumb_len": self.breadcrumb_trail.len(),
             "state": self.runtime_state(),
-            "reason": self.tracking_reason(now_mono),
+            "reason": reason,
             "navigation_state": self.navigation_state,
             "navigation_task_id": self.navigation_task_id,
             "navigation_reason": self.navigation_reason,
@@ -1096,7 +1074,8 @@ impl FollowEngine {
                 self.follow_select_method = "id".to_owned();
                 selected_from_current_frame = true;
             }
-        } else if !self.follow_select_method.is_empty()
+        } else if self.tracker.target_selected()
+            && !self.follow_select_method.is_empty()
             && self.tracker.is_lost(now_mono)
             && !self.lost_search.active
         {
@@ -1259,11 +1238,10 @@ impl FollowEngine {
         }
     }
 
-    fn tracking_reason(&self, now_mono: f64) -> String {
+    fn tracking_reason(&self, person: &Value, now_mono: f64) -> String {
         if self.mode == ServoMode::Idle {
             return String::new();
         }
-        let person = self.tracker.status_json();
         if self.last_perception_time <= 0.0
             || now_mono - self.last_perception_time > self.config.lost_timeout_s
         {
@@ -1305,6 +1283,9 @@ impl FollowEngine {
                 .collect();
             if people.is_empty() {
                 return "target_not_visible".to_owned();
+            }
+            if self.follow_select_method == "no_match_yet" {
+                return "no_match_yet".to_owned();
             }
             if !self.selection_image_matches()
                 && (self.tracker.has_dino_encoder()
@@ -1349,6 +1330,8 @@ impl FollowEngine {
 
     fn reset_follow_episode(&mut self) {
         self.follow_select_running = false;
+        self.last_select_retry_mono = 0.0;
+        self.last_select_ids.clear();
         self.clear_identity_verification();
         self.clear_lost_episode();
         self.breadcrumb_trail.clear();
@@ -1356,14 +1339,4 @@ impl FollowEngine {
         self.last_fresh_pos_mono = 0.0;
         self.lost_search.reset();
     }
-}
-
-pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
-    let Some(na) = normalize_vec(a) else {
-        return 0.0;
-    };
-    let Some(nb) = normalize_vec(b) else {
-        return 0.0;
-    };
-    cosine_dot(&na, &nb)
 }

@@ -532,3 +532,47 @@ def test_transformers_batch_uses_one_forward_and_one_cpu_transfer(monkeypatch):
     assert len(features) == 2
     assert features[0][3] == pytest.approx(1.0)
     assert features[1][7] == pytest.approx(1.0)
+
+
+# Verify batched TRT DINO library queries dynamic input_size and runs one batch call.
+def test_tensorrt_batched_224_engine_queries_size_and_batches_once(monkeypatch, tmp_path):
+    engine = tmp_path / "dinov2_224.engine"
+    engine.write_bytes(b"engine")
+    (tmp_path / "liblingtu_dino_trt.so").write_bytes(b"library")
+
+    class BatchedTrtLib(FakeTensorRTLibrary):
+        def __init__(self):
+            super().__init__()
+            self.batch_calls = []
+            self.dino_input_size = FakeFunction(lambda h: 224 if h == 41 else 0)
+            self.dino_encode_batch = FakeFunction(self._encode_batch)
+
+        def _encode_batch(self, handle, pixels, batch_size, descriptors):
+            assert handle == 41
+            n = int(batch_size.value if hasattr(batch_size, "value") else batch_size)
+            self.batch_calls.append(n)
+            arr = np.ctypeslib.as_array(pixels, shape=(n, 3, 224, 224))
+            assert arr[0, 0, 0, 0] > 2.0
+            out = np.ctypeslib.as_array(descriptors, shape=(n, 384))
+            out.fill(0.0)
+            for row in range(n):
+                out[row, row + 10] = 3.0
+            return 0
+
+    library = BatchedTrtLib()
+    monkeypatch.setattr(ctypes, "CDLL", lambda path: library)
+    encoder = DinoEncoder(str(engine))
+    features = encoder.encode_batch(
+        [
+            np.full((16, 16, 3), [0, 0, 255], dtype=np.uint8),
+            np.full((24, 18, 3), [0, 0, 255], dtype=np.uint8),
+            np.full((20, 12, 3), [0, 0, 255], dtype=np.uint8),
+        ]
+    )
+    assert encoder.input_size == 224
+    assert library.calls == 0
+    assert library.batch_calls == [3]
+    assert len(features) == 3
+    assert features[0][10] == pytest.approx(1.0)
+    assert features[2][12] == pytest.approx(1.0)
+    encoder.shutdown()

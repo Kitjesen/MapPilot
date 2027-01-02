@@ -2,7 +2,7 @@
 
 use std::f64::consts::PI;
 
-use crate::types::{Detection2D, ImageBgr};
+use crate::types::{cosine_dot, normalize_vec, normalize_vec_in_place, Detection2D, ImageBgr};
 
 #[derive(Clone, Debug)]
 pub struct TrackState {
@@ -97,25 +97,32 @@ pub fn giou_f32(a: [f32; 4], b: [f32; 4]) -> f32 {
     (iou - (c_area - union) / c_area).clamp(-1.0, 1.0)
 }
 
-fn norm_embed(v: &[f32]) -> Option<Vec<f32>> {
-    if v.is_empty() || !v.iter().all(|x| x.is_finite()) {
-        return None;
-    }
-    let norm = v.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
-    if norm <= 1e-12 {
-        return None;
-    }
-    let inv = (1.0 / norm) as f32;
-    Some(v.iter().map(|&x| x * inv).collect())
-}
-
 #[inline]
 fn cos_dist(a: &[f32], b: &[f32]) -> Option<f64> {
     if a.is_empty() || a.len() != b.len() {
         return None;
     }
-    let dot: f64 = a.iter().zip(b.iter()).map(|(&x, &y)| (x as f64) * (y as f64)).sum();
-    Some((1.0 - dot).clamp(0.0, 1.0))
+    Some((1.0 - cosine_dot(a, b)).clamp(0.0, 1.0))
+}
+
+fn blend_unit_appearance(dst: &mut Option<Vec<f32>>, new_emb: &[f32], score: f32, low_thresh: f64) {
+    let sigma = low_thresh.clamp(0.0, 0.95);
+    let s = (score as f64).clamp(sigma, 1.0);
+    let alpha_t =
+        DA_ALPHA_BASE + (1.0 - DA_ALPHA_BASE) * (1.0 - (s - sigma) / (1.0 - sigma).max(1e-6));
+    match dst {
+        Some(old_emb) if old_emb.len() == new_emb.len() => {
+            let a = alpha_t as f32;
+            let b = (1.0 - alpha_t) as f32;
+            for (o, &n) in old_emb.iter_mut().zip(new_emb.iter()) {
+                *o = a * *o + b * n;
+            }
+            if !normalize_vec_in_place(old_emb) {
+                old_emb.copy_from_slice(new_emb);
+            }
+        }
+        _ => *dst = Some(new_emb.to_vec()),
+    }
 }
 
 /// Greedy class-aware NMS returning indices in descending score order per class.
@@ -185,35 +192,54 @@ pub fn decode_yolo_person(
     let iw = image_width as f32;
     let ih = image_height as f32;
     let min_sz = min_box_size_px.max(0) as f32;
-    let s = scale as f32;
+    let inv_s = (1.0 / scale) as f32;
     let l = left as f32;
     let t = top as f32;
 
     let mut boxes = Vec::new();
     let mut scores = Vec::new();
     let mut classes = Vec::new();
-    for i in 0..CANDIDATES {
-        let score = output[4 * CANDIDATES + i];
-        if !score.is_finite() || score < min_score {
+    let scores_row = &output[4 * CANDIDATES..5 * CANDIDATES];
+    for (chunk_idx, sc) in scores_row.chunks_exact(8).enumerate() {
+        // Vectorizable 8-lane threshold check skips ~99.8% of anchor blocks in one mask.
+        let hit = (sc[0] >= min_score)
+            | (sc[1] >= min_score)
+            | (sc[2] >= min_score)
+            | (sc[3] >= min_score)
+            | (sc[4] >= min_score)
+            | (sc[5] >= min_score)
+            | (sc[6] >= min_score)
+            | (sc[7] >= min_score);
+        if !hit {
             continue;
         }
-        let cx = output[i];
-        let cy = output[CANDIDATES + i];
-        let bw = output[2 * CANDIDATES + i];
-        let bh = output[3 * CANDIDATES + i];
-        if !(cx.is_finite() && cy.is_finite() && bw.is_finite() && bh.is_finite()) {
-            continue;
+        let base = chunk_idx * 8;
+        for k in 0..8 {
+            let score = sc[k];
+            if !(score >= min_score) || !score.is_finite() {
+                continue;
+            }
+            let i = base + k;
+            let cx = output[i];
+            let cy = output[CANDIDATES + i];
+            let bw = output[2 * CANDIDATES + i];
+            let bh = output[3 * CANDIDATES + i];
+            if !(cx.is_finite() && cy.is_finite() && bw.is_finite() && bh.is_finite()) {
+                continue;
+            }
+            let half_w = bw * 0.5;
+            let half_h = bh * 0.5;
+            let x1 = ((cx - half_w - l) * inv_s).clamp(0.0, iw);
+            let y1 = ((cy - half_h - t) * inv_s).clamp(0.0, ih);
+            let x2 = ((cx + half_w - l) * inv_s).clamp(0.0, iw);
+            let y2 = ((cy + half_h - t) * inv_s).clamp(0.0, ih);
+            if (x2 - x1) < min_sz || (y2 - y1) < min_sz {
+                continue;
+            }
+            boxes.push([x1, y1, x2, y2]);
+            scores.push(score);
+            classes.push(0i64);
         }
-        let x1 = ((cx - bw * 0.5 - l) / s).clamp(0.0, iw);
-        let y1 = ((cy - bh * 0.5 - t) / s).clamp(0.0, ih);
-        let x2 = ((cx + bw * 0.5 - l) / s).clamp(0.0, iw);
-        let y2 = ((cy + bh * 0.5 - t) / s).clamp(0.0, ih);
-        if (x2 - x1) < min_sz || (y2 - y1) < min_sz {
-            continue;
-        }
-        boxes.push([x1, y1, x2, y2]);
-        scores.push(score);
-        classes.push(0i64);
     }
 
     let keep = nms_by_class(&boxes, &scores, &classes, iou_threshold);
@@ -367,34 +393,77 @@ impl CameraShiftEstimator {
         self.has_prev = false;
     }
 
-    fn fill_mid_and_small(&mut self, img: &ImageBgr, boxes: &[[f32; 4]]) {
+    pub(crate) fn seed(&mut self, img: &ImageBgr, detections: &[Detection2D]) {
+        if !img.is_valid() || img.width < 32 || img.height < 32 {
+            self.has_prev = false;
+            return;
+        }
+        self.fill_mid_and_small(img, detections);
+        std::mem::swap(&mut self.prev_small, &mut self.curr_small);
+        std::mem::swap(&mut self.prev_mid, &mut self.curr_mid);
+        self.prev_dims = (img.width, img.height);
+        self.has_prev = true;
+    }
+
+    fn fill_mid_and_small(&mut self, img: &ImageBgr, detections: &[Detection2D]) {
         self.curr_mid.resize(CMC_FW * CMC_FH, 0);
         self.curr_small.resize(CMC_CW * CMC_CH, 0);
         let src_w = img.width as usize;
         let src_h = img.height as usize;
         let src_stride = src_w * 3;
-        let mut sum: u64 = 0;
+        let mut sum: u32 = 0;
 
-        for y in 0..CMC_FH {
-            let sy = (y * src_h) / CMC_FH;
-            let row = &img.data[sy * src_stride..(sy + 1) * src_stride];
-            let dst = &mut self.curr_mid[y * CMC_FW..(y + 1) * CMC_FW];
-            for (x, pixel) in dst.iter_mut().enumerate() {
-                let sx = (x * src_w) / CMC_FW;
-                let p = sx * 3;
-                let g = ((77_u32 * row[p + 2] as u32
-                    + 150_u32 * row[p + 1] as u32
-                    + 29_u32 * row[p] as u32)
-                    >> 8) as u8;
-                *pixel = g;
-                sum += g as u64;
+        if src_w % CMC_FW == 0 {
+            let x_step = (src_w / CMC_FW) * 3;
+            let block_bytes = x_step * 8;
+            for y in 0..CMC_FH {
+                let sy = (y * src_h) / CMC_FH;
+                let row = &img.data[sy * src_stride..(sy + 1) * src_stride];
+                let dst = &mut self.curr_mid[y * CMC_FW..(y + 1) * CMC_FW];
+                for (dc, sc) in dst.chunks_exact_mut(8).zip(row.chunks_exact(block_bytes)) {
+                    let mut b = [0u32; 8];
+                    let mut g = [0u32; 8];
+                    let mut r = [0u32; 8];
+                    for k in 0..8 {
+                        let o = k * x_step;
+                        b[k] = sc[o] as u32;
+                        g[k] = sc[o + 1] as u32;
+                        r[k] = sc[o + 2] as u32;
+                    }
+                    let mut luma_sum = 0u32;
+                    for k in 0..8 {
+                        let v = (77 * r[k] + 150 * g[k] + 29 * b[k]) >> 8;
+                        dc[k] = v as u8;
+                        luma_sum += v;
+                    }
+                    sum += luma_sum;
+                }
+            }
+        } else {
+            let mut x_off = [0usize; CMC_FW];
+            for (x, slot) in x_off.iter_mut().enumerate() {
+                *slot = ((x * src_w) / CMC_FW) * 3;
+            }
+            for y in 0..CMC_FH {
+                let sy = (y * src_h) / CMC_FH;
+                let row = &img.data[sy * src_stride..(sy + 1) * src_stride];
+                let dst = &mut self.curr_mid[y * CMC_FW..(y + 1) * CMC_FW];
+                for (pixel, &p) in dst.iter_mut().zip(x_off.iter()) {
+                    let v = (77_u32 * row[p + 2] as u32
+                        + 150_u32 * row[p + 1] as u32
+                        + 29_u32 * row[p] as u32)
+                        >> 8;
+                    *pixel = v as u8;
+                    sum += v;
+                }
             }
         }
 
-        let fill = (sum / (CMC_FW * CMC_FH) as u64) as u8;
+        let fill = (sum / (CMC_FW * CMC_FH) as u32) as u8;
         let scale_x = CMC_FW as f32 / (src_w as f32);
         let scale_y = CMC_FH as f32 / (src_h as f32);
-        for b in boxes {
+        for d in detections {
+            let b = d.bbox;
             let x1 = ((b[0] * scale_x).floor() as isize).clamp(0, CMC_FW as isize) as usize;
             let y1 = ((b[1] * scale_y).floor() as isize).clamp(0, CMC_FH as isize) as usize;
             let x2 = ((b[2] * scale_x).ceil() as isize).clamp(0, CMC_FW as isize) as usize;
@@ -417,8 +486,28 @@ impl CameraShiftEstimator {
         }
     }
 
+    #[inline(always)]
+    fn row_sad(c_row: &[u8], p_row: &[u8]) -> u32 {
+        let mut s = 0u32;
+        let c32 = c_row.chunks_exact(32);
+        let p32 = p_row.chunks_exact(32);
+        let c_rem = c32.remainder();
+        let p_rem = p32.remainder();
+        for (cc, pc) in c32.zip(p32) {
+            let mut acc = 0u32;
+            for i in 0..32 {
+                acc += cc[i].abs_diff(pc[i]) as u32;
+            }
+            s += acc;
+        }
+        for (&a, &b) in c_rem.iter().zip(p_rem.iter()) {
+            s += a.abs_diff(b) as u32;
+        }
+        s
+    }
+
     #[inline]
-    fn mad_shift(
+    fn mad_shift_bounded(
         curr: &[u8],
         prev: &[u8],
         w: usize,
@@ -426,6 +515,7 @@ impl CameraShiftEstimator {
         dx: isize,
         dy: isize,
         stride_step: usize,
+        best_mad: f32,
     ) -> f32 {
         let margin_x = (w / 10).max(2) as isize;
         let margin_y = (h / 10).max(2) as isize;
@@ -436,34 +526,58 @@ impl CameraShiftEstimator {
         if x_end - x_start < (w as isize / 4) || y_end - y_start < (h as isize / 4) {
             return f32::INFINITY;
         }
-        let mut sad = 0u64;
-        let mut cnt = 0u64;
         let xs = x_start as usize;
         let xe = x_end as usize;
+        let ys = y_start as usize;
+        let ye = y_end as usize;
+        let row_w = xe - xs;
+        let rows = (ye - ys).div_ceil(stride_step);
+        let cnt = (rows * row_w) as u64;
+        if cnt == 0 {
+            return f32::INFINITY;
+        }
+        let cutoff_sad = if best_mad.is_finite() {
+            let lim = (best_mad as f64) * (cnt as f64);
+            if lim >= u64::MAX as f64 {
+                u64::MAX
+            } else {
+                lim.ceil() as u64
+            }
+        } else {
+            u64::MAX
+        };
         let pxs = (x_start - dx) as usize;
         let pxe = (x_end - dx) as usize;
-        for y in (y_start as usize..y_end as usize).step_by(stride_step) {
+        let mut sad = 0u64;
+        for y in (ys..ye).step_by(stride_step) {
             let py = (y as isize - dy) as usize;
             let c_row = &curr[y * w + xs..y * w + xe];
             let p_row = &prev[py * w + pxs..py * w + pxe];
-            let mut row_sad = 0u32;
-            for (&a, &b) in c_row.iter().zip(p_row.iter()) {
-                row_sad += a.abs_diff(b) as u32;
+            sad += Self::row_sad(c_row, p_row) as u64;
+            if sad >= cutoff_sad {
+                return f32::INFINITY;
             }
-            sad += row_sad as u64;
-            cnt += (xe - xs) as u64;
         }
-        if cnt == 0 {
-            f32::INFINITY
-        } else {
-            (sad as f32) / (cnt as f32)
-        }
+        (sad as f32) / (cnt as f32)
+    }
+
+    #[inline]
+    fn mad_shift(
+        curr: &[u8],
+        prev: &[u8],
+        w: usize,
+        h: usize,
+        dx: isize,
+        dy: isize,
+        stride_step: usize,
+    ) -> f32 {
+        Self::mad_shift_bounded(curr, prev, w, h, dx, dy, stride_step, f32::INFINITY)
     }
 
     pub(crate) fn estimate_with_prior(
         &mut self,
         img: &ImageBgr,
-        boxes: &[[f32; 4]],
+        detections: &[Detection2D],
         prior_shift: [f32; 2],
     ) -> [f32; 6] {
         let identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
@@ -471,7 +585,7 @@ impl CameraShiftEstimator {
             self.has_prev = false;
             return identity;
         }
-        self.fill_mid_and_small(img, boxes);
+        self.fill_mid_and_small(img, detections);
         let mut out = identity;
         if self.has_prev && self.prev_dims == (img.width, img.height) {
             let sx_c = img.width as f32 / CMC_CW as f32;
@@ -482,13 +596,29 @@ impl CameraShiftEstimator {
             let p_dx_c = (prior_shift[0] / sx_c).round().clamp(-30.0, 30.0) as isize;
             let p_dy_c = (prior_shift[1] / sy_c).round().clamp(-15.0, 15.0) as isize;
 
-            // Step 1: full Y sweep + 2-step X sweep on 80x60 (117 evals), then local 3x3 refine.
+            // Step 1: seed best_mad at prior (exact argmin preserved) so branch-and-bound
+            // aborts high-SAD shifts after a few rows; center-out order tightens cutoff early.
             let mut best_dx_c = p_dx_c;
             let mut best_dy_c = p_dy_c;
-            let mut best_mad_c = f32::INFINITY;
-            for dy in (p_dy_c - 4)..=(p_dy_c + 4) {
-                for dx in ((p_dx_c - 12)..=(p_dx_c + 12)).step_by(2) {
-                    let mad = Self::mad_shift(
+            let mut best_mad_c = Self::mad_shift(
+                &self.curr_small,
+                &self.prev_small,
+                CMC_CW,
+                CMC_CH,
+                p_dx_c,
+                p_dy_c,
+                2,
+            );
+            const DY_ORDER: [isize; 9] = [0, 1, -1, 2, -2, 3, -3, 4, -4];
+            const DX_ORDER: [isize; 13] = [0, 2, -2, 4, -4, 6, -6, 8, -8, 10, -10, 12, -12];
+            for &dy_off in &DY_ORDER {
+                let dy = p_dy_c + dy_off;
+                for &dx_off in &DX_ORDER {
+                    if dx_off == 0 && dy_off == 0 {
+                        continue;
+                    }
+                    let dx = p_dx_c + dx_off;
+                    let mad = Self::mad_shift_bounded(
                         &self.curr_small,
                         &self.prev_small,
                         CMC_CW,
@@ -496,6 +626,7 @@ impl CameraShiftEstimator {
                         dx,
                         dy,
                         2,
+                        best_mad_c,
                     );
                     if mad < best_mad_c {
                         best_mad_c = mad;
@@ -507,7 +638,10 @@ impl CameraShiftEstimator {
             let (cdx0, cdy0) = (best_dx_c, best_dy_c);
             for dy in (cdy0 - 1)..=(cdy0 + 1) {
                 for dx in (cdx0 - 1)..=(cdx0 + 1) {
-                    let mad = Self::mad_shift(
+                    if dx == cdx0 && dy >= p_dy_c - 4 && dy <= p_dy_c + 4 {
+                        continue;
+                    }
+                    let mad = Self::mad_shift_bounded(
                         &self.curr_small,
                         &self.prev_small,
                         CMC_CW,
@@ -515,6 +649,7 @@ impl CameraShiftEstimator {
                         dx,
                         dy,
                         2,
+                        best_mad_c,
                     );
                     if mad < best_mad_c {
                         best_mad_c = mad;
@@ -524,17 +659,44 @@ impl CameraShiftEstimator {
                 }
             }
 
-            // Step 2: refine on 160x120 around both coarse peak and odometry prior.
+            // Step 2: refine on 160x120 using branch-and-bound seeded at the coarse peak.
+            // Only the 4 neighbors of the final winner need exact MAD for sub-pixel interpolation.
             let prior_mag = prior_shift[0].hypot(prior_shift[1]);
-            let mut best_dx_f = best_dx_c * 2;
-            let mut best_dy_f = best_dy_c * 2;
-            let mut best_mad_f = f32::INFINITY;
-            let (base_dx_f, base_dy_f) = (best_dx_f, best_dy_f);
-            for dy in (base_dy_f - 2)..=(base_dy_f + 2) {
-                for dx in (base_dx_f - 2)..=(base_dx_f + 2) {
-                    let mad =
-                        Self::mad_shift(&self.curr_mid, &self.prev_mid, CMC_FW, CMC_FH, dx, dy, 4);
+            let (base_dx_f, base_dy_f) = (best_dx_c * 2, best_dy_c * 2);
+            let mut best_dx_f = base_dx_f;
+            let mut best_dy_f = base_dy_f;
+            let mut best_mad_f = Self::mad_shift(
+                &self.curr_mid,
+                &self.prev_mid,
+                CMC_FW,
+                CMC_FH,
+                base_dx_f,
+                base_dy_f,
+                4,
+            );
+            let mut fine_grid = [f32::INFINITY; 25];
+            fine_grid[12] = best_mad_f;
+            let mut from_primary = true;
+            const FINE_ORD: [isize; 5] = [0, 1, -1, 2, -2];
+            for &oy in &FINE_ORD {
+                let dy = base_dy_f + oy;
+                for &ox in &FINE_ORD {
+                    if ox == 0 && oy == 0 {
+                        continue;
+                    }
+                    let dx = base_dx_f + ox;
+                    let mad = Self::mad_shift_bounded(
+                        &self.curr_mid,
+                        &self.prev_mid,
+                        CMC_FW,
+                        CMC_FH,
+                        dx,
+                        dy,
+                        4,
+                        best_mad_f,
+                    );
                     if mad < best_mad_f {
+                        fine_grid[((oy + 2) * 5 + (ox + 2)) as usize] = mad;
                         best_mad_f = mad;
                         best_dx_f = dx;
                         best_dy_f = dy;
@@ -545,9 +707,11 @@ impl CameraShiftEstimator {
                 let p_dx_f = (prior_shift[0] / sx_f).round() as isize;
                 let p_dy_f = (prior_shift[1] / sy_f).round() as isize;
                 if (p_dx_f - base_dx_f).abs() > 1 || (p_dy_f - base_dy_f).abs() > 1 {
-                    for dy in (p_dy_f - 2)..=(p_dy_f + 2) {
-                        for dx in (p_dx_f - 2)..=(p_dx_f + 2) {
-                            let mad = Self::mad_shift(
+                    for &oy in &FINE_ORD {
+                        let dy = p_dy_f + oy;
+                        for &ox in &FINE_ORD {
+                            let dx = p_dx_f + ox;
+                            let mad = Self::mad_shift_bounded(
                                 &self.curr_mid,
                                 &self.prev_mid,
                                 CMC_FW,
@@ -555,73 +719,67 @@ impl CameraShiftEstimator {
                                 dx,
                                 dy,
                                 4,
+                                best_mad_f,
                             );
                             if mad < best_mad_f {
                                 best_mad_f = mad;
                                 best_dx_f = dx;
                                 best_dy_f = dy;
+                                from_primary = false;
                             }
                         }
                     }
                 }
             }
 
-            // Sub-pixel parabolic refinement around fine peak.
-            let m_l = Self::mad_shift(
-                &self.curr_mid,
-                &self.prev_mid,
-                CMC_FW,
-                CMC_FH,
-                best_dx_f - 1,
-                best_dy_f,
-                4,
-            );
-            let m_r = Self::mad_shift(
-                &self.curr_mid,
-                &self.prev_mid,
-                CMC_FW,
-                CMC_FH,
-                best_dx_f + 1,
-                best_dy_f,
-                4,
-            );
-            let denom_x = 2.0 * (m_l - 2.0 * best_mad_f + m_r);
-            let sub_x =
-                if denom_x.is_finite() && denom_x > 1e-4 && m_l.is_finite() && m_r.is_finite() {
-                    ((m_l - m_r) / denom_x).clamp(-0.5, 0.5)
-                } else {
-                    0.0
-                };
-            let m_u = Self::mad_shift(
-                &self.curr_mid,
-                &self.prev_mid,
-                CMC_FW,
-                CMC_FH,
-                best_dx_f,
-                best_dy_f - 1,
-                4,
-            );
-            let m_d = Self::mad_shift(
-                &self.curr_mid,
-                &self.prev_mid,
-                CMC_FW,
-                CMC_FH,
-                best_dx_f,
-                best_dy_f + 1,
-                4,
-            );
-            let denom_y = 2.0 * (m_u - 2.0 * best_mad_f + m_d);
-            let sub_y =
-                if denom_y.is_finite() && denom_y > 1e-4 && m_u.is_finite() && m_d.is_finite() {
-                    ((m_u - m_d) / denom_y).clamp(-0.5, 0.5)
-                } else {
-                    0.0
-                };
+            let fine_lookup = |dx: isize, dy: isize| -> f32 {
+                if from_primary {
+                    let ox = dx - (base_dx_f - 2);
+                    let oy = dy - (base_dy_f - 2);
+                    if (0..5).contains(&ox) && (0..5).contains(&oy) {
+                        let cached = fine_grid[(oy * 5 + ox) as usize];
+                        if cached.is_finite() {
+                            return cached;
+                        }
+                    }
+                }
+                Self::mad_shift(&self.curr_mid, &self.prev_mid, CMC_FW, CMC_FH, dx, dy, 4)
+            };
 
-            let zero_mad = Self::mad_shift(&self.curr_mid, &self.prev_mid, CMC_FW, CMC_FH, 0, 0, 4);
-            if (best_dx_f != 0 || best_dy_f != 0) && best_mad_f < zero_mad * 0.85 {
-                out[2] = (best_dx_f as f32 + sub_x) * sx_f;
-                out[5] = (best_dy_f as f32 + sub_y) * sy_f;
+            // Sub-pixel parabolic refinement around fine peak.
+            if best_dx_f != 0 || best_dy_f != 0 {
+                let zero_mad = fine_lookup(0, 0);
+                if best_mad_f < zero_mad * 0.85 {
+                    let m_l = fine_lookup(best_dx_f - 1, best_dy_f);
+                    let m_r = fine_lookup(best_dx_f + 1, best_dy_f);
+                    let denom_x = 2.0 * (m_l - 2.0 * best_mad_f + m_r);
+                    let sub_x = if denom_x.is_finite()
+                        && denom_x > 1e-4
+                        && m_l.is_finite()
+                        && m_r.is_finite()
+                    {
+                        ((m_l - m_r) / denom_x).clamp(-0.5, 0.5)
+                    } else {
+                        0.0
+                    };
+                    let m_u = fine_lookup(best_dx_f, best_dy_f - 1);
+                    let m_d = fine_lookup(best_dx_f, best_dy_f + 1);
+                    let denom_y = 2.0 * (m_u - 2.0 * best_mad_f + m_d);
+                    let sub_y = if denom_y.is_finite()
+                        && denom_y > 1e-4
+                        && m_u.is_finite()
+                        && m_d.is_finite()
+                    {
+                        ((m_u - m_d) / denom_y).clamp(-0.5, 0.5)
+                    } else {
+                        0.0
+                    };
+                    out[2] = (best_dx_f as f32 + sub_x) * sx_f;
+                    out[5] = (best_dy_f as f32 + sub_y) * sy_f;
+                } else if prior_mag >= 4.0 {
+                    out[2] = prior_shift[0];
+                    out[5] = prior_shift[1];
+                }
             } else if prior_mag >= 4.0 {
                 out[2] = prior_shift[0];
                 out[5] = prior_shift[1];
@@ -697,6 +855,22 @@ impl ByteTracker2D {
         self.synthetic_ts = 0.0;
         self.last_img_dims = None;
         self.camera_motion.reset();
+    }
+
+    pub fn update_track_appearance(&mut self, track_id: i64, feat: &[f32], score: f32) {
+        let low_thresh = self.track_low_thresh;
+        let Some(tr) = self.tracks.iter_mut().find(|tr| tr.track_id == track_id) else {
+            return;
+        };
+        if let Some(normed) = normalize_vec(feat) {
+            blend_unit_appearance(&mut tr.appearance, &normed, score, low_thresh);
+        }
+    }
+
+    pub fn has_missed_tracks_with_appearance(&self) -> bool {
+        self.tracks
+            .iter()
+            .any(|tr| !tr.is_activated && tr.appearance.is_some())
     }
 
     pub fn update(
@@ -798,11 +972,24 @@ impl ByteTracker2D {
                 0.0
             },
         ];
-        let det_boxes: Vec<[f32; 4]> = detections.iter().map(|d| d.bbox).collect();
-        let cam_xf = frame.map(|img| {
-            self.camera_motion
-                .estimate_with_prior(img, &det_boxes, prior)
-        });
+        let cam_xf = if self.tracks.is_empty() {
+            if let Some(img) = frame {
+                if detections
+                    .iter()
+                    .any(|d| (d.score as f64) >= self.new_track_thresh)
+                {
+                    self.camera_motion.seed(img, detections);
+                } else {
+                    self.camera_motion.reset();
+                }
+            }
+            None
+        } else {
+            frame.map(|img| {
+                self.camera_motion
+                    .estimate_with_prior(img, detections, prior)
+            })
+        };
 
         let coast_damp = (-dt / 0.5).exp() as f32;
         for tr in &mut self.tracks {
@@ -853,6 +1040,18 @@ impl ByteTracker2D {
         let expire_limit = self.max_unobserved_s + 1e-9;
         self.tracks.retain(|tr| tr.unobserved_s <= expire_limit);
 
+        let mut det_embeds: Vec<Option<Vec<f32>>> = if detections
+            .iter()
+            .any(|d| d.dino_feature.is_some())
+        {
+            detections
+                .iter()
+                .map(|d| d.dino_feature.as_deref().and_then(normalize_vec))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         let mut high_idx = Vec::new();
         let mut low_idx = Vec::new();
         for (i, d) in detections.iter().enumerate() {
@@ -869,6 +1068,7 @@ impl ByteTracker2D {
             &all_tracks,
             &high_idx,
             detections,
+            &det_embeds,
             self.match_thresh,
             obs_ts,
             true,
@@ -885,6 +1085,7 @@ impl ByteTracker2D {
             &remaining_for_low,
             &low_idx,
             detections,
+            &det_embeds,
             self.low_match_thresh,
             obs_ts,
             false,
@@ -903,6 +1104,7 @@ impl ByteTracker2D {
             &ocr_tracks,
             &unmatched_high,
             detections,
+            &det_embeds,
             self.match_thresh,
             obs_ts,
             false,
@@ -921,6 +1123,7 @@ impl ByteTracker2D {
             &relink_tracks,
             &unmatched_after_ocr,
             detections,
+            &det_embeds,
             obs_ts,
         );
 
@@ -949,7 +1152,7 @@ impl ByteTracker2D {
                     (0.0, [0.0; 2]),
                 ],
                 obs_hist_len: 1,
-                appearance: d.dino_feature.as_deref().and_then(norm_embed),
+                appearance: det_embeds.get_mut(di).and_then(Option::take),
             });
         }
 
@@ -999,21 +1202,6 @@ impl ByteTracker2D {
         OCM_WEIGHT * (det.score as f64).max(0.0) * (0.5 - theta / PI)
     }
 
-    fn normalize_det_embeds(
-        det_indices: &[usize],
-        detections: &[Detection2D],
-    ) -> Option<Vec<Option<Vec<f32>>>> {
-        det_indices
-            .iter()
-            .any(|&di| detections[di].dino_feature.is_some())
-            .then(|| {
-                det_indices
-                    .iter()
-                    .map(|&di| detections[di].dino_feature.as_deref().and_then(norm_embed))
-                    .collect()
-            })
-    }
-
     fn apply_match_update(
         &mut self,
         ti: usize,
@@ -1025,7 +1213,8 @@ impl ByteTracker2D {
         let low_thresh = self.track_low_thresh;
         let tr = &mut self.tracks[ti];
         if tr.unobserved_s > 0.0 {
-            let inv_dt = 1.0 / tr.unobserved_s;
+            let dt = tr.unobserved_s.max(0.05);
+            let inv_dt = 1.0 / dt;
             let vel_alpha = 0.3 * (det.score as f64).clamp(0.15, 1.0);
             for k in 0..4 {
                 let measured = ((det.bbox[k] - tr.obs_bbox[k]) as f64) * inv_dt;
@@ -1039,21 +1228,7 @@ impl ByteTracker2D {
             }
         }
         if let Some(emb) = new_emb {
-            let sigma = low_thresh.clamp(0.0, 0.95);
-            let s = (det.score as f64).clamp(sigma, 1.0);
-            let alpha_t = DA_ALPHA_BASE
-                + (1.0 - DA_ALPHA_BASE) * (1.0 - (s - sigma) / (1.0 - sigma).max(1e-6));
-            tr.appearance = match tr.appearance.as_deref() {
-                Some(old_emb) if old_emb.len() == emb.len() => {
-                    let blended: Vec<f32> = old_emb
-                        .iter()
-                        .zip(emb.iter())
-                        .map(|(&o, &n)| (alpha_t as f32) * o + ((1.0 - alpha_t) as f32) * n)
-                        .collect();
-                    norm_embed(&blended).or_else(|| Some(emb.to_vec()))
-                }
-                _ => Some(emb.to_vec()),
-            };
+            blend_unit_appearance(&mut tr.appearance, emb, det.score, low_thresh);
         }
         tr.bbox = det.bbox;
         tr.obs_bbox = det.bbox;
@@ -1081,7 +1256,7 @@ impl ByteTracker2D {
         det_indices: &[usize],
         detections: &[Detection2D],
         max_cost: f64,
-        det_embeds: Option<&[Option<Vec<f32>>]>,
+        det_embeds: &[Option<Vec<f32>>],
         obs_ts: f64,
     ) -> Vec<usize> {
         let tc = track_indices.len();
@@ -1108,14 +1283,12 @@ impl ByteTracker2D {
             .iter()
             .take(tc)
             .enumerate()
-            .filter_map(|(lr, &lc)| {
-                (lc < dc && self.lsap_ws.assign[lr * dim + lc] <= max_cost)
-                    .then(|| (track_indices[lr], lc, det_indices[lc]))
-            })
+            .filter(|&(lr, &lc)| lc < dc && self.lsap_ws.assign[lr * dim + lc] <= max_cost)
+            .map(|(lr, &lc)| (track_indices[lr], lc, det_indices[lc]))
             .collect();
         for (ti, lc, di) in matches {
             self.lsap_ws.d_matched[lc] = true;
-            let new_emb = det_embeds.and_then(|v| v[lc].as_deref());
+            let new_emb = det_embeds.get(di).and_then(|v| v.as_deref());
             self.apply_match_update(ti, di, &detections[di], new_emb, obs_ts);
         }
         (0..dc)
@@ -1130,6 +1303,7 @@ impl ByteTracker2D {
         track_indices: &[usize],
         det_indices: &[usize],
         detections: &[Detection2D],
+        det_embeds: &[Option<Vec<f32>>],
         max_cost: f64,
         obs_ts: f64,
         use_ocm: bool,
@@ -1141,7 +1315,6 @@ impl ByteTracker2D {
         let tc = track_indices.len();
         let dc = det_indices.len();
         let dim = tc + dc;
-        let det_embeds = Self::normalize_det_embeds(det_indices, detections);
         self.lsap_ws.assign.resize(dim * dim, 0.0);
         self.lsap_ws.assign.fill(max_cost * 0.5_f64);
         for (r, &ti) in track_indices.iter().enumerate() {
@@ -1162,7 +1335,7 @@ impl ByteTracker2D {
                     let mut base_cost = raw_cost;
                     if let (Some(tr_emb), Some(det_emb)) = (
                         tr.appearance.as_deref(),
-                        det_embeds.as_ref().and_then(|v| v[c].as_deref()),
+                        det_embeds.get(di).and_then(|v| v.as_deref()),
                     ) {
                         if let Some(d_cos) = cos_dist(tr_emb, det_emb) {
                             if d_cos < BOT_EMB_THRESH && raw_cost < BOT_PROX_THRESH {
@@ -1184,7 +1357,7 @@ impl ByteTracker2D {
             det_indices,
             detections,
             max_cost,
-            det_embeds.as_deref(),
+            det_embeds,
             obs_ts,
         )
     }
@@ -1194,19 +1367,18 @@ impl ByteTracker2D {
         track_indices: &[usize],
         det_indices: &[usize],
         detections: &[Detection2D],
+        det_embeds: &[Option<Vec<f32>>],
         obs_ts: f64,
     ) -> Vec<usize> {
-        if track_indices.is_empty()
-            || det_indices.is_empty()
-            || !track_indices
-                .iter()
-                .any(|&ti| self.tracks[ti].appearance.is_some())
+        if track_indices.is_empty() || det_indices.is_empty() || det_embeds.is_empty() {
+            return det_indices.to_vec();
+        }
+        if !det_indices
+            .iter()
+            .any(|&di| det_embeds.get(di).is_some_and(Option::is_some))
         {
             return det_indices.to_vec();
         }
-        let Some(det_embeds) = Self::normalize_det_embeds(det_indices, detections) else {
-            return det_indices.to_vec();
-        };
         let tc = track_indices.len();
         let dc = det_indices.len();
         let dim = tc + dc;
@@ -1221,9 +1393,10 @@ impl ByteTracker2D {
                     self.lsap_ws.assign[base + c] = 1_000_000.0;
                     continue;
                 }
-                let (Some(tr_emb), Some(det_emb)) =
-                    (tr.appearance.as_deref(), det_embeds[c].as_deref())
-                else {
+                let (Some(tr_emb), Some(det_emb)) = (
+                    tr.appearance.as_deref(),
+                    det_embeds.get(di).and_then(|v| v.as_deref()),
+                ) else {
                     self.lsap_ws.assign[base + c] = 1_000_000.0;
                     continue;
                 };
@@ -1251,7 +1424,7 @@ impl ByteTracker2D {
             det_indices,
             detections,
             RELINK_MAX_COST,
-            Some(&det_embeds),
+            det_embeds,
             obs_ts,
         )
     }

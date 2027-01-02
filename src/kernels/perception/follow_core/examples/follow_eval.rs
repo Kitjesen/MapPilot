@@ -5,9 +5,10 @@ use std::time::Instant;
 
 use serde_json::Value;
 
-use lingtu_follow_core::byte_track::ByteTracker2D;
+use lingtu_follow_core::byte_track::{decode_yolo_person, ByteTracker2D};
 use lingtu_follow_core::codec::{
-    encode_bgr_jpeg, letterbox_bgr_to_nchw_f32, nv12_to_bgr, preprocess_dino_crop,
+    encode_bgr_jpeg, letterbox_bgr_to_nchw_f32, nv12_to_bgr, nv12_to_bgr_into,
+    preprocess_dino_crop, DinoPreprocessScratch, YoloLetterboxScratch,
 };
 use lingtu_follow_core::engine::FollowEngine;
 use lingtu_follow_core::person_tracker::{normalize_dino, PersonTracker};
@@ -210,14 +211,55 @@ fn run_microbenchmarks() {
         black_box(out);
     });
 
+    let mut lb_scratch = YoloLetterboxScratch::new();
+    bench("letterbox_scratch_640x480", 10, 200, |_| {
+        let out = lb_scratch.letterbox_into(&img640, 640);
+        black_box(out.0.len());
+    });
+
     bench("preprocess_dino_160x320_336", 10, 150, |_| {
         let out = preprocess_dino_crop(&crop, 336).unwrap();
         black_box(out);
     });
 
+    let mut dino_scratch = DinoPreprocessScratch::new();
+    bench("dino_scratch_160x320_336", 10, 200, |_| {
+        let out = dino_scratch
+            .preprocess_into(&img640, [240.0, 80.0, 400.0, 400.0], 336)
+            .unwrap();
+        black_box(out.len());
+    });
+
+    bench("dino_scratch_160x320_224", 10, 200, |_| {
+        let out = dino_scratch
+            .preprocess_into(&img640, [240.0, 80.0, 400.0, 400.0], 224)
+            .unwrap();
+        black_box(out.len());
+    });
+
     bench("nv12_to_bgr_640x480", 10, 200, |_| {
         let out = nv12_to_bgr(&nv12, 640, 480, 640).unwrap();
         black_box(out);
+    });
+
+    let mut nv12_dst = Vec::new();
+    bench("nv12_to_bgr_into_640x480", 10, 200, |_| {
+        assert!(nv12_to_bgr_into(&nv12, 640, 480, 640, &mut nv12_dst));
+        black_box(nv12_dst.len());
+    });
+
+    let mut yolo_raw = vec![0.02_f32; 5 * 8400];
+    for p in 0..8usize {
+        let idx = 300 + p * 913;
+        yolo_raw[idx] = 80.0 + (p as f32) * 70.0;
+        yolo_raw[8400 + idx] = 280.0;
+        yolo_raw[2 * 8400 + idx] = 60.0;
+        yolo_raw[3 * 8400 + idx] = 180.0;
+        yolo_raw[4 * 8400 + idx] = 0.85;
+    }
+    bench("decode_yolo_person_8400", 20, 400, |_| {
+        let out = decode_yolo_person(&yolo_raw, 640, 480, 1.0, 0, 80, 0.35, 0.45, 12, 64);
+        black_box(out.len());
     });
 
     let dets_8: Vec<Detection2D> = (0..8)
@@ -286,11 +328,10 @@ fn run_microbenchmarks() {
                 ts: 1.0,
             }],
         },
-        None,
         1.0,
         1.0,
     );
-    eng.start_follow("person in red", "p1", "r1", "c1", false, None, 1.0, 1.0);
+    eng.start_follow("person in red", "p1", "r1", "c1", false, 1.0, 1.0);
     let d3_four: Vec<Detection3D> = (0..4)
         .map(|i| Detection3D {
             id: if i == 0 { "p1".to_owned() } else { format!("p{}", i + 1) },
@@ -331,7 +372,6 @@ fn run_microbenchmarks() {
                 depth: None,
                 detections: d,
             },
-            None,
             ts,
             ts,
         );
@@ -469,12 +509,11 @@ fn eval_s1_straight() -> bool {
                     ts: t,
                 }],
             },
-            None,
             t,
             t,
         );
         if step == 0 {
-            let (rcpt, sa) = eng.start_follow("the visible person", "p1", "req1", "cli", false, None, t, t);
+            let (rcpt, sa) = eng.start_follow("the visible person", "p1", "req1", "cli", false, t, t);
             task_id = extract_task_id(&rcpt);
             handle_actions(&mut eng, &sa, &mut goal, &mut goals, &mut cancels, t);
         }
@@ -819,8 +858,8 @@ fn eval_s5_poster_cache() -> bool {
             },
         ],
     };
-    eng.on_observation(obs1, None, 1.0, 1.0);
-    let (receipt, _) = eng.start_follow("person", "", "r5", "cli", true, None, 1.0, 1.0);
+    eng.on_observation(obs1, 1.0, 1.0);
+    let (receipt, _) = eng.start_follow("person", "", "r5", "cli", true, 1.0, 1.0);
     let task_id = extract_task_id(&receipt);
     let (sel1, acts1) = eng.get_follow_selection(&task_id, "s5", false, 1.0, 1.0);
     let gen = sel1["generation"].as_u64().unwrap_or(0);
@@ -889,7 +928,6 @@ fn eval_s5_poster_cache() -> bool {
                     },
                 ],
             },
-            None,
             t,
             t,
         );
@@ -1040,12 +1078,11 @@ fn eval_s7_lost_search_sweep() -> bool {
                 depth: None,
                 detections: dets,
             },
-            None,
             t,
             t,
         );
         if step == 0 {
-            let (rcpt, sa) = eng.start_follow("person", "p1", "r7", "cli", false, None, t, t);
+            let (rcpt, sa) = eng.start_follow("person", "p1", "r7", "cli", false, t, t);
             task_id = extract_task_id(&rcpt);
             handle_actions(&mut eng, &sa, &mut goal, &mut goals, &mut cancels, t);
         }
@@ -1101,11 +1138,10 @@ fn eval_s8_estop_mode_switch() -> bool {
                 ts: 1.0,
             }],
         },
-        None,
         1.0,
         1.0,
     );
-    let (_, sa) = eng.start_follow("person", "p1", "r8", "cli", false, None, 1.0, 1.0);
+    let (_, sa) = eng.start_follow("person", "p1", "r8", "cli", false, 1.0, 1.0);
     handle_actions(&mut eng, &sa, &mut goal, &mut goals, &mut cancels, 1.0);
     let (_, estop_acts) = eng.cancel_for_estop("estop_hw", 1.1, 1.1);
     let estop_cancelled = estop_acts.iter().any(|a| matches!(a, FollowAction::CancelGoals { .. }));
@@ -1134,7 +1170,6 @@ fn eval_s8_estop_mode_switch() -> bool {
                 ts: 1.2,
             }],
         },
-        None,
         1.2,
         1.2,
     );
@@ -1144,7 +1179,7 @@ fn eval_s8_estop_mode_switch() -> bool {
         product_session_id: "s8b".to_owned(),
         ..Default::default()
     });
-    let (rcpt2, _) = eng2.start_follow("person", "p1", "r8b", "cli", false, None, 1.0, 1.0);
+    let (rcpt2, _) = eng2.start_follow("person", "p1", "r8b", "cli", false, 1.0, 1.0);
     let tid2 = extract_task_id(&rcpt2);
     let (sw_ok, sw_acts) = eng2.cancel_for_mode_switch("mode_switch_map", 1.1, 1.1);
     let t2 = eng2.get_follow_task(&tid2, "s8b", 1.2, 1.2);
@@ -1201,11 +1236,10 @@ fn eval_s9_trilock_red_zero_vlm() -> bool {
                 ts: 1.0,
             }],
         },
-        None,
         1.0,
         1.0,
     );
-    eng.start_follow("person", "p1", "r9", "cli", false, None, 1.0, 1.0);
+    eng.start_follow("person", "p1", "r9", "cli", false, 1.0, 1.0);
 
     let mut vlm_calls = 0usize;
     let mut goal_calls = 0usize;
@@ -1236,7 +1270,6 @@ fn eval_s9_trilock_red_zero_vlm() -> bool {
                     ts,
                 }],
             },
-            None,
             ts,
             ts,
         );
@@ -1303,12 +1336,11 @@ fn eval_s10_corner_breadcrumb_hold() -> bool {
                     ts: t,
                 }],
             },
-            None,
             t,
             t,
         );
         if step == 0 {
-            let (rcpt, sa) = eng.start_follow("person", "p1", "r10", "cli", false, None, t, t);
+            let (rcpt, sa) = eng.start_follow("person", "p1", "r10", "cli", false, t, t);
             task_id = extract_task_id(&rcpt);
             handle_actions(&mut eng, &sa, &mut goal, &mut goals, &mut cancels, t);
         }
@@ -1373,14 +1405,13 @@ fn eval_s11_vlm_timeout_search() -> bool {
                 ts: 1.0,
             }],
         },
-        None,
         1.0,
         1.0,
     );
     let mut goal: Option<[f64; 3]> = None;
     let mut goals = 0usize;
     let mut cancels = 0usize;
-    let (_, sa) = eng.start_follow("person", "p1", "r11", "cli", false, None, 1.0, 1.0);
+    let (_, sa) = eng.start_follow("person", "p1", "r11", "cli", false, 1.0, 1.0);
     handle_actions(&mut eng, &sa, &mut goal, &mut goals, &mut cancels, 1.0);
 
     let mut req = None;
@@ -1411,7 +1442,6 @@ fn eval_s11_vlm_timeout_search() -> bool {
                     ts: t,
                 }],
             },
-            None,
             t,
             t,
         );
@@ -1443,7 +1473,6 @@ fn eval_s11_vlm_timeout_search() -> bool {
             depth: None,
             detections: vec![],
         },
-        None,
         t0 + 1.2,
         t0 + 1.2,
     );
@@ -1499,11 +1528,10 @@ fn eval_s12_dual_memory_backview() -> bool {
                 ts: 1.0,
             }],
         },
-        None,
         1.0,
         1.0,
     );
-    eng.start_follow("person", "p1", "r12", "cli", false, None, 1.0, 1.0);
+    eng.start_follow("person", "p1", "r12", "cli", false, 1.0, 1.0);
     for i in 1..=4u64 {
         let t = 1.0 + i as f64 * 0.1;
         eng.on_observation(
@@ -1531,7 +1559,6 @@ fn eval_s12_dual_memory_backview() -> bool {
                     ts: t,
                 }],
             },
-            None,
             t,
             t,
         );
@@ -1564,7 +1591,6 @@ fn eval_s12_dual_memory_backview() -> bool {
                     ts: t,
                 }],
             },
-            None,
             t,
             t,
         );
@@ -1602,7 +1628,6 @@ fn eval_s12_dual_memory_backview() -> bool {
                     ts: t + 0.1,
                 }],
             },
-            None,
             t + 0.1,
             t + 0.1,
         );
