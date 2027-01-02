@@ -286,9 +286,6 @@ fn dispatch_or_fallback<F: Fn(usize) + Sync>(num_tasks: usize, task_fn: F) {
             }
         }
         if job.remaining.load(Ordering::Acquire) > 0 {
-            pool_ref
-                .contention_decay
-                .store(CONTENTION_DECAY_STEPS, Ordering::Relaxed);
             let mut guard = pool_ref.done_mu.lock().unwrap_or_else(|e| e.into_inner());
             pool_ref.main_sleeping.0.store(true, Ordering::SeqCst);
             while job.remaining.load(Ordering::SeqCst) > 0 {
@@ -312,9 +309,6 @@ fn dispatch_or_fallback<F: Fn(usize) + Sync>(num_tasks: usize, task_fn: F) {
             }
         }
         if (pool_ref.state.0.load(Ordering::Acquire) & ACTIVE_MASK) != 0 {
-            pool_ref
-                .contention_decay
-                .store(CONTENTION_DECAY_STEPS, Ordering::Relaxed);
             let mut guard = pool_ref.done_mu.lock().unwrap_or_else(|e| e.into_inner());
             pool_ref.main_sleeping.0.store(true, Ordering::SeqCst);
             while (pool_ref.state.0.load(Ordering::SeqCst) & ACTIVE_MASK) != 0 {
@@ -362,7 +356,7 @@ where
         return;
     }
     let max_chunks = (len + min_c - 1) / min_c;
-    let target_tasks = (total_threads * 2).min(max_chunks).max(1);
+    let target_tasks = (total_threads * 4).min(max_chunks).max(1);
     let chunk = ((len + target_tasks - 1) / target_tasks).max(min_c);
     let num_tasks = (len + chunk - 1) / chunk;
     if num_tasks <= 1 {
@@ -422,6 +416,7 @@ pub(crate) fn parallel_for_chunks_aligned<T, F>(
     });
 }
 
+#[cfg(test)]
 pub(crate) fn parallel_for_chunks2<A, B, F>(a: &mut [A], b: &mut [B], min_chunk_len: usize, f: F)
 where
     A: Send,
@@ -441,7 +436,7 @@ where
         return;
     }
     let max_chunks = (len + min_c - 1) / min_c;
-    let target_tasks = (total_threads * 2).min(max_chunks).max(1);
+    let target_tasks = (total_threads * 4).min(max_chunks).max(1);
     let chunk = ((len + target_tasks - 1) / target_tasks).max(min_c);
     let num_tasks = (len + chunk - 1) / chunk;
     if num_tasks <= 1 {
@@ -459,5 +454,53 @@ where
         let sub_a = unsafe { base_a.slice_mut(start, end) };
         let sub_b = unsafe { base_b.slice_mut(start, end) };
         f(start, sub_a, sub_b);
+    });
+}
+
+pub(crate) fn parallel_for_chunks3<A, B, C, F>(
+    a: &mut [A],
+    b: &mut [B],
+    c: &mut [C],
+    min_chunk_len: usize,
+    f: F,
+) where
+    A: Send,
+    B: Send,
+    C: Send,
+    F: Fn(usize, &mut [A], &mut [B], &mut [C]) + Sync,
+{
+    assert_eq!(a.len(), b.len(), "parallel_for_chunks3 length mismatch a/b");
+    assert_eq!(a.len(), c.len(), "parallel_for_chunks3 length mismatch a/c");
+    let len = a.len();
+    let min_c = min_chunk_len.max(1);
+    if len <= min_c {
+        f(0, a, b, c);
+        return;
+    }
+    let total_threads = pool().total_threads;
+    if total_threads <= 1 {
+        f(0, a, b, c);
+        return;
+    }
+    let max_chunks = (len + min_c - 1) / min_c;
+    let target_tasks = (total_threads * 2).min(max_chunks).max(1);
+    let chunk = ((len + target_tasks - 1) / target_tasks).max(min_c);
+    let num_tasks = (len + chunk - 1) / chunk;
+    if num_tasks <= 1 {
+        f(0, a, b, c);
+        return;
+    }
+
+    let base_a = SyncMutPtr(a.as_mut_ptr());
+    let base_b = SyncMutPtr(b.as_mut_ptr());
+    let base_c = SyncMutPtr(c.as_mut_ptr());
+    dispatch_or_fallback(num_tasks, |task_idx| {
+        let start = task_idx * chunk;
+        let end = (start + chunk).min(len);
+        // SAFETY: Disjoint `[start..end)` subranges joined before return.
+        let sub_a = unsafe { base_a.slice_mut(start, end) };
+        let sub_b = unsafe { base_b.slice_mut(start, end) };
+        let sub_c = unsafe { base_c.slice_mut(start, end) };
+        f(start, sub_a, sub_b, sub_c);
     });
 }

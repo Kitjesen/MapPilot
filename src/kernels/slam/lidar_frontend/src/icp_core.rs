@@ -13,7 +13,7 @@ thread_local! {
 
 use crate::math::{
     add3, cross3, dot3, is_finite3, mat3_mul, mat3_vec, norm3, norm_sq3, scale3, solve_spd_3x3,
-    sym_eigen,
+    sym_eigen, sym_eigen_3x3,
 };
 
 const MIN_GICP_POINTS: usize = 20;
@@ -248,7 +248,7 @@ pub fn fit_probability_plane(
             [s01 * inv_c, s11 * inv_c, s12 * inv_c],
             [s02 * inv_c, s12 * inv_c, s22 * inv_c],
         ];
-        let (evals, evecs) = sym_eigen(&scatter)?;
+        let (evals, evecs) = sym_eigen_3x3(&scatter)?;
         Some((center, evals, evecs))
     };
 

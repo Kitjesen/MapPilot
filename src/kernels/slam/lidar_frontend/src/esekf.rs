@@ -533,72 +533,148 @@ pub fn predict(
         nxt.vz = prev.vz + prev.az * dt;
     }
 
-    // 4. Discrete error-state transition `F = I + dt * A` (with second-order transport terms).
-    let mut f = [[0.0_f64; STATE_DIM]; STATE_DIM];
-    for i in 0..STATE_DIM {
-        f[i][i] = 1.0;
-    }
+    // 4. Exact block-sparse `P_next = F * P_prev * F^T + U * Q * U^T * dt` without
+    //    materializing dense 21x21 `F` or running 21^3 zero-checked loops.
     let skew_w = skew3(omega);
     let skew_a = skew3(acc_unbiased);
-    let a_vr = mat3_mul(&r_nxt, &skew_a); // will negate below: -R_nxt * skew(acc - ba)
+    let a_vr = mat3_mul(&r_nxt, &skew_a);
 
-    for r in 0..3 {
-        for c in 0..3 {
-            f[STATE_R + r][STATE_R + c] -= dt * skew_w[r][c];
-            f[STATE_V + r][STATE_R + c] = -dt * a_vr[r][c];
-            f[STATE_V + r][STATE_BA + c] = -dt * r_nxt[r][c];
-        }
-        f[STATE_R + r][STATE_BW + r] = -dt;
-        f[STATE_P + r][STATE_V + r] = dt;
-    }
-    if in_elev {
-        for r in 0..3 {
-            for c in 0..3 {
-                f[STATE_P + r][STATE_R + c] = -half_dt2 * a_vr[r][c];
-                f[STATE_P + r][STATE_BA + c] = -half_dt2 * r_nxt[r][c];
-            }
-        }
-        f[STATE_P + 2][STATE_AZ] = -half_dt2;
-        f[STATE_V + 2][STATE_AZ] = -dt;
-        f[STATE_Z][STATE_VZ] = dt;
-        f[STATE_Z][STATE_AZ] = half_dt2;
-        f[STATE_VZ][STATE_AZ] = dt;
-    }
+    let f_rr = [
+        [1.0 - dt * skew_w[0][0], -dt * skew_w[0][1], -dt * skew_w[0][2]],
+        [-dt * skew_w[1][0], 1.0 - dt * skew_w[1][1], -dt * skew_w[1][2]],
+        [-dt * skew_w[2][0], -dt * skew_w[2][1], 1.0 - dt * skew_w[2][2]],
+    ];
+    let f_vr = [
+        [-dt * a_vr[0][0], -dt * a_vr[0][1], -dt * a_vr[0][2]],
+        [-dt * a_vr[1][0], -dt * a_vr[1][1], -dt * a_vr[1][2]],
+        [-dt * a_vr[2][0], -dt * a_vr[2][1], -dt * a_vr[2][2]],
+    ];
+    let f_vba = [
+        [-dt * r_nxt[0][0], -dt * r_nxt[0][1], -dt * r_nxt[0][2]],
+        [-dt * r_nxt[1][0], -dt * r_nxt[1][1], -dt * r_nxt[1][2]],
+        [-dt * r_nxt[2][0], -dt * r_nxt[2][1], -dt * r_nxt[2][2]],
+    ];
 
-    // 5. Sparse-aware `P_next = F * P * F^T + U * Q * U^T * dt`.
-    // Only rows {0..9, 18, 19} have off-diagonal entries in F; rows {9..18, 20} are exact identity!
     let p_prev = cov_to_mat(&prev.cov);
-    let mut fp = [[0.0_f64; STATE_DIM]; STATE_DIM];
-    for i in 0..STATE_DIM {
-        if (STATE_BW..STATE_Z).contains(&i) || i == STATE_AZ {
-            fp[i] = p_prev[i];
-        } else {
-            for k in 0..STATE_DIM {
-                let fik = f[i][k];
-                if fik != 0.0 {
-                    for j in 0..STATE_DIM {
-                        fp[i][j] += fik * p_prev[k][j];
-                    }
-                }
+    let mut fp = p_prev;
+
+    // Step 4a: `FP = F * P_prev` (rows 9..18 and 20 are exact identity; 18..20 identity if !in_elev).
+    for r in 0..3 {
+        let (rr0, rr1, rr2) = (f_rr[r][0], f_rr[r][1], f_rr[r][2]);
+        let (vr0, vr1, vr2) = (f_vr[r][0], f_vr[r][1], f_vr[r][2]);
+        let (vb0, vb1, vb2) = (f_vba[r][0], f_vba[r][1], f_vba[r][2]);
+        for j in 0..STATE_DIM {
+            fp[STATE_R + r][j] =
+                rr0 * p_prev[0][j] + rr1 * p_prev[1][j] + rr2 * p_prev[2][j] - dt * p_prev[STATE_BW + r][j];
+            fp[STATE_V + r][j] = p_prev[STATE_V + r][j]
+                + vr0 * p_prev[0][j]
+                + vr1 * p_prev[1][j]
+                + vr2 * p_prev[2][j]
+                + vb0 * p_prev[12][j]
+                + vb1 * p_prev[13][j]
+                + vb2 * p_prev[14][j];
+        }
+    }
+    if !in_elev {
+        for r in 0..3 {
+            for j in 0..STATE_DIM {
+                fp[STATE_P + r][j] = p_prev[STATE_P + r][j] + dt * p_prev[STATE_V + r][j];
             }
+        }
+    } else {
+        let f_pr = [
+            [-half_dt2 * a_vr[0][0], -half_dt2 * a_vr[0][1], -half_dt2 * a_vr[0][2]],
+            [-half_dt2 * a_vr[1][0], -half_dt2 * a_vr[1][1], -half_dt2 * a_vr[1][2]],
+            [-half_dt2 * a_vr[2][0], -half_dt2 * a_vr[2][1], -half_dt2 * a_vr[2][2]],
+        ];
+        let f_pba = [
+            [-half_dt2 * r_nxt[0][0], -half_dt2 * r_nxt[0][1], -half_dt2 * r_nxt[0][2]],
+            [-half_dt2 * r_nxt[1][0], -half_dt2 * r_nxt[1][1], -half_dt2 * r_nxt[1][2]],
+            [-half_dt2 * r_nxt[2][0], -half_dt2 * r_nxt[2][1], -half_dt2 * r_nxt[2][2]],
+        ];
+        for r in 0..3 {
+            let (pr0, pr1, pr2) = (f_pr[r][0], f_pr[r][1], f_pr[r][2]);
+            let (pb0, pb1, pb2) = (f_pba[r][0], f_pba[r][1], f_pba[r][2]);
+            for j in 0..STATE_DIM {
+                fp[STATE_P + r][j] = p_prev[STATE_P + r][j]
+                    + dt * p_prev[STATE_V + r][j]
+                    + pr0 * p_prev[0][j]
+                    + pr1 * p_prev[1][j]
+                    + pr2 * p_prev[2][j]
+                    + pb0 * p_prev[12][j]
+                    + pb1 * p_prev[13][j]
+                    + pb2 * p_prev[14][j];
+            }
+        }
+        for j in 0..STATE_DIM {
+            fp[STATE_P + 2][j] -= half_dt2 * p_prev[STATE_AZ][j];
+            fp[STATE_V + 2][j] -= dt * p_prev[STATE_AZ][j];
+            fp[STATE_Z][j] = p_prev[STATE_Z][j] + dt * p_prev[STATE_VZ][j] + half_dt2 * p_prev[STATE_AZ][j];
+            fp[STATE_VZ][j] = p_prev[STATE_VZ][j] + dt * p_prev[STATE_AZ][j];
         }
     }
 
-    let mut p_next = [[0.0_f64; STATE_DIM]; STATE_DIM];
-    for i in 0..STATE_DIM {
-        for j in 0..STATE_DIM {
-            if (STATE_BW..STATE_Z).contains(&j) || j == STATE_AZ {
-                p_next[i][j] = fp[i][j];
-            } else {
-                let mut sum = 0.0;
-                for k in 0..STATE_DIM {
-                    let fjk = f[j][k];
-                    if fjk != 0.0 {
-                        sum += fp[i][k] * fjk;
-                    }
-                }
-                p_next[i][j] = sum;
+    // Step 4b: `P_next = FP * F^T` written directly into `nxt.cov`.
+    if !in_elev {
+        for i in 0..STATE_DIM {
+            let row = &fp[i];
+            let out = &mut nxt.cov[i * STATE_DIM..(i + 1) * STATE_DIM];
+            out[9..STATE_DIM].copy_from_slice(&row[9..STATE_DIM]);
+            let (r0, r1, r2) = (row[0], row[1], row[2]);
+            let (b0, b1, b2) = (row[12], row[13], row[14]);
+            for c in 0..3 {
+                out[c] = r0 * f_rr[c][0] + r1 * f_rr[c][1] + r2 * f_rr[c][2] - dt * row[STATE_BW + c];
+                out[STATE_P + c] = row[STATE_P + c] + dt * row[STATE_V + c];
+                out[STATE_V + c] = row[STATE_V + c]
+                    + r0 * f_vr[c][0]
+                    + r1 * f_vr[c][1]
+                    + r2 * f_vr[c][2]
+                    + b0 * f_vba[c][0]
+                    + b1 * f_vba[c][1]
+                    + b2 * f_vba[c][2];
             }
+        }
+    } else {
+        let f_pr = [
+            [-half_dt2 * a_vr[0][0], -half_dt2 * a_vr[0][1], -half_dt2 * a_vr[0][2]],
+            [-half_dt2 * a_vr[1][0], -half_dt2 * a_vr[1][1], -half_dt2 * a_vr[1][2]],
+            [-half_dt2 * a_vr[2][0], -half_dt2 * a_vr[2][1], -half_dt2 * a_vr[2][2]],
+        ];
+        let f_pba = [
+            [-half_dt2 * r_nxt[0][0], -half_dt2 * r_nxt[0][1], -half_dt2 * r_nxt[0][2]],
+            [-half_dt2 * r_nxt[1][0], -half_dt2 * r_nxt[1][1], -half_dt2 * r_nxt[1][2]],
+            [-half_dt2 * r_nxt[2][0], -half_dt2 * r_nxt[2][1], -half_dt2 * r_nxt[2][2]],
+        ];
+        for i in 0..STATE_DIM {
+            let row = &fp[i];
+            let out = &mut nxt.cov[i * STATE_DIM..(i + 1) * STATE_DIM];
+            out[9..18].copy_from_slice(&row[9..18]);
+            out[STATE_AZ] = row[STATE_AZ];
+            let (r0, r1, r2) = (row[0], row[1], row[2]);
+            let (b0, b1, b2) = (row[12], row[13], row[14]);
+            let az = row[STATE_AZ];
+            for c in 0..3 {
+                out[c] = r0 * f_rr[c][0] + r1 * f_rr[c][1] + r2 * f_rr[c][2] - dt * row[STATE_BW + c];
+                out[STATE_P + c] = row[STATE_P + c]
+                    + dt * row[STATE_V + c]
+                    + r0 * f_pr[c][0]
+                    + r1 * f_pr[c][1]
+                    + r2 * f_pr[c][2]
+                    + b0 * f_pba[c][0]
+                    + b1 * f_pba[c][1]
+                    + b2 * f_pba[c][2];
+                out[STATE_V + c] = row[STATE_V + c]
+                    + r0 * f_vr[c][0]
+                    + r1 * f_vr[c][1]
+                    + r2 * f_vr[c][2]
+                    + b0 * f_vba[c][0]
+                    + b1 * f_vba[c][1]
+                    + b2 * f_vba[c][2];
+            }
+            out[STATE_P + 2] -= half_dt2 * az;
+            out[STATE_V + 2] -= dt * az;
+            out[STATE_Z] = row[STATE_Z] + dt * row[STATE_VZ] + half_dt2 * az;
+            out[STATE_VZ] = row[STATE_VZ] + dt * az;
         }
     }
 
@@ -609,18 +685,17 @@ pub fn predict(
     let q_ba = noise.acc_bias_rw_var * dt;
     let r_rt = mat3_mul(&r_nxt, &transpose3(&r_nxt));
     for i in 0..3 {
-        p_next[STATE_R + i][STATE_R + i] += q_gyr;
-        p_next[STATE_BW + i][STATE_BW + i] += q_bw;
-        p_next[STATE_BA + i][STATE_BA + i] += q_ba;
+        nxt.cov[(STATE_R + i) * STATE_DIM + (STATE_R + i)] += q_gyr;
+        nxt.cov[(STATE_BW + i) * STATE_DIM + (STATE_BW + i)] += q_bw;
+        nxt.cov[(STATE_BA + i) * STATE_DIM + (STATE_BA + i)] += q_ba;
         for j in 0..3 {
-            p_next[STATE_V + i][STATE_V + j] += q_acc * r_rt[i][j];
+            nxt.cov[(STATE_V + i) * STATE_DIM + (STATE_V + j)] += q_acc * r_rt[i][j];
         }
     }
     if in_elev {
-        p_next[STATE_AZ][STATE_AZ] += noise.elevator_acc_noise_var * dt;
+        nxt.cov[STATE_AZ * STATE_DIM + STATE_AZ] += noise.elevator_acc_noise_var * dt;
     }
 
-    mat_to_cov(&p_next, &mut nxt.cov);
     Ok(nxt)
 }
 
@@ -650,38 +725,15 @@ pub fn pose6_iter_step(
     }
 
     let err = error_state(s_next, prior)?;
-    let so3_corr = transpose3(&so3_a_t([err[0], err[1], err[2]]));
-    let so3_corr_t = transpose3(&so3_corr);
-
-    // Apply `so3_corr` to `dx_new[0..3]` and `P_iter` rows/cols `0..3`.
     let mut dx_new = err;
-    let dx_r = mat3_vec(&so3_corr, [err[0], err[1], err[2]]);
-    dx_new[0] = dx_r[0];
-    dx_new[1] = dx_r[1];
-    dx_new[2] = dx_r[2];
-
     let mut p_iter = cov_to_mat(&s_next.cov);
-    // Rows 0..3: `so3_corr * P_iter[0..3, :]`
-    let mut top_rows = [[0.0_f64; STATE_DIM]; 3];
-    for r in 0..3 {
-        for c in 0..STATE_DIM {
-            top_rows[r][c] = so3_corr[r][0] * p_iter[0][c]
-                + so3_corr[r][1] * p_iter[1][c]
-                + so3_corr[r][2] * p_iter[2][c];
-        }
-    }
-    p_iter[0] = top_rows[0];
-    p_iter[1] = top_rows[1];
-    p_iter[2] = top_rows[2];
-
-    // Cols 0..3: `P_iter[:, 0..3] * so3_corr^T`
-    for row in p_iter.iter_mut() {
-        let c0 = row[0];
-        let c1 = row[1];
-        let c2 = row[2];
-        row[0] = c0 * so3_corr_t[0][0] + c1 * so3_corr_t[1][0] + c2 * so3_corr_t[2][0];
-        row[1] = c0 * so3_corr_t[0][1] + c1 * so3_corr_t[1][1] + c2 * so3_corr_t[2][1];
-        row[2] = c0 * so3_corr_t[0][2] + c1 * so3_corr_t[1][2] + c2 * so3_corr_t[2][2];
+    if err[0] != 0.0 || err[1] != 0.0 || err[2] != 0.0 {
+        let so3_corr = transpose3(&so3_a_t([err[0], err[1], err[2]]));
+        let dx_r = mat3_vec(&so3_corr, [err[0], err[1], err[2]]);
+        dx_new[0] = dx_r[0];
+        dx_new[1] = dx_r[1];
+        dx_new[2] = dx_r[2];
+        congruence_rot3(&mut p_iter, &so3_corr);
     }
 
     // Build `S^T = (s * I_6 + HTH * P_iter[0..6, 0..6])^T` and solve `S^T * X = P_iter[:, 0..6]^T`.
@@ -703,22 +755,31 @@ pub fn pose6_iter_step(
     }
     let x_sol = lu_solve::<POSE_DIM, STATE_DIM>(&s_t, &rhs).ok_or("singular 6x6 Woodbury system")?;
 
-    // `P_post_6 = X^T` (21 x 6), `K_h = P_post_6 * Ht_h`, `K_x = P_post_6 * HTH`.
-    let mut k_x = [[0.0_f64; POSE_DIM]; STATE_DIM];
+    // `P_post_6 = X^T` (21 x 6), `K_h = P_post_6 * Ht_h`, `K_x = P_post_6 * HTH` written directly.
     let mut update_x = [0.0_f64; STATE_DIM];
     for r in 0..STATE_DIM {
-        let mut k_h_r = 0.0;
-        for c in 0..POSE_DIM {
-            let p_rc = x_sol[c][r];
-            k_h_r += p_rc * htr[c];
-        }
+        let xr0 = x_sol[0][r];
+        let xr1 = x_sol[1][r];
+        let xr2 = x_sol[2][r];
+        let xr3 = x_sol[3][r];
+        let xr4 = x_sol[4][r];
+        let xr5 = x_sol[5][r];
+        let k_h_r = xr0 * htr[0]
+            + xr1 * htr[1]
+            + xr2 * htr[2]
+            + xr3 * htr[3]
+            + xr4 * htr[4]
+            + xr5 * htr[5];
         let mut kx_dx_r = 0.0;
+        let kx_row = &mut k_x_rm_out[r * POSE_DIM..(r + 1) * POSE_DIM];
         for c in 0..POSE_DIM {
-            let mut sum = 0.0;
-            for k in 0..POSE_DIM {
-                sum += x_sol[k][r] * hth_rm[k * POSE_DIM + c];
-            }
-            k_x[r][c] = sum;
+            let sum = xr0 * hth_rm[c]
+                + xr1 * hth_rm[6 + c]
+                + xr2 * hth_rm[12 + c]
+                + xr3 * hth_rm[18 + c]
+                + xr4 * hth_rm[24 + c]
+                + xr5 * hth_rm[30 + c];
+            kx_row[c] = sum;
             kx_dx_r += sum * dx_new[c];
         }
         update_x[r] = k_h_r + kx_dx_r - dx_new[r];
@@ -739,9 +800,6 @@ pub fn pose6_iter_step(
     s_next.az += update_x[STATE_AZ];
 
     *update_x_out = update_x;
-    for r in 0..STATE_DIM {
-        k_x_rm_out[r * POSE_DIM..(r + 1) * POSE_DIM].copy_from_slice(&k_x[r]);
-    }
     mat_to_cov(&p_iter, p_iter_rm_out);
     Ok(())
 }
@@ -759,68 +817,92 @@ pub fn pose6_finalize_cov(
     {
         return Err("non-finite final_update_x");
     }
-    let so3_corr = transpose3(&so3_a_t([
-        final_update_x[0],
-        final_update_x[1],
-        final_update_x[2],
-    ]));
-    let so3_corr_t = transpose3(&so3_corr);
+    let has_rot = final_update_x[0] != 0.0 || final_update_x[1] != 0.0 || final_update_x[2] != 0.0;
 
     let mut l = cov_to_mat(final_iter_p_rm);
-    let mut p_base = l;
+    let mut p_base6 = [[0.0_f64; STATE_DIM]; POSE_DIM];
+    for r in 0..POSE_DIM {
+        p_base6[r] = l[r];
+    }
     let mut k_x = [[0.0_f64; POSE_DIM]; STATE_DIM];
     for r in 0..STATE_DIM {
         k_x[r].copy_from_slice(&final_k_x_rm[r * POSE_DIM..(r + 1) * POSE_DIM]);
     }
 
-    // `L[0..3, :] = so3_corr * P_base[0..3, :]`
-    for r in 0..3 {
-        for c in 0..STATE_DIM {
-            l[r][c] = so3_corr[r][0] * p_base[0][c]
-                + so3_corr[r][1] * p_base[1][c]
-                + so3_corr[r][2] * p_base[2][c];
-        }
-    }
-    // `K_x[0..3, :] = so3_corr * K_x[0..3, :]`
-    let mut kx_top = [[0.0_f64; POSE_DIM]; 3];
-    for r in 0..3 {
-        for c in 0..POSE_DIM {
-            kx_top[r][c] = so3_corr[r][0] * k_x[0][c]
-                + so3_corr[r][1] * k_x[1][c]
-                + so3_corr[r][2] * k_x[2][c];
-        }
-    }
-    k_x[0] = kx_top[0];
-    k_x[1] = kx_top[1];
-    k_x[2] = kx_top[2];
+    if has_rot {
+        let so3_corr = transpose3(&so3_a_t([
+            final_update_x[0],
+            final_update_x[1],
+            final_update_x[2],
+        ]));
+        congruence_rot3(&mut l, &so3_corr);
 
-    // `L[:, 0..3] = L[:, 0..3] * so3_corr^T` and `P_base[:, 0..3] = P_base[:, 0..3] * so3_corr^T`
-    for row in l.iter_mut() {
-        let (c0, c1, c2) = (row[0], row[1], row[2]);
-        row[0] = c0 * so3_corr_t[0][0] + c1 * so3_corr_t[1][0] + c2 * so3_corr_t[2][0];
-        row[1] = c0 * so3_corr_t[0][1] + c1 * so3_corr_t[1][1] + c2 * so3_corr_t[2][1];
-        row[2] = c0 * so3_corr_t[0][2] + c1 * so3_corr_t[1][2] + c2 * so3_corr_t[2][2];
-    }
-    for row in p_base.iter_mut() {
-        let (c0, c1, c2) = (row[0], row[1], row[2]);
-        row[0] = c0 * so3_corr_t[0][0] + c1 * so3_corr_t[1][0] + c2 * so3_corr_t[2][0];
-        row[1] = c0 * so3_corr_t[0][1] + c1 * so3_corr_t[1][1] + c2 * so3_corr_t[2][1];
-        row[2] = c0 * so3_corr_t[0][2] + c1 * so3_corr_t[1][2] + c2 * so3_corr_t[2][2];
-    }
-
-    // `P = L - K_x * P_base[0..6, :]`, symmetrized.
-    let mut p_out = [[0.0_f64; STATE_DIM]; STATE_DIM];
-    for r in 0..STATE_DIM {
-        for c in 0..STATE_DIM {
-            let mut sub = 0.0;
-            for k in 0..POSE_DIM {
-                sub += k_x[r][k] * p_base[k][c];
+        // `K_x[0..3, :] = so3_corr * K_x[0..3, :]`
+        let mut kx_top = [[0.0_f64; POSE_DIM]; 3];
+        for r in 0..3 {
+            for c in 0..POSE_DIM {
+                kx_top[r][c] = so3_corr[r][0] * k_x[0][c]
+                    + so3_corr[r][1] * k_x[1][c]
+                    + so3_corr[r][2] * k_x[2][c];
             }
-            p_out[r][c] = l[r][c] - sub;
+        }
+        k_x[0] = kx_top[0];
+        k_x[1] = kx_top[1];
+        k_x[2] = kx_top[2];
+
+        // `P_base[0..6, 0..3] = P_base[0..6, 0..3] * so3_corr^T`
+        for row in p_base6.iter_mut() {
+            let (c0, c1, c2) = (row[0], row[1], row[2]);
+            row[0] = c0 * so3_corr[0][0] + c1 * so3_corr[0][1] + c2 * so3_corr[0][2];
+            row[1] = c0 * so3_corr[1][0] + c1 * so3_corr[1][1] + c2 * so3_corr[1][2];
+            row[2] = c0 * so3_corr[2][0] + c1 * so3_corr[2][1] + c2 * so3_corr[2][2];
         }
     }
-    symmetrize_21(&mut p_out);
-    mat_to_cov(&p_out, cov_out_rm);
+
+    // Transpose `p_base6` (`6 x 21` -> `21 x 6`) for contiguous 6-element dot products, then
+    // evaluate symmetrized `P = 0.5 * ((L - K_x P_base6) + (L - K_x P_base6)^T)` directly.
+    let mut pb_t = [[0.0_f64; POSE_DIM]; STATE_DIM];
+    for c in 0..STATE_DIM {
+        pb_t[c] = [
+            p_base6[0][c],
+            p_base6[1][c],
+            p_base6[2][c],
+            p_base6[3][c],
+            p_base6[4][c],
+            p_base6[5][c],
+        ];
+    }
+
+    for r in 0..STATE_DIM {
+        let kr = &k_x[r];
+        let pbr = &pb_t[r];
+        let diag_sub = kr[0] * pbr[0]
+            + kr[1] * pbr[1]
+            + kr[2] * pbr[2]
+            + kr[3] * pbr[3]
+            + kr[4] * pbr[4]
+            + kr[5] * pbr[5];
+        cov_out_rm[r * STATE_DIM + r] = l[r][r] - diag_sub;
+        for c in (r + 1)..STATE_DIM {
+            let pbc = &pb_t[c];
+            let kc = &k_x[c];
+            let sub_rc = kr[0] * pbc[0]
+                + kr[1] * pbc[1]
+                + kr[2] * pbc[2]
+                + kr[3] * pbc[3]
+                + kr[4] * pbc[4]
+                + kr[5] * pbc[5];
+            let sub_cr = kc[0] * pbr[0]
+                + kc[1] * pbr[1]
+                + kc[2] * pbr[2]
+                + kc[3] * pbr[3]
+                + kc[4] * pbr[4]
+                + kc[5] * pbr[5];
+            let sym = 0.5 * ((l[r][c] - sub_rc) + (l[c][r] - sub_cr));
+            cov_out_rm[r * STATE_DIM + c] = sym;
+            cov_out_rm[c * STATE_DIM + r] = sym;
+        }
+    }
     Ok(())
 }
 
@@ -997,25 +1079,34 @@ pub fn joseph_update(
     }
 
     let p = cov_to_mat(&state.cov);
-    // 1. `PHt = P * H^T` (21 x m)
+    // 1. `PHt = P * H^T` (21 x m) and `HP = H * P` (m x 21), skipping zero entries in `H`.
     let mut p_ht = [[0.0_f64; 6]; STATE_DIM];
-    for i in 0..STATE_DIM {
-        for j in 0..meas_dim {
-            let mut sum = 0.0;
-            for k in 0..STATE_DIM {
-                sum += p[i][k] * h_rm[j * STATE_DIM + k];
+    let mut hp = [[0.0_f64; STATE_DIM]; 6];
+    for j in 0..meas_dim {
+        let h_row = &h_rm[j * STATE_DIM..(j + 1) * STATE_DIM];
+        for k in 0..STATE_DIM {
+            let h_jk = h_row[k];
+            if h_jk != 0.0 {
+                let p_k = &p[k];
+                for i in 0..STATE_DIM {
+                    p_ht[i][j] += p[i][k] * h_jk;
+                    hp[j][i] += h_jk * p_k[i];
+                }
             }
-            p_ht[i][j] = sum;
         }
     }
 
     // 2. `S = H * PHt + R` (m x m)
     let mut s_innov = [0.0_f64; 36];
     for i in 0..meas_dim {
+        let h_row = &h_rm[i * STATE_DIM..(i + 1) * STATE_DIM];
         for j in 0..meas_dim {
             let mut sum = r_cov_rm[i * meas_dim + j];
             for k in 0..STATE_DIM {
-                sum += h_rm[i * STATE_DIM + k] * p_ht[k][j];
+                let h_ik = h_row[k];
+                if h_ik != 0.0 {
+                    sum += h_ik * p_ht[k][j];
+                }
             }
             s_innov[i * meas_dim + j] = sum;
         }
@@ -1062,75 +1153,77 @@ pub fn joseph_update(
     state.vz += dx[STATE_VZ];
     state.az += dx[STATE_AZ];
 
-    // 5. Joseph-form covariance: `P_j = (I - K H) P (I - K H)^T + K R K^T`.
-    let mut i_kh = [[0.0_f64; STATE_DIM]; STATE_DIM];
+    // 5. Factored exact Joseph-form covariance without 21^3 matrix multiplies:
+    //    `tmp = (I - K H) P = P - K * HP`
+    //    `P_j = tmp * (I - K H)^T + K R K^T = tmp + (K R - tmp * H^T) * K^T`
+    let mut tmp = p;
     for i in 0..STATE_DIM {
-        for j in 0..STATE_DIM {
-            let mut kh = 0.0;
-            for m in 0..meas_dim {
-                kh += k_gain[i][m] * h_rm[m * STATE_DIM + j];
+        let tmp_i = &mut tmp[i];
+        for a in 0..meas_dim {
+            let kia = k_gain[i][a];
+            if kia != 0.0 {
+                let hp_a = &hp[a];
+                for j in 0..STATE_DIM {
+                    tmp_i[j] -= kia * hp_a[j];
+                }
             }
-            i_kh[i][j] = if i == j { 1.0 - kh } else { -kh };
         }
     }
-    let mut tmp = [[0.0_f64; STATE_DIM]; STATE_DIM];
+
+    // `u = K * R - tmp * H^T` (21 x m)
+    let mut u = [[0.0_f64; 6]; STATE_DIM];
     for i in 0..STATE_DIM {
-        for j in 0..STATE_DIM {
+        for a in 0..meas_dim {
             let mut sum = 0.0;
-            for k in 0..STATE_DIM {
-                sum += i_kh[i][k] * p[k][j];
+            for b in 0..meas_dim {
+                sum += k_gain[i][b] * r_cov_rm[b * meas_dim + a];
             }
-            tmp[i][j] = sum;
+            u[i][a] = sum;
         }
     }
-    let mut kr = [[0.0_f64; 6]; STATE_DIM];
-    for i in 0..STATE_DIM {
-        for j in 0..meas_dim {
-            let mut sum = 0.0;
-            for m in 0..meas_dim {
-                sum += k_gain[i][m] * r_cov_rm[m * meas_dim + j];
+    for a in 0..meas_dim {
+        let h_row = &h_rm[a * STATE_DIM..(a + 1) * STATE_DIM];
+        for k in 0..STATE_DIM {
+            let h_ak = h_row[k];
+            if h_ak != 0.0 {
+                for i in 0..STATE_DIM {
+                    u[i][a] -= tmp[i][k] * h_ak;
+                }
             }
-            kr[i][j] = sum;
         }
     }
-    let mut p_post = [[0.0_f64; STATE_DIM]; STATE_DIM];
-    for i in 0..STATE_DIM {
+
+    // Transpose `K` (`21 x m` -> `m x 21`) so `P_post = tmp + u * K^T` runs contiguous
+    // 21-wide vectorizable inner loops instead of runtime-bounded `0..meas_dim` inner loops.
+    let mut k_t = [[0.0_f64; STATE_DIM]; 6];
+    for a in 0..meas_dim {
         for j in 0..STATE_DIM {
-            let mut sum = 0.0;
-            for k in 0..STATE_DIM {
-                sum += tmp[i][k] * i_kh[j][k];
+            k_t[a][j] = k_gain[j][a];
+        }
+    }
+    let mut p_post = tmp;
+    for i in 0..STATE_DIM {
+        let p_i = &mut p_post[i];
+        for a in 0..meas_dim {
+            let uia = u[i][a];
+            if uia != 0.0 {
+                let kt_a = &k_t[a];
+                for j in 0..STATE_DIM {
+                    p_i[j] += uia * kt_a[j];
+                }
             }
-            for m in 0..meas_dim {
-                sum += kr[i][m] * k_gain[j][m];
-            }
-            p_post[i][j] = sum;
         }
     }
 
     // 6. ESKF SO(3) reset: `Gamma = I_21; Gamma[0..3, 0..3] -= 0.5 * skew(dtheta)`.
-    let sk = skew3(dtheta);
-    let gamma_r = [
-        [1.0 - 0.5 * sk[0][0], -0.5 * sk[0][1], -0.5 * sk[0][2]],
-        [-0.5 * sk[1][0], 1.0 - 0.5 * sk[1][1], -0.5 * sk[1][2]],
-        [-0.5 * sk[2][0], -0.5 * sk[2][1], 1.0 - 0.5 * sk[2][2]],
-    ];
-    let gamma_r_t = transpose3(&gamma_r);
-    let mut top = [[0.0_f64; STATE_DIM]; 3];
-    for r in 0..3 {
-        for c in 0..STATE_DIM {
-            top[r][c] = gamma_r[r][0] * p_post[0][c]
-                + gamma_r[r][1] * p_post[1][c]
-                + gamma_r[r][2] * p_post[2][c];
-        }
-    }
-    p_post[0] = top[0];
-    p_post[1] = top[1];
-    p_post[2] = top[2];
-    for row in p_post.iter_mut() {
-        let (c0, c1, c2) = (row[0], row[1], row[2]);
-        row[0] = c0 * gamma_r_t[0][0] + c1 * gamma_r_t[1][0] + c2 * gamma_r_t[2][0];
-        row[1] = c0 * gamma_r_t[0][1] + c1 * gamma_r_t[1][1] + c2 * gamma_r_t[2][1];
-        row[2] = c0 * gamma_r_t[0][2] + c1 * gamma_r_t[1][2] + c2 * gamma_r_t[2][2];
+    if dtheta[0] != 0.0 || dtheta[1] != 0.0 || dtheta[2] != 0.0 {
+        let sk = skew3(dtheta);
+        let gamma_r = [
+            [1.0 - 0.5 * sk[0][0], -0.5 * sk[0][1], -0.5 * sk[0][2]],
+            [-0.5 * sk[1][0], 1.0 - 0.5 * sk[1][1], -0.5 * sk[1][2]],
+            [-0.5 * sk[2][0], -0.5 * sk[2][1], 1.0 - 0.5 * sk[2][2]],
+        ];
+        congruence_rot3(&mut p_post, &gamma_r);
     }
 
     symmetrize_21(&mut p_post);
