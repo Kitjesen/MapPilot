@@ -678,9 +678,9 @@ impl OnlineBackend {
         }
         let gravity_ref: Vec<LtMapOptPose> = self.frames.iter().map(|f| f.gravity_ref).collect();
         let cfg = LtMapOptPgoConfig {
-            max_iterations: 100,
-            relative_error_tol: 1e-9,
-            absolute_error_tol: 1e-9,
+            max_iterations: 25,
+            relative_error_tol: 1e-6,
+            absolute_error_tol: 1e-6,
             // Loop edges are already gated <= 5 deg roll/pitch tilt; allow modest margin for
             // archived records while still catching flipped/corrupt gravity frames.
             max_gravity_error_rad: 10.0_f64.to_radians(),

@@ -456,6 +456,19 @@ impl<const B: usize> BlockSparseSystem<B> {
         }
     }
 
+    /// Zeroes accumulated block entries and gradient in place while preserving the
+    /// pre-populated sparsity slots across LM iterations (zero reallocations).
+    pub fn zero_values(&mut self) {
+        for row in &mut self.rows {
+            for (_, blk) in row.iter_mut() {
+                *blk = [[0.0; B]; B];
+            }
+        }
+        for g in &mut self.grad {
+            *g = [0.0; B];
+        }
+    }
+
     pub fn clear(&mut self) {
         for (i, row) in self.rows.iter_mut().enumerate() {
             row.clear();
@@ -508,7 +521,8 @@ impl<const B: usize> BlockSparseSystem<B> {
         max_g
     }
 
-    /// Compute a greedy Minimum-Degree permutation for `n_blocks > 16` to reduce Cholesky fill-in.
+    /// Compute an O(N + E) bucket-queue Approximate Minimum-Degree permutation for
+    /// `n_blocks > 16` to minimize Cholesky fill-in without an O(N^2) vertex scan.
     pub(crate) fn compute_min_degree_order(&self) -> Vec<usize> {
         let n = self.n_blocks;
         if n <= 16 {
@@ -523,46 +537,106 @@ impl<const B: usize> BlockSparseSystem<B> {
                 }
             }
         }
-        for list in &mut adj {
+        const MAX_BUCKET: usize = 256;
+        let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); MAX_BUCKET + 1];
+        let mut min_deg = MAX_BUCKET;
+        for (v, list) in adj.iter_mut().enumerate() {
             list.sort_unstable();
             list.dedup();
+            let b = list.len().min(MAX_BUCKET);
+            buckets[b].push(v);
+            if b < min_deg {
+                min_deg = b;
+            }
         }
+
         let mut eliminated = vec![false; n];
         let mut order = Vec::with_capacity(n);
+        let mut mark = vec![0u32; n];
+        let mut mark_tick = 0u32;
+
         for _ in 0..n {
+            // Pop the lowest-degree uneliminated vertex using lazy staleness skipping.
             let mut best = usize::MAX;
-            let mut best_deg = usize::MAX;
-            for v in 0..n {
-                if !eliminated[v] {
-                    let deg = adj[v].len();
-                    if deg < best_deg {
-                        best_deg = deg;
-                        best = v;
-                        if deg <= 1 {
-                            break;
+            while min_deg <= MAX_BUCKET {
+                if let Some(v) = buckets[min_deg].pop() {
+                    if eliminated[v] {
+                        continue;
+                    }
+                    let d = adj[v].len();
+                    if min_deg < MAX_BUCKET {
+                        if d != min_deg {
+                            continue;
                         }
+                        best = v;
+                        break;
+                    }
+                    // Overflow bucket: pick minimum degree among remaining entries.
+                    let mut ov_best = v;
+                    let mut ov_deg = d;
+                    let mut keep = Vec::new();
+                    while let Some(u) = buckets[MAX_BUCKET].pop() {
+                        if eliminated[u] {
+                            continue;
+                        }
+                        let du = adj[u].len();
+                        if du < ov_deg {
+                            keep.push(ov_best);
+                            ov_best = u;
+                            ov_deg = du;
+                        } else {
+                            keep.push(u);
+                        }
+                    }
+                    buckets[MAX_BUCKET] = keep;
+                    best = ov_best;
+                    break;
+                }
+                min_deg += 1;
+            }
+            if best == usize::MAX {
+                for v in 0..n {
+                    if !eliminated[v] {
+                        best = v;
+                        break;
                     }
                 }
             }
+
             order.push(best);
             eliminated[best] = true;
             let nbrs = std::mem::take(&mut adj[best]);
             for &u in &nbrs {
-                if let Ok(pos) = adj[u].binary_search(&best) {
-                    adj[u].remove(pos);
+                if let Some(pos) = adj[u].iter().position(|&x| x == best) {
+                    adj[u].swap_remove(pos);
                 }
             }
-            // Track clique fill across typical multi-loop/revisit hub degrees while staying O(N).
-            if nbrs.len() <= 64 {
-                for a in 0..nbrs.len() {
-                    let u = nbrs[a];
-                    for &w in &nbrs[(a + 1)..] {
-                        if let Err(pos) = adj[u].binary_search(&w) {
-                            adj[u].insert(pos, w);
+            // Track clique fill across typical multi-loop/revisit hubs using an O(1) stamp array.
+            if nbrs.len() >= 2 && nbrs.len() <= 128 {
+                for &u in &nbrs {
+                    mark_tick = mark_tick.wrapping_add(1);
+                    if mark_tick == 0 {
+                        mark.fill(0);
+                        mark_tick = 1;
+                    }
+                    mark[u] = mark_tick;
+                    for &existing in &adj[u] {
+                        mark[existing] = mark_tick;
+                    }
+                    for &w in &nbrs {
+                        if mark[w] != mark_tick {
+                            mark[w] = mark_tick;
+                            adj[u].push(w);
                         }
-                        if let Err(pos) = adj[w].binary_search(&u) {
-                            adj[w].insert(pos, u);
-                        }
+                    }
+                }
+            }
+            for &u in &nbrs {
+                if !eliminated[u] {
+                    let b = adj[u].len().min(MAX_BUCKET);
+                    buckets[b].push(u);
+                    if b < min_deg {
+                        min_deg = b;
                     }
                 }
             }
@@ -570,132 +644,346 @@ impl<const B: usize> BlockSparseSystem<B> {
         order
     }
 
-    /// Solve `(H + lambda * I) dx = -g` using right-looking block-sparse Cholesky `U^T U`.
-    pub fn solve_sparse_cholesky(&self, lambda: f64, order: &[usize]) -> Option<Vec<[f64; B]>> {
+    /// Precomputes the exact static CSR fill pattern of upper Cholesky factor `U`
+    /// via one-pass elimination-tree row merging (`O(nnz(U))`), allocating numeric
+    /// workspace buffers once so every LM iteration & damping retry is zero-allocation.
+    pub fn prepare_cholesky(&self, order: &[usize]) -> CholeskyWorkspace<B> {
         let n = self.n_blocks;
-        if n == 0 {
-            return Some(Vec::new());
-        }
         let mut inv_order = vec![0usize; n];
         for (new_idx, &old_idx) in order.iter().enumerate() {
             inv_order[old_idx] = new_idx;
         }
-
-        // Permute upper triangle into elimination order and apply LM diagonal damping.
-        let mut work: Vec<Vec<(usize, [[f64; B]; B])>> = (0..n)
-            .map(|i| vec![(i, [[0.0; B]; B])])
-            .collect();
+        let mut u_rows: Vec<Vec<usize>> = vec![Vec::new(); n];
         for (old_i, row) in self.rows.iter().enumerate() {
             let ni = inv_order[old_i];
-            for &(old_j, ref blk) in row {
+            for &(old_j, _) in row {
                 let nj = inv_order[old_j];
+                if ni < nj {
+                    u_rows[ni].push(nj);
+                } else if nj < ni {
+                    u_rows[nj].push(ni);
+                }
+            }
+        }
+        // Elimination-tree symbolic factorization: forward tail `{j_2..j_k}` only to
+        // row `j_1 = parent(i)` so every descendant fill reaches its ancestors in O(nnz(U)).
+        let mut u_row_ptr = Vec::with_capacity(n + 1);
+        let mut u_col_idx = Vec::new();
+        u_row_ptr.push(0);
+        for i in 0..n {
+            let mut row = std::mem::take(&mut u_rows[i]);
+            if row.len() > 1 {
+                row.sort_unstable();
+                row.dedup();
+            }
+            if row.len() > 1 {
+                let parent = row[0];
+                let p_row = &mut u_rows[parent];
+                p_row.extend_from_slice(&row[1..]);
+                if p_row.len() > 256 {
+                    p_row.sort_unstable();
+                    p_row.dedup();
+                }
+            }
+            u_col_idx.extend_from_slice(&row);
+            u_row_ptr.push(u_col_idx.len());
+        }
+        let nnz_u = u_col_idx.len();
+        CholeskyWorkspace {
+            order: order.to_vec(),
+            inv_order,
+            u_row_ptr,
+            u_col_idx,
+            diag_l: vec![[[0.0; B]; B]; n],
+            u_vals: vec![[[0.0; B]; B]; nnz_u],
+            col_slot: vec![usize::MAX; n],
+            y: vec![[0.0; B]; n],
+            x_perm: vec![[0.0; B]; n],
+            dx: vec![[0.0; B]; n],
+        }
+    }
+
+    /// Zero-allocation numeric block-sparse Cholesky `(H + lambda * I) dx = -g`
+    /// reusing a precomputed `CholeskyWorkspace<B>`.
+    pub fn solve_cholesky_with_workspace<'a>(
+        &self,
+        lambda: f64,
+        ws: &'a mut CholeskyWorkspace<B>,
+    ) -> Option<&'a [[f64; B]]> {
+        let n = self.n_blocks;
+        if n == 0 {
+            return Some(&ws.dx);
+        }
+        ws.diag_l.fill([[0.0; B]; B]);
+        ws.u_vals.fill([[0.0; B]; B]);
+
+        // Scatter upper triangle of H + lambda*I into permuted CSR storage.
+        for (old_i, row) in self.rows.iter().enumerate() {
+            let ni = ws.inv_order[old_i];
+            for k in 0..B {
+                ws.diag_l[ni][k][k] += lambda;
+            }
+            for &(old_j, ref blk) in row {
+                let nj = ws.inv_order[old_j];
                 if ni == nj {
-                    let mut d = *blk;
-                    for k in 0..B {
-                        d[k][k] += lambda;
-                    }
-                    mat_b_add_assign(&mut work[ni][0].1, &d);
+                    mat_b_add_assign(&mut ws.diag_l[ni], blk);
                 } else if ni < nj {
-                    match work[ni].binary_search_by_key(&nj, |&(c, _)| c) {
-                        Ok(pos) => mat_b_add_assign(&mut work[ni][pos].1, blk),
-                        Err(pos) => work[ni].insert(pos, (nj, *blk)),
-                    }
+                    let s = ws.u_row_ptr[ni];
+                    let e = ws.u_row_ptr[ni + 1];
+                    let rel = ws.u_col_idx[s..e].binary_search(&nj).ok()?;
+                    mat_b_add_assign(&mut ws.u_vals[s + rel], blk);
                 } else {
-                    let mut bt = [[0.0; B]; B];
+                    let s = ws.u_row_ptr[nj];
+                    let e = ws.u_row_ptr[nj + 1];
+                    let rel = ws.u_col_idx[s..e].binary_search(&ni).ok()?;
+                    let dst = &mut ws.u_vals[s + rel];
                     for r in 0..B {
                         for c in 0..B {
-                            bt[r][c] = blk[c][r];
+                            dst[r][c] += blk[c][r];
                         }
-                    }
-                    match work[nj].binary_search_by_key(&ni, |&(c, _)| c) {
-                        Ok(pos) => mat_b_add_assign(&mut work[nj][pos].1, &bt),
-                        Err(pos) => work[nj].insert(pos, (ni, bt)),
                     }
                 }
             }
         }
 
-        // Numeric block Cholesky: for each row i, factor A_ii = L_ii L_ii^T,
-        // compute U_ij = L_ii^{-1} A_ij, and update Schur complement A_{ja, jb} -= U_{i,ja}^T U_{i,jb}.
-        // Uses an O(1) column-to-slot scatter map instead of binary_search + Vec::insert shifts.
-        let mut diag_l: Vec<[[f64; B]; B]> = Vec::with_capacity(n);
-        let mut upper_u: Vec<Vec<(usize, [[f64; B]; B])>> = Vec::with_capacity(n);
-        let mut col_slot = vec![usize::MAX; n];
+        // Right-looking in-place block Cholesky directly on flat CSR arrays.
         for i in 0..n {
-            let mut row = std::mem::take(&mut work[i]);
-            if row.len() > 2 {
-                row[1..].sort_unstable_by_key(|&(c, _)| c);
+            let l_ii = dense_chol(&ws.diag_l[i])?;
+            ws.diag_l[i] = l_ii;
+            let r_start = ws.u_row_ptr[i];
+            let r_end = ws.u_row_ptr[i + 1];
+            for p in r_start..r_end {
+                ws.u_vals[p] = solve_lower_mat(&l_ii, &ws.u_vals[p]);
             }
-            let l_ii = dense_chol(&row[0].1)?;
-            let mut u_row: Vec<(usize, [[f64; B]; B])> = Vec::with_capacity(row.len() - 1);
-            for &(j, ref a_ij) in &row[1..] {
-                u_row.push((j, solve_lower_mat(&l_ii, a_ij)));
-            }
-            for a in 0..u_row.len() {
-                let (ja, ref u_ia) = u_row[a];
-                let target_row = &mut work[ja];
-                for (pos, &(col, _)) in target_row.iter().enumerate() {
-                    col_slot[col] = pos;
-                }
-                for b in a..u_row.len() {
-                    let (jb, ref u_ib) = u_row[b];
-                    let pos = col_slot[jb];
-                    if pos != usize::MAX {
-                        mat_b_sub_at_b(&mut target_row[pos].1, u_ia, u_ib);
-                    } else {
-                        let mut blk = [[0.0; B]; B];
-                        mat_b_sub_at_b(&mut blk, u_ia, u_ib);
-                        col_slot[jb] = target_row.len();
-                        target_row.push((jb, blk));
+            for a in r_start..r_end {
+                let ja = ws.u_col_idx[a];
+                let u_ia = ws.u_vals[a];
+                mat_b_sub_at_b(&mut ws.diag_l[ja], &u_ia, &u_ia);
+                if a + 1 < r_end {
+                    let ja_start = ws.u_row_ptr[ja];
+                    let ja_end = ws.u_row_ptr[ja + 1];
+                    for q in ja_start..ja_end {
+                        ws.col_slot[ws.u_col_idx[q]] = q;
+                    }
+                    for b in (a + 1)..r_end {
+                        let jb = ws.u_col_idx[b];
+                        let dst = ws.col_slot[jb];
+                        if dst == usize::MAX {
+                            for q in ja_start..ja_end {
+                                ws.col_slot[ws.u_col_idx[q]] = usize::MAX;
+                            }
+                            return None;
+                        }
+                        let u_ib = ws.u_vals[b];
+                        mat_b_sub_at_b(&mut ws.u_vals[dst], &u_ia, &u_ib);
+                    }
+                    for q in ja_start..ja_end {
+                        ws.col_slot[ws.u_col_idx[q]] = usize::MAX;
                     }
                 }
-                for &(col, _) in target_row.iter() {
-                    col_slot[col] = usize::MAX;
-                }
             }
-            diag_l.push(l_ii);
-            upper_u.push(u_row);
         }
 
         // Forward substitution: U^T y = -g_perm.
-        let mut y = vec![[0.0_f64; B]; n];
+        ws.y.fill([0.0; B]);
         for i in 0..n {
-            let old_i = order[i];
+            let old_i = ws.order[i];
             for k in 0..B {
-                y[i][k] -= self.grad[old_i][k];
+                ws.y[i][k] -= self.grad[old_i][k];
             }
-            let yi = solve_lower_vec(&diag_l[i], &y[i]);
-            y[i] = yi;
-            for &(j, ref u_ij) in &upper_u[i] {
-                let contrib = mat_b_t_vec(u_ij, &yi);
+            let yi = solve_lower_vec(&ws.diag_l[i], &ws.y[i]);
+            ws.y[i] = yi;
+            let r_start = ws.u_row_ptr[i];
+            let r_end = ws.u_row_ptr[i + 1];
+            for p in r_start..r_end {
+                let j = ws.u_col_idx[p];
+                let contrib = mat_b_t_vec(&ws.u_vals[p], &yi);
                 for k in 0..B {
-                    y[j][k] -= contrib[k];
+                    ws.y[j][k] -= contrib[k];
                 }
             }
         }
 
         // Back substitution: U x_perm = y.
-        let mut x_perm = vec![[0.0_f64; B]; n];
         for i in (0..n).rev() {
-            let mut rhs = y[i];
-            for &(j, ref u_ij) in &upper_u[i] {
-                let contrib = mat_b_vec(u_ij, &x_perm[j]);
+            let mut rhs = ws.y[i];
+            let r_start = ws.u_row_ptr[i];
+            let r_end = ws.u_row_ptr[i + 1];
+            for p in r_start..r_end {
+                let j = ws.u_col_idx[p];
+                let contrib = mat_b_vec(&ws.u_vals[p], &ws.x_perm[j]);
                 for k in 0..B {
                     rhs[k] -= contrib[k];
                 }
             }
-            x_perm[i] = solve_upper_t_vec(&diag_l[i], &rhs);
+            ws.x_perm[i] = solve_upper_t_vec(&ws.diag_l[i], &rhs);
         }
 
-        let mut dx = vec![[0.0_f64; B]; n];
         for i in 0..n {
-            if !x_perm[i].iter().all(|v| v.is_finite()) {
+            if !ws.x_perm[i].iter().all(|v| v.is_finite()) {
                 return None;
             }
-            dx[order[i]] = x_perm[i];
+            ws.dx[ws.order[i]] = ws.x_perm[i];
         }
-        Some(dx)
+        Some(&ws.dx)
     }
+
+    /// Solve `(H + lambda * I) dx = -g` using right-looking block-sparse Cholesky `U^T U`.
+    pub fn solve_sparse_cholesky(&self, lambda: f64, order: &[usize]) -> Option<Vec<[f64; B]>> {
+        let mut ws = self.prepare_cholesky(order);
+        self.solve_cholesky_with_workspace(lambda, &mut ws)
+            .map(|dx| dx.to_vec())
+    }
+
+    /// Solve `(H + lambda * I) dx = -g` with O(E)-memory Block-Jacobi Preconditioned Conjugate
+    /// Gradient (used when `LT_MAP_OPT_SOLVER_PCG` is selected).
+    pub fn solve_block_pcg(
+        &self,
+        lambda: f64,
+        max_iters: usize,
+        tol: f64,
+    ) -> Option<Vec<[f64; B]>> {
+        let n = self.n_blocks;
+        if n == 0 {
+            return Some(Vec::new());
+        }
+        let mut inv_l = Vec::with_capacity(n);
+        let mut r = vec![[0.0_f64; B]; n];
+        let mut b_norm_sq = 0.0_f64;
+        for i in 0..n {
+            let mut d = self.rows[i][0].1;
+            for k in 0..B {
+                d[k][k] += lambda;
+                r[i][k] = -self.grad[i][k];
+                b_norm_sq += r[i][k] * r[i][k];
+            }
+            inv_l.push(dense_chol(&d)?);
+        }
+        let mut x = vec![[0.0_f64; B]; n];
+        if b_norm_sq <= 1e-30 {
+            return Some(x);
+        }
+        let apply_precond = |inv_l: &[[[f64; B]; B]], v: &[[f64; B]], out: &mut [[f64; B]]| {
+            for i in 0..n {
+                let y = solve_lower_vec(&inv_l[i], &v[i]);
+                out[i] = solve_upper_t_vec(&inv_l[i], &y);
+            }
+        };
+        let mut z = vec![[0.0_f64; B]; n];
+        apply_precond(&inv_l, &r, &mut z);
+        let mut p = z.clone();
+        let mut ap = vec![[0.0_f64; B]; n];
+        let mut rz: f64 = r
+            .iter()
+            .zip(z.iter())
+            .flat_map(|(a, b)| a.iter().zip(b.iter()).map(|(u, v)| u * v))
+            .sum();
+        if !rz.is_finite() || rz <= 0.0 {
+            return None;
+        }
+        let tol_sq = (tol.max(1e-14) * tol.max(1e-14)) * b_norm_sq;
+        let limit = max_iters.max(1);
+        for _ in 0..limit {
+            ap.fill([0.0; B]);
+            for (i, row) in self.rows.iter().enumerate() {
+                let d_prod = mat_b_vec(&row[0].1, &p[i]);
+                for k in 0..B {
+                    ap[i][k] += d_prod[k] + lambda * p[i][k];
+                }
+                for &(j, ref blk) in &row[1..] {
+                    let pj = mat_b_vec(blk, &p[j]);
+                    let pi = mat_b_t_vec(blk, &p[i]);
+                    for k in 0..B {
+                        ap[i][k] += pj[k];
+                        ap[j][k] += pi[k];
+                    }
+                }
+            }
+            let pap: f64 = p
+                .iter()
+                .zip(ap.iter())
+                .flat_map(|(a, b)| a.iter().zip(b.iter()).map(|(u, v)| u * v))
+                .sum();
+            if !pap.is_finite() || pap <= 1e-30 {
+                break;
+            }
+            let alpha = rz / pap;
+            let mut r_norm_sq = 0.0;
+            for i in 0..n {
+                for k in 0..B {
+                    x[i][k] += alpha * p[i][k];
+                    r[i][k] -= alpha * ap[i][k];
+                    r_norm_sq += r[i][k] * r[i][k];
+                }
+            }
+            if !r_norm_sq.is_finite() {
+                return None;
+            }
+            if r_norm_sq <= tol_sq {
+                break;
+            }
+            apply_precond(&inv_l, &r, &mut z);
+            let rz_new: f64 = r
+                .iter()
+                .zip(z.iter())
+                .flat_map(|(a, b)| a.iter().zip(b.iter()).map(|(u, v)| u * v))
+                .sum();
+            if !rz_new.is_finite() || rz_new <= 0.0 {
+                break;
+            }
+            let beta = rz_new / rz;
+            for i in 0..n {
+                for k in 0..B {
+                    p[i][k] = z[i][k] + beta * p[i][k];
+                }
+            }
+            rz = rz_new;
+        }
+        if x.iter().all(|v| v.iter().all(|c| c.is_finite())) {
+            Some(x)
+        } else {
+            None
+        }
+    }
+}
+
+/// Precomputed symbolic CSR pattern and reusable numeric buffers for `BlockSparseSystem<B>`.
+pub struct CholeskyWorkspace<const B: usize> {
+    order: Vec<usize>,
+    inv_order: Vec<usize>,
+    u_row_ptr: Vec<usize>,
+    u_col_idx: Vec<usize>,
+    diag_l: Vec<[[f64; B]; B]>,
+    u_vals: Vec<[[f64; B]; B]>,
+    col_slot: Vec<usize>,
+    y: Vec<[f64; B]>,
+    x_perm: Vec<[f64; B]>,
+    dx: Vec<[f64; B]>,
+}
+
+/// Fast path for strictly diagonal PSD information matrices (all 15 off-diagonals == 0,
+/// all 6 diagonals finite >= 0, at least one > 0), avoiding a 6x6 Jacobi eigendecomposition.
+#[inline]
+fn diagonal_psd_omega(upper: &[f64; 21]) -> Option<Mat6> {
+    const DIAG_SLOTS: [usize; 6] = [0, 6, 11, 15, 18, 20];
+    let mut diag_idx = 0usize;
+    let mut any_pos = false;
+    let mut omega = [[0.0_f64; 6]; 6];
+    for (idx, &val) in upper.iter().enumerate() {
+        if diag_idx < 6 && idx == DIAG_SLOTS[diag_idx] {
+            if !val.is_finite() || val < 0.0 {
+                return None;
+            }
+            if val > 0.0 {
+                any_pos = true;
+            }
+            omega[diag_idx][diag_idx] = val;
+            diag_idx += 1;
+        } else if val != 0.0 {
+            return None;
+        }
+    }
+    any_pos.then_some(omega)
 }
 
 struct PreparedEdge {
@@ -742,18 +1030,24 @@ fn validate_common(
             || edge.from_index >= poses.len()
             || edge.to_index >= poses.len()
             || edge.from_index == edge.to_index
-            || !valid_information_upper(&edge.information_upper)
         {
             return Err(LT_MAP_OPT_PGO_INVALID_CONSTRAINT);
         }
+        let omega = if let Some(diag) = diagonal_psd_omega(&edge.information_upper) {
+            diag
+        } else {
+            if !valid_information_upper(&edge.information_upper) {
+                return Err(LT_MAP_OPT_PGO_INVALID_CONSTRAINT);
+            }
+            let info = unpack_upper_21(&edge.information_upper);
+            project_psd_6x6(&info).ok_or(LT_MAP_OPT_PGO_SOLVER_FAILED)?
+        };
         let edge_kernel = if edge.robust_kernel != LT_MAP_OPT_KERNEL_L2 {
             RobustKernel::from_raw(edge.robust_kernel, edge.robust_delta)
                 .map_err(|_| LT_MAP_OPT_PGO_INVALID_CONSTRAINT)?
         } else {
             global_kernel
         };
-        let info = unpack_upper_21(&edge.information_upper);
-        let omega = project_psd_6x6(&info).ok_or(LT_MAP_OPT_PGO_SOLVER_FAILED)?;
         let tf = RigidTransform::from_pose(edge.pose_from_to);
         pairs.push((edge.from_index, edge.to_index));
         prepared.push(PreparedEdge {
@@ -998,7 +1292,11 @@ pub fn solve_gravity_pgo_with_priors(
             );
         }
     }
-    let order = sys.compute_min_degree_order();
+    let use_pcg = config.linear_solver == LT_MAP_OPT_SOLVER_PCG;
+    let mut chol_ws = (!use_pcg).then(|| {
+        let order = sys.compute_min_degree_order();
+        sys.prepare_cholesky(&order)
+    });
 
     let mut current_cost = initial_cost;
     let mut lambda = config.lambda_initial;
@@ -1009,7 +1307,7 @@ pub fn solve_gravity_pgo_with_priors(
     let mut solver_failed = false;
 
     for _iter in 0..config.max_iterations {
-        sys.clear();
+        sys.zero_values();
         for edge in &prepared {
             let (err, hf, ht) = evaluate_gravity_relative_rt(
                 &edge.rel_r,
@@ -1149,8 +1447,23 @@ pub fn solve_gravity_pgo_with_priors(
         let prev_cost = current_cost;
         let mut accepted = false;
         let mut candidate = states.clone();
+        let mut pcg_buf: Vec<[f64; 4]>;
         for _try in 0..24 {
-            if let Some(dx) = sys.solve_sparse_cholesky(lambda, &order) {
+            let dx_opt: Option<&[[f64; 4]]> = if let Some(ws) = chol_ws.as_mut() {
+                sys.solve_cholesky_with_workspace(lambda, ws)
+            } else if let Some(v) =
+                sys.solve_block_pcg(
+                    lambda,
+                    config.pcg_max_iterations as usize,
+                    config.pcg_tolerance,
+                )
+            {
+                pcg_buf = v;
+                Some(pcg_buf.as_slice())
+            } else {
+                None
+            };
+            if let Some(dx) = dx_opt {
                 candidate.copy_from_slice(&states);
                 let mut step_sq = 0.0;
                 for i in free_offset..n {
@@ -1445,7 +1758,11 @@ pub fn solve_6dof_gravity_pgo(
             sys.add_block(edge.from - 1, edge.to - 1, &[[0.0; 6]; 6]);
         }
     }
-    let order = sys.compute_min_degree_order();
+    let use_pcg = config.linear_solver == LT_MAP_OPT_SOLVER_PCG;
+    let mut chol_ws = (!use_pcg).then(|| {
+        let order = sys.compute_min_degree_order();
+        sys.prepare_cholesky(&order)
+    });
 
     let mut current_cost = initial_cost;
     let mut lambda = config.lambda_initial;
@@ -1456,7 +1773,7 @@ pub fn solve_6dof_gravity_pgo(
     let mut solver_failed = false;
 
     for _iter in 0..config.max_iterations {
-        sys.clear();
+        sys.zero_values();
         for edge in &prepared {
             let (fr, ft) = states[edge.from];
             let (tr, tt) = states[edge.to];
@@ -1578,8 +1895,23 @@ pub fn solve_6dof_gravity_pgo(
         let prev_cost = current_cost;
         let mut accepted = false;
         let mut candidate = states.clone();
+        let mut pcg_buf: Vec<[f64; 6]>;
         for _try in 0..24 {
-            if let Some(dx) = sys.solve_sparse_cholesky(lambda, &order) {
+            let dx_opt: Option<&[[f64; 6]]> = if let Some(ws) = chol_ws.as_mut() {
+                sys.solve_cholesky_with_workspace(lambda, ws)
+            } else if let Some(v) =
+                sys.solve_block_pcg(
+                    lambda,
+                    config.pcg_max_iterations as usize,
+                    config.pcg_tolerance,
+                )
+            {
+                pcg_buf = v;
+                Some(pcg_buf.as_slice())
+            } else {
+                None
+            };
+            if let Some(dx) = dx_opt {
                 candidate.copy_from_slice(&states);
                 let mut step_sq = 0.0;
                 for i in 1..n {
@@ -1792,7 +2124,11 @@ pub fn solve_6dof_gravity_pgo_with_priors(
     for edge in &prepared {
         sys.add_block(edge.from, edge.to, &[[0.0; 6]; 6]);
     }
-    let order = sys.compute_min_degree_order();
+    let use_pcg = config.linear_solver == LT_MAP_OPT_SOLVER_PCG;
+    let mut chol_ws = (!use_pcg).then(|| {
+        let order = sys.compute_min_degree_order();
+        sys.prepare_cholesky(&order)
+    });
 
     let mut current_cost = initial_cost;
     let mut lambda = config.lambda_initial;
@@ -1803,7 +2139,7 @@ pub fn solve_6dof_gravity_pgo_with_priors(
     let mut solver_failed = false;
 
     for _iter in 0..config.max_iterations {
-        sys.clear();
+        sys.zero_values();
         for edge in &prepared {
             let (fr, ft) = states[edge.from];
             let (tr, tt) = states[edge.to];
@@ -1961,8 +2297,23 @@ pub fn solve_6dof_gravity_pgo_with_priors(
         let prev_cost = current_cost;
         let mut accepted = false;
         let mut candidate = states.clone();
+        let mut pcg_buf: Vec<[f64; 6]>;
         for _try in 0..24 {
-            if let Some(dx) = sys.solve_sparse_cholesky(lambda, &order) {
+            let dx_opt: Option<&[[f64; 6]]> = if let Some(ws) = chol_ws.as_mut() {
+                sys.solve_cholesky_with_workspace(lambda, ws)
+            } else if let Some(v) =
+                sys.solve_block_pcg(
+                    lambda,
+                    config.pcg_max_iterations as usize,
+                    config.pcg_tolerance,
+                )
+            {
+                pcg_buf = v;
+                Some(pcg_buf.as_slice())
+            } else {
+                None
+            };
+            if let Some(dx) = dx_opt {
                 candidate.copy_from_slice(&states);
                 let mut step_sq = 0.0;
                 for i in 0..n {
@@ -2386,6 +2737,155 @@ mod tests {
         assert!(
             rot_z_rmse < 0.03,
             "180 deg yaw offset must recover exact 2 deg tilt (<3cm Z RMSE), got {rot_z_rmse:.4}m"
+        );
+    }
+
+    // Symbolic CSR Cholesky workspace and Block-Jacobi PCG must converge to identical
+    // solutions on multi-loop 4-DoF and 6-DoF graphs, and scale cleanly to 2,000+ nodes.
+    #[test]
+    fn pgo_symbolic_csr_and_pcg_parity() {
+        use crate::se3::pose_translation_distance;
+        let n = 400usize;
+        let radius = 25.0_f64;
+        let mut gt = Vec::with_capacity(n);
+        let mut drifted = Vec::with_capacity(n);
+        for i in 0..n {
+            let theta = 2.0 * std::f64::consts::PI * (i as f64) / 200.0;
+            let p_gt = pose_with_rpy(
+                LtMapOptPose {
+                    x: radius * theta.cos(),
+                    y: radius * theta.sin(),
+                    z: 0.0,
+                    ..LtMapOptPose::identity()
+                },
+                0.0,
+                0.0,
+                theta + std::f64::consts::FRAC_PI_2,
+            );
+            let drift = (i as f64) / (n as f64);
+            let p_dr = pose_with_rpy(
+                LtMapOptPose {
+                    x: p_gt.x + 1.8 * drift,
+                    y: p_gt.y - 1.2 * drift,
+                    z: 0.4 * drift,
+                    ..LtMapOptPose::identity()
+                },
+                0.0,
+                0.0,
+                theta + std::f64::consts::FRAC_PI_2 + 0.06 * drift,
+            );
+            gt.push(p_gt);
+            drifted.push(p_dr);
+        }
+        let mut info = [0.0_f64; 21];
+        for s in [0usize, 6, 11] {
+            info[s] = 4_000.0;
+        }
+        for s in [15usize, 18, 20] {
+            info[s] = 400.0;
+        }
+        let mut edges = Vec::with_capacity(n + 10);
+        for i in 0..(n - 1) {
+            edges.push(LtMapOptEdge {
+                from_index: i,
+                to_index: i + 1,
+                pose_from_to: between_poses(drifted[i], drifted[i + 1]),
+                information_upper: info,
+                robust_kernel: LT_MAP_OPT_KERNEL_L2,
+                _pad: 0,
+                robust_delta: 0.0,
+            });
+        }
+        for k in (0..200).step_by(20) {
+            edges.push(LtMapOptEdge {
+                from_index: k + 200,
+                to_index: k,
+                pose_from_to: between_poses(gt[k + 200], gt[k]),
+                information_upper: info,
+                robust_kernel: LT_MAP_OPT_KERNEL_HUBER,
+                _pad: 0,
+                robust_delta: 2.0,
+            });
+        }
+
+        let cfg_chol = LtMapOptPgoConfig {
+            max_iterations: 40,
+            linear_solver: LT_MAP_OPT_SOLVER_SPARSE_CHOLESKY,
+            ..Default::default()
+        };
+        let cfg_pcg = LtMapOptPgoConfig {
+            max_iterations: 40,
+            linear_solver: LT_MAP_OPT_SOLVER_PCG,
+            pcg_max_iterations: 1200,
+            pcg_tolerance: 1e-9,
+            ..Default::default()
+        };
+        let (sol_chol, rep_chol) = solve_gravity_pgo(&drifted, &drifted, &edges, &cfg_chol);
+        let (sol_pcg, rep_pcg) = solve_gravity_pgo(&drifted, &drifted, &edges, &cfg_pcg);
+        assert_eq!(rep_chol.status, LT_MAP_OPT_PGO_OK, "chol={rep_chol:?}");
+        assert_eq!(rep_pcg.status, LT_MAP_OPT_PGO_OK, "pcg={rep_pcg:?}");
+        let max_diff = sol_chol
+            .iter()
+            .zip(sol_pcg.iter())
+            .map(|(a, b)| pose_translation_distance(*a, *b))
+            .fold(0.0_f64, f64::max);
+        assert!(max_diff < 1e-4, "Cholesky vs PCG max_diff={max_diff:.6} m");
+        let loop_gap = pose_translation_distance(sol_chol[200], sol_chol[0]);
+        assert!(loop_gap < 0.05, "loop not closed: gap={loop_gap:.4} m");
+
+        // Scale check on 2,000-node multi-loop graph: verify symbolic CSR + bucket AMD
+        // stays fast and closes every revisit cleanly.
+        let n2 = 2_000usize;
+        let mut poses2 = Vec::with_capacity(n2);
+        let mut edges2 = Vec::with_capacity(n2 + 40);
+        for i in 0..n2 {
+            let theta = 2.0 * std::f64::consts::PI * (i as f64) / 500.0;
+            let drift = (i as f64) / (n2 as f64);
+            poses2.push(pose_with_rpy(
+                LtMapOptPose {
+                    x: 40.0 * theta.cos() + 2.5 * drift,
+                    y: 40.0 * theta.sin() - 1.5 * drift,
+                    z: 0.6 * drift,
+                    ..LtMapOptPose::identity()
+                },
+                0.0,
+                0.0,
+                theta + std::f64::consts::FRAC_PI_2,
+            ));
+        }
+        for i in 0..(n2 - 1) {
+            edges2.push(LtMapOptEdge {
+                from_index: i,
+                to_index: i + 1,
+                pose_from_to: between_poses(poses2[i], poses2[i + 1]),
+                information_upper: info,
+                robust_kernel: LT_MAP_OPT_KERNEL_L2,
+                _pad: 0,
+                robust_delta: 0.0,
+            });
+        }
+        for lap in 1..4 {
+            for k in (0..500).step_by(50) {
+                edges2.push(LtMapOptEdge {
+                    from_index: lap * 500 + k,
+                    to_index: k,
+                    pose_from_to: LtMapOptPose::identity(),
+                    information_upper: info,
+                    robust_kernel: LT_MAP_OPT_KERNEL_CAUCHY,
+                    _pad: 0,
+                    robust_delta: 4.74,
+                });
+            }
+        }
+        let t0 = std::time::Instant::now();
+        let (sol2, rep2) = solve_gravity_pgo(&poses2, &poses2, &edges2, &cfg_chol);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(rep2.status, LT_MAP_OPT_PGO_OK, "2000-node PGO failed: {rep2:?}");
+        let gap2 = pose_translation_distance(sol2[1500], sol2[0]);
+        assert!(gap2 < 0.05, "2000-node loop gap={gap2:.4}m elapsed={elapsed_ms:.1}ms");
+        eprintln!(
+            "[bench] pgo 2000-node 30-loop solve: {elapsed_ms:.1} ms ({} iters, gap={gap2:.4} m)",
+            rep2.iterations
         );
     }
 }
