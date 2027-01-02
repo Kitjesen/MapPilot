@@ -33,16 +33,17 @@ Official ISPRS evaluator (`eval_ref/eval/{coords,readers,metrics,transform_imu_t
 | | LingTu Wave 1–3 baseline | `a69d4542` | Online PGO | `0.214 m` | — | — | `0.159 m` | — | Causal 10 Hz mapping PGO (`raw_map/poses.txt`) |
 | | LingTu Wave 1–3 baseline | `a69d4542` | Offline PGO+HBA | `0.136 m` | — | `0.092 m` | `0.088 m` | Yes | Canopy `TS009/TS010` false-fix leaked into tail |
 | | **LingTu Wave 3.5 (Canopy Burst + Grav + HBA Gate)** | **`f0350827`** | **Offline PGO+HBA** | **`0.0825 m`** | **`0.044 m`** | **`0.073 m`** | **`0.0564 m`** | **Yes** | **Beats both SOTA on 3D & SE3**; 17/19 CPs `< 10 cm` |
-| | **LingTu Wave 4 (BTC + Clamped WinBA + Online XY Guard)** | **Wave 4** | **Online PGO+BA** | **`0.1979 m`** | — | — | **`0.1509 m`** | **Local** | **New online record** (was `0.214 m / 0.159 m`); offline fresh replay `0.1068 m / 0.0684 m SE3` (18 loops) |
-| | *LingTu Wave 5 (Tight-Coupled IMU Preint Fixed-Lag FGO)* | *In progress* | *Online / Offline* | *Target `< 0.075 m`* | *TBD* | *TBD* | *Target `< 0.050 m`* | *Both* | Route 2 (SO(3) preintegration + online bias calibration) |
+| | **LingTu Wave 4 (BTC + Clamped WinBA + Online XY Guard)** | **`27d0c8b9`** | **Online PGO+BA** | **`0.1979 m`** | `0.1179 m` | `0.1589 m` | **`0.1509 m`** | **Local** | New online record vs Wave 3 (`0.214 m`); fresh offline `0.1068–0.1102 m` (18 loops) |
+| | **LingTu Wave 5 (SO(3) IMU Preint FGO + Online 6-DoF Gravity PGO)** | **Wave 5** | **Online PGO+BA+FGO** | **`0.1186 m`** | **`0.1022 m`** | **`0.0601 m`** | **`0.0901 m`** | **Local** | **-40.1% online 3D / -62.2% online U vs Wave 4** (`-44.5%` vs Wave 3); cantilever-guarded 6-DoF leveling |
+| | **LingTu Wave 5 (Fresh End-to-End Replay)** | **Wave 5** | **Offline PGO+HBA** | **`0.0849 m`** | **`0.0492 m`** | **`0.0692 m`** | **`0.0610 m`** | **Yes** | **New vertical U record (`6.92 cm`)**; 16 loops (`13.6 s`), beats both published SOTA on 3D & SE3 |
 | **`construction_seq2`** (16 CPs: entrance RTK → 60 m GPS-denied hall → return) | `OKVIS-LVIG` (published SOTA) | — | Offline | `0.170 m` | — | — | `0.081 m` | — | Reference SOTA |
 | | `FAST-LIO-SAM` (published) | — | Offline | `0.374 m` | — | — | `0.089 m` | — | Reference SOTA |
 | | LingTu legacy baseline | pre-Wave 1 | Offline | `0.177 m` | — | — | — | — | Prior reference |
 | | LingTu Wave 1–3 baseline | `a69d4542` | Online PGO | `0.181 m` | — | — | `0.058 m` | — | Causal 10 Hz mapping PGO |
 | | LingTu Wave 1–3 baseline | `a69d4542` | Offline PGO+HBA | `0.205 m` | `0.173 m` | `0.150 m` | `0.062 m` | Yes | Free HBA swung cantilevered hall `0.254°` yaw |
 | | **LingTu Wave 3.5 (Canopy Burst + Grav + HBA Gate)** | **`f0350827`** | **Offline PGO+HBA** | **`0.1345 m`** | **`0.072 m`** | **`0.114 m`** | **`0.0507 m`** | **Gated** | **Beats both SOTA on 3D (-21%) & SE3 (-37%)** |
-| | **LingTu Wave 4 (BTC + Clamped WinBA + Online XY Guard)** | **Wave 4** | **Online / Offline** | **`0.1770 m` / `0.1499 m`** | — | — | **`0.0553 m` / `0.0536 m`** | **Local / Gated** | **New online record** (was `0.181 m / 0.058 m`); 19 offline loops |
-| | *LingTu Wave 5 (Tight-Coupled IMU Preint Fixed-Lag FGO)* | *In progress* | *Online / Offline* | *Target `< 0.10 m`* | *TBD* | *Target `< 0.07 m`* | *Target `< 0.045 m`* | *Both* | Route 2 (SO(3) preintegration + online bias calibration) |
+| | **LingTu Wave 4 (BTC + Clamped WinBA + Online XY Guard)** | **`27d0c8b9`** | **Online / Offline** | **`0.1770 m` / `0.1499 m`** | `0.1321 m` / `0.0809 m` | `0.1178 m` / `0.1263 m` | **`0.0553 m` / `0.0536 m`** | **Local / Gated** | New online record (was `0.181 m / 0.058 m`); 19 offline loops |
+| | **LingTu Wave 5 (SO(3) IMU Preint FGO + Cantilever-Guarded 6-DoF)** | **Wave 5** | **Online / Offline** | **`0.1770 m` / `0.1499 m`** | `0.1321 m` / `0.0809 m` | `0.1178 m` / `0.1263 m` | **`0.0553 m` / `0.0536 m`** | **Local / Gated** | Cantilever guard (`diag>=40m, out<=0.35*diag`) blocks 25 m doorway tilt into 60 m hall; 0 regression, beats both SOTA |
 
 ### 2.2 Hilti 2022 `exp14_basement_2` (Pure Indoor GPS-Denied, Multi-Room / Stairs)
 
@@ -50,7 +51,8 @@ Official ISPRS evaluator (`eval_ref/eval/{coords,readers,metrics,transform_imu_t
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: | :--- |
 | Historical `out_exp14_adapt` (`max_layer=4`, `scale_aware=true`) | legacy | `traj_offline_ba_imu.txt` | `3.84 cm` | — | — | — | Frontend profile difference |
 | LingTu Wave 1–2 (`slam.yaml` default) | `52087ec3` | `traj_offline_ba_imu.txt` | `4.84 cm` | `3.12 cm` | `8.94 cm` | `39.5 / 100` | Baseline before Wave 4 online BA / BTC |
-| LingTu Wave 4 (`bin_exp14_adapt`, 0 loops, `slam.yaml` default) | Wave 4 | `traj_online_map_imu.txt` | `4.84 cm` | `3.12 cm` | `8.94 cm` | `39.5 / 100` | 94 kfs, 0 loops (offline BA skipped by `replay_benchmark` when `loop=0`; to be coupled in Wave 5 FGO) |
+| LingTu Wave 4 (`bin_exp14_adapt`, 0 loops, `slam.yaml` default) | `27d0c8b9` | `traj_online_map_imu.txt` | `4.84 cm` | `3.12 cm` | `8.94 cm` | `39.5 / 100` | 94 kfs, 0 loops (offline BA skipped by `replay_benchmark` when `loop=0`) |
+| LingTu Wave 5 (`bin_exp14_adapt`, 0 loops + live `OnlineImuFgo`) | Wave 5 | `traj_online_map_imu.txt` | `4.84 cm` | `3.12 cm` | `8.94 cm` | `39.5 / 100` | 740/740 (100%) scans in `15.7 s`, 94 kfs, 0 regression under live 15-DoF FGO |
 
 ### 2.3 Systems Performance & Memory (L3 Desktop Release)
 
@@ -61,7 +63,7 @@ Official ISPRS evaluator (`eval_ref/eval/{coords,readers,metrics,transform_imu_t
 | Online keyframe point storage (`QuantizedBodyPoint` 6 B `i16`) | **`19.79 MB`** / 647 kfs (`31.33 KB/kf`, **-62.5%**) | `< 50 KB/kf` | `online_backend.rs` |
 | Web Three.js GPU keyframe deformation (`KFC1` + `PGT1`) | **`3.41 ms`** / 500 kfs (**0 VBO reallocs**) | `< 8 ms` | `KeyframeMapLayer.ts` |
 | Offline `optimize_map` (PGO + streaming 2-level BALM2 HBA) | **`14–17 s`** (647–844 kfs) | `< 30 s` | `pipeline.rs` |
-| Unit / contract tests (`f0350827`) | `map_opt_core` **65/65**, `slam_rt` **116/116**, `gateway` **75/75**, Web **1,144/1,144** | 100% green | `cargo test`, `node --test` |
+| Unit / contract tests (Wave 5) | `map_opt_core` **78/78**, `slam_rt` **117/117**, `slamd` check GREEN | 100% green | `cargo test`, `cargo check` |
 
 ---
 
@@ -101,3 +103,6 @@ Primary papers:
 - `3fd4cef8`: Wave 3 (P2-11) — 6-byte `i16` `QuantizedBodyPoint`, streaming window HBA, multi-hour dyadic GNSS thinning.
 - `a69d4542`: Wave 3 (P2-10) — `KFC1` + `PGT1` Zenoh/WS live keyframe mesh + pose-table GPU deformation in Web 3D console.
 - `f0350827`: Wave 3.5 — isolated canopy burst detection, intensive 6-DoF gravity stiffness, `poses.raw.txt`-grounded adaptation, HBA yaw/ENU gate (`stadtgarten_seq2 0.0825 m`, `construction_seq2 0.1345 m`).
+- `ea88a831`: Added Git-tracked SLAM benchmark ledger (`docs/research/slam-backend-benchmark-log.md`).
+- `27d0c8b9`: Wave 4 (Route 1 Voxel-SLAM) — pure-Rust `BTC/STD` 3D triangle loop descriptor (`btc.rs`), two-end clamped sliding-window `BALM2` (`lidar_ba.rs`), decoupled online GNSS multipath screening (`online_backend.rs`).
+- Wave 5 (Route 2 Tight-Coupled FGO) — pure-Rust `SO(3)` manifold IMU preintegration (`imu_preint.rs`), `15-DoF/node` skyline-Cholesky fixed-lag factor graph smoother with Schur-complement marginalization (`fgo_smoother.rs`), live `OnlineImuFgo` coordinator (`online_fgo.rs`), and cantilever-guarded causal online 6-DoF gravity-calibrated PGO (`online_backend.rs`, cutting `stadtgarten_seq2` online 3D RMSE `-40.1%` to `0.1186 m`, online U `-62.2%` to `0.0601 m`, and fresh offline U to `0.0692 m` / 3D `0.0849 m`).

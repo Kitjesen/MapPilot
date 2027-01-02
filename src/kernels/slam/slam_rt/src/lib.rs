@@ -21,6 +21,7 @@ pub mod map_icp;
 pub mod map_tracking_health;
 pub mod mode_switch;
 pub mod native_relocalizer;
+pub mod online_fgo;
 pub mod online_loop;
 pub mod profile;
 pub mod relocalization_gate;

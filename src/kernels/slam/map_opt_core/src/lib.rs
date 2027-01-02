@@ -7,8 +7,10 @@ pub mod assembly;
 pub mod btc;
 pub mod cloud_io;
 pub mod constraints;
+pub mod fgo_smoother;
 pub mod georef;
 pub mod gnss_adaptive;
+pub mod imu_preint;
 pub mod lidar_ba;
 pub mod loop_icp;
 pub mod map;
@@ -21,6 +23,11 @@ pub mod se3;
 pub mod vgicp;
 
 pub use btc::{extract_btc_frame, BtcFrame, BtcIndex, BtcMatch, BtcPlane, BtcTriangle};
+pub use fgo_smoother::{
+    default_fgo_imu_noise, gravity_tilt_angle_rad, lidar_residual_and_jacobians, FgoConfig,
+    FgoGnssFactor, FgoKernel, FgoLidarFactor, FgoNode, FgoReport, FgoZuptFactor,
+    FixedLagImuSmoother, GaussianPrior15,
+};
 pub use georef::{
     enu_to_lla, estimate_4dof_enu_to_map, lla_to_ecef, lla_to_enu, read_georef_json,
     read_gnss_priors_txt, write_georef_json, write_gnss_priors_txt, GnssKeyframePrior, MapGeoRef,
@@ -28,6 +35,9 @@ pub use georef::{
 };
 pub use gnss_adaptive::{
     adapt_gnss_priors_by_lio_consistency, GnssAdaptiveConfig, GnssAdaptiveReport,
+};
+pub use imu_preint::{
+    so3_right_jacobian, ImuNoiseParams, ImuPreintegrator, NavState, DEFAULT_GRAVITY_WORLD,
 };
 pub use lidar_ba::{
     hba_passes_safety_gate, run_hba, run_hba_streaming, run_hba_with_cancel, run_lidar_ba,

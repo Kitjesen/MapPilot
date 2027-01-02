@@ -25,9 +25,10 @@ use crate::loop_icp::{
     FlatKdTree, LtMapOptLoopOptions,
 };
 use crate::pgo::{
-    solve_gravity_pgo_with_priors, LtMapOptEdge, LtMapOptGnssPrior, LtMapOptPgoConfig,
-    RobustKernel, LT_MAP_OPT_KERNEL_CAUCHY, LT_MAP_OPT_KERNEL_HUBER, LT_MAP_OPT_KERNEL_L2,
-    LT_MAP_OPT_PGO_OK, LT_MAP_OPT_SOLVER_SPARSE_CHOLESKY,
+    solve_6dof_gravity_pgo_with_priors, solve_gravity_pgo_with_priors, LtMapOptEdge,
+    LtMapOptGnssPrior, LtMapOptGravityPrior, LtMapOptPgoConfig, RobustKernel,
+    LT_MAP_OPT_KERNEL_CAUCHY, LT_MAP_OPT_KERNEL_HUBER, LT_MAP_OPT_KERNEL_L2, LT_MAP_OPT_PGO_OK,
+    LT_MAP_OPT_SOLVER_SPARSE_CHOLESKY,
 };
 use crate::place_rec::{PcmCandidate, PcmVerifier, ScanContext};
 use crate::se3::{
@@ -866,6 +867,7 @@ impl OnlineBackend {
         // Decoupled online GNSS-LIO multipath consistency adaptation (DLIG-SLAM / canopy
         // burst defense): evaluates accumulated RTK priors against clean continuous raw odom
         // without irreversibly mutating `self.gnss_priors`.
+        let mut adapted_3d_gnss: Option<Vec<LtMapOptGnssPrior>> = None;
         let effective_gnss: Vec<LtMapOptGnssPrior> =
             if self.gnss_priors.len() >= 12 && self.current_session_id == 0 {
                 let raw_odom: Vec<LtMapOptPose> = self.frames.iter().map(|f| f.odom).collect();
@@ -887,9 +889,18 @@ impl OnlineBackend {
                     &enu_view,
                     &GnssAdaptiveConfig::default(),
                 );
-                // Online PGO is 4-DoF fixed-gravity (cannot remove initial IMU tilt), so apply
-                // adaptive multipath inflation to horizontal XY while preserving Cauchy-robust
-                // Z anchoring until offline 6-DoF gravity calibration or Wave-5 FGO runs.
+                let full_3d: Vec<LtMapOptGnssPrior> = self
+                    .gnss_priors
+                    .iter()
+                    .zip(adapted.iter())
+                    .map(|(orig, ad)| LtMapOptGnssPrior {
+                        position_info: ad.pos_info,
+                        ..*orig
+                    })
+                    .collect();
+                adapted_3d_gnss = Some(full_3d);
+                // 4-DoF fallback keeps Z un-inflated under Cauchy so uncalibrated startup tilt
+                // cannot plunge if 6-DoF gravity leveling is not yet observable.
                 self.gnss_priors
                     .iter()
                     .zip(adapted.iter())
@@ -901,6 +912,33 @@ impl OnlineBackend {
             } else {
                 self.gnss_priors.clone()
             };
+
+        // Causal online 6-DoF gravity-calibrated PGO: once >= 8 clean open-sky RTK priors span
+        // >= 15 m horizontally, level out initial IMU roll/pitch tilt online using the same
+        // 2-pass Huber -> yaw-invariant median tilt calibration -> intensive Cauchy pipeline
+        // proven offline (leaving GPS-denied indoor halls leveled to true vertical in real time).
+        // Always pass immutable raw `f.odom` (single consistent IMU gravity frame for session 0),
+        // never `f.gravity_ref` which inherits post-leveling `init_pose` on newer frames.
+        if let Some(full_3d_gnss) = adapted_3d_gnss.as_ref() {
+            if online_gnss_supports_6dof_leveling(&self.poses, full_3d_gnss) {
+                let raw_odom_ref: Vec<LtMapOptPose> = self.frames.iter().map(|f| f.odom).collect();
+                if let Some(leveled) = solve_online_6dof_gravity_pgo(
+                    &self.poses,
+                    &raw_odom_ref,
+                    &pgo_edges,
+                    full_3d_gnss,
+                    &cfg,
+                    self.config.huber_k,
+                ) {
+                    self.poses = leveled;
+                    for frame in &mut self.frames {
+                        frame.cached_desc = None;
+                    }
+                    self.rejected_clusters.clear();
+                    return Ok(());
+                }
+            }
+        }
 
         // Two-stage GNC: convex Huber warm-start pulls true meter-scale drift into the inlier
         // basin before redescending Cauchy polishes inliers and zeros conflicting outliers.
@@ -3247,4 +3285,317 @@ mod tests {
             backend.poses()[163]
         );
     }
+
+    // Online 6-DoF gravity calibration must level a 1.0 deg startup IMU tilt across a broad
+    // 60 m outdoor RTK stretch and hold the subsequent 20 m GPS-denied hall flat (< 6 cm Z RMSE).
+    #[test]
+    fn online_gnss_levels_startup_tilt() {
+        use crate::se3::pose_with_rpy;
+
+        let mut backend = OnlineBackend::new(LtMapOptOnlineConfig::default()).unwrap();
+        backend.set_local_window_ba_enabled(false);
+        let cloud: Vec<LtMapOptPoint> = (0..12)
+            .map(|k| LtMapOptPoint {
+                x: (k % 4) as f32 * 1.5 - 2.0,
+                y: (k / 4) as f32 * 1.5 - 1.5,
+                z: 0.5,
+                intensity: 1.0,
+            })
+            .collect();
+
+        let r_tilt = pose_with_rpy(LtMapOptPose::identity(), 0.0, -1.0_f64.to_radians(), 0.0);
+        for i in 0..80usize {
+            let gt = LtMapOptPose {
+                x: i as f64 * 1.0,
+                y: 0.0,
+                z: 0.0,
+                ..Default::default()
+            };
+            let tilted_odom = compose_pose(r_tilt, gt);
+            backend
+                .append(1.0 + i as f64 * 0.5, tilted_odom, &cloud, false, None)
+                .unwrap();
+            if i < 60 {
+                backend.attach_gnss_prior(i, [gt.x, gt.y, gt.z], 0.04, 0.07, None);
+            }
+        }
+        let z_rmse_indoor = (backend.poses()[60..80]
+            .iter()
+            .map(|p| p.z * p.z)
+            .sum::<f64>()
+            / 20.0)
+            .sqrt();
+        assert!(
+            z_rmse_indoor < 0.06,
+            "online 6-DoF gravity PGO failed to level GPS-denied indoor hall: z_rmse={z_rmse_indoor:.4}m"
+        );
+    }
+
+    // Small 20 m outdoor entrance yard + 60 m blind indoor cantilever must stay in 4-DoF
+    // gravity-locked PGO so RTK Z noise at the doorway cannot lever-arm tilt the deep hall.
+    #[test]
+    fn online_gnss_blocks_cantilever_tilt() {
+        let mut backend = OnlineBackend::new(LtMapOptOnlineConfig::default()).unwrap();
+        backend.set_local_window_ba_enabled(false);
+        let cloud: Vec<LtMapOptPoint> = (0..12)
+            .map(|k| LtMapOptPoint {
+                x: (k % 4) as f32 * 1.5 - 2.0,
+                y: (k / 4) as f32 * 1.5 - 1.5,
+                z: 0.5,
+                intensity: 1.0,
+            })
+            .collect();
+
+        for i in 0..80usize {
+            let odom = LtMapOptPose {
+                x: i as f64 * 1.0,
+                y: 0.0,
+                z: 0.0,
+                ..Default::default()
+            };
+            backend
+                .append(1.0 + i as f64 * 0.5, odom, &cloud, false, None)
+                .unwrap();
+            if i < 20 {
+                // Inject 6 cm vertical slope noise across the 20 m doorway (would tilt a 60 m hall by ~18 cm).
+                let z_noise = 0.003 * (i as f64);
+                backend.attach_gnss_prior(i, [odom.x, 0.0, z_noise], 0.04, 0.07, None);
+            }
+        }
+        let max_hall_z = backend.poses()[20..80]
+            .iter()
+            .map(|p| p.z.abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_hall_z < 0.08,
+            "cantilevered hall was falsely tilted by doorway GNSS Z noise: max_z={max_hall_z:.4}m"
+        );
+    }
+}
+
+/// Mirrors `pipeline::gnss_supports_6dof_leveling`: unlock 6-DoF online gravity leveling
+/// only when clean open-sky GNSS spans a broad baseline (`>= 40 m`) without deep blind
+/// indoor cantilevers extending outside the GNSS bounding box (`max_outside <= 0.35 * diag`).
+fn online_gnss_supports_6dof_leveling(
+    poses: &[LtMapOptPose],
+    priors: &[LtMapOptGnssPrior],
+) -> bool {
+    if priors.len() < 10 || poses.len() < 10 {
+        return false;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut clean_n = 0usize;
+    for p in priors {
+        if p.position_info[0] >= 25.0 && p.position_info[2] >= 10.0 {
+            min_x = min_x.min(p.position_xyz[0]);
+            max_x = max_x.max(p.position_xyz[0]);
+            min_y = min_y.min(p.position_xyz[1]);
+            max_y = max_y.max(p.position_xyz[1]);
+            clean_n += 1;
+        }
+    }
+    let diag = (max_x - min_x).hypot(max_y - min_y);
+    if clean_n < 10 || diag < 40.0 {
+        return false;
+    }
+    let mut max_outside = 0.0_f64;
+    for p in poses {
+        let ox = if p.x < min_x {
+            min_x - p.x
+        } else if p.x > max_x {
+            p.x - max_x
+        } else {
+            0.0
+        };
+        let oy = if p.y < min_y {
+            min_y - p.y
+        } else if p.y > max_y {
+            p.y - max_y
+        } else {
+            0.0
+        };
+        max_outside = max_outside.max(ox.hypot(oy));
+    }
+    max_outside <= 0.35 * diag
+}
+
+fn solve_online_6dof_gravity_pgo(
+    init_poses: &[LtMapOptPose],
+    gravity_ref: &[LtMapOptPose],
+    pgo_edges: &[LtMapOptEdge],
+    gnss_priors: &[LtMapOptGnssPrior],
+    cfg: &LtMapOptPgoConfig,
+    huber_k: f64,
+) -> Option<Vec<LtMapOptPose>> {
+    let n = init_poses.len();
+    if n < 2 || gravity_ref.len() != n {
+        return None;
+    }
+    let raw_rots: Vec<Mat3> = gravity_ref.iter().map(|&p| rot_from_pose(p)).collect();
+    let init_grav_w = (1_000.0 / (n as f64).max(1.0)).clamp(0.5, 50.0);
+    let mut grav_priors: Vec<LtMapOptGravityPrior> = raw_rots
+        .iter()
+        .enumerate()
+        .map(|(i, r)| LtMapOptGravityPrior {
+            node_index: i,
+            body_gravity: [r[2][0], r[2][1], r[2][2]],
+            weight: init_grav_w,
+        })
+        .collect();
+
+    // Sequential edges in 4-DoF PGO relax roll/pitch variance alongside yaw (`~0.86 deg/m`)
+    // because 4-DoF locks roll/pitch; restore physical 200 Hz IMU roll/pitch stiffness
+    // (`sigma_rp <= 0.18 deg/kf`) for 6-DoF sequential edges while preserving yaw/XYZ & loop edges.
+    let edges_6dof: Vec<LtMapOptEdge> = pgo_edges
+        .iter()
+        .map(|e| {
+            let mut edge = *e;
+            if edge.to_index == edge.from_index + 1 {
+                edge.information_upper[0] = edge.information_upper[0].max(100_000.0);
+                edge.information_upper[6] = edge.information_upper[6].max(100_000.0);
+            }
+            edge
+        })
+        .collect();
+    let huber_edges: Vec<LtMapOptEdge> = edges_6dof
+        .iter()
+        .map(|e| {
+            if e.robust_kernel == LT_MAP_OPT_KERNEL_CAUCHY {
+                LtMapOptEdge {
+                    robust_kernel: LT_MAP_OPT_KERNEL_HUBER,
+                    robust_delta: huber_k.max(3.0),
+                    ..*e
+                }
+            } else {
+                *e
+            }
+        })
+        .collect();
+    let huber15_gnss: Vec<LtMapOptGnssPrior> = gnss_priors
+        .iter()
+        .map(|g| LtMapOptGnssPrior {
+            robust_kernel: LT_MAP_OPT_KERNEL_HUBER,
+            robust_delta: 15.0,
+            ..*g
+        })
+        .collect();
+    let huber3_gnss: Vec<LtMapOptGnssPrior> = gnss_priors
+        .iter()
+        .map(|g| LtMapOptGnssPrior {
+            robust_kernel: LT_MAP_OPT_KERNEL_HUBER,
+            robust_delta: g.robust_delta.max(3.0),
+            ..*g
+        })
+        .collect();
+
+    let mut pass_cfg = *cfg;
+    pass_cfg.max_iterations = cfg.max_iterations.max(60);
+    let (pass0, rep0) = solve_6dof_gravity_pgo_with_priors(
+        init_poses,
+        &huber_edges,
+        &grav_priors,
+        &huber15_gnss,
+        &pass_cfg,
+    );
+    if rep0.status != LT_MAP_OPT_PGO_OK || pass0.len() != n {
+        return None;
+    }
+    let (pass1, rep1) = solve_6dof_gravity_pgo_with_priors(
+        &pass0,
+        &huber_edges,
+        &grav_priors,
+        &huber3_gnss,
+        &pass_cfg,
+    );
+    if rep1.status != LT_MAP_OPT_PGO_OK || pass1.len() != n {
+        return None;
+    }
+
+    // Calibrate yaw-invariant global startup IMU tilt from clean open-sky inliers.
+    let mut strict_vx = Vec::new();
+    let mut strict_vy = Vec::new();
+    let mut loose_vx = Vec::new();
+    let mut loose_vy = Vec::new();
+    for gp in gnss_priors {
+        let idx = gp.node_index;
+        if idx >= n {
+            continue;
+        }
+        let p = pass1[idx];
+        let dz_abs = (p.z - gp.position_xyz[2]).abs();
+        let err_3d = ((p.x - gp.position_xyz[0]).powi(2)
+            + (p.y - gp.position_xyz[1]).powi(2)
+            + dz_abs * dz_abs)
+            .sqrt();
+        if err_3d > 0.50 {
+            continue;
+        }
+        let r_opt = rot_from_pose(p);
+        let opt_up = [r_opt[2][0], r_opt[2][1], r_opt[2][2]];
+        let v = mat3_vec(&raw_rots[idx], opt_up);
+        if gp.position_info[2] >= 25.0 && err_3d <= 0.25 && dz_abs <= 0.15 {
+            strict_vx.push(v[0]);
+            strict_vy.push(v[1]);
+        }
+        loose_vx.push(v[0]);
+        loose_vy.push(v[1]);
+    }
+    let (mut vx_s, mut vy_s) = if strict_vx.len() >= 3 {
+        (strict_vx, strict_vy)
+    } else {
+        (loose_vx, loose_vy)
+    };
+    if vx_s.len() >= 3 {
+        vx_s.sort_by(|a, b| a.total_cmp(b));
+        vy_s.sort_by(|a, b| a.total_cmp(b));
+        let mut vx = vx_s[vx_s.len() / 2];
+        let mut vy = vy_s[vy_s.len() / 2];
+        let max_sin = 3.0_f64.to_radians().sin();
+        let h_norm = vx.hypot(vy);
+        if h_norm > max_sin {
+            let s = max_sin / h_norm;
+            vx *= s;
+            vy *= s;
+        }
+        let vz = (1.0 - vx * vx - vy * vy).max(1.0e-6).sqrt();
+        let v_tilt_ez = [vx, vy, vz];
+        let cal_grav_w = 200.0_f64;
+        for (i, pr) in grav_priors.iter_mut().enumerate() {
+            let r = &raw_rots[i];
+            pr.body_gravity = [
+                r[0][0] * v_tilt_ez[0] + r[1][0] * v_tilt_ez[1] + r[2][0] * v_tilt_ez[2],
+                r[0][1] * v_tilt_ez[0] + r[1][1] * v_tilt_ez[1] + r[2][1] * v_tilt_ez[2],
+                r[0][2] * v_tilt_ez[0] + r[1][2] * v_tilt_ez[1] + r[2][2] * v_tilt_ez[2],
+            ];
+            pr.weight = cal_grav_w;
+        }
+    }
+
+    let (solved, rep2) = solve_6dof_gravity_pgo_with_priors(
+        &pass1,
+        &edges_6dof,
+        &grav_priors,
+        gnss_priors,
+        &pass_cfg,
+    );
+    if rep2.status != LT_MAP_OPT_PGO_OK || solved.len() != n {
+        return None;
+    }
+    let min_cos_tilt = 4.0_f64.to_radians().cos();
+    for (i, &p) in solved.iter().enumerate() {
+        if !is_valid_pose(p) {
+            return None;
+        }
+        let r = rot_from_pose(p);
+        let up_s = [r[2][0], r[2][1], r[2][2]];
+        let up_r = [raw_rots[i][2][0], raw_rots[i][2][1], raw_rots[i][2][2]];
+        let cos_a = up_s[0] * up_r[0] + up_s[1] * up_r[1] + up_s[2] * up_r[2];
+        if cos_a < min_cos_tilt {
+            return None;
+        }
+    }
+    Some(solved)
 }

@@ -36,6 +36,7 @@ use crate::native_relocalizer::{
     Bbs3dGlobalLocalizer, GlobalLocalizer, NativeRelocalizer, NativeRelocalizerConfig,
     RelocalizationProgress, RelocalizeOutcome, UnavailableGlobalLocalizer,
 };
+use crate::online_fgo::OnlineImuFgo;
 use crate::online_loop::{OnlineLoopBackend, OnlineMappingConfig};
 use crate::profile::{read_profile, YamlValue};
 use crate::relocalization_gate::{
@@ -129,6 +130,7 @@ struct AsyncLoadMapJob {
 pub struct LtlioBackend {
     slam_config: SlamConfig,
     frontend: LtlioFrontend,
+    online_fgo: OnlineImuFgo,
     online_loop: OnlineLoopBackend,
     gnss_fusion: GnssFusionEngine,
     relocalizer: Arc<Mutex<NativeRelocalizer>>,
@@ -765,6 +767,7 @@ impl LtlioBackend {
         let mut backend = Self {
             slam_config: SlamConfig::default(),
             frontend: LtlioFrontend::new(LtlioFrontendConfig::default()),
+            online_fgo: OnlineImuFgo::default(),
             online_loop,
             gnss_fusion: GnssFusionEngine::default(),
             relocalizer: Arc::new(Mutex::new(relocalizer)),
@@ -988,6 +991,26 @@ impl LtlioBackend {
 
     pub fn online_loop(&self) -> &OnlineLoopBackend {
         &self.online_loop
+    }
+
+    pub fn fgo_solve_count(&self) -> u64 {
+        self.online_fgo.solve_count()
+    }
+
+    pub fn fgo_feedback_updates(&self) -> u64 {
+        self.online_fgo.feedback_updates()
+    }
+
+    pub fn fgo_last_tilt_rad(&self) -> f64 {
+        self.online_fgo.last_tilt_rad()
+    }
+
+    pub fn fgo_last_biases(&self) -> ([f64; 3], [f64; 3]) {
+        self.online_fgo.last_biases()
+    }
+
+    pub fn fgo_latest_state(&self) -> Option<lingtu_map_opt_core::imu_preint::NavState> {
+        self.online_fgo.latest_state()
     }
 
     pub fn state(&self) -> SlamState {
@@ -1680,6 +1703,7 @@ impl LtlioBackend {
     fn reset_frontend_keeping_map(&mut self) {
         self.cancel_relocalize_async();
         self.frontend.reset();
+        self.online_fgo.reset();
         self.last_imu_stamp_s = f64::NEG_INFINITY;
         self.last_lidar_stamp_s = f64::NEG_INFINITY;
         self.consecutive_imu_rollbacks = 0;
@@ -1964,9 +1988,33 @@ impl LtlioBackend {
             self.outputs.gnss_fusion_health = self.gnss_fusion.health(scan_out.scan_end_s);
         }
 
-        // Feed online loop-closure backend when actively mapping. Always pass raw
-        // odom-frame `scan_body_pose` so loop-closure corrections are not re-injected
-        // as odometry jumps; anchor explicitly at `map_body` on relocalized/first links.
+        // Step the tight-coupled 15-DoF fixed-lag IMU-LiDAR-GNSS factor graph at keyframe
+        // cadence to maintain smoothed `(R, p, v, bg, ba)` and live gravity-tilt diagnostics
+        // without mutating `LtlioFrontend`'s constant-gravity `odom` frame mid-run (which
+        // would bend `poses.raw.txt` under transient canopy RTK before global leveling).
+        if scan_out.map_ready && scan_out.update_accepted && !scan_out.elevator.active {
+            let map_from_imu_world = self
+                .outputs
+                .map_odom_tf
+                .as_ref()
+                .map(|tf| compose_poses(&tf.pose, &self.frontend_anchor))
+                .unwrap_or(self.frontend_anchor);
+            let fgo_gnss = self.gnss_fusion.latest_mapping_prior(scan_out.scan_end_s, 0.5);
+            let t_imu_body = [
+                self.imu_from_body.x,
+                self.imu_from_body.y,
+                self.imu_from_body.z,
+            ];
+            let _ = self.online_fgo.on_accepted_scan(
+                scan_out.scan_end_s,
+                &scan_out.state,
+                self.frontend.imu_process(),
+                fgo_gnss,
+                &map_from_imu_world,
+                t_imu_body,
+            );
+        }
+
         if active_mapping {
             let is_first = !self.online_loop.has_submitted_keyframe();
             let force = is_first || self.pending_relocalized_link;
@@ -2030,6 +2078,14 @@ impl SlamBackend for LtlioBackend {
             reloc_cfg.chunk_size_m = self.chunk_size_m;
             reloc_cfg.min_points_for_chunking = self.min_points_for_chunking;
             self.frontend.configure(fe_cfg);
+            let noise = self.frontend.config().imu.noise;
+            self.online_fgo.configure_noise(
+                noise.acc_noise_var,
+                noise.gyro_noise_var,
+                noise.acc_bias_rw_var,
+                noise.gyro_bias_rw_var,
+            );
+            self.online_fgo.reset();
             if let Err(err) = self.online_loop.configure(om_cfg) {
                 return Status::error(format!("online_mapping_config_failed: {err}"));
             }
@@ -3006,6 +3062,7 @@ impl SlamBackend for LtlioBackend {
         self.reloc_progress.reset();
         self.localizing_since = None;
         self.frontend.reset();
+        self.online_fgo.reset();
         self.online_loop.reset();
         self.gnss_fusion.reset_session(self.outputs.map_loaded);
         self.last_imu_stamp_s = f64::NEG_INFINITY;

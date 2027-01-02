@@ -682,6 +682,40 @@ impl LtlioFrontend {
         }
     }
 
+    /// Applies an atomic, physics-consistent `(bw, ba, g)` calibration update from the
+    /// tight-coupled fixed-lag FGO smoother at `stamp_s` and re-integrates buffered tail IMU.
+    pub fn apply_fgo_calibration(
+        &mut self,
+        stamp_s: f64,
+        bw: [f64; 3],
+        ba: [f64; 3],
+        g: [f64; 3],
+    ) -> bool {
+        if !self.imu.is_initialized()
+            || !stamp_s.is_finite()
+            || !bw.iter().all(|v| v.is_finite())
+            || !ba.iter().all(|v| v.is_finite())
+            || !g.iter().all(|v| v.is_finite())
+        {
+            return false;
+        }
+        let g_norm_ref = self.imu.gravity_norm();
+        let g_norm_new = norm3(g);
+        if !(g_norm_ref > 1.0) || (g_norm_new - g_norm_ref).abs() > 0.05 * g_norm_ref {
+            return false;
+        }
+        let Some(mut state) = self.imu.get_state_at_t(stamp_s) else {
+            return false;
+        };
+        if state.in_elevator != 0 {
+            return false;
+        }
+        state.bw = bw;
+        state.ba = ba;
+        state.g = g;
+        self.imu.set_state_at_t(stamp_s, state, false)
+    }
+
     pub fn set_elevator(&mut self, active: bool) -> Status {
         if self.cfg.elevator_mode == "off" {
             return Status::error("elevator_disabled");
