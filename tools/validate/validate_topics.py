@@ -30,6 +30,8 @@ ROOT_DIR = os.path.normpath(os.path.join(SCRIPT_DIR, "..", ".."))
 
 CONFIG_DIR = os.path.join(ROOT_DIR, "config")
 SOURCE_SCAN_PATHS = (
+    os.path.join(ROOT_DIR, "src"),
+    os.path.join(ROOT_DIR, "sim", "runtime"),
     os.path.join(ROOT_DIR, "sim", "scripts"),
 )
 SOURCE_SCAN_EXTENSIONS = (".py", ".launch.py", ".service", ".sh")
@@ -275,28 +277,6 @@ def validate_topic_format_contract(data: dict[str, Any]) -> list[str]:
     return errors
 
 
-def extract_nav_topics_from_yaml(path: str) -> dict[str, list[str]]:
-    """Extract runtime topic strings from a YAML file."""
-
-    with open(path, encoding="utf-8") as f:
-        data = yaml.safe_load(f)
-
-    found: dict[str, list[str]] = {}
-
-    def _walk(obj: Any, prefix: str = "") -> None:
-        if isinstance(obj, dict):
-            for key, value in obj.items():
-                _walk(value, f"{prefix}.{key}" if prefix else str(key))
-        elif isinstance(obj, list):
-            for index, item in enumerate(obj):
-                _walk(item, f"{prefix}[{index}]")
-        elif isinstance(obj, str) and RUNTIME_TOPIC_VALUE_RE.fullmatch(obj):
-            found.setdefault(obj, []).append(prefix)
-
-    _walk(data)
-    return found
-
-
 def _candidate_source_files(paths: tuple[str, ...]) -> list[str]:
     files: list[str] = []
     for root in paths:
@@ -307,7 +287,13 @@ def _candidate_source_files(paths: tuple[str, ...]) -> list[str]:
             continue
         if not os.path.isdir(root):
             continue
-        for dirpath, _, filenames in os.walk(root):
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [
+                d
+                for d in dirnames
+                if d not in {"__pycache__", "target", ".git", "node_modules"}
+                and not d.startswith(".")
+            ]
             for fname in filenames:
                 if fname.endswith(SOURCE_SCAN_EXTENSIONS):
                     files.append(os.path.join(dirpath, fname))
@@ -322,15 +308,11 @@ def extract_nav_topics_from_sources(paths: tuple[str, ...]) -> dict[str, list[tu
         rel_path = os.path.relpath(fpath, ROOT_DIR)
         with open(fpath, encoding="utf-8", errors="ignore") as f:
             for line_no, line in enumerate(f, 1):
+                if "validate-topics: ignore" in line:
+                    continue
                 for match in RUNTIME_TOPIC_LITERAL_RE.finditer(line):
                     found.setdefault(match.group(1), []).append((rel_path, line_no))
     return found
-
-
-def extract_nav_topics_from_launch(directory: str) -> dict[str, list[tuple[str, int]]]:
-    """Extract runtime topic strings from launch files."""
-
-    return extract_nav_topics_from_sources((directory,))
 
 
 def extract_nav_topics_from_config(directory: str) -> dict[str, list[tuple[str, int]]]:

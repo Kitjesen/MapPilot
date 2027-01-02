@@ -20,6 +20,7 @@ from localization.slam_control import (
 from localization.slam_control import (
     normalize_slam_action as _normalize_slam_action,
 )
+from runtime.registry import register
 
 _TIMEOUT_MESSAGE = "等待定位响应超时，结果尚未确认；定位可能仍在运行，请查看定位状态后再操作。"
 
@@ -140,6 +141,11 @@ def _run_control(
     )
 
 
+@register(
+    "relocalization",
+    "native_slam",
+    description="Native saved-map relocalization over liblingtu_nav_client",
+)
 class NativeSlamRelocalizationService:
     """RelocalizationService backed by liblingtu_nav_client with explicit slamctl test fallback."""
 

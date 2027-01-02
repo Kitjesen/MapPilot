@@ -535,3 +535,59 @@ def test_production_ros_bridges_use_external_adapter_context_import_path() -> No
             violations.append(f"{rel}: imports runtime.ros2_context")
 
     assert violations == [], "\n".join(violations)
+
+
+# Verify nav.adapters.native.abi aliases transport.native_client cleanly.
+def test_native_client_alias() -> None:
+    import nav.adapters.native.abi as legacy_abi
+    import transport.native_client as canonical_client
+
+    assert legacy_abi is canonical_client
+    assert "localization/slam_control.py" not in COMPOSITION_EXCEPTIONS
+
+
+# Verify Gateway discovers NativeSlamRelocalizationService on cold boot without manual plugin_catalog import.
+def test_relocalization_cold_boot() -> None:
+    import os
+    import subprocess
+    import sys
+
+    script = (
+        "from lingtu.assembly.host.stacks.gateway import gateway; "
+        "from gateway.services import module_refs; "
+        "from runtime.registry import get; "
+        "gateway(enable_teleop=False); "
+        "cls = get('relocalization', 'native_slam'); "
+        "cls.available = lambda self: True; "
+        "svc = module_refs._native_relocalization_service(); "
+        "assert isinstance(svc, cls), f'unexpected relocalization service: {svc!r}'"
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(SRC)
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=str(ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr or result.stdout
+    assert "localization" in BOUNDARY_RULES["gateway"]
+
+
+# Verify runtime.msgs.sensor discovers loaded vision_core without importing kernels.
+def test_sensor_voxel_hook(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    from runtime.msgs import sensor
+
+    sentinel = object()
+    monkeypatch.delenv("LINGTU_VISION_CORE_DISABLE", raising=False)
+    monkeypatch.setitem(sys.modules, "lingtu_vision_core", SimpleNamespace(voxel_first_indices=sentinel))
+    assert sensor._get_voxel_first_indices_fn() is sentinel
+
+    monkeypatch.setenv("LINGTU_VISION_CORE_DISABLE", "1")
+    assert sensor._get_voxel_first_indices_fn() is None
+    assert "kernels" in BOUNDARY_RULES["runtime"]

@@ -29,17 +29,11 @@ if ! command -v cargo >/dev/null 2>&1; then
   exit 2
 fi
 
-CARGO_ARGS=(--release)
+CARGO_ARGS=(--release "${LINGTU_CARGO_COMMON_ARGS[@]}")
 PROFILE_DIR="release"
 if [[ "${BUILD_TYPE}" == "Debug" || "${BUILD_TYPE}" == "debug" ]]; then
-  CARGO_ARGS=()
+  CARGO_ARGS=("${LINGTU_CARGO_COMMON_ARGS[@]}")
   PROFILE_DIR="debug"
-fi
-if [[ "${LINGTU_CARGO_OFFLINE:-0}" == "1" ]]; then
-  CARGO_ARGS+=(--offline)
-fi
-if [[ -n "${LINGTU_BUILD_JOBS:-}" ]]; then
-  CARGO_ARGS+=(--jobs "${LINGTU_BUILD_JOBS}")
 fi
 if [[ "${BACKEND}" == "go2" ]]; then
   export LINGTU_UNITREE_SDK2_PREFIX="${LINGTU_UNITREE_SDK2_PREFIX:-/opt/unitree_robotics}"

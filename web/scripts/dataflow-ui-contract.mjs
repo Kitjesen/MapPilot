@@ -26,8 +26,8 @@ function functionBody(source, name) {
 
 const [
   packageJson,
-  app,
   topbar,
+  settingsMenu,
   api,
   types,
   view,
@@ -35,8 +35,8 @@ const [
   readme,
 ] = await Promise.all([
   text('package.json'),
-  text('src/App.tsx'),
   text('src/components/Topbar.tsx'),
+  text('src/components/SettingsMenu.tsx'),
   text('src/services/api.ts'),
   text('src/types/index.ts'),
   text('src/components/RuntimeDataflowView.tsx'),
@@ -59,7 +59,7 @@ ensure(!has(types, "runtime_switch?: string"), failures, 'ClientLinks must not e
 ensure(has(types, "field_check?: string"), failures, 'ClientLinks must type field_check')
 ensure(has(types, "real_runtime_evidence_latest?: string"), failures, 'ClientLinks must type real_runtime_evidence_latest')
 ensure(has(types, "inspection_acceptance?: string"), failures, 'ClientLinks must type inspection_acceptance')
-ensure(has(types, "export type Tab = 'console' | 'scene' | 'map' | 'slam' | 'dataflow' | 'inspection'"), failures, 'Tab union must include dataflow and inspection')
+ensure(has(types, "export type Tab = 'mapping' | 'scene' | 'map'"), failures, 'Tab union must match workspace tabs (mapping | scene | map)')
 ensure(has(types, 'export interface RuntimeDataflowResponse'), failures, 'RuntimeDataflowResponse type missing')
 ensure(has(types, 'export interface RuntimeDataflowTopicDetailResponse'), failures, 'RuntimeDataflowTopicDetailResponse type missing')
 ensure(has(types, 'export interface RuntimeDataflowSubscribeRequest'), failures, 'RuntimeDataflowSubscribeRequest type missing')
@@ -71,12 +71,11 @@ ensure(has(types, 'export interface RealRuntimeEvidenceLatestResponse'), failure
 ensure(has(types, 'export interface ProductFieldCheckResponse'), failures, 'ProductFieldCheckResponse type missing')
 ensure(has(types, 'stage_evidence: RuntimeDataflowStageEvidence[]'), failures, 'RuntimeDataflowResponse must type stage_evidence')
 
-ensure(has(app, "import { RuntimeDataflowView }"), failures, 'App must import RuntimeDataflowView')
-ensure(has(app, "import { InspectionWorkbench }"), failures, 'App must import InspectionWorkbench')
-ensure(has(app, "activeTab === 'dataflow'"), failures, 'App must render dataflow tab panel')
-ensure(has(app, "activeTab === 'inspection'"), failures, 'App must render inspection tab panel')
-ensure(has(topbar, "key: 'dataflow'"), failures, 'Topbar must expose dataflow tab')
-ensure(has(topbar, "key: 'inspection'"), failures, 'Topbar must expose inspection tab')
+ensure(has(settingsMenu, "import('./RuntimeDataflowView')"), failures, 'SettingsMenu must lazy-import RuntimeDataflowView')
+ensure(has(settingsMenu, "value: 'dataflow'"), failures, 'SettingsMenu must expose dataflow diagnostic tool')
+ensure(has(settingsMenu, "activeDebugTool.value === 'dataflow' && <RuntimeDataflowView"), failures, 'SettingsMenu must render RuntimeDataflowView for dataflow tool')
+ensure(has(topbar, '<SettingsMenu'), failures, 'Topbar must mount SettingsMenu')
+ensure(has(topbar, '<InspectionPlansButton'), failures, 'Topbar must expose InspectionPlansButton')
 
 const summaryApi = functionBody(api, 'fetchRuntimeDataflow')
 const detailApi = functionBody(api, 'fetchRuntimeDataflowTopic')

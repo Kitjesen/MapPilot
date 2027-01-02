@@ -84,6 +84,15 @@ def gateway(
             gateway_config["observations"] = Observations(environment)
     bp.add(GatewayModule, alias="GatewayModule", **gateway_config)
 
+    # Ensure the native relocalization backend is registered in runtime.registry
+    # for cold RunPlan.build() / host_builder() callers before Gateway attaches refs.
+    optional_stack_module(
+        "relocalization",
+        "native_slam",
+        seed_group="slam",
+        fallback="localization.adapters.relocalization.NativeSlamRelocalizationService",
+    )
+
     MCPServerModule = optional_stack_module(
         "mcp",
         "server",

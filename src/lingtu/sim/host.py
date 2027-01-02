@@ -52,6 +52,9 @@ def publish_host_readiness(
 def run(stop_event: threading.Event | None = None) -> int:
     """Build and run the Host described by the current direct-child RunPlan."""
 
+    from lingtu.assembly.host.plugin_catalog import install_builtin_plugin_catalog
+
+    install_builtin_plugin_catalog()
     event = stop_event if stop_event is not None else threading.Event()
     plan, session_root, product_session_id = _load_plan(os.environ)
     system: Any | None = None

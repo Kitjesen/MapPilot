@@ -18,7 +18,7 @@ from gateway.services.inspection_task_lifecycle import create_inspection_task_ti
 from gateway.services.loc_cache import LocCache
 from gateway.services.recording import NativeRecordingService
 from gateway.services.traffic import DEFAULT_SSE_QUEUE_MAXSIZE
-from localization.service import Localization
+from runtime.contracts.localization import Localization
 from runtime.tf.tree import FrameTree
 
 

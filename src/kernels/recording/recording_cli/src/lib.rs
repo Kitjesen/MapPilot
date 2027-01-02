@@ -642,12 +642,13 @@ pub fn inspect_mcap(path: &Path) -> Result<McapInfo, String> {
             .or_else(|| parsed.schemas.get(&ch.schema_id).map(|s| s.name.clone()))
             .unwrap_or_default();
         let count = counts.get(id).copied().unwrap_or(0);
+        let replayable = is_sensor_replay_topic(&canonical) || is_sensor_replay_topic(&ch.topic);
         channels.push(ChannelInfo {
             wire_topic: ch.topic.clone(),
             canonical_topic: canonical,
             idl_type,
             message_count: count,
-            replayable: is_sensor_replay_topic(&ch.topic),
+            replayable,
         });
     }
     channels.sort_by(|a, b| a.canonical_topic.cmp(&b.canonical_topic));

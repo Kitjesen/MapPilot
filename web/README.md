@@ -171,6 +171,7 @@ GATEWAY_URL=http://ROBOT_IP_OR_HOSTNAME:5050 npm run smoke:gateway
 cd web
 npm test
 npm run lint
+npm run smoke:dataflow-ui
 npx tsc -b --pretty false
 npm run build
 ```

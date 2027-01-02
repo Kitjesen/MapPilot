@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from gateway.services.teleop import bind_navigation_commands
-from localization.service import RelocalizationService
+from runtime.contracts.localization import RelocalizationService
 
 
 def attach_module_refs(gw: Any, modules: dict[str, Any]) -> None:
@@ -73,11 +73,16 @@ def _has_relocalization_capability(module: Any) -> bool:
 
 def _native_relocalization_service() -> RelocalizationService | None:
     try:
-        from localization.adapters.relocalization import (
-            NativeSlamRelocalizationService,
-        )
+        from runtime.plugin_seed import seed_registered_plugins
+        from runtime.registry import get as get_registered_plugin
 
-        service = NativeSlamRelocalizationService()
+        try:
+            service_cls = get_registered_plugin("relocalization", "native_slam")
+        except KeyError:
+            seed_registered_plugins(groups=("slam",))
+            service_cls = get_registered_plugin("relocalization", "native_slam")
+
+        service = service_cls()
         return service if service.available() else None
     except Exception:
         return None

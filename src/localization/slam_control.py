@@ -36,7 +36,7 @@ def native_slam_client(client: Any | None = None) -> Any | None:
     """Return an injected or process-wide native nav_client session when configured."""
     if client is not None:
         return client
-    from nav.adapters.native.abi import get_native_command_session
+    from transport.native_client import get_native_command_session
 
     return get_native_command_session(required=False)
 

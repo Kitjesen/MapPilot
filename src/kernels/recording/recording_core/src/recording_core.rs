@@ -315,12 +315,18 @@ pub fn resolve_recording_idl(
 }
 
 fn canonical_topic(topic: &str) -> String {
-    if let Some(rest) = topic.strip_prefix("rt/") {
+    let stripped = if let Some(rest) = topic.strip_prefix("rt/") {
         format!("/{rest}")
     } else if topic.is_empty() || !topic.starts_with('/') {
         format!("/{topic}")
     } else {
         topic.to_string()
+    };
+    // Map compact Zenoh wire keys back to canonical logical topics.
+    match stripped.as_str() {
+        "/camera/depth" => "/camera/depth/image_raw".to_string(),
+        "/camera/info" => "/camera/color/camera_info".to_string(),
+        _ => stripped,
     }
 }
 

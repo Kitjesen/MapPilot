@@ -96,9 +96,7 @@ layers:
 import_boundaries:
   package_forbidden_roots:
     message: [runtime, lingtu, diagnostics, gateway, nav, drivers, perception, decision, localization, memory, transport, kernels]
-    # Note: forbidding localization from gateway requires moving Localization/RelocalizationService
-    # contracts out of src/localization/service.py into src/runtime/contracts/ (phased migration).
-    gateway: [nav, perception, decision, drivers]
+    gateway: [nav, perception, decision, drivers, localization]
     nav: [perception, decision, drivers, gateway]
     perception: [nav, decision, drivers, gateway]
     decision: [nav, drivers, gateway, localization]
@@ -115,6 +113,7 @@ import_boundaries:
       - localization
       - memory
       - lingtu
+      - kernels
     localization:
       - nav
       - perception
@@ -141,7 +140,6 @@ import_boundaries:
       - memory
   composition_exceptions:
     - lingtu/assembly/
-    - localization/slam_control.py
   hardware_compat_forbidden_import_roots:
     - runtime.adapters.ros2
   hardware_compat_forbidden_dirs:

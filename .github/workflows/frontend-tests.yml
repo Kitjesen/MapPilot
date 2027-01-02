@@ -46,6 +46,9 @@ jobs:
         working-directory: ${{ matrix.directory }}
       - run: npm run lint
         working-directory: ${{ matrix.directory }}
+      - run: npm run smoke:dataflow-ui
+        if: matrix.directory == 'web'
+        working-directory: ${{ matrix.directory }}
       - run: npm run build
         working-directory: ${{ matrix.directory }}
         env:

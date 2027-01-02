@@ -18,6 +18,9 @@ logger = logging.getLogger(__name__)
 def run(stop_event: threading.Event | None = None) -> int:
     """Build and run the Host from the RunPlan published by ProductControl."""
 
+    from lingtu.assembly.host.plugin_catalog import install_builtin_plugin_catalog
+
+    install_builtin_plugin_catalog()
     event = stop_event if stop_event is not None else threading.Event()
     plan = _load_plan(os.environ)
     system = plan.build()

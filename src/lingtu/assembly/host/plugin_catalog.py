@@ -31,7 +31,10 @@ BASE_PLUGIN_MODULES: Mapping[str, tuple[str, ...]] = {
         "nav.inspection.service",
         "nav.skills.skills_module",
     ),
-    "slam": ("localization.adapters.status",),
+    "slam": (
+        "localization.adapters.status",
+        "localization.adapters.relocalization",
+    ),
     "perception": (
         "perception.backends",
         "perception.module",

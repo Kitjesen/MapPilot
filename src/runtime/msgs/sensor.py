@@ -16,6 +16,7 @@ from __future__ import annotations
 import math
 import os
 import struct
+import sys
 import time
 from dataclasses import dataclass, field
 from enum import Enum
@@ -188,8 +189,6 @@ _ROS_IMAGE_ENCODING = {
 
 _CV2_SENTINEL = object()
 _CV2_MOD: Any = _CV2_SENTINEL
-_RUST_VOXEL_FIRST_SENTINEL = object()
-_RUST_VOXEL_FIRST: Any = _RUST_VOXEL_FIRST_SENTINEL
 
 
 def _get_cv2() -> Any:
@@ -212,14 +211,10 @@ def _swap_rb(data: Any) -> Any:
 
 
 def _get_voxel_first_indices_fn() -> Any:
-    global _RUST_VOXEL_FIRST
-    if _RUST_VOXEL_FIRST is _RUST_VOXEL_FIRST_SENTINEL:
-        try:
-            from kernels.perception.vision_core.loader import load_vision_fn
-            _RUST_VOXEL_FIRST = load_vision_fn("voxel_first_indices", None)
-        except Exception:
-            _RUST_VOXEL_FIRST = None
-    return _RUST_VOXEL_FIRST
+    if os.environ.get("LINGTU_VISION_CORE_DISABLE", "").strip().lower() in ("1", "true", "yes", "on"):
+        return None
+    mod = sys.modules.get("lingtu_vision_core")
+    return getattr(mod, "voxel_first_indices", None) if mod is not None else None
 
 
 def _nv12_to_color(data: Any, *, to_rgb: bool) -> Any:

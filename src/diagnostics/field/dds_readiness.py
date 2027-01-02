@@ -19,7 +19,7 @@ SCHEMA_VERSION = "lingtu.field_readiness_report.v1"
 _WIRE_TOPICS = frozenset(dds_topic_name(topic) for topic in TOPIC_SPECS)
 ROOT = Path(__file__).resolve().parents[3]
 LEGACY_TOPIC_REPLACEMENTS = {
-    "/nav/dog_odometry": "rt/driver/odometry",
+    "/nav/dog_odometry": "rt/driver/odometry",  # validate-topics: ignore (intentional rejection alias)
     "rt/nav/dog_odometry": "rt/driver/odometry",
 }
 

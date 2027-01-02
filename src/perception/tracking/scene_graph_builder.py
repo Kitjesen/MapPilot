@@ -949,6 +949,7 @@ def _compute_spatial_relations_3d(
 
 from kernels.perception.vision_core.loader import load_vision_fn
 
+SpatialRelation = load_vision_fn("SpatialRelation", SpatialRelation)
 _py_dbscan_regions_3d = _dbscan_regions_3d
 _py_compute_spatial_relations_3d = _compute_spatial_relations_3d
 _dbscan_regions_3d = load_vision_fn("dbscan_regions_3d", _py_dbscan_regions_3d)

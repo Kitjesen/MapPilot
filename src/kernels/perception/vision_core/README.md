@@ -18,7 +18,7 @@ Safe (`#![forbid(unsafe_code)]`) Rust PyO3 zero-copy `PyBuffer` compute kernel c
 | `bpu_postprocess` | `nms_by_class`, `decode_yoloe_detections`, `decode_dfl_heads`, `decode_proto_masks` | `src/perception/detection/bpu_detector.py`, `src/perception/detection/yolo_trt.py` |
 | `image_ops` | `laplacian_variance`, `letterbox_resize`, `letterbox_nv12`, `letterbox_bgr_to_nv12`, `letterbox_bgr_to_nchw_f32` | `src/perception/detection/laplacian_filter.py`, `src/perception/detection/bpu_detector.py`, `src/perception/detection/yolo_trt.py` |
 | `tracking` | `geometric_similarity`, `match_detections_3d` | `src/perception/tracking/instance_tracker.py` |
-| `scene_graph` | `dbscan_regions_3d`, `compute_spatial_relations_3d`, `compute_spatial_relations_objects`, `SpatialRelation` | `src/perception/tracking/scene_graph_builder.py`, `src/runtime/msgs/scene.py` |
+| `scene_graph` | `dbscan_regions_3d`, `compute_spatial_relations_3d`, `compute_spatial_relations_objects`, `SpatialRelation` | `src/perception/tracking/scene_graph_builder.py` |
 | `semantic_mem` | `SceneMemoryCore` for landmark updates, room inference and visited nodes | `src/decision/semantic_navigation/scene_memory.py` |
 | `frontiers` | `extract_frontier_clusters`, `tsp_sort_order`, `score_frontiers_numeric` | `src/decision/frontiers/scorer.py` |
 | `goals` | `select_next_target_index` | `src/decision/goals/resolver.py` |

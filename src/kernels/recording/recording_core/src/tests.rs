@@ -204,7 +204,13 @@ fn dds_plans_and_replay_safety() {
 
     assert!(is_sensor_replay_topic("/imu/raw"));
     assert!(is_sensor_replay_topic("rt/slam/registered_cloud"));
+    assert!(is_sensor_replay_topic("/camera/depth/image_raw"));
+    assert!(is_sensor_replay_topic("rt/camera/depth"));
+    assert!(is_sensor_replay_topic("/camera/color/camera_info"));
+    assert!(is_sensor_replay_topic("rt/camera/info"));
     assert!(!is_sensor_replay_topic("/nav/cmd_vel"));
+    assert!(!is_sensor_replay_topic("rt/driver/control_state"));
+    assert!(!is_sensor_replay_topic("rt/camera/color"));
     assert!(validate_replay_domain(84, false).is_empty());
     assert!(!validate_replay_domain(0, false).is_empty());
     assert!(validate_replay_domain(0, true).is_empty());

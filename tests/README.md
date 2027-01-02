@@ -38,8 +38,8 @@ python -m pytest tests/docs/ tests/contracts/ tests/runtime/test_runtime_graph_c
 # Rust workspace unit & contract tests (38 default-members; target-dir set in .cargo/config.toml)
 cargo test
 
-# Web unit tests, lint, typecheck, and build
-npm --prefix web test && npm --prefix web run lint && npm --prefix web run build
+# Web unit tests, lint, dataflow contract smoke, typecheck, and build
+npm --prefix web test && npm --prefix web run lint && npm --prefix web run smoke:dataflow-ui && npm --prefix web run build
 ```
 
 ## Field No-Motion & Gateway Diagnostics
