@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use lingtu_map_opt_core::cloud_io::{
     read_point_cloud, read_poses, write_pcd_binary, write_poses, write_transformed_clouds_pcd,
@@ -908,14 +909,16 @@ impl OnlineLoopCore {
     }
 }
 
+struct QueuedAppend {
+    stamp_s: f64,
+    odom_pose: Pose3d,
+    initial_map_pose: Option<Pose3d>,
+    cloud: Arc<Cloud>,
+    relocalized: bool,
+}
+
 enum WorkerCmd {
-    Append {
-        stamp_s: f64,
-        odom_pose: Pose3d,
-        initial_map_pose: Option<Pose3d>,
-        cloud: Arc<Cloud>,
-        relocalized: bool,
-    },
+    Wake,
     Snapshot(mpsc::Sender<SaveArchiveSnapshot>),
     OptimizedPoses(mpsc::Sender<Vec<Pose3d>>),
     LoadCloud(usize, mpsc::Sender<Result<Option<Arc<[LtMapOptPoint]>>, String>>),
@@ -936,10 +939,13 @@ struct OnlineLoopWorker {
     in_flight: Arc<AtomicUsize>,
     dropped_async: Arc<AtomicUsize>,
     pending_discontinuity: Arc<AtomicBool>,
+    append_queue: Arc<Mutex<VecDeque<QueuedAppend>>>,
     map_frame: String,
 }
 
 const ASYNC_WORKER_QUEUE_CAP: usize = 16;
+const ASYNC_FORCED_QUEUE_CAP: usize = 64;
+const ASYNC_PREVIEW_MIN_INTERVAL: Duration = Duration::from_millis(800);
 
 impl OnlineLoopWorker {
     fn spawn(core: OnlineLoopCore, map_frame: String) -> Self {
@@ -956,50 +962,79 @@ impl OnlineLoopWorker {
         let in_flight = Arc::new(AtomicUsize::new(0));
         let dropped_async = Arc::new(AtomicUsize::new(0));
         let pending_discontinuity = Arc::new(AtomicBool::new(false));
+        let append_queue: Arc<Mutex<VecDeque<QueuedAppend>>> =
+            Arc::new(Mutex::new(VecDeque::with_capacity(ASYNC_WORKER_QUEUE_CAP)));
         let (tx, rx) = mpsc::sync_channel::<WorkerCmd>(ASYNC_WORKER_QUEUE_CAP);
 
         let pub_w = Arc::clone(&published);
         let inflight_w = Arc::clone(&in_flight);
         let dropped_w = Arc::clone(&dropped_async);
         let discont_w = Arc::clone(&pending_discontinuity);
+        let queue_w = Arc::clone(&append_queue);
         let frame_w = map_frame.clone();
         let handle = thread::Builder::new()
             .name("lt-online-loop".to_owned())
             .spawn(move || {
                 let mut core = core;
-                while let Ok(cmd) = rx.recv() {
-                    match cmd {
-                        WorkerCmd::Append {
-                            stamp_s,
-                            odom_pose,
-                            initial_map_pose,
-                            cloud,
-                            relocalized,
-                        } => {
-                            if discont_w.swap(false, Ordering::AcqRel) {
-                                core.needs_stamp_rebase = true;
-                            }
-                            let _ = core.append_keyframe(
-                                stamp_s,
-                                &odom_pose,
-                                initial_map_pose.as_ref(),
-                                &cloud.points,
-                                relocalized,
-                            );
-                            let remaining =
-                                inflight_w.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
-                            let dropped = dropped_w.load(Ordering::Relaxed);
-                            let summary = core.summary(remaining > 0, dropped);
-                            let preview = if core.keyframes.is_empty() {
-                                None
-                            } else {
-                                Some(Arc::new(core.preview_cloud(stamp_s, &frame_w)))
-                            };
-                            if let Ok(mut g) = pub_w.lock() {
-                                g.summary = summary;
-                                g.preview = preview;
-                            }
+                let mut last_preview_at: Option<Instant> = None;
+                let mut last_preview_optimizations = core.optimizations;
+                let run_append = |core: &mut OnlineLoopCore,
+                                  last_preview_at: &mut Option<Instant>,
+                                  last_preview_optimizations: &mut usize,
+                                  stamp_s: f64,
+                                  odom_pose: &Pose3d,
+                                  initial_map_pose: Option<&Pose3d>,
+                                  cloud: &Cloud,
+                                  relocalized: bool| {
+                    if discont_w.swap(false, Ordering::AcqRel) {
+                        core.needs_stamp_rebase = true;
+                    }
+                    let _ = core.append_keyframe(
+                        stamp_s,
+                        odom_pose,
+                        initial_map_pose,
+                        &cloud.points,
+                        relocalized,
+                    );
+                    let remaining =
+                        inflight_w.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
+                    let dropped = dropped_w.load(Ordering::Relaxed);
+                    let summary = core.summary(remaining > 0, dropped);
+                    let loop_optimized = core.optimizations > *last_preview_optimizations;
+                    let preview_due = loop_optimized
+                        || last_preview_at
+                            .is_none_or(|t| t.elapsed() >= ASYNC_PREVIEW_MIN_INTERVAL);
+                    let new_preview = if core.keyframes.is_empty() {
+                        Some(None)
+                    } else if preview_due {
+                        *last_preview_at = Some(Instant::now());
+                        *last_preview_optimizations = core.optimizations;
+                        Some(Some(Arc::new(core.preview_cloud(stamp_s, &frame_w))))
+                    } else {
+                        None
+                    };
+                    if let Ok(mut g) = pub_w.lock() {
+                        g.summary = summary;
+                        if let Some(preview) = new_preview {
+                            g.preview = preview;
                         }
+                    }
+                };
+                while let Ok(cmd) = rx.recv() {
+                    while let Some(item) = queue_w.lock().ok().and_then(|mut q| q.pop_front()) {
+                        run_append(
+                            &mut core,
+                            &mut last_preview_at,
+                            &mut last_preview_optimizations,
+                            item.stamp_s,
+                            &item.odom_pose,
+                            item.initial_map_pose.as_ref(),
+                            &item.cloud,
+                            item.relocalized,
+                        );
+                    }
+                    match cmd {
+                        WorkerCmd::Wake => {}
                         WorkerCmd::Snapshot(reply) => {
                             let _ = reply.send(core.snapshot_for_save());
                         }
@@ -1015,6 +1050,8 @@ impl OnlineLoopWorker {
                             let preview = if core.keyframes.is_empty() {
                                 None
                             } else {
+                                last_preview_at = Some(Instant::now());
+                                last_preview_optimizations = core.optimizations;
                                 let ts = core.keyframes.last().map(|k| k.stamp_s).unwrap_or(0.0);
                                 Some(Arc::new(core.preview_cloud(ts, &frame_w)))
                             };
@@ -1038,6 +1075,7 @@ impl OnlineLoopWorker {
             in_flight,
             dropped_async,
             pending_discontinuity,
+            append_queue,
             map_frame,
         }
     }
@@ -1284,27 +1322,39 @@ impl OnlineLoopBackend {
                 )
                 .is_ok();
         };
-        let cmd = WorkerCmd::Append {
-            stamp_s,
-            odom_pose: *odom_pose,
-            initial_map_pose: initial_map_pose.copied(),
-            cloud,
-            relocalized,
-        };
-        let sent = if force {
-            worker.tx.send(cmd).is_ok()
-        } else {
-            match worker.tx.try_send(cmd) {
-                Ok(()) => true,
-                Err(mpsc::TrySendError::Full(_)) => {
+        // Single chronological FIFO queue guarantees monotonic keyframe order and
+        // never blocks the 50 Hz sensor thread even when `force == true`.
+        let mut accounted_in_flight = false;
+        let sent = if let Ok(mut q) = worker.append_queue.lock() {
+            if !force && q.len() >= ASYNC_WORKER_QUEUE_CAP {
+                worker.dropped_async.fetch_add(1, Ordering::Relaxed);
+                false
+            } else {
+                if q.len() >= ASYNC_FORCED_QUEUE_CAP {
+                    let _ = q.pop_front();
                     worker.dropped_async.fetch_add(1, Ordering::Relaxed);
-                    false
+                    accounted_in_flight = true;
                 }
-                Err(mpsc::TrySendError::Disconnected(_)) => false,
+                q.push_back(QueuedAppend {
+                    stamp_s,
+                    odom_pose: *odom_pose,
+                    initial_map_pose: initial_map_pose.copied(),
+                    cloud,
+                    relocalized,
+                });
+                drop(q);
+                match worker.tx.try_send(WorkerCmd::Wake) {
+                    Ok(()) | Err(mpsc::TrySendError::Full(_)) => true,
+                    Err(mpsc::TrySendError::Disconnected(_)) => false,
+                }
             }
+        } else {
+            false
         };
         if sent {
-            worker.in_flight.fetch_add(1, Ordering::AcqRel);
+            if !accounted_in_flight {
+                worker.in_flight.fetch_add(1, Ordering::AcqRel);
+            }
             let adj_stamp = if self.local_needs_rebase {
                 let off = match self.last_submitted_stamp_s {
                     Some(last) if stamp_s <= last => (last - stamp_s) + 0.1,
@@ -2475,5 +2525,38 @@ mod tests {
         assert!(manifest.contains("complete 1"), "manifest={manifest}");
         assert!(manifest.contains("dropped_count 0"), "manifest={manifest}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Forced async submission must never block the caller thread even when the channel is saturated.
+    #[test]
+    fn forced_submit_never_blocks() {
+        let mut cfg = OnlineMappingConfig::default();
+        cfg.online_config.min_time_s = 1000.0;
+        let mut ol = OnlineLoopBackend::new(cfg).unwrap();
+        ol.enable_async_worker("map".to_owned());
+
+        let cloud = Arc::new(Cloud {
+            stamp_s: 1.0,
+            frame_id: "body".to_owned(),
+            points: room_body_cloud(&Pose3d::default()),
+        });
+        let t0 = Instant::now();
+        for i in 0..32 {
+            let pose = Pose3d::translation(i as f64 * 0.5, 0.0, 0.0);
+            let _ = ol.submit_keyframe_async(
+                1.0 + i as f64,
+                &pose,
+                None,
+                Arc::clone(&cloud),
+                false,
+                i == 31,
+            );
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "forced async submit stalled caller"
+        );
+        ol.flush_worker();
+        assert!(ol.summary().keyframes >= 1);
     }
 }

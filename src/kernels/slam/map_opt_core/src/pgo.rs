@@ -1292,13 +1292,28 @@ pub fn solve_gravity_pgo_with_gnss_alignment(
                 mp
             })
             .collect();
+        let pass_edges: Vec<LtMapOptEdge> = if pass < 2 {
+            edges
+                .iter()
+                .map(|e| {
+                    let mut edge = *e;
+                    if edge.robust_kernel == LT_MAP_OPT_KERNEL_CAUCHY {
+                        edge.robust_kernel = LT_MAP_OPT_KERNEL_HUBER;
+                        edge.robust_delta = edge.robust_delta.max(3.0);
+                    }
+                    edge
+                })
+                .collect()
+        } else {
+            edges.to_vec()
+        };
         let mut pass_cfg = *config;
         pass_cfg.max_iterations = config.max_iterations.max(min_iters);
         pass_cfg.relative_error_tol = config.relative_error_tol.max(min_rel_tol);
         let (solved, rep) = solve_gravity_pgo_with_priors(
             &cur_poses,
             gravity_ref,
-            edges,
+            &pass_edges,
             &map_priors,
             true,
             &pass_cfg,
@@ -2107,12 +2122,27 @@ pub fn solve_6dof_gravity_pgo_with_gnss_alignment(
                 mp
             })
             .collect();
+        let pass_edges: Vec<LtMapOptEdge> = if pass < 2 {
+            edges
+                .iter()
+                .map(|e| {
+                    let mut edge = *e;
+                    if edge.robust_kernel == LT_MAP_OPT_KERNEL_CAUCHY {
+                        edge.robust_kernel = LT_MAP_OPT_KERNEL_HUBER;
+                        edge.robust_delta = edge.robust_delta.max(3.0);
+                    }
+                    edge
+                })
+                .collect()
+        } else {
+            edges.to_vec()
+        };
         let mut pass_cfg = *config;
         pass_cfg.max_iterations = config.max_iterations.max(min_iters);
         pass_cfg.relative_error_tol = config.relative_error_tol.max(min_rel_tol);
         let (solved, rep) = solve_6dof_gravity_pgo_with_priors(
             &cur_poses,
-            edges,
+            &pass_edges,
             &grav_priors,
             &map_priors,
             &pass_cfg,

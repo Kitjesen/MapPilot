@@ -9,7 +9,7 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::assembly::{merge_pose_graph_constraints, select_sequential_bridges};
 use crate::cloud_io::{
@@ -30,7 +30,9 @@ use crate::georef::{
 use crate::gnss_adaptive::{
     adapt_gnss_priors_by_lio_consistency, GnssAdaptiveConfig, GnssAdaptiveReport,
 };
-use crate::lidar_ba::{run_hba, HbaConfig, LidarBaConfig, LidarBaReport};
+use crate::lidar_ba::{
+    hba_passes_safety_gate, run_hba_with_cancel, HbaConfig, LidarBaConfig, LidarBaReport,
+};
 use crate::pgo::{
     connected_pose_indices, solve_6dof_gravity_pgo, solve_6dof_gravity_pgo_with_gnss_alignment,
     solve_gravity_pgo, solve_gravity_pgo_with_gnss_alignment, valid_information_upper,
@@ -529,12 +531,13 @@ fn write_optimization_report(
 /// Validates a saved map bundle, optimizes its pose graph, and atomically publishes
 /// a self-contained optimized bundle to `map.output_dir`.
 pub fn optimize_map(map: &MapArtifacts, options: &OptimizeOptions) -> MapResult {
-    optimize_map_inner(map, options).0
+    optimize_map_inner(map, options, None).0
 }
 
 fn optimize_map_inner(
     map: &MapArtifacts,
     options: &OptimizeOptions,
+    cancel: Option<&AtomicBool>,
 ) -> (MapResult, Option<FloorLevelSummary>) {
     let mut result = check(map);
     if !result.ok {
@@ -712,11 +715,16 @@ fn optimize_map_inner(
                     hba_cfg.ba.gravity_prior_sigma_rad =
                         hba_cfg.ba.gravity_prior_sigma_rad.min(0.008);
                 }
-                if let Ok((ba_kfs, ba_rep)) = run_hba(&keyframes, &clouds_local, &hba_cfg) {
-                    if ba_rep.converged
-                        && ba_rep.initial_plane_cost.is_finite()
-                        && ba_rep.final_plane_cost.is_finite()
-                        && ba_rep.final_plane_cost <= ba_rep.initial_plane_cost
+                if let Ok((ba_kfs, ba_rep)) =
+                    run_hba_with_cancel(&keyframes, &clouds_local, &hba_cfg, cancel)
+                {
+                    if hba_passes_safety_gate(
+                        &keyframes,
+                        &ba_kfs,
+                        &measured_options.geometric_constraints,
+                        &ba_rep,
+                    )
+                    .is_ok()
                     {
                         keyframes = ba_kfs;
                         hba_report = Some(ba_rep);
@@ -892,6 +900,16 @@ pub fn pgo_with_floor_leveling_report(
     constraints: Vec<LtMapOptEdge>,
     allow_floor_leveling: bool,
 ) -> (MapResult, Option<FloorLevelSummary>) {
+    pgo_with_options_report(map, constraints, allow_floor_leveling, None)
+}
+
+/// Runs save-time PGO + optional in-memory floor leveling + cancellable 2-level HBA.
+pub fn pgo_with_options_report(
+    map: &MapArtifacts,
+    constraints: Vec<LtMapOptEdge>,
+    allow_floor_leveling: bool,
+    cancel: Option<&AtomicBool>,
+) -> (MapResult, Option<FloorLevelSummary>) {
     let options = OptimizeOptions {
         strategy: "pgo".to_string(),
         max_iterations: 200,
@@ -900,7 +918,7 @@ pub fn pgo_with_floor_leveling_report(
         allow_floor_leveling,
         ..OptimizeOptions::default()
     };
-    optimize_map_inner(map, &options)
+    optimize_map_inner(map, &options, cancel)
 }
 
 // ============================================================================
@@ -1780,6 +1798,15 @@ pub fn level_map_bundle_in_place_if_tilted(
     map_dir: &Path,
     min_tilt_deg: f64,
 ) -> Result<Option<FloorLevelSummary>, String> {
+    level_map_bundle_in_place_if_tilted_with_cancel(map_dir, min_tilt_deg, None)
+}
+
+/// Same as `level_map_bundle_in_place_if_tilted`, honoring a cooperative cancellation flag.
+pub fn level_map_bundle_in_place_if_tilted_with_cancel(
+    map_dir: &Path,
+    min_tilt_deg: f64,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<FloorLevelSummary>, String> {
     // Never flatten real outdoor RTK/georeferenced slopes.
     if map_dir.join(GNSS_PRIORS_FILENAME).is_file() || map_dir.join(GEOREF_FILENAME).is_file() {
         return Ok(None);
@@ -1821,8 +1848,10 @@ pub fn level_map_bundle_in_place_if_tilted(
     if all_loaded {
         let mut hba_cfg = HbaConfig::default();
         hba_cfg.ba.gravity_prior_sigma_rad = hba_cfg.ba.gravity_prior_sigma_rad.min(0.008);
-        if let Ok((ba_kfs, ba_rep)) = run_hba(&leveled_kfs, &clouds_local, &hba_cfg) {
-            if ba_rep.converged && ba_rep.final_plane_cost <= ba_rep.initial_plane_cost {
+        if let Ok((ba_kfs, ba_rep)) =
+            run_hba_with_cancel(&leveled_kfs, &clouds_local, &hba_cfg, cancel)
+        {
+            if hba_passes_safety_gate(&leveled_kfs, &ba_kfs, &[], &ba_rep).is_ok() {
                 leveled_kfs = ba_kfs;
             }
         }

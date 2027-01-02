@@ -717,10 +717,10 @@ impl GnssFusionEngine {
         let var_xy = base_var_xy * sky_scale;
         let var_z = base_var_z * self.cfg.z_variance_scale.max(1.0) * sky_scale;
 
-        // Record mapping observations whenever actively mapping (used by SaveMap GNC PGO).
+        // Record mapping observations whenever actively mapping on non-degenerate scans.
         // Only record verified RTK_FIXED observations so tree-canopy / doorway Float fixes
         // (1-5 m multipath bias) cannot poison offline georeferencing or pose-graph optimization.
-        if ctx.active_mapping && eff_fix == FIX_TYPE_RTK_FIXED {
+        if ctx.active_mapping && !ctx.lidar_degenerate && eff_fix == FIX_TYPE_RTK_FIXED {
             let pos_std_m = var_xy.sqrt().max(0.015);
             let (enu_yaw_rad, yaw_std_rad) = match accepted_heading {
                 Some(h) if h.fixed => (Some(h.yaw_enu_rad), h.yaw_std_rad),
@@ -2385,5 +2385,34 @@ mod tests {
         assert!(!eng.is_indoor_occluded());
         assert!(eng.georef().is_some(), "2nd open-sky epoch must lock georef");
         assert!(u_out2.is_some());
+    }
+
+    // Active mapping on a degenerate scan must neither hijack map_odom_tf nor record a bad observation.
+    #[test]
+    fn mapping_degenerate_no_hijack() {
+        let mut cfg = GnssFusionConfig::default();
+        cfg.enabled = true;
+        cfg.indoor_ceiling_guard = false;
+        let mut eng = GnssFusionEngine::new(cfg);
+        let origin = [31.23, 121.47, 10.0];
+
+        eng.feed_heading(&make_heading(1.0, 0.0, 0.50, FIX_TYPE_RTK_FIXED));
+        eng.feed_fix(&make_fix(1.0, origin, [0.0, 0.0, 0.0], FIX_TYPE_RTK_FIXED, 0.4));
+        let u = eng.on_lidar_scan(&GnssScanContext {
+            stamp_s: 1.0,
+            odom_body: Pose3d::default(),
+            current_map_odom: None,
+            scan_body: &[],
+            map_loaded: false,
+            active_mapping: true,
+            lidar_degenerate: true,
+            map_tracking_degraded: true,
+        });
+        assert!(u.is_none(), "active mapping must not overwrite map_odom_tf on degenerate scan");
+        assert_eq!(
+            eng.recorded_observation_count(),
+            0,
+            "degenerate mapping scan must not record a GNSS prior"
+        );
     }
 }

@@ -1915,8 +1915,9 @@ impl LtlioBackend {
 
         // Fuse dual-antenna RTK GNSS (active mapping records priors & locks georef without
         // fighting online_loop; mapless / localization modes smoothly steer `map -> odom`).
+        // Never tie `active_mapping` to single-scan `update_accepted`, or a rejected scan
+        // would drop out of active mapping and let GNSS overwrite `map_odom_tf`.
         let active_mapping = scan_out.map_ready
-            && scan_out.update_accepted
             && !self.mapping_paused
             && !self.odometry_only
             && self.mode == SlamMode::Mapping

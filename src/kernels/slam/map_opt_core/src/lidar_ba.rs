@@ -19,9 +19,12 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
 use crate::cloud_io::Keyframe;
 use crate::loop_icp::voxel_downsample;
-use crate::pgo::evaluate_gravity_prior;
+use crate::pgo::{evaluate_gravity_prior, LtMapOptEdge};
 use crate::se3::{
     add3, between_poses, compose_pose, cross3, dot3, fast_map_with_capacity, inverse_pose,
     is_valid_pose, mat3_mul, mat3_t_vec, mat3_transpose, mat3_vec, normalize_pose, pose_from_rt,
@@ -66,11 +69,11 @@ pub struct LidarBaConfig {
     pub min_range_m: f64,
     /// Maximum body-frame point range in meters (default `60.0`).
     pub max_range_m: f64,
-    /// Weak sequential odometry translation sigma in meters (`<= 0` disables; default `0.20`).
+    /// Weak sequential odometry translation sigma in meters (`<= 0` disables; default `0.05`).
     pub odom_trans_sigma_m: f64,
-    /// Weak sequential odometry rotation sigma in radians (`<= 0` disables; default `0.05`).
+    /// Weak sequential odometry rotation sigma in radians (`<= 0` disables; default `0.015`).
     pub odom_rot_sigma_rad: f64,
-    /// Optional soft gravity prior sigma in radians (`<= 0` disables; default `0.10`).
+    /// Optional soft gravity prior sigma in radians (`<= 0` disables; default `0.025`).
     pub gravity_prior_sigma_rad: f64,
     /// Hold keyframe 0 strictly fixed as gauge anchor (`true`), or apply a weak 6-DoF prior (`false`).
     pub fix_first_pose: bool,
@@ -82,6 +85,8 @@ pub struct LidarBaConfig {
     pub lambda_initial: f64,
     /// Levenberg-Marquardt damping scaling factor (default `10.0`).
     pub lambda_factor: f64,
+    /// Optional wall-clock budget in seconds (`<= 0` disables; default `30.0`).
+    pub max_wall_time_s: f64,
 }
 
 impl Default for LidarBaConfig {
@@ -111,6 +116,7 @@ impl Default for LidarBaConfig {
             anchor_rot_sigma_rad: 0.02,
             lambda_initial: 1e-3,
             lambda_factor: 10.0,
+            max_wall_time_s: 30.0,
         }
     }
 }
@@ -2066,6 +2072,11 @@ fn assemble_normal_system_csr(
     }
 }
 
+fn ba_stop_requested(cancel: Option<&AtomicBool>, deadline: Option<Instant>) -> bool {
+    cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+        || deadline.is_some_and(|d| Instant::now() >= d)
+}
+
 fn solve_lm_round(
     voxels: &[PlanarVoxel],
     odom_edges: &[OdomEdge],
@@ -2074,6 +2085,8 @@ fn solve_lm_round(
     states: &mut [(Mat3, [f64; 3])],
     cfg: &LidarBaConfig,
     parallel: bool,
+    cancel: Option<&AtomicBool>,
+    deadline: Option<Instant>,
 ) -> (bool, usize) {
     let n = states.len();
     let free_offset = usize::from(cfg.fix_first_pose);
@@ -2096,6 +2109,9 @@ fn solve_lm_round(
     let mut g0_norm = 0.0_f64;
 
     for iter in 0..cfg.max_iterations {
+        if ba_stop_requested(cancel, deadline) {
+            return (false, iterations);
+        }
         assemble_normal_system_csr(
             &mut sys,
             &mut plans,
@@ -2208,7 +2224,9 @@ pub fn run_lidar_ba(
     clouds_local: &[Vec<LtMapOptPoint>],
     cfg: &LidarBaConfig,
 ) -> Result<(Vec<Keyframe>, LidarBaReport), String> {
-    run_lidar_ba_impl(keyframes, clouds_local, cfg, true)
+    let deadline = (cfg.max_wall_time_s > 0.0)
+        .then(|| Instant::now() + Duration::from_secs_f64(cfg.max_wall_time_s));
+    run_lidar_ba_impl(keyframes, clouds_local, cfg, true, None, deadline)
 }
 
 fn run_lidar_ba_impl(
@@ -2216,6 +2234,8 @@ fn run_lidar_ba_impl(
     clouds_local: &[Vec<LtMapOptPoint>],
     cfg: &LidarBaConfig,
     parallel: bool,
+    cancel: Option<&AtomicBool>,
+    deadline: Option<Instant>,
 ) -> Result<(Vec<Keyframe>, LidarBaReport), String> {
     validate_inputs(keyframes, clouds_local, cfg)?;
 
@@ -2273,6 +2293,10 @@ fn run_lidar_ba_impl(
     let mut last_converged = false;
 
     for round in 0..cfg.outer_rounds {
+        if ba_stop_requested(cancel, deadline) {
+            last_converged = false;
+            break;
+        }
         // On coarse outer rounds, gently relax root planarity ratio to capture larger initial
         // revisit offsets (e.g., 15 cm Z-ramps) before tightening on the final round.
         let is_final_round = round + 1 == cfg.outer_rounds;
@@ -2311,6 +2335,8 @@ fn run_lidar_ba_impl(
             &mut states,
             cfg,
             parallel,
+            cancel,
+            deadline,
         );
         total_iterations += round_iters;
         last_converged = round_conv;
@@ -2422,11 +2448,26 @@ pub fn run_hba(
     clouds_local: &[Vec<LtMapOptPoint>],
     cfg: &HbaConfig,
 ) -> Result<(Vec<Keyframe>, LidarBaReport), String> {
+    run_hba_with_cancel(keyframes, clouds_local, cfg, None)
+}
+
+/// Runs 2-level hierarchical BALM2 with cooperative cancellation and `cfg.ba.max_wall_time_s` budget.
+pub fn run_hba_with_cancel(
+    keyframes: &[Keyframe],
+    clouds_local: &[Vec<LtMapOptPoint>],
+    cfg: &HbaConfig,
+    cancel: Option<&AtomicBool>,
+) -> Result<(Vec<Keyframe>, LidarBaReport), String> {
     validate_inputs(keyframes, clouds_local, &cfg.ba)?;
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err("cancelled".to_string());
+    }
+    let deadline = (cfg.ba.max_wall_time_s > 0.0)
+        .then(|| Instant::now() + Duration::from_secs_f64(cfg.ba.max_wall_time_s));
     let n = keyframes.len();
     let win = cfg.window_size.max((n / 80).clamp(10, 64));
     if n <= win * 2 {
-        return run_lidar_ba(keyframes, clouds_local, &cfg.ba);
+        return run_lidar_ba_impl(keyframes, clouds_local, &cfg.ba, true, cancel, deadline);
     }
 
     // Partition into contiguous windows, folding a tiny tail (< 4 frames) into the last window.
@@ -2469,11 +2510,17 @@ pub fn run_hba(
                         let sub_clouds = &clouds_local[lo..hi];
                         // Run each local window strictly single-threaded inside the outer
                         // window worker pool to eliminate nested OS thread oversubscription.
-                        let (opt_sub, rep) =
-                            match run_lidar_ba_impl(sub_kfs, sub_clouds, local_cfg_ref, false) {
-                                Ok((kfs, r)) if r.final_plane_cost <= r.initial_plane_cost => (kfs, r),
-                                _ => (sub_kfs.to_vec(), LidarBaReport::default()),
-                            };
+                        let (opt_sub, rep) = match run_lidar_ba_impl(
+                            sub_kfs,
+                            sub_clouds,
+                            local_cfg_ref,
+                            false,
+                            cancel,
+                            deadline,
+                        ) {
+                            Ok((kfs, r)) if r.final_plane_cost <= r.initial_plane_cost => (kfs, r),
+                            _ => (sub_kfs.to_vec(), LidarBaReport::default()),
+                        };
                         let anchor_pose = opt_sub[0].pose;
                         let mut merged_pts: Vec<LtMapOptPoint> = Vec::new();
                         for (kf, pts) in opt_sub.iter().zip(sub_clouds.iter()) {
@@ -2535,7 +2582,11 @@ pub fn run_hba(
     if global_cfg.plane_sigma_m > 0.0 {
         global_cfg.plane_sigma_m /= step_scale;
     }
-    let (opt_super, global_rep) = run_lidar_ba(&super_kfs, &super_clouds, &global_cfg)?;
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err("cancelled".to_string());
+    }
+    let (opt_super, global_rep) =
+        run_lidar_ba_impl(&super_kfs, &super_clouds, &global_cfg, true, cancel, deadline)?;
     drop(super_clouds);
 
     // Stage 3: Smooth geodesic SE(3) propagation from M super-keyframes back to all N keyframes.
@@ -2642,15 +2693,35 @@ pub fn run_hba(
     } else {
         None
     };
-    let final_voxels = {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err("cancelled".to_string());
+    }
+    let (pre_voxels, final_voxels) = {
         let stage4_clouds: &[Vec<LtMapOptPoint>] =
             downsampled_clouds.as_deref().unwrap_or(clouds_local);
-        build_planar_voxels(&states, stage4_clouds, &cfg.ba, cfg.ba.eigen_ratio_thresh, true)
+        let pre = build_planar_voxels(
+            &initial_states,
+            stage4_clouds,
+            &cfg.ba,
+            cfg.ba.eigen_ratio_thresh,
+            true,
+        );
+        let post = build_planar_voxels(
+            &states,
+            stage4_clouds,
+            &cfg.ba,
+            cfg.ba.eigen_ratio_thresh,
+            true,
+        );
+        (pre, post)
     };
     drop(downsampled_clouds);
     let mut polish_iters = 0usize;
     let mut converged = global_rep.converged;
-    if cfg.fine_polish_iterations > 0 && !final_voxels.is_empty() {
+    if cfg.fine_polish_iterations > 0
+        && !final_voxels.is_empty()
+        && !ba_stop_requested(cancel, deadline)
+    {
         let mut fine_cfg = cfg.ba.clone();
         fine_cfg.max_iterations = cfg.fine_polish_iterations;
         // Start slightly damped near the HBA basin so iter 0 succeeds without wasted trials.
@@ -2663,6 +2734,8 @@ pub fn run_hba(
             &mut states,
             &fine_cfg,
             true,
+            cancel,
+            deadline,
         );
         polish_iters = p_iters;
         converged = converged || p_conv;
@@ -2677,11 +2750,18 @@ pub fn run_hba(
         eval_plane_metrics(&final_voxels, &initial_states, delta_sq, true);
     let (final_plane_cost, mean_plane_rmse_after_m) =
         eval_plane_metrics(&final_voxels, &states, delta_sq, true);
-    let ground_voxel_count = final_voxels.iter().filter(|v| v.is_ground).count();
-    let total_iters = global_rep.iterations + polish_iters;
-    if total_iters > 0 && final_plane_cost.is_finite() && final_plane_cost < initial_plane_cost {
-        converged = true;
+    // Reject pose warps that worsen planes built on the pre-HBA voxel partition.
+    if !pre_voxels.is_empty() {
+        let (init_on_pre, _) = eval_plane_metrics(&pre_voxels, &initial_states, delta_sq, true);
+        let (final_on_pre, _) = eval_plane_metrics(&pre_voxels, &states, delta_sq, true);
+        if !final_on_pre.is_finite() || final_on_pre > init_on_pre * 1.05 + 1e-6 {
+            converged = false;
+        }
     }
+    if ba_stop_requested(cancel, deadline) {
+        converged = false;
+    }
+    let ground_voxel_count = final_voxels.iter().filter(|v| v.is_ground).count();
 
     let mut out_keyframes = Vec::with_capacity(n);
     for (kf, (r, t)) in keyframes.iter().zip(states.iter()) {
@@ -2708,6 +2788,86 @@ pub fn run_hba(
             mean_plane_rmse_after_m,
         },
     ))
+}
+
+/// Validates HBA pose refinement against physical odometry strain, verified loop-closure
+/// preservation, and bounded global drift so open-loop / stair warps fall back to PGO.
+pub fn hba_passes_safety_gate(
+    initial: &[Keyframe],
+    refined: &[Keyframe],
+    constraints: &[LtMapOptEdge],
+    report: &LidarBaReport,
+) -> Result<(), &'static str> {
+    if initial.len() != refined.len() || initial.is_empty() {
+        return Err("length_mismatch");
+    }
+    if !report.converged
+        || !report.initial_plane_cost.is_finite()
+        || !report.final_plane_cost.is_finite()
+        || report.final_plane_cost > report.initial_plane_cost
+    {
+        return Err("not_converged_or_cost_increased");
+    }
+
+    const MAX_STEP_TRANS_STRAIN_M: f64 = 0.15;
+    const MAX_STEP_ROT_STRAIN_RAD: f64 = 3.5 * std::f64::consts::PI / 180.0;
+
+    let mut traj_len_m = 0.0_f64;
+    for i in 0..initial.len().saturating_sub(1) {
+        let pre_rel = between_poses(initial[i].pose, initial[i + 1].pose);
+        let post_rel = between_poses(refined[i].pose, refined[i + 1].pose);
+        let step_len = (pre_rel.x * pre_rel.x + pre_rel.y * pre_rel.y + pre_rel.z * pre_rel.z).sqrt();
+        traj_len_m += step_len;
+        let diff = between_poses(pre_rel, post_rel);
+        let dt = (diff.x * diff.x + diff.y * diff.y + diff.z * diff.z).sqrt();
+        let dr = {
+            let v = so3_log(&RigidTransform::from_pose(diff).r);
+            (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+        };
+        if !dt.is_finite() || !dr.is_finite() || dt > MAX_STEP_TRANS_STRAIN_M || dr > MAX_STEP_ROT_STRAIN_RAD {
+            return Err("odom_strain_exceeded");
+        }
+    }
+
+    // Verified non-sequential loop edges must not reopen under planar-only BA.
+    for edge in constraints {
+        if edge.from_index.abs_diff(edge.to_index) <= 1
+            || edge.from_index >= initial.len()
+            || edge.to_index >= initial.len()
+        {
+            continue;
+        }
+        let pre_rel = between_poses(initial[edge.from_index].pose, initial[edge.to_index].pose);
+        let post_rel = between_poses(refined[edge.from_index].pose, refined[edge.to_index].pose);
+        let pre_err = between_poses(edge.pose_from_to, pre_rel);
+        let post_err = between_poses(edge.pose_from_to, post_rel);
+        let pre_m = (pre_err.x * pre_err.x + pre_err.y * pre_err.y + pre_err.z * pre_err.z).sqrt();
+        let post_m = (post_err.x * post_err.x + post_err.y * post_err.y + post_err.z * post_err.z).sqrt();
+        let allowed = (pre_m * 1.35 + 0.03).max(0.10);
+        if !post_m.is_finite() || post_m > allowed {
+            return Err("loop_residual_regressed");
+        }
+    }
+
+    // Align refined trajectory at pose 0 and bound global drift relative to PGO baseline.
+    let align0 = compose_pose(initial[0].pose, inverse_pose(refined[0].pose));
+    let mut max_shift_m = 0.0_f64;
+    for (pre, post) in initial.iter().zip(refined.iter()) {
+        let aligned = compose_pose(align0, post.pose);
+        let dx = aligned.x - pre.pose.x;
+        let dy = aligned.y - pre.pose.y;
+        let dz = aligned.z - pre.pose.z;
+        let shift = (dx * dx + dy * dy + dz * dz).sqrt();
+        if !shift.is_finite() {
+            return Err("nonfinite_shift");
+        }
+        max_shift_m = max_shift_m.max(shift);
+    }
+    let max_allowed_shift = (0.50 + 0.025 * traj_len_m).min(2.50);
+    if max_shift_m > max_allowed_shift {
+        return Err("excessive_global_shift");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3533,5 +3693,63 @@ mod tests {
         );
         let end_z_err = (opt_kfs[n - 1].pose.z - true_poses[n - 1].z).abs();
         assert!(end_z_err < 0.02, "expected HBA to close Z drift, got {end_z_err:.4} m");
+        assert!(hba_passes_safety_gate(&drifted_kfs, &opt_kfs, &[], &rep).is_ok());
+    }
+
+    // Safety gate must reject unconstrained stair/open-loop warps and reopened loop edges.
+    #[test]
+    fn hba_gate_rejects_warp() {
+        let kfs: Vec<Keyframe> = (0..10)
+            .map(|i| Keyframe {
+                patch_name: format!("{i}.pcd"),
+                pose: LtMapOptPose {
+                    x: i as f64 * 0.5,
+                    ..Default::default()
+                },
+            })
+            .collect();
+        let good_rep = LidarBaReport {
+            converged: true,
+            iterations: 4,
+            initial_plane_cost: 10.0,
+            final_plane_cost: 5.0,
+            voxel_count: 50,
+            ground_voxel_count: 20,
+            mean_plane_rmse_before_m: 0.04,
+            mean_plane_rmse_after_m: 0.02,
+        };
+        assert!(hba_passes_safety_gate(&kfs, &kfs, &[], &good_rep).is_ok());
+
+        // Single-step odometry tear > 0.15 m.
+        let mut torn = kfs.clone();
+        torn[5].pose.z += 0.25;
+        assert_eq!(
+            hba_passes_safety_gate(&kfs, &torn, &[], &good_rep),
+            Err("odom_strain_exceeded")
+        );
+
+        // Verified loop closure reopened beyond tolerance.
+        let loop_edge = LtMapOptEdge {
+            from_index: 0,
+            to_index: 9,
+            pose_from_to: between_poses(kfs[0].pose, kfs[9].pose),
+            ..Default::default()
+        };
+        let mut warped = kfs.clone();
+        for (i, kf) in warped.iter_mut().enumerate() {
+            kf.pose.z += 0.04 * i as f64; // smooth 4 cm/step (<15cm), 36 cm total loop tear
+        }
+        assert_eq!(
+            hba_passes_safety_gate(&kfs, &warped, &[loop_edge], &good_rep),
+            Err("loop_residual_regressed")
+        );
+
+        // Pre-set cancel flag aborts HBA immediately.
+        let cancel = AtomicBool::new(true);
+        let clouds = vec![vec![LtMapOptPoint::default(); 25]; kfs.len()];
+        assert_eq!(
+            run_hba_with_cancel(&kfs, &clouds, &HbaConfig::default(), Some(&cancel)).unwrap_err(),
+            "cancelled"
+        );
     }
 }

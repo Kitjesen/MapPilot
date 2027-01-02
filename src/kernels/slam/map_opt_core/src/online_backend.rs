@@ -1396,7 +1396,8 @@ impl OnlineBackend {
                 .then_with(|| a.previous.cmp(&b.previous))
         });
 
-        let indistinguishable = self.config.translation_sigma_m * self.config.translation_sigma_m;
+        // Fitness is truncated RMSE in meters, so ambiguity margin must also be in meters.
+        let indistinguishable = (0.5 * self.config.translation_sigma_m).max(0.02);
 
         // Verify the single best candidate first; avoid building multiple full submaps and
         // running parallel ICPs on distant non-matching candidates in the same tick.
@@ -1775,7 +1776,6 @@ fn run_point_to_point_svd_icp(
     let mut prev_mse = f64::INFINITY;
     let mut matched_xs: Vec<[f64; 3]> = Vec::with_capacity(source.len());
     let mut matched_ys: Vec<[f64; 3]> = Vec::with_capacity(source.len());
-    let mut any_valid_step = false;
 
     for iter in 0..max_iterations {
         matched_xs.clear();
@@ -1820,9 +1820,8 @@ fn run_point_to_point_svd_icp(
         }
 
         let Some((dr, dt)) = kabsch_step(&cross, mx, my, 1e-10) else {
-            return (any_valid_step, cur_r, cur_t);
+            return (false, cur_r, cur_t);
         };
-        any_valid_step = true;
         cur_r = mat3_mul(&dr, &cur_r);
         cur_t = add3(mat3_vec(&dr, cur_t), dt);
 
@@ -1839,7 +1838,7 @@ fn run_point_to_point_svd_icp(
         }
         prev_mse = cur_mse;
     }
-    (any_valid_step, cur_r, cur_t)
+    (false, cur_r, cur_t)
 }
 
 // ============================================================================
@@ -2672,6 +2671,49 @@ mod tests {
             backend.loops(),
             0,
             "same-session 90 deg yaw alias must be rejected"
+        );
+    }
+
+    // Exhausting max_iterations without meeting transformation/MSE tolerances must report non-convergence.
+    #[test]
+    fn icp_max_iter_not_converged() {
+        let mut target = Vec::new();
+        for i in 0..20 {
+            target.push(LtMapOptPoint {
+                x: i as f32 * 0.25,
+                y: 0.0,
+                z: 0.0,
+                intensity: 1.0,
+            });
+            target.push(LtMapOptPoint {
+                x: 0.0,
+                y: i as f32 * 0.25,
+                z: 0.0,
+                intensity: 1.0,
+            });
+            target.push(LtMapOptPoint {
+                x: 0.0,
+                y: 0.0,
+                z: i as f32 * 0.25,
+                intensity: 1.0,
+            });
+        }
+        // Shift source by 0.6 m so a single Kabsch iteration makes progress but cannot converge in 1 step.
+        let source: Vec<LtMapOptPoint> = target
+            .iter()
+            .map(|p| LtMapOptPoint {
+                x: p.x + 0.6,
+                y: p.y + 0.4,
+                z: p.z,
+                intensity: p.intensity,
+            })
+            .collect();
+        let tree = FlatKdTree::build(&target);
+        let (converged, _, _) =
+            run_point_to_point_svd_icp(&source, &target, &tree, mat3_identity(), [0.0; 3], 4.0, 1);
+        assert!(
+            !converged,
+            "ICP hitting max_iterations without convergence tolerance must return false"
         );
     }
 }

@@ -25,7 +25,10 @@ pub use georef::{
 pub use gnss_adaptive::{
     adapt_gnss_priors_by_lio_consistency, GnssAdaptiveConfig, GnssAdaptiveReport,
 };
-pub use lidar_ba::{run_hba, run_lidar_ba, HbaConfig, LidarBaConfig, LidarBaReport};
+pub use lidar_ba::{
+    hba_passes_safety_gate, run_hba, run_hba_with_cancel, run_lidar_ba, HbaConfig, LidarBaConfig,
+    LidarBaReport,
+};
 
 pub use loop_icp::{
     FlatKdTree, LoopBatchOutput, LtMapOptCandidateDiag, LtMapOptIcp6Config, LtMapOptIcp6Result,

@@ -43,7 +43,7 @@ use lingtu_map_opt_core::loop_icp::LtMapOptLoopOptions;
 use lingtu_map_opt_core::map as opt_map;
 use lingtu_map_opt_core::pipeline::{
     assemble_pose_graph_constraints, level_keyframes_if_tilted,
-    level_map_bundle_in_place_if_tilted, pgo_with_floor_leveling_report, FloorLevelSummary,
+    level_map_bundle_in_place_if_tilted_with_cancel, pgo_with_options_report, FloorLevelSummary,
 };
 use lingtu_zenoh_bus::generated::messages as msg;
 use serde_json::{json, Value};
@@ -1463,6 +1463,7 @@ fn try_hba_refine_online_snapshot(
     existing_report: &Value,
     loop_count: usize,
     allow_floor_leveling: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Option<PgoOutcome> {
     let patches_dir = source_work.join("patches");
     let poses_path = source_work.join("poses.txt");
@@ -1531,12 +1532,9 @@ fn try_hba_refine_online_snapshot(
         hba_cfg.ba.gravity_prior_sigma_rad = hba_cfg.ba.gravity_prior_sigma_rad.min(0.008);
     }
     let (ba_kfs, ba_rep) =
-        lingtu_map_opt_core::run_hba(&keyframes, &clouds_local, &hba_cfg).ok()?;
-    if !ba_rep.converged
-        || !ba_rep.initial_plane_cost.is_finite()
-        || !ba_rep.final_plane_cost.is_finite()
-        || ba_rep.final_plane_cost > ba_rep.initial_plane_cost
-    {
+        lingtu_map_opt_core::run_hba_with_cancel(&keyframes, &clouds_local, &hba_cfg, cancel)
+            .ok()?;
+    if lingtu_map_opt_core::hba_passes_safety_gate(&keyframes, &ba_kfs, &[], &ba_rep).is_err() {
         return None;
     }
 
@@ -1620,6 +1618,7 @@ fn run_pgo_stage(
     optimized_work: &Path,
     force_reoptimize: bool,
     allow_floor_leveling: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Result<PgoOutcome, String> {
     let patches_dir = source_work.join("patches");
     let poses_path = source_work.join("poses.txt");
@@ -1734,6 +1733,7 @@ fn run_pgo_stage(
                         rep,
                         loop_count,
                         allow_floor_leveling,
+                        cancel,
                     ) {
                         return Ok(hba_outcome);
                     }
@@ -1752,11 +1752,16 @@ fn run_pgo_stage(
                     floor_leveling: None,
                 });
             }
-            if !healthy_online {
-                // Online PGO graph_error exploded (false-loop warp): reset poses.txt from
-                // poses.raw.txt inside the disposable work copy so offline PGO runs cleanly.
-                let raw_poses_path = source_work.join("poses.raw.txt");
-                if raw_poses_path.is_file() {
+            // When falling through to offline PGO (exploded online graph_error or outdoor GNSS
+            // bundle), reset poses.txt from raw continuous LIO inside the disposable work copy so
+            // offline loop + GNSS PGO never double-counts online PGO warps.
+            let raw_poses_path = source_work.join("poses.raw.txt");
+            if raw_poses_path.is_file() {
+                let same_len = read_poses(&raw_poses_path)
+                    .ok()
+                    .zip(read_poses(&poses_path).ok())
+                    .is_some_and(|(raw, cur)| raw.len() == cur.len() && !raw.is_empty());
+                if same_len || !healthy_online {
                     let _ = fs::copy(&raw_poses_path, &poses_path);
                 }
             }
@@ -1819,7 +1824,7 @@ fn run_pgo_stage(
         }
         let map_files = opt_map::files(source_work, Some(optimized_work));
         let (res, floor_leveling) =
-            pgo_with_floor_leveling_report(&map_files, constraints, allow_floor_leveling);
+            pgo_with_options_report(&map_files, constraints, allow_floor_leveling, cancel);
         if !res.ok || !res.changed {
             return Err(format!("PGO optimization failed ({}): {}", res.code, res.message));
         }
@@ -1951,7 +1956,7 @@ fn run_pgo_stage(
         write_synthetic_manifest(source_work, keyframes.len())?;
     }
     let (res, floor_leveling) =
-        pgo_with_floor_leveling_report(&map_files, pgo_constraints, allow_floor_leveling);
+        pgo_with_options_report(&map_files, pgo_constraints, allow_floor_leveling, cancel);
     if !res.ok || !res.changed {
         return Err(format!("PGO optimization failed ({}): {}", res.code, res.message));
     }
@@ -2974,6 +2979,7 @@ where
         &optimized_work,
         force_reoptimize,
         allow_floor_leveling,
+        cancel,
     )?;
     let processed_dir = pgo_outcome.source_dir.as_path();
     if is_cancelled() {
@@ -3003,7 +3009,7 @@ where
     } else if is_outdoor_or_georef {
         json!({ "performed": false, "skipped": "outdoor_or_georef" })
     } else if save_env_bool("LINGTU_SAVE_AUTO_LEVEL_FLOORS", true) {
-        match level_map_bundle_in_place_if_tilted(processed_dir, 1.2) {
+        match level_map_bundle_in_place_if_tilted_with_cancel(processed_dir, 1.2, cancel) {
             Ok(Some(sum)) => {
                 floor_leveled = true;
                 let r2 = |v: f64| (v * 100.0).round() / 100.0;
@@ -6208,7 +6214,8 @@ mod tests {
         )
         .unwrap();
 
-        let kept = run_pgo_stage(&src_ok, &opt_ok, false, true).expect("preserve online_pgo snapshot");
+        let kept = run_pgo_stage(&src_ok, &opt_ok, false, true, None)
+            .expect("preserve online_pgo snapshot");
         assert_eq!(kept.source_dir, src_ok);
         assert!(kept.performed);
         assert_eq!(kept.code, "online_graph_snapshot");
@@ -6223,10 +6230,11 @@ mod tests {
             "LINGTU_PATCH_BUNDLE_V1\ncomplete 0\ndropped_count 1\nfirst_sequence 0\nlast_sequence 2\npatch_count 3\n",
         )
         .unwrap();
-        let sub = run_pgo_stage(&src_ok, &opt_ok, false, true).expect("preserve subsampled online_pgo");
+        let sub = run_pgo_stage(&src_ok, &opt_ok, false, true, None)
+            .expect("preserve subsampled online_pgo");
         assert_eq!(sub.code, "online_graph_snapshot_subsampled");
         assert!(sub.performed);
-        assert!(run_pgo_stage(&src_ok, &opt_ok, true, true).is_err());
+        assert!(run_pgo_stage(&src_ok, &opt_ok, true, true, None).is_err());
 
         // performed: false (online_no_loops) falls through cleanly to offline PGO.
         let src_no = tmp.join("src_no");
@@ -6248,7 +6256,8 @@ mod tests {
         )
         .unwrap();
 
-        let fallback = run_pgo_stage(&src_no, &opt_no, false, true).expect("online_no_loops fallthrough");
+        let fallback = run_pgo_stage(&src_no, &opt_no, false, true, None)
+            .expect("online_no_loops fallthrough");
         assert!(!fallback.performed);
         assert_ne!(fallback.code, "online_graph_snapshot");
         assert!(
@@ -6282,7 +6291,8 @@ mod tests {
             r#"{"schema":"lingtu.map_optimization.v1","backend":"online_pgo","success":true,"performed":true,"code":"online_graph_snapshot","pose_count":2,"loop_count":41,"graph_error":1861.44}"#,
         )
         .unwrap();
-        let bad = run_pgo_stage(&src_bad, &opt_bad, false, true).expect("poisoned online_pgo fallback");
+        let bad = run_pgo_stage(&src_bad, &opt_bad, false, true, None)
+            .expect("poisoned online_pgo fallback");
         assert_ne!(bad.code, "online_graph_snapshot");
         assert_eq!(
             fs::read_to_string(src_bad.join("poses.txt")).unwrap(),
@@ -6351,7 +6361,7 @@ mod tests {
         )
         .unwrap();
 
-        let out = run_pgo_stage(&src, &opt, false, false)
+        let out = run_pgo_stage(&src, &opt, false, false, None)
             .expect("online_pgo with GNSS priors must run offline PGO");
         assert!(out.performed);
         assert_eq!(out.code, "optimized");
@@ -6403,7 +6413,7 @@ mod tests {
         )
         .unwrap();
 
-        let out = run_pgo_stage(&src, &opt, false, true)
+        let out = run_pgo_stage(&src, &opt, false, true, None)
             .expect("24-keyframe indoor online_pgo should run HBA");
         assert!(out.performed);
         assert_eq!(out.code, "online_graph_snapshot");
