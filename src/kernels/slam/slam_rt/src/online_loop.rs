@@ -741,7 +741,10 @@ impl OnlineLoopCore {
                 gp.map_yaw,
             )
         });
-        if loop_accepted || gnss_optimized {
+        let window_ba_optimized = !loop_accepted
+            && !gnss_optimized
+            && self.backend.run_local_window_ba();
+        if loop_accepted || gnss_optimized || window_ba_optimized {
             self.optimizations += 1;
             self.rebuild_preview();
         } else if let Some(&pose) = self.backend.poses().last() {

@@ -2413,6 +2413,113 @@ fn run_lidar_ba_impl(
     ))
 }
 
+/// Configuration for real-time online sliding-window BALM2 local voxel BA (Voxel-SLAM).
+#[derive(Clone, Debug)]
+pub struct OnlineWindowBaConfig {
+    /// Number of trailing keyframes included in each local BA window (default `12`).
+    pub window_size: usize,
+    /// Keyframe interval between online sliding-window BA runs (default `6`).
+    pub stride: usize,
+    /// Maximum LM iterations per online window (default `6`).
+    pub max_iterations: usize,
+    /// Real-time wall-clock cap per window in seconds (default `0.045`).
+    pub max_wall_time_s: f64,
+    /// Sequential odometry translation prior sigma in meters (default `0.03`).
+    pub odom_trans_sigma_m: f64,
+    /// Sequential odometry rotation prior sigma in radians (default `0.005`).
+    pub odom_rot_sigma_rad: f64,
+    /// Soft gravity prior sigma in radians holding roll/pitch stable (default `0.002`).
+    pub gravity_prior_sigma_rad: f64,
+    /// Minimum non-ground vertical wall planar voxels required to accept local BA (default `15`).
+    pub min_wall_voxels: usize,
+    /// Maximum accepted per-keyframe translation correction in meters (default `0.08`).
+    pub max_pose_shift_m: f64,
+    /// Maximum accepted per-keyframe rotation correction in radians (default `0.5 deg`).
+    pub max_rot_shift_rad: f64,
+}
+
+impl Default for OnlineWindowBaConfig {
+    fn default() -> Self {
+        Self {
+            window_size: 12,
+            stride: 6,
+            max_iterations: 6,
+            max_wall_time_s: 0.045,
+            odom_trans_sigma_m: 0.03,
+            odom_rot_sigma_rad: 0.005,
+            gravity_prior_sigma_rad: 0.002,
+            min_wall_voxels: 15,
+            max_pose_shift_m: 0.08,
+            max_rot_shift_rad: 0.5_f64.to_radians(),
+        }
+    }
+}
+
+/// Runs fast online sliding-window BALM2 planar voxel BA over `poses` (holding `poses[0]`
+/// fixed as exact marginalization anchor) with strict cost-reduction and bounded-shift gates.
+pub fn run_sliding_window_ba(
+    poses: &[crate::se3::LtMapOptPose],
+    body_clouds: &[Vec<LtMapOptPoint>],
+    cfg: &OnlineWindowBaConfig,
+) -> Option<(Vec<crate::se3::LtMapOptPose>, LidarBaReport)> {
+    let n = poses.len();
+    if n < 4 || body_clouds.len() != n {
+        return None;
+    }
+    let kfs: Vec<Keyframe> = poses
+        .iter()
+        .enumerate()
+        .map(|(i, &pose)| Keyframe {
+            patch_name: format!("w_{i}"),
+            pose,
+        })
+        .collect();
+    let mut ba_cfg = LidarBaConfig::default();
+    ba_cfg.root_voxel_size_m = 1.0;
+    ba_cfg.max_depth = 1; // 1.0 m -> 0.5 m planar voxels for <30 ms real-time budget
+    ba_cfg.min_points_per_voxel = 16;
+    ba_cfg.min_frames_per_voxel = 2;
+    ba_cfg.max_frames_per_voxel = n.min(16);
+    ba_cfg.outer_rounds = 1;
+    ba_cfg.max_iterations = cfg.max_iterations.max(2);
+    ba_cfg.odom_trans_sigma_m = cfg.odom_trans_sigma_m;
+    ba_cfg.odom_rot_sigma_rad = cfg.odom_rot_sigma_rad;
+    ba_cfg.gravity_prior_sigma_rad = cfg.gravity_prior_sigma_rad;
+    ba_cfg.fix_first_pose = true;
+    ba_cfg.max_wall_time_s = cfg.max_wall_time_s;
+
+    let deadline = (ba_cfg.max_wall_time_s > 0.0)
+        .then(|| Instant::now() + Duration::from_secs_f64(ba_cfg.max_wall_time_s));
+    let (opt_kfs, rep) = run_lidar_ba_impl(&kfs, body_clouds, &ba_cfg, false, None, deadline).ok()?;
+    let wall_voxels = rep.voxel_count.saturating_sub(rep.ground_voxel_count);
+    if rep.voxel_count < 24
+        || wall_voxels < cfg.min_wall_voxels
+        || !rep.initial_plane_cost.is_finite()
+        || !rep.final_plane_cost.is_finite()
+        || rep.final_plane_cost >= rep.initial_plane_cost * 0.995
+    {
+        return None;
+    }
+    let mut out = Vec::with_capacity(n);
+    for (pre, post) in poses.iter().zip(opt_kfs.iter()) {
+        if !is_valid_pose(post.pose) {
+            return None;
+        }
+        let dt = ((post.pose.x - pre.x).powi(2)
+            + (post.pose.y - pre.y).powi(2)
+            + (post.pose.z - pre.z).powi(2))
+        .sqrt();
+        let rel = between_poses(*pre, post.pose);
+        let rv = so3_log(&RigidTransform::from_pose(rel).r);
+        let dr = (rv[0] * rv[0] + rv[1] * rv[1] + rv[2] * rv[2]).sqrt();
+        if dt > cfg.max_pose_shift_m || dr > cfg.max_rot_shift_rad {
+            return None;
+        }
+        out.push(post.pose);
+    }
+    Some((out, rep))
+}
+
 /// Configuration for 2-Level Hierarchical Bundle Adjustment (HBA, Liu & Zhang IEEE RA-L 2023).
 #[derive(Clone, Debug)]
 pub struct HbaConfig {
@@ -4193,5 +4300,81 @@ mod tests {
             .sqrt();
             assert!(d < 1e-4, "streaming vs in-memory pose drift {d:.6} m");
         }
+    }
+
+    // Online sliding-window BALM2 must sharpen planar corridor drift while holding pose 0 fixed.
+    #[test]
+    fn online_window_ba_sharpens_corridor() {
+        let mut world_pts = Vec::new();
+        for ix in 0..48 {
+            let x = -1.0 + ix as f64 * 0.20;
+            for iy in 0..10 {
+                let y = -2.0 + iy as f64 * 0.45;
+                world_pts.push([x, y, 0.0]);
+            }
+            for iz in 0..10 {
+                let z = iz as f64 * 0.25;
+                world_pts.push([x, -2.0, z]);
+                world_pts.push([x, 2.0, z]);
+            }
+        }
+        let n = 12usize;
+        let mut truth = Vec::with_capacity(n);
+        let mut drifted = Vec::with_capacity(n);
+        let mut clouds = Vec::with_capacity(n);
+        for i in 0..n {
+            let tp = LtMapOptPose {
+                x: i as f64 * 0.55,
+                y: 0.0,
+                z: 0.0,
+                ..Default::default()
+            };
+            let inv = RigidTransform::from_pose(inverse_pose(tp));
+            let local: Vec<LtMapOptPoint> = world_pts
+                .iter()
+                .map(|&p| {
+                    let q = inv.apply(p[0], p[1], p[2]);
+                    LtMapOptPoint {
+                        x: q[0] as f32,
+                        y: q[1] as f32,
+                        z: q[2] as f32,
+                        intensity: 1.0,
+                    }
+                })
+                .collect();
+            let frac = (i as f64) / ((n - 1) as f64);
+            let dp = LtMapOptPose {
+                x: tp.x,
+                y: 0.05 * frac,
+                z: -0.04 * frac,
+                ..Default::default()
+            };
+            truth.push(tp);
+            drifted.push(dp);
+            clouds.push(local);
+        }
+
+        let cfg = OnlineWindowBaConfig {
+            max_wall_time_s: 2.0, // generous for unoptimized debug test binary
+            ..OnlineWindowBaConfig::default()
+        };
+        let (opt, rep) = run_sliding_window_ba(&drifted, &clouds, &cfg)
+            .expect("online sliding-window BA should sharpen drifted corridor");
+        assert!(rep.final_plane_cost < rep.initial_plane_cost * 0.5);
+        assert!(
+            ((opt[0].x - drifted[0].x).hypot(opt[0].y - drifted[0].y) + (opt[0].z - drifted[0].z).abs())
+                < 1e-9,
+            "window anchor pose 0 must remain fixed"
+        );
+        let err_before = ((drifted[n - 1].y - truth[n - 1].y).powi(2)
+            + (drifted[n - 1].z - truth[n - 1].z).powi(2))
+        .sqrt();
+        let err_after = ((opt[n - 1].y - truth[n - 1].y).powi(2)
+            + (opt[n - 1].z - truth[n - 1].z).powi(2))
+        .sqrt();
+        assert!(
+            err_after < err_before * 0.45,
+            "online window BA did not reduce corridor drift: before={err_before:.4} after={err_after:.4}"
+        );
     }
 }

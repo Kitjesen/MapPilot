@@ -33,24 +33,24 @@ Official ISPRS evaluator (`eval_ref/eval/{coords,readers,metrics,transform_imu_t
 | | LingTu Wave 1–3 baseline | `a69d4542` | Online PGO | `0.214 m` | — | — | `0.159 m` | — | Causal 10 Hz mapping PGO (`raw_map/poses.txt`) |
 | | LingTu Wave 1–3 baseline | `a69d4542` | Offline PGO+HBA | `0.136 m` | — | `0.092 m` | `0.088 m` | Yes | Canopy `TS009/TS010` false-fix leaked into tail |
 | | **LingTu Wave 3.5 (Canopy Burst + Grav + HBA Gate)** | **`f0350827`** | **Offline PGO+HBA** | **`0.0825 m`** | **`0.044 m`** | **`0.073 m`** | **`0.0564 m`** | **Yes** | **Beats both SOTA on 3D & SE3**; 17/19 CPs `< 10 cm` |
-| | *LingTu Wave 4 (Voxel-SLAM Online BA + BTC + Online Multipath)* | *TBD* | *Online PGO+BA* | *Target `< 0.13 m`* | *TBD* | *TBD* | *Target `< 0.10 m`* | *Online* | Planned (Route 1) |
-| | *LingTu Wave 5 (Tight-Coupled IMU Preint Fixed-Lag FGO)* | *TBD* | *Online / Offline* | *Target `< 0.075 m`* | *TBD* | *TBD* | *Target `< 0.050 m`* | *Both* | Planned (Route 2) |
+| | **LingTu Wave 4 (BTC + Clamped WinBA + Online XY Guard)** | **Wave 4** | **Online PGO+BA** | **`0.1979 m`** | — | — | **`0.1509 m`** | **Local** | **New online record** (was `0.214 m / 0.159 m`); offline fresh replay `0.1068 m / 0.0684 m SE3` (18 loops) |
+| | *LingTu Wave 5 (Tight-Coupled IMU Preint Fixed-Lag FGO)* | *In progress* | *Online / Offline* | *Target `< 0.075 m`* | *TBD* | *TBD* | *Target `< 0.050 m`* | *Both* | Route 2 (SO(3) preintegration + online bias calibration) |
 | **`construction_seq2`** (16 CPs: entrance RTK → 60 m GPS-denied hall → return) | `OKVIS-LVIG` (published SOTA) | — | Offline | `0.170 m` | — | — | `0.081 m` | — | Reference SOTA |
 | | `FAST-LIO-SAM` (published) | — | Offline | `0.374 m` | — | — | `0.089 m` | — | Reference SOTA |
 | | LingTu legacy baseline | pre-Wave 1 | Offline | `0.177 m` | — | — | — | — | Prior reference |
 | | LingTu Wave 1–3 baseline | `a69d4542` | Online PGO | `0.181 m` | — | — | `0.058 m` | — | Causal 10 Hz mapping PGO |
 | | LingTu Wave 1–3 baseline | `a69d4542` | Offline PGO+HBA | `0.205 m` | `0.173 m` | `0.150 m` | `0.062 m` | Yes | Free HBA swung cantilevered hall `0.254°` yaw |
 | | **LingTu Wave 3.5 (Canopy Burst + Grav + HBA Gate)** | **`f0350827`** | **Offline PGO+HBA** | **`0.1345 m`** | **`0.072 m`** | **`0.114 m`** | **`0.0507 m`** | **Gated** | **Beats both SOTA on 3D (-21%) & SE3 (-37%)** |
-| | *LingTu Wave 4 (Voxel-SLAM Online BA + BTC + Online Multipath)* | *TBD* | *Online / Offline* | *Target `< 0.13 m`* | *TBD* | *TBD* | *Target `< 0.05 m`* | *Online* | Planned (Route 1) |
-| | *LingTu Wave 5 (Tight-Coupled IMU Preint Fixed-Lag FGO)* | *TBD* | *Online / Offline* | *Target `< 0.10 m`* | *TBD* | *Target `< 0.07 m`* | *Target `< 0.045 m`* | *Both* | Planned (Route 2) |
+| | **LingTu Wave 4 (BTC + Clamped WinBA + Online XY Guard)** | **Wave 4** | **Online / Offline** | **`0.1770 m` / `0.1499 m`** | — | — | **`0.0553 m` / `0.0536 m`** | **Local / Gated** | **New online record** (was `0.181 m / 0.058 m`); 19 offline loops |
+| | *LingTu Wave 5 (Tight-Coupled IMU Preint Fixed-Lag FGO)* | *In progress* | *Online / Offline* | *Target `< 0.10 m`* | *TBD* | *Target `< 0.07 m`* | *Target `< 0.045 m`* | *Both* | Route 2 (SO(3) preintegration + online bias calibration) |
 
 ### 2.2 Hilti 2022 `exp14_basement_2` (Pure Indoor GPS-Denied, Multi-Room / Stairs)
 
 | Wave / Config | Commit | Trajectory | ATE RMSE | Median | P95 | Hilti Score | Notes |
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: | :--- |
 | Historical `out_exp14_adapt` (`max_layer=4`, `scale_aware=true`) | legacy | `traj_offline_ba_imu.txt` | `3.84 cm` | — | — | — | Frontend profile difference |
-| LingTu Wave 1–2 (`slam.yaml` default) | `52087ec3` | `traj_offline_ba_imu.txt` | `4.84 cm` | — | — | — | Baseline before Wave 4 online BA / BTC |
-| *LingTu Wave 4 (Online Sliding-Window BA + BTC)* | *TBD* | *Online & Offline* | *Target `< 3.5 cm`* | *TBD* | *TBD* | *TBD* | Planned (Route 1) |
+| LingTu Wave 1–2 (`slam.yaml` default) | `52087ec3` | `traj_offline_ba_imu.txt` | `4.84 cm` | `3.12 cm` | `8.94 cm` | `39.5 / 100` | Baseline before Wave 4 online BA / BTC |
+| LingTu Wave 4 (`bin_exp14_adapt`, 0 loops, `slam.yaml` default) | Wave 4 | `traj_online_map_imu.txt` | `4.84 cm` | `3.12 cm` | `8.94 cm` | `39.5 / 100` | 94 kfs, 0 loops (offline BA skipped by `replay_benchmark` when `loop=0`; to be coupled in Wave 5 FGO) |
 
 ### 2.3 Systems Performance & Memory (L3 Desktop Release)
 

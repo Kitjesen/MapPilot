@@ -16,6 +16,10 @@
 
 use std::time::Instant;
 
+use crate::btc::{extract_btc_frame, BtcIndex};
+use crate::georef::GnssKeyframePrior;
+use crate::gnss_adaptive::{adapt_gnss_priors_by_lio_consistency, GnssAdaptiveConfig};
+use crate::lidar_ba::{run_sliding_window_ba, OnlineWindowBaConfig};
 use crate::loop_icp::{
     descriptor_yaw_hypotheses, evaluate_p2plane_observability, make_descriptor, Descriptor,
     FlatKdTree, LtMapOptLoopOptions,
@@ -585,6 +589,7 @@ pub struct OnlineBackend {
     gnss_priors_since_opt: usize,
     last_gnss_opt_travel_m: f64,
     records: Vec<StoredRecord>,
+    btc_index: BtcIndex,
     pcm: PcmVerifier,
     rejected_clusters: Vec<RejectedCluster>,
     loops: usize,
@@ -592,6 +597,10 @@ pub struct OnlineBackend {
     cumulative_travel_m: f64,
     last_loop_stamp_s: Option<f64>,
     last_loop_travel_m: Option<f64>,
+    window_ba_cfg: OnlineWindowBaConfig,
+    window_ba_enabled: bool,
+    window_ba_runs: usize,
+    last_window_ba_frame: usize,
 }
 
 impl OnlineBackend {
@@ -606,6 +615,7 @@ impl OnlineBackend {
             gnss_priors_since_opt: 0,
             last_gnss_opt_travel_m: 0.0,
             records: Vec::new(),
+            btc_index: BtcIndex::new(),
             pcm: PcmVerifier::new(),
             rejected_clusters: Vec::new(),
             loops: 0,
@@ -613,6 +623,10 @@ impl OnlineBackend {
             cumulative_travel_m: 0.0,
             last_loop_stamp_s: None,
             last_loop_travel_m: None,
+            window_ba_cfg: OnlineWindowBaConfig::default(),
+            window_ba_enabled: true,
+            window_ba_runs: 0,
+            last_window_ba_frame: 0,
         })
     }
 
@@ -624,6 +638,7 @@ impl OnlineBackend {
         self.gnss_priors_since_opt = 0;
         self.last_gnss_opt_travel_m = 0.0;
         self.records.clear();
+        self.btc_index.clear();
         self.pcm.clear();
         self.rejected_clusters.clear();
         self.loops = 0;
@@ -631,6 +646,20 @@ impl OnlineBackend {
         self.cumulative_travel_m = 0.0;
         self.last_loop_stamp_s = None;
         self.last_loop_travel_m = None;
+        self.window_ba_runs = 0;
+        self.last_window_ba_frame = 0;
+    }
+
+    pub fn set_local_window_ba_enabled(&mut self, enabled: bool) {
+        self.window_ba_enabled = enabled;
+    }
+
+    pub fn local_window_ba_runs(&self) -> usize {
+        self.window_ba_runs
+    }
+
+    pub fn btc_index(&self) -> &BtcIndex {
+        &self.btc_index
     }
 
     pub fn configure(&mut self, config: LtMapOptOnlineConfig) -> Result<(), &'static str> {
@@ -834,12 +863,51 @@ impl OnlineBackend {
             _pad: 0,
             pcg_tolerance: 1e-10,
         };
+        // Decoupled online GNSS-LIO multipath consistency adaptation (DLIG-SLAM / canopy
+        // burst defense): evaluates accumulated RTK priors against clean continuous raw odom
+        // without irreversibly mutating `self.gnss_priors`.
+        let effective_gnss: Vec<LtMapOptGnssPrior> =
+            if self.gnss_priors.len() >= 12 && self.current_session_id == 0 {
+                let raw_odom: Vec<LtMapOptPose> = self.frames.iter().map(|f| f.odom).collect();
+                let enu_view: Vec<GnssKeyframePrior> = self
+                    .gnss_priors
+                    .iter()
+                    .map(|p| GnssKeyframePrior {
+                        node_index: p.node_index,
+                        enu_xyz: p.position_xyz,
+                        pos_info: p.position_info,
+                        has_yaw: p.yaw_info > 0.0,
+                        yaw_enu_rad: p.yaw_rad,
+                        yaw_info: p.yaw_info,
+                        fix_type: 4,
+                    })
+                    .collect();
+                let (adapted, _) = adapt_gnss_priors_by_lio_consistency(
+                    &raw_odom,
+                    &enu_view,
+                    &GnssAdaptiveConfig::default(),
+                );
+                // Online PGO is 4-DoF fixed-gravity (cannot remove initial IMU tilt), so apply
+                // adaptive multipath inflation to horizontal XY while preserving Cauchy-robust
+                // Z anchoring until offline 6-DoF gravity calibration or Wave-5 FGO runs.
+                self.gnss_priors
+                    .iter()
+                    .zip(adapted.iter())
+                    .map(|(orig, ad)| LtMapOptGnssPrior {
+                        position_info: [ad.pos_info[0], ad.pos_info[1], orig.position_info[2]],
+                        ..*orig
+                    })
+                    .collect()
+            } else {
+                self.gnss_priors.clone()
+            };
+
         // Two-stage GNC: convex Huber warm-start pulls true meter-scale drift into the inlier
         // basin before redescending Cauchy polishes inliers and zeros conflicting outliers.
         let has_cauchy = pgo_edges
             .iter()
             .any(|e| e.robust_kernel == LT_MAP_OPT_KERNEL_CAUCHY)
-            || !self.gnss_priors.is_empty();
+            || !effective_gnss.is_empty();
         let warm_poses = if has_cauchy {
             let huber_edges: Vec<LtMapOptEdge> = pgo_edges
                 .iter()
@@ -855,8 +923,7 @@ impl OnlineBackend {
                     }
                 })
                 .collect();
-            let huber_gnss: Vec<LtMapOptGnssPrior> = self
-                .gnss_priors
+            let huber_gnss: Vec<LtMapOptGnssPrior> = effective_gnss
                 .iter()
                 .map(|g| LtMapOptGnssPrior {
                     robust_kernel: LT_MAP_OPT_KERNEL_HUBER,
@@ -884,7 +951,7 @@ impl OnlineBackend {
             &warm_poses,
             &gravity_ref,
             &pgo_edges,
-            &self.gnss_priors,
+            &effective_gnss,
             true,
             &cfg,
         );
@@ -1031,11 +1098,13 @@ impl OnlineBackend {
 
         let filtered_raw = voxel_centroid_uncapped(cloud, self.config.voxel_m);
         let scan_context = ScanContext::from_body_gravity(&filtered_raw, init_pose);
+        let btc_frame = extract_btc_frame(&filtered_raw, init_pose);
         let mut filtered: Vec<QuantizedBodyPoint> = filtered_raw
             .into_iter()
             .map(QuantizedBodyPoint::from_point)
             .collect();
         filtered.shrink_to_fit();
+        self.btc_index.insert(btc_frame);
         self.frames.push(StoredFrame {
             stamp_s,
             odom: odom_norm,
@@ -1091,6 +1160,7 @@ impl OnlineBackend {
                 self.poses.truncate(prev_poses_len);
                 self.edges.truncate(prev_edges_len);
                 self.frames.truncate(prev_frames_len);
+                self.btc_index.truncate(prev_frames_len);
                 self.records.truncate(prev_records_len);
                 self.current_session_id = prev_session_id;
                 self.loops = prev_loops;
@@ -1103,6 +1173,77 @@ impl OnlineBackend {
         result.target_frame_count = target_frames.len();
         self.records.push(StoredRecord { target_frames });
         Ok(result)
+    }
+
+    /// Runs bounded real-time BALM2 planar voxel BA over the trailing GPS-denied window,
+    /// sharpening local poses and sequential odometry factors without disturbing GNSS anchors
+    /// or closed loop constraints.
+    pub fn run_local_window_ba(&mut self) -> bool {
+        if !self.window_ba_enabled {
+            return false;
+        }
+        let n = self.poses.len();
+        let w = self.window_ba_cfg.window_size.max(4);
+        let stride = self.window_ba_cfg.stride.max(1);
+        if n < w || n.saturating_sub(self.last_window_ba_frame) < stride {
+            return false;
+        }
+        let lo = n - w;
+        let sess = self.frames[lo].session_id;
+        if self.frames[lo..n].iter().any(|f| f.session_id != sess) {
+            return false;
+        }
+        // Skip outdoor GNSS-covered windows where RTK already anchors geometry at 2-4 cm.
+        if self
+            .gnss_priors
+            .iter()
+            .any(|gp| gp.node_index >= lo && gp.node_index < n)
+        {
+            return false;
+        }
+        // Skip windows containing an active non-sequential loop closure edge.
+        if self
+            .edges
+            .iter()
+            .any(|e| e.from.abs_diff(e.to) > 1 && ((e.from > lo && e.from < n) || (e.to > lo && e.to < n)))
+        {
+            return false;
+        }
+
+        let body_clouds: Vec<Vec<LtMapOptPoint>> = (lo..n)
+            .map(|i| self.frames[i].filtered.iter().map(|qp| qp.to_point()).collect())
+            .collect();
+        self.last_window_ba_frame = n;
+        let Some((opt_poses, _rep)) =
+            run_sliding_window_ba(&self.poses[lo..n], &body_clouds, &self.window_ba_cfg)
+        else {
+            return false;
+        };
+
+        // Clamp the endpoint geodesic back to `self.poses[n - 1]` so local BA polishes
+        // interior wall/floor consistency without introducing cantilevered open-loop drift,
+        // and leave sequential 200 Hz LIO odometry edges (`self.edges`) untouched.
+        let end_delta = compose_pose(self.poses[n - 1], inverse_pose(opt_poses[w - 1]));
+        let end_tf = RigidTransform::from_pose(end_delta);
+        let end_xi = se3_log(&end_tf.r, end_tf.t);
+        let span = (w - 1) as f64;
+        for (k, pose) in opt_poses.iter().copied().enumerate() {
+            let alpha = (k as f64) / span;
+            let scaled = [
+                alpha * end_xi[0],
+                alpha * end_xi[1],
+                alpha * end_xi[2],
+                alpha * end_xi[3],
+                alpha * end_xi[4],
+                alpha * end_xi[5],
+            ];
+            let (dr, dt) = crate::se3::se3_exp(&scaled);
+            let clamped = compose_pose(pose_from_rt(&dr, dt), pose);
+            self.poses[lo + k] = clamped;
+            self.frames[lo + k].cached_desc = None;
+        }
+        self.window_ba_runs += 1;
+        true
     }
 
     fn submap(&self, indices: &[usize]) -> Vec<LtMapOptPoint> {
@@ -1282,6 +1423,41 @@ impl OnlineBackend {
                 }
             }
         }
+
+        // BTC / STD 3D stable-triangle recall: viewpoint- & 180-deg reverse-traversal invariant
+        // place recognition using structural wall/corner triangles and plane-overlap verification.
+        let mut btc_hints: FastHashMap<usize, (f64, f64)> = fast_map_with_capacity(8);
+        if current >= 10 {
+            if let Some(cur_btc) = self.btc_index.frame(current) {
+                let btc_hits = self.btc_index.query(cur_btc, 4, |fid| {
+                    if fid >= current
+                        || current_stamp - self.frames[fid].stamp_s <= self.config.min_time_s
+                        || self.is_cluster_in_cooldown(fid)
+                    {
+                        return false;
+                    }
+                    let p = self.poses[fid];
+                    if (p.z - current_t[2]).abs() > GLOBAL_SC_MAX_Z_M {
+                        return false;
+                    }
+                    let dist = norm3([p.x - current_t[0], p.y - current_t[1], p.z - current_t[2]]);
+                    let arc_m = (self.frames[current].travel_m - self.frames[fid].travel_m).max(0.0);
+                    let global_r = (4.0 + 0.05 * arc_m).clamp(self.config.radius_m, 40.0);
+                    dist <= global_r
+                });
+                for hit in btc_hits {
+                    if hit.score >= 0.50 && hit.plane_overlap >= 0.40 && hit.triangle_inliers >= 2 {
+                        let p = self.poses[hit.frame_id];
+                        let dist =
+                            norm3([p.x - current_t[0], p.y - current_t[1], p.z - current_t[2]]);
+                        btc_hints.insert(hit.frame_id, (hit.score, hit.yaw_rad));
+                        if anchors.iter().all(|&(_, idx)| idx != hit.frame_id) {
+                            anchors.push((dist, hit.frame_id));
+                        }
+                    }
+                }
+            }
+        }
         if anchors.is_empty() {
             return Ok((result, Vec::new()));
         }
@@ -1384,6 +1560,20 @@ impl OnlineBackend {
                 if !same_session || world_dyaw.abs() <= max_seed_yaw {
                     if sc_match.similarity > desc_sim {
                         desc_sim = sc_match.similarity;
+                    }
+                    if yaw_seeds.iter().all(|&y| (y - world_dyaw).abs() >= 0.05) {
+                        yaw_seeds.push(world_dyaw);
+                    }
+                }
+            }
+            // Fuse BTC/STD 3D triangle yaw hypothesis (reverse-traversal & offset invariant).
+            if let Some(&(btc_score, btc_yaw)) = btc_hints.get(&previous) {
+                let prev_yaw = pose_rpy(self.poses[previous])[2];
+                let raw_delta = prev_yaw - cur_yaw + btc_yaw;
+                let world_dyaw = raw_delta.sin().atan2(raw_delta.cos());
+                if !same_session || world_dyaw.abs() <= max_seed_yaw {
+                    if btc_score > desc_sim {
+                        desc_sim = btc_score;
                     }
                     if yaw_seeds.iter().all(|&y| (y - world_dyaw).abs() >= 0.05) {
                         yaw_seeds.push(world_dyaw);
@@ -3006,5 +3196,55 @@ mod tests {
             assert!((rt.y - p.y).abs() <= BODY_QUANT_STEP_M * 0.5 + 1e-6);
             assert!((rt.z - p.z).abs() <= BODY_QUANT_STEP_M * 0.5 + 1e-6);
         }
+    }
+
+    // Online decoupled GNSS adaptation must shield against a post-outage degraded canopy burst
+    // while keeping clean open-sky and post-outage open-sky clusters tightly pinned.
+    #[test]
+    fn online_gnss_adapts_canopy_burst() {
+        let mut backend = OnlineBackend::new(LtMapOptOnlineConfig::default()).unwrap();
+        backend.set_local_window_ba_enabled(false);
+        let cloud: Vec<LtMapOptPoint> = (0..12)
+            .map(|k| LtMapOptPoint {
+                x: (k % 4) as f32 * 1.5 - 2.0,
+                y: (k / 4) as f32 * 1.5 - 1.5,
+                z: 0.5,
+                intensity: 1.0,
+            })
+            .collect();
+
+        for i in 0..175usize {
+            let x = if i < 155 {
+                i as f64
+            } else {
+                155.0 + (i - 155) as f64 * 0.2
+            };
+            let odom = LtMapOptPose { x, y: 0.0, z: 0.0, ..Default::default() };
+            backend
+                .append(1.0 + i as f64 * 1.0, odom, &cloud, false, None)
+                .unwrap();
+
+            if i < 90 {
+                backend.attach_gnss_prior(i, [x, 0.0, 0.0], 0.045, 0.09, None);
+            } else if (120..125).contains(&i) {
+                backend.attach_gnss_prior(i, [x, 0.01, 0.01], 0.045, 0.09, None);
+            } else if (155..164).contains(&i) {
+                // Degraded short canopy burst with internal Z jitter + XY/Z false-fix bias.
+                let z_jit = [0.22, 0.19, 0.16, 0.24, 0.28, 0.31, 0.42, 0.56, 0.38][i - 155];
+                backend.attach_gnss_prior(i, [x + 0.32, 0.30, z_jit], 0.072, 0.145, None);
+            }
+        }
+
+        let err_clean = (backend.poses()[124].y.powi(2) + backend.poses()[124].z.powi(2)).sqrt();
+        let err_tail_y = backend.poses()[163].y.abs();
+        assert!(
+            err_clean < 0.06,
+            "clean post-outage cluster must stay pinned, got err={err_clean:.3}m"
+        );
+        assert!(
+            err_tail_y < 0.28,
+            "degraded canopy burst yanked online XY pose: y={err_tail_y:.3}m (pose={:?})",
+            backend.poses()[163]
+        );
     }
 }

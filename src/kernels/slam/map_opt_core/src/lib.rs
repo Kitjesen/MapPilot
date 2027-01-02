@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod assembly;
+pub mod btc;
 pub mod cloud_io;
 pub mod constraints;
 pub mod georef;
@@ -19,6 +20,7 @@ pub mod pose_math;
 pub mod se3;
 pub mod vgicp;
 
+pub use btc::{extract_btc_frame, BtcFrame, BtcIndex, BtcMatch, BtcPlane, BtcTriangle};
 pub use georef::{
     enu_to_lla, estimate_4dof_enu_to_map, lla_to_ecef, lla_to_enu, read_georef_json,
     read_gnss_priors_txt, write_georef_json, write_gnss_priors_txt, GnssKeyframePrior, MapGeoRef,
@@ -29,7 +31,7 @@ pub use gnss_adaptive::{
 };
 pub use lidar_ba::{
     hba_passes_safety_gate, run_hba, run_hba_streaming, run_hba_with_cancel, run_lidar_ba,
-    HbaConfig, LidarBaConfig, LidarBaReport,
+    run_sliding_window_ba, HbaConfig, LidarBaConfig, LidarBaReport, OnlineWindowBaConfig,
 };
 
 pub use loop_icp::{
