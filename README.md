@@ -21,7 +21,6 @@
   <a href="#repository-map">Repo Map</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#key-capabilities">Capabilities</a> ·
-  <a href="#mapping-and-navigation-interface">Demo</a> ·
   <a href="#global-planning-results">Planning</a> ·
   <a href="#verification--support-matrix">Verification</a> ·
   <a href="docs/README.md">Docs</a>
@@ -140,20 +139,6 @@ Python (`src/lingtu/`, `src/gateway/`, `src/decision/`, `src/runtime/`) owns `Pr
 - **Modular 3D Navigation (`src/kernels/nav/`)** ([Navigation stack](src/kernels/nav/README.md)): Multi-level 3D surface routing (`toponav`) paired with 3D `ScanGrid`, lazy `LocalEsdf3d`, `MotionLayer`, `Mppi3dController`, online `flat ↔ stairs` gait switching, and pitched final safety gates.
 - **TriLock Person Following & Glass Barriers** ([TriLock](src/kernels/perception/follow_core/README.md)): Pure-Rust 3D depth projection, ByteTrack+CMC, Tri-Zone DINOv2/VLM identity gating with batched TensorRT, plus `glass.json` semantic barriers and near-field depth supplementation.
 - **Pure-Rust Gateway, Video & Recording**: Native `lingtu_gateway`, `lingtu_whep` (`str0m` + Zenoh, zero GStreamer), and lossless depth/MCAP recording (`lingtu_recorder`).
-
-## Mapping and navigation interface
-
-**903 room and corridor · field point cloud**
-
-![903 room and corridor: 3,836,924 saved field points in the offline map viewer](docs/assets/demo/903-cloud.png)
-
-3,836,924 saved XYZ points captured with the native mapping pipeline (height-clipped in the viewer to reveal room and corridor structure).
-
-**LingTu navigation console · goal and route preview**
-
-![LingTu navigation console with a selected 3D goal, route preview and start control](docs/assets/demo/navigation.png)
-
-Select a 3D goal, preview its route, toggle `glass.json` barriers, then start navigation. See [Screenshots and test records](docs/assets/demo/README.md) for historical capture and UI test logs.
 
 ## Global planning results
 
