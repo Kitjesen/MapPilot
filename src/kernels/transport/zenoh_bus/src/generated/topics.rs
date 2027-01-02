@@ -57,7 +57,7 @@ pub const CUMULATIVE_MAP_CLOUD: TopicContract = TopicContract {
     topic: "/slam/cumulative_map_cloud",
     wire_key: "rt/slam/cumulative_map_cloud",
     idl_type: "lingtu.dds.PointCloud2",
-    qos: QosProfile::LidarPointcloud,
+    qos: QosProfile::MapScene,
 };
 pub const DRIVER_CONTROL_STATE: TopicContract = TopicContract {
     topic: "/driver/control_state",

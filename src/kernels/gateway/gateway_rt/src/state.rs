@@ -984,7 +984,7 @@ fn json_str(v: &Value, key: &str) -> Option<String> {
 const LOC_HEALTH_U64_KEYS: &[&str] = &["source_epoch", "map_frame_jump_sequence"];
 const LOC_HEALTH_STR_KEYS: &[&str] = &["runtime_instance_id"];
 const LOC_HEALTH_F64_KEYS: &[&str] = &["relocalization_quality"];
-const LOC_HEALTH_VAL_KEYS: &[&str] = &["relocalization_progress"];
+const LOC_HEALTH_VAL_KEYS: &[&str] = &["relocalization_progress", "global_mapping"];
 
 const LOC_SLAM_RATE_KEYS: &[&str] = &[
     "imu_input_hz",
@@ -1044,6 +1044,7 @@ const LOC_DIAG_EXPORT_KEYS: &[&str] = &[
     "ltlio_velocity",
     "ltlio_degeneracy",
     "gnss_fusion_health",
+    "global_mapping",
 ];
 
 #[derive(Debug, Clone)]
@@ -1216,6 +1217,12 @@ impl LocalizationSnapshot {
         }
         if let Some(s) = json_str(v, "relocalization_state") {
             self.relocalization_state = Some(s);
+        }
+        if let Some(gm_state) = v
+            .get("global_mapping")
+            .and_then(|gm| json_str(gm, "state"))
+        {
+            self.global_map_state = Some(gm_state);
         }
         self.copy_diag_keys(
             v,
@@ -1524,6 +1531,7 @@ pub struct CloudStreamState {
     pub scan_sequence: u32,
     pub map_point_count: usize,
     pub scan_point_count: usize,
+    pub last_map_encode_at: Option<Instant>,
     pub updated_at: Option<Instant>,
 }
 
@@ -1539,6 +1547,7 @@ impl Default for CloudStreamState {
             scan_sequence: 0,
             map_point_count: 0,
             scan_point_count: 0,
+            last_map_encode_at: None,
             updated_at: None,
         }
     }
@@ -3373,10 +3382,11 @@ impl GatewayState {
         points: &[[f32; 3]],
         replace: bool,
     ) -> Option<Bytes> {
-        self.ingest_points_pcld_v2_inner(stream_code, frame_id, points, replace, true)
+        self.ingest_points_pcld_v2_inner(stream_code, frame_id, points, replace, true, false)
     }
 
     /// Updates the cloud cache and encodes PCLD v2 only when WebSocket viewers are connected.
+    /// Incremental (`replace == false`) map frames are rate-limited to <= 2 Hz to prevent Wi-Fi flood.
     pub fn ingest_points_lazy(
         &self,
         stream_code: u8,
@@ -3385,7 +3395,65 @@ impl GatewayState {
         replace: bool,
     ) -> Option<Bytes> {
         let has_viewers = self.cloud_tx.receiver_count() > 0;
-        self.ingest_points_pcld_v2_inner(stream_code, frame_id, points, replace, has_viewers)
+        self.ingest_points_pcld_v2_inner(stream_code, frame_id, points, replace, has_viewers, !replace)
+    }
+
+    /// Atomically replaces the whole map cloud (e.g. after online loop closure) without emitting
+    /// an empty reset frame. When `bump_epoch` is true, advances `cloud.epoch` and `cloud_epoch`
+    /// together so `/ws/scan` stays aligned with `/ws/cloud` while clearing stale scan frames.
+    pub fn replace_map_cloud_atomic(
+        &self,
+        frame_id: &str,
+        points: &[[f32; 3]],
+        bump_epoch: bool,
+    ) -> Option<Bytes> {
+        let stamp_s = unix_now_s();
+        let has_viewers = self.cloud_tx.receiver_count() > 0;
+        let mut guard = self.cloud.lock();
+        guard.scene_cache.replace_points(points);
+        if bump_epoch {
+            guard.epoch = guard.epoch.wrapping_add(1).max(1);
+            guard.map_sequence = 1;
+            guard.scan_sequence = 1;
+            guard.scan_point_count = 0;
+            guard.latest_scan_frame = None;
+            self.cloud_epoch.store(guard.epoch, Ordering::Relaxed);
+            self.cloud_scan_seq.store(1, Ordering::Relaxed);
+            self.cloud_scan_points.store(0, Ordering::Relaxed);
+        } else {
+            guard.map_sequence = guard.map_sequence.wrapping_add(1).max(1);
+        }
+        guard.map_point_count = guard.scene_cache.point_count();
+        self.cloud_map_points
+            .store(guard.map_point_count, Ordering::Relaxed);
+        self.mark_cloud_updated();
+        if guard.map_frame_id != frame_id {
+            guard.map_frame_id.clear();
+            guard.map_frame_id.push_str(frame_id);
+        }
+        if !has_viewers {
+            guard.latest_map_frame = None;
+            guard.updated_at = Some(Instant::now());
+            return None;
+        }
+        let epoch = guard.epoch;
+        let seq = guard.map_sequence;
+        let bytes = encode_pcld_v2_bytes(
+            guard.scene_cache.points_slice(),
+            frame_id,
+            epoch,
+            seq,
+            stamp_s,
+            1,
+        )?;
+        let now = Instant::now();
+        guard.latest_map_frame = Some(bytes.clone());
+        guard.last_map_encode_at = Some(now);
+        guard.updated_at = Some(now);
+        drop(guard);
+
+        let _ = self.cloud_tx.send((1, bytes.clone()));
+        Some(bytes)
     }
 
     /// Lazily encodes `latest_map_frame` from `scene_cache` when a WebSocket client connects
@@ -3418,7 +3486,9 @@ impl GatewayState {
         points: &[[f32; 3]],
         replace: bool,
         encode: bool,
+        throttle_map_encode: bool,
     ) -> Option<Bytes> {
+        const MAP_ENCODE_MIN_INTERVAL: Duration = Duration::from_millis(500);
         let stamp_s = unix_now_s();
 
         if stream_code != 1 {
@@ -3466,9 +3536,19 @@ impl GatewayState {
             guard.map_frame_id.clear();
             guard.map_frame_id.push_str(frame_id);
         }
+        let now = Instant::now();
         if !encode {
             guard.latest_map_frame = None;
-            guard.updated_at = Some(Instant::now());
+            guard.updated_at = Some(now);
+            return None;
+        }
+        if throttle_map_encode
+            && guard.latest_map_frame.is_some()
+            && guard
+                .last_map_encode_at
+                .is_some_and(|t| now.saturating_duration_since(t) < MAP_ENCODE_MIN_INTERVAL)
+        {
+            guard.updated_at = Some(now);
             return None;
         }
         let seq = guard.map_sequence;
@@ -3482,7 +3562,8 @@ impl GatewayState {
         )?;
 
         guard.latest_map_frame = Some(bytes.clone());
-        guard.updated_at = Some(Instant::now());
+        guard.last_map_encode_at = Some(now);
+        guard.updated_at = Some(now);
         drop(guard);
 
         let _ = self.cloud_tx.send((stream_code, bytes.clone()));
@@ -5330,5 +5411,49 @@ mod tests {
         // Untransformed odom without map_odom_tf must not masquerade as map frame.
         state.telemetry.write().odom.frame_id = "odom".to_owned();
         assert!(state.live_pose_map_snapshot().pose_map.is_none());
+    }
+
+    // Atomic whole-map replacement removes pre-loop ghost points, syncs cloud_epoch for /ws/scan,
+    // emits stream 1 without an empty code=3 blank reset frame, and lazy incremental updates throttle.
+    #[test]
+    fn replace_map_cloud_syncs_epoch() {
+        let cfg = GatewayConfig {
+            no_zenoh: true,
+            ..Default::default()
+        };
+        let state = GatewayState::new(cfg, crate::zenoh_bridge::OfflineMockBackend::new());
+        let mut rx = state.cloud_tx.subscribe();
+
+        // First lazy incremental update encodes immediately; immediate second call is throttled.
+        let ghost = [[9.0_f32, 9.0, 0.5], [9.3, 9.0, 0.5]];
+        assert!(state.ingest_points_lazy(1, "map", &ghost, false).is_some());
+        assert!(state.ingest_points_lazy(1, "map", &[[8.0, 8.0, 0.5]], false).is_none());
+        let (first_code, _) = rx.try_recv().expect("initial stream-1 frame");
+        assert_eq!(first_code, 1);
+
+        // Atomic replacement on loop closure bypasses throttle, bumps epoch atomically, and drops ghosts.
+        let repaired = [[1.0_f32, 0.0, 0.2], [1.4, 0.0, 0.2], [1.8, 0.0, 0.2]];
+        let frame = state
+            .replace_map_cloud_atomic("map", &repaired, true)
+            .expect("atomic replacement broadcasts to active viewer");
+        let (code, broadcast) = rx.try_recv().expect("repaired stream-1 broadcast");
+        assert_eq!(code, 1, "must emit stream 1 directly without empty code=3 flash");
+        assert_eq!(broadcast, frame);
+        assert!(rx.try_recv().is_err(), "no extra reset frame emitted");
+
+        let guard = state.cloud.lock();
+        assert_eq!(guard.epoch, 2);
+        assert_eq!(state.cloud_epoch.load(Ordering::Relaxed), 2);
+        assert_eq!(guard.map_sequence, 1);
+        assert_eq!(guard.map_point_count, 3);
+        assert!(guard.latest_scan_frame.is_none());
+        assert!(
+            guard
+                .scene_cache
+                .points_slice()
+                .iter()
+                .all(|p| p[0] < 3.0),
+            "pre-loop ghost points must be completely replaced"
+        );
     }
 }

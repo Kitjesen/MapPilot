@@ -99,7 +99,7 @@ impl Default for OnlineMappingConfig {
             keyframe_min_interval_s: 0.0,
             keyframe_max_time_s: 0.0,
             preview_voxel_m: 0.25,
-            preview_max_points: 250_000,
+            preview_max_points: 120_000,
             patch_voxel_m: 0.06,
             patch_max_points: 25_000,
             max_patch_snapshots: DEFAULT_MAX_PATCH_SNAPSHOTS,

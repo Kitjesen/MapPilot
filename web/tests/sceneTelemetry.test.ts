@@ -29,10 +29,11 @@ test('simulation poses expire when source progress or Gateway delivery stops', (
 })
 
 test('SLAM restart and map jump reset pose interpolation and isolate history inside one Product session', () => {
-  const first = scenePoseEpoch('product-1', { runtime_instance_id: 'slam-1', map_frame_jump_sequence: 0 })
-  const restarted = scenePoseEpoch('product-1', { runtime_instance_id: 'slam-2', map_frame_jump_sequence: 0 })
-  const jumped = scenePoseEpoch('product-1', { runtime_instance_id: 'slam-2', map_frame_jump_sequence: 1 })
-  assert.equal(new Set([first, restarted, jumped]).size, 3)
+  const first = scenePoseEpoch('product-1', { runtime_instance_id: 'slam-1', map_frame_jump_sequence: 0, source_epoch: 1 })
+  const restarted = scenePoseEpoch('product-1', { runtime_instance_id: 'slam-2', map_frame_jump_sequence: 0, source_epoch: 1 })
+  const jumped = scenePoseEpoch('product-1', { runtime_instance_id: 'slam-2', map_frame_jump_sequence: 1, source_epoch: 1 })
+  const reset = scenePoseEpoch('product-1', { runtime_instance_id: 'slam-2', map_frame_jump_sequence: 1, source_epoch: 2 })
+  assert.equal(new Set([first, restarted, jumped, reset]).size, 4)
   const oldTrailKey = sceneTrailStorageKey('map-1', first)!
   const history = new Map([[oldTrailKey, [[0, 0, 0.4], [1, 0, 0.5]]]])
   assert.equal(history.get(sceneTrailStorageKey('map-1', restarted)!), undefined)

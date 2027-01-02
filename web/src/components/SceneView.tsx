@@ -464,8 +464,11 @@ function SceneViewComponent(props: SceneViewProps) {
     localCloudActive ? '/api/v1/map/points?max_points=60000' : null,
     4,
   )
-  const globalCloud = useBinaryCloud(null,
-    showGlobalMapping ? '/api/v1/map/global/points?max_points=120000&format=binary' : null, 1)
+  const globalCloud = useBinaryCloud(
+    showGlobalMapping ? '/ws/cloud' : null,
+    showGlobalMapping ? '/api/v1/map/global/points?max_points=120000&format=binary' : null,
+    4,
+  )
   const cloud = showGlobalMapping ? globalCloud : localCloud
   const scanCloud = useBinaryCloud(scanOverlayEnabled ? '/ws/scan' : null, null, 10, scanCloudOptions)
 
@@ -946,13 +949,15 @@ function SceneViewComponent(props: SceneViewProps) {
   const mappingProbeCell = currentMappingProbe ? mappingObservationPointAt(mappingObservation, currentMappingProbe.x, currentMappingProbe.y) : null
   const mappingProbeLabel = mappingProbeCell?.label ?? '窗口外'
 
+  // Do not key on `poseEpoch`: online loop-closure jumps bump `map_frame_jump_sequence`
+  // and must update the cloud in place without resetting the operator's 3D camera.
   useEffect(() => {
-    const key = `${session?.product_session_id}:${poseEpoch}:${mappingView}`
+    const key = `${session?.product_session_id}:${mappingView}`
     if (!isMappingSession || !poseAvailable || initialMappingView.current === key) return
     initialMappingView.current = key
     if (mappingView === 'coverage') scene3DRef.current?.topView(6)
     else scene3DRef.current?.resetCamera()
-  }, [isMappingSession, session?.product_session_id, poseEpoch, poseAvailable, mappingView])
+  }, [isMappingSession, session?.product_session_id, poseAvailable, mappingView])
 
   const elevationState = useMemo<ElevationLayerState>(() => (
     layers.elevation

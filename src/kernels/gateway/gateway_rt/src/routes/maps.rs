@@ -2196,8 +2196,69 @@ pub async fn get_global_map_points(State(state): State<Arc<GatewayState>>, req: 
         .get("format")
         .map(String::as_str)
         .unwrap_or("json");
+    let if_none_match = req
+        .headers()
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .map(str::to_owned);
 
-    let (pts, total_points, epoch, seq) = {
+    let gm_diag = state
+        .telemetry
+        .read()
+        .localization
+        .diag_fields
+        .get("global_mapping")
+        .cloned();
+    let gm_state = gm_diag
+        .as_ref()
+        .and_then(|g| g.get("state"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let gm_loops = gm_diag
+        .as_ref()
+        .and_then(|g| g.get("loops"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let gm_opts = gm_diag
+        .as_ref()
+        .and_then(|g| g.get("optimizations"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let gm_keyframes = gm_diag
+        .as_ref()
+        .and_then(|g| g.get("keyframes"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let gm_revision = gm_diag
+        .as_ref()
+        .and_then(|g| g.get("revision"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let gm_dropped = gm_diag
+        .as_ref()
+        .and_then(|g| g.get("dropped_frames"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let gm_rejected = gm_diag
+        .as_ref()
+        .and_then(|g| g.get("rejected_keyframes"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+
+    let (epoch_now, seq_now) = {
+        let guard = state.cloud.lock();
+        (guard.epoch, guard.map_sequence)
+    };
+    let etag = format!("\"e{epoch_now}-s{seq_now}-m{max_points}-r{gm_revision}-o{gm_opts}-l{gm_loops}\"");
+    if if_none_match.as_deref() == Some(etag.as_str()) {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::NOT_MODIFIED;
+        set_header_str(&mut resp, "etag", &etag);
+        return resp;
+    }
+
+    let (pts, total_points, epoch, seq, frame_id) = {
         let guard = state.cloud.lock();
         let all = guard.scene_cache.points_slice();
         let total = all.len();
@@ -2211,43 +2272,62 @@ pub async fn get_global_map_points(State(state): State<Arc<GatewayState>>, req: 
                 .copied()
                 .collect()
         };
-        (sampled, total, guard.epoch, guard.map_sequence)
+        (
+            sampled,
+            total,
+            guard.epoch,
+            guard.map_sequence,
+            guard.map_frame_id.clone(),
+        )
     };
+    let final_etag =
+        format!("\"e{epoch}-s{seq}-m{max_points}-r{gm_revision}-o{gm_opts}-l{gm_loops}\"");
 
     let meta = json!({
-        "frame_id": "map",
+        "frame_id": frame_id,
         "epoch": epoch,
         "sequence": seq,
         "count": pts.len(),
         "total_points": total_points,
         "source": if state.backend.is_live_zenoh() { "zenoh_map_scene" } else { "gateway_cache" },
+        "state": gm_state,
+        "loops": gm_loops,
+        "optimizations": gm_opts,
+        "keyframes": gm_keyframes,
+        "revision": gm_revision,
+        "dropped_frames": gm_dropped,
+        "rejected_keyframes": gm_rejected,
         "ts": unix_now_s(),
     });
 
     if format == "binary" {
-        let frame_bytes = encode_pcld_v2_bytes(&pts, "map", epoch, seq, unix_now_s(), 1)
+        let frame_bytes = encode_pcld_v2_bytes(&pts, &frame_id, epoch, seq, unix_now_s(), 1)
             .map(|b| b.to_vec())
             .unwrap_or_default();
         let mut resp = binary_file_response(frame_bytes, "application/octet-stream", None);
+        set_header_str(&mut resp, "etag", &final_etag);
         set_header_str(&mut resp, "x-lingtu-global-mapping", &meta.to_string());
         return resp;
     }
 
-    json_response(
+    let mut resp = json_response(
         StatusCode::OK,
         json!({
             "schema_version": 1,
             "ok": true,
-            "frame_id": "map",
+            "frame_id": frame_id,
             "epoch": epoch,
             "sequence": seq,
             "count": pts.len(),
             "total_points": total_points,
+            "global_mapping": meta,
             "layout": "xyz_rows",
             "points": pts,
             "ts": unix_now_s(),
         }),
-    )
+    );
+    set_header_str(&mut resp, "etag", &final_etag);
+    resp
 }
 
 pub async fn post_map_cloud_reset(State(state): State<Arc<GatewayState>>) -> Response {
@@ -5871,5 +5951,81 @@ mod tests {
         assert!(!maps_dir.join("site_bad").exists());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    // GET /api/v1/map/global/points returns quoted ETag, honors If-None-Match with 304,
+    // and surfaces real global_mapping loop/optimization stats in x-lingtu-global-mapping.
+    #[tokio::test]
+    async fn global_map_points_etag_and_stats() {
+        let mock = crate::zenoh_bridge::OfflineMockBackend::new();
+        let mut cfg = crate::state::GatewayConfig::default();
+        cfg.no_zenoh = true;
+        let state = GatewayState::new(cfg, mock);
+
+        state.replace_map_cloud_atomic("map", &[[1.0, 2.0, 0.3], [1.4, 2.0, 0.3]], false);
+        state.telemetry.write().localization.apply_health_json(&json!({
+            "state": "MAPPING",
+            "source_epoch": 5,
+            "global_mapping": {
+                "state": "ACTIVE",
+                "loops": 3,
+                "optimizations": 2,
+                "keyframes": 42,
+                "revision": 7,
+                "dropped_frames": 1,
+                "rejected_keyframes": 0,
+            }
+        }));
+
+        let req1 = Request::builder()
+            .uri("/api/v1/map/global/points?max_points=120000&format=binary")
+            .body(Body::empty())
+            .unwrap();
+        let resp1 = get_global_map_points(State(Arc::clone(&state)), req1).await;
+        assert_eq!(resp1.status(), StatusCode::OK);
+        let etag = resp1
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("quoted ETag")
+            .to_owned();
+        assert!(etag.starts_with('"') && etag.ends_with('"'), "etag={etag}");
+        let hdr_meta: Value = serde_json::from_str(
+            resp1
+                .headers()
+                .get("x-lingtu-global-mapping")
+                .and_then(|v| v.to_str().ok())
+                .expect("x-lingtu-global-mapping"),
+        )
+        .unwrap();
+        assert_eq!(hdr_meta["state"], "ACTIVE");
+        assert_eq!(hdr_meta["loops"], 3);
+        assert_eq!(hdr_meta["optimizations"], 2);
+        assert_eq!(hdr_meta["keyframes"], 42);
+
+        // Matching If-None-Match returns 304 Not Modified without rebuilding binary frame.
+        let req2 = Request::builder()
+            .uri("/api/v1/map/global/points?max_points=120000&format=binary")
+            .header(header::IF_NONE_MATCH, etag.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let resp2 = get_global_map_points(State(Arc::clone(&state)), req2).await;
+        assert_eq!(resp2.status(), StatusCode::NOT_MODIFIED);
+
+        // Loop closure advancing map epoch invalidates ETag immediately.
+        state.replace_map_cloud_atomic("map", &[[2.0, 2.0, 0.3]], true);
+        let req3 = Request::builder()
+            .uri("/api/v1/map/global/points?max_points=120000&format=binary")
+            .header(header::IF_NONE_MATCH, etag.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let resp3 = get_global_map_points(State(Arc::clone(&state)), req3).await;
+        assert_eq!(resp3.status(), StatusCode::OK);
+        let new_etag = resp3
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert_ne!(new_etag, etag);
     }
 }

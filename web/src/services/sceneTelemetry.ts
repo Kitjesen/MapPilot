@@ -9,8 +9,10 @@ export function scenePoseEpoch(sessionId: unknown, localization: RecordValue | n
     ? localization.runtime_instance_id : null
   const jump = localization?.map_frame_jump_sequence
   const jumpSequence = typeof jump === 'number' && Number.isInteger(jump) && jump >= 0 ? jump : null
-  return session !== null || runtime !== null || jumpSequence !== null
-    ? JSON.stringify([session, runtime, jumpSequence]) : null
+  const src = localization?.source_epoch
+  const sourceEpoch = typeof src === 'number' && Number.isInteger(src) && src >= 0 ? src : null
+  return session !== null || runtime !== null || jumpSequence !== null || sourceEpoch !== null
+    ? JSON.stringify([session, runtime, jumpSequence, sourceEpoch]) : null
 }
 
 export function sceneTrailStorageKey(map: unknown, poseEpoch: string | null): string | null {

@@ -2564,6 +2564,12 @@ fn run_subscription_loop(
             topics::MAPS_STATE.qos,
         )
         .ok();
+    let cum_map_cloud_sub = session
+        .declare_typed_subscriber::<msg::PointCloud2>(
+            topics::CUMULATIVE_MAP_CLOUD.wire_key,
+            topics::CUMULATIVE_MAP_CLOUD.qos,
+        )
+        .ok();
     let map_cloud_sub = session
         .declare_typed_subscriber::<msg::PointCloud2>(
             topics::MAP_CLOUD.wire_key,
@@ -2594,6 +2600,10 @@ fn run_subscription_loop(
             topics::CAMERA_INFO.qos,
         )
         .ok();
+    let mut last_cum_map_cloud_at: Option<Instant> = None;
+    let mut last_cum_source_epoch: u64 = 0;
+    let mut last_cum_jump_seq: u64 = 0;
+    let mut last_cum_optimizations: u64 = 0;
     let mut last_map_cloud_at: Option<Instant> = None;
     let mut last_reg_cloud_at: Option<Instant> = None;
     let mut latest_cam_intr: Option<lingtu_follow_core::CameraIntrinsics> = None;
@@ -3136,7 +3146,7 @@ fn run_subscription_loop(
             state.emit_event("waypoint_mission", payload);
         }
 
-        if let Some(sub) = &map_cloud_sub {
+        if let Some(sub) = &cum_map_cloud_sub {
             if let Ok(Some((cloud, _, _))) = sub.take_latest() {
                 any_msg = true;
                 extract_pointcloud2_xyz_into(&cloud, &mut scratch_pts);
@@ -3146,8 +3156,54 @@ fn run_subscription_loop(
                     } else {
                         &cloud.header.frame_id
                     };
-                    let _ = state.ingest_points_lazy(1, fid, &scratch_pts, false);
-                    last_map_cloud_at = Some(Instant::now());
+                    let (src_epoch, jump_seq, opts) = {
+                        let tel = state.telemetry.read();
+                        let diag = &tel.localization.diag_fields;
+                        (
+                            diag.get("source_epoch")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0),
+                            diag.get("map_frame_jump_sequence")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0),
+                            diag.get("global_mapping")
+                                .and_then(|g| g.get("optimizations"))
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0),
+                        )
+                    };
+                    let bump_epoch = last_cum_map_cloud_at.is_some()
+                        && (src_epoch != last_cum_source_epoch
+                            || jump_seq != last_cum_jump_seq
+                            || opts != last_cum_optimizations);
+                    let _ = state.replace_map_cloud_atomic(fid, &scratch_pts, bump_epoch);
+                    last_cum_map_cloud_at = Some(Instant::now());
+                    last_cum_source_epoch = src_epoch;
+                    last_cum_jump_seq = jump_seq;
+                    last_cum_optimizations = opts;
+                }
+            }
+        }
+
+        // Authoritative loop-repaired cumulative snapshots own stream 1 while fresh;
+        // suppress incremental MAP_CLOUD/REGISTERED_CLOUD merges so pre-jump ghosts never reappear.
+        let cum_map_fresh =
+            last_cum_map_cloud_at.is_some_and(|t| t.elapsed() < Duration::from_secs(3));
+
+        if let Some(sub) = &map_cloud_sub {
+            if let Ok(Some((cloud, _, _))) = sub.take_latest() {
+                any_msg = true;
+                if !cum_map_fresh {
+                    extract_pointcloud2_xyz_into(&cloud, &mut scratch_pts);
+                    if !scratch_pts.is_empty() {
+                        let fid = if cloud.header.frame_id.is_empty() {
+                            "map"
+                        } else {
+                            &cloud.header.frame_id
+                        };
+                        let _ = state.ingest_points_lazy(1, fid, &scratch_pts, false);
+                        last_map_cloud_at = Some(Instant::now());
+                    }
                 }
             }
         }
@@ -3157,7 +3213,7 @@ fn run_subscription_loop(
                 last_map_cloud_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
             let throttle_ok =
                 last_reg_cloud_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(500));
-            if map_cloud_stale && throttle_ok {
+            if !cum_map_fresh && map_cloud_stale && throttle_ok {
                 if let Ok(Some((cloud, _, _))) = sub.take_latest() {
                     any_msg = true;
                     extract_pointcloud2_xyz_into(&cloud, &mut scratch_pts);

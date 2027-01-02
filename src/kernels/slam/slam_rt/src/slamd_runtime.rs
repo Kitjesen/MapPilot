@@ -1126,6 +1126,7 @@ pub fn health_json(
         "odom_prior_error_xy_m": out.odom_prior_error_xy_m,
         "odom_prior_map_points": out.odom_prior_map_points,
         "gnss_fusion_health": gnss_fusion_health_val(&out.gnss_fusion_health),
+        "global_mapping": global_mapping_val(out),
         "imu_input": imu_frame_input_val(imu_frame_input),
     })
     .to_string()
@@ -2319,6 +2320,8 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
     let mut last_saved_snapshot_revision = 0_u64;
     let mut last_global_dds_epoch = 0_u64;
     let mut last_global_dds_revision = 0_u64;
+    let mut last_global_dds_optimizations = 0_usize;
+    let mut last_global_dds_at: Option<Instant> = None;
     let mut last_registered_cloud_stamp_s = -1.0_f64;
     let mut last_map_cloud_stamp_s = -1.0_f64;
     let mut last_odometry_stamp_s = -1.0_f64;
@@ -3260,14 +3263,22 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
         }
 
         if let Some(global_cloud) = out.global_map_cloud.as_ref() {
-            if last_global_dds_epoch != out.source_epoch
-                || last_global_dds_revision != out.global_map_revision
-            {
-                if bus.has_global_map_subscribers() {
+            let changed = last_global_dds_epoch != out.source_epoch
+                || last_global_dds_revision != out.global_map_revision;
+            if changed && bus.has_global_map_subscribers() {
+                let urgent = last_global_dds_at.is_none()
+                    || last_global_dds_epoch != out.source_epoch
+                    || last_global_dds_optimizations != out.global_map_optimizations;
+                let due = urgent
+                    || last_global_dds_at
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
+                if due {
                     bus.write_global_map(&to_dds_cloud(global_cloud));
+                    last_global_dds_epoch = out.source_epoch;
+                    last_global_dds_revision = out.global_map_revision;
+                    last_global_dds_optimizations = out.global_map_optimizations;
+                    last_global_dds_at = Some(Instant::now());
                 }
-                last_global_dds_epoch = out.source_epoch;
-                last_global_dds_revision = out.global_map_revision;
             }
         }
 
@@ -3561,6 +3572,8 @@ mod tests {
         assert_eq!(health["map_loaded"], false);
         assert_eq!(health["state"], "MAPPING");
         assert_eq!(health["source_epoch"], 99);
+        assert!(health["global_mapping"].is_object());
+        assert_eq!(health["global_mapping"]["source_epoch"], 99);
 
         out.mode = "odometry".to_owned();
         out.map_loaded = false;

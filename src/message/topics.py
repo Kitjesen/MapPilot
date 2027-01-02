@@ -197,7 +197,7 @@ TOPIC_SPECS = {
         "/slam/cumulative_map_cloud",
         "rt/slam/cumulative_map_cloud",
         "lingtu.dds.PointCloud2",
-        "LidarPointcloud",
+        "MapScene",
     ),
     "/driver/control_state": TopicSpec(
         "/driver/control_state",
