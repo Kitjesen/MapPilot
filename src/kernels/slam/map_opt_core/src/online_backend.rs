@@ -31,6 +31,7 @@ use crate::se3::{
     pose_from_rt, pose_translation_distance, rot_from_pose, rot_z, se3_log, so3_log, sub3,
     FastHashMap, LtMapOptPoint, LtMapOptPose, Mat3, RigidTransform,
 };
+use crate::vgicp::{register_vgicp, VgicpConfig};
 
 pub const LT_MAP_OPT_ONLINE_REASON_NO_CANDIDATE: u32 = 0;
 pub const LT_MAP_OPT_ONLINE_REASON_INSUFFICIENT_GEOMETRY: u32 = 1;
@@ -1616,53 +1617,26 @@ impl OnlineBackend {
             return (res, tfs);
         }
 
-        let fine_tree = FlatKdTree::build(&target);
         let max_corr_sq = self.config.correspondence_m * self.config.correspondence_m;
-        let (converged, icp_r, icp_t) = run_point_to_point_svd_icp(
+        let vgicp_cfg = VgicpConfig {
+            coarse_voxel_m: (0.75 * self.config.correspondence_m).clamp(0.75, 1.5),
+            fine_voxel_m: (2.0 * self.config.voxel_m).clamp(0.35, 0.80),
+            max_correspondence_m: self.config.correspondence_m,
+            ..VgicpConfig::default()
+        };
+        let vg = register_vgicp(
             source,
             &target,
-            &fine_tree,
             hypothesis.guess_r,
             hypothesis.guess_t,
-            max_corr_sq,
-            100,
+            &vgicp_cfg,
         );
+        let (converged, icp_r, icp_t) = (vg.converged, vg.r, vg.t);
 
         let all_finite = icp_r
             .iter()
             .all(|row| row.iter().all(|v| v.is_finite()))
             && icp_t.iter().all(|v| v.is_finite());
-
-        // Truncated inlier RMSE within correspondence_m + tight inlier overlap & RMSE so a
-        // small fraction of newly visible outdoor background at far range cannot reject valid loops.
-        let inlier_sq = self.config.inlier_distance_m * self.config.inlier_distance_m;
-        let mut corr_d2_sum = 0.0_f64;
-        let mut corr_hits = 0usize;
-        let mut inliers = 0usize;
-        let mut inlier_d2_sum = 0.0_f64;
-        let mut inlier_pairs: Vec<([f64; 3], usize)> = Vec::with_capacity(source.len());
-        if all_finite {
-            for &p in source {
-                let q = add3(
-                    mat3_vec(&icp_r, [p.x as f64, p.y as f64, p.z as f64]),
-                    icp_t,
-                );
-                if let Some((tgt_idx, d2)) = fine_tree.nearest_xyz(q, max_corr_sq, true) {
-                    corr_d2_sum += d2;
-                    corr_hits += 1;
-                    if d2 <= inlier_sq {
-                        inliers += 1;
-                        inlier_d2_sum += d2;
-                        inlier_pairs.push((q, tgt_idx));
-                    }
-                }
-            }
-        }
-        res.fitness = if corr_hits > 0 {
-            (corr_d2_sum / (corr_hits as f64)).sqrt()
-        } else {
-            f64::MAX
-        };
 
         res.reason_code = LT_MAP_OPT_ONLINE_REASON_ICP_NOT_CONVERGED;
         if !converged {
@@ -1672,6 +1646,40 @@ impl OnlineBackend {
         if !all_finite {
             return (res, tfs);
         }
+
+        // Only build FlatKdTree after VGICP converges: evaluates exact Euclidean fitness,
+        // overlap, and point-to-plane observability without wasting KD builds on rejects.
+        let fine_tree = FlatKdTree::build(&target);
+
+        // Truncated inlier RMSE within correspondence_m + tight inlier overlap & RMSE so a
+        // small fraction of newly visible outdoor background at far range cannot reject valid loops.
+        let inlier_sq = self.config.inlier_distance_m * self.config.inlier_distance_m;
+        let mut corr_d2_sum = 0.0_f64;
+        let mut corr_hits = 0usize;
+        let mut inliers = 0usize;
+        let mut inlier_d2_sum = 0.0_f64;
+        let mut inlier_pairs: Vec<([f64; 3], usize)> = Vec::with_capacity(source.len());
+        for &p in source {
+            let q = add3(
+                mat3_vec(&icp_r, [p.x as f64, p.y as f64, p.z as f64]),
+                icp_t,
+            );
+            if let Some((tgt_idx, d2)) = fine_tree.nearest_xyz(q, max_corr_sq, true) {
+                corr_d2_sum += d2;
+                corr_hits += 1;
+                if d2 <= inlier_sq {
+                    inliers += 1;
+                    inlier_d2_sum += d2;
+                    inlier_pairs.push((q, tgt_idx));
+                }
+            }
+        }
+        res.fitness = if corr_hits > 0 {
+            (corr_d2_sum / (corr_hits as f64)).sqrt()
+        } else {
+            f64::MAX
+        };
+
         res.reason_code = LT_MAP_OPT_ONLINE_REASON_FITNESS_REJECTED;
         if !res.fitness.is_finite() || res.fitness > self.config.max_fitness {
             return (res, tfs);
@@ -1760,8 +1768,8 @@ impl OnlineBackend {
     }
 }
 
-/// Point-to-point Kabsch-SVD ICP matching `pcl::IterativeClosestPoint` (0 RANSAC iters,
-/// `transformation_epsilon = 1e-6`, `euclidean_fitness_epsilon = 1e-6`).
+/// Point-to-point Kabsch-SVD ICP retained for baseline unit comparison against VGICP.
+#[cfg(test)]
 fn run_point_to_point_svd_icp(
     source: &[LtMapOptPoint],
     target: &[LtMapOptPoint],

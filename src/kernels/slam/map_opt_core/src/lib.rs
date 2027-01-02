@@ -16,6 +16,7 @@ pub mod pgo;
 pub mod pipeline;
 pub mod pose_math;
 pub mod se3;
+pub mod vgicp;
 
 pub use georef::{
     enu_to_lla, estimate_4dof_enu_to_map, lla_to_ecef, lla_to_enu, read_georef_json,
@@ -57,6 +58,7 @@ pub use pgo::{
     LT_MAP_OPT_SOLVER_PCG, LT_MAP_OPT_SOLVER_SPARSE_CHOLESKY,
 };
 pub use se3::{LtMapOptPoint, LtMapOptPose};
+pub use vgicp::{register_vgicp, VgicpConfig, VgicpResult, VoxelGaussianMap};
 
 pub(crate) fn map_opt_worker_threads(default: usize, max: usize) -> usize {
     let hw = std::thread::available_parallelism()
