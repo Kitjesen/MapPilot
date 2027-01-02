@@ -574,13 +574,87 @@ pub fn anisotropic_world_covariance(
     ]
 }
 
-pub fn compute_map_point_covariances_aniso(
+/// Anisotropic scan-match covariance floored at `min_var` so close-range walls
+/// (elevator cabins, stairwells) do not collapse below `lidar_prior_scale` and
+/// over-tighten plane gates or hybrid weights, while far grazing returns retain
+/// full angular down-weighting.
+#[inline]
+fn match_aniso_cov(
+    point_lidar: [f64; 3],
+    r_wl: &[[f64; 3]; 3],
+    range_sigma_m: f64,
+    sin_angle_sigma: f64,
+    min_var: f64,
+) -> [f64; 9] {
+    let r2 = norm_sq3(point_lidar);
+    if !r2.is_finite() || !(r2 > 1.0e-12) {
+        return [min_var, 0.0, 0.0, 0.0, min_var, 0.0, 0.0, 0.0, min_var];
+    }
+    let r = r2.sqrt();
+    let inv_r = 1.0 / r;
+    let d_w = mat3_vec(
+        r_wl,
+        [
+            point_lidar[0] * inv_r,
+            point_lidar[1] * inv_r,
+            point_lidar[2] * inv_r,
+        ],
+    );
+    let sigma_r2 = (range_sigma_m * range_sigma_m).max(min_var);
+    let perp = r * sin_angle_sigma;
+    let sigma_p2 = (perp * perp).max(min_var);
+    let diff = sigma_r2 - sigma_p2;
+    let d00 = diff * d_w[0] * d_w[0];
+    let d01 = diff * d_w[0] * d_w[1];
+    let d02 = diff * d_w[0] * d_w[2];
+    let d11 = diff * d_w[1] * d_w[1];
+    let d12 = diff * d_w[1] * d_w[2];
+    let d22 = diff * d_w[2] * d_w[2];
+    [
+        sigma_p2 + d00,
+        d01,
+        d02,
+        d01,
+        sigma_p2 + d11,
+        d12,
+        d02,
+        d12,
+        sigma_p2 + d22,
+    ]
+}
+
+/// Same as `compute_map_point_covariances_aniso`, but floors the anisotropic
+/// sensor covariance at `lidar_prior_scale` so near-range voxel planes match the
+/// query-side `match_aniso_cov` floor instead of collapsing to ~1e-5 m^2.
+pub fn compute_map_point_covariances_aniso_floored(
     lidar_points: &[LtSlamPoint],
     extrinsic: &LtSlamExtrinsic,
     state: &LtSlamEskfState,
     lidar_prior_scale: f64,
     range_sigma_m: f64,
     angle_sigma_deg: f64,
+    covs_rm_out: &mut [f64],
+) -> Result<(), &'static str> {
+    compute_map_point_covariances_impl(
+        lidar_points,
+        extrinsic,
+        state,
+        lidar_prior_scale,
+        range_sigma_m,
+        angle_sigma_deg,
+        lidar_prior_scale,
+        covs_rm_out,
+    )
+}
+
+fn compute_map_point_covariances_impl(
+    lidar_points: &[LtSlamPoint],
+    extrinsic: &LtSlamExtrinsic,
+    state: &LtSlamEskfState,
+    lidar_prior_scale: f64,
+    range_sigma_m: f64,
+    angle_sigma_deg: f64,
+    aniso_floor_var: f64,
     covs_rm_out: &mut [f64],
 ) -> Result<(), &'static str> {
     if covs_rm_out.len() < lidar_points.len() * 9 {
@@ -613,7 +687,11 @@ pub fn compute_map_point_covariances_aniso(
         let p_imu = add3(mat3_vec(&r_il, p_lidar), extrinsic.t_il);
         let pose_cov = pose_cov_blocks.eval(p_imu, &r_wb);
         let sensor_cov = if use_aniso {
-            anisotropic_world_covariance(p_lidar, &r_wl, range_sigma_m, sin_ang)
+            if aniso_floor_var > 0.0 {
+                match_aniso_cov(p_lidar, &r_wl, range_sigma_m, sin_ang, aniso_floor_var)
+            } else {
+                anisotropic_world_covariance(p_lidar, &r_wl, range_sigma_m, sin_ang)
+            }
         } else {
             [
                 lidar_prior_scale,
@@ -636,6 +714,27 @@ pub fn compute_map_point_covariances_aniso(
         }
     }
     Ok(())
+}
+
+pub fn compute_map_point_covariances_aniso(
+    lidar_points: &[LtSlamPoint],
+    extrinsic: &LtSlamExtrinsic,
+    state: &LtSlamEskfState,
+    lidar_prior_scale: f64,
+    range_sigma_m: f64,
+    angle_sigma_deg: f64,
+    covs_rm_out: &mut [f64],
+) -> Result<(), &'static str> {
+    compute_map_point_covariances_impl(
+        lidar_points,
+        extrinsic,
+        state,
+        lidar_prior_scale,
+        range_sigma_m,
+        angle_sigma_deg,
+        0.0,
+        covs_rm_out,
+    )
 }
 
 pub fn compute_map_point_covariances(
@@ -805,11 +904,12 @@ impl ScanMatchCache {
             for &idx in &self.effective_indices {
                 let pt = self.point_world[idx];
                 let sensor_cov_i = if use_aniso {
-                    anisotropic_world_covariance(
+                    match_aniso_cov(
                         self.point_lidar[idx],
                         &r_wl,
                         range_sigma,
                         sin_angle,
+                        params.lidar_prior_scale,
                     )
                 } else {
                     sensor_cov
@@ -869,11 +969,12 @@ impl ScanMatchCache {
                         let pt_world = p_world_all[i];
                         let pose_cov = pose_cov_blocks.eval(p_imu_all[i], &r_wb);
                         let sensor_cov_i = if use_aniso {
-                            anisotropic_world_covariance(
+                            match_aniso_cov(
                                 p_lidar_all[i],
                                 &r_wl,
                                 range_sigma,
                                 sin_angle,
+                                params.lidar_prior_scale,
                             )
                         } else {
                             sensor_cov

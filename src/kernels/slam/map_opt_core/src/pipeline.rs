@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::assembly::{merge_pose_graph_constraints, select_sequential_bridges};
 use crate::cloud_io::{
     is_valid_patch_basename, read_point_cloud, read_poses, sorted_point_cloud_files, write_poses,
-    write_transformed_map_pcd, Keyframe,
+    write_transformed_clouds_pcd, write_transformed_map_pcd, Keyframe,
 };
 use crate::loop_icp::{
     validate_keyframes, validate_loop_options, verify_loop_constraints_cached,
@@ -30,12 +30,13 @@ use crate::georef::{
 use crate::gnss_adaptive::{
     adapt_gnss_priors_by_lio_consistency, GnssAdaptiveConfig, GnssAdaptiveReport,
 };
-use crate::lidar_ba::{run_lidar_ba, LidarBaConfig};
+use crate::lidar_ba::{run_hba, HbaConfig, LidarBaConfig};
 use crate::pgo::{
     connected_pose_indices, solve_6dof_gravity_pgo, solve_6dof_gravity_pgo_with_gnss_alignment,
     solve_gravity_pgo, solve_gravity_pgo_with_gnss_alignment, valid_information_upper,
     LtMapOptEdge,
-    LtMapOptGravityPrior, LtMapOptPgoConfig, LtMapOptPgoReport, LT_MAP_OPT_KERNEL_L2,
+    LtMapOptGravityPrior, LtMapOptPgoConfig, LtMapOptPgoReport, LT_MAP_OPT_KERNEL_CAUCHY,
+    LT_MAP_OPT_KERNEL_HUBER, LT_MAP_OPT_KERNEL_L2,
     LT_MAP_OPT_PGO_GRAVITY_INCONSISTENT, LT_MAP_OPT_PGO_INVALID_GRAVITY_REF, LT_MAP_OPT_PGO_OK,
     LT_MAP_OPT_PGO_QUALITY_FAILED, LT_MAP_OPT_SOLVER_SPARSE_CHOLESKY,
 };
@@ -353,7 +354,35 @@ pub fn optimize_graph(keyframes: &[Keyframe], options: &OptimizeOptions) -> Grap
         );
         (s, Some(g), r)
     } else {
-        let (s, r) = solve_gravity_pgo(&init_poses, &ref_poses, &edges, &cfg);
+        // Two-stage GNC for Cauchy loop edges: Huber warm-start pulls true drift into the
+        // inlier basin before redescending Cauchy rejects conflicting outliers.
+        let warm_init = if edges
+            .iter()
+            .any(|e| e.robust_kernel == LT_MAP_OPT_KERNEL_CAUCHY)
+        {
+            let huber_edges: Vec<LtMapOptEdge> = edges
+                .iter()
+                .map(|e| {
+                    if e.robust_kernel == LT_MAP_OPT_KERNEL_CAUCHY {
+                        LtMapOptEdge {
+                            robust_kernel: LT_MAP_OPT_KERNEL_HUBER,
+                            ..*e
+                        }
+                    } else {
+                        *e
+                    }
+                })
+                .collect();
+            let (warm, wrep) = solve_gravity_pgo(&init_poses, &ref_poses, &huber_edges, &cfg);
+            if wrep.status == LT_MAP_OPT_PGO_OK && warm.len() == init_poses.len() {
+                warm
+            } else {
+                init_poses.clone()
+            }
+        } else {
+            init_poses.clone()
+        };
+        let (s, r) = solve_gravity_pgo(&warm_init, &ref_poses, &edges, &cfg);
         (s, options.georef.clone(), r)
     };
     result.report = report;
@@ -599,6 +628,17 @@ pub fn optimize_map(map: &MapArtifacts, options: &OptimizeOptions) -> MapResult 
         let report = solution.report;
         let mut solved_georef = solution.georef;
 
+        // Level tilted multi-floor indoor trajectories in memory before HBA and the single
+        // map.pcd write so floor slabs are already horizontal when BA tightens planes.
+        let mut floor_leveled_in_mem = false;
+        if measured_options.gnss_priors.is_empty() && keyframes.len() >= 24 {
+            if let Some((leveled_kfs, _)) = level_keyframes_in_memory_if_tilted(&keyframes, 1.2) {
+                keyframes = leveled_kfs;
+                floor_leveled_in_mem = true;
+            }
+        }
+
+        let mut preloaded_clouds: Option<Vec<Vec<LtMapOptPoint>>> = None;
         if measured_options.enable_lidar_ba && keyframes.len() >= 2 {
             let loaded: Vec<Result<Vec<LtMapOptPoint>, String>> =
                 parallel_map(keyframes.len(), |i| {
@@ -616,9 +656,16 @@ pub fn optimize_map(map: &MapArtifacts, options: &OptimizeOptions) -> MapResult 
                 }
             }
             if all_loaded {
-                if let Ok((ba_kfs, ba_rep)) =
-                    run_lidar_ba(&keyframes, &clouds_local, &measured_options.lidar_ba)
-                {
+                let mut hba_cfg = HbaConfig {
+                    ba: measured_options.lidar_ba.clone(),
+                    ..HbaConfig::default()
+                };
+                if floor_leveled_in_mem && hba_cfg.ba.gravity_prior_sigma_rad > 0.0 {
+                    // Hold leveled floor slabs horizontal while allowing fine local roll/pitch polish.
+                    hba_cfg.ba.gravity_prior_sigma_rad =
+                        hba_cfg.ba.gravity_prior_sigma_rad.min(0.008);
+                }
+                if let Ok((ba_kfs, ba_rep)) = run_hba(&keyframes, &clouds_local, &hba_cfg) {
                     if ba_rep.converged && ba_rep.final_plane_cost <= ba_rep.initial_plane_cost {
                         keyframes = ba_kfs;
                         // Re-anchor BA-refined geometry back onto GNSS ENU so BALM2's improved
@@ -654,6 +701,7 @@ pub fn optimize_map(map: &MapArtifacts, options: &OptimizeOptions) -> MapResult 
                         }
                     }
                 }
+                preloaded_clouds = Some(clouds_local);
             }
         }
 
@@ -678,7 +726,16 @@ pub fn optimize_map(map: &MapArtifacts, options: &OptimizeOptions) -> MapResult 
         fs::create_dir_all(staging_dir.join("patches"))
             .map_err(|e| format!("failed to create staging directory: {e}"))?;
 
-        write_transformed_map_pcd(&staging_dir.join("map.pcd"), &map.patches_dir, &keyframes)?;
+        if let Some(ref clouds_local) = preloaded_clouds {
+            let pairs: Vec<(&[LtMapOptPoint], LtMapOptPose)> = clouds_local
+                .iter()
+                .zip(keyframes.iter())
+                .map(|(pts, kf)| (pts.as_slice(), kf.pose))
+                .collect();
+            write_transformed_clouds_pcd(&staging_dir.join("map.pcd"), &pairs)?;
+        } else {
+            write_transformed_map_pcd(&staging_dir.join("map.pcd"), &map.patches_dir, &keyframes)?;
+        }
         write_poses(&staging_dir.join("poses.txt"), &keyframes)?;
         if let Some(ref georef) = solved_georef {
             if georef.locked && georef.is_valid() {
@@ -745,12 +802,13 @@ pub fn optimize_map(map: &MapArtifacts, options: &OptimizeOptions) -> MapResult 
     }
 }
 
-/// Runs save-time PGO with the standard 200-iteration budget (`pgo.cpp`).
+/// Runs save-time PGO + in-memory floor leveling + 2-level HBA with a 200-iteration PGO budget.
 pub fn pgo(map: &MapArtifacts, constraints: Vec<LtMapOptEdge>) -> MapResult {
     let options = OptimizeOptions {
         strategy: "pgo".to_string(),
         max_iterations: 200,
         geometric_constraints: constraints,
+        enable_lidar_ba: true,
         ..OptimizeOptions::default()
     };
     optimize_map(map, &options)
@@ -759,6 +817,37 @@ pub fn pgo(map: &MapArtifacts, constraints: Vec<LtMapOptEdge>) -> MapResult {
 // ============================================================================
 // Automatic Pose-Graph Constraint Assembly (`assembly.cpp`)
 // ============================================================================
+
+fn make_lio_odom_edge(
+    from_index: usize,
+    to_index: usize,
+    raw_poses: &[LtMapOptPose],
+) -> LtMapOptEdge {
+    let rel = between_poses(raw_poses[from_index], raw_poses[to_index]);
+    let step_m = pose_translation_distance(raw_poses[from_index], raw_poses[to_index]);
+    // Match online_backend's physical LIO per-step drift model so offline PGO preserves
+    // continuous IMU+submap odometry instead of injecting noisy scan-to-scan ICP drift.
+    let rot_sigma = (0.015 * step_m).max(0.005);
+    let trans_sigma = (0.05 * step_m).max(0.02);
+    let inv_r = 1.0 / (rot_sigma * rot_sigma);
+    let inv_t = 1.0 / (trans_sigma * trans_sigma);
+    let mut info = [0.0; 21];
+    for idx in [0usize, 6, 11] {
+        info[idx] = inv_r;
+    }
+    for idx in [15usize, 18, 20] {
+        info[idx] = inv_t;
+    }
+    LtMapOptEdge {
+        from_index,
+        to_index,
+        pose_from_to: rel,
+        information_upper: info,
+        robust_kernel: LT_MAP_OPT_KERNEL_L2,
+        _pad: 0,
+        robust_delta: 0.0,
+    }
+}
 
 fn make_lio_fallback_edge(
     from_index: usize,
@@ -875,150 +964,180 @@ pub fn assemble_pose_graph_constraints(
     };
 
     let mut body_clouds: Vec<Vec<LtMapOptPoint>> = vec![Vec::new(); n];
-    let mut load_errors: Vec<Option<String>> = vec![None; n];
-    let mut prepared: Vec<Option<PreparedCloud>> = (0..n).map(|_| None).collect();
-
     let mut sequential_constraints: Vec<LtMapOptEdge> = Vec::with_capacity(n - 1);
-    let mut sequential_pairs: Vec<(usize, usize)> = Vec::with_capacity(n - 1);
-    const CHUNK_EDGES: usize = 128;
 
-    let mut chunk_begin = 0usize;
-    while chunk_begin + 1 < n {
-        let chunk_end = (n - 1).min(chunk_begin + CHUNK_EDGES);
-        let prep_begin = if chunk_begin == 0 { 0 } else { chunk_begin + 1 };
-        let prep_end = chunk_end + 1;
+    let continuous_raw = raw_poses.as_ref().is_some_and(|rp| {
+        (0..(n - 1)).all(|i| pose_translation_distance(rp[i], rp[i + 1]) <= 5.0)
+    });
 
-        let loaded = parallel_map(prep_end - prep_begin, |offset| {
-            let idx = prep_begin + offset;
-            match read_point_cloud(&referenced_patches[idx]) {
-                Ok(raw) => {
-                    let voxelized = voxel_downsample(&raw, options.voxel_size_m, usize::MAX);
-                    let prep =
-                        PreparedCloud::from_body_patch_with_budget(&voxelized, poses[idx], options);
-                    Ok((voxelized, prep))
-                }
-                Err(err) => Err(err),
-            }
+    if continuous_raw {
+        let rp = raw_poses.as_ref().unwrap();
+        let loaded = parallel_map(n, |idx| {
+            read_point_cloud(&referenced_patches[idx])
+                .map(|raw| voxel_downsample(&raw, options.voxel_size_m, usize::MAX))
         });
-        for (offset, item) in loaded.into_iter().enumerate() {
-            let idx = prep_begin + offset;
+        for (idx, item) in loaded.into_iter().enumerate() {
             match item {
-                Ok((cloud, prep)) => {
-                    body_clouds[idx] = cloud;
-                    prepared[idx] = Some(prep);
-                }
+                Ok(cloud) => body_clouds[idx] = cloud,
                 Err(err) => {
-                    load_errors[idx] = Some(err);
+                    result.code = "sequential_registration_failed".to_string();
+                    result.message = format!("patch {idx}: sequential_registration_failed: {err}");
+                    return result;
                 }
             }
         }
+        for i in 0..(n - 1) {
+            sequential_constraints.push(make_lio_odom_edge(i, i + 1, rp));
+        }
+    } else {
+        let mut load_errors: Vec<Option<String>> = vec![None; n];
+        let mut prepared: Vec<Option<PreparedCloud>> = (0..n).map(|_| None).collect();
+        let mut sequential_pairs: Vec<(usize, usize)> = Vec::with_capacity(n - 1);
+        let mut icp_sequential_count: usize = 0;
+        const CHUNK_EDGES: usize = 128;
 
-        let verify_pair = |from: usize, to: usize| -> Result<Option<LtMapOptEdge>, String> {
-            if let Some(ref err) = load_errors[from] {
-                return Err(err.clone());
-            }
-            if let Some(ref err) = load_errors[to] {
-                return Err(err.clone());
-            }
-            let (Some(ref tgt), Some(ref src)) = (&prepared[from], &prepared[to]) else {
-                return Err("patch load failed".to_string());
-            };
-            let (edge_opt, _) = verify_sequential_prepared(from, to, &poses, tgt, src, options);
-            Ok(edge_opt)
-        };
+        let mut chunk_begin = 0usize;
+        while chunk_begin + 1 < n {
+            let chunk_end = (n - 1).min(chunk_begin + CHUNK_EDGES);
+            let prep_begin = if chunk_begin == 0 { 0 } else { chunk_begin + 1 };
+            let prep_end = chunk_end + 1;
 
-        let chunk_edges = chunk_end - chunk_begin;
-        let adjacent_results = parallel_map(chunk_edges, |offset| {
-            let from_index = chunk_begin + offset;
-            verify_pair(from_index, from_index + 1)
-        });
-
-        for (offset, adj_res) in adjacent_results.into_iter().enumerate() {
-            let from_index = chunk_begin + offset;
-            let to_index = from_index + 1;
-            let adjacent_ok = match adj_res {
-                Ok(Some(edge)) => {
-                    sequential_pairs.push((edge.from_index, edge.to_index));
-                    sequential_constraints.push(edge);
-                    true
+            let loaded = parallel_map(prep_end - prep_begin, |offset| {
+                let idx = prep_begin + offset;
+                match read_point_cloud(&referenced_patches[idx]) {
+                    Ok(raw) => {
+                        let voxelized = voxel_downsample(&raw, options.voxel_size_m, usize::MAX);
+                        let prep =
+                            PreparedCloud::from_body_patch_with_budget(&voxelized, poses[idx], options);
+                        Ok((voxelized, prep))
+                    }
+                    Err(err) => Err(err),
                 }
-                Ok(None) => false,
-                Err(err) => {
-                    result.code = "sequential_registration_failed".to_string();
-                    result.message = format!(
-                        "edge {from_index}->{to_index}: sequential_registration_failed: {err}"
-                    );
-                    result.constraints.clear();
-                    return result;
+            });
+            for (offset, item) in loaded.into_iter().enumerate() {
+                let idx = prep_begin + offset;
+                match item {
+                    Ok((cloud, prep)) => {
+                        body_clouds[idx] = cloud;
+                        prepared[idx] = Some(prep);
+                    }
+                    Err(err) => {
+                        load_errors[idx] = Some(err);
+                    }
                 }
+            }
+
+            let verify_pair = |from: usize, to: usize| -> Result<Option<LtMapOptEdge>, String> {
+                if let Some(ref err) = load_errors[from] {
+                    return Err(err.clone());
+                }
+                if let Some(ref err) = load_errors[to] {
+                    return Err(err.clone());
+                }
+                let (Some(ref tgt), Some(ref src)) = (&prepared[from], &prepared[to]) else {
+                    return Err("patch load failed".to_string());
+                };
+                let (edge_opt, _) = verify_sequential_prepared(from, to, &poses, tgt, src, options);
+                Ok(edge_opt)
             };
-            if to_index >= 2 {
-                let candidates =
-                    match select_sequential_bridges(n, &sequential_pairs, to_index, adjacent_ok, 4)
-                    {
-                        Ok(c) => c,
-                        Err(err) => {
-                            result.code = "sequential_registration_failed".to_string();
-                            result.message = err.to_string();
-                            return result;
-                        }
-                    };
-                if !candidates.is_empty() {
-                    let mut component = connected_pose_indices(n, &sequential_pairs, to_index)
-                        .unwrap_or_default();
-                    for from in candidates {
-                        if component.binary_search(&from).is_ok() {
-                            continue;
-                        }
-                        match verify_pair(from, to_index) {
-                            Ok(Some(edge)) => {
-                                sequential_pairs.push((edge.from_index, edge.to_index));
-                                sequential_constraints.push(edge);
-                                component = connected_pose_indices(n, &sequential_pairs, to_index)
-                                    .unwrap_or_default();
-                            }
-                            Ok(None) => {}
+
+            let chunk_edges = chunk_end - chunk_begin;
+            let adjacent_results = parallel_map(chunk_edges, |offset| {
+                let from_index = chunk_begin + offset;
+                verify_pair(from_index, from_index + 1)
+            });
+
+            for (offset, adj_res) in adjacent_results.into_iter().enumerate() {
+                let from_index = chunk_begin + offset;
+                let to_index = from_index + 1;
+                let adjacent_ok = match adj_res {
+                    Ok(Some(edge)) => {
+                        sequential_pairs.push((edge.from_index, edge.to_index));
+                        sequential_constraints.push(edge);
+                        icp_sequential_count += 1;
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        result.code = "sequential_registration_failed".to_string();
+                        result.message = format!(
+                            "edge {from_index}->{to_index}: sequential_registration_failed: {err}"
+                        );
+                        result.constraints.clear();
+                        return result;
+                    }
+                };
+                if to_index >= 2 {
+                    let candidates =
+                        match select_sequential_bridges(n, &sequential_pairs, to_index, adjacent_ok, 4)
+                        {
+                            Ok(c) => c,
                             Err(err) => {
                                 result.code = "sequential_registration_failed".to_string();
-                                result.message = format!(
-                                    "edge {from_index}->{to_index}: sequential_registration_failed: {err}"
-                                );
-                                result.constraints.clear();
+                                result.message = err.to_string();
                                 return result;
+                            }
+                        };
+                    if !candidates.is_empty() {
+                        let mut component = connected_pose_indices(n, &sequential_pairs, to_index)
+                            .unwrap_or_default();
+                        for from in candidates {
+                            if component.binary_search(&from).is_ok() {
+                                continue;
+                            }
+                            match verify_pair(from, to_index) {
+                                Ok(Some(edge)) => {
+                                    sequential_pairs.push((edge.from_index, edge.to_index));
+                                    sequential_constraints.push(edge);
+                                    icp_sequential_count += 1;
+                                    component = connected_pose_indices(n, &sequential_pairs, to_index)
+                                        .unwrap_or_default();
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    result.code = "sequential_registration_failed".to_string();
+                                    result.message = format!(
+                                        "edge {from_index}->{to_index}: sequential_registration_failed: {err}"
+                                    );
+                                    result.constraints.clear();
+                                    return result;
+                                }
                             }
                         }
                     }
                 }
-            }
-            // When all sequential ICP bridges across a degenerate outdoor/corridor stretch
-            // fail, fall back to LIO odometry edges (from poses.raw.txt, or poses.txt when
-            // poses.raw.txt is absent and earlier sequential ICP succeeded) instead of aborting
-            // global PGO on a single featureless transition.
-            if !adjacent_ok {
-                let connected_to_prev = connected_pose_indices(n, &sequential_pairs, to_index)
-                    .map(|comp| comp.binary_search(&from_index).is_ok())
-                    .unwrap_or(false);
-                if !connected_to_prev {
-                    let fallback_src = raw_poses
-                        .as_deref()
-                        .or_else(|| (!sequential_constraints.is_empty()).then_some(poses.as_slice()));
-                    if let Some(src) = fallback_src {
-                        let edge = make_lio_fallback_edge(from_index, to_index, src);
+                // When all sequential ICP bridges across a degenerate outdoor/corridor stretch
+                // fail (including frame 0->1), fall back to conservative LIO odometry edges instead
+                // of disconnecting pose 0 and aborting global PGO with `sequential_chain_incomplete`.
+                if !adjacent_ok {
+                    let connected_to_prev = connected_pose_indices(n, &sequential_pairs, to_index)
+                        .map(|comp| comp.binary_search(&from_index).is_ok())
+                        .unwrap_or(false);
+                    if !connected_to_prev {
+                        let fallback_src = raw_poses.as_deref().unwrap_or(poses.as_slice());
+                        let edge = make_lio_fallback_edge(from_index, to_index, fallback_src);
                         sequential_pairs.push((edge.from_index, edge.to_index));
                         sequential_constraints.push(edge);
                     }
                 }
             }
-        }
 
-        let keep_from = chunk_end.saturating_sub(3);
-        let release_from = chunk_begin.saturating_sub(3);
-        for slot in &mut prepared[release_from..keep_from] {
-            *slot = None;
+            let keep_from = chunk_end.saturating_sub(3);
+            let release_from = chunk_begin.saturating_sub(3);
+            for slot in &mut prepared[release_from..keep_from] {
+                *slot = None;
+            }
+            chunk_begin += CHUNK_EDGES;
         }
-        chunk_begin += CHUNK_EDGES;
+        prepared.clear();
+        if icp_sequential_count == 0 && raw_poses.is_none() {
+            result.evidence_insufficient = true;
+            result.code = "sequential_chain_incomplete".to_string();
+            result.message =
+                "no sequential ICP edges succeeded and poses.raw.txt is absent".to_string();
+            return result;
+        }
     }
-    prepared.clear();
     result.sequential_count = sequential_constraints.len();
 
     let cloud_slices: Vec<&[LtMapOptPoint]> = body_clouds.iter().map(|c| c.as_slice()).collect();
@@ -1493,8 +1612,57 @@ fn build_same_floor_revisit_edges(poses: &[LtMapOptPose]) -> Vec<LtMapOptEdge> {
     revisit_edges
 }
 
+fn level_keyframes_in_memory_if_tilted(
+    keyframes: &[Keyframe],
+    min_tilt_deg: f64,
+) -> Option<(Vec<Keyframe>, FloorLevelSummary)> {
+    if keyframes.len() < 24 {
+        return None;
+    }
+    let poses: Vec<LtMapOptPose> = keyframes.iter().map(|k| k.pose).collect();
+    let before_max_tilt_deg = detect_max_2d_floor_tilt_deg(&poses);
+    if !before_max_tilt_deg.is_finite()
+        || before_max_tilt_deg < min_tilt_deg
+        || before_max_tilt_deg > 8.0
+    {
+        return None;
+    }
+    let priors = build_floor_gravity_priors(&poses, &[], 1.0 / (0.025_f64.powi(2)));
+    if priors.is_empty() {
+        return None;
+    }
+    let revisits = build_same_floor_revisit_edges(&poses);
+    let (solved, report) = level_poses_with_floor_priors(&poses, &revisits, &priors, 80);
+    if report.status != LT_MAP_OPT_PGO_OK || solved.len() != keyframes.len() {
+        return None;
+    }
+    let after_max_tilt_deg = detect_max_2d_floor_tilt_deg(&solved);
+    if !(after_max_tilt_deg < before_max_tilt_deg * 0.5 && after_max_tilt_deg < 0.6) {
+        return None;
+    }
+    let leveled_kfs: Vec<Keyframe> = keyframes
+        .iter()
+        .zip(solved.into_iter())
+        .map(|(kf, pose)| Keyframe {
+            patch_name: kf.patch_name.clone(),
+            pose,
+        })
+        .collect();
+    Some((
+        leveled_kfs,
+        FloorLevelSummary {
+            before_max_tilt_deg,
+            after_max_tilt_deg,
+            priors: priors.len(),
+            revisits: revisits.len(),
+            iterations: report.iterations,
+        },
+    ))
+}
+
 /// Automatically levels a disposable map work directory in place when a 2D floor segment
-/// exceeds `min_tilt_deg` (and stays below 8 deg) and every keyframe patch is present.
+/// exceeds `min_tilt_deg` (and stays below 8 deg) and every keyframe patch is present,
+/// following with 2-level HBA so leveled walls and floors tighten before the single map write.
 /// Returns `Ok(None)` without modifying files if already level or lacking complete patches.
 pub fn level_map_bundle_in_place_if_tilted(
     map_dir: &Path,
@@ -1515,42 +1683,48 @@ pub fn level_map_bundle_in_place_if_tilted(
     {
         return Ok(None);
     }
-    let poses: Vec<LtMapOptPose> = keyframes.iter().map(|k| k.pose).collect();
-    let before_max_tilt_deg = detect_max_2d_floor_tilt_deg(&poses);
-    if !before_max_tilt_deg.is_finite()
-        || before_max_tilt_deg < min_tilt_deg
-        || before_max_tilt_deg > 8.0
-    {
+    let Some((mut leveled_kfs, summary)) =
+        level_keyframes_in_memory_if_tilted(&keyframes, min_tilt_deg)
+    else {
         return Ok(None);
+    };
+    let loaded: Vec<Result<Vec<LtMapOptPoint>, String>> = parallel_map(leveled_kfs.len(), |i| {
+        read_point_cloud(&patches_dir.join(&leveled_kfs[i].patch_name))
+    });
+    let mut clouds_local = Vec::with_capacity(leveled_kfs.len());
+    let mut all_loaded = true;
+    for res in loaded {
+        match res {
+            Ok(pts) => clouds_local.push(pts),
+            Err(_) => {
+                all_loaded = false;
+                break;
+            }
+        }
     }
-    let priors = build_floor_gravity_priors(&poses, &[], 1.0 / (0.025_f64.powi(2)));
-    if priors.is_empty() {
-        return Ok(None);
+    if all_loaded {
+        let mut hba_cfg = HbaConfig::default();
+        hba_cfg.ba.gravity_prior_sigma_rad = hba_cfg.ba.gravity_prior_sigma_rad.min(0.008);
+        if let Ok((ba_kfs, ba_rep)) = run_hba(&leveled_kfs, &clouds_local, &hba_cfg) {
+            if ba_rep.converged && ba_rep.final_plane_cost <= ba_rep.initial_plane_cost {
+                leveled_kfs = ba_kfs;
+            }
+        }
     }
-    let revisits = build_same_floor_revisit_edges(&poses);
-    let (solved, report) = level_poses_with_floor_priors(&poses, &revisits, &priors, 80);
-    if report.status != LT_MAP_OPT_PGO_OK || solved.len() != keyframes.len() {
-        return Err(format!(
-            "6-DoF floor leveling failed (status={}, iters={})",
-            report.status, report.iterations
-        ));
-    }
-    let after_max_tilt_deg = detect_max_2d_floor_tilt_deg(&solved);
-    if !(after_max_tilt_deg < before_max_tilt_deg * 0.5 && after_max_tilt_deg < 0.6) {
-        return Ok(None);
-    }
-    let leveled_kfs: Vec<Keyframe> = keyframes
-        .into_iter()
-        .zip(solved.into_iter())
-        .map(|(kf, pose)| Keyframe {
-            patch_name: kf.patch_name,
-            pose,
-        })
-        .collect();
     let tmp_pcd = map_dir.join("map.pcd.level_tmp");
     let tmp_poses = map_dir.join("poses.txt.level_tmp");
-    let write_res = write_poses(&tmp_poses, &leveled_kfs)
-        .and_then(|()| write_transformed_map_pcd(&tmp_pcd, &patches_dir, &leveled_kfs));
+    let write_res = write_poses(&tmp_poses, &leveled_kfs).and_then(|()| {
+        if all_loaded {
+            let pairs: Vec<(&[LtMapOptPoint], LtMapOptPose)> = clouds_local
+                .iter()
+                .zip(leveled_kfs.iter())
+                .map(|(pts, kf)| (pts.as_slice(), kf.pose))
+                .collect();
+            write_transformed_clouds_pcd(&tmp_pcd, &pairs)
+        } else {
+            write_transformed_map_pcd(&tmp_pcd, &patches_dir, &leveled_kfs)
+        }
+    });
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_poses);
         let _ = fs::remove_file(&tmp_pcd);
@@ -1560,13 +1734,7 @@ pub fn level_map_bundle_in_place_if_tilted(
         .map_err(|e| format!("failed to replace leveled poses.txt: {e}"))?;
     fs::rename(&tmp_pcd, map_dir.join("map.pcd"))
         .map_err(|e| format!("failed to replace leveled map.pcd: {e}"))?;
-    Ok(Some(FloorLevelSummary {
-        before_max_tilt_deg,
-        after_max_tilt_deg,
-        priors: priors.len(),
-        revisits: revisits.len(),
-        iterations: report.iterations,
-    }))
+    Ok(Some(summary))
 }
 
 /// Offline-levels an existing saved map bundle (`poses.txt` + `patches/*.pcd`) into
@@ -1742,6 +1910,28 @@ mod tests {
             "expected poses.txt fallback when poses.raw.txt is absent, got {}: {}",
             assembly2.code,
             assembly2.message
+        );
+        // Verified offline loop edges must carry Cauchy redescending kernels while sequential
+        // edges remain L2.
+        assert!(
+            assembly2
+                .constraints
+                .iter()
+                .any(|e| e.robust_kernel == LT_MAP_OPT_KERNEL_CAUCHY && e.robust_delta > 0.0),
+            "expected Cauchy robust kernel on offline loop edges"
+        );
+
+        // Regression: frame 0->1 ICP failure must bridge via LIO fallback instead of aborting
+        // with sequential_chain_incomplete.
+        write_pcd_binary(&map_dir.join("patches").join("0.pcd"), &flat_outdoor_patch()).unwrap();
+        let out_dir3 = dir.join("out_frame0");
+        let artifacts3 = files(&map_dir, Some(&out_dir3));
+        let assembly3 = assemble_pose_graph_constraints(&artifacts3, &LtMapOptLoopOptions::default());
+        assert!(
+            assembly3.ready,
+            "expected frame 0->1 LIO fallback to keep graph connected, got {}: {}",
+            assembly3.code,
+            assembly3.message
         );
         let _ = fs::remove_dir_all(&dir);
     }

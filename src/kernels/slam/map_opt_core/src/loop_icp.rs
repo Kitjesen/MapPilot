@@ -10,7 +10,9 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::OnceLock;
 
-use crate::pgo::{valid_information_upper, LtMapOptEdge, LT_MAP_OPT_KERNEL_L2};
+use crate::pgo::{
+    valid_information_upper, LtMapOptEdge, LT_MAP_OPT_KERNEL_CAUCHY, LT_MAP_OPT_KERNEL_L2,
+};
 use crate::se3::{
     between_poses, compose_pose, cross3, fast_map_with_capacity, gravity_body_pose,
     gravity_measurement_to_body, inverse_pose, is_valid_pose, map_gravity_pose, mat3_mul,
@@ -2422,22 +2424,30 @@ fn register_4dof(
         });
     }
     if !ref_samples.is_empty() {
+        let pre_rmse_sq =
+            corrs.iter().map(|c| c.distance_sq).sum::<f64>() / (corrs.len().max(1) as f64);
         let (refinement, _) = refine_plane_information(&ref_samples, current, 3);
         if refinement.valid != 0 {
-            current = refinement.transform;
+            let mut ref_corrs = Vec::with_capacity(source.len());
             find_correspondences(
                 source,
                 prepared_target,
-                current,
+                refinement.transform,
                 options.max_correspondence_distance_m,
-                &mut corrs,
+                &mut ref_corrs,
             );
-            result.inlier_ratio = (corrs.len() as f64) / (source.len() as f64);
-            trim_correspondences(&mut corrs, options, true);
-            result.inliers = corrs.len();
-            if corrs.len() < options.min_inliers {
-                result.reason_code = REASON_INSUFFICIENT_REFINED_INLIERS;
-                return result;
+            let ref_inlier_ratio = (ref_corrs.len() as f64) / (source.len() as f64);
+            trim_correspondences(&mut ref_corrs, options, true);
+            if ref_corrs.len() >= options.min_inliers {
+                let ref_rmse_sq = ref_corrs.iter().map(|c| c.distance_sq).sum::<f64>()
+                    / (ref_corrs.len() as f64);
+                // Reject undamped Gauss-Newton kicks that degrade alignment on weakly constrained corridors.
+                if ref_rmse_sq.is_finite() && ref_rmse_sq <= pre_rmse_sq * 1.10 + 1e-6 {
+                    current = refinement.transform;
+                    corrs = ref_corrs;
+                    result.inlier_ratio = ref_inlier_ratio;
+                    result.inliers = corrs.len();
+                }
             }
         }
     }
@@ -2601,6 +2611,17 @@ fn registration_passes(
 }
 
 fn registration_is_better(cand: &RegistrationResult, inc: &RegistrationResult) -> bool {
+    // Rank competing verified hypotheses by trimmed RMSE per overlap so a corridor-rotated
+    // local minimum with slightly more coarse (1.2 m) neighbors cannot beat a tighter true fit.
+    let cand_valid = cand.inliers > 0 && cand.inlier_ratio > 0.0 && cand.rmse_m.is_finite();
+    let inc_valid = inc.inliers > 0 && inc.inlier_ratio > 0.0 && inc.rmse_m.is_finite();
+    if cand_valid && inc_valid {
+        let cand_score = cand.rmse_m / cand.inlier_ratio.max(0.05);
+        let inc_score = inc.rmse_m / inc.inlier_ratio.max(0.05);
+        if (cand_score - inc_score).abs() > 1e-9 {
+            return cand_score < inc_score;
+        }
+    }
     if cand.inlier_ratio != inc.inlier_ratio {
         return cand.inlier_ratio > inc.inlier_ratio;
     }
@@ -2835,14 +2856,17 @@ fn verify_candidate_inner<'a, F: Fn() -> &'a PreparedCloud>(
         return None;
     }
 
+    let is_loop = candidate.from_index.abs_diff(candidate.to_index) >= options.min_index_separation;
     let constraint = LtMapOptEdge {
         from_index: candidate.from_index,
         to_index: candidate.to_index,
         pose_from_to: body_meas,
         information_upper: info_upper,
-        robust_kernel: LT_MAP_OPT_KERNEL_L2,
+        // Use Cauchy redescending loss (6-DoF chi2(0.999) scale = 4.74) on loop edges so a
+        // rare perceptual-aliasing outlier cannot tear the pose graph, while keeping sequential edges L2.
+        robust_kernel: if is_loop { LT_MAP_OPT_KERNEL_CAUCHY } else { LT_MAP_OPT_KERNEL_L2 },
         _pad: 0,
-        robust_delta: 0.0,
+        robust_delta: if is_loop { 4.74 } else { 0.0 },
     };
     let correction = compose_pose(corrected_to, inverse_pose(map_body_to));
     Some(VerifiedCandidate {

@@ -457,6 +457,14 @@ const LOOP_COOLDOWN_TRAVEL_M: f64 = 5.0;
 const LOOP_COOLDOWN_TIME_S: f64 = 5.0;
 const MAX_CANDIDATE_Z_M: f64 = 2.0;
 const MAX_LOOP_TILT_RAD: f64 = 5.0 * std::f64::consts::PI / 180.0;
+// Same-session LIO yaw drift stays well below 30 deg; gating yaw and arc-proportional XY
+// stops 90 deg T-junction and 180 deg symmetric corridor aliasing while keeping full
+// 360 deg yaw search for cross-session relocalization.
+const MAX_SAME_SESSION_YAW_RAD: f64 = 30.0 * std::f64::consts::PI / 180.0;
+const SAME_SESSION_YAW_SEED_MARGIN_RAD: f64 = 0.15;
+const SAME_SESSION_XY_BASE_M: f64 = 1.0;
+const SAME_SESSION_XY_DRIFT_RATIO: f64 = 0.025;
+const MAX_SAME_SESSION_XY_M: f64 = 4.0;
 const MIN_PLANAR_INLIERS: usize = 30;
 const MIN_P2PLANE_EIGENVALUE: f64 = 0.01;
 const MAX_P2PLANE_CONDITION: f64 = 100.0;
@@ -472,6 +480,7 @@ struct StoredFrame {
     odom: LtMapOptPose,
     gravity_ref: LtMapOptPose,
     session_id: u32,
+    travel_m: f64,
     filtered: Vec<LtMapOptPoint>,
     // Cached cylindrical descriptor over `[lo, hi]` around this anchor; invalidated on PGO.
     cached_desc: Option<(usize, usize, Descriptor)>,
@@ -680,7 +689,36 @@ impl OnlineBackend {
             _pad: 0,
             pcg_tolerance: 1e-10,
         };
-        let (solved, report) = solve_gravity_pgo(&self.poses, &gravity_ref, &pgo_edges, &cfg);
+        // Two-stage GNC: convex Huber warm-start pulls true meter-scale drift into the inlier
+        // basin before redescending Cauchy polishes inliers and zeros conflicting outliers.
+        let has_cauchy = pgo_edges
+            .iter()
+            .any(|e| e.robust_kernel == LT_MAP_OPT_KERNEL_CAUCHY);
+        let warm_poses = if has_cauchy {
+            let huber_edges: Vec<LtMapOptEdge> = pgo_edges
+                .iter()
+                .map(|e| {
+                    if e.robust_kernel == LT_MAP_OPT_KERNEL_CAUCHY {
+                        LtMapOptEdge {
+                            robust_kernel: LT_MAP_OPT_KERNEL_HUBER,
+                            robust_delta: self.config.huber_k,
+                            ..*e
+                        }
+                    } else {
+                        *e
+                    }
+                })
+                .collect();
+            let (warm, wrep) = solve_gravity_pgo(&self.poses, &gravity_ref, &huber_edges, &cfg);
+            if wrep.status == LT_MAP_OPT_PGO_OK && warm.len() == n {
+                warm
+            } else {
+                self.poses.clone()
+            }
+        } else {
+            self.poses.clone()
+        };
+        let (solved, report) = solve_gravity_pgo(&warm_poses, &gravity_ref, &pgo_edges, &cfg);
         if report.status != LT_MAP_OPT_PGO_OK || solved.len() != n {
             return Err("online gravity PGO failed");
         }
@@ -828,6 +866,7 @@ impl OnlineBackend {
             odom: odom_norm,
             gravity_ref: init_pose,
             session_id: self.current_session_id,
+            travel_m: self.cumulative_travel_m,
             filtered,
             cached_desc: None,
         });
@@ -842,13 +881,16 @@ impl OnlineBackend {
                 for k in 0..6 {
                     inv_var[k] = 1.0 / r.variance[k];
                 }
+                // 6-DoF chi2(0.999) ≈ 22.46 -> sqrt ≈ 4.74 keeps true meter/yaw drift in the
+                // inlier basin while redescending 15-150 sigma false loops below 1% weight.
+                let cauchy_delta = (self.config.huber_k * 3.5).max(4.74);
                 self.edges.push(GraphEdge {
                     from: index,
                     to: r.previous as usize,
                     rel_r: meas_tf.r,
                     rel_t: meas_tf.t,
                     inv_var,
-                    kernel: RobustKernel::Huber(self.config.huber_k),
+                    kernel: RobustKernel::Cauchy(cauchy_delta),
                 });
                 self.optimize_graph().map(|()| {
                     self.loops += 1;
@@ -1098,12 +1140,24 @@ impl OnlineBackend {
             let prev_desc =
                 self.anchor_descriptor(previous, current, current_stamp, coarse_nbr, &desc_opts);
             let (yaw_hyps, _) = descriptor_yaw_hypotheses(prev_desc, &cur_desc, 3);
-            let desc_sim = yaw_hyps.first().map(|h| h.score).unwrap_or(0.0);
+            let same_session = self.frames[current].session_id == self.frames[previous].session_id;
+            let max_seed_yaw = MAX_SAME_SESSION_YAW_RAD + SAME_SESSION_YAW_SEED_MARGIN_RAD;
             let mut yaw_seeds: Vec<f64> = Vec::with_capacity(4);
+            let mut desc_sim = 0.0_f64;
             for h in &yaw_hyps {
-                if h.score > 0.0 && yaw_seeds.iter().all(|&y| (y - h.yaw_rad).abs() >= 0.05) {
-                    yaw_seeds.push(h.yaw_rad);
+                let wrapped = h.yaw_rad.sin().atan2(h.yaw_rad.cos());
+                if same_session && wrapped.abs() > max_seed_yaw {
+                    continue;
                 }
+                if h.score > desc_sim {
+                    desc_sim = h.score;
+                }
+                if h.score > 0.0 && yaw_seeds.iter().all(|&y| (y - wrapped).abs() >= 0.05) {
+                    yaw_seeds.push(wrapped);
+                }
+            }
+            if desc_sim == 0.0 && !same_session {
+                desc_sim = yaw_hyps.first().map(|h| h.score).unwrap_or(0.0);
             }
             if yaw_seeds.iter().all(|&y| y.abs() >= 0.05) {
                 yaw_seeds.push(0.0);
@@ -1498,16 +1552,35 @@ impl OnlineBackend {
         for k in 0..6 {
             inv_var[k] = 1.0 / best.variance[k];
         }
+        let saved_poses = self.poses.clone();
+        let cauchy_delta = (self.config.huber_k * 3.5).max(4.74);
         self.edges.push(GraphEdge {
             from: current,
             to: prev_idx,
             rel_r: meas_tf.r,
             rel_t: meas_tf.t,
             inv_var,
-            kernel: RobustKernel::Huber(self.config.huber_k),
+            kernel: RobustKernel::Cauchy(cauchy_delta),
         });
         if self.optimize_graph().is_err() {
             self.edges.pop();
+            self.poses = saved_poses;
+            return Ok((best, best_tfs));
+        }
+        // Post-solve cycle-consistency veto: roll back any loop edge that Cauchy left as a
+        // high-residual outlier contradicting the pose graph.
+        let solved_rel = between_poses(self.poses[current], self.poses[prev_idx]);
+        let post_err = between_poses(solved_rel, best.measurement);
+        let post_t = norm3([post_err.x, post_err.y, post_err.z]);
+        let post_r = norm3(so3_log(&RigidTransform::from_pose(post_err).r));
+        let max_post_t = (2.0 * self.config.consistency_m).max(0.8);
+        let max_post_r = (2.0 * self.config.consistency_rad).max(0.20);
+        if !post_t.is_finite() || !post_r.is_finite() || post_t > max_post_t || post_r > max_post_r {
+            self.edges.pop();
+            self.poses = saved_poses;
+            best.reason_code = LT_MAP_OPT_ONLINE_REASON_CONFIRMATION_INCONSISTENT;
+            best.consistency_translation_m = post_t;
+            best.consistency_rotation_rad = post_r;
             return Ok((best, best_tfs));
         }
         self.loops += 1;
@@ -1610,12 +1683,14 @@ impl OnlineBackend {
             return (res, tfs);
         }
 
-        // Physical gates: roll/pitch tilt <= 5 deg, bounded |dz| and XY correction.
+        // Physical gates: roll/pitch tilt <= 5 deg, bounded |dz|, XY correction, and
+        // same-session yaw / arc-proportional drift bounds.
         let tilt_rad = icp_r[2][2].clamp(-1.0, 1.0).acos();
         if !tilt_rad.is_finite() || tilt_rad > MAX_LOOP_TILT_RAD {
             res.reason_code = LT_MAP_OPT_ONLINE_REASON_FITNESS_REJECTED;
             return (res, tfs);
         }
+        let dyaw = icp_r[1][0].atan2(icp_r[0][0]);
         let icp_pose = pose_from_rt(&icp_r, icp_t);
         let cur_pose = self.poses[current];
         let corrected_raw = compose_pose(icp_pose, cur_pose);
@@ -1627,6 +1702,20 @@ impl OnlineBackend {
         if corr_xy > max_xy_m || corr_z > MAX_CANDIDATE_Z_M {
             res.reason_code = LT_MAP_OPT_ONLINE_REASON_FITNESS_REJECTED;
             return (res, tfs);
+        }
+        if self.frames[current].session_id == self.frames[hypothesis.previous].session_id {
+            let arc_m =
+                (self.frames[current].travel_m - self.frames[hypothesis.previous].travel_m).max(0.0);
+            let arc_max_xy = (SAME_SESSION_XY_BASE_M + SAME_SESSION_XY_DRIFT_RATIO * arc_m)
+                .min(MAX_SAME_SESSION_XY_M)
+                .min(max_xy_m);
+            if !dyaw.is_finite()
+                || dyaw.abs() > MAX_SAME_SESSION_YAW_RAD
+                || corr_xy > arc_max_xy
+            {
+                res.reason_code = LT_MAP_OPT_ONLINE_REASON_FITNESS_REJECTED;
+                return (res, tfs);
+            }
         }
 
         // Point-to-plane observability gate to reject featureless corridor slides.
@@ -1643,7 +1732,6 @@ impl OnlineBackend {
         }
 
         // Preserve cur_pose's IMU gravity roll/pitch while applying ICP's 3D translation and yaw.
-        let dyaw = icp_r[1][0].atan2(icp_r[0][0]);
         let corr_rot = mat3_mul(&rot_z(dyaw), &rot_from_pose(cur_pose));
         let corrected = pose_from_rt(&corr_rot, [corrected_raw.x, corrected_raw.y, corrected_raw.z]);
         res.correction_translation_m = norm3([
@@ -2521,5 +2609,65 @@ mod tests {
             assert_eq!(res.reason_code, LT_MAP_OPT_ONLINE_REASON_NO_CANDIDATE);
         }
         assert!(backend.frames[3].cached_desc.is_some());
+    }
+
+    // Same-session 90 deg / 180 deg perceptual aliasing and short-arc large XY jumps must be
+    // rejected while preserving legitimate small-drift revisits.
+    #[test]
+    fn same_session_alias_rejected() {
+        let mut cfg = LtMapOptOnlineConfig::default();
+        cfg.voxel_m = 0.3;
+        cfg.correspondence_m = 1.5;
+        cfg.inlier_distance_m = 0.4;
+        cfg.radius_m = 15.0;
+        cfg.min_time_s = 12.0;
+        cfg.submap_half_window = 3;
+
+        let mut backend = OnlineBackend::new(cfg).expect("backend");
+        for i in 0..8 {
+            let truth = LtMapOptPose {
+                x: i as f64 * 0.5,
+                ..Default::default()
+            };
+            backend
+                .append(
+                    1.0 + i as f64 * 1.0,
+                    truth,
+                    &make_asymmetric_hall_cloud(truth),
+                    false,
+                    None,
+                )
+                .expect("outbound");
+        }
+
+        // Feed the exact same hall geometry rotated by 90 deg yaw (aliased T-junction)
+        // in the same session: descriptor + fine ICP would otherwise find a high-overlap
+        // 90 deg yaw match and twist the map.
+        for k in 0..8 {
+            let truth = LtMapOptPose {
+                x: 3.5 - k as f64 * 0.4,
+                ..Default::default()
+            };
+            let aliased_odom = crate::se3::pose_with_rpy(
+                truth,
+                0.0,
+                0.0,
+                std::f64::consts::FRAC_PI_2,
+            );
+            backend
+                .append(
+                    30.0 + k as f64 * 1.0,
+                    aliased_odom,
+                    &make_asymmetric_hall_cloud(truth),
+                    false,
+                    None,
+                )
+                .expect("aliased 90 deg");
+        }
+        assert_eq!(
+            backend.loops(),
+            0,
+            "same-session 90 deg yaw alias must be rejected"
+        );
     }
 }

@@ -49,7 +49,9 @@ slam:
   hybrid_point_weight: 0.05
   hybrid_point_initial_threshold_m: 0.5
   lidar_range_sigma_m: 0.02
-  lidar_angle_sigma_deg: 0.15
+  # Upstream VoxelMap (Yuan et al., RA-L 2022) beam_err=0.05 deg; 0.15 deg inflated
+  # variance 9x at r=12-45m and degraded stairwell/garage/tunnel mid-range landmarks.
+  lidar_angle_sigma_deg: 0.05
 
   cube_len: 160.0
   det_range: 45.0
