@@ -18,7 +18,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lingtu_zenoh_bus::generated::{messages as msg, topics};
-use lingtu_zenoh_bus::{BusSession, CdrDecode, TypedPublisher, TypedSubscriber};
+use lingtu_zenoh_bus::{BusPublisher, BusSession, CdrDecode, QosProfile, TypedPublisher, TypedSubscriber};
 use serde_json::{json, Value};
 
 use crate::distance::TravelDistance;
@@ -1989,6 +1989,8 @@ struct ZenohSlamBus {
     map_observation_writer: TypedPublisher<msg::MapObservation>,
     map_writer: TypedPublisher<msg::PointCloud2>,
     global_map_writer: TypedPublisher<msg::PointCloud2>,
+    keyframe_chunk_writer: BusPublisher,
+    pose_table_writer: BusPublisher,
     saved_map_writer: TypedPublisher<msg::PointCloud2>,
     map_snapshot_ack_writer: TypedPublisher<msg::SlamMapSnapshotAck>,
     relocalization_response_writer: TypedPublisher<msg::RelocalizationResponse>,
@@ -2067,6 +2069,14 @@ impl ZenohSlamBus {
             topics::CUMULATIVE_MAP_CLOUD.wire_key,
             topics::CUMULATIVE_MAP_CLOUD.qos,
         )?;
+        let keyframe_chunk_writer = session.declare_publisher(
+            crate::online_loop::KEYFRAME_CHUNK_ZENOH_KEY,
+            QosProfile::MapScene,
+        )?;
+        let pose_table_writer = session.declare_publisher(
+            crate::online_loop::POSE_GRAPH_TABLE_ZENOH_KEY,
+            QosProfile::MapScene,
+        )?;
         let saved_map_writer = session.declare_typed_publisher::<msg::PointCloud2>(
             topics::SAVED_MAP_CLOUD.wire_key,
             topics::SAVED_MAP_CLOUD.qos,
@@ -2110,6 +2120,8 @@ impl ZenohSlamBus {
             map_observation_writer,
             map_writer,
             global_map_writer,
+            keyframe_chunk_writer,
+            pose_table_writer,
             saved_map_writer,
             map_snapshot_ack_writer,
             relocalization_response_writer,
@@ -2227,6 +2239,16 @@ impl ZenohSlamBus {
     fn has_map_subscribers(&self) -> bool { self.map_writer.matched_subscribers() > 0 }
     fn write_global_map(&self, msg: &msg::PointCloud2) { log_zenoh_err(self.global_map_writer.publish(msg), "zenoh publish(cumulative_map_cloud)"); }
     fn has_global_map_subscribers(&self) -> bool { self.global_map_writer.matched_subscribers() > 0 }
+    fn has_keyframe_map_subscribers(&self) -> bool {
+        self.keyframe_chunk_writer.matched_subscribers() > 0
+            || self.pose_table_writer.matched_subscribers() > 0
+    }
+    fn write_keyframe_chunk(&self, bytes: &[u8]) {
+        log_zenoh_err(self.keyframe_chunk_writer.publish_bytes(bytes), "zenoh publish(keyframe_chunk)");
+    }
+    fn write_pose_graph_table(&self, bytes: &[u8]) {
+        log_zenoh_err(self.pose_table_writer.publish_bytes(bytes), "zenoh publish(pose_graph_table)");
+    }
     fn write_saved_map(&self, msg: &msg::PointCloud2) { log_zenoh_err(self.saved_map_writer.publish(msg), "zenoh publish(saved_map_cloud)"); }
     fn has_saved_map_subscribers(&self) -> bool { self.saved_map_writer.matched_subscribers() > 0 }
     fn write_map_snapshot_ack(&self, ack: &msg::SlamMapSnapshotAck) { log_zenoh_err(self.map_snapshot_ack_writer.publish(ack), "zenoh publish(map_snapshot_ack)"); }
@@ -3279,6 +3301,16 @@ pub fn run_slamd(cli: &SlamdCliConfig, stop_flag: &Arc<AtomicBool>) -> Result<()
                     last_global_dds_optimizations = out.global_map_optimizations;
                     last_global_dds_at = Some(Instant::now());
                 }
+            }
+        }
+
+        let (kf_chunks, pose_table) = backend.drain_keyframe_map_updates();
+        if bus.has_keyframe_map_subscribers() {
+            for chunk in &kf_chunks {
+                bus.write_keyframe_chunk(chunk);
+            }
+            if let Some(table) = pose_table.as_deref() {
+                bus.write_pose_graph_table(table);
             }
         }
 

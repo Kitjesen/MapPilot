@@ -7,7 +7,7 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Request, State};
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use futures_util::Stream;
 use http::{header, HeaderValue, StatusCode};
 use hyper::upgrade::Upgraded;
@@ -149,6 +149,89 @@ pub async fn ws_cloud(State(state): State<Arc<GatewayState>>, req: Request) -> R
 
 pub async fn ws_scan(State(state): State<Arc<GatewayState>>, req: Request) -> Response {
     upgrade_websocket(req, move |ws| handle_cloud_ws(state, ws, Some(2)))
+}
+
+pub async fn ws_map_keyframes(State(state): State<Arc<GatewayState>>, req: Request) -> Response {
+    upgrade_websocket(req, move |ws| handle_keyframe_map_ws(state, ws))
+}
+
+pub async fn get_keyframe_poses(State(state): State<Arc<GatewayState>>) -> Response {
+    let latest = state.kf_map.lock().latest_pose_table.clone();
+    match latest {
+        Some(bytes) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(Body::from(bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        None => StatusCode::NO_CONTENT.into_response(),
+    }
+}
+
+async fn handle_keyframe_map_ws(state: Arc<GatewayState>, ws: WsStream<TokioIo<Upgraded>>) {
+    state.inc_ws_connections();
+    let (mut reader, mut writer) = ws.split();
+    let mut sub = state.kf_map_tx.subscribe();
+
+    let (initial_chunks, initial_table) = state.snapshot_keyframe_map();
+    for chunk in initial_chunks {
+        if writer.send_binary(&chunk).await.is_err() {
+            state.dec_ws_connections();
+            return;
+        }
+    }
+    if let Some(table) = initial_table {
+        if writer.send_binary(&table).await.is_err() {
+            state.dec_ws_connections();
+            return;
+        }
+    }
+
+    loop {
+        tokio::select! {
+            pkt = sub.recv() => {
+                match pkt {
+                    Ok(frame) => {
+                        if writer.send_binary(&frame).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        sub = state.kf_map_tx.subscribe();
+                        let (chunks, table) = state.snapshot_keyframe_map();
+                        let mut failed = false;
+                        for chunk in chunks {
+                            if writer.send_binary(&chunk).await.is_err() {
+                                failed = true;
+                                break;
+                            }
+                        }
+                        if failed {
+                            break;
+                        }
+                        if let Some(t) = table {
+                            if writer.send_binary(&t).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            incoming = reader.read_message() => {
+                match incoming {
+                    Ok(Some(WsMessage::Ping(p))) => {
+                        if writer.send_pong(&p).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(Some(WsMessage::Close(_))) | Ok(None) | Err(_) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+    state.dec_ws_connections();
 }
 
 pub async fn ws_camera(State(state): State<Arc<GatewayState>>, req: Request) -> Response {

@@ -53,6 +53,7 @@ import {
 import { mapSaveBlockedReason } from '../services/mapReadiness'
 import { liveNavigationStatus, presentNavigationStatus } from '../services/navigationStatus'
 import { useBinaryCloud, type BinaryCloud } from '../hooks/useBinaryCloud'
+import { useKeyframeMap } from '../hooks/useKeyframeMap.ts'
 import { cloudColorRange } from '../services/cloudHeightColor.ts'
 import { fetchMapSceneAssets, type MapSceneAssets } from '../services/sceneAssets.ts'
 import { cloudFramesShareCoordinateEpoch, savedMapNeedsSceneRebind } from '../workers/cloudDecoderCore.ts'
@@ -469,6 +470,7 @@ function SceneViewComponent(props: SceneViewProps) {
     showGlobalMapping ? '/api/v1/map/global/points?max_points=120000&format=binary' : null,
     4,
   )
+  const keyframeMap = useKeyframeMap(showGlobalMapping)
   const cloud = showGlobalMapping ? globalCloud : localCloud
   const scanCloud = useBinaryCloud(scanOverlayEnabled ? '/ws/scan' : null, null, 10, scanCloudOptions)
 
@@ -2276,6 +2278,8 @@ function SceneViewComponent(props: SceneViewProps) {
             <Scene3D
               ref={scene3DRef}
               cloud={cloud}
+              keyframeMapStream={keyframeMap.stream}
+              keyframeMapActive={keyframeMap.active}
               scanCloud={alignedScanCloud}
               scanCloudStream={scanOverlayEnabled ? scanCloudStream : undefined}
               scanVisible={liveScanVisible}

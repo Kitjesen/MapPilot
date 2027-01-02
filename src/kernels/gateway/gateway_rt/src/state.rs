@@ -1893,6 +1893,20 @@ pub struct BlackboxLocalState {
     pub events: Vec<Value>,
 }
 
+pub const KFC1_MAGIC: u32 = 0x3143_464b; // "KFC1" LE
+pub const PGT1_MAGIC: u32 = 0x3154_4750; // "PGT1" LE
+const MAX_CACHED_KF_CHUNKS: usize = 16_384;
+
+#[derive(Default)]
+pub struct KeyframeMapState {
+    pub session_epoch: u64,
+    pub graph_revision: u64,
+    pub loops: u32,
+    pub optimizations: u32,
+    pub chunks: Vec<Option<Bytes>>,
+    pub latest_pose_table: Option<Bytes>,
+}
+
 pub struct GatewayState {
     pub config: GatewayConfig,
     pub started_at: Instant,
@@ -1933,8 +1947,10 @@ pub struct GatewayState {
     pub http_motion_seq: AtomicU64,
     pub telemetry: RwLock<LiveTelemetry>,
     pub cloud: Mutex<CloudStreamState>,
+    pub kf_map: Mutex<KeyframeMapState>,
     pub event_tx: broadcast::Sender<SseEvent>,
     pub cloud_tx: broadcast::Sender<(u8, Bytes)>,
+    pub kf_map_tx: broadcast::Sender<Bytes>,
     pub camera_tx: broadcast::Sender<Bytes>,
     camera_pump_active: AtomicBool,
     cloud_map_points: AtomicUsize,
@@ -1973,6 +1989,7 @@ impl GatewayState {
         );
         let (event_tx, _) = broadcast::channel(256);
         let (cloud_tx, _) = broadcast::channel(32);
+        let (kf_map_tx, _) = broadcast::channel(128);
         let (camera_tx, _) = broadcast::channel(4);
 
         let session_id = uuid::Uuid::new_v4().to_string();
@@ -2050,8 +2067,10 @@ impl GatewayState {
             http_motion_seq: AtomicU64::new(1),
             telemetry: RwLock::new(LiveTelemetry::default()),
             cloud: Mutex::new(CloudStreamState::default()),
+            kf_map: Mutex::new(KeyframeMapState::default()),
             event_tx,
             cloud_tx,
+            kf_map_tx,
             camera_tx,
             camera_pump_active: AtomicBool::new(false),
             cloud_map_points: AtomicUsize::new(0),
@@ -2086,6 +2105,78 @@ impl GatewayState {
             self.http_requests.load(Ordering::Relaxed),
             self.ws_connections.load(Ordering::Relaxed),
         )
+    }
+
+    pub fn ingest_keyframe_chunk(&self, raw: Bytes) -> bool {
+        if raw.len() < 52 {
+            return false;
+        }
+        let magic = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        if magic != KFC1_MAGIC {
+            return false;
+        }
+        let epoch = u64::from_le_bytes(raw[4..12].try_into().unwrap());
+        let kf_id = u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize;
+        let pt_count = u32::from_le_bytes(raw[16..20].try_into().unwrap()) as usize;
+        if kf_id >= MAX_CACHED_KF_CHUNKS
+            || 52usize.checked_add(pt_count.saturating_mul(6)) != Some(raw.len())
+        {
+            return false;
+        }
+        {
+            let mut guard = self.kf_map.lock();
+            if guard.session_epoch != epoch {
+                guard.session_epoch = epoch;
+                guard.graph_revision = 0;
+                guard.loops = 0;
+                guard.optimizations = 0;
+                guard.chunks.clear();
+                guard.latest_pose_table = None;
+            }
+            if guard.chunks.len() <= kf_id {
+                guard.chunks.resize(kf_id + 1, None);
+            }
+            guard.chunks[kf_id] = Some(raw.clone());
+        }
+        let _ = self.kf_map_tx.send(raw);
+        true
+    }
+
+    pub fn ingest_pose_graph_table(&self, raw: Bytes) -> bool {
+        if raw.len() < 32 {
+            return false;
+        }
+        let magic = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        if magic != PGT1_MAGIC {
+            return false;
+        }
+        let epoch = u64::from_le_bytes(raw[4..12].try_into().unwrap());
+        let rev = u64::from_le_bytes(raw[12..20].try_into().unwrap());
+        let loops = u32::from_le_bytes(raw[20..24].try_into().unwrap());
+        let opts = u32::from_le_bytes(raw[24..28].try_into().unwrap());
+        let count = u32::from_le_bytes(raw[28..32].try_into().unwrap()) as usize;
+        if 32usize.checked_add(count.saturating_mul(32)) != Some(raw.len()) {
+            return false;
+        }
+        {
+            let mut guard = self.kf_map.lock();
+            if guard.session_epoch != epoch {
+                guard.session_epoch = epoch;
+                guard.chunks.clear();
+            }
+            guard.graph_revision = rev;
+            guard.loops = loops;
+            guard.optimizations = opts;
+            guard.latest_pose_table = Some(raw.clone());
+        }
+        let _ = self.kf_map_tx.send(raw);
+        true
+    }
+
+    pub fn snapshot_keyframe_map(&self) -> (Vec<Bytes>, Option<Bytes>) {
+        let guard = self.kf_map.lock();
+        let chunks = guard.chunks.iter().filter_map(|c| c.clone()).collect();
+        (chunks, guard.latest_pose_table.clone())
     }
 
     pub fn is_shutting_down(&self) -> bool {
@@ -5455,5 +5546,65 @@ mod tests {
                 .all(|p| p[0] < 3.0),
             "pre-loop ghost points must be completely replaced"
         );
+    }
+
+    // Keyframe map store preserves KFC1 chunks across same-session PGT1 loop updates and
+    // clears cached chunks on hard-reset session_epoch bumps.
+    #[test]
+    fn keyframe_map_ingest_and_reset() {
+        let cfg = GatewayConfig {
+            no_zenoh: true,
+            ..Default::default()
+        };
+        let state = GatewayState::new(cfg, crate::zenoh_bridge::OfflineMockBackend::new());
+        let mut rx = state.kf_map_tx.subscribe();
+
+        let make_chunk = |epoch: u64, kf_id: u32, pts: &[[i16; 3]]| -> Bytes {
+            let mut b = Vec::with_capacity(52 + pts.len() * 6);
+            b.extend_from_slice(&KFC1_MAGIC.to_le_bytes());
+            b.extend_from_slice(&epoch.to_le_bytes());
+            b.extend_from_slice(&kf_id.to_le_bytes());
+            b.extend_from_slice(&(pts.len() as u32).to_le_bytes());
+            b.extend_from_slice(&0.0025_f32.to_le_bytes());
+            for f in [0.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0] {
+                b.extend_from_slice(&f.to_le_bytes());
+            }
+            for &[x, y, z] in pts {
+                b.extend_from_slice(&x.to_le_bytes());
+                b.extend_from_slice(&y.to_le_bytes());
+                b.extend_from_slice(&z.to_le_bytes());
+            }
+            Bytes::from(b)
+        };
+        let make_table = |epoch: u64, rev: u64, loops: u32, count: u32| -> Bytes {
+            let mut b = Vec::with_capacity(32 + count as usize * 32);
+            b.extend_from_slice(&PGT1_MAGIC.to_le_bytes());
+            b.extend_from_slice(&epoch.to_le_bytes());
+            b.extend_from_slice(&rev.to_le_bytes());
+            b.extend_from_slice(&loops.to_le_bytes());
+            b.extend_from_slice(&loops.to_le_bytes());
+            b.extend_from_slice(&count.to_le_bytes());
+            for kf in 0..count {
+                b.extend_from_slice(&kf.to_le_bytes());
+                for f in [kf as f32, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0] {
+                    b.extend_from_slice(&f.to_le_bytes());
+                }
+            }
+            Bytes::from(b)
+        };
+
+        assert!(state.ingest_keyframe_chunk(make_chunk(1, 0, &[[400, 0, 0]])));
+        assert!(state.ingest_keyframe_chunk(make_chunk(1, 1, &[[800, 0, 0]])));
+        assert!(state.ingest_pose_graph_table(make_table(1, 5, 1, 2)));
+        let (chunks, pt) = state.snapshot_keyframe_map();
+        assert_eq!(chunks.len(), 2, "same-session loop update must retain chunks");
+        assert!(pt.is_some());
+        assert!(rx.try_recv().is_ok());
+
+        // Hard reset bumps session_epoch and wipes old chunks.
+        assert!(state.ingest_pose_graph_table(make_table(2, 0, 0, 0)));
+        let (chunks2, pt2) = state.snapshot_keyframe_map();
+        assert!(chunks2.is_empty());
+        assert!(pt2.is_some());
     }
 }

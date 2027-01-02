@@ -2953,6 +2953,10 @@ impl SlamBackend for LtlioBackend {
         out
     }
 
+    fn drain_keyframe_map_updates(&mut self) -> (Vec<Vec<u8>>, Option<Vec<u8>>) {
+        self.online_loop.drain_keyframe_map_updates()
+    }
+
     fn map_geometry_snapshot(&mut self) -> Option<MapGeometrySnapshot> {
         let rev = self.outputs.global_map_revision;
         if rev == 0 || rev == self.last_map_geometry_revision {

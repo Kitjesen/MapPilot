@@ -626,6 +626,8 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/ws/events", get(realtime::ws_events))
         .route("/api/v1/cloud/ws", get(realtime::ws_cloud))
         .route("/ws/cloud", get(realtime::ws_cloud))
+        .route("/ws/map_keyframes", get(realtime::ws_map_keyframes))
+        .route("/api/v1/map/keyframes/poses", get(realtime::get_keyframe_poses))
         .route("/ws/scan", get(realtime::ws_scan))
         .route("/ws/camera", get(realtime::ws_camera))
         .route("/api/v1/video/status", get(realtime::get_video_status))

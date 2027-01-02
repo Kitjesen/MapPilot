@@ -2570,6 +2570,15 @@ fn run_subscription_loop(
             topics::CUMULATIVE_MAP_CLOUD.qos,
         )
         .ok();
+    let kf_chunk_sub = session
+        .declare_subscriber("rt/slam/keyframe_chunk", lingtu_zenoh_bus::QosProfile::MapScene)
+        .ok();
+    let pose_table_sub = session
+        .declare_subscriber(
+            "rt/slam/pose_graph_table",
+            lingtu_zenoh_bus::QosProfile::MapScene,
+        )
+        .ok();
     let map_cloud_sub = session
         .declare_typed_subscriber::<msg::PointCloud2>(
             topics::MAP_CLOUD.wire_key,
@@ -3144,6 +3153,21 @@ fn run_subscription_loop(
         }
         if let Some(payload) = wp_mission_emit {
             state.emit_event("waypoint_mission", payload);
+        }
+
+        if let Some(sub) = &kf_chunk_sub {
+            for _ in 0..64 {
+                let Some(sample) = sub.take() else { break };
+                any_msg = true;
+                let _ = state.ingest_keyframe_chunk(bytes::Bytes::copy_from_slice(&sample.as_bytes()));
+            }
+        }
+        if let Some(sub) = &pose_table_sub {
+            if let Some((sample, _)) = sub.take_latest() {
+                any_msg = true;
+                let _ = state
+                    .ingest_pose_graph_table(bytes::Bytes::copy_from_slice(&sample.as_bytes()));
+            }
         }
 
         if let Some(sub) = &cum_map_cloud_sub {

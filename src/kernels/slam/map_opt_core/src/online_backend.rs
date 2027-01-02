@@ -488,7 +488,8 @@ const MAX_COARSE_CANDIDATES: usize = 4;
 /// Compact 6-byte body-frame point quantized at 2.5 mm (`±81.9 m` range).
 /// Cuts online backend keyframe cloud RAM by 62.5% vs 16-byte `LtMapOptPoint`
 /// while staying ~8x below Livox Mid-360 / Hesai range noise.
-const BODY_QUANT_STEP_M: f32 = 0.0025;
+pub const ONLINE_BODY_QUANT_STEP_M: f32 = 0.0025;
+const BODY_QUANT_STEP_M: f32 = ONLINE_BODY_QUANT_STEP_M;
 const BODY_QUANT_INV_STEP: f32 = 1.0 / BODY_QUANT_STEP_M;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -720,6 +721,18 @@ impl OnlineBackend {
         out.reserve(frame.filtered.len());
         for &qp in &frame.filtered {
             out.push(qp.to_point());
+        }
+        !out.is_empty()
+    }
+
+    pub fn copy_frame_quantized_xyz(&self, index: usize, out: &mut Vec<[i16; 3]>) -> bool {
+        let Some(frame) = self.frames.get(index) else {
+            return false;
+        };
+        out.clear();
+        out.reserve(frame.filtered.len());
+        for &qp in &frame.filtered {
+            out.push([qp.x, qp.y, qp.z]);
         }
         !out.is_empty()
     }

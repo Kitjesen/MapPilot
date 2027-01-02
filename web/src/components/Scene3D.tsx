@@ -55,9 +55,11 @@ import { applyMapEditOperations, isMapCrop, mapEditCloudBounds, mapEditKeepsPoin
 import { alignMapEditTopView, createMapEditBox, frameMapEditView, mapEditSelectionAnchor } from './scene3d/mapEditing.ts'
 import type { PathPoint, SceneGraphEvent, NavigationDdsSnapshotResponse } from '../types'
 import type { BinaryCloud } from '../hooks/useBinaryCloud'
+import type { KeyframeMapStream } from '../hooks/useKeyframeMap'
 import { cloudFrameSharesSavedMapFrame, cloudFramesShareCoordinateEpoch } from '../workers/cloudDecoderCore.ts'
 import { createNativeTraversabilityLayer, type NativeTraversabilityLayerState } from './scene3d/layers/traversabilityLayer.ts'
 import { createElevationLayer, type ElevationLayerState } from './scene3d/layers/elevationLayer.ts'
+import { KeyframeMapLayer } from './scene3d/layers/keyframeMapLayer.ts'
 import { disposeLiveCloudLayer, upsertLiveCloudLayer } from './scene3d/layers/liveCloudLayer'
 import {
   createSavedMapLayer,
@@ -167,6 +169,8 @@ export interface Scene3DLayers {
 
 export interface Scene3DProps {
   cloud: BinaryCloud
+  keyframeMapStream?: KeyframeMapStream | null
+  keyframeMapActive?: boolean
   scanCloud?: BinaryCloud | null
   scanCloudStream?: BinaryCloudStream
   savedMapFlat?: Float32Array | number[]
@@ -263,7 +267,7 @@ const LIVE_SCAN_COLOR_LIGHT = 0x2563eb
 
 export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Scene3D(
   {
-    cloud, scanCloud, scanCloudStream, savedMapFlat, savedMapFrameId, savedMapEpoch, savedMapVisible = true, sceneAssets = null,
+    cloud, keyframeMapStream = null, keyframeMapActive = false, scanCloud, scanCloudStream, savedMapFlat, savedMapFrameId, savedMapEpoch, savedMapVisible = true, sceneAssets = null,
     noGoRegions, glassBarriers, supportMap, cloudColorRange, mappingObservation, mappingObservationVisible = false,
     scanVisible = true, elevationState, nativeTraversabilityState, sceneGraph,
     robotX, robotY, robotZ = 0, orientation, poseStampS, poseEpoch, robotModel,
@@ -319,6 +323,7 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
   const savedMapFrameAligned = cloudFrameSharesSavedMapFrame(cloud, savedMapFrameId, savedMapEpoch)
   const hasSavedMap = savedMapFlat !== undefined && savedMapFlat.length >= 3
   const liveCloudFrameAllowed = !hasSavedMap || savedMapFrameAligned
+  const keyframeMapRef = useRef<KeyframeMapLayer | null>(null)
 
   // Persistent GPU pools & scene object refs
   const trailLineRef = useRef<THREE.Line | null>(null)
@@ -772,6 +777,9 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
       for (const pts of [savedMapRef.current, liveCloudRef.current]) {
         if (pts) setCloudFloorExplode(pts.material as THREE.Material, floors, gap, stride)
       }
+      if (keyframeMapRef.current) {
+        setCloudFloorExplode(keyframeMapRef.current.material, floors, gap, stride)
+      }
       if (scanCloudRef.current) setCloudFloorExplode(scanCloudRef.current.material as THREE.Material, floors, gap, 1)
       for (const ribbon of [globalPathPoolRef.current, localPathPoolRef.current, previewRibbonRef.current, agentRibbonRef.current]) {
         ribbon?.setFloorExplode(floors, gap)
@@ -1152,6 +1160,8 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
       sgTexturesRef.current = []
       sgGroupRef.current = null
       for (const child of [...scene.children]) removeFrom(scene, child)
+      keyframeMapRef.current?.dispose(scene)
+      keyframeMapRef.current = null
       savedMapRef.current = null
       liveCloudRef.current = null
       scanCloudRef.current = null
@@ -1262,7 +1272,7 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
   useEffect(() => {
     const scene = sceneRef.current
     if (!scene) return
-    if (!layers.cloud || !liveCloudFrameAllowed) {
+    if (!layers.cloud || !liveCloudFrameAllowed || keyframeMapActive) {
       if (liveCloudRef.current) {
         disposeLiveCloudLayer(scene, liveCloudRef.current)
         liveCloudRef.current = null
@@ -1275,7 +1285,41 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
     })
     if (liveCloudRef.current) (liveCloudRef.current.material as THREE.PointsMaterial).toneMapped = false
     markActivity()
-  }, [cloud, layers.cloud, liveCloudFrameAllowed, pointSize])
+  }, [cloud, layers.cloud, liveCloudFrameAllowed, keyframeMapActive, pointSize])
+
+  // Zero-VBO-reupload GPU keyframe chunk + pose-table layer for live global mapping.
+  useEffect(() => {
+    const scene = sceneRef.current
+    if (!scene) return
+    if (!keyframeMapStream || !layers.cloud || !liveCloudFrameAllowed) {
+      if (keyframeMapRef.current) {
+        keyframeMapRef.current.dispose(scene)
+        keyframeMapRef.current = null
+        markActivity()
+      }
+      return
+    }
+    let layer = keyframeMapRef.current
+    if (!layer) {
+      layer = new KeyframeMapLayer(pointSizeRef.current)
+      scene.add(layer.group)
+      keyframeMapRef.current = layer
+    }
+    const snap = keyframeMapStream.getSnapshot()
+    for (const chunk of snap.chunks) layer.upsertChunk(chunk)
+    if (snap.poseTable) layer.applyPoseTable(snap.poseTable)
+    layer.setVisible(layer.chunkCount > 0)
+    markActivity()
+
+    return keyframeMapStream.subscribe(frame => {
+      const current = keyframeMapRef.current
+      if (!current) return
+      if (frame.kind === 'chunk') current.upsertChunk(frame)
+      else current.applyPoseTable(frame)
+      current.setVisible(current.chunkCount > 0)
+      markActivity()
+    })
+  }, [keyframeMapStream, layers.cloud, liveCloudFrameAllowed])
 
   useEffect(() => {
     const scene = sceneRef.current
@@ -2124,6 +2168,12 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
     for (const points of [savedMapRef.current, liveCloudRef.current, scanCloudRef.current]) {
       updateCloudHeightRange(points, height.current.minZ, height.current.maxZ, height.style)
     }
+    if (keyframeMapRef.current) {
+      const kfPlanes: THREE.Plane[] = []
+      if (height.current.minZ != null) kfPlanes.push(new THREE.Plane(new THREE.Vector3(0, 1, 0), -height.current.minZ))
+      if (height.current.maxZ != null) kfPlanes.push(new THREE.Plane(new THREE.Vector3(0, -1, 0), height.current.maxZ))
+      keyframeMapRef.current.material.clippingPlanes = kfPlanes.length ? kfPlanes : null
+    }
     // Keep structural mesh sliced in lockstep with the point-cloud elevation window.
     const meshRoot = structuralMeshRef.current?.root
     if (meshRoot) {
@@ -2144,6 +2194,7 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
   useEffect(() => {
     pointSizeRef.current = pointSize
     updateSavedMapPointSize(savedMapRef.current, pointSize)
+    keyframeMapRef.current?.setPointSize(pointSize)
     markActivity()
   }, [pointSize])
 
@@ -2179,8 +2230,13 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
         range?.min ?? CLOUD_HEIGHT_MIN, range?.max ?? CLOUD_HEIGHT_MAX,
         heightCoded, palette, darkTheme)
     }
+    if (keyframeMapRef.current) {
+      setHeightColorRange(keyframeMapRef.current.material,
+        range?.min ?? CLOUD_HEIGHT_MIN, range?.max ?? CLOUD_HEIGHT_MAX,
+        heightCoded, palette, darkTheme)
+    }
     markActivity()
-  }, [cloudColorRange, liveCloudHeightRange, cloudColorMode, darkTheme, displayMapFlat, cloud, layers.cloud, liveCloudFrameAllowed, pointSize])
+  }, [cloudColorRange, liveCloudHeightRange, cloudColorMode, darkTheme, displayMapFlat, cloud, layers.cloud, liveCloudFrameAllowed, keyframeMapActive, pointSize])
 
   // Sync GPU floor elevations & explode offset AFTER createSavedMapLayer mounts savedMapRef so per-floor coloring works on initial load.
   useEffect(() => {
@@ -2204,6 +2260,9 @@ export const Scene3D = memo(forwardRef<Scene3DHandle, Scene3DProps>(function Sce
     const gap = explodeAnimRef.current.current
     for (const pts of [savedMapRef.current, liveCloudRef.current]) {
       if (pts) setCloudFloorExplode(pts.material as THREE.Material, mapFloors, gap, lodStrideRef.current)
+    }
+    if (keyframeMapRef.current) {
+      setCloudFloorExplode(keyframeMapRef.current.material, mapFloors, gap, lodStrideRef.current)
     }
     if (scanCloudRef.current) setCloudFloorExplode(scanCloudRef.current.material as THREE.Material, mapFloors, gap, 1)
     for (const ribbon of [globalPathPoolRef.current, localPathPoolRef.current, previewRibbonRef.current, agentRibbonRef.current]) {

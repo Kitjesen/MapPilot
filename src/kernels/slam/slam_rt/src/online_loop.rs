@@ -411,12 +411,18 @@ pub struct OnlineLoopSummary {
     pub latest_map_odom: Option<Pose3d>,
 }
 
+pub const KFC1_MAGIC: u32 = 0x3143_464b; // "KFC1" LE
+pub const PGT1_MAGIC: u32 = 0x3154_4750; // "PGT1" LE
+pub const KEYFRAME_CHUNK_ZENOH_KEY: &str = "rt/slam/keyframe_chunk";
+pub const POSE_GRAPH_TABLE_ZENOH_KEY: &str = "rt/slam/pose_graph_table";
+
 struct OnlineLoopCore {
     cfg: OnlineMappingConfig,
     backend: OnlineBackend,
     preview: OnlinePreviewGrid,
     keyframes: Vec<KeyframeRecord>,
     loop_results: Vec<(LtMapOptOnlineLoopResult, Vec<usize>)>,
+    session_epoch: u64,
     revision: u64,
     rejected_keyframes: usize,
     dropped_frames: usize,
@@ -444,6 +450,7 @@ impl OnlineLoopCore {
             preview,
             keyframes: Vec::new(),
             loop_results: Vec::new(),
+            session_epoch: 1,
             revision: 0,
             rejected_keyframes: 0,
             dropped_frames: 0,
@@ -585,6 +592,7 @@ impl OnlineLoopCore {
     fn clear_records(&mut self) {
         self.keyframes.clear();
         self.loop_results.clear();
+        self.session_epoch = self.session_epoch.saturating_add(1);
         self.revision = 0;
         self.rejected_keyframes = 0;
         self.dropped_frames = 0;
@@ -769,6 +777,68 @@ impl OnlineLoopCore {
         self.backend.poses().iter().copied().map(opt_to_pose).collect()
     }
 
+    /// Encodes a single body-frame quantized keyframe chunk (`KFC1`, 52-byte aligned header
+    /// + `6 * N` bytes of `i16` XYZ at `ONLINE_BODY_QUANT_STEP_M`) sent once per keyframe.
+    fn encode_keyframe_chunk(&self, kf_id: usize) -> Option<Vec<u8>> {
+        let &pose = self.backend.poses().get(kf_id)?;
+        let mut pts = Vec::new();
+        if !self.backend.copy_frame_quantized_xyz(kf_id, &mut pts) {
+            return None;
+        }
+        let scale = lingtu_map_opt_core::online_backend::ONLINE_BODY_QUANT_STEP_M;
+        let mut buf = Vec::with_capacity(52 + pts.len() * 6);
+        buf.extend_from_slice(&KFC1_MAGIC.to_le_bytes());
+        buf.extend_from_slice(&self.session_epoch.to_le_bytes());
+        buf.extend_from_slice(&(kf_id as u32).to_le_bytes());
+        buf.extend_from_slice(&(pts.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&scale.to_le_bytes());
+        for f in [
+            pose.x as f32,
+            pose.y as f32,
+            pose.z as f32,
+            pose.qx as f32,
+            pose.qy as f32,
+            pose.qz as f32,
+            pose.qw as f32,
+        ] {
+            buf.extend_from_slice(&f.to_le_bytes());
+        }
+        for [qx, qy, qz] in pts {
+            buf.extend_from_slice(&qx.to_le_bytes());
+            buf.extend_from_slice(&qy.to_le_bytes());
+            buf.extend_from_slice(&qz.to_le_bytes());
+        }
+        Some(buf)
+    }
+
+    /// Encodes the compact pose-graph table (`PGT1`, 32-byte header + `32 * N` bytes) for
+    /// zero-VBO-reupload WebGL keyframe deformation on loop closure / GNSS PGO updates.
+    fn encode_pose_graph_table(&self) -> Vec<u8> {
+        let poses = self.backend.poses();
+        let mut buf = Vec::with_capacity(32 + poses.len() * 32);
+        buf.extend_from_slice(&PGT1_MAGIC.to_le_bytes());
+        buf.extend_from_slice(&self.session_epoch.to_le_bytes());
+        buf.extend_from_slice(&self.revision.to_le_bytes());
+        buf.extend_from_slice(&(self.backend.loops() as u32).to_le_bytes());
+        buf.extend_from_slice(&(self.optimizations as u32).to_le_bytes());
+        buf.extend_from_slice(&(poses.len() as u32).to_le_bytes());
+        for (kf_id, pose) in poses.iter().enumerate() {
+            buf.extend_from_slice(&(kf_id as u32).to_le_bytes());
+            for f in [
+                pose.x as f32,
+                pose.y as f32,
+                pose.z as f32,
+                pose.qx as f32,
+                pose.qy as f32,
+                pose.qz as f32,
+                pose.qw as f32,
+            ] {
+                buf.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        buf
+    }
+
     fn preview_cloud(&self, stamp_s: f64, frame_id: &str) -> Cloud {
         let count = self.preview.len();
         let mut buf = vec![LtMapOptPoint::default(); count];
@@ -943,6 +1013,8 @@ enum WorkerCmd {
 struct PublishedAsyncState {
     summary: OnlineLoopSummary,
     preview: Option<Arc<Cloud>>,
+    pending_kf_chunks: VecDeque<Vec<u8>>,
+    pending_pose_table: Option<Vec<u8>>,
 }
 
 struct OnlineLoopWorker {
@@ -959,9 +1031,19 @@ struct OnlineLoopWorker {
 const ASYNC_WORKER_QUEUE_CAP: usize = 16;
 const ASYNC_FORCED_QUEUE_CAP: usize = 64;
 const ASYNC_PREVIEW_MIN_INTERVAL: Duration = Duration::from_millis(800);
+const MAX_PENDING_KF_CHUNKS: usize = 512;
 
 impl OnlineLoopWorker {
     fn spawn(core: OnlineLoopCore, map_frame: String) -> Self {
+        let mut initial_chunks = VecDeque::new();
+        for i in 0..core.keyframes.len() {
+            if let Some(chunk) = core.encode_keyframe_chunk(i) {
+                if initial_chunks.len() >= MAX_PENDING_KF_CHUNKS {
+                    initial_chunks.pop_front();
+                }
+                initial_chunks.push_back(chunk);
+            }
+        }
         let initial_pub = PublishedAsyncState {
             summary: core.summary(false, 0),
             preview: if core.keyframes.is_empty() {
@@ -970,6 +1052,8 @@ impl OnlineLoopWorker {
                 let ts = core.keyframes.last().map(|k| k.stamp_s).unwrap_or(0.0);
                 Some(Arc::new(core.preview_cloud(ts, &map_frame)))
             },
+            pending_kf_chunks: initial_chunks,
+            pending_pose_table: Some(core.encode_pose_graph_table()),
         };
         let published = Arc::new(Mutex::new(initial_pub));
         let in_flight = Arc::new(AtomicUsize::new(0));
@@ -1003,6 +1087,7 @@ impl OnlineLoopWorker {
                     if discont_w.swap(false, Ordering::AcqRel) {
                         core.needs_stamp_rebase = true;
                     }
+                    let prev_kf_len = core.keyframes.len();
                     let _ = core.append_keyframe(
                         stamp_s,
                         odom_pose,
@@ -1011,6 +1096,11 @@ impl OnlineLoopWorker {
                         relocalized,
                         gnss_prior,
                     );
+                    let new_chunk = if core.keyframes.len() > prev_kf_len {
+                        core.encode_keyframe_chunk(core.keyframes.len() - 1)
+                    } else {
+                        None
+                    };
                     let remaining =
                         inflight_w.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
                     let dropped = dropped_w.load(Ordering::Relaxed);
@@ -1019,6 +1109,11 @@ impl OnlineLoopWorker {
                     let preview_due = loop_optimized
                         || last_preview_at
                             .is_none_or(|t| t.elapsed() >= ASYNC_PREVIEW_MIN_INTERVAL);
+                    let new_pose_table = if loop_optimized || preview_due || new_chunk.is_some() {
+                        Some(core.encode_pose_graph_table())
+                    } else {
+                        None
+                    };
                     let new_preview = if core.keyframes.is_empty() {
                         Some(None)
                     } else if preview_due {
@@ -1032,6 +1127,15 @@ impl OnlineLoopWorker {
                         g.summary = summary;
                         if let Some(preview) = new_preview {
                             g.preview = preview;
+                        }
+                        if let Some(chunk) = new_chunk {
+                            if g.pending_kf_chunks.len() >= MAX_PENDING_KF_CHUNKS {
+                                g.pending_kf_chunks.pop_front();
+                            }
+                            g.pending_kf_chunks.push_back(chunk);
+                        }
+                        if let Some(pt) = new_pose_table {
+                            g.pending_pose_table = Some(pt);
                         }
                     }
                 };
@@ -1150,6 +1254,9 @@ pub struct OnlineLoopBackend {
     local_stamp_offset_s: f64,
     local_needs_rebase: bool,
     last_polled_revision: u64,
+    sync_sent_session_epoch: u64,
+    sync_sent_kf_count: usize,
+    sync_sent_revision: u64,
 }
 
 impl Drop for OnlineLoopBackend {
@@ -1173,6 +1280,9 @@ impl OnlineLoopBackend {
             local_stamp_offset_s: 0.0,
             local_needs_rebase: false,
             last_polled_revision: 0,
+            sync_sent_session_epoch: 0,
+            sync_sent_kf_count: 0,
+            sync_sent_revision: 0,
         })
     }
 
@@ -1569,6 +1679,43 @@ impl OnlineLoopBackend {
             return core.backend.filtered_point_bytes();
         }
         self.summary().filtered_point_bytes
+    }
+
+    /// Drains newly encoded `KFC1` keyframe chunks and any updated `PGT1` pose-graph table
+    /// for zero-VBO-reupload WebGL deformation. Safe & non-blocking in both sync and async modes.
+    pub fn drain_keyframe_map_updates(&mut self) -> (Vec<Vec<u8>>, Option<Vec<u8>>) {
+        if let Some(ref worker) = self.worker {
+            if let Ok(mut g) = worker.published.lock() {
+                let chunks: Vec<Vec<u8>> = g.pending_kf_chunks.drain(..).collect();
+                let pose_table = g.pending_pose_table.take();
+                return (chunks, pose_table);
+            }
+            return (Vec::new(), None);
+        }
+        if let Some(ref core) = self.sync_core {
+            let mut chunks = Vec::new();
+            let epoch_changed = core.session_epoch != self.sync_sent_session_epoch;
+            if epoch_changed {
+                self.sync_sent_session_epoch = core.session_epoch;
+                self.sync_sent_kf_count = 0;
+                self.sync_sent_revision = u64::MAX;
+            }
+            let total = core.keyframes.len();
+            while self.sync_sent_kf_count < total {
+                if let Some(c) = core.encode_keyframe_chunk(self.sync_sent_kf_count) {
+                    chunks.push(c);
+                }
+                self.sync_sent_kf_count += 1;
+            }
+            let pose_table = if epoch_changed || core.revision != self.sync_sent_revision {
+                self.sync_sent_revision = core.revision;
+                Some(core.encode_pose_graph_table())
+            } else {
+                None
+            };
+            return (chunks, pose_table);
+        }
+        (Vec::new(), None)
     }
 
     /// Enqueues a save-snapshot request without blocking on `lt-online-loop`; resolve
@@ -2624,5 +2771,51 @@ mod tests {
         );
         ol.flush_worker();
         assert!(ol.summary().keyframes >= 1);
+    }
+
+    // KFC1 keyframe chunks emit once per keyframe and PGT1 preserves session_epoch across
+    // appends/loops while bumping session_epoch on hard reset.
+    #[test]
+    fn keyframe_chunk_and_pose_table_wire() {
+        let mut cfg = OnlineMappingConfig::default();
+        cfg.online_config.min_time_s = 1000.0;
+        let mut ol = OnlineLoopBackend::new(cfg).unwrap();
+        let cloud = room_body_cloud(&Pose3d::default());
+
+        ol.append_keyframe(1.0, &Pose3d::translation(0.0, 0.0, 0.0), None, &cloud, false)
+            .unwrap();
+        ol.append_keyframe(2.0, &Pose3d::translation(1.0, 0.5, 0.0), None, &cloud, false)
+            .unwrap();
+
+        let (chunks, pt) = ol.drain_keyframe_map_updates();
+        assert_eq!(chunks.len(), 2, "each keyframe must emit exactly one KFC1 chunk");
+        let pt = pt.expect("PGT1 pose table must be emitted");
+        let c0 = &chunks[0];
+        assert_eq!(u32::from_le_bytes(c0[0..4].try_into().unwrap()), KFC1_MAGIC);
+        let epoch1 = u64::from_le_bytes(c0[4..12].try_into().unwrap());
+        let kf0 = u32::from_le_bytes(c0[12..16].try_into().unwrap());
+        let n_pts = u32::from_le_bytes(c0[16..20].try_into().unwrap()) as usize;
+        assert_eq!(kf0, 0);
+        assert!(n_pts > 10);
+        assert_eq!(c0.len(), 52 + n_pts * 6);
+
+        assert_eq!(u32::from_le_bytes(pt[0..4].try_into().unwrap()), PGT1_MAGIC);
+        assert_eq!(u64::from_le_bytes(pt[4..12].try_into().unwrap()), epoch1);
+        assert_eq!(u32::from_le_bytes(pt[28..32].try_into().unwrap()), 2);
+        assert_eq!(pt.len(), 32 + 2 * 32);
+
+        // Second drain with no new keyframes emits nothing.
+        let (chunks2, pt2) = ol.drain_keyframe_map_updates();
+        assert!(chunks2.is_empty());
+        assert!(pt2.is_none());
+
+        // Hard reset bumps session_epoch and emits empty PGT1 table.
+        ol.reset();
+        let (chunks3, pt3) = ol.drain_keyframe_map_updates();
+        assert!(chunks3.is_empty());
+        let pt3 = pt3.expect("reset must emit empty PGT1 with new session_epoch");
+        let epoch2 = u64::from_le_bytes(pt3[4..12].try_into().unwrap());
+        assert!(epoch2 > epoch1);
+        assert_eq!(u32::from_le_bytes(pt3[28..32].try_into().unwrap()), 0);
     }
 }

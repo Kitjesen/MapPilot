@@ -787,6 +787,9 @@ pub trait SlamBackend {
         None
     }
     fn outputs(&self) -> SlamOutputs;
+    fn drain_keyframe_map_updates(&mut self) -> (Vec<Vec<u8>>, Option<Vec<u8>>) {
+        (Vec::new(), None)
+    }
     fn map_geometry_snapshot(&mut self) -> Option<MapGeometrySnapshot> {
         None
     }
