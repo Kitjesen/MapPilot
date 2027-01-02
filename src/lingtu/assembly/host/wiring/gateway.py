@@ -52,6 +52,7 @@ def gateway_status_specs(ctx: WiringContext) -> tuple[WireSpec, ...]:
         ),
         WireSpec("SemanticPlannerModule", "agent_message", "GatewayModule", "agent_message"),
         WireSpec("AgentPlannerModule", "agent_message", "GatewayModule", "agent_message"),
+        WireSpec("PilotModule", "agent_message", "GatewayModule", "agent_message"),
     ]
     if "host.bus" in ctx.names:
         specs.extend(

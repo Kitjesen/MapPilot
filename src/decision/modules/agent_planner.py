@@ -96,6 +96,7 @@ _AGENT_SKILL_BLOCKLIST = {
     "start_inspection",
     "navigate_to_deg", "find_object", "guide_to",
     "run_agent_task", "cancel_agent_task",
+    "start_pilot", "stop_pilot",
     "vla_navigate", "go_to_tag",  # these adapters do not carry Agent task ownership
 }
 

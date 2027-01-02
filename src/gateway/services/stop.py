@@ -30,6 +30,7 @@ def cancel_active_tasks_for_estop(gw: Any, *, reason: str = "estop") -> None:
         return
     for module_name, method_name in (
         ("AgentPlannerModule", "cancel_all_for_estop"),
+        ("PilotModule", "cancel_all_for_estop"),
     ):
         module = modules.get(module_name)
         cancel_fn = getattr(module, method_name, None) if module is not None else None
@@ -169,6 +170,7 @@ def stop(gw: Any, body: StopRequest | None = None):
 
 def stop_motion(gw: Any, body: StopRequest):
     def publish() -> dict[str, Any]:
+        cancel_active_tasks_for_estop(gw, reason="motion_stop")
         wrote_dds = native_stop(gw, "operator_stop", request_id=body.request_id)
         if not wrote_dds:
             raise CommandBoundaryError("native motion stop boundary is unavailable")

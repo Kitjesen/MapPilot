@@ -8,6 +8,7 @@ tokens, eliminating third-party vendor API keys on the robot.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import copy
 import email.utils
@@ -286,15 +287,11 @@ class DosoGatewayClient(OpenAIClient):
     def _resolve_token(self) -> str:
         return self._token_cache.get_token(device_id=self._device_id, timeout=min(10.0, self.config.timeout_sec))
 
-    def _ensure_client(self):
-        if not self.config.base_url:
-            raise LLMError("DOSO_VOICE_GATEWAY_URL is not configured for doso_gateway backend")
-        token = self._resolve_token()
+    def _apply_token(self, token: str) -> None:
         if not token:
             raise LLMError(
                 "No DOSO gateway token available (set DOSO_VOICE_GATEWAY_TOKEN or DOSO_VOICE_TOKEN_URL)"
             )
-
         if self._client is None:
             try:
                 from openai import AsyncOpenAI
@@ -317,9 +314,31 @@ class DosoGatewayClient(OpenAIClient):
             self._active_token = token
             self._client.api_key = token
 
+    def _ensure_client(self):
+        if not self.config.base_url:
+            raise LLMError("DOSO_VOICE_GATEWAY_URL is not configured for doso_gateway backend")
+        self._apply_token(self._resolve_token())
+
+    async def _ensure_client_async(self):
+        if not self.config.base_url:
+            raise LLMError("DOSO_VOICE_GATEWAY_URL is not configured for doso_gateway backend")
+        token = await asyncio.to_thread(self._resolve_token)
+        self._apply_token(token)
+
+    def _on_http_error(self, exc: Exception) -> bool:
+        status_code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+        if status_code == 401 or "401" in str(exc):
+            logger.warning("DosoGatewayClient received HTTP 401; clearing cached token for refresh")
+            self._token_cache.clear()
+            self._active_token = ""
+            return True
+        return False
+
     def is_available(self) -> bool:
         if not self.config.base_url:
             return False
-        if _env_str("DOSO_VOICE_GATEWAY_TOKEN", "DOSO_DEVICE_TOKEN", "DOSO_VOICE_TOKEN_URL"):
+        if _env_str("DOSO_VOICE_GATEWAY_TOKEN", "DOSO_DEVICE_TOKEN"):
             return True
+        if _env_str("DOSO_VOICE_TOKEN_URL"):
+            return time.time() >= self._token_cache._fail_until
         return False
