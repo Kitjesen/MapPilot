@@ -1,4 +1,4 @@
-"""Semantic perception, memory, planner, and visual-servo wires."""
+"""Semantic perception, memory, and planner wires."""
 
 from __future__ import annotations
 
@@ -73,19 +73,3 @@ def semantic_scene_specs() -> tuple[WireSpec, ...]:
         WireSpec("SemanticMapperModule", "topo_summary", "SemanticPlannerModule", "topo_summary"),
         WireSpec("SemanticMapperModule", "room_graph", "SemanticPlannerModule", "room_graph"),
     )
-
-
-def visual_servo_specs(ctx: WiringContext) -> tuple[WireSpec, ...]:
-    """Wire visual servo inputs and outputs."""
-    specs = [
-        WireSpec("PerceptionModule", "follow_observation", "VisualServoModule", "observation"),
-        WireSpec("host.bus", "navigation_state", "VisualServoModule", "navigation_state"),
-        WireSpec("GatewayModule", "servo_target", "VisualServoModule", "servo_target"),
-        WireSpec("SemanticPlannerModule", "servo_target", "VisualServoModule", "servo_target"),
-        WireSpec("VisualServoModule", "goal_pose", "nav.goals", "visual_goal_request"),
-        WireSpec("VisualServoModule", "goal_cancel", "nav.goals", "visual_cancel_request"),
-        WireSpec("nav.goals", "goal_status", "VisualServoModule", "goal_status"),
-        WireSpec("nav.goals", "task_status", "VisualServoModule", "navigation_goal_status"),
-        WireSpec("VisualServoModule", "servo_status", "GatewayModule", "visual_servo_status"),
-    ]
-    return tuple(specs)

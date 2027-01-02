@@ -22,7 +22,6 @@ def capture_runtime_facts(gw: Any) -> dict[str, Any]:
     with gw._state_lock:
         navigation_state = getattr(gw, "_navigation_state", None)
         localization_status = getattr(gw, "_localization_status", None)
-        visual_servo_status = getattr(gw, "_visual_servo_status", None)
         return {
             "ts": now,
             "odometry": gw._odom,
@@ -48,11 +47,6 @@ def capture_runtime_facts(gw: Any) -> dict[str, Any]:
             "teleop_active": bool(teleop_is_active),
             "scene_graph_json": gw._sg_json,
             "path_len": len(gw._last_path),
-            "visual_servo_status": (
-                dict(visual_servo_status)
-                if isinstance(visual_servo_status, Mapping)
-                else visual_servo_status
-            ),
             "icp_quality": float(getattr(gw, "_icp_quality", 0.0)),
         }
 

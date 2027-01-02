@@ -3,7 +3,7 @@
 //! Save-time point-cloud polish: conservative 3D isolated-speckle removal and
 //! strictly bounded enclosed flat-floor pinhole completion along walked corridors.
 
-use lingtu_map_io::common::{fast_map_with_capacity, FastHashMap, LtMapPointXyz};
+use lingtu_map_io::common::{fast_floor_i64, fast_map_with_capacity, FastHashMap, LtMapPointXyz};
 
 use crate::surface::{LtMapSurfaceBuildOptions, SurfaceIndex};
 
@@ -78,12 +78,12 @@ pub fn prune_isolated_speckles_xyz(points: &mut Vec<LtMapPointXyz>) -> SpeckleCl
     let mut pt_vox: Vec<u32> = vec![u32::MAX; points.len()];
 
     for (i, p) in points.iter().enumerate() {
-        if !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() {
+        if !(p.x.is_finite() & p.y.is_finite() & p.z.is_finite()) {
             continue;
         }
-        let cx = (p.x as f64 * inv).floor() as i64;
-        let cy = (p.y as f64 * inv).floor() as i64;
-        let cz = (p.z as f64 * inv).floor() as i64;
+        let cx = fast_floor_i64(p.x as f64 * inv);
+        let cy = fast_floor_i64(p.y as f64 * inv);
+        let cz = fast_floor_i64(p.z as f64 * inv);
         let Some(key) = pack_vox3(cx as i32, cy as i32, cz as i32) else {
             continue;
         };
@@ -265,11 +265,11 @@ pub fn fill_floor_pinholes_xyz(
     }
     let inv = 1.0 / PINHOLE_RES_M;
     for p in points.iter() {
-        if !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() {
+        if !(p.x.is_finite() & p.y.is_finite() & p.z.is_finite()) {
             continue;
         }
-        let cx = (p.x as f64 * inv).floor() as i32;
-        let cy = (p.y as f64 * inv).floor() as i32;
+        let cx = fast_floor_i64(p.x as f64 * inv) as i32;
+        let cy = fast_floor_i64(p.y as f64 * inv) as i32;
         if let Some(zs) = needed_cols.get_mut(&pack_xy(cx, cy)) {
             zs.push(p.z);
         }

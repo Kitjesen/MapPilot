@@ -55,7 +55,7 @@ def test_operator_goal_prevents_late_agent_motion(agent, already_moved):
         release.set()
 
 
-@pytest.mark.parametrize("kind", ["rejected", "replay", "visual_servo"])
+@pytest.mark.parametrize("kind", ["rejected", "replay"])
 def test_non_takeover_goal_ack_preserves_semantic_owner(harness, kind):
     h = harness
     module = h.module
@@ -68,17 +68,14 @@ def test_non_takeover_goal_ack_preserves_semantic_owner(harness, kind):
     else:
         module.submit_owned_instruction("find the red chair", "agent-owner")
         revision = module.instruction_revision()
-        if kind == "rejected":
-            h.modules["nav.commands"].send_goal = lambda *args, **kwargs: NavigationCommandReceipt(
-                accepted=False, kind=NavigationCommandKind.GOAL, task_id=kwargs["task_id"],
-                request_id=kwargs["request_id"], reason="blocked", endpoint_timestamp_s=100.0,
-            )
-        else:
-            module._visual_handoff = True
+        h.modules["nav.commands"].send_goal = lambda *args, **kwargs: NavigationCommandReceipt(
+            accepted=False, kind=NavigationCommandKind.GOAL, task_id=kwargs["task_id"],
+            request_id=kwargs["request_id"], reason="blocked", endpoint_timestamp_s=100.0,
+        )
         h.modules["nav.goals"].submit_goal(
             PoseStamped(Pose(Vector3(4, 5, 0.3)), frame_id="map"),
             task_id="other-task", request_id="other-request",
-            action="visual_servo" if kind == "visual_servo" else "goal",
+            action="goal",
         )
     assert module.instruction_revision() == revision
     assert module.owned_instruction_status("agent-owner")["owned"] is True

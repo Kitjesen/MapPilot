@@ -338,7 +338,6 @@ def test_wiring_context_accepts_canonical_camera_name():
 
 def test_planner_stack_prefers_registered_modules_with_canonical_aliases():
     from decision.modules.agent_planner import AgentPlannerModule
-    from decision.modules.visual_servo import VisualServoModule
     from lingtu.assembly.host.stacks.semantic_tasks import planner
 
     saved = snapshot()
@@ -359,13 +358,11 @@ def test_planner_stack_prefers_registered_modules_with_canonical_aliases():
             FakeLlm,
             FakeSemanticPlanner,
             AgentPlannerModule,
-            VisualServoModule,
         ]
         assert _entry_names(bp) == [
             "LLMModule",
             "SemanticPlannerModule",
             "AgentPlannerModule",
-            "VisualServoModule",
         ]
         assert bp._entries[0].config == {
             "backend": "mock",

@@ -280,7 +280,8 @@ def test_late_model_result_cannot_complete_superseded_task(harness, change):
     if change == "stop":
         h.module.stop()
     elif change == "instruction":
-        h.module.instruction._deliver("follow person")
+        h.module._goal_resolver.fast_resolve.return_value = None
+        h.module.instruction._deliver("find table")
     else:
         h.module.navigation_state._deliver(NavigationState(
             boot_id="other-nav" if change == "restart" else "test-nav", sequence=2,

@@ -82,8 +82,35 @@ trait BitMask:
     fn closest_bit(self, iz_c: usize, prefer_higher: bool) -> Option<usize>;
 }
 
+#[inline(always)]
+fn closest_bit_u64(bits: u64, iz_c: usize, prefer_up: bool) -> Option<usize> {
+    if bits == 0 {
+        return None;
+    }
+    if (bits & (1u64 << iz_c)) != 0 {
+        return Some(iz_c);
+    }
+    if (bits & (bits - 1)) == 0 {
+        return Some(bits.trailing_zeros() as usize);
+    }
+    let up_mask = if iz_c < 63 { bits & (u64::MAX << (iz_c + 1)) } else { 0 };
+    let dn_mask = if iz_c > 0 { bits & (u64::MAX >> (64 - iz_c)) } else { 0 };
+    match (
+        (up_mask != 0).then(|| up_mask.trailing_zeros() as usize),
+        (dn_mask != 0).then(|| 63 - dn_mask.leading_zeros() as usize),
+    ) {
+        (Some(u), Some(d)) => {
+            let (du, dd) = (u - iz_c, iz_c - d);
+            Some(if du < dd || (du == dd && prefer_up) { u } else { d })
+        }
+        (Some(u), None) => Some(u),
+        (None, Some(d)) => Some(d),
+        (None, None) => None,
+    }
+}
+
 macro_rules! impl_bitmask {
-    ($t:ty, $bits:expr) => {
+    ($t:ty, $bits:expr, $closest:ident) => {
         impl BitMask for $t {
             const ZERO: Self = 0;
             #[inline(always)] fn from_u128(v: u128) -> Self { v as $t }
@@ -97,13 +124,13 @@ macro_rules! impl_bitmask {
             #[inline(always)] fn highest_bit_iz(self) -> usize { ($bits - 1) - self.leading_zeros() as usize }
             #[inline(always)]
             fn closest_bit(self, iz_c: usize, prefer_higher: bool) -> Option<usize> {
-                closest_bit_to(self as u128, iz_c, prefer_higher)
+                $closest(self, iz_c, prefer_higher)
             }
         }
     };
 }
-impl_bitmask!(u64, 64);
-impl_bitmask!(u128, 128);
+impl_bitmask!(u64, 64, closest_bit_u64);
+impl_bitmask!(u128, 128, closest_bit_to);
 
 #[inline(always)]
 fn count_nb8_bit<M: BitMask>(nbs: &[M; 9], bit: M) -> u8 {
@@ -411,6 +438,15 @@ fn rebuild_layers_typed<M: BitMask, const HAS_HITS: bool>(
                 let all_or = w0 | w1 | w2;
                 if all_or == M::ZERO {
                     p_row[ix] = empty_cell;
+                } else if !HAS_HITS && c1.is_single_bit() && all_or == c1 {
+                    let iz = c1.tz();
+                    p_row[ix] = SupportLayerCell {
+                        z_smooth_q8: z_rel_q8[iz],
+                        raw_iz: iz as u8,
+                        flags: SUP_VALID | SUP_RAW_CENTER,
+                        gx_q6: 0,
+                        gy_q6: 0,
+                    };
                 } else {
                     eval_support_window::<M, HAS_HITS>(
                         &cctx, &mut p_row[ix], extra_layers, extra_spans, &mut col_layers,
@@ -486,7 +522,11 @@ impl SupportSurfaceCache {
         if g.size_x <= 0 || g.size_y <= 0 || g.size_z <= 0 || g.size_z > 128 {
             return false;
         }
-        let (Some(profile), Some(d)) = (g.body_profile, g.body_derived) else {
+        let (Some(a), Some(b), Some(d)) = (
+            self.body_profile.as_ref(),
+            g.body_profile.as_ref(),
+            g.body_derived.as_ref(),
+        ) else {
             return false;
         };
         let sx = g.size_x as usize;
@@ -498,7 +538,18 @@ impl SupportSurfaceCache {
             && self.primary.len() == sx * sy
             && self.aabb_min_z.to_bits() == g.aabb_min[2].to_bits()
             && self.res.to_bits() == d.res.to_bits()
-            && self.body_profile == Some(profile)
+            && ((a.support_height_m == b.support_height_m)
+                & (a.upper_half_length_m == b.upper_half_length_m)
+                & (a.upper_half_width_m == b.upper_half_width_m)
+                & (a.upper_clearance_below_m == b.upper_clearance_below_m)
+                & (a.upper_clearance_above_m == b.upper_clearance_above_m)
+                & (a.lower_half_length_m == b.lower_half_length_m)
+                & (a.lower_half_width_m == b.lower_half_width_m)
+                & (a.wheel_ground_margin_m == b.wheel_ground_margin_m)
+                & (a.wheelbase_half_m == b.wheelbase_half_m)
+                & (a.track_half_m == b.track_half_m)
+                & (a.max_step_height_m == b.max_step_height_m)
+                & (a.max_climb_pitch_rad == b.max_climb_pitch_rad))
     }
 
     /// Rebuild 3D support + 4x4 obstacle summary cache directly from per-column `u128`

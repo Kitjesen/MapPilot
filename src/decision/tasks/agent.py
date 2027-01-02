@@ -280,24 +280,6 @@ _PLANNER_HANDLER_TOOLS.extend([
             "snapshot_id": {"type": "string", "description": "Optional prior snapshot anchoring the object/place."},
             "site": {"type": "string", "description": "Optional prior site ID within snapshot_id."},
         }, "required": ["destination"]}}},
-    {"type": "function", "function": {
-        "name": "follow_person", "description": (
-            "Start an Agent-owned continuous follow task for the described person. The conversation entry "
-            "returns a person-selection card after Follow admission. The Web operator must confirm the boxed person before movement; do not claim following has begun. Later control messages can stop it. The standalone Agent loop "
-            "will wait for its real terminal result. Success requires verified domain feedback, not only task submission. "
-            "The result includes accepted, state, terminal, reason, and task references when available. "
-            "Use the supplied description without inventing appearance. In Web conversation, me or him "
-            "requires the operator to choose the corresponding box; never automatically bind the speaker."
-        ),
-        "parameters": {"type": "object", "properties": {"description": {"type": "string"}},
-                       "required": ["description"]}}},
-    {"type": "function", "function": {
-        "name": "stop_servo", "description": (
-            "Request cancellation of only this Agent run's owned motion. The response confirms the "
-            "request, not that physical motion has stopped. Read the returned stop confirmation and "
-            "native navigation state before reporting that motion has stopped."
-        ),
-        "parameters": {"type": "object", "properties": {}}}},
 ])
 
 # Public descriptor collection for the built-in planner tools.
@@ -368,11 +350,6 @@ Rules:
 - Use find_object(target) when the requested object is not currently visible; preserve ALL structural, scale, tier, color, and category modifiers (e.g. "orange warehouse storage rack", never shorten to "storage rack").
   This tool explores using the map and verifies candidates visually; a detection miss is not search failure.
 - Use navigate_to for known coordinates.
-- Use follow_person(description) to continuously follow a specific person
-  (e.g. "follow the person in red"); call stop_servo to cancel following.
-- A speaker reference such as "me" or "him" is not a visual identity. If no visual
-  description or selected identity is provided, ask for it without starting motion.
-  Never invent clothing or select the nearest person to resolve the reference.
 - Use describe_scene() when you need to understand what the robot currently sees.
 - Use assess_situation(goal) when you are unsure whether the current view is helpful.
 - [WORLD_MEMORY], [VISITED_NODES], and [CLAUSE_LEDGER] are auto-injected with map_revision whenever state changes. NEVER repeat query_world_map or get_agent_status while map_revision and robot pose are unchanged; if memory is empty, act directly via find_object or navigation. Only call query_world_map when you need a filtered detail or map_revision changed.
@@ -679,21 +656,10 @@ class AgentLoop:
                         state.completed = True
                         break
                     try:
-                        tool_name = tc.get("function", {}).get("name", "")
-                        if tool_name == "follow_person":
-                            # Follow is an explicitly sustained domain task. Its
-                            # owner decides when it reaches a terminal state;
-                            # Agent replacement/cancellation still cancels this
-                            # await immediately. Exclude only that owned wait
-                            # from the finite reasoning/action budget.
-                            wait_started = time.monotonic()
-                            await self._execute_tool(tc, state, assistant_message=response)
-                            deadline += time.monotonic() - wait_started
-                        else:
-                            await asyncio.wait_for(
-                                self._execute_tool(tc, state, assistant_message=response),
-                                timeout=max(0.0, deadline - time.monotonic()),
-                            )
+                        await asyncio.wait_for(
+                            self._execute_tool(tc, state, assistant_message=response),
+                            timeout=max(0.0, deadline - time.monotonic()),
+                        )
                     except asyncio.TimeoutError:
                         state.summary = f"Timeout after {self._timeout}s"
                         state.failure_reason = "timeout"

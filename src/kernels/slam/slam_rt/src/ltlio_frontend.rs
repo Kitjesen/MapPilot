@@ -8,7 +8,7 @@
 //! and `src/localization/ltlio/frontend.cpp`.
 
 use lingtu_slam_core::correspondence::{
-    compute_map_point_covariances_aniso, LtSlamLocalizabilityResult, LtSlamMatchParams,
+    compute_map_point_covariances_aniso_floored, LtSlamLocalizabilityResult, LtSlamMatchParams,
     ScanMatchCache, LT_SLAM_LOCALIZABILITY_OBSERVABLE, LT_SLAM_LOCALIZABILITY_PARTIAL,
     LT_SLAM_LOCALIZABILITY_UNOBSERVABLE,
 };
@@ -47,6 +47,52 @@ use crate::types::{
 const STOP_CHECK_ZUPT_SCANS: i32 = 3;
 const MAPPING_LOCKOUT_RECOVERY_REJECTIONS: u64 = 10;
 const DEGEN_POSE6_REL_EIGEN_THRESH: f64 = 1.0e-3;
+const DEGEN_VEL_REL_EIGEN_THRESH: f64 = 0.015;
+
+/// Softly bounds runaway speed along strictly unobservable translation eigenvectors
+/// (`lambda_t < 0.015 * lambda_t_max`) without altering accel bias `ba`, gravity `g`,
+/// or attitude `q`, preventing `velocity_limit_rejected` reset/lockout spirals in
+/// featureless tunnels while leaving normal motion untouched.
+fn stabilize_degenerate_motion(
+    hth_rm: &[f64; 36],
+    state: &mut LtSlamEskfState,
+    max_vel_mps: f64,
+) {
+    if !(max_vel_mps > 0.0) {
+        return;
+    }
+    let mut h_tt = [[0.0_f64; 3]; 3];
+    for r in 0..3 {
+        for c in 0..3 {
+            h_tt[r][c] = 0.5 * (hth_rm[(r + 3) * 6 + (c + 3)] + hth_rm[(c + 3) * 6 + (r + 3)]);
+        }
+    }
+    let Some((evals, evecs)) = sym_eigen::<3>(&h_tt) else {
+        return;
+    };
+    let max_eval = evals[2];
+    if !max_eval.is_finite() || !(max_eval > 0.0) {
+        return;
+    }
+    let thresh = DEGEN_VEL_REL_EIGEN_THRESH * max_eval;
+    if evals[0] >= thresh {
+        return;
+    }
+
+    let soft_cap = 0.55 * max_vel_mps;
+    for mode in 0..3 {
+        if evals[mode] >= thresh {
+            continue;
+        }
+        let u_w = [evecs[0][mode], evecs[1][mode], evecs[2][mode]];
+        let v_cur = dot3(state.v, u_w);
+        if v_cur.abs() > soft_cap {
+            let target = v_cur.signum() * soft_cap;
+            let dv = 0.5 * (target - v_cur);
+            state.v = add3(state.v, scale3(u_w, dv));
+        }
+    }
+}
 
 fn build_block_damping_projector(block: &[[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
     let (evals, evecs) = sym_eigen::<3>(block)?;
@@ -732,7 +778,7 @@ impl LtlioFrontend {
         // building frame after mode_exit).
         let map_pts = Self::transform_imu_points(&imu_pts, state.q_wxyz, state.p);
         let mut covs = vec![0.0_f64; lidar_pts.len() * 9];
-        let cov_arg = if compute_map_point_covariances_aniso(
+        let cov_arg = if compute_map_point_covariances_aniso_floored(
             lidar_pts,
             &ext,
             state,
@@ -1322,7 +1368,7 @@ impl LtlioFrontend {
                 matching_deviation_t: [0.0; 3],
                 knn: self.cfg.knn,
                 iteration_index: 0,
-                hybrid_enabled: u8::from(self.cfg.hybrid_enabled),
+                hybrid_enabled: u8::from(self.cfg.hybrid_enabled && prior.in_elevator == 0),
                 correspondence_pruning_enabled: u8::from(self.cfg.correspondence_pruning_enabled),
                 kd_research_en: 1,
                 _pad: [0; 5],
@@ -1333,6 +1379,7 @@ impl LtlioFrontend {
             let mut last_k_x = [0.0_f64; STATE_DIM * POSE_DIM];
             let mut last_iter_p = s_next.cov;
             let mut last_full_p = s_next.cov;
+            let mut last_hth_rm = [0.0_f64; 36];
             let mut ran_any_step = false;
             converged = false;
 
@@ -1370,6 +1417,7 @@ impl LtlioFrontend {
                         rejection = Some("insufficient_correspondences");
                         break;
                     }
+                    last_hth_rm = eval.hth_rm;
 
                     let step_res = if self.cfg.use_pose6_update {
                         let (damped_hth, damped_htr) = damp_degenerate_pose6(&eval.hth_rm, &eval.htr);
@@ -1434,6 +1482,14 @@ impl LtlioFrontend {
                     }
                 }
                 s_next.cov = candidate_cov;
+
+                if rejection.is_none() && prior.in_elevator == 0 {
+                    stabilize_degenerate_motion(
+                        &last_hth_rm,
+                        &mut s_next,
+                        self.cfg.max_update_velocity_mps,
+                    );
+                }
 
                 let (cand_fin, cand_pos_d, cand_trace) = cov_checks(&s_next.cov);
                 diag.candidate_covariance_evaluated = true;
@@ -1651,6 +1707,36 @@ mod tests {
         assert!((db[5] - 9.0).abs() < 1e-12, "observable Z must stay exact");
         assert!((dh[35] - 1000.0).abs() < 1e-12);
         assert!(dh[21] < 0.01);
+    }
+
+    // 1-DoF tunnel degeneracy freezes accel-bias drift and damps runaway velocity only on the unobservable axis.
+    #[test]
+    fn degenerate_tunnel_stabilization() {
+        let mut hth = [0.0_f64; 36];
+        hth[0] = 500.0;
+        hth[7] = 500.0;
+        hth[14] = 500.0;
+        hth[21] = 2.0; // X unobservable (< 0.015 * 1000)
+        hth[28] = 1000.0; // Y walls
+        hth[35] = 1000.0; // Z floor/ceiling
+
+        let mut prior = LtSlamEskfState::default();
+        prior.ba = [0.05, -0.02, 0.01];
+        prior.v = [0.9, 0.0, 0.0];
+        for i in 0..STATE_DIM {
+            prior.cov[i * STATE_DIM + i] = 0.04;
+        }
+
+        let mut s_next = prior;
+        s_next.ba = [0.25, -0.08, 0.03]; // +0.20 spurious X bias, -0.06 observable Y bias
+        s_next.v = [4.6, 0.1, -0.05]; // runaway along degenerate X
+
+        let g_before = s_next.g;
+        stabilize_degenerate_motion(&hth, &mut s_next, 5.0);
+        assert_eq!(s_next.ba, [0.25, -0.08, 0.03], "ba must not be distorted");
+        assert_eq!(s_next.g, g_before, "gravity must not be tilted");
+        assert!(s_next.v[0] < 4.5, "runaway X velocity must be damped: {}", s_next.v[0]);
+        assert!((s_next.v[1] - 0.1).abs() < 1e-12, "observable Y velocity must stay untouched");
     }
 
     fn room_frame(stamp_s: f64) -> LidarFrame {

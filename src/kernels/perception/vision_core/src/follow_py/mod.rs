@@ -1,18 +1,16 @@
-//! PyO3 bindings delegating follow policy, lost-target search, person counting, candidate geometry,
-//! review parsing, ByteTrack, `TriLockFollowEngine`, and JPEG encoding to `lingtu_follow_core` (`#![forbid(unsafe_code)]`).
+//! PyO3 bindings delegating person counting, ByteTrack, `TriLockFollowEngine`,
+//! YOLO/DINO preprocessing, and JPEG encoding to `lingtu_follow_core` (`#![forbid(unsafe_code)]`).
 
 mod engine;
-mod policy;
 
 pub use engine::{
     decode_yolo_person, preprocess_dino_crop, PyOcSortByteTracker, PyTriLockFollowEngine,
 };
-pub use policy::{
-    candidate_depth_stats, parse_person_review, wrap_angle, PyFollowGoalPolicy,
-    PyLostTargetSearch, PyPersonTrackCounter,
-};
+
+use std::collections::BTreeMap;
 
 use lingtu_follow_core::codec::encode_bgr_jpeg as core_encode_bgr_jpeg;
+use lingtu_follow_core::counting::PersonTrackCounter as CorePersonTrackCounter;
 use lingtu_follow_core::{Detection2D, Detection3D, FollowAction, ImageBgr};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -20,6 +18,81 @@ use pyo3::types::PyBytes;
 use serde_json::{json, Value};
 
 use crate::py_array::read_u8_vec;
+
+#[pyclass(name = "PersonTrackCounter")]
+pub struct PyPersonTrackCounter {
+    inner: CorePersonTrackCounter,
+}
+
+#[pymethods]
+impl PyPersonTrackCounter {
+    #[new]
+    #[pyo3(signature = (*, line_y_ratio = 0.5, hysteresis_px = 4.0, min_crossing_gap_frames = 2))]
+    fn new(
+        line_y_ratio: f64,
+        hysteresis_px: f64,
+        min_crossing_gap_frames: i64,
+    ) -> PyResult<Self> {
+        let inner = CorePersonTrackCounter::new(line_y_ratio, hysteresis_px, min_crossing_gap_frames)
+            .map_err(PyValueError::new_err)?;
+        Ok(Self { inner })
+    }
+
+    #[pyo3(signature = (tracks, *, frame_height))]
+    fn update(
+        &mut self,
+        tracks: &Bound<'_, PyAny>,
+        frame_height: usize,
+    ) -> PyResult<BTreeMap<String, usize>> {
+        let mut owned: Vec<(i64, f64, String, i32)> = Vec::new();
+        for item in tracks.try_iter()? {
+            let obj = item?;
+            let tid: i64 = obj.getattr("track_id")?.extract()?;
+            let bbox_obj = obj.getattr("bbox")?;
+            let bottom_y: f64 = bbox_obj.get_item(3)?.extract()?;
+            let label: String = obj
+                .getattr("label")
+                .and_then(|v| v.extract::<Option<String>>())
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let class_id: i32 = obj
+                .getattr("class_id")
+                .and_then(|v| v.extract::<i32>())
+                .unwrap_or(-1);
+            owned.push((tid, bottom_y, label, class_id));
+        }
+        let borrowed: Vec<(i64, f64, &str, i32)> = owned
+            .iter()
+            .map(|(tid, by, lbl, cid)| (*tid, *by, lbl.as_str(), *cid))
+            .collect();
+        let c = self.inner.update_raw(&borrowed, frame_height);
+        Ok(counts_to_map(c.active, c.unique_tracks, c.entered, c.exited))
+    }
+
+    fn snapshot(&self) -> BTreeMap<String, usize> {
+        let c = self.inner.snapshot();
+        counts_to_map(c.active, c.unique_tracks, c.entered, c.exited)
+    }
+
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+}
+
+fn counts_to_map(
+    active: usize,
+    unique_tracks: usize,
+    entered: usize,
+    exited: usize,
+) -> BTreeMap<String, usize> {
+    let mut m = BTreeMap::new();
+    m.insert("active".to_owned(), active);
+    m.insert("unique_tracks".to_owned(), unique_tracks);
+    m.insert("entered".to_owned(), entered);
+    m.insert("exited".to_owned(), exited);
+    m
+}
 
 #[pyfunction]
 #[pyo3(signature = (bgr, quality = 80))]

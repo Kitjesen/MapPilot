@@ -52,20 +52,7 @@ impl VlmBackend for DosoGatewayVlmBackend {
                 .chat_raw(&self.purpose, payload, Some(self.timeout))
                 .await
                 .map_err(|e| format!("doso_gateway_vlm_failed:{e}"))?;
-            if let Some(txt) = resp.get("text").and_then(Value::as_str) {
-                return Ok(txt.to_owned());
-            }
-            if let Some(content) = resp
-                .get("choices")
-                .and_then(Value::as_array)
-                .and_then(|arr| arr.first())
-                .and_then(|c| c.get("message"))
-                .and_then(|m| m.get("content"))
-                .and_then(Value::as_str)
-            {
-                return Ok(content.to_owned());
-            }
-            Err("vlm_invalid_response".to_owned())
+            super::parse_vlm_text(&resp)
         })
     }
 }

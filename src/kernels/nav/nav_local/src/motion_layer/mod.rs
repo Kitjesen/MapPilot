@@ -253,6 +253,37 @@ struct CandidateNode {
     entered_free_this_frame: bool,
 }
 
+#[derive(Clone, Copy)]
+struct MotionIngestItem {
+    packed: u64,
+    h: u64,
+    x: f32,
+    y: f32,
+    z: f32,
+    height: f32,
+}
+
+#[derive(Clone)]
+struct MotionIngestLane {
+    buckets: [Vec<MotionIngestItem>; HIT_SHARDS],
+}
+
+impl MotionIngestLane {
+    fn new() -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| Vec::new()),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct MotionShardOut {
+    hit_packed: Vec<u64>,
+    free_hit_packed: Vec<u64>,
+    taken_free_keys: Vec<VoxelKey>,
+    dilate_bits: Vec<usize>,
+}
+
 #[derive(Clone)]
 pub struct MotionLayer {
     config: LtMotionLayerConfig,
@@ -264,6 +295,13 @@ pub struct MotionLayer {
     current_stamp_s: f64,
     current_stamp_repeated: bool,
     current_hit_packed: Vec<u64>,
+    current_free_hit_packed: Vec<u64>,
+    hit_cache_keys: Vec<u64>,
+    hit_cache_vals: Vec<u64>,
+    hit_cache_gen: u16,
+    ingest_lanes: Vec<MotionIngestLane>,
+    shard_out: [MotionShardOut; HIT_SHARDS],
+    ray_worker_words: Vec<Vec<u64>>,
     ray_scratch: Vec<[f64; 4]>,
     hit_dilated_grid: LocalBitGrid3D,
     hit_raw_words: Vec<u64>,
@@ -329,6 +367,13 @@ impl MotionLayer {
             current_stamp_s: -1.0,
             current_stamp_repeated: false,
             current_hit_packed: Vec::new(),
+            current_free_hit_packed: Vec::new(),
+            hit_cache_keys: vec![0; 2048],
+            hit_cache_vals: vec![0; 2048],
+            hit_cache_gen: 0,
+            ingest_lanes: Vec::new(),
+            shard_out: std::array::from_fn(|_| MotionShardOut::default()),
+            ray_worker_words: Vec::new(),
             ray_scratch: Vec::new(),
             hit_dilated_grid: LocalBitGrid3D::default(),
             hit_raw_words: Vec::new(),
@@ -430,16 +475,18 @@ impl MotionLayer {
         height: f32,
         stamp_s: f64,
     ) -> (usize, usize) {
-        let sh = shard_for_packed(packed);
+        let h = hash_packed_key_u64(packed);
+        let sh = shard_from_hash(h);
         let (entry_idx, inserted) = self.hit_cells.shards[sh]
-            .emplace_packed_index_with(packed, Cell::default);
+            .emplace_packed_index_hashed(packed, h, Cell::default);
         let prior = if inserted {
             self.free_cells.take_if_present(key)
         } else {
             None
         };
         let cell = &mut self.hit_cells.shards[sh].entries[entry_idx].value;
-        if Self::apply_hit_to_cell(
+        let old_h = cell.height;
+        let new_frame = Self::apply_hit_to_cell(
             cell,
             prior,
             x,
@@ -449,8 +496,18 @@ impl MotionLayer {
             stamp_s,
             self.config.static_min_frames,
             self.config.decay_s,
-        ) {
+        );
+        let dyn_min_h = self.config.dynamic_min_height_m;
+        if new_frame {
             self.current_hit_packed.push(packed);
+            if cell.had_free_obs && (cell.height as f64) >= dyn_min_h {
+                self.current_free_hit_packed.push(packed);
+            }
+        } else if cell.had_free_obs
+            && (old_h as f64) < dyn_min_h
+            && (cell.height as f64) >= dyn_min_h
+        {
+            self.current_free_hit_packed.push(packed);
         }
         (sh, entry_idx)
     }
@@ -537,12 +594,138 @@ impl MotionLayer {
     }
 
     fn ingest_hits(&mut self, xyzh: &[f32], count: usize, stamp_s: f64) {
+        let inv_voxel = self.inv_voxel_size;
+        let dyn_min_h = self.config.dynamic_min_height_m;
+        let n_threads = crate::worker_pool::worker_threads();
+        if n_threads > 1 && count >= 4_096 {
+            let n_lanes = n_threads.min(4);
+            while self.ingest_lanes.len() < n_lanes {
+                self.ingest_lanes.push(MotionIngestLane::new());
+            }
+            let chunk_pts = count.div_ceil(n_lanes);
+            let lanes = &mut self.ingest_lanes[..n_lanes];
+            crate::worker_pool::parallel_for_lanes(lanes, |li, _, lane| {
+                for b in &mut lane.buckets {
+                    b.clear();
+                }
+                let p0 = li * chunk_pts;
+                let p1 = (p0 + chunk_pts).min(count);
+                for i in p0..p1 {
+                    let base = i * 4;
+                    let (x, y, z, height) =
+                        (xyzh[base], xyzh[base + 1], xyzh[base + 2], xyzh[base + 3]);
+                    if !x.is_finite() || !y.is_finite() || !z.is_finite() || !height.is_finite() {
+                        continue;
+                    }
+                    let key = make_key_for_inv(x, y, z, inv_voxel);
+                    if !can_pack_key(key) {
+                        continue;
+                    }
+                    let packed = pack_key(key);
+                    let h = hash_packed_key_u64(packed);
+                    let sh = shard_from_hash(h);
+                    lane.buckets[sh].push(MotionIngestItem { packed, h, x, y, z, height });
+                }
+            });
+
+            let lanes_ro: &[MotionIngestLane] = &self.ingest_lanes[..n_lanes];
+            let free_ro = &self.free_cells;
+            let static_min_frames = self.config.static_min_frames;
+            let decay_s = self.config.decay_s;
+            let mut shard_jobs: Vec<(usize, &mut FlatVoxelMap<Cell>, &mut MotionShardOut)> = self
+                .hit_cells
+                .shards
+                .iter_mut()
+                .zip(self.shard_out.iter_mut())
+                .enumerate()
+                .map(|(sh, (s, o))| (sh, s, o))
+                .collect();
+            crate::worker_pool::parallel_for_lanes(
+                &mut shard_jobs,
+                |_, _, (sh, shard, out)| {
+                    let sh_idx = *sh;
+                    out.hit_packed.clear();
+                    out.free_hit_packed.clear();
+                    out.taken_free_keys.clear();
+                    let (mut prev_packed, mut prev_idx) = (u64::MAX, usize::MAX);
+                    for lane in lanes_ro {
+                        for item in &lane.buckets[sh_idx] {
+                            if item.packed == prev_packed && prev_idx != usize::MAX {
+                                let cell = &mut shard.entries[prev_idx].value;
+                                let old_h = cell.height;
+                                if item.height > old_h {
+                                    (cell.x, cell.y, cell.z, cell.height) =
+                                        (item.x, item.y, item.z, item.height);
+                                    if cell.had_free_obs
+                                        && (old_h as f64) < dyn_min_h
+                                        && (item.height as f64) >= dyn_min_h
+                                    {
+                                        out.free_hit_packed.push(item.packed);
+                                    }
+                                }
+                                cell.hits = (cell.hits + 1).min(1_000_000);
+                                continue;
+                            }
+                            let (entry_idx, inserted) =
+                                shard.emplace_packed_index_hashed(item.packed, item.h, Cell::default);
+                            let prior = if inserted {
+                                let key = unpack_key(item.packed);
+                                let p = free_ro.find(key);
+                                if p.is_some() {
+                                    out.taken_free_keys.push(key);
+                                }
+                                p
+                            } else {
+                                None
+                            };
+                            let cell = &mut shard.entries[entry_idx].value;
+                            let old_h = cell.height;
+                            let new_frame = Self::apply_hit_to_cell(
+                                cell,
+                                prior,
+                                item.x,
+                                item.y,
+                                item.z,
+                                item.height,
+                                stamp_s,
+                                static_min_frames,
+                                decay_s,
+                            );
+                            if new_frame {
+                                out.hit_packed.push(item.packed);
+                                if cell.had_free_obs && (cell.height as f64) >= dyn_min_h {
+                                    out.free_hit_packed.push(item.packed);
+                                }
+                            } else if cell.had_free_obs
+                                && (old_h as f64) < dyn_min_h
+                                && (cell.height as f64) >= dyn_min_h
+                            {
+                                out.free_hit_packed.push(item.packed);
+                            }
+                            (prev_packed, prev_idx) = (item.packed, entry_idx);
+                        }
+                    }
+                },
+            );
+
+            for out in &self.shard_out {
+                self.current_hit_packed.extend_from_slice(&out.hit_packed);
+                self.current_free_hit_packed.extend_from_slice(&out.free_hit_packed);
+                for &key in &out.taken_free_keys {
+                    let _ = self.free_cells.take_if_present(key);
+                }
+            }
+            return;
+        }
+
         const CACHE_SIZE: usize = 2048;
         const CACHE_MASK: usize = CACHE_SIZE - 1;
-        let inv_voxel = self.inv_voxel_size;
-        let mut cache_keys = [u64::MAX; CACHE_SIZE];
-        let mut cache_sh = [0u8; CACHE_SIZE];
-        let mut cache_idx = [0u32; CACHE_SIZE];
+        self.hit_cache_gen = self.hit_cache_gen.wrapping_add(1);
+        if self.hit_cache_gen == 0 {
+            self.hit_cache_vals.fill(0);
+            self.hit_cache_gen = 1;
+        }
+        let gen_hi = (self.hit_cache_gen as u64) << 48;
         let (mut prev_packed, mut prev_sh, mut prev_idx) = (u64::MAX, 0usize, 0usize);
         for i in 0..count {
             let base = i * 4;
@@ -558,24 +741,33 @@ impl MotionLayer {
             let slot = ((packed ^ (packed >> 19) ^ (packed >> 38)) as usize) & CACHE_MASK;
             let cached = if packed == prev_packed {
                 Some((prev_sh, prev_idx))
-            } else if cache_keys[slot] == packed {
-                Some((cache_sh[slot] as usize, cache_idx[slot] as usize))
             } else {
-                None
+                let cv = self.hit_cache_vals[slot];
+                if (cv & 0xFFFF_0000_0000_0000) == gen_hi && self.hit_cache_keys[slot] == packed {
+                    Some((((cv >> 32) & 0xFFFF) as usize, (cv as u32) as usize))
+                } else {
+                    None
+                }
             };
             if let Some((sh, eidx)) = cached {
                 let cell = &mut self.hit_cells.shards[sh].entries[eidx].value;
-                if height > cell.height {
+                let old_h = cell.height;
+                if height > old_h {
                     (cell.x, cell.y, cell.z, cell.height) = (x, y, z, height);
+                    if cell.had_free_obs
+                        && (old_h as f64) < dyn_min_h
+                        && (height as f64) >= dyn_min_h
+                    {
+                        self.current_free_hit_packed.push(packed);
+                    }
                 }
                 cell.hits = (cell.hits + 1).min(1_000_000);
                 (prev_packed, prev_sh, prev_idx) = (packed, sh, eidx);
                 continue;
             }
             let (sh, entry_idx) = self.mark_hit_packed(key, packed, x, y, z, height, stamp_s);
-            cache_keys[slot] = packed;
-            cache_sh[slot] = sh as u8;
-            cache_idx[slot] = entry_idx as u32;
+            self.hit_cache_keys[slot] = packed;
+            self.hit_cache_vals[slot] = gen_hi | ((sh as u64) << 32) | (entry_idx as u64);
             (prev_packed, prev_sh, prev_idx) = (packed, sh, entry_idx);
         }
     }
@@ -594,6 +786,7 @@ impl MotionLayer {
         let count = xyzh.len() / 4;
         self.current_stamp_repeated = same_frame(self.current_stamp_s, stamp_s);
         self.current_hit_packed.clear();
+        self.current_free_hit_packed.clear();
         self.current_dynamic_keys.clear();
         self.current_stamp_s = stamp_s;
         if count == 0 {
@@ -717,7 +910,6 @@ impl MotionLayer {
                     self.hit_raw_words.resize(total_words, 0);
                 }
                 let raw_words = &mut self.hit_raw_words[..total_words];
-                raw_words.fill(0);
                 if self.hit_tmp_plane.len() < plane_words {
                     self.hit_tmp_plane.resize(plane_words, 0);
                 }
@@ -822,6 +1014,15 @@ impl MotionLayer {
                         }
                     }
                 }
+                // Clear only the Z-slices written this frame so `hit_raw_words` stays all-zero.
+                for (wi, &mask) in z_has_raw.iter().enumerate() {
+                    let mut m = mask;
+                    while m != 0 {
+                        let lz = (wi << 6) + m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        raw_words[lz * plane_words..(lz + 1) * plane_words].fill(0);
+                    }
+                }
             }
 
             // Phase 1: ray marching into L1/L2-hot free_seen_grid.
@@ -842,65 +1043,187 @@ impl MotionLayer {
             let sz_grid = self.free_seen_grid.sz.max(0) as usize;
             let mut free_z_dirty = [0u64; 2];
 
-            for ri in 0..self.ray_scratch.len() {
-                let [ux, uy, uz, clear_range] = self.ray_scratch[ri];
-                let (dfx, dfy, dfz) = (ux * step_vox, uy * step_vox, uz * step_vox);
-                if use_window {
-                    let (sx0, sy0, sz0) = ((orig_vx + ux) - win_x0_f, (orig_vy + uy) - win_y0_f, (orig_vz + uz) - win_z0_f);
-                    let mut n_steps = ((clear_range - voxel_size) * inv_step).max(0.0) as usize;
-                    while n_steps > 0 && voxel_size + ((n_steps - 1) as f64) * step >= clear_range {
-                        n_steps -= 1;
+            let n_rays = self.ray_scratch.len();
+            let n_ray_threads = crate::worker_pool::worker_threads();
+            if use_window && n_ray_threads > 1 && n_rays >= 1_024 {
+                let n_lanes = n_ray_threads.min(4);
+                let grid_words_len = self.free_seen_grid.words.len();
+                let need_extra = n_lanes - 1;
+                while self.ray_worker_words.len() < need_extra {
+                    self.ray_worker_words.push(Vec::new());
+                }
+                for buf in &mut self.ray_worker_words[..need_extra] {
+                    if buf.len() < grid_words_len {
+                        buf.resize(grid_words_len, 0);
+                    } else {
+                        buf.truncate(grid_words_len);
                     }
-                    while voxel_size + (n_steps as f64) * step < clear_range {
-                        n_steps += 1;
-                    }
-                    if n_steps == 0 {
-                        continue;
-                    }
-                    let last_f = (n_steps - 1) as f64;
-                    let (ex, ey, ez) = (sx0 + last_f * dfx, sy0 + last_f * dfy, sz0 + last_f * dfz);
-                    if sx0 >= 1e-6 && sx0 < win_sx_lim && sy0 >= 1e-6 && sy0 < win_sy_lim
-                        && sz0 >= 1e-6 && sz0 < win_sz_lim && ex >= 1e-6 && ex < win_sx_lim
-                        && ey >= 1e-6 && ey < win_sy_lim && ez >= 1e-6 && ez < win_sz_lim
-                    {
-                        let words = self.free_seen_grid.words.as_mut_slice();
-                        let (mut fx, mut fy, mut fz) = (sx0, sy0, sz0);
-                        for _ in 0..n_steps {
-                            let bit = (fz as usize) * stride_z + (fy as usize) * stride_y + (fx as usize);
-                            words[bit >> 6] |= 1u64 << (bit & 63);
-                            fx += dfx;
-                            fy += dfy;
-                            fz += dfz;
-                        }
-                        if sz_grid > 0 {
-                            let (za, zb) = ((sz0 as usize).min(sz_grid - 1), (ez as usize).min(sz_grid - 1));
-                            for kz in za.min(zb).saturating_sub(1)..=(za.max(zb) + 1).min(sz_grid - 1) {
-                                free_z_dirty[kz >> 6] |= 1u64 << (kz & 63);
+                    buf.fill(0);
+                }
+                let rays_ro: &[[f64; 4]] = &self.ray_scratch;
+                let ray_chunk = n_rays.div_ceil(n_lanes);
+                let mut r_lanes: Vec<(usize, &mut [u64], [u64; 2], Vec<usize>)> =
+                    Vec::with_capacity(n_lanes);
+                r_lanes.push((0, self.free_seen_grid.words.as_mut_slice(), [0u64; 2], Vec::new()));
+                for (i, buf) in self.ray_worker_words[..need_extra].iter_mut().enumerate() {
+                    r_lanes.push((i + 1, buf.as_mut_slice(), [0u64; 2], Vec::new()));
+                }
+                crate::worker_pool::parallel_for_lanes(
+                    &mut r_lanes,
+                    |_, _, (li, words, z_dirty, fallback_ris)| {
+                        let r0 = (*li) * ray_chunk;
+                        let r1 = (r0 + ray_chunk).min(n_rays);
+                        for ri in r0..r1 {
+                            let [ux, uy, uz, clear_range] = rays_ro[ri];
+                            let (dfx, dfy, dfz) = (ux * step_vox, uy * step_vox, uz * step_vox);
+                            let (sx0, sy0, sz0) = (
+                                (orig_vx + ux) - win_x0_f,
+                                (orig_vy + uy) - win_y0_f,
+                                (orig_vz + uz) - win_z0_f,
+                            );
+                            let mut n_steps = ((clear_range - voxel_size) * inv_step).max(0.0) as usize;
+                            while n_steps > 0 && voxel_size + ((n_steps - 1) as f64) * step >= clear_range {
+                                n_steps -= 1;
+                            }
+                            while voxel_size + (n_steps as f64) * step < clear_range {
+                                n_steps += 1;
+                            }
+                            if n_steps == 0 {
+                                continue;
+                            }
+                            let last_f = (n_steps - 1) as f64;
+                            let (ex, ey, ez) = (sx0 + last_f * dfx, sy0 + last_f * dfy, sz0 + last_f * dfz);
+                            if sx0 >= 1e-6 && sx0 < win_sx_lim && sy0 >= 1e-6 && sy0 < win_sy_lim
+                                && sz0 >= 1e-6 && sz0 < win_sz_lim && ex >= 1e-6 && ex < win_sx_lim
+                                && ey >= 1e-6 && ey < win_sy_lim && ez >= 1e-6 && ez < win_sz_lim
+                            {
+                                let (mut fx, mut fy, mut fz) = (sx0, sy0, sz0);
+                                for _ in 0..n_steps {
+                                    let bit = (fz as usize) * stride_z + (fy as usize) * stride_y + (fx as usize);
+                                    words[bit >> 6] |= 1u64 << (bit & 63);
+                                    fx += dfx;
+                                    fy += dfy;
+                                    fz += dfz;
+                                }
+                                if sz_grid > 0 {
+                                    let (za, zb) = ((sz0 as usize).min(sz_grid - 1), (ez as usize).min(sz_grid - 1));
+                                    for kz in za.min(zb).saturating_sub(1)..=(za.max(zb) + 1).min(sz_grid - 1) {
+                                        z_dirty[kz >> 6] |= 1u64 << (kz & 63);
+                                    }
+                                }
+                            } else {
+                                fallback_ris.push(ri);
                             }
                         }
-                        continue;
+                    },
+                );
+                let mut fallback_all: Vec<usize> = Vec::new();
+                for (_, _, zd, fb) in &r_lanes {
+                    free_z_dirty[0] |= zd[0];
+                    free_z_dirty[1] |= zd[1];
+                    fallback_all.extend_from_slice(fb);
+                }
+                drop(r_lanes);
+                let primary = self.free_seen_grid.words.as_mut_slice();
+                let plane_w = (self.free_seen_grid.sy as usize) * self.free_seen_grid.row_words;
+                for buf in &self.ray_worker_words[..need_extra] {
+                    for kz in 0..sz_grid {
+                        if (free_z_dirty[kz >> 6] & (1u64 << (kz & 63))) == 0 {
+                            continue;
+                        }
+                        let off = kz * plane_w;
+                        for (d, &s) in primary[off..off + plane_w].iter_mut().zip(&buf[off..off + plane_w]) {
+                            *d |= s;
+                        }
                     }
                 }
-                let (mut fx, mut fy, mut fz) = (orig_vx + ux, orig_vy + uy, orig_vz + uz);
-                let (mut prev_kx, mut prev_ky, mut prev_kz) = (i32::MIN, i32::MIN, i32::MIN);
-                let mut r = voxel_size;
-                while r < clear_range {
-                    let (kx, ky, kz) = (fast_floor_i32(fx), fast_floor_i32(fy), fast_floor_i32(fz));
-                    fx += dfx;
-                    fy += dfy;
-                    fz += dfz;
-                    r += step;
-                    if kx == prev_kx && ky == prev_ky && kz == prev_kz {
-                        continue;
+                for ri in fallback_all {
+                    let [ux, uy, uz, clear_range] = self.ray_scratch[ri];
+                    let (dfx, dfy, dfz) = (ux * step_vox, uy * step_vox, uz * step_vox);
+                    let (mut fx, mut fy, mut fz) = (orig_vx + ux, orig_vy + uy, orig_vz + uz);
+                    let (mut prev_kx, mut prev_ky, mut prev_kz) = (i32::MIN, i32::MIN, i32::MIN);
+                    let mut r = voxel_size;
+                    while r < clear_range {
+                        let (kx, ky, kz) = (fast_floor_i32(fx), fast_floor_i32(fy), fast_floor_i32(fz));
+                        fx += dfx;
+                        fy += dfy;
+                        fz += dfz;
+                        r += step;
+                        if kx == prev_kx && ky == prev_ky && kz == prev_kz {
+                            continue;
+                        }
+                        (prev_kx, prev_ky, prev_kz) = (kx, ky, kz);
+                        if self.free_seen_grid.contains(kx, ky, kz) {
+                            let bit = self.free_seen_grid.bit_index(kx, ky, kz);
+                            self.free_seen_grid.set(bit);
+                            let rel_z = (kz - self.free_seen_grid.z0) as usize;
+                            free_z_dirty[rel_z >> 6] |= 1u64 << (rel_z & 63);
+                        } else {
+                            self.free_keys_scratch.push(VoxelKey { x: kx, y: ky, z: kz });
+                        }
                     }
-                    (prev_kx, prev_ky, prev_kz) = (kx, ky, kz);
-                    if use_window && self.free_seen_grid.contains(kx, ky, kz) {
-                        let bit = self.free_seen_grid.bit_index(kx, ky, kz);
-                        self.free_seen_grid.set(bit);
-                        let rel_z = (kz - self.free_seen_grid.z0) as usize;
-                        free_z_dirty[rel_z >> 6] |= 1u64 << (rel_z & 63);
-                    } else {
-                        self.free_keys_scratch.push(VoxelKey { x: kx, y: ky, z: kz });
+                }
+            } else {
+                for ri in 0..n_rays {
+                    let [ux, uy, uz, clear_range] = self.ray_scratch[ri];
+                    let (dfx, dfy, dfz) = (ux * step_vox, uy * step_vox, uz * step_vox);
+                    if use_window {
+                        let (sx0, sy0, sz0) = ((orig_vx + ux) - win_x0_f, (orig_vy + uy) - win_y0_f, (orig_vz + uz) - win_z0_f);
+                        let mut n_steps = ((clear_range - voxel_size) * inv_step).max(0.0) as usize;
+                        while n_steps > 0 && voxel_size + ((n_steps - 1) as f64) * step >= clear_range {
+                            n_steps -= 1;
+                        }
+                        while voxel_size + (n_steps as f64) * step < clear_range {
+                            n_steps += 1;
+                        }
+                        if n_steps == 0 {
+                            continue;
+                        }
+                        let last_f = (n_steps - 1) as f64;
+                        let (ex, ey, ez) = (sx0 + last_f * dfx, sy0 + last_f * dfy, sz0 + last_f * dfz);
+                        if sx0 >= 1e-6 && sx0 < win_sx_lim && sy0 >= 1e-6 && sy0 < win_sy_lim
+                            && sz0 >= 1e-6 && sz0 < win_sz_lim && ex >= 1e-6 && ex < win_sx_lim
+                            && ey >= 1e-6 && ey < win_sy_lim && ez >= 1e-6 && ez < win_sz_lim
+                        {
+                            let words = self.free_seen_grid.words.as_mut_slice();
+                            let (mut fx, mut fy, mut fz) = (sx0, sy0, sz0);
+                            for _ in 0..n_steps {
+                                let bit = (fz as usize) * stride_z + (fy as usize) * stride_y + (fx as usize);
+                                words[bit >> 6] |= 1u64 << (bit & 63);
+                                fx += dfx;
+                                fy += dfy;
+                                fz += dfz;
+                            }
+                            if sz_grid > 0 {
+                                let (za, zb) = ((sz0 as usize).min(sz_grid - 1), (ez as usize).min(sz_grid - 1));
+                                for kz in za.min(zb).saturating_sub(1)..=(za.max(zb) + 1).min(sz_grid - 1) {
+                                    free_z_dirty[kz >> 6] |= 1u64 << (kz & 63);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    let (mut fx, mut fy, mut fz) = (orig_vx + ux, orig_vy + uy, orig_vz + uz);
+                    let (mut prev_kx, mut prev_ky, mut prev_kz) = (i32::MIN, i32::MIN, i32::MIN);
+                    let mut r = voxel_size;
+                    while r < clear_range {
+                        let (kx, ky, kz) = (fast_floor_i32(fx), fast_floor_i32(fy), fast_floor_i32(fz));
+                        fx += dfx;
+                        fy += dfy;
+                        fz += dfz;
+                        r += step;
+                        if kx == prev_kx && ky == prev_ky && kz == prev_kz {
+                            continue;
+                        }
+                        (prev_kx, prev_ky, prev_kz) = (kx, ky, kz);
+                        if use_window && self.free_seen_grid.contains(kx, ky, kz) {
+                            let bit = self.free_seen_grid.bit_index(kx, ky, kz);
+                            self.free_seen_grid.set(bit);
+                            let rel_z = (kz - self.free_seen_grid.z0) as usize;
+                            free_z_dirty[rel_z >> 6] |= 1u64 << (rel_z & 63);
+                        } else {
+                            self.free_keys_scratch.push(VoxelKey { x: kx, y: ky, z: kz });
+                        }
                     }
                 }
             }
@@ -910,19 +1233,52 @@ impl MotionLayer {
                 let config = &self.config;
                 let seen_grid = &self.free_seen_grid;
                 let dilated_grid = &mut self.hit_dilated_grid;
-                for shard in &mut self.hit_cells.shards {
-                    for entry in &mut shard.entries {
-                        if same_frame(entry.value.last_hit_s, stamp_s) {
-                            continue;
+                if n_ray_threads > 1 && self.current_hit_packed.len() >= 1_024 {
+                    let dilated_ro: &[u64] = &dilated_grid.words;
+                    let mut p2_jobs: Vec<(&mut FlatVoxelMap<Cell>, &mut MotionShardOut)> = self
+                        .hit_cells
+                        .shards
+                        .iter_mut()
+                        .zip(self.shard_out.iter_mut())
+                        .collect();
+                    crate::worker_pool::parallel_for_lanes(&mut p2_jobs, |_, _, (shard, out)| {
+                        out.dilate_bits.clear();
+                        for entry in &mut shard.entries {
+                            if same_frame(entry.value.last_hit_s, stamp_s) {
+                                continue;
+                            }
+                            let hk = unpack_key(entry.packed);
+                            if seen_grid.contains(hk.x, hk.y, hk.z) {
+                                let bit = seen_grid.bit_index(hk.x, hk.y, hk.z);
+                                let wi = bit >> 6;
+                                let mask = 1u64 << (bit & 63);
+                                if ((seen_grid.words[wi] & !dilated_ro[wi]) & mask) != 0 {
+                                    Self::apply_free_to_hit_cell(config, &mut entry.value, stamp_s);
+                                    out.dilate_bits.push(bit);
+                                }
+                            }
                         }
-                        let hk = unpack_key(entry.packed);
-                        if seen_grid.contains(hk.x, hk.y, hk.z) {
-                            let bit = seen_grid.bit_index(hk.x, hk.y, hk.z);
-                            let wi = bit >> 6;
-                            let mask = 1u64 << (bit & 63);
-                            if ((seen_grid.words[wi] & !dilated_grid.words[wi]) & mask) != 0 {
-                                Self::apply_free_to_hit_cell(config, &mut entry.value, stamp_s);
-                                dilated_grid.words[wi] |= mask;
+                    });
+                    for out in &self.shard_out {
+                        for &bit in &out.dilate_bits {
+                            dilated_grid.words[bit >> 6] |= 1u64 << (bit & 63);
+                        }
+                    }
+                } else {
+                    for shard in &mut self.hit_cells.shards {
+                        for entry in &mut shard.entries {
+                            if same_frame(entry.value.last_hit_s, stamp_s) {
+                                continue;
+                            }
+                            let hk = unpack_key(entry.packed);
+                            if seen_grid.contains(hk.x, hk.y, hk.z) {
+                                let bit = seen_grid.bit_index(hk.x, hk.y, hk.z);
+                                let wi = bit >> 6;
+                                let mask = 1u64 << (bit & 63);
+                                if ((seen_grid.words[wi] & !dilated_grid.words[wi]) & mask) != 0 {
+                                    Self::apply_free_to_hit_cell(config, &mut entry.value, stamp_s);
+                                    dilated_grid.words[wi] |= mask;
+                                }
                             }
                         }
                     }
@@ -932,30 +1288,18 @@ impl MotionLayer {
                 let (sy_u, sz_u) = (self.free_seen_grid.sy as usize, self.free_seen_grid.sz as usize);
                 let (x0, y0, z0) = (self.free_seen_grid.x0, self.free_seen_grid.y0, self.free_seen_grid.z0);
                 let stamp_id = self.free_cells.begin_frame_stamp(stamp_s);
-                let plane_w = sy_u * row_words;
-                let mut wi = 0usize;
-                for kz in 0..sz_u {
-                    if (free_z_dirty[kz >> 6] & (1u64 << (kz & 63))) == 0 {
-                        wi += plane_w;
-                        continue;
-                    }
-                    let gz = z0 + kz as i32;
-                    for ky in 0..sy_u {
-                        let gy = y0 + ky as i32;
-                        for wx in 0..row_words {
-                            let w_seen = self.free_seen_grid.words[wi];
-                            if w_seen != 0 {
-                                let w_pure = w_seen & !self.hit_dilated_grid.words[wi];
-                                if w_pure != 0 {
-                                    self.free_cells.mark_free_row_word(
-                                        x0 + ((wx << 6) as i32), gy, gz, w_pure, stamp_id,
-                                    );
-                                }
-                            }
-                            wi += 1;
-                        }
-                    }
-                }
+                self.free_cells.mark_free_grid_parallel(
+                    &self.free_seen_grid.words,
+                    &self.hit_dilated_grid.words,
+                    x0,
+                    y0,
+                    z0,
+                    sy_u,
+                    sz_u,
+                    row_words,
+                    free_z_dirty,
+                    stamp_id,
+                );
             }
 
             if !self.free_keys_scratch.is_empty() {
@@ -1007,6 +1351,9 @@ impl MotionLayer {
         self.hit_cells.clear();
         self.free_cells.clear();
         self.current_hit_packed.clear();
+        self.current_free_hit_packed.clear();
+        self.hit_cache_vals.fill(0);
+        self.hit_cache_gen = 0;
         self.ray_scratch.clear();
         self.hit_dilated_grid.clear();
         self.hit_raw_words.clear();

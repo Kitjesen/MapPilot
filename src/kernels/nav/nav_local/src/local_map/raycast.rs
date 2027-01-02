@@ -137,27 +137,75 @@ fn trace_ray_fast(
         let (mut tx, tdx, tx_stop) = dda_axis_q58(rem_x, t_max_x, t_delta_x);
         let (mut ty, tdy, ty_stop) = dda_axis_q58(rem_y, t_max_y, t_delta_y);
         let (mut tz, tdz, tz_stop) = dda_axis_q58(rem_z, t_max_z, t_delta_z);
-        let (tx_wrap, wrap_dp_x) = dda_axis_wrap(wrap_x, step_x, ctx.start_px, ctx.sx, 1, tx, tdx, dp_x);
-        let (ty_wrap, wrap_dp_y) = dda_axis_wrap(wrap_y, step_y, ctx.start_py, ctx.sy, ctx.sx, ty, tdy, dp_y);
-        let (tz_wrap, wrap_dp_z) = dda_axis_wrap(wrap_z, step_z, ctx.start_pz, ctx.sz, ctx.plane, tz, tdz, dp_z);
         let wi_mask = mask.len() - 1;
-        while p != p_end {
-            mask[(p >> 6) & wi_mask] |= 1u64 << (p & 63);
-            let (nx, ny, nz) = (tx + tdx, ty + tdy, tz + tdz);
-            let thresh = tx.min(ty).min(tz) + EPS_Q;
-            let (hx, hy, hz) = (tx <= thresh, ty <= thresh, tz <= thresh);
-            let ddx = if tx == tx_wrap { wrap_dp_x } else { dp_x };
-            let ddy = if ty == ty_wrap { wrap_dp_y } else { dp_y };
-            let ddz = if tz == tz_wrap { wrap_dp_z } else { dp_z };
-            p = p.wrapping_add_signed(
-                (if hx { ddx } else { 0 }) + (if hy { ddy } else { 0 }) + (if hz { ddz } else { 0 }),
-            );
-            tx = if !hx { tx } else if nx == tx_stop { INF_Q } else { nx };
-            ty = if !hy { ty } else if ny == ty_stop { INF_Q } else { ny };
-            tz = if !hz { tz } else if nz == tz_stop { INF_Q } else { nz };
+        let mut cur_wi = (p >> 6) & wi_mask;
+        let mut cur_bits = 0u64;
+        if !wrap_x && !wrap_y && !wrap_z {
+            while p != p_end {
+                let wi = (p >> 6) & wi_mask;
+                if wi != cur_wi {
+                    mask[cur_wi] |= cur_bits;
+                    cur_wi = wi;
+                    cur_bits = 0;
+                }
+                cur_bits |= 1u64 << (p & 63);
+                let (nx, ny, nz) = (tx + tdx, ty + tdy, tz + tdz);
+                let nx_c = if nx == tx_stop { INF_Q } else { nx };
+                let ny_c = if ny == ty_stop { INF_Q } else { ny };
+                let nz_c = if nz == tz_stop { INF_Q } else { nz };
+                let thresh = tx.min(ty).min(tz) + EPS_Q;
+                let (hx, hy, hz) = (tx <= thresh, ty <= thresh, tz <= thresh);
+                p = p.wrapping_add_signed(
+                    (if hx { dp_x } else { 0 })
+                        + (if hy { dp_y } else { 0 })
+                        + (if hz { dp_z } else { 0 }),
+                );
+                tx = if hx { nx_c } else { tx };
+                ty = if hy { ny_c } else { ty };
+                tz = if hz { nz_c } else { tz };
+            }
+        } else {
+            let (tx_wrap, wrap_dp_x) = dda_axis_wrap(wrap_x, step_x, ctx.start_px, ctx.sx, 1, tx, tdx, dp_x);
+            let (ty_wrap, wrap_dp_y) = dda_axis_wrap(wrap_y, step_y, ctx.start_py, ctx.sy, ctx.sx, ty, tdy, dp_y);
+            let (tz_wrap, wrap_dp_z) = dda_axis_wrap(wrap_z, step_z, ctx.start_pz, ctx.sz, ctx.plane, tz, tdz, dp_z);
+            while p != p_end {
+                let wi = (p >> 6) & wi_mask;
+                if wi != cur_wi {
+                    mask[cur_wi] |= cur_bits;
+                    cur_wi = wi;
+                    cur_bits = 0;
+                }
+                cur_bits |= 1u64 << (p & 63);
+                let (nx, ny, nz) = (tx + tdx, ty + tdy, tz + tdz);
+                let nx_c = if nx == tx_stop { INF_Q } else { nx };
+                let ny_c = if ny == ty_stop { INF_Q } else { ny };
+                let nz_c = if nz == tz_stop { INF_Q } else { nz };
+                let thresh = tx.min(ty).min(tz) + EPS_Q;
+                let (hx, hy, hz) = (tx <= thresh, ty <= thresh, tz <= thresh);
+                let ddx = if tx == tx_wrap { wrap_dp_x } else { dp_x };
+                let ddy = if ty == ty_wrap { wrap_dp_y } else { dp_y };
+                let ddz = if tz == tz_wrap { wrap_dp_z } else { dp_z };
+                p = p.wrapping_add_signed(
+                    (if hx { ddx } else { 0 })
+                        + (if hy { ddy } else { 0 })
+                        + (if hz { ddz } else { 0 }),
+                );
+                tx = if hx { nx_c } else { tx };
+                ty = if hy { ny_c } else { ty };
+                tz = if hz { nz_c } else { tz };
+            }
         }
         if !stop_before_end {
-            mask[(p_end >> 6) & wi_mask] |= 1u64 << (p_end & 63);
+            let wi = (p_end >> 6) & wi_mask;
+            if wi != cur_wi {
+                mask[cur_wi] |= cur_bits;
+                cur_wi = wi;
+                cur_bits = 0;
+            }
+            cur_bits |= 1u64 << (p_end & 63);
+        }
+        if cur_bits != 0 {
+            mask[cur_wi] |= cur_bits;
         }
         return;
     }

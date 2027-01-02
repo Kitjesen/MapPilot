@@ -28,7 +28,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -42,7 +42,7 @@ const MAX_ALLOWED_LEVEL: usize = 16;
 const PACK_BIAS: i64 = 1 << 20;
 const PACK_LIMIT: i64 = 1 << 21;
 const PACK_MASK21: u64 = (1u64 << 21) - 1;
-const MAX_ROT_CACHE_ENTRIES_PER_LEVEL: usize = 512;
+const MAX_ROT_CACHE_ENTRIES_PER_LEVEL: usize = 4096;
 const MAX_BNB_QUEUE_SIZE: usize = 256_000;
 const TOP_K_HYPOTHESES: usize = 3;
 const HYPOTHESIS_SEP_XY_M: f64 = 1.5;
@@ -689,6 +689,16 @@ impl DenseBitGrid {
     }
 
     fn coarsen_div2(&self) -> Self {
+        #[inline(always)]
+        fn fold64_to_32(w: u64) -> u32 {
+            let mut x = (w | (w >> 1)) & 0x5555_5555_5555_5555;
+            x = (x | (x >> 1)) & 0x3333_3333_3333_3333;
+            x = (x | (x >> 2)) & 0x0F0F_0F0F_0F0F_0F0F;
+            x = (x | (x >> 4)) & 0x00FF_00FF_00FF_00FF;
+            x = (x | (x >> 8)) & 0x0000_FFFF_0000_FFFF;
+            (x | (x >> 16)) as u32
+        }
+
         let next_min_x = self.min_x.div_euclid(2);
         let next_max_x = (self.min_x + self.sx as i64 - 1).div_euclid(2);
         let next_min_y = self.min_y.div_euclid(2);
@@ -703,21 +713,42 @@ impl DenseBitGrid {
         let in_sx = self.sx as usize;
         let in_sy = self.sy as usize;
         let wpz = self.words_per_z;
+        let out_sy = out.sy as usize;
+        let out_wpz = out.words_per_z;
+        let min_z_odd = (self.min_z & 1) != 0;
+
         for rx in 0..in_sx {
-            let nx = (self.min_x + rx as i64).div_euclid(2);
+            let orx = ((self.min_x + rx as i64).div_euclid(2) - next_min_x) as usize;
+            let out_row = orx * out_sy;
+            let in_row = rx * in_sy;
             for ry in 0..in_sy {
-                let ny = (self.min_y + ry as i64).div_euclid(2);
-                let base = (rx * in_sy + ry) * wpz;
+                let ory = ((self.min_y + ry as i64).div_euclid(2) - next_min_y) as usize;
+                let in_base = (in_row + ry) * wpz;
+                let out_base = (out_row + ory) * out_wpz;
                 for wi in 0..wpz {
-                    let mut w = self.bits[base + wi];
+                    let w = self.bits[in_base + wi];
                     if w == 0 {
                         continue;
                     }
-                    let z_base = self.min_z + (wi as i64) * 64;
-                    while w != 0 {
-                        let bit = w.trailing_zeros() as i64;
-                        w &= w - 1;
-                        out.insert(nx, ny, (z_base + bit).div_euclid(2));
+                    let ow = wi >> 1;
+                    if !min_z_odd {
+                        let f32_bits = fold64_to_32(w) as u64;
+                        if (wi & 1) == 0 {
+                            out.bits[out_base + ow] |= f32_bits;
+                        } else {
+                            out.bits[out_base + ow] |= f32_bits << 32;
+                        }
+                    } else {
+                        let v = (w & 1) | ((fold64_to_32(w >> 1) as u64) << 1);
+                        if (wi & 1) == 0 {
+                            out.bits[out_base + ow] |= v;
+                        } else {
+                            out.bits[out_base + ow] |= v << 32;
+                            let carry = v >> 32;
+                            if carry != 0 {
+                                out.bits[out_base + ow + 1] |= carry;
+                            }
+                        }
                     }
                 }
             }
@@ -1238,29 +1269,176 @@ impl ZColumn {
 struct RotatedCloud {
     voxels: Vec<WeightedVoxel>,
     z_cols: Vec<ZColumn>,
+    min_x: i64,
+    max_x: i64,
+    min_y: i64,
+    max_y: i64,
     min_z: i64,
+    max_z: i64,
+    x_prefix: Vec<u32>,
+    y_prefix: Vec<u32>,
+    z_prefix: Vec<u32>,
 }
 
-#[inline]
-fn angle_diff_rad(a: f64, b: f64) -> f64 {
-    let mut d = (a - b) % (2.0 * PI);
-    if d > PI {
-        d -= 2.0 * PI;
-    } else if d < -PI {
-        d += 2.0 * PI;
+#[inline(always)]
+fn oob_weight_axis(
+    prefix: &[u32],
+    min_c: i64,
+    max_c: i64,
+    ro: i64,
+    s: u64,
+    total_weight: u32,
+) -> u32 {
+    if prefix.is_empty() {
+        return 0;
     }
-    d.abs()
+    let s_i = s as i64;
+    if s_i <= 0 {
+        return total_weight;
+    }
+    let lo = if min_c + ro >= 0 {
+        0
+    } else if max_c + ro < 0 {
+        return total_weight;
+    } else {
+        prefix[(-ro - 1 - min_c) as usize]
+    };
+    let hi = if max_c + ro < s_i {
+        0
+    } else if min_c + ro >= s_i {
+        return total_weight;
+    } else {
+        total_weight - prefix[(s_i - ro - 1 - min_c) as usize]
+    };
+    lo + hi
 }
 
-#[inline]
+impl RotatedCloud {
+    #[inline(always)]
+    fn oob_x(&self, rox: i64, sx: u64, total_weight: u32) -> u32 {
+        oob_weight_axis(&self.x_prefix, self.min_x, self.max_x, rox, sx, total_weight)
+    }
+
+    #[inline(always)]
+    fn oob_y(&self, roy: i64, sy: u64, total_weight: u32) -> u32 {
+        oob_weight_axis(&self.y_prefix, self.min_y, self.max_y, roy, sy, total_weight)
+    }
+
+    #[inline(always)]
+    fn oob_z(&self, roz: i64, sz: u64, total_weight: u32) -> u32 {
+        oob_weight_axis(&self.z_prefix, self.min_z, self.max_z, roz, sz, total_weight)
+    }
+}
+
+fn build_axis_prefixes_zcols(
+    z_cols: &[ZColumn],
+    min_x: i64,
+    max_x: i64,
+    min_y: i64,
+    max_y: i64,
+    min_z: i64,
+    max_z: i64,
+) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    if z_cols.is_empty() || min_x > max_x || min_y > max_y || min_z > max_z {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    let sx = (max_x - min_x + 1) as usize;
+    let sy = (max_y - min_y + 1) as usize;
+    let sz = (max_z - min_z + 1) as usize;
+    if sx > 512 || sy > 512 || sz > 512 {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    let mut xp = vec![0u32; sx];
+    let mut yp = vec![0u32; sy];
+    let mut zp = vec![0u32; sz];
+    for c in z_cols {
+        let tw = c.total_weight();
+        xp[(c.x as i64 - min_x) as usize] += tw;
+        yp[(c.y as i64 - min_y) as usize] += tw;
+        let cw = c.weight as u32;
+        let mut m = c.z_mask;
+        while m != 0 {
+            let b = m.trailing_zeros() as usize;
+            m &= m - 1;
+            zp[b] += cw;
+        }
+    }
+    for i in 1..sx {
+        xp[i] += xp[i - 1];
+    }
+    for i in 1..sy {
+        yp[i] += yp[i - 1];
+    }
+    for i in 1..sz {
+        zp[i] += zp[i - 1];
+    }
+    (xp, yp, zp)
+}
+
+fn build_axis_prefixes_voxels(
+    voxels: &[WeightedVoxel],
+    min_x: i64,
+    max_x: i64,
+    min_y: i64,
+    max_y: i64,
+    min_z: i64,
+    max_z: i64,
+) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+    if voxels.is_empty() || min_x > max_x || min_y > max_y || min_z > max_z {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    let sx = (max_x - min_x + 1) as usize;
+    let sy = (max_y - min_y + 1) as usize;
+    let sz = (max_z - min_z + 1) as usize;
+    if sx > 512 || sy > 512 || sz > 512 {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    let mut xp = vec![0u32; sx];
+    let mut yp = vec![0u32; sy];
+    let mut zp = vec![0u32; sz];
+    for v in voxels {
+        xp[(v.x as i64 - min_x) as usize] += v.weight;
+        yp[(v.y as i64 - min_y) as usize] += v.weight;
+        zp[(v.z as i64 - min_z) as usize] += v.weight;
+    }
+    for i in 1..sx {
+        xp[i] += xp[i - 1];
+    }
+    for i in 1..sy {
+        yp[i] += yp[i - 1];
+    }
+    for i in 1..sz {
+        zp[i] += zp[i - 1];
+    }
+    (xp, yp, zp)
+}
+
+#[inline(always)]
+fn angle_diff_rad(a: f64, b: f64) -> f64 {
+    let mut d = (a - b).abs();
+    if d > PI {
+        d = (d - 2.0 * PI).abs();
+        if d > PI {
+            d %= 2.0 * PI;
+            if d > PI {
+                d = 2.0 * PI - d;
+            }
+        }
+    }
+    d
+}
+
+#[inline(always)]
 fn poses_within_cluster(t_a: [f64; 3], yaw_a: f64, t_b: [f64; 3], yaw_b: f64) -> bool {
-    let dxy = (t_a[0] - t_b[0]).hypot(t_a[1] - t_b[1]);
+    let dx = t_a[0] - t_b[0];
+    let dy = t_a[1] - t_b[1];
     let dz = (t_a[2] - t_b[2]).abs();
-    let dyaw = angle_diff_rad(yaw_a, yaw_b);
-    dxy <= HYPOTHESIS_SEP_XY_M && dz <= HYPOTHESIS_SEP_Z_M && dyaw <= HYPOTHESIS_SEP_YAW_RAD
+    dx * dx + dy * dy <= HYPOTHESIS_SEP_XY_M * HYPOTHESIS_SEP_XY_M
+        && dz <= HYPOTHESIS_SEP_Z_M
+        && angle_diff_rad(yaw_a, yaw_b) <= HYPOTHESIS_SEP_YAW_RAD
 }
 
-#[inline]
+#[inline(always)]
 fn node_inside_cluster(
     t_center: [f64; 3],
     yaw_center: f64,
@@ -1269,12 +1447,20 @@ fn node_inside_cluster(
     h_t: [f64; 3],
     h_yaw: f64,
 ) -> bool {
-    let dxy = (t_center[0] - h_t[0]).hypot(t_center[1] - h_t[1]);
+    let xy_lim = HYPOTHESIS_SEP_XY_M - 0.75 * res_l;
+    if xy_lim < 0.0 {
+        return false;
+    }
+    let dx = t_center[0] - h_t[0];
+    let dy = t_center[1] - h_t[1];
+    if dx * dx + dy * dy > xy_lim * xy_lim {
+        return false;
+    }
     let dz = (t_center[2] - h_t[2]).abs();
-    let dyaw = angle_diff_rad(yaw_center, h_yaw);
-    dxy + 0.75 * res_l <= HYPOTHESIS_SEP_XY_M
-        && dz + 0.5 * res_l <= HYPOTHESIS_SEP_Z_M
-        && dyaw + 0.5 * step_yaw_l <= HYPOTHESIS_SEP_YAW_RAD
+    if dz + 0.5 * res_l > HYPOTHESIS_SEP_Z_M {
+        return false;
+    }
+    angle_diff_rad(yaw_center, h_yaw) + 0.5 * step_yaw_l <= HYPOTHESIS_SEP_YAW_RAD
 }
 
 #[inline]
@@ -1449,39 +1635,7 @@ impl TopKTracker {
             .sort_unstable_by(|a, b| (b.rank_score(), b.score, b.leaf).cmp(&(a.rank_score(), a.score, a.leaf)));
     }
 
-    fn cluster_min_needed(
-        &self,
-        t_center: [f64; 3],
-        yaw_center: f64,
-        res_l: f64,
-        step_yaw_l: f64,
-        base_floor: u32,
-    ) -> u32 {
-        for e in &self.entries {
-            if node_inside_cluster(t_center, yaw_center, res_l, step_yaw_l, e.t_shifted, e.yaw) {
-                return base_floor.max(e.score.saturating_add(1));
-            }
-        }
-        base_floor
-    }
-
-    fn has_saturated_cluster_at(
-        &self,
-        t_center: [f64; 3],
-        yaw_center: f64,
-        res_l: f64,
-        step_yaw_l: f64,
-        total_weight: u32,
-    ) -> bool {
-        for e in &self.entries {
-            if e.score >= total_weight
-                && node_inside_cluster(t_center, yaw_center, res_l, step_yaw_l, e.t_shifted, e.yaw)
-            {
-                return true;
-            }
-        }
-        false
-    }
+    // Remove dead_code methods on TopKTracker (replaced by lock-free LocalTopK).
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1569,45 +1723,7 @@ impl<'a> SearchContext<'a> {
         }
     }
 
-    #[inline]
-    fn node_min_needed(&self, node: SearchNode) -> u32 {
-        self.node_min_needed_with_base(node, self.current_prune_floor())
-    }
-
-    #[inline]
-    fn incumbent_min_needed(&self, node: SearchNode) -> u32 {
-        self.node_min_needed_with_base(node, self.incumbent_prune_floor())
-    }
-
-    #[inline]
-    fn node_min_needed_with_base(&self, node: SearchNode, base: u32) -> u32 {
-        if self.top_k_count.load(AtomicOrdering::Relaxed) == 0 {
-            return base;
-        }
-        let l = node.level as usize;
-        let res_l = self.pyramid.resolutions[l];
-        let step_yaw = self.ang_info[l].step[2];
-        if l > 0 && (0.75 * res_l > HYPOTHESIS_SEP_XY_M || 0.5 * step_yaw > HYPOTHESIS_SEP_YAW_RAD) {
-            return base;
-        }
-        let t_center = [
-            (node.tx as f64 + 0.5) * res_l,
-            (node.ty as f64 + 0.5) * res_l,
-            (node.tz as f64 + 0.5) * res_l,
-        ];
-        let yaw_center = self.ang_info[l].min_rpy[2] + (node.yaw as f64 + 0.5) * step_yaw;
-        let guard = self.top_k.lock().unwrap();
-        if l == 0 {
-            for e in &guard.entries {
-                if poses_within_cluster(t_center, yaw_center, e.t_shifted, e.yaw) {
-                    return base.max(e.score.saturating_add(1));
-                }
-            }
-            base
-        } else {
-            guard.cluster_min_needed(t_center, yaw_center, res_l, step_yaw, base)
-        }
-    }
+    // Lock-free cluster threshold queries live on `LocalTopK`.
 
     fn record_leaf(
         &self,
@@ -1629,8 +1745,7 @@ impl<'a> SearchContext<'a> {
         }
         let mut guard = self.top_k.lock().unwrap();
         guard.record(leaf, polished, self.pyramid.resolutions[0], &self.ang_info[0]);
-        self.top_k_count
-            .store(guard.entries.len(), AtomicOrdering::Release);
+        self.top_k_count.fetch_add(1, AtomicOrdering::Release);
         let best_discrete = self.shared_best.load(AtomicOrdering::Relaxed);
         let floor_base = if self.allow_bnb_margin {
             best_discrete
@@ -1694,32 +1809,285 @@ fn pack_rot_key(r: u32, p: u32, y: u32) -> u64 {
     ((r as u64) << 42) | ((p as u64) << 21) | (y as u64)
 }
 
-struct RotationCache {
-    per_level: Vec<HashMap<u64, RotatedCloud, FastU64BuildHasher>>,
-    use_z_cols: Vec<bool>,
-    scratch_packed: Vec<(u64, u32)>,
-    scratch_fallback: Vec<([i64; 3], u32)>,
+#[derive(Clone, Copy, Default)]
+struct CachedCluster {
+    t_shifted: [f64; 3],
+    yaw: f64,
+    score: u32,
+    has_polished: bool,
 }
 
-impl RotationCache {
-    fn new(pyramid: &PyramidData, scan_len: usize) -> Self {
+/// Lock-free worker-local snapshot of the `<= TOP_K_HYPOTHESES` clusters,
+/// synced from `ctx.top_k` only when `ctx.top_k_count` version advances.
+#[derive(Clone, Default)]
+struct LocalTopK {
+    ver: usize,
+    len: usize,
+    entries: [CachedCluster; TOP_K_HYPOTHESES],
+}
+
+impl LocalTopK {
+    #[inline(always)]
+    fn sync(&mut self, ctx: &SearchContext<'_>) {
+        let v = ctx.top_k_count.load(AtomicOrdering::Acquire);
+        if v != self.ver {
+            self.sync_slow(ctx);
+        }
+    }
+
+    #[cold]
+    fn sync_slow(&mut self, ctx: &SearchContext<'_>) {
+        let guard = ctx.top_k.lock().unwrap();
+        let exact_v = ctx.top_k_count.load(AtomicOrdering::Acquire);
+        self.len = guard.entries.len().min(TOP_K_HYPOTHESES);
+        for (i, e) in guard.entries.iter().take(self.len).enumerate() {
+            self.entries[i] = CachedCluster {
+                t_shifted: e.t_shifted,
+                yaw: e.yaw,
+                score: e.score,
+                has_polished: e.polished.is_some(),
+            };
+        }
+        self.ver = exact_v;
+    }
+
+    #[inline(always)]
+    fn node_min_needed(&mut self, ctx: &SearchContext<'_>, node: SearchNode) -> u32 {
+        self.node_min_needed_with_base(ctx, node, ctx.current_prune_floor())
+    }
+
+    #[inline(always)]
+    fn incumbent_min_needed(&mut self, ctx: &SearchContext<'_>, node: SearchNode) -> u32 {
+        self.node_min_needed_with_base(ctx, node, ctx.incumbent_prune_floor())
+    }
+
+    #[inline(always)]
+    fn node_min_needed_with_base(
+        &mut self,
+        ctx: &SearchContext<'_>,
+        node: SearchNode,
+        base: u32,
+    ) -> u32 {
+        self.sync(ctx);
+        if self.len == 0 {
+            return base;
+        }
+        let l = node.level as usize;
+        let res_l = ctx.pyramid.resolutions[l];
+        let step_yaw = ctx.ang_info[l].step[2];
+        if l > 0 && (0.75 * res_l > HYPOTHESIS_SEP_XY_M || 0.5 * step_yaw > HYPOTHESIS_SEP_YAW_RAD)
+        {
+            return base;
+        }
+        let t_center = [
+            (node.tx as f64 + 0.5) * res_l,
+            (node.ty as f64 + 0.5) * res_l,
+            (node.tz as f64 + 0.5) * res_l,
+        ];
+        let yaw_center = ctx.ang_info[l].min_rpy[2] + (node.yaw as f64 + 0.5) * step_yaw;
+        if l == 0 {
+            for e in &self.entries[..self.len] {
+                if poses_within_cluster(t_center, yaw_center, e.t_shifted, e.yaw) {
+                    return base.max(e.score.saturating_add(1));
+                }
+            }
+            base
+        } else {
+            for e in &self.entries[..self.len] {
+                if node_inside_cluster(t_center, yaw_center, res_l, step_yaw, e.t_shifted, e.yaw) {
+                    return base.max(e.score.saturating_add(1));
+                }
+            }
+            base
+        }
+    }
+
+    /// Tightens `min_needed` when all 4 level-0 children `(cx, base_ty..=base_ty+1,
+    /// base_tz..=base_tz+1, yaw=cy)` lie strictly inside an existing Top-K cluster.
+    #[inline(always)]
+    fn quad_min_needed_l0(
+        &self,
+        ctx: &SearchContext<'_>,
+        cx: i32,
+        base_ty: i32,
+        base_tz: i32,
+        cy: u32,
+        base: u32,
+    ) -> u32 {
+        if self.len == 0 {
+            return base;
+        }
+        let res0 = ctx.pyramid.resolutions[0];
+        let xy_lim = HYPOTHESIS_SEP_XY_M - 0.5 * res0;
+        if xy_lim < 0.0 {
+            return base;
+        }
+        let xy_lim_sq = xy_lim * xy_lim;
+        let z_lim = HYPOTHESIS_SEP_Z_M - 0.5 * res0;
+        let mx = (cx as f64 + 0.5) * res0;
+        let my = (base_ty as f64 + 1.0) * res0;
+        let mz = (base_tz as f64 + 1.0) * res0;
+        let ang0 = &ctx.ang_info[0];
+        let yaw = ang0.min_rpy[2] + (cy as f64 + 0.5) * ang0.step[2];
+        for e in &self.entries[..self.len] {
+            let dx = mx - e.t_shifted[0];
+            let dy = my - e.t_shifted[1];
+            if dx * dx + dy * dy <= xy_lim_sq
+                && (mz - e.t_shifted[2]).abs() <= z_lim
+                && angle_diff_rad(yaw, e.yaw) <= HYPOTHESIS_SEP_YAW_RAD
+            {
+                return base.max(e.score.saturating_add(1));
+            }
+        }
+        base
+    }
+
+    /// Returns `true` when an unpolished level-0 leaf is strictly dominated inside an
+    /// existing cluster and cannot change `shared_best`, `prune_floor`, or `TopKTracker`.
+    #[inline(always)]
+    fn leaf_is_dominated(&mut self, ctx: &SearchContext<'_>, leaf: SearchNode) -> bool {
+        self.sync(ctx);
+        if self.len == 0 {
+            return false;
+        }
+        let res0 = ctx.pyramid.resolutions[0];
+        let ang0 = &ctx.ang_info[0];
+        let t_shifted = [
+            (leaf.tx as f64 + 0.5) * res0,
+            (leaf.ty as f64 + 0.5) * res0,
+            (leaf.tz as f64 + 0.5) * res0,
+        ];
+        let yaw = ang0.min_rpy[2] + (leaf.yaw as f64 + 0.5) * ang0.step[2];
+        let mut matched_any = false;
+        for e in &self.entries[..self.len] {
+            if poses_within_cluster(t_shifted, yaw, e.t_shifted, e.yaw) {
+                matched_any = true;
+                if leaf.score > e.score || (leaf.score == e.score && !e.has_polished) {
+                    return false;
+                }
+            }
+        }
+        matched_any
+    }
+
+    #[inline(always)]
+    fn has_saturated_cluster_at(
+        &mut self,
+        ctx: &SearchContext<'_>,
+        t_center: [f64; 3],
+        yaw_center: f64,
+        res_l: f64,
+        step_yaw_l: f64,
+    ) -> bool {
+        self.sync(ctx);
+        for e in &self.entries[..self.len] {
+            if e.score >= ctx.total_weight
+                && node_inside_cluster(t_center, yaw_center, res_l, step_yaw_l, e.t_shifted, e.yaw)
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+enum SharedLevelStore {
+    Flat {
+        entries: Vec<OnceLock<RotatedCloud>>,
+        tot_p: usize,
+        tot_y: usize,
+    },
+    Dynamic,
+}
+
+/// Lock-free `OnceLock`-backed rotation cache shared across all phases and worker threads
+/// for levels with `<= MAX_ROT_CACHE_ENTRIES_PER_LEVEL` distinct angular bins.
+struct SharedRotationCache {
+    per_level: Vec<SharedLevelStore>,
+    use_z_cols: Vec<bool>,
+}
+
+impl SharedRotationCache {
+    fn new(pyramid: &PyramidData, ang_info: &[LevelAngularInfo]) -> Self {
         let num_levels = pyramid.levels.len();
         let use_z_cols = pyramid
             .levels
             .iter()
             .map(|g| matches!(g, VoxelGrid::Dense(d) if d.words_per_z == 1))
             .collect();
+        let mut tot_r = vec![1usize; num_levels];
+        let mut tot_p = vec![1usize; num_levels];
+        let mut tot_y = vec![1usize; num_levels];
+        for l in (0..num_levels).rev() {
+            let (pr, pp, py) = if l + 1 == num_levels {
+                (1usize, 1usize, 1usize)
+            } else {
+                (tot_r[l + 1], tot_p[l + 1], tot_y[l + 1])
+            };
+            tot_r[l] = pr.saturating_mul(ang_info[l].num_div[0] as usize);
+            tot_p[l] = pp.saturating_mul(ang_info[l].num_div[1] as usize);
+            tot_y[l] = py.saturating_mul(ang_info[l].num_div[2] as usize);
+        }
+        let per_level = (0..num_levels)
+            .map(|l| {
+                let total = tot_r[l].saturating_mul(tot_p[l]).saturating_mul(tot_y[l]);
+                if total > 0 && total <= MAX_ROT_CACHE_ENTRIES_PER_LEVEL {
+                    let mut entries = Vec::with_capacity(total);
+                    for _ in 0..total {
+                        entries.push(OnceLock::new());
+                    }
+                    SharedLevelStore::Flat {
+                        entries,
+                        tot_p: tot_p[l],
+                        tot_y: tot_y[l],
+                    }
+                } else {
+                    SharedLevelStore::Dynamic
+                }
+            })
+            .collect();
         Self {
-            per_level: (0..num_levels)
-                .map(|_| HashMap::with_hasher(FastU64BuildHasher))
-                .collect(),
+            per_level,
             use_z_cols,
+        }
+    }
+}
+
+enum LevelRotStore {
+    Shared,
+    Map(HashMap<u64, RotatedCloud, FastU64BuildHasher>),
+}
+
+struct RotationCache<'s> {
+    shared: &'s SharedRotationCache,
+    per_level: Vec<LevelRotStore>,
+    scratch_packed: Vec<(u64, u32)>,
+    scratch_fallback: Vec<([i64; 3], u32)>,
+    local_top_k: LocalTopK,
+}
+
+impl<'s> RotationCache<'s> {
+    fn new(shared: &'s SharedRotationCache, scan_len: usize) -> Self {
+        let per_level = shared
+            .per_level
+            .iter()
+            .map(|s| match s {
+                SharedLevelStore::Flat { .. } => LevelRotStore::Shared,
+                SharedLevelStore::Dynamic => {
+                    LevelRotStore::Map(HashMap::with_hasher(FastU64BuildHasher))
+                }
+            })
+            .collect();
+        Self {
+            shared,
+            per_level,
             scratch_packed: Vec::with_capacity(scan_len),
             scratch_fallback: Vec::new(),
+            local_top_k: LocalTopK::default(),
         }
     }
 
-    fn get_or_build(
+    fn get_or_build_with_topk(
         &mut self,
         level: usize,
         key: (u32, u32, u32),
@@ -1727,16 +2095,43 @@ impl RotationCache {
         res_level: f64,
         src_pts: &[[f64; 3]],
         src_weights: &[u32],
-    ) -> &RotatedCloud {
+    ) -> (&RotatedCloud, &mut LocalTopK) {
+        let build_z_cols = self.shared.use_z_cols[level];
+        if let SharedLevelStore::Flat {
+            entries,
+            tot_p,
+            tot_y,
+        } = &self.shared.per_level[level]
+        {
+            let flat_idx =
+                ((key.0 as usize) * (*tot_p) + (key.1 as usize)) * (*tot_y) + (key.2 as usize);
+            let scratch_packed = &mut self.scratch_packed;
+            let scratch_fallback = &mut self.scratch_fallback;
+            let cloud = entries[flat_idx].get_or_init(|| {
+                quantize_rotated_scan(
+                    level,
+                    ang_info.angles(key.0, key.1, key.2),
+                    res_level,
+                    src_pts,
+                    src_weights,
+                    build_z_cols,
+                    false,
+                    scratch_packed,
+                    scratch_fallback,
+                )
+            });
+            return (cloud, &mut self.local_top_k);
+        }
+        let scratch_packed = &mut self.scratch_packed;
+        let scratch_fallback = &mut self.scratch_fallback;
+        let LevelRotStore::Map(map) = &mut self.per_level[level] else {
+            unreachable!()
+        };
         let packed_key = pack_rot_key(key.0, key.1, key.2);
-        let map = &mut self.per_level[level];
         if map.len() >= MAX_ROT_CACHE_ENTRIES_PER_LEVEL && !map.contains_key(&packed_key) {
             map.clear();
         }
-        let build_z_cols = self.use_z_cols[level];
-        let scratch_packed = &mut self.scratch_packed;
-        let scratch_fallback = &mut self.scratch_fallback;
-        map.entry(packed_key).or_insert_with(|| {
+        let cloud = map.entry(packed_key).or_insert_with(|| {
             quantize_rotated_scan(
                 level,
                 ang_info.angles(key.0, key.1, key.2),
@@ -1748,18 +2143,97 @@ impl RotationCache {
                 scratch_packed,
                 scratch_fallback,
             )
-        })
+        });
+        (cloud, &mut self.local_top_k)
+    }
+
+    fn get_or_build(
+        &mut self,
+        level: usize,
+        key: (u32, u32, u32),
+        ang_info: &LevelAngularInfo,
+        res_level: f64,
+        src_pts: &[[f64; 3]],
+        src_weights: &[u32],
+    ) -> &RotatedCloud {
+        self.get_or_build_with_topk(level, key, ang_info, res_level, src_pts, src_weights)
+            .0
+    }
+}
+
+/// Interleave equal-weight runs across opposite XY quadrants (`++`, `--`, `+-`, `-+`)
+/// ordered by descending radius-squared so early-abort probes span all four scan corners first.
+fn interleave_by_weight_and_quadrant<T: Copy>(
+    slice: &mut [T],
+    key_fn: impl Fn(&T) -> (u32, i64, usize),
+) {
+    let n = slice.len();
+    if n <= 4 {
+        if n > 1 {
+            slice.sort_unstable_by(|a, b| {
+                let (wa, ra, _) = key_fn(a);
+                let (wb, rb, _) = key_fn(b);
+                wb.cmp(&wa).then_with(|| rb.cmp(&ra))
+            });
+        }
+        return;
+    }
+    slice.sort_unstable_by(|a, b| {
+        let (wa, ra, _) = key_fn(a);
+        let (wb, rb, _) = key_fn(b);
+        wb.cmp(&wa).then_with(|| rb.cmp(&ra))
+    });
+    let mut tmp = Vec::with_capacity(n);
+    let mut q_bufs: [Vec<T>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut start = 0usize;
+    while start < n {
+        let w0 = key_fn(&slice[start]).0;
+        let mut end = start + 1;
+        while end < n && key_fn(&slice[end]).0 == w0 {
+            end += 1;
+        }
+        if end - start >= 4 {
+            for qb in &mut q_bufs {
+                qb.clear();
+            }
+            for item in &slice[start..end] {
+                let q = key_fn(item).2;
+                q_bufs[q].push(*item);
+            }
+            let mut curs = [0usize; 4];
+            let order = [0usize, 3, 1, 2]; // ++, --, +-, -+
+            let mut placed = 0usize;
+            let run_len = end - start;
+            while placed < run_len {
+                for &q in &order {
+                    if curs[q] < q_bufs[q].len() {
+                        tmp.push(q_bufs[q][curs[q]]);
+                        curs[q] += 1;
+                        placed += 1;
+                    }
+                }
+            }
+            slice[start..end].copy_from_slice(&tmp[..run_len]);
+            tmp.clear();
+        }
+        start = end;
     }
 }
 
 /// Partition non-dominant-Z (wall/pillar) voxels before dominant-Z (flat floor) voxels,
-/// sorting descending by weight within each partition to accelerate early-abort.
+/// sorting descending by weight and interleaving opposite XY quadrants to accelerate early-abort.
 fn order_voxels_wall_first(
     collapsed: &mut [WeightedVoxel],
     min_z: i64,
     max_z: i64,
-    max_weight: u32,
+    _max_weight: u32,
 ) {
+    let vox_key = |v: &WeightedVoxel| -> (u32, i64, usize) {
+        let x = v.x as i64;
+        let y = v.y as i64;
+        let q = (usize::from(x < 0) << 1) | usize::from(y < 0);
+        (v.weight, x * x + y * y, q)
+    };
     let span = max_z.saturating_sub(min_z);
     if collapsed.len() > 8
         && span > 0
@@ -1794,20 +2268,12 @@ fn order_voxels_wall_first(
                     non_floor += 1;
                 }
             }
-            if max_weight > 1 {
-                if non_floor > 1 {
-                    collapsed[..non_floor].sort_unstable_by(|a, b| b.weight.cmp(&a.weight));
-                }
-                if collapsed.len() - non_floor > 1 {
-                    collapsed[non_floor..].sort_unstable_by(|a, b| b.weight.cmp(&a.weight));
-                }
-            }
+            interleave_by_weight_and_quadrant(&mut collapsed[..non_floor], vox_key);
+            interleave_by_weight_and_quadrant(&mut collapsed[non_floor..], vox_key);
             return;
         }
     }
-    if max_weight > 1 {
-        collapsed.sort_unstable_by(|a, b| b.weight.cmp(&a.weight));
-    }
+    interleave_by_weight_and_quadrant(collapsed, vox_key);
 }
 
 fn quantize_rotated_scan(
@@ -1936,10 +2402,20 @@ fn quantize_rotated_scan(
             push(cur, weight);
         }
         order_voxels_wall_first(&mut collapsed, min_z, max_z, max_w);
+        let (x_prefix, y_prefix, z_prefix) =
+            build_axis_prefixes_voxels(&collapsed, min_x, max_x, min_y, max_y, min_z, max_z);
         RotatedCloud {
             voxels: collapsed,
             z_cols: Vec::new(),
+            min_x,
+            max_x,
+            min_y,
+            max_y,
             min_z,
+            max_z,
+            x_prefix,
+            y_prefix,
+            z_prefix,
         }
     };
 
@@ -2033,7 +2509,7 @@ fn quantize_rotated_scan(
                     }
                 }
             }
-            if !z_overflow && (force_z_cols || z_cols.len() * 5 <= unique_voxels * 4) {
+            if !z_overflow && (force_z_cols || z_cols.len() <= unique_voxels) {
                 // Partition high-weight / multi-bit vertical walls first, then non-dominant-Z
                 // columns before flat-floor Z bits for maximum early-abort rejection speed.
                 let mut split = 0usize;
@@ -2044,8 +2520,12 @@ fn quantize_rotated_scan(
                     }
                 }
                 if split > 1 {
-                    z_cols[..split]
-                        .sort_unstable_by(|a, b| b.total_weight().cmp(&a.total_weight()));
+                    interleave_by_weight_and_quadrant(&mut z_cols[..split], |c| {
+                        let x = c.x as i64;
+                        let y = c.y as i64;
+                        let q = (usize::from(x < 0) << 1) | usize::from(y < 0);
+                        (c.total_weight(), x * x + y * y, q)
+                    });
                 }
                 if z_cols.len() > split + 8 {
                     let mut z_hist = [0u32; 64];
@@ -2074,10 +2554,20 @@ fn quantize_rotated_scan(
                         }
                     }
                 }
+                let (x_prefix, y_prefix, z_prefix) =
+                    build_axis_prefixes_zcols(&z_cols, min_x, max_x, min_y, max_y, min_z, max_z);
                 return RotatedCloud {
                     voxels: Vec::new(),
                     z_cols,
+                    min_x,
+                    max_x,
+                    min_y,
+                    max_y,
                     min_z,
+                    max_z,
+                    x_prefix,
+                    y_prefix,
+                    z_prefix,
                 };
             }
         }
@@ -2093,6 +2583,7 @@ fn score_z_cols_single_dir<const NEG: bool>(
     bits: &[u64],
     sx: u64,
     sy: u64,
+    cloud: &RotatedCloud,
     cols: &[ZColumn],
     rox: i64,
     roy: i64,
@@ -2101,6 +2592,24 @@ fn score_z_cols_single_dir<const NEG: bool>(
     max_misses: u32,
     total_weight: u32,
 ) -> u32 {
+    if cloud.min_x + rox >= 0
+        && cloud.max_x + rox < sx as i64
+        && cloud.min_y + roy >= 0
+        && cloud.max_y + roy < sy as i64
+    {
+        let sy_i = sy as i64;
+        let base_idx = rox * sy_i + roy;
+        for col in cols {
+            let mw = bits[(base_idx + (col.x as i64) * sy_i + (col.y as i64)) as usize];
+            let shifted = if NEG { mw << sh } else { mw >> sh };
+            misses += ((col.count as u32) - (col.z_mask & shifted).count_ones())
+                * (col.weight as u32);
+            if misses > max_misses {
+                return 0;
+            }
+        }
+        return total_weight - misses;
+    }
     for col in cols {
         let rx = (col.x as i64 + rox) as u64;
         let ry = (col.y as i64 + roy) as u64;
@@ -2124,7 +2633,7 @@ fn score_z_cols_single(
     bits: &[u64],
     sx: u64,
     sy: u64,
-    cols: &[ZColumn],
+    cloud: &RotatedCloud,
     rox: i64,
     roy: i64,
     dz: i64,
@@ -2137,11 +2646,11 @@ fn score_z_cols_single(
     }
     if dz >= 0 {
         score_z_cols_single_dir::<false>(
-            bits, sx, sy, cols, rox, roy, dz as u32, misses, max_misses, total_weight,
+            bits, sx, sy, cloud, &cloud.z_cols, rox, roy, dz as u32, misses, max_misses, total_weight,
         )
     } else {
         score_z_cols_single_dir::<true>(
-            bits, sx, sy, cols, rox, roy, (-dz) as u32, misses, max_misses, total_weight,
+            bits, sx, sy, cloud, &cloud.z_cols, rox, roy, (-dz) as u32, misses, max_misses, total_weight,
         )
     }
 }
@@ -2151,7 +2660,7 @@ fn score_z_cols_pair_dir<const NEG0: bool, const NEG1: bool>(
     bits: &[u64],
     sx: u64,
     sy: u64,
-    cols: &[ZColumn],
+    cloud: &RotatedCloud,
     rox: i64,
     roy: i64,
     sh0: u32,
@@ -2161,6 +2670,7 @@ fn score_z_cols_pair_dir<const NEG0: bool, const NEG1: bool>(
     max_misses: u32,
     total_weight: u32,
 ) -> (u32, u32) {
+    let cols = &cloud.z_cols;
     if m0 > max_misses {
         if m1 > max_misses {
             return (0, 0);
@@ -2168,17 +2678,54 @@ fn score_z_cols_pair_dir<const NEG0: bool, const NEG1: bool>(
         return (
             0,
             score_z_cols_single_dir::<NEG1>(
-                bits, sx, sy, cols, rox, roy, sh1, m1, max_misses, total_weight,
+                bits, sx, sy, cloud, cols, rox, roy, sh1, m1, max_misses, total_weight,
             ),
         );
     }
     if m1 > max_misses {
         return (
             score_z_cols_single_dir::<NEG0>(
-                bits, sx, sy, cols, rox, roy, sh0, m0, max_misses, total_weight,
+                bits, sx, sy, cloud, cols, rox, roy, sh0, m0, max_misses, total_weight,
             ),
             0,
         );
+    }
+    if cloud.min_x + rox >= 0
+        && cloud.max_x + rox < sx as i64
+        && cloud.min_y + roy >= 0
+        && cloud.max_y + roy < sy as i64
+    {
+        let sy_i = sy as i64;
+        let base_idx = rox * sy_i + roy;
+        for (idx, col) in cols.iter().enumerate() {
+            let mw = bits[(base_idx + (col.x as i64) * sy_i + (col.y as i64)) as usize];
+            let w0 = if NEG0 { mw << sh0 } else { mw >> sh0 };
+            let w1 = if NEG1 { mw << sh1 } else { mw >> sh1 };
+            let cw = col.weight as u32;
+            let cc = col.count as u32;
+            m0 += (cc - (col.z_mask & w0).count_ones()) * cw;
+            m1 += (cc - (col.z_mask & w1).count_ones()) * cw;
+            if m0 > max_misses {
+                if m1 > max_misses {
+                    return (0, 0);
+                }
+                return (
+                    0,
+                    score_z_cols_single_dir::<NEG1>(
+                        bits, sx, sy, cloud, &cols[idx + 1..], rox, roy, sh1, m1, max_misses, total_weight,
+                    ),
+                );
+            }
+            if m1 > max_misses {
+                return (
+                    score_z_cols_single_dir::<NEG0>(
+                        bits, sx, sy, cloud, &cols[idx + 1..], rox, roy, sh0, m0, max_misses, total_weight,
+                    ),
+                    0,
+                );
+            }
+        }
+        return (total_weight - m0, total_weight - m1);
     }
     for (idx, col) in cols.iter().enumerate() {
         let rx = (col.x as i64 + rox) as u64;
@@ -2206,6 +2753,7 @@ fn score_z_cols_pair_dir<const NEG0: bool, const NEG1: bool>(
                     bits,
                     sx,
                     sy,
+                    cloud,
                     &cols[idx + 1..],
                     rox,
                     roy,
@@ -2222,6 +2770,7 @@ fn score_z_cols_pair_dir<const NEG0: bool, const NEG1: bool>(
                     bits,
                     sx,
                     sy,
+                    cloud,
                     &cols[idx + 1..],
                     rox,
                     roy,
@@ -2235,6 +2784,514 @@ fn score_z_cols_pair_dir<const NEG0: bool, const NEG1: bool>(
         }
     }
     (total_weight - m0, total_weight - m1)
+}
+
+/// Score 2 Z-adjacent children strictly in bounds (`0 <= rx < sx`, `0 <= ry < sy`).
+#[inline(always)]
+fn score_z_cols_pair_in_bounds<const NEG0: bool, const NEG1: bool>(
+    bits: &[u64],
+    sy_i: i64,
+    cols: &[ZColumn],
+    base_idx: i64,
+    sh0: u32,
+    sh1: u32,
+    mut m0: u32,
+    mut m1: u32,
+    max_misses: u32,
+    total_weight: u32,
+) -> (u32, u32) {
+    if m0 > max_misses {
+        if m1 > max_misses {
+            return (0, 0);
+        }
+        for col in cols {
+            let mw = bits[(base_idx + (col.x as i64) * sy_i + (col.y as i64)) as usize];
+            let w1 = if NEG1 { mw << sh1 } else { mw >> sh1 };
+            m1 += ((col.count as u32) - (col.z_mask & w1).count_ones()) * (col.weight as u32);
+            if m1 > max_misses {
+                return (0, 0);
+            }
+        }
+        return (0, total_weight - m1);
+    }
+    if m1 > max_misses {
+        for col in cols {
+            let mw = bits[(base_idx + (col.x as i64) * sy_i + (col.y as i64)) as usize];
+            let w0 = if NEG0 { mw << sh0 } else { mw >> sh0 };
+            m0 += ((col.count as u32) - (col.z_mask & w0).count_ones()) * (col.weight as u32);
+            if m0 > max_misses {
+                return (0, 0);
+            }
+        }
+        return (total_weight - m0, 0);
+    }
+    for (idx, col) in cols.iter().enumerate() {
+        let mw = bits[(base_idx + (col.x as i64) * sy_i + (col.y as i64)) as usize];
+        let w0 = if NEG0 { mw << sh0 } else { mw >> sh0 };
+        let w1 = if NEG1 { mw << sh1 } else { mw >> sh1 };
+        let cw = col.weight as u32;
+        let cc = col.count as u32;
+        m0 += (cc - (col.z_mask & w0).count_ones()) * cw;
+        m1 += (cc - (col.z_mask & w1).count_ones()) * cw;
+        if m0 > max_misses {
+            if m1 > max_misses {
+                return (0, 0);
+            }
+            for c2 in &cols[idx + 1..] {
+                let mw2 = bits[(base_idx + (c2.x as i64) * sy_i + (c2.y as i64)) as usize];
+                let w1_2 = if NEG1 { mw2 << sh1 } else { mw2 >> sh1 };
+                m1 += ((c2.count as u32) - (c2.z_mask & w1_2).count_ones()) * (c2.weight as u32);
+                if m1 > max_misses {
+                    return (0, 0);
+                }
+            }
+            return (0, total_weight - m1);
+        }
+        if m1 > max_misses {
+            for c2 in &cols[idx + 1..] {
+                let mw2 = bits[(base_idx + (c2.x as i64) * sy_i + (c2.y as i64)) as usize];
+                let w0_2 = if NEG0 { mw2 << sh0 } else { mw2 >> sh0 };
+                m0 += ((c2.count as u32) - (c2.z_mask & w0_2).count_ones()) * (c2.weight as u32);
+                if m0 > max_misses {
+                    return (0, 0);
+                }
+            }
+            return (total_weight - m0, 0);
+        }
+    }
+    (total_weight - m0, total_weight - m1)
+}
+
+/// Score 4 `(dy in 0..2, dz in 0..2)` children in one pass over `z_cols`, reading two
+/// Y-adjacent `u64` words from the same cache line with zero per-column bounds checks
+/// and immediate fallback to single-Y pair scoring as soon as either Y-pair dies.
+#[inline(always)]
+fn score_z_cols_quad_in_bounds<const NEG0: bool, const NEG1: bool>(
+    bits: &[u64],
+    sy_i: i64,
+    cols: &[ZColumn],
+    base_idx: i64,
+    dy_off: usize,
+    sh0: u32,
+    sh1: u32,
+    max_misses: u32,
+    total_weight: u32,
+) -> [u32; 4] {
+    let (mut m00, mut m01, mut m10, mut m11) = (0u32, 0u32, 0u32, 0u32);
+    for (i, col) in cols.iter().enumerate() {
+        let idx = (base_idx + (col.x as i64) * sy_i + (col.y as i64)) as usize;
+        let mw0 = bits[idx];
+        let mw1 = bits[idx + dy_off];
+        let w00 = if NEG0 { mw0 << sh0 } else { mw0 >> sh0 };
+        let w01 = if NEG1 { mw0 << sh1 } else { mw0 >> sh1 };
+        let w10 = if NEG0 { mw1 << sh0 } else { mw1 >> sh0 };
+        let w11 = if NEG1 { mw1 << sh1 } else { mw1 >> sh1 };
+        let zm = col.z_mask;
+        let cc = col.count as u32;
+        let cw = col.weight as u32;
+        m00 += (cc - (zm & w00).count_ones()) * cw;
+        m01 += (cc - (zm & w01).count_ones()) * cw;
+        m10 += (cc - (zm & w10).count_ones()) * cw;
+        m11 += (cc - (zm & w11).count_ones()) * cw;
+        let best0 = m00.min(m01);
+        let best1 = m10.min(m11);
+        if best0 > max_misses {
+            if best1 > max_misses {
+                return [0; 4];
+            }
+            let (s10, s11) = score_z_cols_pair_in_bounds::<NEG0, NEG1>(
+                bits,
+                sy_i,
+                &cols[i + 1..],
+                base_idx + dy_off as i64,
+                sh0,
+                sh1,
+                m10,
+                m11,
+                max_misses,
+                total_weight,
+            );
+            return [0, 0, s10, s11];
+        }
+        if best1 > max_misses {
+            let (s00, s01) = score_z_cols_pair_in_bounds::<NEG0, NEG1>(
+                bits,
+                sy_i,
+                &cols[i + 1..],
+                base_idx,
+                sh0,
+                sh1,
+                m00,
+                m01,
+                max_misses,
+                total_weight,
+            );
+            return [s00, s01, 0, 0];
+        }
+    }
+    [
+        if m00 <= max_misses { total_weight - m00 } else { 0 },
+        if m01 <= max_misses { total_weight - m01 } else { 0 },
+        if m10 <= max_misses { total_weight - m10 } else { 0 },
+        if m11 <= max_misses { total_weight - m11 } else { 0 },
+    ]
+}
+
+/// Boundary-safe 1-pass quad scorer for 4 `(dy in 0..2, dz in 0..2)` children when
+/// `cloud` straddles the map bounding box: shares `rx` and cache line across Y siblings.
+#[inline(always)]
+fn score_z_cols_quad_boundary<const NEG0: bool, const NEG1: bool>(
+    bits: &[u64],
+    sx: u64,
+    sy: u64,
+    cloud: &RotatedCloud,
+    rox: i64,
+    roy0: i64,
+    dy_u64: u64,
+    sh0: u32,
+    sh1: u32,
+    max_misses: u32,
+    total_weight: u32,
+) -> [u32; 4] {
+    let cols = &cloud.z_cols;
+    let (mut m00, mut m01, mut m10, mut m11) = (0u32, 0u32, 0u32, 0u32);
+    for (i, col) in cols.iter().enumerate() {
+        let rx = (col.x as i64 + rox) as u64;
+        if rx < sx {
+            let row = (rx * sy) as usize;
+            let ry0 = (col.y as i64 + roy0) as u64;
+            let ry1 = ry0.wrapping_add(dy_u64);
+            let mw0 = if ry0 < sy { bits[row + ry0 as usize] } else { 0 };
+            let mw1 = if ry1 < sy { bits[row + ry1 as usize] } else { 0 };
+            let w00 = if NEG0 { mw0 << sh0 } else { mw0 >> sh0 };
+            let w01 = if NEG1 { mw0 << sh1 } else { mw0 >> sh1 };
+            let w10 = if NEG0 { mw1 << sh0 } else { mw1 >> sh0 };
+            let w11 = if NEG1 { mw1 << sh1 } else { mw1 >> sh1 };
+            let zm = col.z_mask;
+            let cc = col.count as u32;
+            let cw = col.weight as u32;
+            m00 += (cc - (zm & w00).count_ones()) * cw;
+            m01 += (cc - (zm & w01).count_ones()) * cw;
+            m10 += (cc - (zm & w10).count_ones()) * cw;
+            m11 += (cc - (zm & w11).count_ones()) * cw;
+        } else {
+            let tw = col.total_weight();
+            m00 += tw;
+            m01 += tw;
+            m10 += tw;
+            m11 += tw;
+        }
+        let best0 = m00.min(m01);
+        let best1 = m10.min(m11);
+        if best0 > max_misses {
+            if best1 > max_misses {
+                return [0; 4];
+            }
+            let roy1 = roy0 + dy_u64 as i64;
+            let (s10, s11) = score_z_cols_pair_slice::<NEG0, NEG1>(
+                bits, sx, sy, &cols[i + 1..], rox, roy1, sh0, sh1, m10, m11, max_misses, total_weight,
+            );
+            return [0, 0, s10, s11];
+        }
+        if best1 > max_misses {
+            let (s00, s01) = score_z_cols_pair_slice::<NEG0, NEG1>(
+                bits, sx, sy, &cols[i + 1..], rox, roy0, sh0, sh1, m00, m01, max_misses, total_weight,
+            );
+            return [s00, s01, 0, 0];
+        }
+    }
+    [
+        if m00 <= max_misses { total_weight - m00 } else { 0 },
+        if m01 <= max_misses { total_weight - m01 } else { 0 },
+        if m10 <= max_misses { total_weight - m10 } else { 0 },
+        if m11 <= max_misses { total_weight - m11 } else { 0 },
+    ]
+}
+
+#[inline(always)]
+fn score_z_cols_pair_slice<const NEG0: bool, const NEG1: bool>(
+    bits: &[u64],
+    sx: u64,
+    sy: u64,
+    cols: &[ZColumn],
+    rox: i64,
+    roy: i64,
+    sh0: u32,
+    sh1: u32,
+    mut m0: u32,
+    mut m1: u32,
+    max_misses: u32,
+    total_weight: u32,
+) -> (u32, u32) {
+    if m0 > max_misses {
+        if m1 > max_misses {
+            return (0, 0);
+        }
+        for col in cols {
+            let rx = (col.x as i64 + rox) as u64;
+            let ry = (col.y as i64 + roy) as u64;
+            if rx < sx && ry < sy {
+                let mw = bits[(rx * sy + ry) as usize];
+                let w1 = if NEG1 { mw << sh1 } else { mw >> sh1 };
+                m1 += ((col.count as u32) - (col.z_mask & w1).count_ones()) * (col.weight as u32);
+            } else {
+                m1 += col.total_weight();
+            }
+            if m1 > max_misses {
+                return (0, 0);
+            }
+        }
+        return (0, total_weight - m1);
+    }
+    if m1 > max_misses {
+        for col in cols {
+            let rx = (col.x as i64 + rox) as u64;
+            let ry = (col.y as i64 + roy) as u64;
+            if rx < sx && ry < sy {
+                let mw = bits[(rx * sy + ry) as usize];
+                let w0 = if NEG0 { mw << sh0 } else { mw >> sh0 };
+                m0 += ((col.count as u32) - (col.z_mask & w0).count_ones()) * (col.weight as u32);
+            } else {
+                m0 += col.total_weight();
+            }
+            if m0 > max_misses {
+                return (0, 0);
+            }
+        }
+        return (total_weight - m0, 0);
+    }
+    for (idx, col) in cols.iter().enumerate() {
+        let rx = (col.x as i64 + rox) as u64;
+        let ry = (col.y as i64 + roy) as u64;
+        if rx < sx && ry < sy {
+            let mw = bits[(rx * sy + ry) as usize];
+            let w0 = if NEG0 { mw << sh0 } else { mw >> sh0 };
+            let w1 = if NEG1 { mw << sh1 } else { mw >> sh1 };
+            let cw = col.weight as u32;
+            let cc = col.count as u32;
+            m0 += (cc - (col.z_mask & w0).count_ones()) * cw;
+            m1 += (cc - (col.z_mask & w1).count_ones()) * cw;
+        } else {
+            let tw = col.total_weight();
+            m0 += tw;
+            m1 += tw;
+        }
+        if m0 > max_misses {
+            if m1 > max_misses {
+                return (0, 0);
+            }
+            return score_z_cols_pair_slice::<NEG0, NEG1>(
+                bits, sx, sy, &cols[idx + 1..], rox, roy, sh0, sh1, m0, m1, max_misses, total_weight,
+            );
+        }
+        if m1 > max_misses {
+            return score_z_cols_pair_slice::<NEG0, NEG1>(
+                bits, sx, sy, &cols[idx + 1..], rox, roy, sh0, sh1, m0, m1, max_misses, total_weight,
+            );
+        }
+    }
+    (total_weight - m0, total_weight - m1)
+}
+
+#[inline]
+fn score_voxels_quad_dense_w1(
+    d: &DenseBitGrid,
+    cloud: &RotatedCloud,
+    total_weight: u32,
+    rox: i64,
+    roy0: i64,
+    roz0: i64,
+    shift_scale: i64,
+    max_misses: u32,
+) -> [u32; 4] {
+    let sx = d.sx;
+    let sy = d.sy;
+    let sz = d.sz;
+    let bits = &d.bits;
+    let dy_u64 = shift_scale as u64;
+    let dz_u64 = shift_scale as u64;
+    let (mut m00, mut m01, mut m10, mut m11) = (0u32, 0u32, 0u32, 0u32);
+    if cloud.min_x + rox >= 0
+        && cloud.max_x + rox < sx as i64
+        && cloud.min_y + roy0 >= 0
+        && cloud.max_y + roy0 + shift_scale < sy as i64
+        && cloud.min_z + roz0 >= 0
+        && cloud.max_z + roz0 + shift_scale < sz as i64
+    {
+        let sy_i = sy as i64;
+        let base_idx = rox * sy_i + roy0;
+        let dy_off = shift_scale as usize;
+        for v in &cloud.voxels {
+            let idx = (base_idx + (v.x as i64) * sy_i + (v.y as i64)) as usize;
+            let mw0 = bits[idx];
+            let mw1 = bits[idx + dy_off];
+            let rz0 = (v.z as i64 + roz0) as u32;
+            let rz1 = rz0 + shift_scale as u32;
+            let w = v.weight;
+            m00 += w * ((((mw0 >> rz0) & 1) as u32) ^ 1);
+            m01 += w * ((((mw0 >> rz1) & 1) as u32) ^ 1);
+            m10 += w * ((((mw1 >> rz0) & 1) as u32) ^ 1);
+            m11 += w * ((((mw1 >> rz1) & 1) as u32) ^ 1);
+            if m00.min(m01).min(m10).min(m11) > max_misses {
+                return [0; 4];
+            }
+        }
+    } else {
+        for v in &cloud.voxels {
+            let rx = (v.x as i64 + rox) as u64;
+            let w = v.weight;
+            if rx < sx {
+                let row = (rx * sy) as usize;
+                let ry0 = (v.y as i64 + roy0) as u64;
+                let ry1 = ry0.wrapping_add(dy_u64);
+                let mw0 = if ry0 < sy { bits[row + ry0 as usize] } else { 0 };
+                let mw1 = if ry1 < sy { bits[row + ry1 as usize] } else { 0 };
+                let rz0 = (v.z as i64 + roz0) as u64;
+                let rz1 = rz0.wrapping_add(dz_u64);
+                if rz0 >= sz {
+                    m00 += w;
+                    m10 += w;
+                } else {
+                    m00 += w * ((((mw0 >> rz0) & 1) as u32) ^ 1);
+                    m10 += w * ((((mw1 >> rz0) & 1) as u32) ^ 1);
+                }
+                if rz1 >= sz {
+                    m01 += w;
+                    m11 += w;
+                } else {
+                    m01 += w * ((((mw0 >> rz1) & 1) as u32) ^ 1);
+                    m11 += w * ((((mw1 >> rz1) & 1) as u32) ^ 1);
+                }
+            } else {
+                m00 += w;
+                m01 += w;
+                m10 += w;
+                m11 += w;
+            }
+            if m00.min(m01).min(m10).min(m11) > max_misses {
+                return [0; 4];
+            }
+        }
+    }
+    [
+        if m00 <= max_misses { total_weight - m00 } else { 0 },
+        if m01 <= max_misses { total_weight - m01 } else { 0 },
+        if m10 <= max_misses { total_weight - m10 } else { 0 },
+        if m11 <= max_misses { total_weight - m11 } else { 0 },
+    ]
+}
+
+#[inline]
+fn score_quad_dense_w1(
+    d: &DenseBitGrid,
+    cloud: &RotatedCloud,
+    total_weight: u32,
+    cx: i32,
+    base_ty: i32,
+    base_tz: i32,
+    shift_scale: i64,
+    min_needed: u32,
+) -> [u32; 4] {
+    if total_weight < min_needed {
+        return [0; 4];
+    }
+    let max_misses = total_weight - min_needed;
+    let rox = (cx as i64) * shift_scale - d.min_x;
+    let oob_x = cloud.oob_x(rox, d.sx, total_weight);
+    if oob_x > max_misses {
+        return [0; 4];
+    }
+    let roy0 = (base_ty as i64) * shift_scale - d.min_y;
+    let roy1 = roy0 + shift_scale;
+    let oob_y0 = cloud.oob_y(roy0, d.sy, total_weight);
+    let oob_y1 = cloud.oob_y(roy1, d.sy, total_weight);
+    let y0_alive = oob_y0 <= max_misses;
+    let y1_alive = oob_y1 <= max_misses;
+    if !y0_alive && !y1_alive {
+        return [0; 4];
+    }
+    let roz0 = (base_tz as i64) * shift_scale - d.min_z;
+    let roz1 = roz0 + shift_scale;
+    let oob_z0 = cloud.oob_z(roz0, d.sz, total_weight);
+    let oob_z1 = cloud.oob_z(roz1, d.sz, total_weight);
+    if oob_z0 > max_misses && oob_z1 > max_misses {
+        return [0; 4];
+    }
+    if y0_alive && y1_alive {
+        if !cloud.z_cols.is_empty() {
+            let dz0 = roz0 + cloud.min_z;
+            let dz1 = roz1 + cloud.min_z;
+            if dz0 > -64 && dz1 < 64 {
+                if cloud.min_x + rox >= 0
+                    && cloud.max_x + rox < d.sx as i64
+                    && cloud.min_y + roy0 >= 0
+                    && cloud.max_y + roy1 < d.sy as i64
+                {
+                    let sy_i = d.sy as i64;
+                    let base_idx = rox * sy_i + roy0;
+                    let dy_off = shift_scale as usize;
+                    return match (dz0 < 0, dz1 < 0) {
+                        (false, false) => score_z_cols_quad_in_bounds::<false, false>(
+                            &d.bits, sy_i, &cloud.z_cols, base_idx, dy_off, dz0 as u32, dz1 as u32, max_misses, total_weight,
+                        ),
+                        (true, false) => score_z_cols_quad_in_bounds::<true, false>(
+                            &d.bits, sy_i, &cloud.z_cols, base_idx, dy_off, (-dz0) as u32, dz1 as u32, max_misses, total_weight,
+                        ),
+                        (true, true) => score_z_cols_quad_in_bounds::<true, true>(
+                            &d.bits, sy_i, &cloud.z_cols, base_idx, dy_off, (-dz0) as u32, (-dz1) as u32, max_misses, total_weight,
+                        ),
+                        (false, true) => score_z_cols_quad_in_bounds::<false, true>(
+                            &d.bits, sy_i, &cloud.z_cols, base_idx, dy_off, dz0 as u32, (-dz1) as u32, max_misses, total_weight,
+                        ),
+                    };
+                }
+                let dy_u64 = shift_scale as u64;
+                return match (dz0 < 0, dz1 < 0) {
+                    (false, false) => score_z_cols_quad_boundary::<false, false>(
+                        &d.bits, d.sx, d.sy, cloud, rox, roy0, dy_u64, dz0 as u32, dz1 as u32, max_misses, total_weight,
+                    ),
+                    (true, false) => score_z_cols_quad_boundary::<true, false>(
+                        &d.bits, d.sx, d.sy, cloud, rox, roy0, dy_u64, (-dz0) as u32, dz1 as u32, max_misses, total_weight,
+                    ),
+                    (true, true) => score_z_cols_quad_boundary::<true, true>(
+                        &d.bits, d.sx, d.sy, cloud, rox, roy0, dy_u64, (-dz0) as u32, (-dz1) as u32, max_misses, total_weight,
+                    ),
+                    (false, true) => score_z_cols_quad_boundary::<false, true>(
+                        &d.bits, d.sx, d.sy, cloud, rox, roy0, dy_u64, dz0 as u32, (-dz1) as u32, max_misses, total_weight,
+                    ),
+                };
+            }
+        } else {
+            return score_voxels_quad_dense_w1(
+                d, cloud, total_weight, rox, roy0, roz0, shift_scale, max_misses,
+            );
+        }
+    }
+    let (s00, s01) = if y0_alive {
+        score_z_pair_dense_w1(
+            d,
+            cloud,
+            total_weight,
+            [cx, base_ty, base_tz],
+            shift_scale,
+            min_needed,
+        )
+    } else {
+        (0, 0)
+    };
+    let (s10, s11) = if y1_alive {
+        score_z_pair_dense_w1(
+            d,
+            cloud,
+            total_weight,
+            [cx, base_ty + 1, base_tz],
+            shift_scale,
+            min_needed,
+        )
+    } else {
+        (0, 0)
+    };
+    [s00, s01, s10, s11]
 }
 
 #[inline]
@@ -2264,6 +3321,12 @@ fn score_weighted_voxels(
             let sx = d.sx;
             let sy = d.sy;
             let sz = d.sz;
+            if cloud.oob_x(rox, sx, total_weight) > max_misses
+                || cloud.oob_y(roy, sy, total_weight) > max_misses
+                || cloud.oob_z(roz, sz, total_weight) > max_misses
+            {
+                return 0;
+            }
             let bits = &d.bits;
             if d.words_per_z == 1 {
                 if !cloud.z_cols.is_empty() {
@@ -2271,7 +3334,7 @@ fn score_weighted_voxels(
                         bits,
                         sx,
                         sy,
-                        &cloud.z_cols,
+                        cloud,
                         rox,
                         roy,
                         roz + cloud.min_z,
@@ -2279,6 +3342,26 @@ fn score_weighted_voxels(
                         max_misses,
                         total_weight,
                     );
+                }
+                if cloud.min_x + rox >= 0
+                    && cloud.max_x + rox < sx as i64
+                    && cloud.min_y + roy >= 0
+                    && cloud.max_y + roy < sy as i64
+                    && cloud.min_z + roz >= 0
+                    && cloud.max_z + roz < sz as i64
+                {
+                    let sy_i = sy as i64;
+                    let base_idx = rox * sy_i + roy;
+                    for v in &cloud.voxels {
+                        let word = bits[(base_idx + (v.x as i64) * sy_i + (v.y as i64)) as usize];
+                        if ((word >> ((v.z as i64 + roz) as u32)) & 1) == 0 {
+                            misses += v.weight;
+                            if misses > max_misses {
+                                return 0;
+                            }
+                        }
+                    }
+                    return total_weight - misses;
                 }
                 for v in &cloud.voxels {
                     let rx = (v.x as i64 + rox) as u64;
@@ -2363,66 +3446,96 @@ fn score_z_cols_all_z_dense_w1(
     let max_misses = total_weight - min_needed;
     let rox = (tx as i64) * shift_scale - d.min_x;
     let roy = (ty as i64) * shift_scale - d.min_y;
-    let base_dz = (tz0 as i64) * shift_scale - d.min_z + cloud.min_z;
     let sx = d.sx;
     let sy = d.sy;
+    if cloud.oob_x(rox, sx, total_weight) > max_misses
+        || cloud.oob_y(roy, sy, total_weight) > max_misses
+    {
+        return 0;
+    }
+    let base_dz = (tz0 as i64) * shift_scale - d.min_z + cloud.min_z;
     let bits = &d.bits;
 
     let mut active_mask: u32 = 0;
     let mut shifts = [0u32; 16];
-    let mut negs = [false; 16];
     let mut misses = [0u32; 16];
+    let base_roz = (tz0 as i64) * shift_scale - d.min_z;
     for k in 0..n_tz {
         let dz = base_dz + (k as i64) * shift_scale;
-        if dz > -64 && dz < 64 {
+        let roz = base_roz + (k as i64) * shift_scale;
+        if dz > -64 && dz < 64 && cloud.oob_z(roz, d.sz, total_weight) <= max_misses {
             active_mask |= 1u32 << k;
-            if dz < 0 {
-                negs[k] = true;
-                shifts[k] = (-dz) as u32;
-            } else {
-                negs[k] = false;
-                shifts[k] = dz as u32;
-            }
+            shifts[k] = (64 + dz) as u32;
         }
     }
     if active_mask == 0 {
         return 0;
     }
 
-    for col in &cloud.z_cols {
-        let rx = (col.x as i64 + rox) as u64;
-        let ry = (col.y as i64 + roy) as u64;
-        if rx < sx && ry < sy {
-            let mw = bits[(rx * sy + ry) as usize];
+    if cloud.min_x + rox >= 0
+        && cloud.max_x + rox < sx as i64
+        && cloud.min_y + roy >= 0
+        && cloud.max_y + roy < sy as i64
+    {
+        let sy_i = sy as i64;
+        let base_idx = rox * sy_i + roy;
+        for col in &cloud.z_cols {
+            let wide = (bits[(base_idx + (col.x as i64) * sy_i + (col.y as i64)) as usize] as u128)
+                << 64;
             let cc = col.count as u32;
             let cw = col.weight as u32;
+            let zm = col.z_mask;
             let mut m = active_mask;
             while m != 0 {
                 let k = m.trailing_zeros() as usize;
                 m &= m - 1;
-                let sh = shifts[k];
-                let shifted = if negs[k] { mw << sh } else { mw >> sh };
-                let nm = misses[k] + (cc - (col.z_mask & shifted).count_ones()) * cw;
+                let shifted = (wide >> shifts[k]) as u64;
+                let nm = misses[k] + (cc - (zm & shifted).count_ones()) * cw;
                 misses[k] = nm;
                 if nm > max_misses {
                     active_mask &= !(1u32 << k);
                 }
             }
-        } else {
-            let tw = col.total_weight();
-            let mut m = active_mask;
-            while m != 0 {
-                let k = m.trailing_zeros() as usize;
-                m &= m - 1;
-                let nm = misses[k] + tw;
-                misses[k] = nm;
-                if nm > max_misses {
-                    active_mask &= !(1u32 << k);
-                }
+            if active_mask == 0 {
+                return 0;
             }
         }
-        if active_mask == 0 {
-            return 0;
+    } else {
+        for col in &cloud.z_cols {
+            let rx = (col.x as i64 + rox) as u64;
+            let ry = (col.y as i64 + roy) as u64;
+            if rx < sx && ry < sy {
+                let wide = (bits[(rx * sy + ry) as usize] as u128) << 64;
+                let cc = col.count as u32;
+                let cw = col.weight as u32;
+                let zm = col.z_mask;
+                let mut m = active_mask;
+                while m != 0 {
+                    let k = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    let shifted = (wide >> shifts[k]) as u64;
+                    let nm = misses[k] + (cc - (zm & shifted).count_ones()) * cw;
+                    misses[k] = nm;
+                    if nm > max_misses {
+                        active_mask &= !(1u32 << k);
+                    }
+                }
+            } else {
+                let tw = col.total_weight();
+                let mut m = active_mask;
+                while m != 0 {
+                    let k = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    let nm = misses[k] + tw;
+                    misses[k] = nm;
+                    if nm > max_misses {
+                        active_mask &= !(1u32 << k);
+                    }
+                }
+            }
+            if active_mask == 0 {
+                return 0;
+            }
         }
     }
 
@@ -2457,35 +3570,45 @@ fn score_z_pair_dense_w1(
     let sx = d.sx;
     let sy = d.sy;
     let sz = d.sz;
+    if cloud.oob_x(rox, sx, total_weight) > max_misses
+        || cloud.oob_y(roy, sy, total_weight) > max_misses
+    {
+        return (0, 0);
+    }
+    let z0_ok = cloud.oob_z(roz0, sz, total_weight) <= max_misses;
+    let z1_ok = cloud.oob_z(roz1, sz, total_weight) <= max_misses;
+    if !z0_ok && !z1_ok {
+        return (0, 0);
+    }
     let bits = &d.bits;
 
     if !cloud.z_cols.is_empty() {
         let dz0 = roz0 + cloud.min_z;
         let dz1 = roz1 + cloud.min_z;
-        let ok0 = dz0 > -64 && dz0 < 64;
-        let ok1 = dz1 > -64 && dz1 < 64;
+        let ok0 = z0_ok && dz0 > -64 && dz0 < 64;
+        let ok1 = z1_ok && dz1 > -64 && dz1 < 64;
         return match (ok0, ok1) {
             (false, false) => (0, 0),
             (true, false) => (
-                score_z_cols_single(bits, sx, sy, &cloud.z_cols, rox, roy, dz0, 0, max_misses, total_weight),
+                score_z_cols_single(bits, sx, sy, cloud, rox, roy, dz0, 0, max_misses, total_weight),
                 0,
             ),
             (false, true) => (
                 0,
-                score_z_cols_single(bits, sx, sy, &cloud.z_cols, rox, roy, dz1, 0, max_misses, total_weight),
+                score_z_cols_single(bits, sx, sy, cloud, rox, roy, dz1, 0, max_misses, total_weight),
             ),
             (true, true) => match (dz0 < 0, dz1 < 0) {
                 (false, false) => score_z_cols_pair_dir::<false, false>(
-                    bits, sx, sy, &cloud.z_cols, rox, roy, dz0 as u32, dz1 as u32, 0, 0, max_misses, total_weight,
+                    bits, sx, sy, cloud, rox, roy, dz0 as u32, dz1 as u32, 0, 0, max_misses, total_weight,
                 ),
                 (true, false) => score_z_cols_pair_dir::<true, false>(
-                    bits, sx, sy, &cloud.z_cols, rox, roy, (-dz0) as u32, dz1 as u32, 0, 0, max_misses, total_weight,
+                    bits, sx, sy, cloud, rox, roy, (-dz0) as u32, dz1 as u32, 0, 0, max_misses, total_weight,
                 ),
                 (true, true) => score_z_cols_pair_dir::<true, true>(
-                    bits, sx, sy, &cloud.z_cols, rox, roy, (-dz0) as u32, (-dz1) as u32, 0, 0, max_misses, total_weight,
+                    bits, sx, sy, cloud, rox, roy, (-dz0) as u32, (-dz1) as u32, 0, 0, max_misses, total_weight,
                 ),
                 (false, true) => score_z_cols_pair_dir::<false, true>(
-                    bits, sx, sy, &cloud.z_cols, rox, roy, dz0 as u32, (-dz1) as u32, 0, 0, max_misses, total_weight,
+                    bits, sx, sy, cloud, rox, roy, dz0 as u32, (-dz1) as u32, 0, 0, max_misses, total_weight,
                 ),
             },
         };
@@ -2557,7 +3680,7 @@ fn score_z_pair_dense_w1(
 fn expand_node(
     node: SearchNode,
     ctx: &SearchContext<'_>,
-    cache: &mut RotationCache,
+    cache: &mut RotationCache<'_>,
     queue: &mut BinaryHeap<SearchNode>,
     max_queue_size: usize,
     local_best: &mut Option<SearchNode>,
@@ -2580,24 +3703,34 @@ fn expand_node(
     if !z0_valid && !z1_valid {
         return;
     }
-    let mut xy_cols = [[0i32; 2]; 4];
-    let mut n_xy = 0usize;
+    let y0_valid = base_ty >= vmin[1] && base_ty <= vmax[1];
+    let y1_valid = (base_ty + 1) >= vmin[1] && (base_ty + 1) <= vmax[1];
+    if !y0_valid && !y1_valid {
+        return;
+    }
+    let mut xs = [0i32; 2];
+    let mut n_x = 0usize;
     for dx in 0..=1 {
         let cx = base_tx + dx;
-        if cx < vmin[0] || cx > vmax[0] {
-            continue;
-        }
-        for dy in 0..=1 {
-            let cy_t = base_ty + dy;
-            if cy_t < vmin[1] || cy_t > vmax[1] {
-                continue;
-            }
-            xy_cols[n_xy] = [cx, cy_t];
-            n_xy += 1;
+        if cx >= vmin[0] && cx <= vmax[0] {
+            xs[n_x] = cx;
+            n_x += 1;
         }
     }
-    if n_xy == 0 {
+    if n_x == 0 {
         return;
+    }
+    let mut xy_cols = [[0i32; 2]; 4];
+    let mut n_xy = 0usize;
+    for &cx in &xs[..n_x] {
+        if y0_valid {
+            xy_cols[n_xy] = [cx, base_ty];
+            n_xy += 1;
+        }
+        if y1_valid {
+            xy_cols[n_xy] = [cx, base_ty + 1];
+            n_xy += 1;
+        }
     }
 
     let base_r = node.roll * ang.num_div[0];
@@ -2607,6 +3740,12 @@ fn expand_node(
         VoxelGrid::Dense(d) if d.words_per_z == 1 && z0_valid && z1_valid => Some(d),
         _ => None,
     };
+    let use_quad = dense_w1.is_some() && y0_valid && y1_valid;
+
+    let mut min_needed = cache.local_top_k.node_min_needed(ctx, node);
+    if ctx.has_saturated_top_k() || node.score < min_needed {
+        return;
+    }
 
     let mut record_child = |score: u32,
                             cx: i32,
@@ -2615,7 +3754,8 @@ fn expand_node(
                             cr: u32,
                             cp: u32,
                             cy: u32,
-                            min_needed: &mut u32|
+                            min_needed: &mut u32,
+                            ltk: &mut LocalTopK|
      -> bool {
         if score < *min_needed {
             return false;
@@ -2631,11 +3771,13 @@ fn expand_node(
             yaw: cy,
         };
         if child_level == 0 {
-            ctx.record_leaf(child, None);
+            if !ltk.leaf_is_dominated(ctx, child) {
+                ctx.record_leaf(child, None);
+            }
             if local_best.map_or(true, |b| child > b) {
                 *local_best = Some(child);
             }
-            *min_needed = ctx.node_min_needed(node);
+            *min_needed = ltk.node_min_needed(ctx, node);
             return ctx.has_saturated_top_k() || node.score < *min_needed;
         }
         push_bounded(queue, child, max_queue_size);
@@ -2651,11 +3793,11 @@ fn expand_node(
             let cp = base_p + dp;
             for dy in 0..ang.num_div[2] {
                 let cy = base_y + dy;
-                let mut min_needed = ctx.node_min_needed(node);
+                min_needed = cache.local_top_k.node_min_needed(ctx, node);
                 if ctx.has_saturated_top_k() || node.score < min_needed {
                     return;
                 }
-                let voxels = cache.get_or_build(
+                let (voxels, ltk) = cache.get_or_build_with_topk(
                     child_level,
                     (cr, cp, cy),
                     ang,
@@ -2663,7 +3805,36 @@ fn expand_node(
                     ctx.src_pts,
                     ctx.src_weights,
                 );
-                if let Some(d) = dense_w1 {
+                if use_quad {
+                    let d = dense_w1.unwrap();
+                    for &cx in &xs[..n_x] {
+                        let quad_need = if child_level == 0 {
+                            ltk.quad_min_needed_l0(ctx, cx, base_ty, base_tz, cy, min_needed)
+                        } else {
+                            min_needed
+                        };
+                        if node.score < quad_need {
+                            continue;
+                        }
+                        let sc = score_quad_dense_w1(
+                            d,
+                            voxels,
+                            ctx.total_weight,
+                            cx,
+                            base_ty,
+                            base_tz,
+                            shift_scale,
+                            quad_need,
+                        );
+                        if record_child(sc[0], cx, base_ty, base_tz, cr, cp, cy, &mut min_needed, ltk)
+                            || record_child(sc[1], cx, base_ty, base_tz + 1, cr, cp, cy, &mut min_needed, ltk)
+                            || record_child(sc[2], cx, base_ty + 1, base_tz, cr, cp, cy, &mut min_needed, ltk)
+                            || record_child(sc[3], cx, base_ty + 1, base_tz + 1, cr, cp, cy, &mut min_needed, ltk)
+                        {
+                            return;
+                        }
+                    }
+                } else if let Some(d) = dense_w1 {
                     for &[cx, cy_t] in &xy_cols[..n_xy] {
                         let (s0, s1) = score_z_pair_dense_w1(
                             d,
@@ -2673,10 +3844,10 @@ fn expand_node(
                             shift_scale,
                             min_needed,
                         );
-                        if record_child(s0, cx, cy_t, base_tz, cr, cp, cy, &mut min_needed) {
+                        if record_child(s0, cx, cy_t, base_tz, cr, cp, cy, &mut min_needed, ltk) {
                             return;
                         }
-                        if record_child(s1, cx, cy_t, base_tz + 1, cr, cp, cy, &mut min_needed) {
+                        if record_child(s1, cx, cy_t, base_tz + 1, cr, cp, cy, &mut min_needed, ltk) {
                             return;
                         }
                     }
@@ -2693,7 +3864,7 @@ fn expand_node(
                                 shift_scale,
                                 min_needed,
                             );
-                            if record_child(s0, cx, cy_t, base_tz, cr, cp, cy, &mut min_needed) {
+                            if record_child(s0, cx, cy_t, base_tz, cr, cp, cy, &mut min_needed, ltk) {
                                 return;
                             }
                         }
@@ -2717,6 +3888,7 @@ fn expand_node(
                                 cp,
                                 cy,
                                 &mut min_needed,
+                                ltk,
                             ) {
                                 return;
                             }
@@ -2780,7 +3952,7 @@ fn zero_tilt_bnb_from_seeds(
     r_mid: &[u32],
     p_mid: &[u32],
     ctx: &SearchContext<'_>,
-    cache: &mut RotationCache,
+    cache: &mut RotationCache<'_>,
     max_pops: u32,
 ) -> Option<SearchNode> {
     if ctx.check_stop() || ctx.has_saturated_top_k() {
@@ -2789,7 +3961,7 @@ fn zero_tilt_bnb_from_seeds(
     let mut heap = BinaryHeap::with_capacity(seeds.len().saturating_mul(8).max(64));
     let mut best_leaf: Option<SearchNode> = None;
     for &s in seeds {
-        if s.score >= ctx.incumbent_min_needed(s) {
+        if s.score >= cache.local_top_k.incumbent_min_needed(ctx, s) {
             heap.push(s);
         }
     }
@@ -2805,12 +3977,14 @@ fn zero_tilt_bnb_from_seeds(
         if ctx.has_saturated_top_k() {
             break;
         }
-        let mut min_needed = ctx.incumbent_min_needed(node);
+        let mut min_needed = cache.local_top_k.incumbent_min_needed(ctx, node);
         if node.score < min_needed {
             continue;
         }
         if node.level == 0 {
-            ctx.record_leaf(node, None);
+            if !cache.local_top_k.leaf_is_dominated(ctx, node) {
+                ctx.record_leaf(node, None);
+            }
             if best_leaf.map_or(true, |b| node > b) {
                 best_leaf = Some(node);
             }
@@ -2893,7 +4067,8 @@ fn zero_tilt_bnb_from_seeds(
                               rc: u32,
                               pc: u32,
                               cy: u32,
-                              min_n: &mut u32| {
+                              min_n: &mut u32,
+                              ltk: &mut LocalTopK| {
             if sc < *min_n {
                 return;
             }
@@ -2908,11 +4083,13 @@ fn zero_tilt_bnb_from_seeds(
                 yaw: cy,
             };
             if cl == 0 {
-                ctx.record_leaf(cand, None);
+                if !ltk.leaf_is_dominated(ctx, cand) {
+                    ctx.record_leaf(cand, None);
+                }
                 if best_leaf.map_or(true, |b| cand > b) {
                     best_leaf = Some(cand);
                 }
-                *min_n = ctx.incumbent_min_needed(node);
+                *min_n = ltk.incumbent_min_needed(ctx, node);
             } else {
                 push_bounded(&mut heap, cand, MAX_BNB_QUEUE_SIZE);
             }
@@ -2925,7 +4102,7 @@ fn zero_tilt_bnb_from_seeds(
                     if node.score < min_needed {
                         break;
                     }
-                    let voxels = cache.get_or_build(
+                    let (voxels, ltk) = cache.get_or_build_with_topk(
                         cl,
                         (rc, pc, cy),
                         ang,
@@ -2943,8 +4120,8 @@ fn zero_tilt_bnb_from_seeds(
                                 shift_scale,
                                 min_needed,
                             );
-                            push_child(s0, cx, cy_t, base_tz, rc, pc, cy, &mut min_needed);
-                            push_child(s1, cx, cy_t, base_tz + 1, rc, pc, cy, &mut min_needed);
+                            push_child(s0, cx, cy_t, base_tz, rc, pc, cy, &mut min_needed, ltk);
+                            push_child(s1, cx, cy_t, base_tz + 1, rc, pc, cy, &mut min_needed, ltk);
                         }
                     } else {
                         for &[cx, cy_t] in &xy_cols[..n_xy] {
@@ -2959,7 +4136,7 @@ fn zero_tilt_bnb_from_seeds(
                                     shift_scale,
                                     min_needed,
                                 );
-                                push_child(s0, cx, cy_t, base_tz, rc, pc, cy, &mut min_needed);
+                                push_child(s0, cx, cy_t, base_tz, rc, pc, cy, &mut min_needed, ltk);
                             }
                             if z1_ok {
                                 let s1 = score_weighted_voxels(
@@ -2972,7 +4149,7 @@ fn zero_tilt_bnb_from_seeds(
                                     shift_scale,
                                     min_needed,
                                 );
-                                push_child(s1, cx, cy_t, base_tz + 1, rc, pc, cy, &mut min_needed);
+                                push_child(s1, cx, cy_t, base_tz + 1, rc, pc, cy, &mut min_needed, ltk);
                             }
                         }
                     }
@@ -3123,9 +4300,19 @@ fn compute_zero_tilt_chain(ang_info: &[LevelAngularInfo]) -> (Vec<u32>, Vec<u32>
     (r_mid, p_mid, yaw_counts)
 }
 
+#[cfg(test)]
 fn find_zero_tilt_incumbent(
     ctx: &SearchContext<'_>,
     num_threads: usize,
+) -> Option<IncumbentHit> {
+    let shared_rot = SharedRotationCache::new(ctx.pyramid, ctx.ang_info);
+    find_zero_tilt_incumbent_with_cache(ctx, num_threads, &shared_rot)
+}
+
+fn find_zero_tilt_incumbent_with_cache(
+    ctx: &SearchContext<'_>,
+    num_threads: usize,
+    shared_rot: &SharedRotationCache,
 ) -> Option<IncumbentHit> {
     let num_levels = ctx.pyramid.resolutions.len();
     let max_level = num_levels - 1;
@@ -3222,11 +4409,11 @@ fn find_zero_tilt_incumbent(
         return None;
     }
 
-    // Child level `fine_l = seed_l - 1` breaks coarse-level dilation ties; when `fine_l >= 2`,
-    // `sub_l = fine_l - 1` (e.g. level 1 = 0.4 m) gates inline full-scan refinement in <1 us
-    // so wrong poses that only pass at 0.8 m never trigger expensive full-scan BnB.
+    // Child level `fine_l = seed_l - 1` breaks coarse-level dilation ties; when `fine_l >= 1`,
+    // `sub_l = fine_l - 1` (e.g. level 1 = 0.4 m or level 0 = 0.2 m) gates inline full-scan
+    // refinement in <1 us so wrong poses that only pass at coarse levels never trigger BnB.
     let fine = level_view(seed_l - 1);
-    let has_sub_gate = fine.level >= 2;
+    let has_sub_gate = fine.level >= 1;
     let sub = level_view(fine.level.saturating_sub(1));
 
     let r_mid_ref = r_mid.as_slice();
@@ -3278,7 +4465,8 @@ fn find_zero_tilt_incumbent(
             handles.push(scope.spawn(move || {
                 let mut scratch_packed: Vec<(u64, u32)> = Vec::with_capacity(probe_ref.len());
                 let mut scratch_fallback: Vec<([i64; 3], u32)> = Vec::new();
-                let mut full_cache: Option<RotationCache> = None;
+                let mut full_cache: Option<RotationCache<'_>> = None;
+                let mut phase1_top_k = LocalTopK::default();
                 let mut best_hit: Option<IncumbentHit> = None;
                 let mut top_k: Vec<SearchNode> = Vec::with_capacity(32);
                 let mut min_top_score = probe_floor;
@@ -3505,23 +4693,19 @@ fn find_zero_tilt_incumbent(
                             ];
                             let t_yaw = ctx.ang_info[tl].min_rpy[2]
                                 + (target.yaw as f64 + 0.5) * t_step_yaw;
-                            let already_saturated = ctx
-                                .top_k
-                                .lock()
-                                .unwrap()
-                                .has_saturated_cluster_at(
-                                    t_center,
-                                    t_yaw,
-                                    t_res,
-                                    t_step_yaw,
-                                    ctx.total_weight,
-                                );
+                            let already_saturated = phase1_top_k.has_saturated_cluster_at(
+                                ctx,
+                                t_center,
+                                t_yaw,
+                                t_res,
+                                t_step_yaw,
+                            );
                             if !already_saturated {
                                 inline_dives -= 1;
                                 let cache = full_cache.get_or_insert_with(|| {
-                                    RotationCache::new(ctx.pyramid, ctx.src_pts.len())
+                                    RotationCache::new(shared_rot, ctx.src_pts.len())
                                 });
-                                let min_full = ctx.incumbent_min_needed(target);
+                                let min_full = cache.local_top_k.incumbent_min_needed(ctx, target);
                                 let fcloud = cache.get_or_build(
                                     tl,
                                     (target.roll, target.pitch, target.yaw),
@@ -3921,13 +5105,13 @@ fn find_zero_tilt_incumbent(
             .chunks(chunk)
             .map(|slice| {
                 scope.spawn(move || {
-                    let mut cache = RotationCache::new(ctx.pyramid, ctx.src_pts.len());
+                    let mut cache = RotationCache::new(shared_rot, ctx.src_pts.len());
                     let mut full_seeds = Vec::with_capacity(slice.len());
                     for &c in slice {
                         if ctx.check_stop() || ctx.has_saturated_top_k() {
                             return None;
                         }
-                        let min_full = ctx.incumbent_min_needed(c);
+                        let min_full = cache.local_top_k.incumbent_min_needed(ctx, c);
                         let cloud = cache.get_or_build(
                             seed_l,
                             (c.roll, c.pitch, c.yaw),
@@ -3982,7 +5166,7 @@ fn find_zero_tilt_incumbent(
 fn greedy_dive_root(
     mut node: SearchNode,
     ctx: &SearchContext<'_>,
-    cache: &mut RotationCache,
+    cache: &mut RotationCache<'_>,
 ) -> Option<SearchNode> {
     let mut best_leaf: Option<SearchNode> = None;
     let mut scratch = BinaryHeap::with_capacity(64);
@@ -3990,7 +5174,7 @@ fn greedy_dive_root(
         if ctx.check_stop() || ctx.has_saturated_top_k() {
             return best_leaf;
         }
-        if node.score < ctx.node_min_needed(node) {
+        if node.score < cache.local_top_k.node_min_needed(ctx, node) {
             return best_leaf;
         }
         scratch.clear();
@@ -4033,7 +5217,7 @@ fn run_bnb_worker(
     mut queue: BinaryHeap<SearchNode>,
     pool: Option<&SharedBnbPool>,
     ctx: &SearchContext<'_>,
-    cache: &mut RotationCache,
+    cache: &mut RotationCache<'_>,
     bnb_progress: Option<(&BnbProgress<'_>, usize)>,
 ) -> Option<SearchNode> {
     let mut local_best: Option<SearchNode> = None;
@@ -4093,7 +5277,7 @@ fn run_bnb_worker(
             }
             continue;
         }
-        if node.score < ctx.node_min_needed(node) {
+        if node.score < cache.local_top_k.node_min_needed(ctx, node) {
             continue;
         }
         if (pops & 15) == 0 {
@@ -4105,7 +5289,9 @@ fn run_bnb_worker(
             }
         }
         if node.level == 0 {
-            ctx.record_leaf(node, None);
+            if !cache.local_top_k.leaf_is_dominated(ctx, node) {
+                ctx.record_leaf(node, None);
+            }
             if local_best.map_or(true, |b| node > b) {
                 local_best = Some(node);
             }
@@ -4119,7 +5305,7 @@ fn run_bnb_worker(
             }
             // Donate surplus frontier nodes whenever sibling workers are waiting.
             if let Some(pool) = pool {
-                if queue.len() >= 32 && pool.idle_workers.load(AtomicOrdering::Relaxed) > 0 {
+                if (pops & 3) == 0 && queue.len() >= 32 && pool.idle_workers.load(AtomicOrdering::Relaxed) > 0 {
                     let mut g = pool.heap.lock().unwrap();
                     let donate = (queue.len() / 2).min(64);
                     for _ in 0..donate {
@@ -4302,9 +5488,61 @@ fn polish_leaf_pose(
         (leaf.tz as f64 + 0.5) * res0,
     ];
 
-    let score_rot_t = |rot_pts: &[[f64; 3]], t: [f64; 3]| -> (u32, u32) {
+    // Suffix weight table enables exact early abort in `score_rot_t` without ever skipping ties.
+    let mut rem_weights = vec![0u32; src_pts.len()];
+    let mut acc_w = 0u32;
+    for i in (0..src_pts.len()).rev() {
+        rem_weights[i] = acc_w;
+        acc_w += src_weights.get(i).copied().unwrap_or(1);
+    }
+
+    let score_rot_t = |rot_pts: &[[f64; 3]], t: [f64; 3], min_key: (u32, u32)| -> (u32, u32) {
         let mut s_v0 = 0u32;
         let mut s_raw = 0u32;
+        let (min_v0, min_raw) = min_key;
+        if let (VoxelGrid::Dense(dv0), VoxelGrid::Dense(draw)) = (v0, raw_half) {
+            if dv0.words_per_z == 1 && draw.words_per_z == 1 {
+                let (v_mx, v_my, v_mz) = (dv0.min_x, dv0.min_y, dv0.min_z);
+                let (v_sx, v_sy, v_sz) = (dv0.sx, dv0.sy, dv0.sz);
+                let v_bits = &dv0.bits;
+                let (r_mx, r_my, r_mz) = (draw.min_x, draw.min_y, draw.min_z);
+                let (r_sx, r_sy, r_sz) = (draw.sx, draw.sy, draw.sz);
+                let r_bits = &draw.bits;
+                for (idx, &rp) in rot_pts.iter().enumerate() {
+                    let w = src_weights.get(idx).copied().unwrap_or(1);
+                    let ix = fast_floor_i64((rp[0] + t[0]) * inv_half + 0.5);
+                    let iy = fast_floor_i64((rp[1] + t[1]) * inv_half + 0.5);
+                    let iz = fast_floor_i64((rp[2] + t[2]) * inv_half + 0.5);
+                    let vx = (ix - v_mx) as u64;
+                    let vy = (iy - v_my) as u64;
+                    let vz = (iz - v_mz) as u64;
+                    if vx < v_sx
+                        && vy < v_sy
+                        && vz < v_sz
+                        && (((v_bits[(vx * v_sy + vy) as usize] >> vz) & 1) != 0)
+                    {
+                        s_v0 += w;
+                        let rx = (ix - r_mx) as u64;
+                        let ry = (iy - r_my) as u64;
+                        let rz = (iz - r_mz) as u64;
+                        if rx < r_sx
+                            && ry < r_sy
+                            && rz < r_sz
+                            && (((r_bits[(rx * r_sy + ry) as usize] >> rz) & 1) != 0)
+                        {
+                            s_raw += w;
+                        }
+                    } else {
+                        let rem = rem_weights[idx];
+                        let max_v0 = s_v0 + rem;
+                        if max_v0 < min_v0 || (max_v0 == min_v0 && s_raw + rem < min_raw) {
+                            return (0, 0);
+                        }
+                    }
+                }
+                return (s_v0, s_raw);
+            }
+        }
         for (idx, &rp) in rot_pts.iter().enumerate() {
             let w = src_weights.get(idx).copied().unwrap_or(1);
             let ix = fast_floor_i64((rp[0] + t[0]) * inv_half + 0.5);
@@ -4314,6 +5552,12 @@ fn polish_leaf_pose(
                 s_v0 += w;
                 if raw_half.contains(ix, iy, iz) {
                     s_raw += w;
+                }
+            } else {
+                let rem = rem_weights[idx];
+                let max_v0 = s_v0 + rem;
+                if max_v0 < min_v0 || (max_v0 == min_v0 && s_raw + rem < min_raw) {
+                    return (0, 0);
                 }
             }
         }
@@ -4327,7 +5571,7 @@ fn polish_leaf_pose(
 
     let mut rot_pts = rotate_pts(best_rpy);
     let start_t = clamp_t(base_t, t_bounds);
-    let mut best_key = score_rot_t(&rot_pts, start_t);
+    let mut best_key = score_rot_t(&rot_pts, start_t, (0, 0));
     if polish_stopped(cancel, deadline) {
         return (start_t, best_rpy, best_key.0);
     }
@@ -4354,7 +5598,7 @@ fn polish_leaf_pose(
                     ],
                     t_bounds,
                 );
-                let sc = score_rot_t(&rot_pts, cand);
+                let sc = score_rot_t(&rot_pts, cand, best_key);
                 match sc.cmp(&best_key) {
                     Ordering::Greater => {
                         best_key = sc;
@@ -4384,7 +5628,7 @@ fn polish_leaf_pose(
         ],
         t_bounds,
     );
-    let stage1_sc = score_rot_t(&rot_pts, stage1_t);
+    let stage1_sc = score_rot_t(&rot_pts, stage1_t, best_key);
     let mut best_t = if stage1_sc >= best_key {
         best_key = stage1_sc;
         stage1_t
@@ -4402,7 +5646,7 @@ fn polish_leaf_pose(
     if zero_tilt_near {
         let cand_rpy = [0.0, 0.0, best_rpy[2]];
         let cand_pts = rotate_pts(cand_rpy);
-        let sc = score_rot_t(&cand_pts, best_t);
+        let sc = score_rot_t(&cand_pts, best_t, best_key);
         if sc > best_key {
             best_key = sc;
             best_rpy = cand_rpy;
@@ -4417,7 +5661,7 @@ fn polish_leaf_pose(
             }
             let cand_rpy = [best_rpy[0], best_rpy[1], base_yaw + k * ang0.step[2]];
             let cand_pts = rotate_pts(cand_rpy);
-            let sc = score_rot_t(&cand_pts, best_t);
+            let sc = score_rot_t(&cand_pts, best_t, best_key);
             if sc > best_key {
                 best_key = sc;
                 best_rpy = cand_rpy;
@@ -4430,7 +5674,7 @@ fn polish_leaf_pose(
         {
             let cand_rpy = [0.0, 0.0, best_rpy[2]];
             let cand_pts = rotate_pts(cand_rpy);
-            let sc = score_rot_t(&cand_pts, best_t);
+            let sc = score_rot_t(&cand_pts, best_t, best_key);
             if sc > best_key {
                 best_key = sc;
                 best_rpy = cand_rpy;
@@ -4462,7 +5706,7 @@ fn polish_leaf_pose(
                     ],
                     t_bounds,
                 );
-                let sc = score_rot_t(&rot_pts, cand);
+                let sc = score_rot_t(&rot_pts, cand, best_key);
                 match sc.cmp(&best_key) {
                     Ordering::Greater => {
                         best_key = sc;
@@ -4489,7 +5733,7 @@ fn polish_leaf_pose(
         ],
         t_bounds,
     );
-    let avg_sc = score_rot_t(&rot_pts, avg_fine);
+    let avg_sc = score_rot_t(&rot_pts, avg_fine, best_key);
     if avg_sc >= best_key {
         best_key = avg_sc;
         best_t = avg_fine;
@@ -5755,6 +6999,8 @@ impl Bbs3dLocalizer {
             .saturating_sub(threshold_count.saturating_sub(1))
             .max(1);
         let mut best_leaf: Option<SearchNode> = None;
+        let shared_rot = SharedRotationCache::new(pyramid, &ang_info);
+        let shared_rot_ref = &shared_rot;
 
         // On compact search windows (e.g. bounded local recovery), run a tight 4-DoF
         // zero-tilt BnB over upright roots first so an admissible level-0 incumbent is
@@ -5771,7 +7017,7 @@ impl Bbs3dLocalizer {
             if !zt_roots.is_empty() {
                 zt_roots.sort_unstable_by(|a, b| b.cmp(a));
                 zt_roots.truncate(64);
-                let mut cache = RotationCache::new(pyramid, src_pts.len());
+                let mut cache = RotationCache::new(shared_rot_ref, src_pts.len());
                 if let Some(leaf) =
                     zero_tilt_bnb_from_seeds(&zt_roots, &r_mid, &p_mid, &ctx, &mut cache, 256)
                 {
@@ -5787,7 +7033,7 @@ impl Bbs3dLocalizer {
         // hit, populating `top_k` with separated hypotheses across floors/corridors.
         let mut full_4dof_swept = false;
         if max_level >= 2 && queue.len() >= 128 && !ctx.check_stop() && !ctx.has_saturated_top_k() {
-            if let Some(hit) = find_zero_tilt_incumbent(&ctx, num_threads) {
+            if let Some(hit) = find_zero_tilt_incumbent_with_cache(&ctx, num_threads, shared_rot_ref) {
                 best_leaf = Some(hit.leaf);
             }
             full_4dof_swept = !ctx.is_stopped();
@@ -5805,7 +7051,15 @@ impl Bbs3dLocalizer {
 
         // Exact admissible greedy top-K plunge: descend the highest-scoring roots directly
         // to level 0 without removing them from `queue`, pruning plateaus before full BnB.
-        if max_level > 0 && queue.len() >= 16 && !ctx.check_stop() && !ctx.has_saturated_top_k() {
+        // Skip redundant plunge when gravity-leveled 4-DoF sweep already secured an incumbent.
+        let skip_greedy_dive =
+            full_4dof_swept && best_leaf.is_some() && self.config.roll_pitch_margin <= 0.05;
+        if max_level > 0
+            && !skip_greedy_dive
+            && queue.len() >= 16
+            && !ctx.check_stop()
+            && !ctx.has_saturated_top_k()
+        {
             let dive_k = queue.len().min(32);
             let mut probe_roots = Vec::with_capacity(dive_k);
             for _ in 0..dive_k {
@@ -5826,7 +7080,7 @@ impl Bbs3dLocalizer {
                             let ctx_ref = &ctx;
                             let scan_len = src_pts.len();
                             scope.spawn(move || {
-                                let mut cache = RotationCache::new(pyramid, scan_len);
+                                let mut cache = RotationCache::new(shared_rot_ref, scan_len);
                                 let mut best: Option<SearchNode> = None;
                                 for &root in slice {
                                     if let Some(leaf) = greedy_dive_root(root, ctx_ref, &mut cache) {
@@ -5842,7 +7096,7 @@ impl Bbs3dLocalizer {
                     handles.into_iter().map(|h| h.join().unwrap_or(None)).collect()
                 })
             } else {
-                let mut cache = RotationCache::new(pyramid, src_pts.len());
+                let mut cache = RotationCache::new(shared_rot_ref, src_pts.len());
                 let mut best: Option<SearchNode> = None;
                 for &root in &probe_roots {
                     if let Some(leaf) = greedy_dive_root(root, &ctx, &mut cache) {
@@ -5862,7 +7116,7 @@ impl Bbs3dLocalizer {
 
         if !queue.is_empty() && !ctx.has_saturated_top_k() && !ctx.is_stopped() {
             if num_threads <= 1 {
-                let mut cache = RotationCache::new(pyramid, src_pts.len());
+                let mut cache = RotationCache::new(shared_rot_ref, src_pts.len());
                 let worker_top = [AtomicU32::new(initial_upper)];
                 let bnb_progress = progress.map(|p| BnbProgress {
                     progress: p,
@@ -5886,7 +7140,7 @@ impl Bbs3dLocalizer {
             } else {
                 // Warm up sequentially until the frontier has enough nodes for balanced worker spread.
                 let target_frontier = num_threads * 16;
-                let mut warmup_cache = RotationCache::new(pyramid, src_pts.len());
+                let mut warmup_cache = RotationCache::new(shared_rot_ref, src_pts.len());
                 while queue.len() < target_frontier {
                     let Some(node) = queue.pop() else {
                         break;
@@ -5898,7 +7152,7 @@ impl Bbs3dLocalizer {
                         queue.clear();
                         break;
                     }
-                    if node.score < ctx.node_min_needed(node) {
+                    if node.score < warmup_cache.local_top_k.node_min_needed(&ctx, node) {
                         continue;
                     }
                     if node.level == 0 {
@@ -5968,7 +7222,7 @@ impl Bbs3dLocalizer {
                                 };
                                 scope.spawn(move || {
                                     let mut cache = reused_cache
-                                        .unwrap_or_else(|| RotationCache::new(pyramid, scan_len));
+                                        .unwrap_or_else(|| RotationCache::new(shared_rot_ref, scan_len));
                                     run_bnb_worker(
                                         wq,
                                         Some(pool_ref),

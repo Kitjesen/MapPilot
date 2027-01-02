@@ -7,13 +7,13 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+pub use crate::types::{cosine_dot, normalize_vec, normalize_vec_in_place};
 use crate::types::{is_person_label, CandidateSnapshot, IdentityZone, ImageBgr};
 
 pub const REID_THRESHOLD_SPARSE: f64 = 0.55;
 pub const REID_THRESHOLD_DENSE: f64 = 0.70;
 pub const MOTION_PREDICT_DT: f64 = 0.3;
 
-pub const EMA_ALPHA: f64 = 0.4;
 pub const APPEARANCE_ALPHA: f64 = 0.1;
 const ONE_EURO_MIN_CUTOFF_HZ: f64 = 0.65;
 const ONE_EURO_BETA: f64 = 1.8;
@@ -51,33 +51,6 @@ pub fn is_stable_track_id(id: &str) -> bool {
     !trimmed.is_empty() && !trimmed.starts_with("det_")
 }
 
-#[inline]
-pub fn cosine_dot(a: &[f32], b: &[f32]) -> f64 {
-    if a.len() != b.len() || a.is_empty() {
-        return 0.0;
-    }
-    a.iter()
-        .zip(b.iter())
-        .map(|(&x, &y)| (x as f64) * (y as f64))
-        .sum()
-}
-
-pub fn normalize_vec(v: &[f32]) -> Option<Vec<f32>> {
-    if v.is_empty() || !v.iter().all(|x| x.is_finite()) {
-        return None;
-    }
-    let norm = v
-        .iter()
-        .map(|&x| (x as f64) * (x as f64))
-        .sum::<f64>()
-        .sqrt();
-    if norm <= 0.0 {
-        return None;
-    }
-    let inv = (1.0 / norm) as f32;
-    Some(v.iter().map(|&x| x * inv).collect())
-}
-
 pub fn normalize_dino(v: &[f32]) -> Result<Vec<f32>, &'static str> {
     if v.is_empty() {
         return Err("empty dino feature");
@@ -86,6 +59,22 @@ pub fn normalize_dino(v: &[f32]) -> Result<Vec<f32>, &'static str> {
         return Err("provided DINO appearance feature must have 384 values");
     }
     normalize_vec(v).ok_or("invalid provided DINO appearance feature")
+}
+
+fn ema_blend_in_place(dst: &mut Option<Vec<f32>>, src: &[f32], alpha: f64) {
+    match dst {
+        Some(prev) if prev.len() == src.len() => {
+            let a = alpha as f32;
+            let b = (1.0 - alpha) as f32;
+            for (o, &n) in prev.iter_mut().zip(src.iter()) {
+                *o = a * n + b * *o;
+            }
+            if !normalize_vec_in_place(prev) {
+                prev.copy_from_slice(src);
+            }
+        }
+        _ => *dst = Some(src.to_vec()),
+    }
 }
 
 /// Adaptive 1-Euro smoothing factor scaled by target speed (m/s) and detection confidence.
@@ -138,9 +127,7 @@ pub struct PendingIdentity {
     pub crop: ImageBgr,
     pub reference_crop: ImageBgr,
     pub reference_crops: Vec<ImageBgr>,
-    pub reference_timestamps: Vec<Option<f64>>,
     pub crops: Vec<ImageBgr>,
-    pub crop_timestamps: Vec<Option<f64>>,
     pub feature: Vec<f32>,
     pub score: f64,
 }
@@ -190,7 +177,7 @@ pub struct PersonTracker {
     reacquire_count: usize,
     reacquire_ts: Option<f64>,
     reacquire_pos: Option<[f64; 3]>,
-    reacquire_crops: Vec<(ImageBgr, Option<f64>)>,
+    reacquire_crops: Vec<ImageBgr>,
     reference_crop: Option<ImageBgr>,
     reference_views: Vec<identity::ReferenceView>,
     pending_identity: Option<PendingIdentity>,
@@ -502,12 +489,13 @@ impl PersonTracker {
             return false;
         }
 
-        // Refresh timestamps of currently visible co-bystanders and expire timed-out ones even when target is hidden.
-        if let Some(frame_ts) = persons
+        let frame_ts = persons
             .iter()
             .filter_map(|p| valid_ts(p.ts))
-            .reduce(f64::max)
-        {
+            .reduce(f64::max);
+
+        // Refresh timestamps of currently visible co-bystanders and expire timed-out ones even when target is hidden.
+        if let Some(fts) = frame_ts {
             let cur_id_ref = self
                 .person
                 .as_ref()
@@ -524,18 +512,30 @@ impl PersonTracker {
                 }
             }
             self.co_visible_ids
-                .retain(|_, ts| frame_ts - *ts <= self.lost_timeout);
+                .retain(|_, ts| fts - *ts <= self.lost_timeout);
         }
 
         let visible_ids: HashSet<&str> = persons.iter().map(|p| p.id.as_str()).collect();
+        let visible_ts: HashMap<&str, Option<f64>> = persons
+            .iter()
+            .map(|p| (p.id.as_str(), valid_ts(p.ts)))
+            .collect();
         let cur_id = self
             .person
             .as_ref()
             .and_then(|p| p.obj_id.as_deref())
             .unwrap_or("")
             .to_owned();
-        self.identity_retry_until
-            .retain(|k, _| visible_ids.contains(k.as_str()) || k == &cur_id);
+        // Prune vanished tracks and expired backoffs (t >= until) so recovered tracks can re-enter Green paths.
+        self.identity_retry_until.retain(|k, until| {
+            if let Some(&cand_ts) = visible_ts.get(k.as_str()) {
+                cand_ts.is_none_or(|t| t < *until)
+            } else if k == &cur_id {
+                frame_ts.is_none_or(|t| t < *until)
+            } else {
+                false
+            }
+        });
         self.identity_retry_state
             .retain(|k, _| visible_ids.contains(k.as_str()) || k == &cur_id);
         if self
@@ -567,15 +567,22 @@ impl PersonTracker {
             return false;
         }
 
-        let Some(matched_idx) = self.match_person(&persons, rgb_frame, now_mono) else {
+        let Some((matched_idx, precomputed_dino)) = self.match_person(&persons, rgb_frame, now_mono)
+        else {
             return false;
         };
         let matched = persons[matched_idx];
         let crowd_overlap = persons.iter().enumerate().any(|(i, p)| {
             i != matched_idx && bbox_iou_f64(p.bbox, matched.bbox) > CROWD_OVERLAP_IOU
         });
-        self.observation_accepted =
-            self.update_tracked(matched, rgb_frame, crowd_overlap, now_wall, now_mono);
+        self.observation_accepted = self.update_tracked(
+            matched,
+            precomputed_dino,
+            rgb_frame,
+            crowd_overlap,
+            now_wall,
+            now_mono,
+        );
         self.pending_verified_commit = false;
         if self.observation_accepted {
             self.remember_co_visible(&persons, matched);
@@ -626,7 +633,7 @@ impl PersonTracker {
         persons: &[&CandidateSnapshot],
         rgb_frame: Option<&ImageBgr>,
         now_mono: f64,
-    ) -> Option<usize> {
+    ) -> Option<(usize, Option<Vec<f32>>)> {
         if self.has_identity_reference() {
             return self.match_dino(persons, rgb_frame, now_mono);
         }
@@ -641,7 +648,7 @@ impl PersonTracker {
                 if p.id == person_obj_id {
                     self.reset_reacquire();
                     self.last_identity_zone = IdentityZone::Green;
-                    return Some(idx);
+                    return Some((idx, None));
                 }
             }
         }
@@ -678,7 +685,7 @@ impl PersonTracker {
         if person_obj_id.is_empty() && !motion_candidates.is_empty() {
             self.reset_reacquire();
             return if motion_candidates.len() == 1 {
-                Some(motion_candidates[0].1)
+                Some((motion_candidates[0].1, None))
             } else {
                 None
             };
@@ -690,7 +697,7 @@ impl PersonTracker {
             .collect();
         if motion_candidates.len() == 1 && anon.len() == 1 {
             self.reset_reacquire();
-            return Some(anon[0]);
+            return Some((anon[0], None));
         }
 
         if rgb_frame.is_some() {
@@ -716,12 +723,13 @@ impl PersonTracker {
                         return None;
                     }
                     self.reid_stats.clip_fallback += 1;
-                    return Some(idx);
+                    return Some((idx, None));
                 }
             }
         }
 
         self.motion_reacquire(persons, &motion_candidates)
+            .map(|idx| (idx, None))
     }
 
     fn motion_reacquire(
@@ -777,9 +785,174 @@ impl PersonTracker {
             .retain(|_, v| ts - *v <= self.lost_timeout);
     }
 
+    fn update_kinematics(
+        &mut self,
+        np: [f64; 3],
+        obs_ts: Option<f64>,
+        confidence: f64,
+        dino_active: bool,
+    ) -> bool {
+        let old_smoothed = self.person.as_ref().and_then(|p| p.position);
+        let old_raw = self
+            .person
+            .as_ref()
+            .and_then(|p| p.last_raw_pos)
+            .or(old_smoothed);
+        if let Some(os) = old_smoothed {
+            let mut after_gap = false;
+            let mut pos_dt = 0.067_f64;
+            if let (Some(ts), Some(pts), Some(oraw)) = (obs_ts, self.last_raw_pos_ts, old_raw) {
+                let dt = ts - pts;
+                if (np[0] - oraw[0]).hypot(np[1] - oraw[1]) > MAX_PERSON_SPEED * dt + POSITION_NOISE
+                {
+                    self.observation_reason = "position_rejected".to_owned();
+                    if dino_active || self.has_dino {
+                        self.dino_event = "position_rejected".to_owned();
+                    }
+                    return false;
+                }
+                pos_dt = dt;
+                after_gap = dt > REACQUIRE_GAP;
+                if let Some(ref mut p) = self.person {
+                    if after_gap {
+                        p.velocity = [0.0, 0.0];
+                        p.filtered_speed_mps = 0.0;
+                    } else {
+                        // Clamp minimum dt and speed so burst sensor timestamps cannot explode velocity.
+                        let dt_vel = dt.max(0.05);
+                        let mut ivx = (np[0] - oraw[0]) / dt_vel;
+                        let mut ivy = (np[1] - oraw[1]) / dt_vel;
+                        let ispd = ivx.hypot(ivy);
+                        if ispd > MAX_PERSON_SPEED {
+                            let s = MAX_PERSON_SPEED / ispd;
+                            ivx *= s;
+                            ivy *= s;
+                        }
+                        p.velocity = [
+                            ivx * 0.3 + p.velocity[0] * 0.7,
+                            ivy * 0.3 + p.velocity[1] * 0.7,
+                        ];
+                        // One Euro derivative low-pass filter guards cutoff against transient jitter spikes.
+                        let tau_d = 1.0 / (2.0 * std::f64::consts::PI * ONE_EURO_D_CUTOFF_HZ);
+                        let alpha_d =
+                            (1.0 / (1.0 + tau_d / pos_dt.clamp(0.01, 1.0))).clamp(0.05, 0.70);
+                        p.filtered_speed_mps = alpha_d * ispd.min(MAX_PERSON_SPEED)
+                            + (1.0 - alpha_d) * p.filtered_speed_mps;
+                    }
+                }
+            }
+            let speed = self.person.as_ref().map_or(0.0, |p| p.filtered_speed_mps);
+            let a = if after_gap || !self.observation_context_valid {
+                1.0
+            } else {
+                one_euro_alpha(pos_dt, speed, confidence)
+            };
+            if let Some(ref mut p) = self.person {
+                p.position = Some([
+                    a * np[0] + (1.0 - a) * os[0],
+                    a * np[1] + (1.0 - a) * os[1],
+                    a * np[2] + (1.0 - a) * os[2],
+                ]);
+            }
+        } else if let Some(ref mut p) = self.person {
+            p.position = Some(np);
+            p.velocity = [0.0, 0.0];
+            p.filtered_speed_mps = 0.0;
+        }
+        if let Some(ref mut p) = self.person {
+            p.last_raw_pos = Some(np);
+            self.last_raw_pos_ts = obs_ts;
+        }
+        true
+    }
+
+    fn update_appearance_features(
+        &mut self,
+        obj: &CandidateSnapshot,
+        fresh_dino: Option<&[f32]>,
+        verified_commit: bool,
+        crowd_overlap: bool,
+        dino_active: bool,
+    ) {
+        let allow_blend = verified_commit || (!crowd_overlap && obj.confidence >= 0.55);
+        let app_alpha = if verified_commit {
+            APPEARANCE_ALPHA
+        } else {
+            dynamic_app_alpha(obj.confidence)
+        };
+        let person = self.person.as_mut().expect("person exists");
+
+        if !dino_active {
+            if let Some(clip_feat) = obj.clip_feature.as_deref().and_then(normalize_vec) {
+                if person.appearance.is_none() {
+                    person.appearance = Some(clip_feat);
+                } else if allow_blend && app_alpha > 0.0 {
+                    ema_blend_in_place(&mut person.appearance, &clip_feat, app_alpha);
+                }
+            }
+        }
+        if let Some(dino_feat) = fresh_dino {
+            if person.dino_feat.is_none() {
+                person.dino_feat = Some(dino_feat.to_vec());
+            } else if allow_blend && app_alpha > 0.0 {
+                ema_blend_in_place(&mut person.dino_feat, dino_feat, app_alpha);
+            }
+        }
+    }
+
+    fn maybe_record_local_view(
+        &mut self,
+        new_id: &str,
+        confidence: f64,
+        crowd_overlap: bool,
+        fresh_dino: Option<&[f32]>,
+    ) {
+        // Strict Dual-Memory local_views write gate: stable ID >= 3 consecutive hits, active Green,
+        // strong anchor floor, high confidence, no overlap, no pending/backoff, novel angle (< 0.95 dup).
+        if !(is_stable_track_id(new_id)
+            && self.consecutive_id_hits >= LOCAL_VIEW_CONFIRM_HITS
+            && self.last_identity_zone == IdentityZone::Green
+            && confidence >= LOCAL_VIEW_MIN_CONFIDENCE
+            && !crowd_overlap
+            && self.pending_identity.is_none()
+            && !self.identity_retry_until.contains_key(new_id))
+        {
+            return;
+        }
+        let Some(feat) = fresh_dino else {
+            return;
+        };
+        let Some(ref mut person) = self.person else {
+            return;
+        };
+        let Some(ref anchor) = person.dino_reference else {
+            return;
+        };
+        let anchor_sim = cosine_dot(anchor, feat);
+        if anchor_sim < self.dino_min_similarity.max(0.65) {
+            return;
+        }
+        let dup = anchor_sim >= LOCAL_VIEW_MAX_DUP_SIM
+            || person
+                .dino_verified_views
+                .iter()
+                .any(|v| cosine_dot(v, feat) >= LOCAL_VIEW_MAX_DUP_SIM)
+            || person
+                .dino_local_views
+                .iter()
+                .any(|v| cosine_dot(v, feat) >= LOCAL_VIEW_MAX_DUP_SIM);
+        if !dup {
+            person.dino_local_views.push(feat.to_vec());
+            if person.dino_local_views.len() > MAX_LOCAL_VIEWS {
+                person.dino_local_views.remove(0);
+            }
+        }
+    }
+
     fn update_tracked(
         &mut self,
         obj: &CandidateSnapshot,
+        precomputed_dino: Option<Vec<f32>>,
         rgb_frame: Option<&ImageBgr>,
         crowd_overlap: bool,
         now_wall: f64,
@@ -796,81 +969,9 @@ impl PersonTracker {
 
         let new_pos = valid_pos(obj.position);
         let dino_active = self.has_identity_reference();
-
         if let Some(np) = new_pos {
-            let old_smoothed = self.person.as_ref().and_then(|p| p.position);
-            let old_raw = self
-                .person
-                .as_ref()
-                .and_then(|p| p.last_raw_pos)
-                .or(old_smoothed);
-            if let Some(os) = old_smoothed {
-                let mut after_gap = false;
-                let mut pos_dt = 0.067_f64;
-                if let (Some(ts), Some(pts), Some(oraw)) = (obs_ts, self.last_raw_pos_ts, old_raw) {
-                    let dt = ts - pts;
-                    if (np[0] - oraw[0]).hypot(np[1] - oraw[1])
-                        > MAX_PERSON_SPEED * dt + POSITION_NOISE
-                    {
-                        self.observation_reason = "position_rejected".to_owned();
-                        if dino_active || self.has_dino {
-                            self.dino_event = "position_rejected".to_owned();
-                        }
-                        return false;
-                    }
-                    pos_dt = dt;
-                    after_gap = dt > REACQUIRE_GAP;
-                    if let Some(ref mut p) = self.person {
-                        if after_gap {
-                            p.velocity = [0.0, 0.0];
-                            p.filtered_speed_mps = 0.0;
-                        } else {
-                            // Clamp minimum dt and speed so burst sensor timestamps cannot explode velocity.
-                            let dt_vel = dt.max(0.05);
-                            let mut ivx = (np[0] - oraw[0]) / dt_vel;
-                            let mut ivy = (np[1] - oraw[1]) / dt_vel;
-                            let ispd = ivx.hypot(ivy);
-                            if ispd > MAX_PERSON_SPEED {
-                                let s = MAX_PERSON_SPEED / ispd;
-                                ivx *= s;
-                                ivy *= s;
-                            }
-                            p.velocity = [
-                                ivx * 0.3 + p.velocity[0] * 0.7,
-                                ivy * 0.3 + p.velocity[1] * 0.7,
-                            ];
-                            // One Euro derivative low-pass filter guards cutoff against transient jitter spikes.
-                            let tau_d = 1.0 / (2.0 * std::f64::consts::PI * ONE_EURO_D_CUTOFF_HZ);
-                            let alpha_d = (1.0 / (1.0 + tau_d / pos_dt.clamp(0.01, 1.0))).clamp(0.05, 0.70);
-                            p.filtered_speed_mps = alpha_d * ispd.min(MAX_PERSON_SPEED)
-                                + (1.0 - alpha_d) * p.filtered_speed_mps;
-                        }
-                    }
-                }
-                let speed = self
-                    .person
-                    .as_ref()
-                    .map_or(0.0, |p| p.filtered_speed_mps);
-                let a = if after_gap || !self.observation_context_valid {
-                    1.0
-                } else {
-                    one_euro_alpha(pos_dt, speed, obj.confidence)
-                };
-                if let Some(ref mut p) = self.person {
-                    p.position = Some([
-                        a * np[0] + (1.0 - a) * os[0],
-                        a * np[1] + (1.0 - a) * os[1],
-                        a * np[2] + (1.0 - a) * os[2],
-                    ]);
-                }
-            } else if let Some(ref mut p) = self.person {
-                p.position = Some(np);
-                p.velocity = [0.0, 0.0];
-                p.filtered_speed_mps = 0.0;
-            }
-            if let Some(ref mut p) = self.person {
-                p.last_raw_pos = Some(np);
-                self.last_raw_pos_ts = obs_ts;
+            if !self.update_kinematics(np, obs_ts, obj.confidence, dino_active) {
+                return false;
             }
         }
 
@@ -927,100 +1028,30 @@ impl PersonTracker {
             }
         }
 
-        let fresh_dino_norm = obj
-            .dino_feature
-            .as_deref()
-            .and_then(|v| normalize_dino(v).ok());
+        let fresh_dino_norm = precomputed_dino.or_else(|| {
+            obj.dino_feature
+                .as_deref()
+                .and_then(|v| normalize_dino(v).ok())
+        });
         if verified_commit.is_some() {
             if let (Some(frame), Some(feature)) = (rgb_frame, fresh_dino_norm.as_deref()) {
-                self.retain_reference_crop(frame, obj.bbox, feature, obs_ts);
+                self.retain_reference_crop(frame, obj.bbox, feature);
             }
         }
 
-        let allow_app_blend =
-            verified_commit.is_some() || (!crowd_overlap && obj.confidence >= 0.55);
-        let app_alpha = if verified_commit.is_some() {
-            APPEARANCE_ALPHA
-        } else {
-            dynamic_app_alpha(obj.confidence)
-        };
-
-        if !dino_active {
-            if let Some(clip_feat) = obj.clip_feature.as_deref().and_then(normalize_vec) {
-                let person = self.person.as_mut().expect("person exists");
-                if let Some(ref old_app) = person.appearance {
-                    if allow_app_blend && app_alpha > 0.0 {
-                        let blended: Vec<f32> = clip_feat
-                            .iter()
-                            .zip(old_app.iter())
-                            .map(|(&n, &o)| {
-                                (app_alpha as f32) * n + ((1.0 - app_alpha) as f32) * o
-                            })
-                            .collect();
-                        person.appearance = normalize_vec(&blended).or(Some(blended));
-                    }
-                } else {
-                    person.appearance = Some(clip_feat);
-                }
-            }
-        }
-
-        if let Some(ref dino_feat) = fresh_dino_norm {
-            let person = self.person.as_mut().expect("person exists");
-            if let Some(ref prev) = person.dino_feat {
-                if allow_app_blend && app_alpha > 0.0 {
-                    let blended: Vec<f32> = dino_feat
-                        .iter()
-                        .zip(prev.iter())
-                        .map(|(&n, &o)| {
-                            (app_alpha as f32) * n + ((1.0 - app_alpha) as f32) * o
-                        })
-                        .collect();
-                    if let Some(normed) = normalize_vec(&blended) {
-                        person.dino_feat = Some(normed);
-                    }
-                }
-            } else {
-                person.dino_feat = Some(dino_feat.clone());
-            }
-        }
-
-        // Strict Dual-Memory local_views write gate: stable ID >= 3 consecutive hits, active Green,
-        // strong anchor floor, high confidence, no overlap, no pending/backoff, novel angle (< 0.95 dup).
-        if is_stable_track_id(new_id_trimmed)
-            && self.consecutive_id_hits >= LOCAL_VIEW_CONFIRM_HITS
-            && self.last_identity_zone == IdentityZone::Green
-            && obj.confidence >= LOCAL_VIEW_MIN_CONFIDENCE
-            && !crowd_overlap
-            && self.pending_identity.is_none()
-            && !self.identity_retry_until.contains_key(new_id_trimmed)
-        {
-            if let Some(ref feat) = fresh_dino_norm {
-                if let Some(ref mut person) = self.person {
-                    if let Some(ref anchor) = person.dino_reference {
-                        let anchor_sim = cosine_dot(anchor, feat);
-                        let floor = self.dino_min_similarity.max(0.65);
-                        if anchor_sim >= floor {
-                            let dup = anchor_sim >= LOCAL_VIEW_MAX_DUP_SIM
-                                || person
-                                    .dino_verified_views
-                                    .iter()
-                                    .any(|v| cosine_dot(v, feat) >= LOCAL_VIEW_MAX_DUP_SIM)
-                                || person
-                                    .dino_local_views
-                                    .iter()
-                                    .any(|v| cosine_dot(v, feat) >= LOCAL_VIEW_MAX_DUP_SIM);
-                            if !dup {
-                                person.dino_local_views.push(feat.clone());
-                                if person.dino_local_views.len() > MAX_LOCAL_VIEWS {
-                                    person.dino_local_views.remove(0);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        self.update_appearance_features(
+            obj,
+            fresh_dino_norm.as_deref(),
+            verified_commit.is_some(),
+            crowd_overlap,
+            dino_active,
+        );
+        self.maybe_record_local_view(
+            new_id_trimmed,
+            obj.confidence,
+            crowd_overlap,
+            fresh_dino_norm.as_deref(),
+        );
 
         if verified_commit.is_some() || self.verified_identity.is_some() {
             self.clear_verified_auth();

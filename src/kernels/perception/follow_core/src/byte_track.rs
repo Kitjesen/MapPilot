@@ -2,7 +2,7 @@
 
 use std::f64::consts::PI;
 
-use crate::types::{Detection2D, ImageBgr};
+use crate::types::{cosine_dot, normalize_vec, normalize_vec_in_place, Detection2D, ImageBgr};
 
 #[derive(Clone, Debug)]
 pub struct TrackState {
@@ -97,25 +97,32 @@ pub fn giou_f32(a: [f32; 4], b: [f32; 4]) -> f32 {
     (iou - (c_area - union) / c_area).clamp(-1.0, 1.0)
 }
 
-fn norm_embed(v: &[f32]) -> Option<Vec<f32>> {
-    if v.is_empty() || !v.iter().all(|x| x.is_finite()) {
-        return None;
-    }
-    let norm = v.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
-    if norm <= 1e-12 {
-        return None;
-    }
-    let inv = (1.0 / norm) as f32;
-    Some(v.iter().map(|&x| x * inv).collect())
-}
-
 #[inline]
 fn cos_dist(a: &[f32], b: &[f32]) -> Option<f64> {
     if a.is_empty() || a.len() != b.len() {
         return None;
     }
-    let dot: f64 = a.iter().zip(b.iter()).map(|(&x, &y)| (x as f64) * (y as f64)).sum();
-    Some((1.0 - dot).clamp(0.0, 1.0))
+    Some((1.0 - cosine_dot(a, b)).clamp(0.0, 1.0))
+}
+
+fn blend_unit_appearance(dst: &mut Option<Vec<f32>>, new_emb: &[f32], score: f32, low_thresh: f64) {
+    let sigma = low_thresh.clamp(0.0, 0.95);
+    let s = (score as f64).clamp(sigma, 1.0);
+    let alpha_t =
+        DA_ALPHA_BASE + (1.0 - DA_ALPHA_BASE) * (1.0 - (s - sigma) / (1.0 - sigma).max(1e-6));
+    match dst {
+        Some(old_emb) if old_emb.len() == new_emb.len() => {
+            let a = alpha_t as f32;
+            let b = (1.0 - alpha_t) as f32;
+            for (o, &n) in old_emb.iter_mut().zip(new_emb.iter()) {
+                *o = a * *o + b * n;
+            }
+            if !normalize_vec_in_place(old_emb) {
+                old_emb.copy_from_slice(new_emb);
+            }
+        }
+        _ => *dst = Some(new_emb.to_vec()),
+    }
 }
 
 /// Greedy class-aware NMS returning indices in descending score order per class.
@@ -386,6 +393,18 @@ impl CameraShiftEstimator {
         self.has_prev = false;
     }
 
+    pub(crate) fn seed(&mut self, img: &ImageBgr, detections: &[Detection2D]) {
+        if !img.is_valid() || img.width < 32 || img.height < 32 {
+            self.has_prev = false;
+            return;
+        }
+        self.fill_mid_and_small(img, detections);
+        std::mem::swap(&mut self.prev_small, &mut self.curr_small);
+        std::mem::swap(&mut self.prev_mid, &mut self.curr_mid);
+        self.prev_dims = (img.width, img.height);
+        self.has_prev = true;
+    }
+
     fn fill_mid_and_small(&mut self, img: &ImageBgr, detections: &[Detection2D]) {
         self.curr_mid.resize(CMC_FW * CMC_FH, 0);
         self.curr_small.resize(CMC_CW * CMC_CH, 0);
@@ -577,7 +596,8 @@ impl CameraShiftEstimator {
             let p_dx_c = (prior_shift[0] / sx_c).round().clamp(-30.0, 30.0) as isize;
             let p_dy_c = (prior_shift[1] / sy_c).round().clamp(-15.0, 15.0) as isize;
 
-            // Step 1: seed best_mad at prior so branch-and-bound aborts high-SAD shifts early.
+            // Step 1: seed best_mad at prior (exact argmin preserved) so branch-and-bound
+            // aborts high-SAD shifts after a few rows; center-out order tightens cutoff early.
             let mut best_dx_c = p_dx_c;
             let mut best_dy_c = p_dy_c;
             let mut best_mad_c = Self::mad_shift(
@@ -640,6 +660,7 @@ impl CameraShiftEstimator {
             }
 
             // Step 2: refine on 160x120 using branch-and-bound seeded at the coarse peak.
+            // Only the 4 neighbors of the final winner need exact MAD for sub-pixel interpolation.
             let prior_mag = prior_shift[0].hypot(prior_shift[1]);
             let (base_dx_f, base_dy_f) = (best_dx_c * 2, best_dy_c * 2);
             let mut best_dx_f = base_dx_f;
@@ -725,6 +746,7 @@ impl CameraShiftEstimator {
                 Self::mad_shift(&self.curr_mid, &self.prev_mid, CMC_FW, CMC_FH, dx, dy, 4)
             };
 
+            // Sub-pixel parabolic refinement around fine peak.
             if best_dx_f != 0 || best_dy_f != 0 {
                 let zero_mad = fine_lookup(0, 0);
                 if best_mad_f < zero_mad * 0.85 {
@@ -835,6 +857,22 @@ impl ByteTracker2D {
         self.camera_motion.reset();
     }
 
+    pub fn update_track_appearance(&mut self, track_id: i64, feat: &[f32], score: f32) {
+        let low_thresh = self.track_low_thresh;
+        let Some(tr) = self.tracks.iter_mut().find(|tr| tr.track_id == track_id) else {
+            return;
+        };
+        if let Some(normed) = normalize_vec(feat) {
+            blend_unit_appearance(&mut tr.appearance, &normed, score, low_thresh);
+        }
+    }
+
+    pub fn has_missed_tracks_with_appearance(&self) -> bool {
+        self.tracks
+            .iter()
+            .any(|tr| !tr.is_activated && tr.appearance.is_some())
+    }
+
     pub fn update(
         &mut self,
         detections: &[Detection2D],
@@ -934,10 +972,24 @@ impl ByteTracker2D {
                 0.0
             },
         ];
-        let cam_xf = frame.map(|img| {
-            self.camera_motion
-                .estimate_with_prior(img, detections, prior)
-        });
+        let cam_xf = if self.tracks.is_empty() {
+            if let Some(img) = frame {
+                if detections
+                    .iter()
+                    .any(|d| (d.score as f64) >= self.new_track_thresh)
+                {
+                    self.camera_motion.seed(img, detections);
+                } else {
+                    self.camera_motion.reset();
+                }
+            }
+            None
+        } else {
+            frame.map(|img| {
+                self.camera_motion
+                    .estimate_with_prior(img, detections, prior)
+            })
+        };
 
         let coast_damp = (-dt / 0.5).exp() as f32;
         for tr in &mut self.tracks {
@@ -988,6 +1040,18 @@ impl ByteTracker2D {
         let expire_limit = self.max_unobserved_s + 1e-9;
         self.tracks.retain(|tr| tr.unobserved_s <= expire_limit);
 
+        let mut det_embeds: Vec<Option<Vec<f32>>> = if detections
+            .iter()
+            .any(|d| d.dino_feature.is_some())
+        {
+            detections
+                .iter()
+                .map(|d| d.dino_feature.as_deref().and_then(normalize_vec))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         let mut high_idx = Vec::new();
         let mut low_idx = Vec::new();
         for (i, d) in detections.iter().enumerate() {
@@ -1004,6 +1068,7 @@ impl ByteTracker2D {
             &all_tracks,
             &high_idx,
             detections,
+            &det_embeds,
             self.match_thresh,
             obs_ts,
             true,
@@ -1020,6 +1085,7 @@ impl ByteTracker2D {
             &remaining_for_low,
             &low_idx,
             detections,
+            &det_embeds,
             self.low_match_thresh,
             obs_ts,
             false,
@@ -1038,6 +1104,7 @@ impl ByteTracker2D {
             &ocr_tracks,
             &unmatched_high,
             detections,
+            &det_embeds,
             self.match_thresh,
             obs_ts,
             false,
@@ -1056,6 +1123,7 @@ impl ByteTracker2D {
             &relink_tracks,
             &unmatched_after_ocr,
             detections,
+            &det_embeds,
             obs_ts,
         );
 
@@ -1084,7 +1152,7 @@ impl ByteTracker2D {
                     (0.0, [0.0; 2]),
                 ],
                 obs_hist_len: 1,
-                appearance: d.dino_feature.as_deref().and_then(norm_embed),
+                appearance: det_embeds.get_mut(di).and_then(Option::take),
             });
         }
 
@@ -1134,21 +1202,6 @@ impl ByteTracker2D {
         OCM_WEIGHT * (det.score as f64).max(0.0) * (0.5 - theta / PI)
     }
 
-    fn normalize_det_embeds(
-        det_indices: &[usize],
-        detections: &[Detection2D],
-    ) -> Option<Vec<Option<Vec<f32>>>> {
-        det_indices
-            .iter()
-            .any(|&di| detections[di].dino_feature.is_some())
-            .then(|| {
-                det_indices
-                    .iter()
-                    .map(|&di| detections[di].dino_feature.as_deref().and_then(norm_embed))
-                    .collect()
-            })
-    }
-
     fn apply_match_update(
         &mut self,
         ti: usize,
@@ -1160,7 +1213,8 @@ impl ByteTracker2D {
         let low_thresh = self.track_low_thresh;
         let tr = &mut self.tracks[ti];
         if tr.unobserved_s > 0.0 {
-            let inv_dt = 1.0 / tr.unobserved_s;
+            let dt = tr.unobserved_s.max(0.05);
+            let inv_dt = 1.0 / dt;
             let vel_alpha = 0.3 * (det.score as f64).clamp(0.15, 1.0);
             for k in 0..4 {
                 let measured = ((det.bbox[k] - tr.obs_bbox[k]) as f64) * inv_dt;
@@ -1174,21 +1228,7 @@ impl ByteTracker2D {
             }
         }
         if let Some(emb) = new_emb {
-            let sigma = low_thresh.clamp(0.0, 0.95);
-            let s = (det.score as f64).clamp(sigma, 1.0);
-            let alpha_t = DA_ALPHA_BASE
-                + (1.0 - DA_ALPHA_BASE) * (1.0 - (s - sigma) / (1.0 - sigma).max(1e-6));
-            tr.appearance = match tr.appearance.as_deref() {
-                Some(old_emb) if old_emb.len() == emb.len() => {
-                    let blended: Vec<f32> = old_emb
-                        .iter()
-                        .zip(emb.iter())
-                        .map(|(&o, &n)| (alpha_t as f32) * o + ((1.0 - alpha_t) as f32) * n)
-                        .collect();
-                    norm_embed(&blended).or_else(|| Some(emb.to_vec()))
-                }
-                _ => Some(emb.to_vec()),
-            };
+            blend_unit_appearance(&mut tr.appearance, emb, det.score, low_thresh);
         }
         tr.bbox = det.bbox;
         tr.obs_bbox = det.bbox;
@@ -1216,7 +1256,7 @@ impl ByteTracker2D {
         det_indices: &[usize],
         detections: &[Detection2D],
         max_cost: f64,
-        det_embeds: Option<&[Option<Vec<f32>>]>,
+        det_embeds: &[Option<Vec<f32>>],
         obs_ts: f64,
     ) -> Vec<usize> {
         let tc = track_indices.len();
@@ -1243,14 +1283,12 @@ impl ByteTracker2D {
             .iter()
             .take(tc)
             .enumerate()
-            .filter_map(|(lr, &lc)| {
-                (lc < dc && self.lsap_ws.assign[lr * dim + lc] <= max_cost)
-                    .then(|| (track_indices[lr], lc, det_indices[lc]))
-            })
+            .filter(|&(lr, &lc)| lc < dc && self.lsap_ws.assign[lr * dim + lc] <= max_cost)
+            .map(|(lr, &lc)| (track_indices[lr], lc, det_indices[lc]))
             .collect();
         for (ti, lc, di) in matches {
             self.lsap_ws.d_matched[lc] = true;
-            let new_emb = det_embeds.and_then(|v| v[lc].as_deref());
+            let new_emb = det_embeds.get(di).and_then(|v| v.as_deref());
             self.apply_match_update(ti, di, &detections[di], new_emb, obs_ts);
         }
         (0..dc)
@@ -1265,6 +1303,7 @@ impl ByteTracker2D {
         track_indices: &[usize],
         det_indices: &[usize],
         detections: &[Detection2D],
+        det_embeds: &[Option<Vec<f32>>],
         max_cost: f64,
         obs_ts: f64,
         use_ocm: bool,
@@ -1276,7 +1315,6 @@ impl ByteTracker2D {
         let tc = track_indices.len();
         let dc = det_indices.len();
         let dim = tc + dc;
-        let det_embeds = Self::normalize_det_embeds(det_indices, detections);
         self.lsap_ws.assign.resize(dim * dim, 0.0);
         self.lsap_ws.assign.fill(max_cost * 0.5_f64);
         for (r, &ti) in track_indices.iter().enumerate() {
@@ -1297,7 +1335,7 @@ impl ByteTracker2D {
                     let mut base_cost = raw_cost;
                     if let (Some(tr_emb), Some(det_emb)) = (
                         tr.appearance.as_deref(),
-                        det_embeds.as_ref().and_then(|v| v[c].as_deref()),
+                        det_embeds.get(di).and_then(|v| v.as_deref()),
                     ) {
                         if let Some(d_cos) = cos_dist(tr_emb, det_emb) {
                             if d_cos < BOT_EMB_THRESH && raw_cost < BOT_PROX_THRESH {
@@ -1319,7 +1357,7 @@ impl ByteTracker2D {
             det_indices,
             detections,
             max_cost,
-            det_embeds.as_deref(),
+            det_embeds,
             obs_ts,
         )
     }
@@ -1329,19 +1367,18 @@ impl ByteTracker2D {
         track_indices: &[usize],
         det_indices: &[usize],
         detections: &[Detection2D],
+        det_embeds: &[Option<Vec<f32>>],
         obs_ts: f64,
     ) -> Vec<usize> {
-        if track_indices.is_empty()
-            || det_indices.is_empty()
-            || !track_indices
-                .iter()
-                .any(|&ti| self.tracks[ti].appearance.is_some())
+        if track_indices.is_empty() || det_indices.is_empty() || det_embeds.is_empty() {
+            return det_indices.to_vec();
+        }
+        if !det_indices
+            .iter()
+            .any(|&di| det_embeds.get(di).is_some_and(Option::is_some))
         {
             return det_indices.to_vec();
         }
-        let Some(det_embeds) = Self::normalize_det_embeds(det_indices, detections) else {
-            return det_indices.to_vec();
-        };
         let tc = track_indices.len();
         let dc = det_indices.len();
         let dim = tc + dc;
@@ -1356,9 +1393,10 @@ impl ByteTracker2D {
                     self.lsap_ws.assign[base + c] = 1_000_000.0;
                     continue;
                 }
-                let (Some(tr_emb), Some(det_emb)) =
-                    (tr.appearance.as_deref(), det_embeds[c].as_deref())
-                else {
+                let (Some(tr_emb), Some(det_emb)) = (
+                    tr.appearance.as_deref(),
+                    det_embeds.get(di).and_then(|v| v.as_deref()),
+                ) else {
                     self.lsap_ws.assign[base + c] = 1_000_000.0;
                     continue;
                 };
@@ -1386,7 +1424,7 @@ impl ByteTracker2D {
             det_indices,
             detections,
             RELINK_MAX_COST,
-            Some(&det_embeds),
+            det_embeds,
             obs_ts,
         )
     }

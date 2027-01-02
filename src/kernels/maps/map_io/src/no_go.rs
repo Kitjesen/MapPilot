@@ -68,6 +68,130 @@ pub fn segment_intersects(
     true
 }
 
+#[inline(always)]
+fn segment_2d_intersects_aabb(
+    ax: f64,
+    ay: f64,
+    dx: f64,
+    dy: f64,
+    min_x: f64,
+    max_x: f64,
+    min_y: f64,
+    max_y: f64,
+) -> bool {
+    let mut enter = 0.0_f64;
+    let mut leave = 1.0_f64;
+    if dx == 0.0 {
+        if ax < min_x || ax > max_x {
+            return false;
+        }
+    } else {
+        let mut first = (min_x - ax) / dx;
+        let mut last = (max_x - ax) / dx;
+        if first > last {
+            std::mem::swap(&mut first, &mut last);
+        }
+        if first > enter {
+            enter = first;
+        }
+        if last < leave {
+            leave = last;
+        }
+        if enter > leave {
+            return false;
+        }
+    }
+    if dy == 0.0 {
+        if ay < min_y || ay > max_y {
+            return false;
+        }
+    } else {
+        let mut first = (min_y - ay) / dy;
+        let mut last = (max_y - ay) / dy;
+        if first > last {
+            std::mem::swap(&mut first, &mut last);
+        }
+        if first > enter {
+            enter = first;
+        }
+        if last < leave {
+            leave = last;
+        }
+        if enter > leave {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline(always)]
+fn swept_2d_exact(
+    region: &LtMapNoGoBox,
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+    r: f64,
+    radius2: f64,
+) -> bool {
+    let rx0 = region.min[0];
+    let rx1 = region.max[0];
+    let ry0 = region.min[1];
+    let ry1 = region.max[1];
+
+    // Exact AABB rejection on the 2D clipped segment without adding `r` to bounds.
+    let (seg_min_x, seg_max_x) = if ax <= bx { (ax, bx) } else { (bx, ax) };
+    if rx0 - seg_max_x > r || seg_min_x - rx1 > r {
+        return false;
+    }
+    let (seg_min_y, seg_max_y) = if ay <= by { (ay, by) } else { (by, ay) };
+    if ry0 - seg_max_y > r || seg_min_y - ry1 > r {
+        return false;
+    }
+
+    let dx = bx - ax;
+    let dy = by - ay;
+    // Fast Minkowski-box rejection: any point within L2 distance `r` of `R` lies inside
+    // `R` inflated by `r` in L_inf (1e-12 safety pad guards against 1-ULP boundary rounding).
+    let r_pad = r + r * 1.0e-12 + 1.0e-15;
+    if !segment_2d_intersects_aabb(ax, ay, dx, dy, rx0 - r_pad, rx1 + r_pad, ry0 - r_pad, ry1 + r_pad)
+    {
+        return false;
+    }
+    // Fast interior/arm acceptance: hitting the uninflated box or its flat side slabs is exact.
+    if segment_2d_intersects_aabb(ax, ay, dx, dy, rx0, rx1, ry0, ry1) {
+        return true;
+    }
+
+    for (px, py) in [(ax, ay), (bx, by)] {
+        let ex = px - px.clamp(rx0, rx1);
+        let ey = py - py.clamp(ry0, ry1);
+        if ex * ex + ey * ey <= radius2 {
+            return true;
+        }
+    }
+
+    let length2 = dx * dx + dy * dy;
+    let inv_len2 = if length2 > 0.0 { 1.0 / length2 } else { 0.0 };
+    for x in [rx0, rx1] {
+        let ux = x - ax;
+        for y in [ry0, ry1] {
+            let uy = y - ay;
+            let t = if length2 > 0.0 {
+                ((ux * dx + uy * dy) * inv_len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let ex = ux - t * dx;
+            let ey = uy - t * dy;
+            if ex * ex + ey * ey <= radius2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[inline]
 pub fn swept_cylinder_intersects(
     region: &LtMapNoGoBox,
@@ -77,71 +201,52 @@ pub fn swept_cylinder_intersects(
     below: f64,
     above: f64,
 ) -> bool {
-    let mut enter = 0.0_f64;
-    let mut leave = 1.0_f64;
+    let r = radius.abs();
+    let (seg_min_x, seg_max_x) = if from[0] <= to[0] {
+        (from[0], to[0])
+    } else {
+        (to[0], from[0])
+    };
+    if region.min[0] - seg_max_x > r || seg_min_x - region.max[0] > r {
+        return false;
+    }
+    let (seg_min_y, seg_max_y) = if from[1] <= to[1] {
+        (from[1], to[1])
+    } else {
+        (to[1], from[1])
+    };
+    if region.min[1] - seg_max_y > r || seg_min_y - region.max[1] > r {
+        return false;
+    }
+
     let dz = to[2] - from[2];
     if dz == 0.0 {
         if from[2] + above < region.min[2] || from[2] - below > region.max[2] {
             return false;
         }
-    } else {
-        let mut first = (region.min[2] - above - from[2]) / dz;
-        let mut last = (region.max[2] + below - from[2]) / dz;
-        if first > last {
-            std::mem::swap(&mut first, &mut last);
-        }
-        enter = enter.max(first);
-        leave = leave.min(last);
-        if enter > leave {
-            return false;
-        }
+        return swept_2d_exact(region, from[0], from[1], to[0], to[1], r, radius * radius);
     }
 
-    let a = [
-        from[0] + enter * (to[0] - from[0]),
-        from[1] + enter * (to[1] - from[1]),
-        0.0,
-    ];
-    let b = [
-        from[0] + leave * (to[0] - from[0]),
-        from[1] + leave * (to[1] - from[1]),
-        0.0,
-    ];
-    let flat = LtMapNoGoBox {
-        min: [region.min[0], region.min[1], -1.0],
-        max: [region.max[0], region.max[1], 1.0],
-    };
-    if segment_intersects(&flat, a, b, [0.0; 3]) {
-        return true;
+    let mut enter = 0.0_f64;
+    let mut leave = 1.0_f64;
+    let mut first = (region.min[2] - above - from[2]) / dz;
+    let mut last = (region.max[2] + below - from[2]) / dz;
+    if first > last {
+        std::mem::swap(&mut first, &mut last);
+    }
+    enter = enter.max(first);
+    leave = leave.min(last);
+    if enter > leave {
+        return false;
     }
 
-    let radius2 = radius * radius;
-    for p in [a, b] {
-        let dx = p[0] - p[0].clamp(region.min[0], region.max[0]);
-        let dy = p[1] - p[1].clamp(region.min[1], region.max[1]);
-        if dx * dx + dy * dy <= radius2 {
-            return true;
-        }
-    }
-
-    let dx = b[0] - a[0];
-    let dy = b[1] - a[1];
-    let length2 = dx * dx + dy * dy;
-    for x in [region.min[0], region.max[0]] {
-        for y in [region.min[1], region.max[1]] {
-            let t = if length2 > 0.0 {
-                (((x - a[0]) * dx + (y - a[1]) * dy) / length2).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let ex = x - a[0] - t * dx;
-            let ey = y - a[1] - t * dy;
-            if ex * ex + ey * ey <= radius2 {
-                return true;
-            }
-        }
-    }
-    false
+    let dx = to[0] - from[0];
+    let dy = to[1] - from[1];
+    let ax = from[0] + enter * dx;
+    let ay = from[1] + enter * dy;
+    let bx = from[0] + leave * dx;
+    let by = from[1] + leave * dy;
+    swept_2d_exact(region, ax, ay, bx, by, r, radius * radius)
 }
 
 #[inline]
@@ -153,9 +258,183 @@ pub fn any_swept_cylinder_intersects(
     below: f64,
     above: f64,
 ) -> bool {
-    regions
-        .iter()
-        .any(|r| swept_cylinder_intersects(r, from, to, radius, below, above))
+    if regions.is_empty() {
+        return false;
+    }
+    let r = radius.abs();
+    let radius2 = radius * radius;
+    let r_pad = r + r * 1.0e-12 + 1.0e-15;
+    let (seg_min_x, seg_max_x) = if from[0] <= to[0] {
+        (from[0], to[0])
+    } else {
+        (to[0], from[0])
+    };
+    let (seg_min_y, seg_max_y) = if from[1] <= to[1] {
+        (from[1], to[1])
+    } else {
+        (to[1], from[1])
+    };
+    let (seg_min_z, seg_max_z) = if from[2] <= to[2] {
+        (from[2], to[2])
+    } else {
+        (to[2], from[2])
+    };
+    let z_lo = seg_min_z - below;
+    let z_hi = seg_max_z + above;
+    let dx = to[0] - from[0];
+    let dy = to[1] - from[1];
+    let dz = to[2] - from[2];
+
+    if dz == 0.0 {
+        // Hoist 2D reciprocals once for horizontal segments (the overwhelmingly common case).
+        let inv_dx = if dx != 0.0 { 1.0 / dx } else { 0.0 };
+        let inv_dy = if dy != 0.0 { 1.0 / dy } else { 0.0 };
+        let length2 = dx * dx + dy * dy;
+        let inv_len2 = if length2 > 0.0 { 1.0 / length2 } else { 0.0 };
+        let ax = from[0];
+        let ay = from[1];
+        let bx = to[0];
+        let by = to[1];
+        for region in regions {
+            if region.min[1] - seg_max_y > r
+                || seg_min_y - region.max[1] > r
+                || region.min[0] - seg_max_x > r
+                || seg_min_x - region.max[0] > r
+                || z_hi < region.min[2]
+                || z_lo > region.max[2]
+            {
+                continue;
+            }
+            let rx0 = region.min[0];
+            let rx1 = region.max[0];
+            let ry0 = region.min[1];
+            let ry1 = region.max[1];
+            // Compute 2D slab interval against expanded box `[rx0 - r_pad, rx1 + r_pad] x ...`
+            // using hoisted `inv_dx` / `inv_dy` (zero divisions per box).
+            let mut enter = 0.0_f64;
+            let mut leave = 1.0_f64;
+            if dx != 0.0 {
+                let mut t0 = (rx0 - r_pad - ax) * inv_dx;
+                let mut t1 = (rx1 + r_pad - ax) * inv_dx;
+                if t0 > t1 {
+                    std::mem::swap(&mut t0, &mut t1);
+                }
+                enter = enter.max(t0);
+                leave = leave.min(t1);
+                if enter > leave {
+                    continue;
+                }
+            }
+            if dy != 0.0 {
+                let mut t0 = (ry0 - r_pad - ay) * inv_dy;
+                let mut t1 = (ry1 + r_pad - ay) * inv_dy;
+                if t0 > t1 {
+                    std::mem::swap(&mut t0, &mut t1);
+                }
+                enter = enter.max(t0);
+                leave = leave.min(t1);
+                if enter > leave {
+                    continue;
+                }
+            }
+            // Fast accept on uninflated box using hoisted reciprocals.
+            let mut c_enter = 0.0_f64;
+            let mut c_leave = 1.0_f64;
+            let mut hit_core = true;
+            if dx == 0.0 {
+                if ax < rx0 || ax > rx1 {
+                    hit_core = false;
+                }
+            } else {
+                let mut t0 = (rx0 - ax) * inv_dx;
+                let mut t1 = (rx1 - ax) * inv_dx;
+                if t0 > t1 {
+                    std::mem::swap(&mut t0, &mut t1);
+                }
+                c_enter = c_enter.max(t0);
+                c_leave = c_leave.min(t1);
+                if c_enter > c_leave {
+                    hit_core = false;
+                }
+            }
+            if hit_core {
+                if dy == 0.0 {
+                    if ay < ry0 || ay > ry1 {
+                        hit_core = false;
+                    }
+                } else {
+                    let mut t0 = (ry0 - ay) * inv_dy;
+                    let mut t1 = (ry1 - ay) * inv_dy;
+                    if t0 > t1 {
+                        std::mem::swap(&mut t0, &mut t1);
+                    }
+                    c_enter = c_enter.max(t0);
+                    c_leave = c_leave.min(t1);
+                    if c_enter > c_leave {
+                        hit_core = false;
+                    }
+                }
+            }
+            if hit_core {
+                return true;
+            }
+            for (px, py) in [(ax, ay), (bx, by)] {
+                let ex = px - px.clamp(rx0, rx1);
+                let ey = py - py.clamp(ry0, ry1);
+                if ex * ex + ey * ey <= radius2 {
+                    return true;
+                }
+            }
+            for x in [rx0, rx1] {
+                let ux = x - ax;
+                for y in [ry0, ry1] {
+                    let uy = y - ay;
+                    let t = if length2 > 0.0 {
+                        ((ux * dx + uy * dy) * inv_len2).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let ex = ux - t * dx;
+                    let ey = uy - t * dy;
+                    if ex * ex + ey * ey <= radius2 {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    let inv_dz = 1.0 / dz;
+    for region in regions {
+        if region.min[1] - seg_max_y > r
+            || seg_min_y - region.max[1] > r
+            || region.min[0] - seg_max_x > r
+            || seg_min_x - region.max[0] > r
+            || z_hi < region.min[2]
+            || z_lo > region.max[2]
+        {
+            continue;
+        }
+        let mut first = (region.min[2] - above - from[2]) * inv_dz;
+        let mut last = (region.max[2] + below - from[2]) * inv_dz;
+        if first > last {
+            std::mem::swap(&mut first, &mut last);
+        }
+        let enter = 0.0_f64.max(first);
+        let leave = 1.0_f64.min(last);
+        if enter > leave {
+            continue;
+        }
+        let ax = from[0] + enter * dx;
+        let ay = from[1] + enter * dy;
+        let bx = from[0] + leave * dx;
+        let by = from[1] + leave * dy;
+        if swept_2d_exact(region, ax, ay, bx, by, r, radius2) {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn validate_no_go_polygon(polygon: &[[f64; 2]]) -> MapResult<()> {

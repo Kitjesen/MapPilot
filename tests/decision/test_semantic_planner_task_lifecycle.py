@@ -8,7 +8,6 @@ from unittest.mock import Mock
 import pytest
 
 from decision.modules.semantic_planner import SemanticPlannerModule
-from decision.modules.visual_servo import VisualServoModule
 from nav.services.goals import GoalService
 from runtime.msgs.geometry import Pose, PoseStamped, Vector3
 from runtime.msgs.nav import (
@@ -53,9 +52,7 @@ def planner(monkeypatch):
     service.on_system_modules({"nav.commands": commands})
     service.setup()
     module.setup()
-    visual = VisualServoModule()
-    module.on_system_modules({"nav.commands": commands, "VisualServoModule": visual})
-    module._test_visual = visual
+    module.on_system_modules({"nav.commands": commands})
     module.nav_command.subscribe(service.goal_command._deliver)
     service.goal_status.subscribe(module.goal_status._deliver)
     service.task_status.subscribe(module.navigation_goal_status._deliver)
@@ -67,7 +64,6 @@ def planner(monkeypatch):
         (goals if cmd["action"] == "goto" else cancels).append(cmd)
     module.nav_command.subscribe(collect)
     module.planner_status._add_callback(statuses.append)
-    module.servo_target._add_callback(servo.append)
     module._on_robot_pose(PoseStamped(Pose(), ts=100.0, frame_id="map"))
     module._on_scene_graph(_scene())
     yield module, goals, cancels, statuses, servo
@@ -117,22 +113,6 @@ def _native(module, state, *, command=None, sequence=1, request_id=None, boot_id
 
 def _failed():
     return NavigationState(boot_id="test-nav", sequence=1, lifecycle_state=NavigationLifecycle.FAILED)
-
-
-def test_follow_handoff_cannot_resurrect_previous_scene_goal(planner):
-    module, goals, _, _, servo = planner
-    module._on_instruction("find chair")
-    assert len(goals) == 1
-
-    module._on_instruction("follow person")
-    module._goal_resolver.fast_resolve.return_value.position = [3, 0, 0]
-    module._on_scene_graph(_scene())
-
-    assert module._test_visual.get_servo_status()["target"] == "person"
-    assert module._follow_ref["follow_task_id"]
-    assert servo == []
-    assert len(goals) == 1
-    assert module._current_goal_pose is None
 
 
 def test_new_unresolved_instruction_cannot_reuse_previous_goal(planner):
@@ -474,54 +454,6 @@ def test_failed_cancelled_goal_cannot_restart_on_next_scene(planner):
     assert statuses[-1] == "NAVIGATION_FAILED"
 
 
-def test_new_goal_stops_prior_visual_following(planner):
-    module, goals, _, _, servo = planner
-    module.instruction._deliver("follow person")
-    ref = module._follow_ref.copy()
-    module.instruction._deliver("find chair")
-    assert servo == []
-    assert module._test_visual.get_follow_task(ref["follow_task_id"], ref["product_session_id"])["terminal"]
-    assert len(goals) == 1
-
-
-def test_owned_follow_cancel_waits_for_its_native_child_terminal(planner):
-    module, _, _, _, _ = planner
-    module._on_instruction("follow person", owner_id="agent-follow")
-    ref = module._follow_ref.copy()
-    visual = module._test_visual
-    child_id = "follow-child-1"
-    with visual._state_lock:
-        visual._navigation_tasks.add(child_id)
-        visual._navigation_task_id = child_id
-        visual._navigation_state = "path_active"
-        visual._follow_tasks[ref["follow_task_id"]]["children"][child_id] = {
-            "state": "path_active",
-            "terminal": False,
-            "cancel_state": "none",
-        }
-
-    assert module.cancel_owned_instruction("agent-follow", "agent_user_cancel") is True
-    pending = module.owned_instruction_status("agent-follow")
-    assert pending["state"] == "CANCELLING"
-    assert pending["stop_confirmed"] is False
-    assert pending["follow_task_id"] == ref["follow_task_id"]
-
-    visual._on_navigation_goal_status(NavigationGoalStatus(
-        ts=100.0,
-        frame_id="map",
-        boot_id="test-nav",
-        sequence=1,
-        goal_epoch=1,
-        task_id=child_id,
-        request_id="follow-child-request",
-        state=NavigationGoalState.CANCELLED,
-    ))
-    stopped = module.owned_instruction_status("agent-follow")
-    assert stopped["state"] == "CANCELLED"
-    assert stopped["terminal"] is True
-    assert stopped["stop_confirmed"] is True
-
-
 def test_old_owned_cancel_terminal_cannot_change_replacement(planner):
     module, goals, _, _, _ = planner
     module._nav_goal_service_available = True
@@ -564,25 +496,26 @@ def test_owned_navigation_status_exposes_native_failure_reason(planner):
     assert "localization_unavailable" in status["reason"]
 
 
-def test_visual_fallback_is_a_handoff_not_a_repeated_command(planner):
-    module, _, _, _, servo = planner
+def test_no_frontier_fails_instruction_without_repeated_commands(planner):
+    module, goals, _, statuses, _ = planner
     module._goal_resolver.fast_resolve.return_value = None
     module.instruction._deliver("find chair")
+    assert statuses[-1] == "NO_FRONTIER"
+    count = len(statuses)
     module._on_scene_graph(_scene())
     module._on_scene_graph(_scene())
-    assert servo == ["find:find chair"]
-    module.stop()
-    assert servo[-1] == "stop"
+    assert len(statuses) == count
+    assert goals == []
 
 
-def test_old_geometric_goal_cannot_overwrite_visual_handoff_status(planner):
+def test_old_geometric_goal_cannot_overwrite_no_frontier_status(planner):
     module, goals, _, statuses, _ = planner
     module.instruction._deliver("find chair")
     old = goals[-1]
     module._goal_resolver.fast_resolve.return_value = None
     module.instruction._deliver("find another chair")
     _native(module, NavigationGoalState.CANCELLED, command=old)
-    assert statuses[-1] == "VISUAL_SERVO"
+    assert statuses[-1] == "NO_FRONTIER"
 
 
 def test_repeated_terminal_event_does_not_launch_duplicate_recovery(planner, monkeypatch):
@@ -619,13 +552,13 @@ def test_delayed_recovery_cannot_publish_after_stop(planner, monkeypatch):
         _native(module, NavigationGoalState.FAILED)
         assert entered.wait(2.0)
         module.stop()
-        counts = (module.nav_command.msg_count, module.servo_target.msg_count, module.planner_status.msg_count)
+        counts = (module.nav_command.msg_count, module.planner_status.msg_count)
     finally:
         release.set()
         for worker in workers:
             worker.join(2.0)
             assert not worker.is_alive()
-    assert counts == (module.nav_command.msg_count, module.servo_target.msg_count, module.planner_status.msg_count)
+    assert counts == (module.nav_command.msg_count, module.planner_status.msg_count)
     assert len(goals) == 1
 
 

@@ -103,9 +103,10 @@ cargo tree -p lingtu_gateway -p lingtu_follow_rt --offline
 # Build lingtu_vision_core PyO3 extension (Linux)
 bash scripts/build/build_python_kernels.sh
 
-# Python parity & MuJoCo closed-loop RGB-D follow acceptance
+# Python parity, ONNX pipeline & MuJoCo closed-loop RGB-D follow acceptance
 python -m pytest tests/perception/test_trilock_py_engine.py tests/perception/test_rust_follow_core_parity.py -q
 python -m sim.scripts.mujoco.rgbd_follow_acceptance --smoke --engine trilock --out-dir build/trilock-mujoco-smoke
+python -m sim.scripts.mujoco.rgbd_follow_acceptance --lost-search-probe --engine trilock --out-dir build/trilock-mujoco-lost
 ```
 
 On Windows PowerShell, build the PyO3 extension with:

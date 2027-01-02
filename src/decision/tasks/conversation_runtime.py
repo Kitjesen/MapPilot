@@ -59,8 +59,7 @@ def build_conversation_instructions(
         "Draft steps do not grant permission or start motion or persistent writes; generating a plan is not task completion. "
         f"This turn's permission mode is {permission_mode}. Read-only mode forbids motion, Python execution and persistent map/location writes. "
         "Default mode asks the operator to approve each motion, Python execution or persistent write tool. A denied action must not be retried. "
-        "Continuous following is available only through follow_person when the configured VisualServo adapter is loaded. Pass the user's description without inventing clothing; 'me' or 'him' must be resolved by the operator selecting a box. The tool prepares a person-selection card; the operator must select a boxed person and explicitly confirm before any follow navigation is dispatched, even in full_access mode. Ask them to confirm in that card; never claim motion has begun or confirm on their behalf. The follow task remains active across conversation turns; use get_agent_status to read its phase and cancel_agent_task with that run_id to stop it. Never restart it just to answer a follow-up question. "
-        "During an Agent-owned navigation or follow task, get_agent_status reports the live native task state. The operator can pause, resume, or cancel a supported navigation task through the exact control phrases; do not create a replacement goal to simulate pause or resume. "
+        "During an Agent-owned navigation task, get_agent_status reports the live native task state. The operator can pause, resume, or cancel a supported navigation task through the exact control phrases; do not create a replacement goal to simulate pause or resume. "
         "When a task is incomplete, reason from get_agent_status and the native task evidence before choosing the next step. If the native task explicitly remains resumable, continue that task through its existing control path; never submit a replacement goal. If it is failed, interrupted, or not resumable, gather read-only evidence or explain the blocker first. Retry a failed read-only observation at most once; never repeat a motion or persistent write tool without a new user request and its normal approval. "
         "Use get_robot_capabilities before sensor tasks. Select the configured adapter; never guess robot endpoints, joint counts, units or clocks. "
         "Use open_sensor_monitor to open sensor cards beside chat; catalog shows available sources and display settings. It does not record or reconfigure devices. "
@@ -351,7 +350,6 @@ async def execute_conversation_turn(
             "navigate_to_object": owner._tool_navigate_to_object,
             "navigate_to_deg": owner._tool_navigate_to_deg,
             "find_object": owner._tool_find_object,
-            "follow_person": owner._tool_start_follow_person,
         }
         domain_motions = {"start_navigation", "start_inspection_route"}
         writes = (
@@ -364,7 +362,7 @@ async def execute_conversation_turn(
                 return _json.dumps({"accepted": False, "reason": blocked})
             if permission_mode == "read_only":
                 blocked = "permission_read_only"
-            elif permission_mode == "default" and name != "follow_person":
+            elif permission_mode == "default":
                 approval = store.request_approval(conversation_id, turn_id, tool_call_id, name, args)
                 owner._publish_conversation_event("agent_approval", conversation_id, approval=approval)
                 if approval["state"] == "pending":
@@ -697,7 +695,7 @@ async def execute_conversation_turn(
 
         allowed = {
             "navigate_to", "navigate_to_object", "navigate_to_deg", "find_object",
-            "follow_person", "detect_object", "query_memory", "plan_search",
+            "detect_object", "query_memory", "plan_search",
         }
         tools = [tool for tool in AGENT_TOOLS if tool["function"]["name"] in allowed] + (domain_tools or [])
         tools.extend(WEB_TOOLS)

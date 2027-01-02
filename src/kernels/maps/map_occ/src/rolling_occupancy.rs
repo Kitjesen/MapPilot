@@ -817,24 +817,14 @@ impl OccRayPool {
                                 }
                                 any = true;
                                 let end = (start + OCC_RAY_STEAL_CHUNK).min(total_jobs);
-                                for job in &b.jobs[start..end] {
-                                    RollingOccupancyGrid::trace_ray_free(
-                                        b.size_x, b.size_y, b.size_z, b.ring_x, b.ring_y, b.ring_z,
-                                        b.map_min_x, b.map_min_y, b.map_min_z, b.res, b.max_steps,
-                                        b.sensor_x, b.sensor_y, b.sensor_z, b.sc, b.sensor_p,
-                                        job.hit_x, job.hit_y, job.hit_z, job.endpoint,
-                                        |physical| {
-                                            let wi = physical >> 6;
-                                            let bit = 1u64 << (physical & 63);
-                                            fb[wi] |= bit;
-                                            if (ep_summary[wi >> 6] & (1u64 << (wi & 63))) != 0
-                                                && (ep_bits[wi] & bit) != 0
-                                            {
-                                                eh.push(physical as u32);
-                                            }
-                                        },
-                                    );
-                                }
+                                RollingOccupancyGrid::trace_ray_batch_into(
+                                    b.size_x, b.size_y, b.size_z, b.ring_x, b.ring_y, b.ring_z,
+                                    b.map_min_x, b.map_min_y, b.map_min_z, b.res, b.max_steps,
+                                    b.sensor_x, b.sensor_y, b.sensor_z, b.sc, b.sensor_p,
+                                    &b.jobs[start..end],
+                                    fb, ep_bits, ep_summary,
+                                    |physical| eh.push(physical as u32),
+                                );
                             }
                             out_ref.touched = any;
                         }
@@ -893,24 +883,14 @@ impl OccRayPool {
                 break;
             }
             let end = (start + OCC_RAY_STEAL_CHUNK).min(total_jobs);
-            for job in &arc.jobs[start..end] {
-                RollingOccupancyGrid::trace_ray_free(
-                    arc.size_x, arc.size_y, arc.size_z, arc.ring_x, arc.ring_y, arc.ring_z,
-                    arc.map_min_x, arc.map_min_y, arc.map_min_z, arc.res, arc.max_steps,
-                    arc.sensor_x, arc.sensor_y, arc.sensor_z, arc.sc, arc.sensor_p,
-                    job.hit_x, job.hit_y, job.hit_z, job.endpoint,
-                    |physical| {
-                        let wi = physical >> 6;
-                        let bit = 1u64 << (physical & 63);
-                        main_free[wi] |= bit;
-                        if (ep_summary[wi >> 6] & (1u64 << (wi & 63))) != 0
-                            && (ep_bits[wi] & bit) != 0
-                        {
-                            ep_table.add_ray(physical);
-                        }
-                    },
-                );
-            }
+            RollingOccupancyGrid::trace_ray_batch_into(
+                arc.size_x, arc.size_y, arc.size_z, arc.ring_x, arc.ring_y, arc.ring_z,
+                arc.map_min_x, arc.map_min_y, arc.map_min_z, arc.res, arc.max_steps,
+                arc.sensor_x, arc.sensor_y, arc.sensor_z, arc.sc, arc.sensor_p,
+                &arc.jobs[start..end],
+                main_free, ep_bits, ep_summary,
+                |physical| ep_table.add_ray(physical),
+            );
         }
 
         let mut done = self.shared.done_workers.0.load(Ordering::Acquire);
@@ -1398,47 +1378,74 @@ impl RollingOccupancyGrid {
         let plane = sx_u * (sy as usize);
         let wrap_x = sx - self.ring_x;
 
-        let apply_span = |counts: &mut [u16],
-                          inflated_bits: &mut [u64],
-                          dirty: &mut bool,
-                          row_base: usize,
-                          px_begin: i32,
-                          px_end: i32|
+        let apply_span_inc = |counts: &mut [u16],
+                              inflated_bits: &mut [u64],
+                              dirty: &mut bool,
+                              row_base: usize,
+                              px_begin: i32,
+                              px_end: i32|
          -> MapResult<()> {
-            if delta > 0 {
-                for px in px_begin..=px_end {
-                    let idx = row_base + px as usize;
-                    let c = counts[idx];
-                    if c == u16::MAX {
-                        return Err(MapError::overflow(
-                            "rolling occupancy inflation count overflow",
-                        ));
-                    }
-                    counts[idx] = c + 1;
-                    if c == 0 {
-                        set_bit(inflated_bits, idx, true);
-                        if mark_dirty {
-                            *dirty = true;
-                        }
-                    }
+            let start = row_base + px_begin as usize;
+            let end = row_base + px_end as usize;
+            for slot in &mut counts[start..=end] {
+                let c = *slot;
+                if c == u16::MAX {
+                    return Err(MapError::overflow(
+                        "rolling occupancy inflation count overflow",
+                    ));
                 }
-            } else {
-                for px in px_begin..=px_end {
-                    let idx = row_base + px as usize;
-                    let c = counts[idx];
-                    if c > 0 {
-                        let next = c - 1;
-                        counts[idx] = next;
-                        if next == 0 {
-                            set_bit(inflated_bits, idx, false);
-                            if mark_dirty {
-                                *dirty = true;
-                            }
-                        }
+                *slot = c + 1;
+            }
+            // Every cell in `[start..=end]` now has count >= 1: set bits in 1-2 word ops.
+            let mut cur = start;
+            let mut rem = end - start + 1;
+            let mut any_new = false;
+            while rem > 0 {
+                let wi = cur >> 6;
+                let off = cur & 63;
+                let chunk = rem.min(64 - off);
+                let mask = if chunk == 64 {
+                    !0u64
+                } else {
+                    ((1u64 << chunk) - 1) << off
+                };
+                let prev = inflated_bits[wi];
+                if (prev & mask) != mask {
+                    inflated_bits[wi] = prev | mask;
+                    any_new = true;
+                }
+                cur += chunk;
+                rem -= chunk;
+            }
+            if mark_dirty && any_new {
+                *dirty = true;
+            }
+            Ok(())
+        };
+
+        let apply_span_dec = |counts: &mut [u16],
+                              inflated_bits: &mut [u64],
+                              dirty: &mut bool,
+                              row_base: usize,
+                              px_begin: i32,
+                              px_end: i32| {
+            let start = row_base + px_begin as usize;
+            let end = row_base + px_end as usize;
+            let mut any_cleared = false;
+            for (off, slot) in counts[start..=end].iter_mut().enumerate() {
+                let c = *slot;
+                if c > 0 {
+                    let next = c - 1;
+                    *slot = next;
+                    if next == 0 {
+                        set_bit(inflated_bits, start + off, false);
+                        any_cleared = true;
                     }
                 }
             }
-            Ok(())
+            if mark_dirty && any_cleared {
+                *dirty = true;
+            }
         };
 
         for tz in z_lo..=z_hi {
@@ -1462,41 +1469,78 @@ impl RollingOccupancyGrid {
                     py -= sy;
                 }
                 let row_base = z_off + (py as usize) * sx_u;
-                if tx_hi < wrap_x {
-                    apply_span(
+                if delta > 0 {
+                    if tx_hi < wrap_x {
+                        apply_span_inc(
+                            &mut self.inflation_counts,
+                            &mut self.inflated_bits,
+                            &mut self.collision_dirty,
+                            row_base,
+                            tx_lo + self.ring_x,
+                            tx_hi + self.ring_x,
+                        )?;
+                    } else if tx_lo >= wrap_x {
+                        apply_span_inc(
+                            &mut self.inflation_counts,
+                            &mut self.inflated_bits,
+                            &mut self.collision_dirty,
+                            row_base,
+                            tx_lo - wrap_x,
+                            tx_hi - wrap_x,
+                        )?;
+                    } else {
+                        apply_span_inc(
+                            &mut self.inflation_counts,
+                            &mut self.inflated_bits,
+                            &mut self.collision_dirty,
+                            row_base,
+                            tx_lo + self.ring_x,
+                            sx - 1,
+                        )?;
+                        apply_span_inc(
+                            &mut self.inflation_counts,
+                            &mut self.inflated_bits,
+                            &mut self.collision_dirty,
+                            row_base,
+                            0,
+                            tx_hi - wrap_x,
+                        )?;
+                    }
+                } else if tx_hi < wrap_x {
+                    apply_span_dec(
                         &mut self.inflation_counts,
                         &mut self.inflated_bits,
                         &mut self.collision_dirty,
                         row_base,
                         tx_lo + self.ring_x,
                         tx_hi + self.ring_x,
-                    )?;
+                    );
                 } else if tx_lo >= wrap_x {
-                    apply_span(
+                    apply_span_dec(
                         &mut self.inflation_counts,
                         &mut self.inflated_bits,
                         &mut self.collision_dirty,
                         row_base,
                         tx_lo - wrap_x,
                         tx_hi - wrap_x,
-                    )?;
+                    );
                 } else {
-                    apply_span(
+                    apply_span_dec(
                         &mut self.inflation_counts,
                         &mut self.inflated_bits,
                         &mut self.collision_dirty,
                         row_base,
                         tx_lo + self.ring_x,
                         sx - 1,
-                    )?;
-                    apply_span(
+                    );
+                    apply_span_dec(
                         &mut self.inflation_counts,
                         &mut self.inflated_bits,
                         &mut self.collision_dirty,
                         row_base,
                         0,
                         tx_hi - wrap_x,
-                    )?;
+                    );
                 }
             }
         }
@@ -1983,7 +2027,7 @@ impl RollingOccupancyGrid {
 
     #[allow(clippy::too_many_arguments)]
     #[inline]
-    fn trace_ray_free<F: FnMut(usize)>(
+    fn trace_ray_free_into<F: FnMut(usize)>(
         size_x: i32,
         size_y: i32,
         size_z: i32,
@@ -2004,7 +2048,10 @@ impl RollingOccupancyGrid {
         end_y_m: f64,
         end_z_m: f64,
         endpoint: CellCoord,
-        mut callback: F,
+        free_bits: &mut [u64],
+        ep_bits: &[u64],
+        ep_summary: &[u64],
+        mut on_ep_hit: F,
     ) {
         if endpoint == sensor {
             return;
@@ -2045,55 +2092,70 @@ impl RollingOccupancyGrid {
         let mut rem_y = (sensor.y - endpoint.y).abs();
         let mut rem_z = (sensor.z - endpoint.z).abs();
 
+        #[inline(always)]
+        fn min_f64(a: f64, b: f64) -> f64 {
+            if a < b { a } else { b }
+        }
+        #[inline(always)]
+        fn clamp01_f64(x: f64) -> f64 {
+            if x < 0.0 {
+                0.0
+            } else if x > 1.0 {
+                1.0
+            } else {
+                x
+            }
+        }
+
         let (t_delta_x, mut t_max_x) = if rem_x > 0 && step_x > 0 {
             let inv = res / dx_m;
-            (inv, (cell_x + 1.0 - start_x).clamp(0.0, 1.0) * inv)
+            (inv, clamp01_f64(cell_x + 1.0 - start_x) * inv)
         } else if rem_x > 0 && step_x < 0 {
             let inv = -res / dx_m;
-            (inv, (start_x - cell_x).clamp(0.0, 1.0) * inv)
+            (inv, clamp01_f64(start_x - cell_x) * inv)
         } else {
-            (f64::INFINITY, f64::INFINITY)
+            (0.0, f64::INFINITY)
         };
         let (t_delta_y, mut t_max_y) = if rem_y > 0 && step_y > 0 {
             let inv = res / dy_m;
-            (inv, (cell_y + 1.0 - start_y).clamp(0.0, 1.0) * inv)
+            (inv, clamp01_f64(cell_y + 1.0 - start_y) * inv)
         } else if rem_y > 0 && step_y < 0 {
             let inv = -res / dy_m;
-            (inv, (start_y - cell_y).clamp(0.0, 1.0) * inv)
+            (inv, clamp01_f64(start_y - cell_y) * inv)
         } else {
-            (f64::INFINITY, f64::INFINITY)
+            (0.0, f64::INFINITY)
         };
         let (t_delta_z, mut t_max_z) = if rem_z > 0 && step_z > 0 {
             let inv = res / dz_m;
-            (inv, (cell_z + 1.0 - start_z).clamp(0.0, 1.0) * inv)
+            (inv, clamp01_f64(cell_z + 1.0 - start_z) * inv)
         } else if rem_z > 0 && step_z < 0 {
             let inv = -res / dz_m;
-            (inv, (start_z - cell_z).clamp(0.0, 1.0) * inv)
+            (inv, clamp01_f64(start_z - cell_z) * inv)
         } else {
-            (f64::INFINITY, f64::INFINITY)
+            (0.0, f64::INFINITY)
         };
 
-        // Fast path when the entire segment from endpoint to sensor stays inside physical [0, size)
-        // without crossing a ring boundary: exact f64 DDA with incremental `p` and zero wraps.
+        // Fast path when the entire segment stays inside physical [0, size) without wrapping:
+        // branchless NaN-free `minsd` f64 DDA with word-coalesced `free_bits` writes.
         let no_wrap = (if step_x >= 0 { px + rem_x < size_x } else { px >= rem_x })
             && (if step_y >= 0 { py + rem_y < size_y } else { py >= rem_y })
             && (if step_z >= 0 { pz + rem_z < size_z } else { pz >= rem_z });
 
+        const TIE_EPS: f64 = 4.0 * f64::EPSILON;
         let mut p = ((pz as usize) * size_y_u + (py as usize)) * size_x_u + (px as usize);
         let limit = ((rem_x + rem_y + rem_z) as usize).min(max_steps);
         if no_wrap {
+            if limit == 0 {
+                return;
+            }
             let dp_x = step_x as isize;
             let dp_y = (step_y as isize) * (size_x_u as isize);
             let dp_z = (step_z as isize) * (plane as isize);
-            for visited in 0..=limit {
-                if visited > 0 {
-                    if p == sensor_p {
-                        break;
-                    }
-                    callback(p);
-                }
-                let crossing = t_max_x.min(t_max_y).min(t_max_z);
-                let thresh = crossing + 4.0 * f64::EPSILON * crossing.max(1.0);
+
+            // Step 0: advance out of endpoint cell before entering the free-voxel loop.
+            {
+                let crossing = min_f64(min_f64(t_max_x, t_max_y), t_max_z);
+                let thresh = crossing + TIE_EPS;
                 let mx = t_max_x <= thresh;
                 let my = t_max_y <= thresh;
                 let mz = t_max_z <= thresh;
@@ -2105,15 +2167,81 @@ impl RollingOccupancyGrid {
                 rem_x -= i32::from(mx);
                 rem_y -= i32::from(my);
                 rem_z -= i32::from(mz);
-                if mx {
-                    t_max_x = if rem_x == 0 { f64::INFINITY } else { t_max_x + t_delta_x };
+                t_max_x = if rem_x == 0 {
+                    f64::INFINITY
+                } else {
+                    t_max_x + if mx { t_delta_x } else { 0.0 }
+                };
+                t_max_y = if rem_y == 0 {
+                    f64::INFINITY
+                } else {
+                    t_max_y + if my { t_delta_y } else { 0.0 }
+                };
+                t_max_z = if rem_z == 0 {
+                    f64::INFINITY
+                } else {
+                    t_max_z + if mz { t_delta_z } else { 0.0 }
+                };
+            }
+
+            let mut cur_wi = usize::MAX;
+            let mut cur_acc = 0u64;
+            let mut cur_ep = 0u64;
+            for _ in 1..=limit {
+                if p == sensor_p {
+                    break;
                 }
-                if my {
-                    t_max_y = if rem_y == 0 { f64::INFINITY } else { t_max_y + t_delta_y };
+                let wi = p >> 6;
+                let bit = 1u64 << (p & 63);
+                if wi != cur_wi {
+                    if cur_wi != usize::MAX {
+                        free_bits[cur_wi] |= cur_acc;
+                    }
+                    cur_wi = wi;
+                    cur_acc = bit;
+                    cur_ep = if (ep_summary[wi >> 6] & (1u64 << (wi & 63))) != 0 {
+                        ep_bits[wi]
+                    } else {
+                        0
+                    };
+                } else {
+                    cur_acc |= bit;
                 }
-                if mz {
-                    t_max_z = if rem_z == 0 { f64::INFINITY } else { t_max_z + t_delta_z };
+                if (cur_ep & bit) != 0 {
+                    on_ep_hit(p);
                 }
+
+                let crossing = min_f64(min_f64(t_max_x, t_max_y), t_max_z);
+                let thresh = crossing + TIE_EPS;
+                let mx = t_max_x <= thresh;
+                let my = t_max_y <= thresh;
+                let mz = t_max_z <= thresh;
+                p = p.wrapping_add_signed(
+                    (if mx { dp_x } else { 0 })
+                        + (if my { dp_y } else { 0 })
+                        + (if mz { dp_z } else { 0 }),
+                );
+                rem_x -= i32::from(mx);
+                rem_y -= i32::from(my);
+                rem_z -= i32::from(mz);
+                t_max_x = if rem_x == 0 {
+                    f64::INFINITY
+                } else {
+                    t_max_x + if mx { t_delta_x } else { 0.0 }
+                };
+                t_max_y = if rem_y == 0 {
+                    f64::INFINITY
+                } else {
+                    t_max_y + if my { t_delta_y } else { 0.0 }
+                };
+                t_max_z = if rem_z == 0 {
+                    f64::INFINITY
+                } else {
+                    t_max_z + if mz { t_delta_z } else { 0.0 }
+                };
+            }
+            if cur_wi != usize::MAX {
+                free_bits[cur_wi] |= cur_acc;
             }
             return;
         }
@@ -2148,12 +2276,33 @@ impl RollingOccupancyGrid {
 
         let plane_minus_sx = plane - size_x_u;
         let z_wrap = (size_z as usize - 1) * plane;
+        let mut cur_wi = usize::MAX;
+        let mut cur_acc = 0u64;
+        let mut cur_ep = 0u64;
         for visited in 0..=limit {
             if p == sensor_p {
                 break;
             }
             if visited > 0 {
-                callback(p);
+                let wi = p >> 6;
+                let bit = 1u64 << (p & 63);
+                if wi != cur_wi {
+                    if cur_wi != usize::MAX {
+                        free_bits[cur_wi] |= cur_acc;
+                    }
+                    cur_wi = wi;
+                    cur_acc = bit;
+                    cur_ep = if (ep_summary[wi >> 6] & (1u64 << (wi & 63))) != 0 {
+                        ep_bits[wi]
+                    } else {
+                        0
+                    };
+                } else {
+                    cur_acc |= bit;
+                }
+                if (cur_ep & bit) != 0 {
+                    on_ep_hit(p);
+                }
             }
             let crossing = t_max_x.min(t_max_y).min(t_max_z);
             let thresh = crossing + 4.0 * f64::EPSILON * crossing.max(1.0);
@@ -2166,6 +2315,305 @@ impl RollingOccupancyGrid {
             if t_max_z <= thresh {
                 step_wrap(&mut p, &mut pz, &mut rem_z, &mut t_max_z, step_z, size_z, plane, z_wrap, t_delta_z);
             }
+        }
+        if cur_wi != usize::MAX {
+            free_bits[cur_wi] |= cur_acc;
+        }
+    }
+
+    /// Dual-ray lockstep batch tracer: overlaps two independent `no_wrap` f64 DDA
+    /// dependency chains across superscalar FP pipes (bit-exact with `trace_ray_free_into`).
+    #[allow(clippy::too_many_arguments)]
+    fn trace_ray_batch_into<F: FnMut(usize)>(
+        size_x: i32,
+        size_y: i32,
+        size_z: i32,
+        ring_x: i32,
+        ring_y: i32,
+        ring_z: i32,
+        map_min_x: i64,
+        map_min_y: i64,
+        map_min_z: i64,
+        res: f64,
+        max_steps: usize,
+        origin_x_m: f64,
+        origin_y_m: f64,
+        origin_z_m: f64,
+        sensor: CellCoord,
+        sensor_p: usize,
+        jobs: &[RayJob],
+        free_bits: &mut [u64],
+        ep_bits: &[u64],
+        ep_summary: &[u64],
+        mut on_ep_hit: F,
+    ) {
+        const TIE_EPS: f64 = 4.0 * f64::EPSILON;
+        #[inline(always)]
+        fn min_f64(a: f64, b: f64) -> f64 {
+            if a < b { a } else { b }
+        }
+        #[inline(always)]
+        fn clamp01_f64(x: f64) -> f64 {
+            if x < 0.0 {
+                0.0
+            } else if x > 1.0 {
+                1.0
+            } else {
+                x
+            }
+        }
+
+        struct NoWrapRay {
+            p: usize,
+            dp_x: isize,
+            dp_y: isize,
+            dp_z: isize,
+            rem_x: i32,
+            rem_y: i32,
+            rem_z: i32,
+            t_max_x: f64,
+            t_max_y: f64,
+            t_max_z: f64,
+            t_delta_x: f64,
+            t_delta_y: f64,
+            t_delta_z: f64,
+            steps: usize,
+            cur_wi: usize,
+            cur_acc: u64,
+            cur_ep: u64,
+        }
+
+        let size_x_u = size_x as usize;
+        let size_y_u = size_y as usize;
+        let plane = size_x_u * size_y_u;
+
+        let try_init_no_wrap = |job: &RayJob| -> Option<NoWrapRay> {
+            let endpoint = job.endpoint;
+            if endpoint == sensor {
+                return None;
+            }
+            let mut px = endpoint.x + ring_x;
+            if px >= size_x {
+                px -= size_x;
+            }
+            let mut py = endpoint.y + ring_y;
+            if py >= size_y {
+                py -= size_y;
+            }
+            let mut pz = endpoint.z + ring_z;
+            if pz >= size_z {
+                pz -= size_z;
+            }
+            let dx_m = origin_x_m - job.hit_x;
+            let dy_m = origin_y_m - job.hit_y;
+            let dz_m = origin_z_m - job.hit_z;
+            let step_x = if dx_m > 0.0 { 1 } else if dx_m < 0.0 { -1 } else { 0 };
+            let step_y = if dy_m > 0.0 { 1 } else if dy_m < 0.0 { -1 } else { 0 };
+            let step_z = if dz_m > 0.0 { 1 } else if dz_m < 0.0 { -1 } else { 0 };
+            let mut rem_x = (sensor.x - endpoint.x).abs();
+            let mut rem_y = (sensor.y - endpoint.y).abs();
+            let mut rem_z = (sensor.z - endpoint.z).abs();
+            let no_wrap = (if step_x >= 0 { px + rem_x < size_x } else { px >= rem_x })
+                && (if step_y >= 0 { py + rem_y < size_y } else { py >= rem_y })
+                && (if step_z >= 0 { pz + rem_z < size_z } else { pz >= rem_z });
+            if !no_wrap {
+                return None;
+            }
+            let limit = ((rem_x + rem_y + rem_z) as usize).min(max_steps);
+            if limit == 0 {
+                return None;
+            }
+            let start_x = job.hit_x / res;
+            let start_y = job.hit_y / res;
+            let start_z = job.hit_z / res;
+            let cell_x = (map_min_x + endpoint.x as i64) as f64;
+            let cell_y = (map_min_y + endpoint.y as i64) as f64;
+            let cell_z = (map_min_z + endpoint.z as i64) as f64;
+            let (t_delta_x, mut t_max_x) = if rem_x > 0 && step_x > 0 {
+                let inv = res / dx_m;
+                (inv, clamp01_f64(cell_x + 1.0 - start_x) * inv)
+            } else if rem_x > 0 && step_x < 0 {
+                let inv = -res / dx_m;
+                (inv, clamp01_f64(start_x - cell_x) * inv)
+            } else {
+                (0.0, f64::INFINITY)
+            };
+            let (t_delta_y, mut t_max_y) = if rem_y > 0 && step_y > 0 {
+                let inv = res / dy_m;
+                (inv, clamp01_f64(cell_y + 1.0 - start_y) * inv)
+            } else if rem_y > 0 && step_y < 0 {
+                let inv = -res / dy_m;
+                (inv, clamp01_f64(start_y - cell_y) * inv)
+            } else {
+                (0.0, f64::INFINITY)
+            };
+            let (t_delta_z, mut t_max_z) = if rem_z > 0 && step_z > 0 {
+                let inv = res / dz_m;
+                (inv, clamp01_f64(cell_z + 1.0 - start_z) * inv)
+            } else if rem_z > 0 && step_z < 0 {
+                let inv = -res / dz_m;
+                (inv, clamp01_f64(start_z - cell_z) * inv)
+            } else {
+                (0.0, f64::INFINITY)
+            };
+            let dp_x = step_x as isize;
+            let dp_y = (step_y as isize) * (size_x_u as isize);
+            let dp_z = (step_z as isize) * (plane as isize);
+            let mut p = ((pz as usize) * size_y_u + (py as usize)) * size_x_u + (px as usize);
+
+            // Step 0: advance out of endpoint cell.
+            let crossing = min_f64(min_f64(t_max_x, t_max_y), t_max_z);
+            let thresh = crossing + TIE_EPS;
+            let mx = t_max_x <= thresh;
+            let my = t_max_y <= thresh;
+            let mz = t_max_z <= thresh;
+            p = p.wrapping_add_signed(
+                (if mx { dp_x } else { 0 })
+                    + (if my { dp_y } else { 0 })
+                    + (if mz { dp_z } else { 0 }),
+            );
+            rem_x -= i32::from(mx);
+            rem_y -= i32::from(my);
+            rem_z -= i32::from(mz);
+            t_max_x = if rem_x == 0 { f64::INFINITY } else { t_max_x + if mx { t_delta_x } else { 0.0 } };
+            t_max_y = if rem_y == 0 { f64::INFINITY } else { t_max_y + if my { t_delta_y } else { 0.0 } };
+            t_max_z = if rem_z == 0 { f64::INFINITY } else { t_max_z + if mz { t_delta_z } else { 0.0 } };
+            Some(NoWrapRay {
+                p,
+                dp_x,
+                dp_y,
+                dp_z,
+                rem_x,
+                rem_y,
+                rem_z,
+                t_max_x,
+                t_max_y,
+                t_max_z,
+                t_delta_x,
+                t_delta_y,
+                t_delta_z,
+                steps: limit,
+                cur_wi: usize::MAX,
+                cur_acc: 0,
+                cur_ep: 0,
+            })
+        };
+
+        #[inline(always)]
+        fn visit_and_step<F: FnMut(usize)>(
+            r: &mut NoWrapRay,
+            free_bits: &mut [u64],
+            ep_bits: &[u64],
+            ep_summary: &[u64],
+            on_ep_hit: &mut F,
+        ) {
+            let wi = r.p >> 6;
+            let bit = 1u64 << (r.p & 63);
+            if wi != r.cur_wi {
+                if r.cur_wi != usize::MAX {
+                    free_bits[r.cur_wi] |= r.cur_acc;
+                }
+                r.cur_wi = wi;
+                r.cur_acc = bit;
+                r.cur_ep = if (ep_summary[wi >> 6] & (1u64 << (wi & 63))) != 0 {
+                    ep_bits[wi]
+                } else {
+                    0
+                };
+            } else {
+                r.cur_acc |= bit;
+            }
+            if (r.cur_ep & bit) != 0 {
+                on_ep_hit(r.p);
+            }
+            let crossing = min_f64(min_f64(r.t_max_x, r.t_max_y), r.t_max_z);
+            let thresh = crossing + TIE_EPS;
+            let mx = r.t_max_x <= thresh;
+            let my = r.t_max_y <= thresh;
+            let mz = r.t_max_z <= thresh;
+            r.p = r.p.wrapping_add_signed(
+                (if mx { r.dp_x } else { 0 })
+                    + (if my { r.dp_y } else { 0 })
+                    + (if mz { r.dp_z } else { 0 }),
+            );
+            r.rem_x -= i32::from(mx);
+            r.rem_y -= i32::from(my);
+            r.rem_z -= i32::from(mz);
+            r.t_max_x = if r.rem_x == 0 {
+                f64::INFINITY
+            } else {
+                r.t_max_x + if mx { r.t_delta_x } else { 0.0 }
+            };
+            r.t_max_y = if r.rem_y == 0 {
+                f64::INFINITY
+            } else {
+                r.t_max_y + if my { r.t_delta_y } else { 0.0 }
+            };
+            r.t_max_z = if r.rem_z == 0 {
+                f64::INFINITY
+            } else {
+                r.t_max_z + if mz { r.t_delta_z } else { 0.0 }
+            };
+            r.steps -= 1;
+        }
+
+        #[inline(always)]
+        fn finish_ray<F: FnMut(usize)>(
+            mut r: NoWrapRay,
+            sensor_p: usize,
+            free_bits: &mut [u64],
+            ep_bits: &[u64],
+            ep_summary: &[u64],
+            on_ep_hit: &mut F,
+        ) {
+            while r.steps > 0 && r.p != sensor_p {
+                visit_and_step(&mut r, free_bits, ep_bits, ep_summary, on_ep_hit);
+            }
+            if r.cur_wi != usize::MAX {
+                free_bits[r.cur_wi] |= r.cur_acc;
+            }
+        }
+
+        let mut pending: Option<NoWrapRay> = None;
+        for job in jobs {
+            if let Some(mut rb) = try_init_no_wrap(job) {
+                if let Some(mut ra) = pending.take() {
+                    while ra.steps > 0 && rb.steps > 0 && ra.p != sensor_p && rb.p != sensor_p {
+                        visit_and_step(&mut ra, free_bits, ep_bits, ep_summary, &mut on_ep_hit);
+                        visit_and_step(&mut rb, free_bits, ep_bits, ep_summary, &mut on_ep_hit);
+                    }
+                    if ra.steps > 0 && ra.p != sensor_p {
+                        if rb.cur_wi != usize::MAX {
+                            free_bits[rb.cur_wi] |= rb.cur_acc;
+                        }
+                        pending = Some(ra);
+                    } else if rb.steps > 0 && rb.p != sensor_p {
+                        if ra.cur_wi != usize::MAX {
+                            free_bits[ra.cur_wi] |= ra.cur_acc;
+                        }
+                        pending = Some(rb);
+                    } else {
+                        if ra.cur_wi != usize::MAX {
+                            free_bits[ra.cur_wi] |= ra.cur_acc;
+                        }
+                        if rb.cur_wi != usize::MAX {
+                            free_bits[rb.cur_wi] |= rb.cur_acc;
+                        }
+                    }
+                } else {
+                    pending = Some(rb);
+                }
+            } else {
+                Self::trace_ray_free_into(
+                    size_x, size_y, size_z, ring_x, ring_y, ring_z, map_min_x, map_min_y,
+                    map_min_z, res, max_steps, origin_x_m, origin_y_m, origin_z_m, sensor,
+                    sensor_p, job.hit_x, job.hit_y, job.hit_z, job.endpoint, free_bits, ep_bits,
+                    ep_summary, &mut on_ep_hit,
+                );
+            }
+        }
+        if let Some(ra) = pending {
+            finish_ray(ra, sensor_p, free_bits, ep_bits, ep_summary, &mut on_ep_hit);
         }
     }
 
@@ -2479,23 +2927,12 @@ impl RollingOccupancyGrid {
                     let free_bits = self.ray_free_bits.as_mut_slice();
                     let ep_table = &mut self.ep_table;
                     let ep_summary = self.ray_ep_summary.as_slice();
-                    for job in jobs {
-                        Self::trace_ray_free(
-                            size_x, size_y, size_z, ring_x, ring_y, ring_z, map_min_x, map_min_y,
-                            map_min_z, res, max_steps, sensor_x, sensor_y, sensor_z, sc, sensor_p,
-                            job.hit_x, job.hit_y, job.hit_z, job.endpoint,
-                            |physical| {
-                                let wi = physical >> 6;
-                                let bit = 1u64 << (physical & 63);
-                                free_bits[wi] |= bit;
-                                if (ep_summary[wi >> 6] & (1u64 << (wi & 63))) != 0
-                                    && (ep_bits[wi] & bit) != 0
-                                {
-                                    ep_table.add_ray(physical);
-                                }
-                            },
-                        );
-                    }
+                    Self::trace_ray_batch_into(
+                        size_x, size_y, size_z, ring_x, ring_y, ring_z, map_min_x, map_min_y,
+                        map_min_z, res, max_steps, sensor_x, sensor_y, sensor_z, sc, sensor_p,
+                        jobs, free_bits, ep_bits, ep_summary,
+                        |physical| ep_table.add_ray(physical),
+                    );
                 } else {
                     let extra = n_threads - 1;
                     let pool = self.ray_pool.get_or_insert_with(|| {
@@ -2573,6 +3010,10 @@ impl RollingOccupancyGrid {
         self.ep_table.sort_by_physical();
         let touched = std::mem::take(&mut self.ep_table.entries);
         let entry_bounds = std::mem::take(&mut self.ep_table.entry_bounds);
+        if self.hit_bounds.capacity() < entry_bounds.len() {
+            let need = entry_bounds.len().saturating_sub(self.hit_bounds.len());
+            self.hit_bounds.reserve(need);
+        }
         let pass3a_res: MapResult<()> = (|| {
             for &entry in &touched {
                 let physical = entry.physical as usize;
@@ -2711,10 +3152,11 @@ impl RollingOccupancyGrid {
         self.ep_table.entry_bounds.clear();
 
         // Pass 3b: strictly ascending sequential sweep over pure ray-free cells (`hits == 0`).
-        // Skip already-stable-free cells 64 voxels at a time via `stable_free_bits` without
-        // touching the 20 MB `cells` array (refreshing only `last_observed_ns` when decay is on).
+        // Skip already-stable-free cells 64 voxels at a time via `stable_free_bits`, and batch
+        // non-occupied bitmap writes into 3 register masks per 64-voxel word.
         if traced_free_rays {
             let n_words = self.ray_free_bits.len();
+            let occ_thresh = self.occupied_log_odds_threshold;
             for wi in 0..n_words {
                 let mut w = self.ray_free_bits[wi];
                 if w == 0 {
@@ -2738,9 +3180,79 @@ impl RollingOccupancyGrid {
                         continue;
                     }
                 }
-                while w != 0 {
-                    let tz = w.trailing_zeros() as usize;
-                    w &= w - 1;
+                let occ_word = self.occupied_bits[wi] | self.measured_occupied_bits[wi];
+                let kf_word = self.known_free_bits[wi];
+                let mut obs_or = 0u64;
+                let mut kf_or = 0u64;
+                let mut sf_or = 0u64;
+                let mut slow_mask = w & occ_word;
+                let mut fast_mask = w & !occ_word;
+
+                while fast_mask != 0 {
+                    let tz = fast_mask.trailing_zeros() as usize;
+                    let bit = 1u64 << tz;
+                    fast_mask &= fast_mask - 1;
+                    let physical = base + tz;
+                    let cell = &mut self.cells[physical];
+                    if cell.has_hit_bounds {
+                        slow_mask |= bit;
+                        continue;
+                    }
+                    let cur_lo = cell.log_odds;
+                    cell.unresolved_hit = false;
+                    cell.ray_free = true;
+                    cell.observed = true;
+                    let new_lo = if cur_lo <= min_lo {
+                        cell.log_odds = min_lo;
+                        min_lo
+                    } else {
+                        if !full_window_local {
+                            let logical = self.physical_to_logical(physical);
+                            let gx = map_min_x + logical.x as i64;
+                            let gy = map_min_y + logical.y as i64;
+                            let gz = map_min_z + logical.z as i64;
+                            if gx < local_min_x
+                                || gx > local_max_x
+                                || gy < local_min_y
+                                || gy > local_max_y
+                                || gz < local_min_z
+                                || gz > local_max_z
+                            {
+                                self.cells[physical].log_odds = min_lo;
+                            }
+                        }
+                        let c = &mut self.cells[physical];
+                        let nl = (c.log_odds - miss_lo).clamp(min_lo, max_lo);
+                        c.log_odds = nl;
+                        c.misses = c.misses.saturating_add(1);
+                        nl
+                    };
+                    if track_decay {
+                        self.last_observed_ns[physical] = decay_stamp_ns;
+                    }
+                    stats.free_updates += 1;
+                    if new_lo > occ_thresh {
+                        slow_mask |= bit;
+                        continue;
+                    }
+                    obs_or |= bit;
+                    kf_or |= bit;
+                    if new_lo == min_lo {
+                        sf_or |= bit;
+                    }
+                }
+                if obs_or != 0 {
+                    self.observed_bits[wi] |= obs_or;
+                    if (kf_word & kf_or) != kf_or {
+                        self.collision_dirty = true;
+                    }
+                    self.known_free_bits[wi] |= kf_or;
+                    self.stable_free_bits[wi] |= sf_or;
+                }
+
+                while slow_mask != 0 {
+                    let tz = slow_mask.trailing_zeros() as usize;
+                    slow_mask &= slow_mask - 1;
                     let physical = base + tz;
                     let (was_stable_free, cur_lo) = {
                         let cell = &mut self.cells[physical];

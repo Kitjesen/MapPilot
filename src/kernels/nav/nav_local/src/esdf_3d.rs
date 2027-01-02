@@ -130,6 +130,30 @@ fn z_range_mask(lo: usize, hi: usize) -> u64 {
 }
 
 #[inline(always)]
+fn load_unaligned_u64_bits(bits: &[u8], bit_pos: usize) -> u64 {
+    let bp = bit_pos >> 3;
+    let sh = (bit_pos & 7) as u32;
+    let rem = bits.len().saturating_sub(bp);
+    if rem >= 8 {
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&bits[bp..bp + 8]);
+        let lo = u64::from_le_bytes(bytes);
+        if sh == 0 {
+            lo
+        } else {
+            let hi = if rem > 8 { bits[bp + 8] as u64 } else { 0 };
+            (lo >> sh) | (hi << (64 - sh))
+        }
+    } else {
+        let mut raw = 0u64;
+        for i in 0..rem {
+            raw |= (bits[bp + i] as u64) << (i * 8);
+        }
+        raw >> sh
+    }
+}
+
+#[inline(always)]
 fn build_inv_2d() -> [f32; 129] {
     let mut lut = [0.0_f32; 129];
     let mut d = 1usize;
@@ -191,8 +215,8 @@ pub struct LocalEsdf3d {
     /// Pre-allocated scratch for integer-squared 1D EDT passes (zero per-update heap allocation).
     plane_sq: Vec<u16>,
     edt_v: Vec<u16>,
+    edt_v_num: Vec<i32>,
     edt_z: Vec<f32>,
-    row_dist: Vec<u16>,
     inv_2d: [f32; 129],
     /// Precomputed `((sq as f32).sqrt() * res - surface_offset).clamp(0.0, max_d)` table.
     sqrt_lut: Vec<f32>,
@@ -264,8 +288,8 @@ impl LocalEsdf3d {
             col_occ: vec![0u64; plane],
             plane_sq: vec![INF_SQ_U16; plane],
             edt_v: vec![0u16; max_axis],
+            edt_v_num: vec![0i32; max_axis],
             edt_z: vec![0.0_f32; max_axis + 1],
-            row_dist: vec![0u16; nx],
             inv_2d: build_inv_2d(),
             sqrt_lut,
             sqrt_lut_offset: 0.0,
@@ -816,6 +840,7 @@ impl LocalEsdf3d {
         let mut hits = 0usize;
 
         // Production fast path: stamp directly from column-indexed `obstacle_z_cols` (`sz <= 128`).
+        let nx = self.nx;
         if let Some(cols) = z_cols {
             for gy in gy0..gy1 {
                 let [iy0, iy1] = self.gy_to_iy[gy - gy0];
@@ -823,6 +848,8 @@ impl LocalEsdf3d {
                     continue;
                 }
                 let row_scan = gy * sx;
+                let single_y = iy1 == iy0 + 1;
+                let y_row_off = (iy0 as usize) * nx;
                 for gx in gx0..gx1 {
                     let mut bits = cols[row_scan + gx] & z_band_mask;
                     if bits == 0 {
@@ -840,7 +867,11 @@ impl LocalEsdf3d {
                         occ |= refine_if_needed(gx, gy, gz, self.z_impact_masks[gzi], self.z_refine_masks[gzi]);
                     }
                     if occ != 0 {
-                        self.stamp_col_occ_rect(ix0 as usize, ix1 as usize, iy0 as usize, iy1 as usize, occ);
+                        if single_y && ix1 == ix0 + 1 {
+                            self.col_occ[y_row_off + (ix0 as usize)] |= occ;
+                        } else {
+                            self.stamp_col_occ_rect(ix0 as usize, ix1 as usize, iy0 as usize, iy1 as usize, occ);
+                        }
                         hits += 1;
                     }
                 }
@@ -848,7 +879,7 @@ impl LocalEsdf3d {
             return hits;
         }
 
-        // Raw Z-major bitmap fallback (synthetic grids/tests without pre-packed `obstacle_z_cols`).
+        // Raw Z-major bitmap fallback: scan 64 contiguous X-bits per `u64` word.
         let plane_scan = sx * sy;
         for gz in gz_min..gz_max {
             let gzi = gz - gz_scan_lo;
@@ -857,31 +888,41 @@ impl LocalEsdf3d {
                 continue;
             }
             let z_base = gz * plane_scan;
+            let no_refine = hit_bounds.is_none() || z_ref == 0;
             for gy in gy0..gy1 {
                 let [iy0, iy1] = self.gy_to_iy[gy - gy0];
                 if iy0 >= iy1 {
                     continue;
                 }
+                let single_y = iy1 == iy0 + 1;
+                let y_row_off = (iy0 as usize) * nx;
                 let row_bit_base = z_base + gy * sx;
                 let mut gx = gx0;
                 while gx < gx1 {
-                    let lin = row_bit_base + gx;
-                    let byte = measured[lin >> 3];
-                    if byte == 0 {
-                        gx += 8 - (lin & 7);
-                        continue;
-                    }
-                    if (byte & (1u8 << (lin & 7))) != 0 {
-                        let [ix0, ix1] = self.gx_to_ix[gx - gx0];
+                    let chunk = (gx1 - gx).min(64);
+                    let mask = if chunk == 64 { u64::MAX } else { (1u64 << chunk) - 1 };
+                    let mut w = load_unaligned_u64_bits(measured, row_bit_base + gx) & mask;
+                    while w != 0 {
+                        let lx = gx + w.trailing_zeros() as usize;
+                        w &= w - 1;
+                        let [ix0, ix1] = self.gx_to_ix[lx - gx0];
                         if ix0 < ix1 {
-                            let occ = refine_if_needed(gx, gy, gz, z_mask, z_ref);
+                            let occ = if no_refine {
+                                z_mask
+                            } else {
+                                refine_if_needed(lx, gy, gz, z_mask, z_ref)
+                            };
                             if occ != 0 {
-                                self.stamp_col_occ_rect(ix0 as usize, ix1 as usize, iy0 as usize, iy1 as usize, occ);
+                                if single_y && ix1 == ix0 + 1 {
+                                    self.col_occ[y_row_off + (ix0 as usize)] |= occ;
+                                } else {
+                                    self.stamp_col_occ_rect(ix0 as usize, ix1 as usize, iy0 as usize, iy1 as usize, occ);
+                                }
                                 hits += 1;
                             }
                         }
                     }
-                    gx += 1;
+                    gx += chunk;
                 }
             }
         }
@@ -954,7 +995,6 @@ impl LocalEsdf3d {
         let ny = self.ny;
         let plane = nx * ny;
         let max_d = self.max_dist_m;
-        let inf_d = (nx as u16) + 1;
 
         let mut any_occ_mask = 0u64;
         let mut changed_adj_mask = 0u64;
@@ -963,90 +1003,109 @@ impl LocalEsdf3d {
             changed_adj_mask |= c ^ (c >> 1);
         }
 
+        let mut solve_mask = 0u64;
+        let mut empty_mask = 0u64;
+        let mut copy_mask = 0u64;
+        let mut avail = self.solved_mask;
         let mut todo = active_mask;
-        let mut available_mask = self.solved_mask;
         while todo != 0 {
             let iz = todo.trailing_zeros() as usize;
             todo &= todo - 1;
             let z_bit = 1u64 << iz;
-            let out_base = iz * plane;
-
-            if iz > 0
-                && (available_mask & (1u64 << (iz - 1))) != 0
-                && (changed_adj_mask & (1u64 << (iz - 1))) == 0
-            {
-                let prev_base = (iz - 1) * plane;
-                self.dist.copy_within(prev_base..prev_base + plane, out_base);
-                available_mask |= z_bit;
-                continue;
+            if iz > 0 && (avail & (1u64 << (iz - 1))) != 0 && (changed_adj_mask & (1u64 << (iz - 1))) == 0 {
+                copy_mask |= z_bit;
+            } else if (any_occ_mask & z_bit) == 0 {
+                empty_mask |= z_bit;
+            } else {
+                solve_mask |= z_bit;
             }
-            if (any_occ_mask & z_bit) == 0 {
-                self.dist[out_base..out_base + plane].fill(max_d);
-                available_mask |= z_bit;
-                continue;
-            }
+            avail |= z_bit;
+        }
 
-            // Pass 1: exact 1D binary distance along X rows, stored transposed as u16 squared
-            // distances in `plane_sq` (6 KB for 56x56 -> stays hot in L1 cache).
-            for iy in 0..ny {
-                let row = iy * nx;
-                let mut d = inf_d;
-                for ix in 0..nx {
-                    if (self.col_occ[row + ix] & z_bit) != 0 {
-                        d = 0;
-                    } else if d < inf_d {
-                        d += 1;
+        let work_mask = solve_mask | empty_mask;
+        if solve_mask.count_ones() >= 4 && crate::worker_pool::worker_threads() > 1 {
+            let lo_z = work_mask.trailing_zeros() as usize;
+            let hi_z = 63 - work_mask.leading_zeros() as usize;
+            let col_occ: &[u64] = &self.col_occ;
+            let inv_2d = &self.inv_2d;
+            let sqrt_lut: &[f32] = &self.sqrt_lut;
+            crate::worker_pool::parallel_for_chunks_mut(
+                &mut self.dist[lo_z * plane..(hi_z + 1) * plane],
+                plane,
+                1,
+                |rel_z, sub| {
+                    let mut sq_stack = [0u16; 4096];
+                    let mut sq_heap = if plane > 4096 { vec![0u16; plane] } else { Vec::new() };
+                    let plane_sq: &mut [u16] = if plane <= 4096 {
+                        &mut sq_stack[..plane]
+                    } else {
+                        &mut sq_heap[..plane]
+                    };
+                    let mut edt_v = [0u16; 128];
+                    let mut edt_v_num = [0i32; 128];
+                    let mut edt_z = [0.0_f32; 129];
+                    let n_layers = sub.len() / plane;
+                    for k in 0..n_layers {
+                        let iz = lo_z + rel_z + k;
+                        let z_bit = 1u64 << iz;
+                        let dst = &mut sub[k * plane..(k + 1) * plane];
+                        if (empty_mask & z_bit) != 0 {
+                            dst.fill(max_d);
+                        } else if (solve_mask & z_bit) != 0 {
+                            solve_layer_contig(
+                                col_occ,
+                                nx,
+                                ny,
+                                z_bit,
+                                inv_2d,
+                                sqrt_lut,
+                                max_d,
+                                plane_sq,
+                                &mut edt_v[..nx],
+                                &mut edt_v_num[..nx],
+                                &mut edt_z[..=nx],
+                                dst,
+                            );
+                        }
                     }
-                    self.row_dist[ix] = d;
-                }
-                if d == inf_d {
-                    for ix in 0..nx {
-                        self.plane_sq[ix * ny + iy] = INF_SQ_U16;
-                    }
-                    continue;
-                }
-                let mut d_back = inf_d;
-                for ix in (0..nx).rev() {
-                    let rf = self.row_dist[ix];
-                    if rf == 0 {
-                        d_back = 0;
-                    } else if d_back < inf_d {
-                        d_back += 1;
-                    }
-                    let df = rf.min(d_back);
-                    self.plane_sq[ix * ny + iy] = df * df;
-                }
+                },
+            );
+        } else {
+            let mut m = empty_mask;
+            while m != 0 {
+                let iz = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let base = iz * plane;
+                self.dist[base..base + plane].fill(max_d);
             }
-
-            // Pass 2: exact 1D squared EDT along contiguous transposed Y columns,
-            // writing final meters directly through `sqrt_lut` (zero division, zero sqrt),
-            // skipping identical adjacent columns (common along straight walls/corridors).
-            let dist_slice = &mut self.dist[out_base..out_base + plane];
-            for ix in 0..nx {
-                let col = ix * ny;
-                if ix > 0 && self.plane_sq[col..col + ny] == self.plane_sq[(col - ny)..col] {
-                    let mut dst = ix;
-                    let mut src = ix - 1;
-                    for _ in 0..ny {
-                        dist_slice[dst] = dist_slice[src];
-                        dst += nx;
-                        src += nx;
-                    }
-                    continue;
-                }
-                edt_1d_u16_to_dist(
-                    &self.plane_sq[col..col + ny],
-                    &mut self.edt_v[..ny],
-                    &mut self.edt_z[..=ny],
+            let mut m = solve_mask;
+            while m != 0 {
+                let iz = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let base = iz * plane;
+                solve_layer_contig(
+                    &self.col_occ,
+                    nx,
+                    ny,
+                    1u64 << iz,
                     &self.inv_2d,
                     &self.sqrt_lut,
                     max_d,
-                    dist_slice,
-                    ix,
-                    nx,
+                    &mut self.plane_sq,
+                    &mut self.edt_v[..nx],
+                    &mut self.edt_v_num[..nx],
+                    &mut self.edt_z[..=nx],
+                    &mut self.dist[base..base + plane],
                 );
             }
-            available_mask |= z_bit;
+        }
+
+        let mut cp = copy_mask;
+        while cp != 0 {
+            let iz = cp.trailing_zeros() as usize;
+            cp &= cp - 1;
+            let prev_base = (iz - 1) * plane;
+            self.dist.copy_within(prev_base..prev_base + plane, iz * plane);
         }
 
         self.finish_solved_band(active_mask, new_lo, new_hi, changed_adj_mask);
@@ -1166,7 +1225,7 @@ impl LocalEsdf3d {
 
     /// Trilinearly interpolated distance in meters from `p` (planning frame) to
     /// the nearest 3D obstacle surface within `[p.z - clearance_below, p.z + clearance_above]`.
-    #[inline]
+    #[inline(always)]
     pub fn distance_m(&self, p: [f64; 3]) -> f32 {
         if !self.valid || !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
             return self.max_dist_m;
@@ -1191,7 +1250,7 @@ impl LocalEsdf3d {
 
     /// Twin-cylinder ESDF distance with front/rear vertical pitch offset `+-z_half_delta`
     /// for sloped ramps and stairs (`z_half_delta == 0.0` reuses the fast flat path).
-    #[inline]
+    #[inline(always)]
     pub fn twin_cylinder_distance_pitched(
         &self,
         center: [f64; 3],
@@ -1219,8 +1278,180 @@ impl LocalEsdf3d {
     }
 }
 
+/// Transpose-free 2D EDT for one Z layer: contiguous branchless Pass 1 along Y
+/// followed by contiguous stride-1 1D Felzenszwalb-Huttenlocher EDT along X rows.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn solve_layer_contig(
+    col_occ: &[u64],
+    nx: usize,
+    ny: usize,
+    z_bit: u64,
+    inv_2d: &[f32; 129],
+    sqrt_lut: &[f32],
+    max_d: f32,
+    plane_sq: &mut [u16],
+    edt_v: &mut [u16],
+    edt_v_num: &mut [i32],
+    edt_z: &mut [f32],
+    dist_slice: &mut [f32],
+) {
+    let inf_d = (ny as u16) + 1;
+    let mut col_d = [inf_d; 128];
+
+    // Pass 1 forward along Y (contiguous along X -> SIMD-friendly).
+    for iy in 0..ny {
+        let row = iy * nx;
+        let occ_row = &col_occ[row..row + nx];
+        let sq_row = &mut plane_sq[row..row + nx];
+        for ix in 0..nx {
+            let prev = col_d[ix];
+            let d = if (occ_row[ix] & z_bit) != 0 {
+                0
+            } else if prev < inf_d {
+                prev + 1
+            } else {
+                inf_d
+            };
+            col_d[ix] = d;
+            sq_row[ix] = d;
+        }
+    }
+
+    // Pass 1 backward along Y + square.
+    col_d[..nx].fill(inf_d);
+    for iy in (0..ny).rev() {
+        let row = iy * nx;
+        let sq_row = &mut plane_sq[row..row + nx];
+        for ix in 0..nx {
+            let rf = sq_row[ix];
+            let prev = col_d[ix];
+            let db = if rf == 0 {
+                0
+            } else if prev < inf_d {
+                prev + 1
+            } else {
+                inf_d
+            };
+            col_d[ix] = db;
+            let df = rf.min(db);
+            sq_row[ix] = if df >= inf_d { INF_SQ_U16 } else { df * df };
+        }
+    }
+
+    // Pass 2 along contiguous X rows (stride = 1, SIMD copy_within on identical adjacent rows).
+    for iy in 0..ny {
+        let row = iy * nx;
+        if iy > 0 && plane_sq[row..row + nx] == plane_sq[row - nx..row] {
+            dist_slice.copy_within(row - nx..row, row);
+            continue;
+        }
+        edt_1d_u16_contig(
+            &plane_sq[row..row + nx],
+            edt_v,
+            edt_v_num,
+            edt_z,
+            inv_2d,
+            sqrt_lut,
+            max_d,
+            &mut dist_slice[row..row + nx],
+        );
+    }
+}
+
 /// Exact O(n) 1D integer-squared Euclidean distance transform (Felzenszwalb & Huttenlocher, 2012)
-/// writing meters directly into a column of `dist_slice` via precomputed reciprocal & sqrt tables.
+/// writing meters contiguously (`stride == 1`) with precomputed parabola numerators and span fill.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn edt_1d_u16_contig(
+    f: &[u16],
+    v: &mut [u16],
+    v_num: &mut [i32],
+    z: &mut [f32],
+    inv_2d: &[f32; 129],
+    sqrt_lut: &[f32],
+    max_d: f32,
+    out: &mut [f32],
+) {
+    let n = f.len();
+    if n == 0 {
+        return;
+    }
+    let mut k = 0usize;
+    let mut has_finite = f[0] < INF_SQ_U16;
+    v[0] = 0;
+    v_num[0] = f[0] as i32;
+    z[0] = f32::NEG_INFINITY;
+    z[1] = f32::INFINITY;
+
+    for q in 1..n {
+        let fq = f[q];
+        if fq == INF_SQ_U16 {
+            continue;
+        }
+        let q_num = (fq as i32) + ((q * q) as i32);
+        if !has_finite {
+            has_finite = true;
+            v[0] = q as u16;
+            v_num[0] = q_num;
+            z[0] = f32::NEG_INFINITY;
+            z[1] = f32::INFINITY;
+            k = 0;
+            continue;
+        }
+        loop {
+            let vk = v[k] as usize;
+            let s = ((q_num - v_num[k]) as f32) * inv_2d[q - vk];
+            if s <= z[k] {
+                if k == 0 {
+                    v[0] = q as u16;
+                    v_num[0] = q_num;
+                    z[0] = f32::NEG_INFINITY;
+                    z[1] = f32::INFINITY;
+                    break;
+                }
+                k -= 1;
+            } else {
+                k += 1;
+                v[k] = q as u16;
+                v_num[k] = q_num;
+                z[k] = s;
+                z[k + 1] = f32::INFINITY;
+                break;
+            }
+        }
+    }
+
+    if !has_finite {
+        out.fill(max_d);
+        return;
+    }
+
+    let max_lut = sqrt_lut.len() - 1;
+    let n_f = n as f32;
+    let mut q = 0usize;
+    for seg in 0..=k {
+        let vk = v[seg] as usize;
+        let fvk = f[vk] as usize;
+        let z_next = z[seg + 1];
+        let q_end = if seg == k || z_next >= n_f {
+            n
+        } else if z_next < 0.0 {
+            q
+        } else {
+            ((z_next as usize) + 1).min(n)
+        };
+        while q < q_end {
+            let diff = q.abs_diff(vk);
+            let sq = fvk + diff * diff;
+            out[q] = sqrt_lut[sq.min(max_lut)];
+            q += 1;
+        }
+    }
+}
+
+/// Test-compat strided wrapper around `edt_1d_u16_contig`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn edt_1d_u16_to_dist(
@@ -1235,84 +1466,16 @@ fn edt_1d_u16_to_dist(
     stride: usize,
 ) {
     let n = f.len();
-    if n == 0 {
+    let mut v_num = [0i32; 128];
+    if stride == 1 && ix == 0 {
+        edt_1d_u16_contig(f, v, &mut v_num[..n], z, inv_2d, sqrt_lut, max_d, &mut dist_slice[..n]);
         return;
     }
-    let mut k = 0usize;
-    let mut has_finite = f[0] < INF_SQ_U16;
-    v[0] = 0;
-    z[0] = f32::NEG_INFINITY;
-    z[1] = f32::INFINITY;
-
-    for q in 1..n {
-        let fq = f[q];
-        if fq == INF_SQ_U16 {
-            continue;
-        }
-        if !has_finite {
-            has_finite = true;
-            v[0] = q as u16;
-            z[0] = f32::NEG_INFINITY;
-            z[1] = f32::INFINITY;
-            k = 0;
-            continue;
-        }
-        let q_num = (fq as i32) + ((q * q) as i32);
-        loop {
-            let vk = v[k] as usize;
-            let fvk = f[vk];
-            let s = ((q_num - ((fvk as i32) + ((vk * vk) as i32))) as f32) * inv_2d[q - vk];
-            if s <= z[k] {
-                if k == 0 {
-                    v[0] = q as u16;
-                    z[0] = f32::NEG_INFINITY;
-                    z[1] = f32::INFINITY;
-                    break;
-                }
-                k -= 1;
-            } else {
-                k += 1;
-                v[k] = q as u16;
-                z[k] = s;
-                z[k + 1] = f32::INFINITY;
-                break;
-            }
-        }
-    }
-
-    if !has_finite {
-        let mut idx = ix;
-        for _ in 0..n {
-            dist_slice[idx] = max_d;
-            idx += stride;
-        }
-        return;
-    }
-
-    let max_lut = sqrt_lut.len() - 1;
+    let mut tmp = [0.0f32; 128];
+    edt_1d_u16_contig(f, v, &mut v_num[..n], z, inv_2d, sqrt_lut, max_d, &mut tmp[..n]);
     let mut idx = ix;
-    if k == 0 {
-        let vk = v[0] as usize;
-        let fvk = f[vk] as usize;
-        for q in 0..n {
-            let diff = q.abs_diff(vk);
-            let sq = fvk + diff * diff;
-            dist_slice[idx] = sqrt_lut[sq.min(max_lut)];
-            idx += stride;
-        }
-        return;
-    }
-
-    let mut cur = 0usize;
-    for q in 0..n {
-        let qf = q as f32;
-        while z[cur + 1] < qf {
-            cur += 1;
-        }
-        let vk = v[cur] as usize;
-        let diff = q.abs_diff(vk);
-        let sq = (f[vk] as usize) + diff * diff;
-        dist_slice[idx] = sqrt_lut[sq.min(max_lut)];
+    for &val in &tmp[..n] {
+        dist_slice[idx] = val;
         idx += stride;
     }
 }

@@ -1,6 +1,7 @@
 //! Unit tests covering codec, geometry, tracking, tasks, search, and FollowEngine state machine.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde_json::json;
 
@@ -13,23 +14,23 @@ use crate::candidates::{
     PersonReviewCache,
 };
 use crate::codec::{
-    area_resize_8x8_f64, encode_bgr_data_url, encode_bgr_jpeg, jfdctint_2d,
-    letterbox_bgr_to_nchw_f32, nv12_to_bgr, preprocess_dino_crop,
+    aan_dct_2d_orthonormal, area_resize_8x8_f64, crop_bgr, encode_bgr_data_url, encode_bgr_jpeg,
+    jfdctint_2d, letterbox_bgr_to_nchw_f32, letterbox_yolo, nv12_to_bgr, nv12_to_bgr_into,
+    preprocess_dino_crop, DinoPreprocessScratch, YoloLetterboxScratch,
 };
 use crate::counting::PersonTrackCounter;
 use crate::engine::{FollowEngine, ServoMode};
 use crate::motion::{
-    wrap_angle, BreadcrumbTrail, FollowGoalPolicy, LostTargetSearch, SearchAction,
-    TrailGoal,
+    wrap_angle, BreadcrumbTrail, FollowGoalPolicy, LostTargetSearch, SearchAction, TrailGoal,
 };
 use crate::person_tracker::{cosine_dot, normalize_dino, PersonTracker};
 use crate::projection::project_person_3d;
 use crate::tasks::{ChildNavTask, FollowTaskLedger};
 use crate::types::{
-    CameraIntrinsics, CandidateReview, CandidateSnapshot, DepthBuffer, DepthPixels, Detection2D,
-    Detection3D, FollowAction, FollowConfig, GoalAdmissionUpdate, IdentityVerdict, ImageBgr,
-    NavGoalUpdate, NavStateUpdate, ObservationStatus, ReviewKind, RobotPose, SemanticObservation,
-    VerifyOutcome,
+    decode_depth_image, CameraIntrinsics, CandidateReview, CandidateSnapshot, DepthBuffer,
+    DepthPixels, Detection2D, Detection3D, FollowAction, FollowConfig, GoalAdmissionUpdate,
+    IdentityVerdict, ImageBgr, NavGoalUpdate, NavStateUpdate, ObservationStatus, ReviewKind,
+    RobotPose, SemanticObservation, VerifyOutcome,
 };
 
 fn sample_bgr(w: u32, h: u32) -> ImageBgr {
@@ -199,14 +200,15 @@ fn lost_search_sweep_and_pause() {
         search.tick(10.5, [0.0, 0.0, 0.0], true, true, true),
         SearchAction::Pause
     );
-    // Unpausing restarts active sweep timing (matching Python LostTargetSearch).
-    let act2 = search.tick(20.0, [0.0, 0.0, 0.0], true, false, false);
+    assert!(search.paused);
+    // Unpausing within timeout preserves step, anchor_yaw, and original started_at.
+    let act2 = search.tick(12.0, [0.0, 0.0, 0.0], true, false, false);
     assert!(matches!(act2, SearchAction::Rotate(y) if (y + 45.0_f64.to_radians()).abs() < 1e-6));
     if let SearchAction::Rotate(y) = act2 {
-        search.record_goal_sent(y, 20.0);
+        search.record_goal_sent(y, 12.0);
     }
     assert_eq!(
-        search.tick(29.0, [0.0, 0.0, 0.0], true, false, false),
+        search.tick(18.5, [0.0, 0.0, 0.0], true, false, false),
         SearchAction::Exhausted
     );
 }
@@ -299,14 +301,14 @@ fn candidates_geometry_and_cache() {
         depth_scale: 0.001,
         dist: [0.0; 5],
     });
-    obs.depth = Some(DepthBuffer {
+    obs.depth = Some(Arc::new(DepthBuffer {
         width: 320,
         height: 240,
         ts: 10.0,
         scale_m: 0.001,
         range_m: [0.2, 10.0],
         pixels: DepthPixels::U16(depth_px.clone()),
-    });
+    }));
     let geom = candidate_geometry(Some(&obs), [80.0, 40.0, 160.0, 160.0], Some([0.0, 1.5, 0.8]));
     assert!((geom["depth"]["median_m"].as_f64().unwrap() - 1.5).abs() < 1e-6);
     assert!((geom["depth"]["foreground_gap_m"].as_f64().unwrap() - 2.5).abs() < 1e-6);
@@ -510,17 +512,17 @@ fn engine_lifecycle_and_estop() {
     engine.set_capabilities(true, false, false, false);
 
     // Unbound pronoun without confirmation must reject cleanly.
-    let (rej, _) = engine.start_follow("him", "", "req-0", "cli", false, None, 1.0, 1.0);
+    let (rej, _) = engine.start_follow("him", "", "req-0", "cli", false, 1.0, 1.0);
     assert_eq!(rej["accepted"], false);
     assert_eq!(rej["reason"], "follow_target_ambiguous");
 
-    // Empty description and target_id must be rejected even with confirmation.
-    let (missing, _) = engine.start_follow("", "", "req-missing", "cli", true, None, 1.5, 1.5);
+    // Empty description and target_id without confirmation must be rejected.
+    let (missing, _) = engine.start_follow("", "", "req-missing", "cli", false, 1.5, 1.5);
     assert_eq!(missing["accepted"], false);
     assert_eq!(missing["reason"], "follow_target_required");
 
     // Start requiring offline operator confirmation.
-    let (ok, _) = engine.start_follow("person", "", "req-1", "cli", true, None, 2.0, 2.0);
+    let (ok, _) = engine.start_follow("person", "", "req-1", "cli", true, 2.0, 2.0);
     assert_eq!(ok["accepted"], true);
     assert_eq!(ok["confirmation_required"], true);
     let task_id = ok["follow_task_id"].as_str().unwrap().to_owned();
@@ -535,14 +537,14 @@ fn engine_lifecycle_and_estop() {
         ],
         true,
     );
-    let acts = engine.on_observation(obs, None, 2.1, 2.1);
+    let acts = engine.on_observation(obs, 2.1, 2.1);
     assert!(!acts.iter().any(|a| matches!(a, FollowAction::PublishGoal { .. })));
 
     let (sel, _) = engine.get_follow_selection(&task_id, "sess-1", false, 2.2, 2.2);
     assert_eq!(sel["review_state"], "unavailable");
     assert_eq!(sel["observation_sequence"], 1);
 
-    let (conf, conf_acts) = engine.confirm_follow_target(&task_id, "sess-1", "p1", 1, "req-2", None, 2.3, 2.3);
+    let (conf, conf_acts) = engine.confirm_follow_target(&task_id, "sess-1", "p1", 1, "req-2", 2.3, 2.3);
     assert_eq!(conf["accepted"], true);
     assert!(conf_acts.iter().any(|a| matches!(a, FollowAction::PublishGoal { .. })));
 
@@ -602,6 +604,11 @@ fn jfdct_and_jpeg_edges() {
             block64[r * 8 + c] = v as f64;
         }
     }
+    let mut block_f32 = [0.0_f32; 64];
+    for i in 0..64 {
+        block_f32[i] = block64[i] as f32;
+    }
+    let aan_norm = aan_dct_2d_orthonormal(&block_f32);
     jfdctint_2d(&mut block);
 
     let mut tmp = [0.0_f64; 64];
@@ -617,6 +624,11 @@ fn jfdct_and_jpeg_edges() {
             assert!(
                 (exact - int_norm).abs() < 0.25,
                 "DCT mismatch at ({v},{u}): exact={exact} jfdct={int_norm}"
+            );
+            let aan_v = aan_norm[v * 8 + u] as f64;
+            assert!(
+                (exact - aan_v).abs() < 1e-2,
+                "AAN DCT mismatch at ({v},{u}): exact={exact} aan={aan_v}"
             );
         }
     }
@@ -802,8 +814,8 @@ fn lazy_review_cache_sync() {
             person_det("human", 2.5, 0.2, [40.0, 30.0, 100.0, 200.0], 10.0),
         ],
     };
-    eng.on_observation(obs, None, 1.0, 1.0);
-    let (rcpt, _) = eng.start_follow("person", "", "r-lazy", "c1", true, None, 1.1, 1.1);
+    eng.on_observation(obs, 1.0, 1.0);
+    let (rcpt, _) = eng.start_follow("person", "", "r-lazy", "c1", true, 1.1, 1.1);
     let task_id = rcpt["follow_task_id"].as_str().unwrap().to_owned();
     let (sel1, _) = eng.get_follow_selection(&task_id, "sess-lazy", false, 1.2, 1.2);
     let mut rev = HashMap::new();
@@ -843,8 +855,8 @@ fn tri_zone_red_zero_vlm() {
 
     let mut d0 = person_det("p1", 2.5, 0.0, [100.0, 60.0, 180.0, 220.0], 1.0);
     d0.dino_feature = Some(f_anchor.clone());
-    eng.on_observation(make_obs_sess("sess-tri", 1, 1.0, vec![d0], true), None, 1.0, 1.0);
-    let (_r, _) = eng.start_follow("person", "p1", "req-tri", "cli", false, None, 1.0, 1.0);
+    eng.on_observation(make_obs_sess("sess-tri", 1, 1.0, vec![d0], true), 1.0, 1.0);
+    let (_r, _) = eng.start_follow("person", "p1", "req-tri", "cli", false, 1.0, 1.0);
 
     let mut vlm_calls = 0usize;
     let mut goal_calls = 0usize;
@@ -853,7 +865,7 @@ fn tri_zone_red_zero_vlm() {
         let ts = 1.0 + (step as f64) * 0.066;
         let mut d = person_det("p2", 2.6, 0.0, [100.0, 60.0, 180.0, 220.0], ts);
         d.dino_feature = Some(f_stranger.clone());
-        let acts = eng.on_observation(make_obs_sess("sess-tri", step + 1, ts, vec![d], true), None, ts, ts);
+        let acts = eng.on_observation(make_obs_sess("sess-tri", step + 1, ts, vec![d], true), ts, ts);
         for a in &acts {
             if matches!(a, FollowAction::RunVlmVerify { .. }) {
                 vlm_calls += 1;
@@ -884,15 +896,15 @@ fn tri_zone_red_zero_vlm() {
     let f_080 = mix_dino(&f_anchor, 0.80, &make_dino_unit(3), 0.60);
     let mut d_init = person_det("p1", 2.5, 0.0, [100.0, 60.0, 180.0, 220.0], 1.0);
     d_init.dino_feature = Some(f_anchor.clone());
-    eng_hi.on_observation(make_obs_sess("sess-hi", 1, 1.0, vec![d_init], true), None, 1.0, 1.0);
-    eng_hi.start_follow("person", "p1", "r-hi", "cli", false, None, 1.0, 1.0);
+    eng_hi.on_observation(make_obs_sess("sess-hi", 1, 1.0, vec![d_init], true), 1.0, 1.0);
+    eng_hi.start_follow("person", "p1", "r-hi", "cli", false, 1.0, 1.0);
 
     let mut verify_seen = false;
     for k in 1..=4u64 {
         let ts = 1.0 + (k as f64) * 0.1;
         let mut d = person_det("p9", 2.5, 0.0, [100.0, 60.0, 180.0, 220.0], ts);
         d.dino_feature = Some(f_080.clone());
-        let acts = eng_hi.on_observation(make_obs_sess("sess-hi", k + 1, ts, vec![d], true), None, ts, ts);
+        let acts = eng_hi.on_observation(make_obs_sess("sess-hi", k + 1, ts, vec![d], true), ts, ts);
         if acts.iter().any(|a| matches!(a, FollowAction::RunVlmVerify { .. })) {
             verify_seen = true;
         }
@@ -922,8 +934,8 @@ fn dual_memory_back_view_gate() {
 
     let mut d0 = person_det("p1", 2.5, 0.0, [100.0, 60.0, 180.0, 220.0], 1.0);
     d0.dino_feature = Some(f_front.clone());
-    eng.on_observation(make_obs_sess("sess-dm", 1, 1.0, vec![d0], true), None, 1.0, 1.0);
-    eng.start_follow("person", "p1", "r-dm", "cli", false, None, 1.0, 1.0);
+    eng.on_observation(make_obs_sess("sess-dm", 1, 1.0, vec![d0], true), 1.0, 1.0);
+    eng.start_follow("person", "p1", "r-dm", "cli", false, 1.0, 1.0);
     assert_eq!(eng.tracker().local_view_count(), 0);
 
     // Build 3+ Green hits with side angle within [0.65, 0.95) -> stores into local_views.
@@ -931,7 +943,7 @@ fn dual_memory_back_view_gate() {
         let ts = 1.0 + (k as f64) * 0.1;
         let mut d = person_det("p1", 2.5, 0.0, [100.0, 60.0, 180.0, 220.0], ts);
         d.dino_feature = Some(f_side.clone());
-        let acts = eng.on_observation(make_obs_sess("sess-dm", k + 1, ts, vec![d], true), None, ts, ts);
+        let acts = eng.on_observation(make_obs_sess("sess-dm", k + 1, ts, vec![d], true), ts, ts);
         assert!(!acts.iter().any(|a| matches!(a, FollowAction::RunVlmVerify { .. })));
     }
     assert_eq!(eng.tracker().local_view_count(), 1);
@@ -943,7 +955,7 @@ fn dual_memory_back_view_gate() {
         let ts = 1.0 + (k as f64) * 0.1;
         let mut d = person_det("p1", 2.5, 0.0, [100.0, 60.0, 180.0, 220.0], ts);
         d.dino_feature = Some(f_back.clone());
-        let acts = eng.on_observation(make_obs_sess("sess-dm", k + 1, ts, vec![d], true), None, ts, ts);
+        let acts = eng.on_observation(make_obs_sess("sess-dm", k + 1, ts, vec![d], true), ts, ts);
         assert!(!acts.iter().any(|a| matches!(a, FollowAction::PublishGoal { .. })));
         for a in acts {
             if let FollowAction::RunVlmVerify { request_id, generation, candidate_id, source_ts, .. } = a {
@@ -967,7 +979,7 @@ fn dual_memory_back_view_gate() {
     let ts_ok = vts + 0.15;
     let mut d_ok = person_det("p1", 3.1, 0.0, [100.0, 60.0, 180.0, 220.0], ts_ok);
     d_ok.dino_feature = Some(f_back.clone());
-    let acts_ok = eng.on_observation(make_obs_sess("sess-dm", 10, ts_ok, vec![d_ok], true), None, ts_ok, ts_ok);
+    let acts_ok = eng.on_observation(make_obs_sess("sess-dm", 10, ts_ok, vec![d_ok], true), ts_ok, ts_ok);
     assert!(eng.tracker().verified_view_count() >= 1);
     assert!(acts_ok.iter().any(|a| matches!(a, FollowAction::PublishGoal { .. })));
     assert_eq!(eng.tracker().status_json()["identity_zone"], "green");
@@ -1025,15 +1037,15 @@ fn frame0_co_visible_and_det_id() {
     d1.dino_feature = Some(f_a.clone());
     let mut d2 = person_det("p2", 3.5, 1.0, [180.0, 40.0, 240.0, 180.0], 1.0);
     d2.dino_feature = Some(f_b.clone());
-    eng.on_observation(make_obs_sess("sess-cov", 1, 1.0, vec![d1, d2], true), None, 1.0, 1.0);
-    eng.start_follow("person", "p1", "r-cov", "cli", false, None, 1.0, 1.0);
+    eng.on_observation(make_obs_sess("sess-cov", 1, 1.0, vec![d1, d2], true), 1.0, 1.0);
+    eng.start_follow("person", "p1", "r-cov", "cli", false, 1.0, 1.0);
 
     // Target leaves immediately; frame-0 bystander p2 alone in scene must stay excluded.
     for k in 1..=5u64 {
         let ts = 1.0 + (k as f64) * 0.1;
         let mut bystander_only = person_det("p2", 3.5, 1.0, [180.0, 40.0, 240.0, 180.0], ts);
         bystander_only.dino_feature = Some(f_b.clone());
-        let acts = eng.on_observation(make_obs_sess("sess-cov", k + 1, ts, vec![bystander_only], true), None, ts, ts);
+        let acts = eng.on_observation(make_obs_sess("sess-cov", k + 1, ts, vec![bystander_only], true), ts, ts);
         assert!(!acts.iter().any(|a| matches!(a, FollowAction::RunVlmVerify { .. })));
         assert_eq!(eng.tracker().status_json()["id"], "p1");
     }
@@ -1043,7 +1055,7 @@ fn frame0_co_visible_and_det_id() {
         let ts = 1.0 + (k as f64) * 0.1;
         let mut syn = person_det("det_1", 2.5, 0.0, [40.0, 40.0, 100.0, 180.0], ts);
         syn.dino_feature = Some(mix_dino(&f_a, 0.50, &make_dino_unit(55), 0.866));
-        let acts = eng.on_observation(make_obs_sess("sess-cov", k + 1, ts, vec![syn], true), None, ts, ts);
+        let acts = eng.on_observation(make_obs_sess("sess-cov", k + 1, ts, vec![syn], true), ts, ts);
         assert!(!acts.iter().any(|a| matches!(a, FollowAction::RunVlmVerify { .. })));
     }
 }
@@ -1066,15 +1078,15 @@ fn vlm_flight_stale_and_timeout() {
 
     let mut d0 = person_det("p1", 3.0, 0.0, [100.0, 60.0, 180.0, 220.0], 1.0);
     d0.dino_feature = Some(f_ref.clone());
-    eng.on_observation(make_obs_sess("sess-vlm", 1, 1.0, vec![d0], true), None, 1.0, 1.0);
-    eng.start_follow("person", "p1", "r-vlm", "cli", false, None, 1.0, 1.0);
+    eng.on_observation(make_obs_sess("sess-vlm", 1, 1.0, vec![d0], true), 1.0, 1.0);
+    eng.start_follow("person", "p1", "r-vlm", "cli", false, 1.0, 1.0);
 
     let mut req_a = None;
     for k in 1..=5u64 {
         let ts = 1.0 + (k as f64) * 0.2;
         let mut d = person_det("p2", 3.0, 0.0, [100.0, 60.0, 180.0, 220.0], ts);
         d.dino_feature = Some(f_yel.clone());
-        let acts = eng.on_observation(make_obs_sess("sess-vlm", k + 1, ts, vec![d], true), None, ts, ts);
+        let acts = eng.on_observation(make_obs_sess("sess-vlm", k + 1, ts, vec![d], true), ts, ts);
         for a in acts {
             if let FollowAction::RunVlmVerify { request_id, generation, candidate_id, source_ts, .. } = a {
                 req_a = Some((request_id, generation, candidate_id, source_ts, ts));
@@ -1096,7 +1108,7 @@ fn vlm_flight_stale_and_timeout() {
         let ts = t_launch_a + 1.2 + (k as f64) * 0.05;
         let mut d = person_det("p2", 3.0, 0.0, [100.0, 60.0, 180.0, 220.0], ts);
         d.dino_feature = Some(f_yel.clone());
-        let acts = eng.on_observation(make_obs_sess("sess-vlm", 20 + k, ts, vec![d], true), None, ts, ts);
+        let acts = eng.on_observation(make_obs_sess("sess-vlm", 20 + k, ts, vec![d], true), ts, ts);
         for a in acts {
             if let FollowAction::RunVlmVerify { request_id, generation, candidate_id, source_ts, .. } = a {
                 req_b = Some((request_id, generation, candidate_id, source_ts, ts));
@@ -1129,7 +1141,7 @@ fn vlm_flight_stale_and_timeout() {
     let ts_bad = t_launch_b + 0.15;
     let mut d_bad = person_det("p2", 3.0, 0.0, [100.0, 60.0, 180.0, 220.0], ts_bad);
     d_bad.dino_feature = Some(f_unrelated);
-    eng.on_observation(make_obs_sess("sess-vlm", 30, ts_bad, vec![d_bad], true), None, ts_bad, ts_bad);
+    eng.on_observation(make_obs_sess("sess-vlm", 30, ts_bad, vec![d_bad], true), ts_bad, ts_bad);
     assert_eq!(eng.tracker().verified_view_count(), 0);
 }
 
@@ -1141,14 +1153,14 @@ fn planar_hint_non_veto() {
     obs.camera_info = Some(k);
     obs.image = Some(sample_bgr(640, 480));
 
-    obs.depth = Some(DepthBuffer {
+    obs.depth = Some(Arc::new(DepthBuffer {
         width: 640,
         height: 480,
         ts: 10.02,
         scale_m: 0.001,
         range_m: [0.3, 6.0],
         pixels: DepthPixels::U16(vec![2500u16; 640 * 480]),
-    });
+    }));
     let coplanar = candidate_geometry(Some(&obs), [240.0, 80.0, 380.0, 400.0], Some([2.5, 0.0, 0.8]));
     assert_eq!(coplanar["depth"]["planar_hint"], true);
 
@@ -1158,11 +1170,11 @@ fn planar_hint_non_veto() {
             px[r * 640 + c] = 2000;
         }
     }
-    obs.depth.as_mut().unwrap().pixels = DepthPixels::U16(px);
+    Arc::make_mut(obs.depth.as_mut().unwrap()).pixels = DepthPixels::U16(px);
     let real = candidate_geometry(Some(&obs), [240.0, 80.0, 380.0, 400.0], Some([2.0, 0.0, 0.8]));
     assert_eq!(real["depth"]["planar_hint"], false);
 
-    obs.depth.as_mut().unwrap().ts = 10.25;
+    Arc::make_mut(obs.depth.as_mut().unwrap()).ts = 10.25;
     let skewed = candidate_geometry(Some(&obs), [240.0, 80.0, 380.0, 400.0], Some([2.0, 0.0, 0.8]));
     assert!(skewed["depth"]["planar_hint"].is_null());
 }
@@ -1262,8 +1274,8 @@ fn missing_pose_cancels_goal() {
         ..FollowConfig::default()
     });
     let det = person_det("p1", 3.0, 0.0, [100.0, 60.0, 180.0, 220.0], 1.0);
-    engine.on_observation(make_obs(1, 1.0, vec![det.clone()], true), None, 1.0, 1.0);
-    let (_, start) = engine.start_follow("person", "p1", "r", "cli", false, None, 1.0, 1.0);
+    engine.on_observation(make_obs(1, 1.0, vec![det.clone()], true), 1.0, 1.0);
+    let (_, start) = engine.start_follow("person", "p1", "r", "cli", false, 1.0, 1.0);
     let goal_id = start.iter().find_map(|action| match action {
         FollowAction::PublishGoal { task_id, .. } => Some(task_id),
         _ => None,
@@ -1275,7 +1287,7 @@ fn missing_pose_cancels_goal() {
         let mut obs = make_obs(seq, t, vec![det.clone()], true);
         obs.robot_pose = None;
         obs.status = ObservationStatus::Degraded;
-        let actions = engine.on_observation(obs, None, t, t);
+        let actions = engine.on_observation(obs, t, t);
         assert!(!actions.iter().any(|a| matches!(a, FollowAction::PublishGoal { .. })));
         let cancelled = actions.iter().find_map(|a| match a {
             FollowAction::CancelGoals { task_ids, reason, .. } => Some((task_ids, reason)),
@@ -1311,8 +1323,8 @@ fn first_frame_cross_floor() {
     });
     let mut det = person_det("p1", 3.0, 0.0, [100.0, 60.0, 180.0, 220.0], 1.0);
     det.position = Some([3.0, 0.0, 4.2]);
-    engine.on_observation(make_obs(1, 1.0, vec![det], true), None, 1.0, 1.0);
-    let (_, actions) = engine.start_follow("person", "p1", "r", "cli", false, None, 1.0, 1.0);
+    engine.on_observation(make_obs(1, 1.0, vec![det], true), 1.0, 1.0);
+    let (_, actions) = engine.start_follow("person", "p1", "r", "cli", false, 1.0, 1.0);
     assert_eq!(engine.get_servo_status(1.0, 1.0)["target_visible"], true);
     assert!(!actions.iter().any(|a| matches!(a, FollowAction::PublishGoal { .. })));
 }
@@ -1353,8 +1365,8 @@ fn breadcrumb_corner_and_hold() {
     let mut eng = FollowEngine::new(cfg);
     eng.set_capabilities(true, false, false, false);
 
-    eng.on_observation(make_obs_sess("sess-hold", 1, 1.0, vec![person_det("p1", 3.0, 0.0, [100.0, 60.0, 180.0, 220.0], 1.0)], true), None, 1.0, 1.0);
-    let (_r, sa) = eng.start_follow("person", "p1", "r-h", "cli", false, None, 1.0, 1.0);
+    eng.on_observation(make_obs_sess("sess-hold", 1, 1.0, vec![person_det("p1", 3.0, 0.0, [100.0, 60.0, 180.0, 220.0], 1.0)], true), 1.0, 1.0);
+    let (_r, sa) = eng.start_follow("person", "p1", "r-h", "cli", false, 1.0, 1.0);
     assert!(sa.iter().any(|a| matches!(a, FollowAction::PublishGoal { .. })));
     ack_test_actions(&mut eng, &sa, 1.0);
 
@@ -1363,7 +1375,6 @@ fn breadcrumb_corner_and_hold() {
     for (idx, (t, px)) in [(1.2, 2.60), (1.4, 2.20), (1.50, 1.90), (1.60, 1.50), (1.70, 1.15), (1.78, 0.90)].iter().enumerate() {
         let acts = eng.on_observation(
             make_obs_sess("sess-hold", idx as u64 + 2, *t, vec![person_det("p1", *px, 0.0, [100.0, 60.0, 180.0, 220.0], *t)], true),
-            None,
             *t,
             *t,
         );
@@ -1378,7 +1389,6 @@ fn breadcrumb_corner_and_hold() {
     // Smoothed position ~1.57 m stays inside [1.50, 1.75) hysteresis deadzone -> remains Hold.
     let acts_mid = eng.on_observation(
         make_obs_sess("sess-hold", 10, 2.20, vec![person_det("p1", 1.90, 0.0, [100.0, 60.0, 180.0, 220.0], 2.20)], true),
-        None,
         2.20,
         2.20,
     );
@@ -1390,7 +1400,6 @@ fn breadcrumb_corner_and_hold() {
     for (idx, (t, px)) in [(2.60, 2.25), (3.00, 2.60)].iter().enumerate() {
         let acts = eng.on_observation(
             make_obs_sess("sess-hold", 11 + idx as u64, *t, vec![person_det("p1", *px, 0.0, [100.0, 60.0, 180.0, 220.0], *t)], true),
-            None,
             *t,
             *t,
         );
@@ -1404,7 +1413,7 @@ fn breadcrumb_corner_and_hold() {
 
     let mut d_no_pos = person_det("p1", 2.60, 0.0, [100.0, 60.0, 180.0, 220.0], 3.60);
     d_no_pos.position = None;
-    let acts_stale = eng.on_observation(make_obs_sess("sess-hold", 15, 3.60, vec![d_no_pos], true), None, 3.60, 3.60);
+    let acts_stale = eng.on_observation(make_obs_sess("sess-hold", 15, 3.60, vec![d_no_pos], true), 3.60, 3.60);
     assert!(acts_stale.iter().any(|a| matches!(a, FollowAction::CancelGoals { reason, .. } if reason == "visual_servo_position_stale")));
     assert_eq!(eng.get_servo_status(3.60, 3.60)["target_visible"], true);
 }
@@ -1673,69 +1682,585 @@ fn projection_chaos_bounds() {
     assert!(project_person_3d([f64::NAN, 4.0, 60.0, 60.0], &normal, &bad_dist, None).is_none());
 }
 
-// Verify AAN 2D DCT accuracy and zero-copy scratch slice APIs match reference encoders.
+// Verify BreadcrumbTrail advances monotonically past >0.25m SCAN detours without dragging backwards or wiping.
 #[test]
-fn aan_dct_and_scratch_slice_equiv() {
-    use crate::codec::{
-        aan_dct_2d_orthonormal, letterbox_bgr_to_nchw_f32, nv12_to_bgr, nv12_to_bgr_into,
-        preprocess_dino_crop, DinoPreprocessScratch, YoloLetterboxScratch,
-    };
-
-    let mut block = [0.0_f32; 64];
-    for i in 0..64 {
-        block[i] = ((i as f32 * 19.0) % 255.0) - 128.0;
-    }
-    let got_dct = aan_dct_2d_orthonormal(&block);
-    let pi = std::f64::consts::PI;
-    for u in 0..8 {
-        let cu = if u == 0 { (0.5_f64).sqrt() } else { 1.0 };
-        for v in 0..8 {
-            let cv = if v == 0 { (0.5_f64).sqrt() } else { 1.0 };
-            let mut sum = 0.0_f64;
-            for x in 0..8 {
-                for y in 0..8 {
-                    sum += (block[x * 8 + y] as f64)
-                        * ((2 * x + 1) as f64 * u as f64 * pi / 16.0).cos()
-                        * ((2 * y + 1) as f64 * v as f64 * pi / 16.0).cos();
-                }
-            }
-            let exact = 0.25 * cu * cv * sum;
+fn breadcrumb_detour_forward() {
+    let mut trail = BreadcrumbTrail::default();
+    let mut robot_x = 1.5_f64;
+    let mut t = 1.0_f64;
+    // Push 36 continuous waypoints (> MAX_POINTS=32 and > MAX_AGE_S=8.0s) while robot detours 0.70m laterally.
+    for i in 0..36 {
+        t = 1.0 + i as f64 * 0.3;
+        let px = 2.0 + i as f64 * 0.35;
+        trail.push([px, 0.0, 0.9], t);
+        if i >= 6 {
+            robot_x = (px - 2.0).max(2.2);
+            let g = trail.next_goal([robot_x, 0.7, 0.0], 0.0, 1.5);
             assert!(
-                (got_dct[u * 8 + v] as f64 - exact).abs() < 1e-2,
-                "AAN DCT mismatch at ({u},{v}): got={} exact={exact}",
-                got_dct[u * 8 + v]
+                matches!(g, TrailGoal::Waypoint(w) if w[0] > robot_x),
+                "detour at step {i} (robot_x={robot_x:.2}) dragged backwards: {g:?}"
             );
         }
     }
+    assert!(
+        trail.len() >= 20,
+        "trail must pop consumed front points instead of wiping, got len={}",
+        trail.len()
+    );
+    let g_final = trail.next_goal([robot_x + 0.4, 0.6, 0.0], 0.0, 1.5);
+    assert!(
+        matches!(g_final, TrailGoal::Waypoint(w) if w[0] > robot_x + 0.4),
+        "expected forward progress after aging, got {g_final:?}"
+    );
+    let _ = t;
 
-    let img = ImageBgr {
-        width: 64,
-        height: 48,
-        data: (0..64 * 48 * 3).map(|i| ((i * 29 + 7) % 256) as u8).collect(),
+    // Approaching an L-corner with lateral offset must still stop at the corner and never cut it.
+    let mut corner = BreadcrumbTrail::default();
+    for (i, &p) in [
+        [2.0, 0.0, 0.9],
+        [3.0, 0.0, 0.9],
+        [4.0, 0.0, 0.9],
+        [4.0, 1.0, 0.9],
+        [4.0, 2.0, 0.9],
+        [4.0, 3.0, 0.9],
+    ]
+    .iter()
+    .enumerate()
+    {
+        corner.push(p, 1.0 + i as f64 * 0.3);
+    }
+    let gc = corner.next_goal([3.2, 0.4, 0.0], 0.0, 1.5);
+    assert!(
+        matches!(gc, TrailGoal::Waypoint(w) if (w[0] - 4.0).abs() < 1e-6 && w[1].abs() < 1e-6),
+        "expected corner waypoint [4.0, 0.0], got {gc:?}"
+    );
+}
+
+// Verify update_track_appearance enables single-person Round-4 Re-Link and dt burst clamp prevents runaway.
+#[test]
+fn bytetrack_appearance_relink_burst() {
+    let f_target = make_dino_unit(33);
+    let mut bt = ByteTracker2D::new(15, 0.45, 0.1, 0.45, 30, 0.85, 0.5);
+    let det_no_feat = |bbox: [f32; 4]| Detection2D {
+        bbox,
+        score: 0.9,
+        label: "person".into(),
+        class_id: 0,
+        track_id: None,
+        dino_feature: None,
     };
-    let (ref_lb, ref_s, ref_l, ref_t) =
-        letterbox_bgr_to_nchw_f32(&img.data, 48, 64, 64, 114).unwrap();
+
+    let t0 = bt.update(&[det_no_feat([100.0, 100.0, 160.0, 300.0])], None, Some(1.0));
+    let tid = t0[0].track_id.unwrap();
+    assert!(!bt.has_missed_tracks_with_appearance());
+
+    // Populate track appearance post-tracking as in single-person fast path.
+    bt.update_track_appearance(tid, &f_target, 0.9);
+    assert!(!bt.has_missed_tracks_with_appearance());
+
+    // Burst timestamp (1 ms) with 8 px jitter must clamp dt to 0.05 s so velocity does not explode.
+    let t_burst = bt.update(&[det_no_feat([108.0, 100.0, 168.0, 300.0])], None, Some(1.001));
+    assert_eq!(t_burst[0].track_id, Some(tid));
+    let t_next = bt.update(&[det_no_feat([110.0, 100.0, 170.0, 300.0])], None, Some(1.07));
+    assert_eq!(t_next[0].track_id, Some(tid));
+
+    // Occlusion makes missed track with appearance visible to callers immediately.
+    assert!(bt.update(&[], None, Some(1.14)).is_empty());
+    assert!(bt.has_missed_tracks_with_appearance());
+    for k in 2..=4 {
+        assert!(bt.update(&[], None, Some(1.07 + k as f64 * 0.07)).is_empty());
+    }
+
+    // Disjoint reappearance with matching DINO re-links to original track_id via Round-4 GIoU.
+    let reappeared = Detection2D {
+        bbox: [185.0, 100.0, 245.0, 300.0],
+        score: 0.9,
+        label: "person".into(),
+        class_id: 0,
+        track_id: None,
+        dino_feature: Some(f_target),
+    };
+    let rec = bt.update(&[reappeared], None, Some(1.42));
+    assert_eq!(rec[0].track_id, Some(tid));
+    assert!(!bt.has_missed_tracks_with_appearance());
+}
+
+// Verify VLM select "0" stays pending in no_match_yet and retries once target enters, and CLIP-only emits select.
+#[test]
+fn vlm_select_retry_and_clip_only() {
+    let mut eng = FollowEngine::new(FollowConfig {
+        product_session_id: "sess-sel".into(),
+        vlm_min_interval_s: 1.0,
+        ..FollowConfig::default()
+    });
+    eng.set_capabilities(true, false, true, true);
+    eng.start_follow("person in red jacket", "", "r-sel", "cli", false, 1.0, 1.0);
+
+    // Frame 1: only bystander p1 is visible -> emits RunVlmSelect.
+    let acts1 = eng.on_observation(
+        make_obs_sess(
+            "sess-sel",
+            1,
+            1.0,
+            vec![person_det("p1", 3.0, 0.0, [40.0, 30.0, 100.0, 190.0], 1.0)],
+            true,
+        ),
+        1.0,
+        1.0,
+    );
+    let (gen1, crops1, cands1) = acts1
+        .iter()
+        .find_map(|a| match a {
+            FollowAction::RunVlmSelect {
+                generation,
+                crops,
+                candidates,
+                ..
+            } => Some((*generation, crops.clone(), candidates.clone())),
+            _ => None,
+        })
+        .expect("initial VLM select action");
+
+    // VLM replies "0" (None) -> stays pending with no_match_yet instead of stalling unavailable.
+    eng.apply_vlm_select_result_with_source(
+        gen1,
+        "person in red jacket",
+        None,
+        "vlm",
+        None,
+        &crops1,
+        &cands1,
+        1.2,
+        1.2,
+    );
+    let st = eng.get_servo_status(1.2, 1.2);
+    assert_eq!(st["select"], "no_match_yet");
+    assert_eq!(st["reason"], "no_match_yet");
+    assert_eq!(st["state"], "selecting");
+
+    // Same track ID p1 before same-ID cooldown does not spam VLM.
+    let acts_cool = eng.on_observation(
+        make_obs_sess(
+            "sess-sel",
+            2,
+            2.1,
+            vec![person_det("p1", 3.0, 0.0, [40.0, 30.0, 100.0, 190.0], 2.1)],
+            true,
+        ),
+        2.1,
+        2.1,
+    );
+    assert!(!acts_cool.iter().any(|a| matches!(a, FollowAction::RunVlmSelect { .. })));
+
+    // New target p2 enters frame past vlm_min_interval_s -> retries RunVlmSelect immediately!
+    let acts2 = eng.on_observation(
+        make_obs_sess(
+            "sess-sel",
+            3,
+            2.2,
+            vec![
+                person_det("p1", 3.0, 0.0, [40.0, 30.0, 100.0, 190.0], 2.2),
+                person_det("p2", 2.8, 0.5, [160.0, 30.0, 220.0, 190.0], 2.2),
+            ],
+            true,
+        ),
+        2.2,
+        2.2,
+    );
+    let (gen2, crops2, cands2) = acts2
+        .iter()
+        .find_map(|a| match a {
+            FollowAction::RunVlmSelect {
+                generation,
+                crops,
+                candidates,
+                ..
+            } => Some((*generation, crops.clone(), candidates.clone())),
+            _ => None,
+        })
+        .expect("retry RunVlmSelect on new track ID");
+    eng.apply_vlm_select_result_with_source(
+        gen2,
+        "person in red jacket",
+        Some(1),
+        "vlm",
+        Some(IdentityVerdict::Match),
+        &crops2,
+        &cands2,
+        2.3,
+        2.3,
+    );
+    let st_locked = eng.get_servo_status(2.3, 2.3);
+    assert_eq!(st_locked["select"], "vlm");
+    assert_eq!(st_locked["native_track_id"], "p2");
+
+    // CLIP-only setup (has_clip = true, has_vlm = false) must emit RunVlmSelect instead of unavailable.
+    let mut clip_eng = FollowEngine::new(FollowConfig {
+        product_session_id: "sess-clip".into(),
+        ..FollowConfig::default()
+    });
+    clip_eng.set_capabilities(true, true, false, false);
+    clip_eng.start_follow("person in blue coat", "", "r-clip", "cli", false, 1.0, 1.0);
+    let clip_acts = clip_eng.on_observation(
+        make_obs_sess(
+            "sess-clip",
+            1,
+            1.0,
+            vec![
+                person_det("c1", 2.5, 0.0, [40.0, 30.0, 100.0, 190.0], 1.0),
+                person_det("c2", 3.2, 0.6, [160.0, 30.0, 220.0, 190.0], 1.0),
+            ],
+            true,
+        ),
+        1.0,
+        1.0,
+    );
+    assert!(clip_acts.iter().any(|a| matches!(a, FollowAction::RunVlmSelect { .. })));
+    assert_ne!(clip_eng.get_servo_status(1.0, 1.0)["select"], "unavailable");
+}
+
+// Verify LostTargetSearch preserves step/anchor/started_at across pauses at step>=2 and anchors after step==0.
+#[test]
+fn lost_search_pause_and_bearing() {
+    let step_rad = 45.0_f64.to_radians();
+    let mut search = LostTargetSearch::new(
+        true,
+        12.0,
+        step_rad,
+        180.0_f64.to_radians(),
+        2.0,
+        14.0_f64.to_radians(),
+    );
+    // Person at +60 deg bearing moving further left (+yaw).
+    let bearing = 60.0_f64.to_radians();
+    search.record_visible(
+        [0.0, 0.0, 0.0],
+        Some([2.0 * bearing.cos(), 2.0 * bearing.sin(), 0.0]),
+        Some([0.0, 0.6]),
+        None,
+        None,
+    );
+    assert_eq!(search.exit_sign, 1);
+
+    // Step 0 turns to last_bearing (+60 deg).
+    let a0 = search.tick(10.0, [0.0, 0.0, 0.0], true, false, false);
+    assert!(matches!(a0, SearchAction::Rotate(y) if wrap_angle(y - bearing).abs() < 1e-6));
+    assert_eq!(search.step, 0);
+    search.record_goal_sent(bearing, 10.0);
+
+    // Reaching +60 deg must anchor subsequent steps from last_bearing (+60 + 45 = +105 deg, NOT +45 deg).
+    let a1 = search.tick(11.0, [0.0, 0.0, bearing], true, false, false);
+    let step1_yaw = wrap_angle(bearing + step_rad);
+    assert!(
+        matches!(a1, SearchAction::Rotate(y) if wrap_angle(y - step1_yaw).abs() < 1e-6),
+        "expected step 1 anchored from last_bearing (+105 deg), got {a1:?}"
+    );
+    assert_eq!(search.step, 1);
+    search.record_goal_sent(step1_yaw, 11.0);
+
+    // Reach step 1 -> advances to step 2 (+150 deg).
+    let a2 = search.tick(12.0, [0.0, 0.0, step1_yaw], true, false, false);
+    let step2_yaw = wrap_angle(bearing + 2.0 * step_rad);
+    assert!(matches!(a2, SearchAction::Rotate(y) if wrap_angle(y - step2_yaw).abs() < 1e-6));
+    assert_eq!(search.step, 2);
+    search.record_goal_sent(step2_yaw, 12.0);
+
+    // Pause mid-sweep at step 2 while robot is partway turned -> must preserve step, anchor_yaw, started_at.
+    assert_eq!(
+        search.tick(12.5, [0.0, 0.0, 125.0_f64.to_radians()], true, true, true),
+        SearchAction::Pause
+    );
+    assert!(search.paused);
+    let saved_anchor = search.anchor_yaw;
+    let saved_start = search.started_at;
+
+    // Resume at t=14.0 -> re-emits step 2 (+150 deg) with exact same step, anchor, and started_at.
+    let a_resume = search.tick(14.0, [0.0, 0.0, 125.0_f64.to_radians()], true, false, false);
+    assert!(
+        matches!(a_resume, SearchAction::Rotate(y) if wrap_angle(y - step2_yaw).abs() < 1e-6),
+        "expected resumed step 2 (+150 deg), got {a_resume:?}"
+    );
+    assert_eq!(search.step, 2);
+    assert!((search.anchor_yaw - saved_anchor).abs() < 1e-9);
+    assert!((search.started_at - saved_start).abs() < 1e-9);
+    assert!(!search.paused);
+}
+
+// Verify expired identity_retry_until entries are pruned when t >= until so tracks recover in Green zone.
+#[test]
+fn expired_retry_backoff_pruned() {
+    let mut pt = PersonTracker::new(1.5, 5.0, 0.65, 0.03);
+    pt.set_capabilities(false, true);
+    pt.set_tri_zone_policy(0.45, 0.5, true);
+    let crop = sample_bgr(40, 80);
+    let frame = sample_bgr(320, 240);
+    let f_ref = make_dino_unit(15);
+    let f_yel = mix_dino(&f_ref, 0.55, &make_dino_unit(16), (1.0 - 0.55 * 0.55_f32).sqrt());
+
+    let start = CandidateSnapshot {
+        id: "p1".into(),
+        label: "person".into(),
+        position: Some([2.5, 0.0, 0.9]),
+        bbox: [40.0, 40.0, 100.0, 180.0],
+        confidence: 0.92,
+        dino_feature: Some(f_ref.clone()),
+        clip_feature: None,
+        description_score: None,
+        ts: 1.0,
+    };
+    pt.lock_target(&start, Some(&crop), 1.0, 1.0);
+
+    // 3 Yellow frames of p2 produce pending VLM verification; VLM rejects with Unknown -> backoff until 2.9.
+    for i in 0..3 {
+        let ts = 2.2 + i as f64 * 0.2;
+        let cand = CandidateSnapshot {
+            id: "p2".into(),
+            ts,
+            dino_feature: Some(f_yel.clone()),
+            ..start.clone()
+        };
+        assert!(!pt.update(&[cand], Some(&frame), ts, ts));
+    }
+    assert!(pt.identity_candidate().is_some());
+    assert!(!pt.resolve_identity_at("p2", Some(2.6), IdentityVerdict::Unknown, 2.65));
+    assert!(pt.status_json()["identity_retry_until"].get("p2").is_some());
+
+    // Once t >= until (2.6 + 0.3 = 2.9), expired retry backoff is pruned and strong p2 recovers locally in Green.
+    let mut matched = false;
+    for i in 0..3 {
+        let ts = 3.0 + i as f64 * 0.1;
+        let cand = CandidateSnapshot {
+            id: "p2".into(),
+            ts,
+            dino_feature: Some(f_ref.clone()),
+            ..start.clone()
+        };
+        if pt.update(&[cand], Some(&frame), ts, ts) {
+            matched = true;
+        }
+    }
+    assert!(matched, "p2 should recover in Green zone once retry backoff expires");
+    assert!(pt.status_json()["identity_retry_until"].get("p2").is_none());
+    assert_eq!(pt.status_json()["identity_zone"], "green");
+    assert_eq!(pt.status_json()["id"], "p2");
+}
+
+// Verify Hold non-edge cancel, Find stale pose cancel, needs_observations(), and confirmation default target.
+#[test]
+fn hold_cancel_idle_and_find_stale() {
+    let mut eng = FollowEngine::new(FollowConfig {
+        product_session_id: "sess-a6".into(),
+        follow_distance: 1.5,
+        missing_grace_s: 0.5,
+        ..FollowConfig::default()
+    });
+    assert!(!eng.needs_observations());
+
+    // require_confirmation with empty target and empty target_id defaults target to "person".
+    let (rcpt, _) = eng.start_follow("", "", "req-def", "cli", true, 1.0, 1.0);
+    assert_eq!(rcpt["accepted"], true);
+    let tid = rcpt["follow_task_id"].as_str().unwrap().to_owned();
+    assert_eq!(eng.get_follow_task(&tid, "sess-a6", 1.0, 1.0)["target"], "person");
+    assert!(eng.needs_observations());
+
+    // Cancelling with no active nav goals terminates immediately and clears needs_observations().
+    let (_, cancel_acts) = eng.cancel_follow_task(&tid, "sess-a6", "done", "req-c", 1.1, 1.1);
+    assert!(cancel_acts.iter().any(|a| matches!(a, FollowAction::TaskTerminated { .. })));
+    assert!(!eng.needs_observations());
+
+    // Hold non-edge distant goal cancel: enter Hold while cancel is in-flight, then verify non-edge Hold frame cancels.
+    let mut hold_eng = FollowEngine::new(FollowConfig {
+        product_session_id: "sess-h2".into(),
+        follow_distance: 1.5,
+        missing_grace_s: 0.5,
+        ..FollowConfig::default()
+    });
+    hold_eng.on_observation(
+        make_obs_sess("sess-h2", 1, 1.0, vec![person_det("p1", 3.0, 0.0, [100.0, 60.0, 180.0, 220.0], 1.0)], true),
+        1.0,
+        1.0,
+    );
+    let (_, sa) = hold_eng.start_follow("person", "p1", "r-h2", "cli", false, 1.0, 1.0);
+    let goal_id = sa
+        .iter()
+        .find_map(|a| match a {
+            FollowAction::PublishGoal { task_id, .. } => Some(task_id.clone()),
+            _ => None,
+        })
+        .expect("initial advance goal");
+    // Simulate a failed/unconfirmed stop leaving navigation_state != cancel_requested after Hold edge.
+    hold_eng.on_goal_admission(
+        &GoalAdmissionUpdate {
+            action: "visual_servo_stop".into(),
+            task_id: goal_id.clone(),
+            request_id: String::new(),
+            accepted: true,
+            admission_unconfirmed: false,
+            state: "cancel_requested".into(),
+            reason: "prior".into(),
+        },
+        1.05,
+        1.05,
+    );
+    // Walk close enough to cross into Hold while navigation_state == cancel_requested (edge frame suppressed).
+    for (idx, (t, px)) in [
+        (1.2, 2.60),
+        (1.4, 2.20),
+        (1.5, 1.90),
+        (1.6, 1.50),
+        (1.7, 1.15),
+        (1.78, 0.90),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let _ = hold_eng.on_observation(
+            make_obs_sess("sess-h2", idx as u64 + 2, *t, vec![person_det("p1", *px, 0.0, [100.0, 60.0, 180.0, 220.0], *t)], true),
+            *t,
+            *t,
+        );
+    }
+    assert_eq!(hold_eng.get_servo_status(1.8, 1.8)["standoff_state"], "hold");
+    // Native nav reports goal still running (non-terminal), so next non-edge Hold frame MUST cancel it.
+    hold_eng.on_navigation_goal_status(
+        &NavGoalUpdate {
+            task_id: goal_id,
+            request_id: String::new(),
+            state_name: "RUNNING".into(),
+            reason: String::new(),
+            terminal: false,
+            ts: 1.9,
+        },
+        1.9,
+        1.9,
+    );
+    let non_edge_acts = hold_eng.on_observation(
+        make_obs_sess("sess-h2", 10, 2.0, vec![person_det("p1", 1.0, 0.0, [100.0, 60.0, 180.0, 220.0], 2.0)], true),
+        2.0,
+        2.0,
+    );
+    assert!(non_edge_acts.iter().any(|a| matches!(
+        a,
+        FollowAction::CancelGoals { reason, .. } if reason == "visual_servo_standoff_hold"
+    )));
+
+    // Find mode cancels active goal when motion_observation_ready drops to false past missing_grace_s.
+    let mut find_eng = FollowEngine::new(FollowConfig {
+        product_session_id: "sess-find".into(),
+        missing_grace_s: 0.5,
+        ..FollowConfig::default()
+    });
+    let (ok, _, _) = find_eng.start_find("chair", 1.0, 1.0);
+    assert!(ok);
+    assert!(find_eng.needs_observations());
+    let chair = Detection3D {
+        id: "c1".into(),
+        label: "chair".into(),
+        confidence: 0.9,
+        bbox_2d: [100.0, 80.0, 180.0, 200.0],
+        position: Some([4.0, 0.0, 0.5]),
+        dino_feature: None,
+        ts: 1.0,
+    };
+    let a_find = find_eng.on_observation(
+        make_obs_sess("sess-find", 1, 1.0, vec![chair.clone()], true),
+        1.0,
+        1.0,
+    );
+    assert!(a_find.iter().any(|a| matches!(a, FollowAction::PublishGoal { .. })));
+    ack_test_actions(&mut find_eng, &a_find, 1.0);
+
+    let mut no_pose = make_obs_sess("sess-find", 2, 1.6, vec![chair], true);
+    no_pose.robot_pose = None;
+    no_pose.status = ObservationStatus::Degraded;
+    let a_cancel = find_eng.on_observation(no_pose, 1.6, 1.6);
+    assert!(a_cancel.iter().any(|a| matches!(
+        a,
+        FollowAction::CancelGoals { reason, .. } if reason == "visual_servo_position_stale"
+    )));
+}
+
+// Verify decode_depth_image (U16 LE/BE, F32, stride, bounds) and zero-alloc scratch equivalence.
+#[test]
+fn decode_depth_and_scratch_equiv() {
+    // U16 LE with row padding step=6 for 2x2 image.
+    let u16_le = vec![0xE8, 0x03, 0xD0, 0x07, 0xFF, 0xFF, 0xB8, 0x0B, 0xA0, 0x0F, 0xFF, 0xFF];
+    let d_le = decode_depth_image(2, 2, 6, "16UC1", false, &u16_le, 5.0, 0.001, [0.2, 8.0]).unwrap();
+    assert_eq!(d_le.pixels, DepthPixels::U16(vec![1000, 2000, 3000, 4000]));
+    assert!((d_le.depth_m_at(1, 0).unwrap() - 3.0).abs() < 1e-9);
+
+    // U16 BE ("z16" / "mono16").
+    let u16_be = vec![0x03, 0xE8, 0x07, 0xD0, 0x0B, 0xB8, 0x0F, 0xA0];
+    let d_be = decode_depth_image(2, 2, 0, "z16", true, &u16_be, 5.0, 0.001, [0.2, 8.0]).unwrap();
+    assert_eq!(d_be.pixels, DepthPixels::U16(vec![1000, 2000, 3000, 4000]));
+    assert!(decode_depth_image(2, 2, 4, "mono16", true, &u16_be, 5.0, 0.001, [0.2, 8.0]).is_some());
+
+    // F32 LE & BE with row padding step=12 for 2x2 image.
+    let f32_le: Vec<u8> = [1.5_f32, 2.5, 99.0, 3.5, 4.5, 99.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let df_le = decode_depth_image(2, 2, 12, "32FC1", false, &f32_le, 6.0, 0.001, [0.2, 8.0]).unwrap();
+    assert_eq!(df_le.pixels, DepthPixels::F32(vec![1.5, 2.5, 3.5, 4.5]));
+    assert_eq!(df_le.scale_m, 1.0);
+
+    let f32_be: Vec<u8> = [1.25_f32, 2.25, 3.25, 4.25]
+        .into_iter()
+        .flat_map(f32::to_be_bytes)
+        .collect();
+    let df_be = decode_depth_image(2, 2, 8, "32fc1", true, &f32_be, 6.0, 0.001, [0.2, 8.0]).unwrap();
+    assert_eq!(df_be.pixels, DepthPixels::F32(vec![1.25, 2.25, 3.25, 4.25]));
+
+    // Bounds & format safety rejections.
+    assert!(decode_depth_image(2, 2, 2, "16uc1", false, &u16_be, 5.0, 0.001, [0.2, 8.0]).is_none());
+    assert!(decode_depth_image(2, 2, 8, "32fc1", false, &f32_be[..15], 5.0, 0.001, [0.2, 8.0]).is_none());
+    assert!(decode_depth_image(0, 2, 0, "16uc1", false, &u16_be, 5.0, 0.001, [0.2, 8.0]).is_none());
+    assert!(decode_depth_image(2, 2, 0, "bgr8", false, &u16_be, 5.0, 0.001, [0.2, 8.0]).is_none());
+
+    // YoloLetterboxScratch equivalence with letterbox_yolo & zero-realloc on repeat calls.
     let mut lb = YoloLetterboxScratch::new();
-    let mut dst_lb = vec![0.0_f32; 3 * 64 * 64];
-    let (s, l, t) = lb.letterbox_into_slice(&img, 64, &mut dst_lb).unwrap();
-    assert!((s as f64 - ref_s).abs() < 1e-5);
-    assert_eq!(l as usize, ref_l);
-    assert_eq!(t as usize, ref_t);
-    for (a, b) in dst_lb.iter().zip(ref_lb.iter()) {
-        assert!((a - b).abs() < 1e-4, "letterbox_into_slice mismatch: {a} vs {b}");
+    for (w, h) in [(640u32, 480u32), (320, 240)] {
+        let img = sample_bgr(w, h);
+        let (ref_buf, ref_s, ref_px, ref_py) = letterbox_yolo(&img, 640);
+        let (s_buf, s, px, py) = lb.letterbox_into(&img, 640);
+        assert_eq!(s_buf, ref_buf.as_slice());
+        assert_eq!((s, px, py), (ref_s, ref_px, ref_py));
+        let ptr1 = s_buf.as_ptr();
+        let (s_buf2, _, _, _) = lb.letterbox_into(&img, 640);
+        assert_eq!(s_buf2.as_ptr(), ptr1, "YoloLetterboxScratch should reuse buffer without reallocation");
+        assert_eq!(s_buf2, ref_buf.as_slice());
+
+        let mut ext_buf = vec![0.0_f32; 3 * 640 * 640];
+        let ext_meta = lb.letterbox_into_slice(&img, 640, &mut ext_buf).unwrap();
+        assert_eq!(ext_meta, (ref_s, ref_px, ref_py));
+        assert_eq!(ext_buf.as_slice(), ref_buf.as_slice());
     }
 
-    let ref_dino = preprocess_dino_crop(&img, 32).unwrap();
+    // DinoPreprocessScratch equivalence with crop_bgr + preprocess_dino_crop & zero-realloc on repeat calls.
+    let img = sample_bgr(320, 240);
     let mut ds = DinoPreprocessScratch::new();
-    let mut dst_dino = vec![0.0_f32; 3 * 32 * 32];
-    assert!(ds.preprocess_into_slice(&img, [0.0, 0.0, 64.0, 48.0], 32, &mut dst_dino));
-    for (a, b) in dst_dino.iter().zip(ref_dino.iter()) {
-        assert!((a - b).abs() < 2e-4, "preprocess_into_slice mismatch: {a} vs {b}");
-    }
+    let bbox = [30.0_f32, 20.0, 170.0, 210.0];
+    let crop = crop_bgr(&img, [30.0, 20.0, 170.0, 210.0], 1).unwrap();
+    let ref_dino = preprocess_dino_crop(&crop, 224).unwrap();
+    let got_dino = ds.preprocess_into(&img, bbox, 224).unwrap();
+    assert_eq!(got_dino, ref_dino.as_slice());
+    let dptr = got_dino.as_ptr();
+    let mut ext_dino = vec![0.0_f32; 3 * 224 * 224];
+    assert!(ds.preprocess_into_slice(&img, bbox, 224, &mut ext_dino));
+    assert_eq!(ext_dino.as_slice(), ref_dino.as_slice());
+    let got_dino2 = ds.preprocess_into(&img, [10.0, 10.0, 100.0, 180.0], 224).unwrap();
+    assert_eq!(got_dino2.as_ptr(), dptr, "DinoPreprocessScratch should reuse buffer without reallocation");
+    assert!(ds.preprocess_into(&img, [50.0, 50.0, 50.0, 100.0], 224).is_none());
 
-    let nv12: Vec<u8> = (0..(64 * 48 * 3 / 2)).map(|i| ((i * 17 + 16) % 240) as u8).collect();
-    let ref_bgr = nv12_to_bgr(&nv12, 64, 48, 64).unwrap();
-    let mut into_bgr = Vec::new();
-    assert!(nv12_to_bgr_into(&nv12, 64, 48, 64, &mut into_bgr));
-    assert_eq!(into_bgr, ref_bgr);
+    // nv12_to_bgr_into matches nv12_to_bgr across both 16-aligned and non-16-aligned widths.
+    for (w, h) in [(32usize, 16usize), (18, 10)] {
+        let mut nv12 = vec![0u8; w * h + w * (h / 2)];
+        for (i, b) in nv12.iter_mut().enumerate() {
+            *b = ((i * 37 + 19) % 256) as u8;
+        }
+        let expected = nv12_to_bgr(&nv12, w, h, w).unwrap();
+        let mut reused = Vec::new();
+        assert!(nv12_to_bgr_into(&nv12, w, h, w, &mut reused));
+        assert_eq!(reused, expected);
+    }
 }

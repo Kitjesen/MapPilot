@@ -99,8 +99,8 @@ async fn latch_estop_inner(state: &Arc<GatewayState>, reason: &str, source: &str
 
     // Cancel secondary tasks after ESTOP has been dispatched to navd so an unresponsive
     // explore daemon or follow cleanup never delays emergency braking.
-    let _ = state.follow.cancel_for_estop(reason).await;
     state.mode_controller.clear_follow_lease();
+    let _ = state.follow.cancel_for_estop(reason).await;
     spawn_async_explore_stop(state, explore_target, reason);
 
     let nav_res = match backend_res {
@@ -283,18 +283,8 @@ pub async fn post_stop(
     .await;
     state.invalidate_teleop_claims();
 
-    if let Some((active_id, active_sess)) = state.follow.active_follow_ref() {
-        let _ = state
-            .follow
-            .cancel_follow_task(&active_id, &active_sess, &reason, "")
-            .await;
-        state
-            .mode_controller
-            .restore_follow_standby_mode(&state, None, Some(&active_id), &reason)
-            .await;
-    } else if state.follow.is_active_follow() {
-        let _ = state.follow.stop_servo("", &state.session_id).await;
-        state.mode_controller.clear_follow_lease();
+    if state.follow.needs_observations() {
+        let _ = state.stop_follow_coordinated("", "", &reason).await;
     }
     spawn_async_explore_stop(&state, explore_target, &reason);
 

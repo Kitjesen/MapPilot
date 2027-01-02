@@ -21,6 +21,7 @@ impl PointCloud2 {
     /// When `allow_empty_fields` is true and `self.fields` is empty, defaults to packed
     /// `(0, 4, 8)` offsets. When `strict_types` is true, requires `datatype == 7 (FLOAT32)`
     /// and `count == 1`.
+    #[inline]
     pub fn xyz_layout(&self, allow_empty_fields: bool, strict_types: bool) -> Option<CloudXyzLayout> {
         if self.is_bigendian || self.data.is_empty() || self.point_step < 12 {
             return None;
@@ -69,12 +70,8 @@ impl PointCloud2 {
 
     #[inline(always)]
     pub fn read_f32_le(&self, offset: usize) -> f32 {
-        f32::from_le_bytes([
-            self.data[offset],
-            self.data[offset + 1],
-            self.data[offset + 2],
-            self.data[offset + 3],
-        ])
+        let bytes: [u8; 4] = self.data[offset..offset + 4].try_into().unwrap();
+        f32::from_le_bytes(bytes)
     }
 }
 

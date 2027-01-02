@@ -2570,6 +2570,34 @@ fn run_subscription_loop(
             topics::MAP_CLOUD.qos,
         )
         .ok();
+    let reg_cloud_sub = session
+        .declare_typed_subscriber::<msg::PointCloud2>(
+            topics::REGISTERED_CLOUD.wire_key,
+            topics::REGISTERED_CLOUD.qos,
+        )
+        .ok();
+    let cam_color_sub = session
+        .declare_typed_subscriber::<msg::Image>(
+            topics::CAMERA_COLOR.wire_key,
+            topics::CAMERA_COLOR.qos,
+        )
+        .ok();
+    let cam_depth_sub = session
+        .declare_typed_subscriber::<msg::Image>(
+            topics::CAMERA_DEPTH.wire_key,
+            topics::CAMERA_DEPTH.qos,
+        )
+        .ok();
+    let cam_info_sub = session
+        .declare_typed_subscriber::<msg::CameraInfo>(
+            topics::CAMERA_INFO.wire_key,
+            topics::CAMERA_INFO.qos,
+        )
+        .ok();
+    let mut last_map_cloud_at: Option<Instant> = None;
+    let mut last_reg_cloud_at: Option<Instant> = None;
+    let mut latest_cam_intr: Option<lingtu_follow_core::CameraIntrinsics> = None;
+    let mut last_patrol_kf_check: Option<Instant> = None;
     // Subscribe to high-rate live scans (`MAP_OBSERVATION`) on demand only while
     // WebSocket cloud viewers are attached, avoiding 10 Hz transform overhead when idle.
     let mut map_obs_sub: Option<lingtu_zenoh_bus::TypedSubscriber<msg::MapObservation>> = None;
@@ -3119,7 +3147,134 @@ fn run_subscription_loop(
                         &cloud.header.frame_id
                     };
                     let _ = state.ingest_points_lazy(1, fid, &scratch_pts, false);
+                    last_map_cloud_at = Some(Instant::now());
                 }
+            }
+        }
+
+        if let Some(sub) = &reg_cloud_sub {
+            let map_cloud_stale =
+                last_map_cloud_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
+            let throttle_ok =
+                last_reg_cloud_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(500));
+            if map_cloud_stale && throttle_ok {
+                if let Ok(Some((cloud, _, _))) = sub.take_latest() {
+                    any_msg = true;
+                    extract_pointcloud2_xyz_into(&cloud, &mut scratch_pts);
+                    if !scratch_pts.is_empty() {
+                        let fid = if cloud.header.frame_id.is_empty() {
+                            "map"
+                        } else {
+                            &cloud.header.frame_id
+                        };
+                        let _ = state.ingest_points_lazy(1, fid, &scratch_pts, false);
+                        last_reg_cloud_at = Some(Instant::now());
+                    }
+                }
+            }
+        }
+
+        if let Some(sub) = &cam_info_sub {
+            if let Ok(Some((info, _, _))) = sub.take_latest() {
+                if info.width > 0 && info.height > 0 && info.k[0] > 1.0 && info.k[4] > 1.0 {
+                    let mut dist = [0.0; 5];
+                    for (dst, src) in dist.iter_mut().zip(info.d.iter().copied()) {
+                        if src.is_finite() {
+                            *dst = src;
+                        }
+                    }
+                    latest_cam_intr = Some(lingtu_follow_core::CameraIntrinsics {
+                        width: info.width,
+                        height: info.height,
+                        fx: info.k[0],
+                        fy: info.k[4],
+                        cx: info.k[2],
+                        cy: info.k[5],
+                        depth_scale: if info.depth_scale.is_finite() && info.depth_scale > 0.0 {
+                            info.depth_scale
+                        } else {
+                            0.001
+                        },
+                        dist,
+                    });
+                }
+            }
+        }
+
+        if let Some(sub) = &cam_depth_sub {
+            if let Ok(Some((img, _, _))) = sub.take_latest() {
+                any_msg = true;
+                let depth_scale = latest_cam_intr
+                    .as_ref()
+                    .map(|k| k.depth_scale)
+                    .unwrap_or(0.001);
+                if let Some(buf) = lingtu_follow_core::decode_depth_image(
+                    img.width,
+                    img.height,
+                    img.step,
+                    &img.encoding,
+                    img.is_bigendian,
+                    &img.data,
+                    unix_now_s(),
+                    depth_scale,
+                    [0.25, 8.0],
+                ) {
+                    *state.latest_depth.lock() = Some((Arc::new(buf), latest_cam_intr.clone()));
+                }
+            }
+        }
+
+        if let Some(sub) = &cam_color_sub {
+            if let Ok(Some((img, _, _))) = sub.take_latest() {
+                any_msg = true;
+                if let Some(encoded) = decode_zenoh_color_image(&img) {
+                    let frame_bytes = Bytes::from(encoded);
+                    {
+                        let mut tel = state.telemetry.write();
+                        tel.camera.latest_jpeg = Some(frame_bytes.clone());
+                        tel.camera.width = img.width;
+                        tel.camera.height = img.height;
+                        tel.camera.updated_at = Some(Instant::now());
+                    }
+                    if state.camera_tx.receiver_count() > 0 {
+                        let _ = state.camera_tx.send(frame_bytes);
+                    }
+                }
+            }
+        }
+
+        // Zero-API-cost patrol keyframe indexing: record pose-anchored visual keyframes
+        // automatically as the robot drives (>= 2.5 m or >= 50 deg) when cloud_agent is active.
+        if state.cloud_agent.is_some()
+            && last_patrol_kf_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+        {
+            last_patrol_kf_check = Some(Instant::now());
+            let kf_input = {
+                let tel = state.telemetry.read();
+                let odom_fresh = tel.odom.is_fresh(Duration::from_secs(2));
+                let cam_fresh = tel
+                    .camera
+                    .updated_at
+                    .is_some_and(|t| t.elapsed() <= Duration::from_secs(2));
+                if odom_fresh && cam_fresh {
+                    tel.camera.latest_jpeg.as_ref().map(|bytes| {
+                        let (rx, ry, rz, ryaw, _, _) = GatewayState::resolved_odom_pose(&tel);
+                        ([rx, ry, rz, ryaw], bytes.clone())
+                    })
+                } else {
+                    None
+                }
+            };
+            if let Some((pose, img_bytes)) = kf_input {
+                let map_id = crate::routes::maps::read_active_map_file(&state.config.maps_dir)
+                    .unwrap_or_else(|| "live".to_owned());
+                let _ = state.spatial_memory.record_patrol_keyframe(
+                    &map_id,
+                    pose,
+                    &img_bytes,
+                    2.5,
+                    0.87,
+                );
             }
         }
 
@@ -3297,26 +3452,56 @@ pub fn apply_driver_state_to_telemetry(
     false
 }
 
+fn decode_zenoh_color_image(img: &msg::Image) -> Option<Vec<u8>> {
+    if img.data.is_empty() {
+        return None;
+    }
+    let enc = img.encoding.trim().to_ascii_lowercase();
+    match enc.as_str() {
+        "jpeg" | "jpg" | "image/jpeg" | "png" | "image/png" => Some(img.data.clone()),
+        "rgb8" | "bgr8" | "nv12" => {
+            encode_raw_pixels_png(img.width, img.height, img.step, &enc, &img.data)
+        }
+        _ => None,
+    }
+}
+
 fn encode_raw_frame_png(frame: &ColorFrame) -> Option<Vec<u8>> {
-    let w = frame.width as usize;
-    let h = frame.height as usize;
+    encode_raw_pixels_png(
+        frame.width,
+        frame.height,
+        frame.stride,
+        &frame.encoding,
+        &frame.payload,
+    )
+}
+
+fn encode_raw_pixels_png(
+    width: u32,
+    height: u32,
+    stride_in: u32,
+    encoding: &str,
+    payload: &[u8],
+) -> Option<Vec<u8>> {
+    let w = width as usize;
+    let h = height as usize;
     if w == 0 || h == 0 || w > 4096 || h > 4096 {
         return None;
     }
-    let enc = frame.encoding.to_ascii_lowercase();
+    let enc = encoding.to_ascii_lowercase();
     let row_bytes = w.checked_mul(3)?;
     let raw_len = (row_bytes.checked_add(1)?).checked_mul(h)?;
     let mut raw = Vec::with_capacity(raw_len);
     match enc.as_str() {
         "rgb8" | "bgr8" => {
-            let stride = (frame.stride as usize).max(row_bytes);
-            if frame.payload.len() < stride.checked_mul(h)? {
+            let stride = (stride_in as usize).max(row_bytes);
+            if payload.len() < stride.checked_mul(h)? {
                 return None;
             }
             let swap = enc == "bgr8";
             for y in 0..h {
                 raw.push(0); // PNG filter type None
-                let row = &frame.payload[y * stride..y * stride + row_bytes];
+                let row = &payload[y * stride..y * stride + row_bytes];
                 if !swap {
                     raw.extend_from_slice(row);
                 } else {
@@ -3332,10 +3517,10 @@ fn encode_raw_frame_png(frame: &ColorFrame) -> Option<Vec<u8>> {
             if w % 2 != 0 || h % 2 != 0 {
                 return None;
             }
-            let stride = (frame.stride as usize).max(w);
+            let stride = (stride_in as usize).max(w);
             let uv_offset = stride.checked_mul(h)?;
             let expected = uv_offset.checked_add(stride.checked_mul(h / 2)?)?;
-            if frame.payload.len() < expected {
+            if payload.len() < expected {
                 return None;
             }
             for y in 0..h {
@@ -3343,10 +3528,10 @@ fn encode_raw_frame_png(frame: &ColorFrame) -> Option<Vec<u8>> {
                 let y_row = y * stride;
                 let uv_row = uv_offset + (y / 2) * stride;
                 for x in 0..w {
-                    let yv = i32::from(frame.payload[y_row + x]);
+                    let yv = i32::from(payload[y_row + x]);
                     let uv_idx = uv_row + (x & !1);
-                    let u = i32::from(frame.payload[uv_idx]) - 128;
-                    let v = i32::from(frame.payload[uv_idx + 1]) - 128;
+                    let u = i32::from(payload[uv_idx]) - 128;
+                    let v = i32::from(payload[uv_idx + 1]) - 128;
                     let c = (yv - 16).max(0) * 298;
                     let r = ((c + 409 * v + 128) >> 8).clamp(0, 255) as u8;
                     let g = ((c - 100 * u - 208 * v + 128) >> 8).clamp(0, 255) as u8;
@@ -3361,8 +3546,8 @@ fn encode_raw_frame_png(frame: &ColorFrame) -> Option<Vec<u8>> {
     }
 
     Some(crate::png::encode_scanlines(
-        frame.width,
-        frame.height,
+        width,
+        height,
         crate::png::COLOR_RGB,
         &raw,
     ))

@@ -12,7 +12,11 @@ use std::time::{Duration, Instant};
 use axum::extract::{Path as AxumPath, Request, State};
 use axum::response::Response;
 use http::StatusCode;
-use lingtu_cloud_ai::{BoxFuture, RobotToolExecutor};
+use lingtu_cloud_ai::{
+    plan_terminal_approach, project_pixel_to_3d, BoxFuture, CameraModel, RaycastConfig,
+    RaycastGoal, RobotToolExecutor, SpatialSiteStatus, DEFAULT_ARRIVAL_THRESHOLD_M,
+    DEFAULT_WALL_STANDOFF_M,
+};
 use lingtu_zenoh_bus::generated::enums;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -37,6 +41,85 @@ impl GatewayToolExecutor {
         self.state
             .upgrade()
             .ok_or_else(|| "gateway state dropped".to_owned())
+    }
+
+    fn active_map_key(state: &GatewayState) -> String {
+        read_active_map_file(&state.config.maps_dir).unwrap_or_else(|| "live".to_owned())
+    }
+
+    /// Wait briefly after nav arrival so the next camera inspection sees a settled post-rotation frame
+    /// instead of a stale pre-turn image. Skips immediately when no live camera stream is active.
+    async fn wait_fresh_camera_frame(state: &GatewayState, max_wait: Duration) {
+        let initial_stamp = state.telemetry.read().camera.updated_at;
+        let Some(prev) = initial_stamp else {
+            return;
+        };
+        if prev.elapsed() > Duration::from_secs(3) {
+            return;
+        }
+        let arrived_at = Instant::now();
+        let deadline = arrived_at + max_wait;
+        while Instant::now() < deadline {
+            if state
+                .telemetry
+                .read()
+                .camera
+                .updated_at
+                .is_some_and(|t| t > arrived_at)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(35)).await;
+        }
+    }
+
+    fn raycast_live_pixel(
+        state: &GatewayState,
+        u: f64,
+        v: f64,
+        standoff_override_m: Option<f64>,
+    ) -> (RaycastGoal, [f64; 4]) {
+        let (rx, ry, rz, ryaw) = {
+            let tel = state.telemetry.read();
+            let (x, y, z, yaw, _, _) = GatewayState::resolved_odom_pose(&tel);
+            (x, y, z, yaw)
+        };
+        let (rgbd_depth_m, live_intr) = state.sample_aligned_depth(u, v);
+        let (ext, intr_opt) = &state.camera_calibration;
+        let (w, h, fx, fy, cx, cy) = match live_intr.as_ref().or(intr_opt.as_ref()) {
+            Some(k) => (k.width, k.height, k.fx, k.fy, k.cx, k.cy),
+            // Conservative D435i 640x480 fallback when robot.yaml omits explicit intrinsics.
+            None => (640, 480, 610.0, 610.0, 320.0, 240.0),
+        };
+        let cam = CameraModel::from_body_and_extrinsics(
+            w,
+            h,
+            fx,
+            fy,
+            cx,
+            cy,
+            [rx, ry, rz, ryaw],
+            [ext.x, ext.y, ext.z, ext.roll, ext.pitch, ext.yaw],
+        );
+        let cfg = RaycastConfig {
+            support_height_m: state.support_height_m(),
+            ..RaycastConfig::default()
+        };
+        let points: Vec<[f32; 3]> = {
+            let guard = state.cloud.lock();
+            guard.scene_cache.points_slice().to_vec()
+        };
+        let hit = project_pixel_to_3d(
+            &points,
+            &cam,
+            [rx, ry, rz],
+            u,
+            v,
+            &cfg,
+            standoff_override_m,
+            rgbd_depth_m,
+        );
+        (hit, [rx, ry, rz, ryaw])
     }
 
     async fn dispatch_pose(
@@ -472,13 +555,8 @@ impl RobotToolExecutor for GatewayToolExecutor {
             })
             .await
             .map_err(|e| format!("stop task failed: {e}"))??;
-            if let Some((active_id, active_sess)) = state.follow.active_follow_ref() {
-                let _ = state
-                    .follow
-                    .cancel_follow_task(&active_id, &active_sess, &reason_owned, "")
-                    .await;
-            } else {
-                let _ = state.follow.stop_servo("", &state.session_id).await;
+            if state.follow.needs_observations() {
+                let _ = state.stop_follow_coordinated("", "", &reason_owned).await;
             }
             Ok(json!({
                 "ok": true,
@@ -488,21 +566,30 @@ impl RobotToolExecutor for GatewayToolExecutor {
         })
     }
 
-    fn start_follow(&self, target: &str) -> BoxFuture<'_, Result<Value, String>> {
+    fn start_follow(
+        &self,
+        target: &str,
+        require_confirmation: bool,
+    ) -> BoxFuture<'_, Result<Value, String>> {
         let target = target.trim().to_owned();
         Box::pin(async move {
             let state = self.upgrade()?;
-            if state.is_estop_latched() {
-                return Err("cannot start follow while E-stop is latched".to_owned());
+            match state
+                .start_follow_coordinated(&target, "", "", "rust_agent", require_confirmation)
+                .await
+            {
+                Ok(receipt) if receipt["accepted"].as_bool() == Some(true) => Ok(receipt),
+                Ok(receipt) => Err(receipt["error"]
+                    .as_str()
+                    .or_else(|| receipt["reason"].as_str())
+                    .unwrap_or("follow_rejected")
+                    .to_owned()),
+                Err((_status, body)) => Err(body["error"]
+                    .as_str()
+                    .or_else(|| body["reason"].as_str())
+                    .unwrap_or("follow_rejected")
+                    .to_owned()),
             }
-            if let Some(blocker) = state.mode_controller.follow_mode_blocker() {
-                return Err(blocker.to_owned());
-            }
-            let receipt = state
-                .follow
-                .start_follow(&target, "", "", "rust_agent", false)
-                .await;
-            Ok(receipt)
         })
     }
 
@@ -510,14 +597,7 @@ impl RobotToolExecutor for GatewayToolExecutor {
         let reason = reason.to_owned();
         Box::pin(async move {
             let state = self.upgrade()?;
-            if let Some((active_id, active_sess)) = state.follow.active_follow_ref() {
-                let res = state
-                    .follow
-                    .cancel_follow_task(&active_id, &active_sess, &reason, "")
-                    .await;
-                return Ok(res);
-            }
-            Ok(state.follow.stop_servo("", &state.session_id).await)
+            Ok(state.stop_follow_coordinated("", "", &reason).await)
         })
     }
 
@@ -684,6 +764,429 @@ impl RobotToolExecutor for GatewayToolExecutor {
             .await
             .map_err(|(_, msg)| msg)
         })
+    }
+
+    fn spatial_memory_summary(&self) -> Value {
+        let Some(state) = self.state.upgrade() else {
+            return json!({"map_id": "live", "sites": []});
+        };
+        let map_id = Self::active_map_key(&state);
+        let sites = state.spatial_memory.recent_summary(&map_id, 8);
+        json!({
+            "map_id": map_id,
+            "sites": sites,
+        })
+    }
+
+    fn query_spatial_memory(
+        &self,
+        query: &str,
+        top_k: usize,
+    ) -> BoxFuture<'_, Result<(Value, Vec<Vec<u8>>), String>> {
+        let q = query.to_owned();
+        Box::pin(async move {
+            let state = self.upgrade()?;
+            let map_id = Self::active_map_key(&state);
+            let matches = state.spatial_memory.query(&map_id, &q, top_k, false);
+            let mut snaps = Vec::new();
+            for m in matches.iter().take(3) {
+                if let Some(jpeg) = state.spatial_memory.load_snapshot_jpeg(&map_id, &m.site.site_id) {
+                    snaps.push(jpeg);
+                }
+            }
+            Ok((
+                json!({
+                    "ok": true,
+                    "map_id": map_id,
+                    "query": q,
+                    "matches": matches,
+                }),
+                snaps,
+            ))
+        })
+    }
+
+    fn remember_observation(
+        &self,
+        u: f64,
+        v: f64,
+        label: &str,
+        description: &str,
+    ) -> BoxFuture<'_, Result<Value, String>> {
+        let label = label.to_owned();
+        let description = description.to_owned();
+        Box::pin(async move {
+            let state = self.upgrade()?;
+            let (hit, body_pose) = Self::raycast_live_pixel(&state, u, v, None);
+            if !hit.ok {
+                return Err(format!("pixel_raycast_failed: {}", hit.reason));
+            }
+            let jpeg = self.capture_camera_jpeg().await;
+            let map_id = Self::active_map_key(&state);
+            let site = state.spatial_memory.record_sighting(
+                &map_id,
+                &label,
+                &description,
+                hit.hit_xyz,
+                body_pose,
+                jpeg.as_deref(),
+            )?;
+            Ok(json!({
+                "ok": true,
+                "map_id": map_id,
+                "site": site,
+                "raycast": hit,
+            }))
+        })
+    }
+
+    fn retire_spatial_memory(
+        &self,
+        site_id: &str,
+        status: &str,
+        reason: &str,
+    ) -> BoxFuture<'_, Result<Value, String>> {
+        let sid = site_id.to_owned();
+        let st = status.to_owned();
+        let rsn = reason.to_owned();
+        Box::pin(async move {
+            let state = self.upgrade()?;
+            let parsed = match st.trim().to_ascii_lowercase().as_str() {
+                "retired_empty" | "empty" | "relocated" => SpatialSiteStatus::RetiredEmpty,
+                "blocked" => SpatialSiteStatus::Blocked,
+                "active" => SpatialSiteStatus::Active,
+                other => return Err(format!("unsupported site status '{other}'")),
+            };
+            let map_id = Self::active_map_key(&state);
+            let updated = state
+                .spatial_memory
+                .update_site_status(&map_id, &sid, parsed, &rsn)?;
+            Ok(json!({
+                "ok": true,
+                "map_id": map_id,
+                "site": updated,
+            }))
+        })
+    }
+
+    fn move_pixel(
+        &self,
+        u: f64,
+        v: f64,
+        reason: &str,
+    ) -> BoxFuture<'_, Result<Value, String>> {
+        let reason_owned = reason.to_owned();
+        Box::pin(async move {
+            let state = self.upgrade()?;
+            let (hit, _) = Self::raycast_live_pixel(&state, u, v, None);
+            if !hit.ok {
+                return Err(format!("move_pixel raycast failed: {}", hit.reason));
+            }
+            let nav = Self::dispatch_pose(
+                state,
+                hit.goal_xyz[0],
+                hit.goal_xyz[1],
+                Some(hit.goal_xyz[2]),
+                Some(hit.goal_yaw_rad),
+            )
+            .await?;
+            Ok(json!({
+                "ok": true,
+                "reason": reason_owned,
+                "raycast": hit,
+                "nav": nav,
+            }))
+        })
+    }
+
+    fn approach_target(
+        &self,
+        u: f64,
+        v: f64,
+        label: &str,
+        description: &str,
+        standoff_m: Option<f64>,
+    ) -> BoxFuture<'_, Result<Value, String>> {
+        let label = label.to_owned();
+        let description = description.to_owned();
+        Box::pin(async move {
+            let state = self.upgrade()?;
+            let standoff = standoff_m.unwrap_or(DEFAULT_WALL_STANDOFF_M).clamp(0.45, 1.40);
+            let (hit, body_pose) = Self::raycast_live_pixel(&state, u, v, Some(standoff));
+            if !hit.ok {
+                return Err(format!("approach_target raycast failed: {}", hit.reason));
+            }
+
+            // Record/update 3D spatial memory automatically whenever target has a label or description.
+            let mut site_id: Option<String> = None;
+            if !label.trim().is_empty() || !description.trim().is_empty() {
+                let jpeg = self.capture_camera_jpeg().await;
+                let map_id = Self::active_map_key(&state);
+                if let Ok(site) = state.spatial_memory.record_sighting(
+                    &map_id,
+                    &label,
+                    &description,
+                    hit.hit_xyz,
+                    body_pose,
+                    jpeg.as_deref(),
+                ) {
+                    site_id = Some(site.site_id);
+                }
+            }
+
+            let plan = plan_terminal_approach(
+                &hit,
+                [body_pose[0], body_pose[1], body_pose[2]],
+                DEFAULT_ARRIVAL_THRESHOLD_M,
+                standoff,
+            );
+            if plan.arrived {
+                return Ok(json!({
+                    "ok": true,
+                    "arrived": true,
+                    "action": "arrived",
+                    "surface_distance_m": plan.surface_distance_m,
+                    "arrival_threshold_m": plan.arrival_threshold_m,
+                    "hit_xyz": plan.hit_xyz,
+                    "source": plan.source,
+                    "site_id": site_id,
+                }));
+            }
+
+            // Probe ranked front/angled inspection viewpoints against navd's 3D PlanPreview.
+            let candidates = plan.candidate_poses.clone();
+            let backend = Arc::clone(&state.backend);
+            let selected = tokio::task::spawn_blocking(move || {
+                for (idx, pose) in candidates.iter().enumerate() {
+                    if let Ok(preview) =
+                        backend.send_plan_preview(pose[0], pose[1], pose[2], 0.30, 1.0)
+                    {
+                        if preview.feasible {
+                            return Some((idx, *pose, true, preview.reason));
+                        }
+                    }
+                }
+                candidates
+                    .first()
+                    .copied()
+                    .map(|p| (0usize, p, false, "preview_unavailable_fallback".to_owned()))
+            })
+            .await
+            .map_err(|e| format!("approach preview join failed: {e}"))?
+            .ok_or_else(|| "no_approach_candidate".to_owned())?;
+
+            let (cand_idx, chosen, preview_verified, preview_reason) = selected;
+            let nav = Self::dispatch_pose(
+                state,
+                chosen[0],
+                chosen[1],
+                Some(chosen[2]),
+                Some(chosen[3]),
+            )
+            .await?;
+
+            Ok(json!({
+                "ok": true,
+                "arrived": false,
+                "action": "approaching",
+                "surface_distance_m": plan.surface_distance_m,
+                "arrival_threshold_m": plan.arrival_threshold_m,
+                "hit_xyz": plan.hit_xyz,
+                "source": plan.source,
+                "site_id": site_id,
+                "selected_candidate_index": cand_idx,
+                "preview_verified": preview_verified,
+                "preview_reason": preview_reason,
+                "goal_pose": chosen,
+                "nav": nav,
+            }))
+        })
+    }
+
+    fn explore_toward(
+        &self,
+        x: f64,
+        y: f64,
+        ttl_s: f64,
+        reason: &str,
+    ) -> BoxFuture<'_, Result<Value, String>> {
+        let reason_owned = reason.to_owned();
+        Box::pin(async move {
+            let state = self.upgrade()?;
+            if state.is_estop_latched() {
+                return Err("cannot explore while E-stop is latched".to_owned());
+            }
+            if !(x.is_finite() && y.is_finite() && ttl_s.is_finite()) {
+                return Err("explore_toward coordinates must be finite".to_owned());
+            }
+            let (run_id, sess_id) = match state.active_explore_identity() {
+                Some(pair) => pair,
+                None => {
+                    let started = self.start_exploration().await?;
+                    if !started.get("accepted").and_then(Value::as_bool).unwrap_or(false) {
+                        return Err(format!("failed to start exploration: {started}"));
+                    }
+                    state.active_explore_identity().unwrap_or_else(|| {
+                        (
+                            format!("exp-run-{}", uuid::Uuid::new_v4().simple()),
+                            state.product_session_id.clone(),
+                        )
+                    })
+                }
+            };
+            let backend = Arc::clone(&state.backend);
+            let r_id = run_id.clone();
+            let s_id = sess_id.clone();
+            let rsn = reason_owned.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                backend.send_directed_exploration(&r_id, &s_id, Some((x, y, ttl_s)), &rsn)
+            })
+            .await
+            .map_err(|e| format!("directed explore join failed: {e}"))??;
+            Ok(json!({
+                "ok": outcome.accepted,
+                "accepted": outcome.accepted,
+                "exploration_run_id": run_id,
+                "target_xy": [x, y],
+                "ttl_s": ttl_s,
+                "reason": outcome.reason,
+            }))
+        })
+    }
+
+    fn wait_for_navigation(
+        &self,
+        task_id: &str,
+        timeout_s: f64,
+    ) -> BoxFuture<'_, Result<Value, String>> {
+        let wanted_tid = task_id.trim().to_owned();
+        Box::pin(async move {
+            let state = self.upgrade()?;
+            let started = Instant::now();
+            let deadline = started + Duration::from_secs_f64(timeout_s.clamp(0.2, 120.0));
+            loop {
+                let snap = {
+                    let tel = state.telemetry.read();
+                    let (rx, ry, rz, ryaw, _, _) = GatewayState::resolved_odom_pose(&tel);
+                    (
+                        tel.safety.estop_latched,
+                        tel.nav.lifecycle_state,
+                        tel.nav.physical_settled,
+                        tel.nav.active_task_id.clone(),
+                        [rx, ry, rz, ryaw],
+                    )
+                };
+                let (estop, life, settled, active_tid, pose) = snap;
+                if estop {
+                    return Ok(json!({
+                        "ok": false,
+                        "arrived": false,
+                        "nav_state": "ESTOP",
+                        "estop_latched": true,
+                        "pose": pose,
+                        "elapsed_ms": started.elapsed().as_millis() as u64,
+                    }));
+                }
+
+                // Check nav_tasks first: real navd clears active_goal -> IDLE before publishing
+                // NavigationState, while NavigationGoalStatus records terminal SUCCESS/FAILED/CANCELLED.
+                let task_terminal = if !wanted_tid.is_empty() {
+                    let tasks = state.nav_tasks.read();
+                    tasks
+                        .iter()
+                        .rev()
+                        .find(|t| t.task_id == wanted_tid)
+                        .and_then(|t| match t.state.as_str() {
+                            "SUCCESS" | "FAILED" | "CANCELLED" => {
+                                Some((t.state.clone(), t.reason.clone()))
+                            }
+                            _ => None,
+                        })
+                } else {
+                    None
+                };
+                if let Some((term_state, term_reason)) = task_terminal {
+                    let arrived = term_state == "SUCCESS";
+                    if arrived {
+                        Self::wait_fresh_camera_frame(&state, Duration::from_millis(600)).await;
+                    }
+                    let final_pose = {
+                        let tel = state.telemetry.read();
+                        let (rx, ry, rz, ryaw, _, _) = GatewayState::resolved_odom_pose(&tel);
+                        [rx, ry, rz, ryaw]
+                    };
+                    return Ok(json!({
+                        "ok": arrived,
+                        "arrived": arrived,
+                        "nav_state": term_state,
+                        "physical_settled": settled || arrived,
+                        "task_id": wanted_tid,
+                        "reason": term_reason,
+                        "pose": final_pose,
+                        "elapsed_ms": started.elapsed().as_millis() as u64,
+                    }));
+                }
+
+                let task_matches = wanted_tid.is_empty()
+                    || active_tid.is_empty()
+                    || active_tid == wanted_tid;
+                if task_matches {
+                    match life {
+                        enums::NavigationLifecycle::SUCCESS => {
+                            Self::wait_fresh_camera_frame(&state, Duration::from_millis(600)).await;
+                            let final_pose = {
+                                let tel = state.telemetry.read();
+                                let (rx, ry, rz, ryaw, _, _) = GatewayState::resolved_odom_pose(&tel);
+                                [rx, ry, rz, ryaw]
+                            };
+                            return Ok(json!({
+                                "ok": true,
+                                "arrived": true,
+                                "nav_state": "SUCCESS",
+                                "physical_settled": settled,
+                                "task_id": active_tid,
+                                "pose": final_pose,
+                                "elapsed_ms": started.elapsed().as_millis() as u64,
+                            }));
+                        }
+                        enums::NavigationLifecycle::FAILED
+                        | enums::NavigationLifecycle::CANCELLED => {
+                            let label = if life == enums::NavigationLifecycle::FAILED {
+                                "FAILED"
+                            } else {
+                                "CANCELLED"
+                            };
+                            return Ok(json!({
+                                "ok": false,
+                                "arrived": false,
+                                "nav_state": label,
+                                "task_id": active_tid,
+                                "pose": pose,
+                                "elapsed_ms": started.elapsed().as_millis() as u64,
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
+                if Instant::now() >= deadline {
+                    return Ok(json!({
+                        "ok": false,
+                        "arrived": false,
+                        "nav_state": "TIMEOUT",
+                        "task_id": active_tid,
+                        "pose": pose,
+                        "elapsed_ms": started.elapsed().as_millis() as u64,
+                    }));
+                }
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+        })
+    }
+
+    fn load_spatial_snapshot(&self, site_id: &str) -> Option<Vec<u8>> {
+        let state = self.state.upgrade()?;
+        let map_id = Self::active_map_key(&state);
+        state.spatial_memory.load_snapshot_jpeg(&map_id, site_id)
     }
 }
 
@@ -859,50 +1362,69 @@ pub async fn get_agent_options(State(state): State<Arc<GatewayState>>, req: Requ
         );
     };
     let configured = cloud.has_credentials();
+    let active_default = cloud.default_model().trim();
+    let default_model = if active_default.is_empty() {
+        "nav_plan"
+    } else {
+        active_default
+    };
     let default_reasoning = json!([{"id": "default", "label": "默认"}]);
     let attachments_accept =
         ".cpp,.csv,.h,.jpeg,.jpg,.js,.json,.log,.md,.png,.py,.ts,.txt,.webp,.yaml,.yml";
-    // Without --agent-upstream, /api/v1/agent/conversations returns 503; report available=false
-    // so Web does not auto-create conversations while exposing native /api/v1/instruction support.
+    let mut models = vec![
+        json!({
+            "id": "nav_plan",
+            "label": "云端导航规划（自动路由容灾）",
+            "provider": "doso_gateway",
+            "configured": configured,
+            "image_input": true,
+            "reasoning": default_reasoning,
+        }),
+        json!({
+            "id": "vision",
+            "label": "云端视觉推理（VLM）",
+            "provider": "doso_gateway",
+            "configured": configured,
+            "image_input": true,
+            "reasoning": default_reasoning,
+        }),
+        json!({
+            "id": "chat",
+            "label": "云端快速对话",
+            "provider": "doso_gateway",
+            "configured": configured,
+            "image_input": false,
+            "reasoning": default_reasoning,
+        }),
+    ];
+    if !matches!(default_model, "nav_plan" | "vision" | "chat") {
+        models.insert(
+            0,
+            json!({
+                "id": default_model,
+                "label": format!("{default_model}（原生 Rust 空间大脑）"),
+                "provider": "cloud_ai",
+                "configured": configured,
+                "image_input": true,
+                "reasoning": default_reasoning,
+            }),
+        );
+    }
+    // Native pure-Rust /api/v1/agent/conversations & /api/v1/instruction are live whenever cloud_ai is configured.
     json_response(
         StatusCode::OK,
         json!({
-            "available": false,
+            "available": true,
             "instruction_available": true,
-            "reason": "conversations_sidecar_not_configured",
+            "reason": "native_rust_agent",
             "provider": "doso_gateway",
             "gateway_url": cloud.root_url(),
             "device_id": cloud.device_id(),
             "default_permission_mode": "default",
             "permission_modes": ["read_only", "default", "full_access"],
-            "default_model": "nav_plan",
+            "default_model": default_model,
             "default_reasoning": "default",
-            "models": [
-                {
-                    "id": "nav_plan",
-                    "label": "云端导航规划（自动路由容灾）",
-                    "provider": "doso_gateway",
-                    "configured": configured,
-                    "image_input": false,
-                    "reasoning": default_reasoning,
-                },
-                {
-                    "id": "vision",
-                    "label": "云端视觉推理（VLM）",
-                    "provider": "doso_gateway",
-                    "configured": configured,
-                    "image_input": true,
-                    "reasoning": default_reasoning,
-                },
-                {
-                    "id": "chat",
-                    "label": "云端快速对话",
-                    "provider": "doso_gateway",
-                    "configured": configured,
-                    "image_input": false,
-                    "reasoning": default_reasoning,
-                },
-            ],
+            "models": models,
             "attachments": {
                 "accept": attachments_accept,
                 "max_files": 4,
@@ -953,5 +1475,265 @@ pub async fn post_agent_connection_test(
                 "error": err.to_string(),
             }),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{GatewayConfig, PlanPreviewOutcome, RuntimeBackend};
+    use crate::zenoh_bridge::OfflineMockBackend;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct PreviewFallbackBackend {
+        inner: Arc<OfflineMockBackend>,
+        preview_calls: AtomicUsize,
+    }
+
+    impl RuntimeBackend for PreviewFallbackBackend {
+        fn is_live_zenoh(&self) -> bool { false }
+        fn send_nav_goal(&self, req: &GoalDispatch) -> Result<crate::state::CommandOutcome, String> {
+            self.inner.send_nav_goal(req)
+        }
+        fn send_nav_simple(&self, kind: i32, task_id: &str, reason: &str) -> Result<crate::state::CommandOutcome, String> {
+            self.inner.send_nav_simple(kind, task_id, reason)
+        }
+        fn wait_for_stop(&self, request_id: &str) -> Result<(), String> {
+            self.inner.wait_for_stop(request_id)
+        }
+        fn configure_nav_mode(&self, cm: i32, av: bool, mid: &str, mp: &str, r: &str) -> Result<crate::state::CommandOutcome, String> {
+            self.inner.configure_nav_mode(cm, av, mid, mp, r)
+        }
+        fn set_speed_limit(&self, s: f64, r: &str) -> Result<crate::state::CommandOutcome, String> {
+            self.inner.set_speed_limit(s, r)
+        }
+        fn switch_profile(&self, p: &str, r: &str) -> Result<crate::state::CommandOutcome, String> {
+            self.inner.switch_profile(p, r)
+        }
+        fn send_operator_control(&self, s: &str, e: u64, q: u64, a: i32, t: u32, r: &str) -> Result<crate::state::CommandOutcome, String> {
+            self.inner.send_operator_control(s, e, q, a, t, r)
+        }
+        fn send_operator_sample(&self, s: &str, e: u64, q: u64, vx: f64, vy: f64, wz: f64, d: bool, m: bool, f: u32) -> Result<(), String> {
+            self.inner.send_operator_sample(s, e, q, vx, vy, wz, d, m, f)
+        }
+        fn send_explore_command(&self, k: i32, run: &str, sess: &str, rt: &str, mid: &str, r: &str) -> Result<crate::state::CommandOutcome, String> {
+            self.inner.send_explore_command(k, run, sess, rt, mid, r)
+        }
+        fn send_slam_relocalization(&self, a: &str, mp: &str, ip: Option<[f64; 4]>, ts: f64) -> Result<crate::state::SlamRelocOutcome, String> {
+            self.inner.send_slam_relocalization(a, mp, ip, ts)
+        }
+        fn mapd_query(&self, req: Value) -> Result<Option<Value>, String> {
+            self.inner.mapd_query(req)
+        }
+        fn map_activation(&self, op: crate::state::MapActivationOp, map_id: &str, reason: &str) -> Result<crate::state::CommandOutcome, String> {
+            self.inner.map_activation(op, map_id, reason)
+        }
+        fn clear_cloud(&self) -> Result<(), String> {
+            self.inner.clear_cloud()
+        }
+        fn read_camera_jpeg(&self) -> Option<(Vec<u8>, u32, u32)> {
+            Some((vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10], 640, 480))
+        }
+        fn send_plan_preview(
+            &self,
+            x: f64,
+            y: f64,
+            z: f64,
+            _r: f64,
+            _t: f64,
+        ) -> Result<PlanPreviewOutcome, String> {
+            // Reject candidate 0 (e.g. blocked by table front), accept candidate 1 (angled view).
+            let call = self.preview_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(PlanPreviewOutcome {
+                feasible: call > 0,
+                start_valid: true,
+                reason: if call == 0 {
+                    "direct_front_blocked".to_owned()
+                } else {
+                    "angled_view_ok".to_owned()
+                },
+                elapsed_ms: 0.4,
+                planner: "toponav3d_mock".to_owned(),
+                start: [0.0, 0.0, 0.35],
+                goal: [x, y, z],
+                path: vec![[0.0, 0.0, 0.35], [x, y, z]],
+            })
+        }
+        fn send_directed_exploration(
+            &self,
+            exploration_run_id: &str,
+            product_session_id: &str,
+            target: Option<(f64, f64, f64)>,
+            reason: &str,
+        ) -> Result<crate::state::CommandOutcome, String> {
+            self.inner
+                .send_directed_exploration(exploration_run_id, product_session_id, target, reason)
+        }
+    }
+
+    #[tokio::test]
+    async fn gateway_approach_uses_lidar_cloud_preview_fallback_and_memory() {
+        let tmp = std::env::temp_dir().join(format!("lt_gw_agent_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut cfg = GatewayConfig::default();
+        cfg.maps_dir = tmp.clone();
+        let backend = Arc::new(PreviewFallbackBackend {
+            inner: OfflineMockBackend::new(),
+            preview_calls: AtomicUsize::new(0),
+        });
+        let state = GatewayState::new(cfg, backend);
+
+        // Place robot at origin facing +X and inject a 3D target cluster at x = 2.6 m.
+        {
+            let mut tel = state.telemetry.write();
+            tel.odom.x = 0.0;
+            tel.odom.y = 0.0;
+            tel.odom.z = 0.35;
+            tel.odom.yaw = 0.0;
+            tel.odom.updated_at = Some(Instant::now());
+        }
+        let mut pts = Vec::new();
+        for iy in -2..=2 {
+            for iz in 0..=4 {
+                pts.push([2.60_f32, iy as f32 * 0.10, 0.25 + iz as f32 * 0.10]);
+            }
+        }
+        state.ingest_points_pcld_v2(1, "map", &pts, true);
+
+        let exec = GatewayToolExecutor {
+            state: Arc::downgrade(&state),
+        };
+
+        // At 2.6 m away: must not declare arrived; must skip blocked candidate 0 and pick candidate 1.
+        let res = exec
+            .approach_target(0.5, 0.5, "吧台椅", "粉色花瓶旁的青绿色吧台椅", Some(0.70))
+            .await
+            .expect("approach 2.6m");
+        assert_eq!(res["arrived"], false);
+        assert_eq!(res["selected_candidate_index"], 1);
+        assert_eq!(res["preview_verified"], true);
+        let site_id = res["site_id"].as_str().expect("site recorded").to_owned();
+
+        // Spatial memory recall returns the saved site + JPEG snapshot.
+        let (qval, snaps) = exec
+            .query_spatial_memory("粉色花瓶旁吧台椅", 3)
+            .await
+            .expect("query memory");
+        assert_eq!(qval["matches"].as_array().unwrap().len(), 1);
+        assert_eq!(snaps.len(), 1);
+
+        // Move robot to 1.90 m (0.70 m from target): approach gate now approves arrival.
+        {
+            let mut tel = state.telemetry.write();
+            tel.odom.x = 1.90;
+        }
+        let arrived = exec
+            .approach_target(0.5, 0.5, "吧台椅", "", Some(0.70))
+            .await
+            .expect("approach close");
+        assert_eq!(arrived["arrived"], true);
+
+        // Dynamic relocation retirement hides the site from active queries.
+        let retired = exec
+            .retire_spatial_memory(&site_id, "retired_empty", "empty_on_recheck")
+            .await
+            .expect("retire");
+        assert_eq!(retired["site"]["status"], "retired_empty");
+        let (qval2, _) = exec
+            .query_spatial_memory("粉色花瓶旁吧台椅", 3)
+            .await
+            .expect("query after retire");
+        assert!(qval2["matches"].as_array().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn gateway_rgbd_depth_fallback_directed_explore_and_nav_wait() {
+        use lingtu_follow_core::{DepthBuffer, DepthPixels};
+
+        let tmp = std::env::temp_dir().join(format!("lt_gw_depth_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut cfg = GatewayConfig::default();
+        cfg.maps_dir = tmp.clone();
+        let mock = OfflineMockBackend::new();
+        let state = GatewayState::new(cfg, mock);
+
+        // Empty LiDAR cloud + aligned 64x48 D435i depth frame at 1.8 m (simulating glass/sparse target).
+        {
+            let mut tel = state.telemetry.write();
+            tel.odom.x = 0.0;
+            tel.odom.y = 0.0;
+            tel.odom.z = 0.35;
+            tel.odom.yaw = 0.0;
+            tel.odom.updated_at = Some(Instant::now());
+        }
+        *state.latest_depth.lock() = Some((
+            Arc::new(DepthBuffer {
+                width: 64,
+                height: 48,
+                ts: unix_now_s(),
+                scale_m: 0.001,
+                range_m: [0.25, 6.0],
+                pixels: DepthPixels::U16(vec![1800u16; 64 * 48]),
+            }),
+            None,
+        ));
+
+        let exec = GatewayToolExecutor {
+            state: Arc::downgrade(&state),
+        };
+        let ap = exec
+            .approach_target(0.5, 0.5, "玻璃门", "透明玻璃门把手", Some(0.70))
+            .await
+            .expect("rgbd fallback approach");
+        assert_eq!(ap["source"], "rgbd_depth");
+        assert_eq!(ap["arrived"], false);
+
+        // Directed exploration auto-starts exploration and sends SET_DIRECTED_TARGET.
+        let exp = exec
+            .explore_toward(6.5, -2.0, 30.0, "search_relocated_piano")
+            .await
+            .expect("explore_toward");
+        assert_eq!(exp["ok"], true);
+        assert_eq!(exp["target_xy"], json!([6.5, -2.0]));
+
+        // wait_for_navigation returns immediately once lifecycle transitions to SUCCESS.
+        let st_bg = Arc::clone(&state);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let mut tel = st_bg.telemetry.write();
+            tel.nav.lifecycle_state = enums::NavigationLifecycle::SUCCESS;
+            tel.nav.physical_settled = true;
+        });
+        let waited = exec
+            .wait_for_navigation("", 2.0)
+            .await
+            .expect("wait_for_navigation");
+        assert_eq!(waited["arrived"], true);
+        assert_eq!(waited["nav_state"], "SUCCESS");
+
+        // Real-navd race: NavigationGoalStatus::REACHED arrives while NavigationState resets to IDLE.
+        let nav_tid = ap["nav"]["task_id"].as_str().unwrap().to_owned();
+        {
+            let mut tel = state.telemetry.write();
+            tel.nav.lifecycle_state = enums::NavigationLifecycle::IDLE;
+            tel.nav.active_task_id.clear();
+        }
+        state.sync_nav_task_from_goal_status(
+            &nav_tid,
+            "",
+            enums::NavigationGoalState::REACHED,
+            "goal_reached",
+        );
+        let waited_goal = exec
+            .wait_for_navigation(&nav_tid, 1.0)
+            .await
+            .expect("wait_for_navigation goal_status");
+        assert_eq!(waited_goal["arrived"], true);
+        assert_eq!(waited_goal["nav_state"], "SUCCESS");
+        assert_eq!(waited_goal["task_id"], nav_tid);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

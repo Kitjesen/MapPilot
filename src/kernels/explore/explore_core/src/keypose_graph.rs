@@ -1,7 +1,9 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-use crate::frontier::{has_free_line_of_sight, GridView, LtExplorePose2D};
+use crate::frontier::{
+    has_free_line_of_sight, has_free_line_of_sight_cells, world_to_cell, GridView, LtExplorePose2D,
+};
 use crate::surface3d::{LtExplorePose3D, SAME_FLOOR_DZ_M};
 
 // Tighter than TARE's 1.0 m vertical gate so stacked 1.5-1.8 m floors never short-circuit.
@@ -118,32 +120,39 @@ fn finite_pose_3d(pose: LtExplorePose3D) -> bool {
 }
 
 #[derive(Clone, Copy)]
-struct DijkstraEntry {
-    cost: f64,
+struct AStarEntry {
+    f_bits: u64,
+    g: f64,
     node: usize,
 }
 
-impl PartialEq for DijkstraEntry {
+impl PartialEq for AStarEntry {
     fn eq(&self, other: &Self) -> bool {
-        self.cost.to_bits() == other.cost.to_bits() && self.node == other.node
+        self.f_bits == other.f_bits && self.node == other.node
     }
 }
 
-impl Eq for DijkstraEntry {}
+impl Eq for AStarEntry {}
 
-impl PartialOrd for DijkstraEntry {
+impl PartialOrd for AStarEntry {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl Ord for DijkstraEntry {
+impl Ord for AStarEntry {
+    #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
         other
-            .cost
-            .total_cmp(&self.cost)
+            .f_bits
+            .cmp(&self.f_bits)
             .then_with(|| other.node.cmp(&self.node))
     }
+}
+
+std::thread_local! {
+    static TLS_KP_SCRATCH: std::cell::RefCell<(Vec<(f64, usize)>, Vec<(f64, usize)>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
 }
 
 impl KeyposeGraph {
@@ -272,38 +281,61 @@ impl KeyposeGraph {
             .max_neighbor_links
             .min(remaining_edges.saturating_sub(backbone_reserve));
 
-        let mut nearby = Vec::new();
+        let mut nearby_stack = [(0.0f64, 0usize); 16];
+        let mut nearby_len = 0usize;
+        let mut nearby_overflow: Vec<(f64, usize)> = Vec::new();
         if optional_limit > 0 {
-            let connect_sq = self.config.connect_distance_m * self.config.connect_distance_m;
-            nearby.reserve(
-                self.nodes
-                    .len()
-                    .min(self.config.max_neighbor_links.saturating_mul(4)),
-            );
-            for index in 0..self.nodes.len() {
-                if index == previous {
-                    continue;
-                }
-                let dx = self.nodes[index].pose.x - robot.x;
-                let dy = self.nodes[index].pose.y - robot.y;
-                let dist_sq = dx * dx + dy * dy;
-                if dist_sq <= 1e-12 || dist_sq > connect_sq {
-                    continue;
-                }
-                let distance = dx.hypot(dy);
-                if distance <= 1e-6 || distance > self.config.connect_distance_m {
-                    continue;
-                }
-                if has_free_line_of_sight(grid, self.nodes[index].pose, robot) {
-                    nearby.push((distance, index));
-                }
-                if (index & 255) == 0 && cancel() {
-                    return Err("cancelled");
+            if let Some(robot_cell) = world_to_cell(grid, robot.x, robot.y) {
+                if grid.is_free(robot_cell.row, robot_cell.col) {
+                    let connect_sq = self.config.connect_distance_m * self.config.connect_distance_m;
+                    let fill_res = TLS_KP_SCRATCH.with(|cell| -> Result<(), &'static str> {
+                        let mut guard = cell.borrow_mut();
+                        let cands = &mut guard.0;
+                        cands.clear();
+                        for (index, node) in self.nodes.iter().enumerate() {
+                            if index == previous {
+                                continue;
+                            }
+                            let dx = node.pose.x - robot.x;
+                            let dy = node.pose.y - robot.y;
+                            let dist_sq = dx * dx + dy * dy;
+                            if dist_sq <= 1e-12 || dist_sq > connect_sq {
+                                continue;
+                            }
+                            cands.push((dist_sq, index));
+                            if (index & 255) == 0 && cancel() {
+                                return Err("cancelled");
+                            }
+                        }
+                        // Sort by squared distance first; compute `sqrt` + Bresenham LOS only until `optional_limit` links.
+                        cands.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                        for &(dist_sq, index) in cands.iter() {
+                            let distance = dist_sq.sqrt();
+                            if distance <= 1e-6 || distance > self.config.connect_distance_m {
+                                continue;
+                            }
+                            if let Some(node_cell) =
+                                world_to_cell(grid, self.nodes[index].pose.x, self.nodes[index].pose.y)
+                            {
+                                if has_free_line_of_sight_cells(grid, node_cell, robot_cell) {
+                                    if nearby_len < nearby_stack.len() {
+                                        nearby_stack[nearby_len] = (distance, index);
+                                    } else {
+                                        nearby_overflow.push((distance, index));
+                                    }
+                                    nearby_len += 1;
+                                    if nearby_len >= optional_limit {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Ok(())
+                    });
+                    fill_res?;
                 }
             }
-            nearby.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         }
-        let optional_count = nearby.len().min(optional_limit);
 
         let id = self.next_node_id;
         self.next_node_id += 1;
@@ -314,12 +346,20 @@ impl KeyposeGraph {
             ground_z: 0.0,
             _generation: generation,
         });
-        self.adj.push(Vec::new());
+        self.adj
+            .push(Vec::with_capacity(self.config.max_neighbor_links + 2));
         let current = self.nodes.len() - 1;
 
         let prev_dist = pose_distance(self.nodes[previous].pose, robot);
         self.add_edge(previous, current, prev_dist)?;
-        for &(dist, neighbor) in nearby.iter().take(optional_count) {
+        let stack_n = nearby_len.min(nearby_stack.len());
+        for &(dist, neighbor) in &nearby_stack[..stack_n] {
+            if self.edge_count >= self.config.max_edges {
+                break;
+            }
+            self.add_edge(neighbor, current, dist)?;
+        }
+        for &(dist, neighbor) in &nearby_overflow {
             if self.edge_count >= self.config.max_edges {
                 break;
             }
@@ -397,46 +437,69 @@ impl KeyposeGraph {
             .max_neighbor_links
             .min(remaining_edges.saturating_sub(backbone_reserve));
 
-        let mut nearby = Vec::new();
+        let mut nearby_stack = [(0.0f64, 0usize); 16];
+        let mut nearby_len = 0usize;
+        let mut nearby_overflow: Vec<(f64, usize)> = Vec::new();
         if optional_limit > 0 {
-            let connect_sq = self.config.connect_distance_m * self.config.connect_distance_m;
-            nearby.reserve(
-                self.nodes
-                    .len()
-                    .min(self.config.max_neighbor_links.saturating_mul(4)),
-            );
-            for index in 0..self.nodes.len() {
-                if index == previous {
-                    continue;
-                }
-                let node = &self.nodes[index];
-                let dx = node.pose.x - robot.x;
-                let dy = node.pose.y - robot.y;
-                let dist_sq = dx * dx + dy * dy;
-                if dist_sq <= 1e-12 || dist_sq > connect_sq {
-                    continue;
-                }
-                let dist_xy = dx.hypot(dy);
-                if dist_xy <= 1e-6 || dist_xy > self.config.connect_distance_m {
-                    continue;
-                }
-                let dz = (node.ground_z - ground_z).abs();
-                let max_dz = KEYPOSE_FLOOR_DZ_M + KEYPOSE_SLOPE_GRADE_MAX * dist_xy;
-                if dz > max_dz
-                    || (dist_xy < KEYPOSE_STACKED_FLOOR_XY_M && dz > KEYPOSE_STACKED_FLOOR_DZ_M)
-                {
-                    continue;
-                }
-                if has_free_line_of_sight(grid, node.pose, pose2d) {
-                    nearby.push((edge_cost_3d(node.pose_3d(), robot), index));
-                }
-                if (index & 255) == 0 && cancel() {
-                    return Err("cancelled");
+            if let Some(robot_cell) = world_to_cell(grid, pose2d.x, pose2d.y) {
+                if grid.is_free(robot_cell.row, robot_cell.col) {
+                    let connect_sq = self.config.connect_distance_m * self.config.connect_distance_m;
+                    let fill_res = TLS_KP_SCRATCH.with(|cell| -> Result<(), &'static str> {
+                        let mut guard = cell.borrow_mut();
+                        let cands = &mut guard.0;
+                        cands.clear();
+                        for (index, node) in self.nodes.iter().enumerate() {
+                            if index == previous {
+                                continue;
+                            }
+                            let dx = node.pose.x - robot.x;
+                            let dy = node.pose.y - robot.y;
+                            let dist_sq = dx * dx + dy * dy;
+                            if dist_sq <= 1e-12 || dist_sq > connect_sq {
+                                continue;
+                            }
+                            let dist_xy = dist_sq.sqrt();
+                            if dist_xy <= 1e-6 || dist_xy > self.config.connect_distance_m {
+                                continue;
+                            }
+                            let dz = (node.ground_z - ground_z).abs();
+                            let max_dz = KEYPOSE_FLOOR_DZ_M + KEYPOSE_SLOPE_GRADE_MAX * dist_xy;
+                            if dz > max_dz
+                                || (dist_xy < KEYPOSE_STACKED_FLOOR_XY_M
+                                    && dz > KEYPOSE_STACKED_FLOOR_DZ_M)
+                            {
+                                continue;
+                            }
+                            let rdz = node.z - robot.z;
+                            let cost = (dist_sq + rdz * rdz).sqrt() + VERTICAL_COST_WEIGHT * rdz.abs();
+                            cands.push((cost, index));
+                            if (index & 255) == 0 && cancel() {
+                                return Err("cancelled");
+                            }
+                        }
+                        cands.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                        for &(cost, index) in cands.iter() {
+                            let node = &self.nodes[index];
+                            if let Some(node_cell) = world_to_cell(grid, node.pose.x, node.pose.y) {
+                                if has_free_line_of_sight_cells(grid, node_cell, robot_cell) {
+                                    if nearby_len < nearby_stack.len() {
+                                        nearby_stack[nearby_len] = (cost, index);
+                                    } else {
+                                        nearby_overflow.push((cost, index));
+                                    }
+                                    nearby_len += 1;
+                                    if nearby_len >= optional_limit {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Ok(())
+                    });
+                    fill_res?;
                 }
             }
-            nearby.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         }
-        let optional_count = nearby.len().min(optional_limit);
 
         let id = self.next_node_id;
         self.next_node_id += 1;
@@ -447,11 +510,19 @@ impl KeyposeGraph {
             ground_z,
             _generation: generation,
         });
-        self.adj.push(Vec::new());
+        self.adj
+            .push(Vec::with_capacity(self.config.max_neighbor_links + 2));
         let current = self.nodes.len() - 1;
 
         self.add_edge(previous, current, edge_cost_3d(prev_3d, robot))?;
-        for &(cost, neighbor) in nearby.iter().take(optional_count) {
+        let stack_n = nearby_len.min(nearby_stack.len());
+        for &(cost, neighbor) in &nearby_stack[..stack_n] {
+            if self.edge_count >= self.config.max_edges {
+                break;
+            }
+            self.add_edge(neighbor, current, cost)?;
+        }
+        for &(cost, neighbor) in &nearby_overflow {
             if self.edge_count >= self.config.max_edges {
                 break;
             }
@@ -466,22 +537,24 @@ impl KeyposeGraph {
         if start >= n {
             return distance;
         }
-        let mut queue = BinaryHeap::new();
+        let mut queue = BinaryHeap::with_capacity(n.min(64));
         distance[start] = 0.0;
-        queue.push(DijkstraEntry {
-            cost: 0.0,
+        queue.push(AStarEntry {
+            f_bits: 0.0_f64.to_bits(),
+            g: 0.0,
             node: start,
         });
         while let Some(entry) = queue.pop() {
-            if entry.cost > distance[entry.node] + 1e-9 {
+            if entry.g > distance[entry.node] + 1e-9 {
                 continue;
             }
             for &edge in &self.adj[entry.node] {
-                let next_cost = entry.cost + edge.cost_m;
+                let next_cost = entry.g + edge.cost_m;
                 if next_cost + 1e-9 < distance[edge.to] {
                     distance[edge.to] = next_cost;
-                    queue.push(DijkstraEntry {
-                        cost: next_cost,
+                    queue.push(AStarEntry {
+                        f_bits: next_cost.to_bits(),
+                        g: next_cost,
                         node: edge.to,
                     });
                 }
@@ -613,29 +686,35 @@ impl KeyposeGraph {
         }
 
         let n = self.nodes.len();
+        let goal_pose = self.nodes[goal].pose_3d();
         let mut distance = vec![f64::INFINITY; n];
-        let mut predecessor = vec![usize::MAX; n];
-        let mut queue = BinaryHeap::new();
+        let mut predecessor = vec![u32::MAX; n];
+        let mut queue = BinaryHeap::with_capacity(n.min(64));
         distance[start] = 0.0;
-        queue.push(DijkstraEntry {
-            cost: 0.0,
+        let h_start = edge_cost_3d(self.nodes[start].pose_3d(), goal_pose);
+        queue.push(AStarEntry {
+            f_bits: h_start.to_bits(),
+            g: 0.0,
             node: start,
         });
 
         while let Some(entry) = queue.pop() {
-            if entry.cost > distance[entry.node] + 1e-9 {
+            if entry.g > distance[entry.node] + 1e-9 {
                 continue;
             }
             if entry.node == goal {
                 break;
             }
             for &edge in &self.adj[entry.node] {
-                let next_cost = entry.cost + edge.cost_m;
+                let next_cost = entry.g + edge.cost_m;
                 if next_cost + 1e-9 < distance[edge.to] {
                     distance[edge.to] = next_cost;
-                    predecessor[edge.to] = entry.node;
-                    queue.push(DijkstraEntry {
-                        cost: next_cost,
+                    predecessor[edge.to] = entry.node as u32;
+                    // Admissible & consistent heuristic: every edge cost >= edge_cost_3d(u, v).
+                    let f = next_cost + edge_cost_3d(self.nodes[edge.to].pose_3d(), goal_pose);
+                    queue.push(AStarEntry {
+                        f_bits: f.to_bits(),
+                        g: next_cost,
                         node: edge.to,
                     });
                 }
@@ -652,7 +731,12 @@ impl KeyposeGraph {
             if node == start {
                 break;
             }
-            node = predecessor[node];
+            let pred = predecessor[node];
+            node = if pred == u32::MAX {
+                usize::MAX
+            } else {
+                pred as usize
+            };
         }
         if indices.is_empty() || *indices.last().unwrap() != start {
             return Vec::new();

@@ -44,10 +44,9 @@ def harness(monkeypatch):
     module.on_system_modules({"nav.commands": Commands()})
     module._on_robot_pose(PoseStamped(Pose(Vector3(0, 0, 0.3)), frame_id="map", ts=100.0))
     module._on_scene_graph(_scene())
-    commands, statuses, servo = [], [], []
+    commands, statuses = [], []
     module.nav_command.subscribe(lambda raw: commands.append(json.loads(raw)))
     module.planner_status.subscribe(statuses.append)
-    module.servo_target.subscribe(servo.append)
     threads = []
     thread_class = threading.Thread
 
@@ -63,7 +62,7 @@ def harness(monkeypatch):
             thread.join(2.0)
             assert not thread.is_alive(), "observation query did not finish"
 
-    yield SimpleNamespace(module=module, client=client, commands=commands, statuses=statuses, servo=servo, join=join)
+    yield SimpleNamespace(module=module, client=client, commands=commands, statuses=statuses, join=join)
     module.stop()
     join()
     assert all(port._publish_errors == 0 for port in module.ports_out.values())
@@ -79,7 +78,6 @@ def test_object_center_and_robot_observation_pose_are_distinct(harness):
         "id": "chair-1", "label": "chair", "position": [2.0, 0.0, 1.2],
     }
     assert h.client.preview_plan.call_count == 1
-    assert h.servo == []
 
 
 def test_blocked_near_side_tries_another_native_checked_position(harness):
@@ -115,12 +113,12 @@ def test_rejected_previews_never_fall_back_to_object_center(harness, response):
     assert [math.hypot(x - 2.0, y) for x, y, _ in positions] == pytest.approx(
         [0.5] * 8 + [0.8] * 8 + [1.0] * 8
     )
-    assert h.commands == h.servo == []
+    assert h.commands == []
     assert h.statuses[-1] == "OBSERVATION_PATH_BLOCKED"
     h.module._on_scene_graph(_scene())
     h.join()
     assert h.client.preview_plan.call_count == len(positions)
-    assert h.commands == h.servo == []
+    assert h.commands == []
 
 
 @pytest.mark.parametrize("reason", ["navigation_busy", "planner_busy", "odometry_not_ready", "map_odom_tf_not_ready"])
@@ -130,7 +128,7 @@ def test_busy_native_planner_defers_without_trying_all_candidates(harness, reaso
     h.module.instruction._deliver("find chair")
     h.join()
     assert h.client.preview_plan.call_count == 1
-    assert h.commands == h.servo == []
+    assert h.commands == []
     assert h.statuses[-1] == "OBSERVATION_PLANNER_WAITING"
 
 
@@ -139,7 +137,7 @@ def test_preview_timeout_does_not_issue_motion(harness):
     h.client.preview_plan.side_effect = TimeoutError("native preview unavailable")
     h.module.instruction._deliver("find chair")
     h.join()
-    assert h.commands == h.servo == []
+    assert h.commands == []
     assert h.statuses[-1] == "OBSERVATION_PLANNER_UNAVAILABLE"
 
 
@@ -147,7 +145,7 @@ def test_missing_rpc_does_not_issue_motion(harness):
     h = harness
     h.module.on_system_modules({})
     h.module.instruction._deliver("find chair")
-    assert h.commands == h.servo == []
+    assert h.commands == []
     assert h.statuses[-1] == "OBSERVATION_PLANNER_UNAVAILABLE"
 
 
@@ -156,7 +154,7 @@ def test_fresh_graph_cannot_renew_stale_object_evidence(harness, object_ts):
     h = harness
     h.module._on_scene_graph(_scene(object_ts=object_ts))
     h.module.instruction._deliver("find chair")
-    assert h.commands == h.servo == []
+    assert h.commands == []
     h.client.preview_plan.assert_not_called()
     assert h.statuses[-1] == "TARGET_NOT_OBSERVED"
 
@@ -175,7 +173,8 @@ def test_blocking_preview_cannot_use_superseded_context(harness, change):
         h.module.instruction._deliver("find chair")
         assert entered.wait(1.0), "camera callback must not wait for the native RPC"
         if change == "instruction":
-            h.module.instruction._deliver("follow person")
+            h.module._goal_resolver.fast_resolve.return_value = None
+            h.module.instruction._deliver("find table")
         elif change == "stop":
             h.module.stop()
         elif change in {"map", "restart"}:

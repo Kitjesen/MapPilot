@@ -75,33 +75,6 @@ def handle_scene_graph(gw: Any, sg: Any) -> None:
         logger.debug("_on_scene_graph: failed to build objects list: %s", exc)
 
 
-def handle_visual_servo_status(gw: Any, status: Any) -> None:
-    """Cache and forward the current in-process visual task state."""
-    data = dict(status) if isinstance(status, dict) else json_payload(status)
-    if not isinstance(data, dict):
-        return
-    with gw._state_lock:
-        gw._visual_servo_status = data
-    gw.push_event({"type": "visual_servo_status", "data": data})
-    voice_bridge = getattr(gw, "_voice_cue_bridge", None)
-    observe_follow = getattr(voice_bridge, "observe_visual_servo", None)
-    if callable(observe_follow):
-        try:
-            observe_follow(data)
-        except Exception:
-            logger.debug("handle_visual_servo_status: voice cue notify skipped", exc_info=True)
-    if data.get("task_terminal") is True and getattr(gw, "_follow_auto_standby_mode", None):
-        task_id = str(data.get("follow_task_id") or "").strip() or None
-        import threading
-
-        def _restore() -> None:
-            from gateway.routes.mode import restore_follow_standby_mode
-
-            restore_follow_standby_mode(gw, follow_task_id=task_id, reason="visual_follow_terminal")
-
-        threading.Thread(target=_restore, name="follow-restore-standby", daemon=True).start()
-
-
 def handle_inspection_task_event(gw: Any, event: Any) -> None:
     """Project one native inspection fact and forward that exact fact to SSE."""
 

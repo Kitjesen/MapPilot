@@ -456,7 +456,7 @@ def test_nav_semantic_uses_scan_at_required_control_cadence() -> None:
         "nav.commands",
         "nav.goals",
         "PerceptionModule",
-        "VisualServoModule",
+        "SemanticPlannerModule",
         "GatewayModule",
     }
     assert default.native_nav["local_planner"] == "scan"

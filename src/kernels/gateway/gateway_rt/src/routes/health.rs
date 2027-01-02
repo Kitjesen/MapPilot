@@ -133,6 +133,8 @@ pub async fn get_app_bootstrap(State(state): State<Arc<GatewayState>>) -> Respon
             },
             "links": {
                 "map_minimap": "/api/v1/maps/{name}/minimap",
+                "visual_servo": "/api/v1/visual_servo",
+                "follow_stop_active": "/api/v1/follow/stop_active",
             },
             "control": {
                 "teleop": {

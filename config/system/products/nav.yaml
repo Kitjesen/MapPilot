@@ -64,7 +64,6 @@ variants:
       - LLMModule
       - SemanticPlannerModule
       - AgentPlannerModule
-      - VisualServoModule
       - GatewayModule
 topics:
   - /maps/state

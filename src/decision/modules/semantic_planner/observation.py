@@ -152,7 +152,6 @@ class _ObservationMixin(_GroundingMixin):
         self._last_goal_publish_signature = None
         self._last_published_goal_pose = None
         self._cancel_owned_goals(reason)
-        self._stop_visual_handoff()
         self._active_goal = None
         self.planner_status.publish("PERCEPTION_CONTEXT_CHANGED")
 
@@ -251,7 +250,6 @@ class _ObservationMixin(_GroundingMixin):
         self, pose: PoseStamped, *, instruction: str, purpose: str, target: ObjectTarget | None = None,
         verification: TargetVerification | None = None, snapshot_id: str = "",
     ) -> GoalExecution:
-        self._stop_visual_handoff()
         task = GoalExecution(
             task_id=f"semantic-task-{uuid.uuid4().hex}",
             request_id=f"semantic-goal-{uuid.uuid4().hex}",

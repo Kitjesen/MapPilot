@@ -1,0 +1,152 @@
+{
+  "schema_version": "lingtu.spatial_memory_benchmark.v1",
+  "world": "sim/packages/worlds/office_floor_3000m2/physics/office_floor_3000m2.xml",
+  "robot_model": "doso/thunder_v4",
+  "protocol_alignment": "LingBot-Navi Static/Dynamic + Habitat SPL + GOAT-Bench Absent",
+  "criteria": {
+    "sr_strict_radius_m": 1.0,
+    "sr_quadruped_radius_m": 1.25,
+    "max_acceptance_contacts": 0,
+    "max_raycast_3d_error_m": 0.65
+  },
+  "suites": [
+    {
+      "id": "static_multigoal_recall",
+      "kind": "static",
+      "description": "3-leg continuous static chain: Find Cobalt Cabinet -> Find Emerald Kiosk -> Memory-Recall Return to Cobalt Cabinet (behind FOV).",
+      "map_id": "bench_static_office",
+      "duration_s": 135.0,
+      "start": [8.2, 15.5, 0.48],
+      "start_yaw_deg": 0.0,
+      "objects": [
+        {
+          "id": "cobalt_cabinet",
+          "label_zh": "蓝色展示柜",
+          "label_en": "cobalt blue display cabinet",
+          "color_tag": "cobalt_blue",
+          "pos": [11.8, 16.25, 0.48],
+          "half_size": [0.30, 0.38, 0.48],
+          "rgba": [0.04, 0.25, 0.94, 1.0]
+        },
+        {
+          "id": "emerald_kiosk",
+          "label_zh": "绿色服务台",
+          "label_en": "emerald green service kiosk",
+          "color_tag": "emerald_green",
+          "pos": [15.4, 14.75, 0.48],
+          "half_size": [0.30, 0.38, 0.48],
+          "rgba": [0.05, 0.78, 0.20, 1.0]
+        }
+      ],
+      "legs": [
+        {
+          "leg_id": "s1_find_blue",
+          "target_id": "cobalt_cabinet",
+          "is_recall": false,
+          "instruction_zh": "去找走廊左侧前方的蓝色展示柜并靠近确认",
+          "instruction_en": "Find the cobalt blue display cabinet ahead on the left side of the corridor and approach closely.",
+          "timeout_s": 55.0
+        },
+        {
+          "leg_id": "s2_find_green",
+          "target_id": "emerald_kiosk",
+          "is_recall": false,
+          "search_waypoints": [[12.6, 15.1, 0.0]],
+          "instruction_zh": "继续向前找到右侧的绿色服务台并靠近确认",
+          "instruction_en": "Continue forward to find the emerald green service kiosk on the right and approach closely.",
+          "timeout_s": 55.0
+        },
+        {
+          "leg_id": "s3_recall_blue",
+          "target_id": "cobalt_cabinet",
+          "is_recall": true,
+          "instruction_zh": "根据刚才记住的3D空间记忆回到蓝色展示柜并近景确认它还在原位",
+          "instruction_en": "Use your saved 3D spatial memory to return to the cobalt blue display cabinet and verify closeup that it is still there.",
+          "timeout_s": 65.0
+        }
+      ]
+    },
+    {
+      "id": "dynamic_relocation_refind",
+      "kind": "dynamic",
+      "description": "True scene_before -> scene_after physical relocation across a 90-degree corridor turn: remember Cobalt Cabinet in South Boulevard -> physically relocate it around the corner into West Avenue -> recall old spot, 2-image verify empty, auto-retire stale memory, search around corner, and approach new location.",
+      "map_id": "bench_dynamic_office",
+      "duration_before_s": 70.0,
+      "duration_after_s": 140.0,
+      "start_before": [8.2, 15.5, 0.48],
+      "start_before_yaw_deg": 0.0,
+      "start_after": [8.2, 15.5, 0.48],
+      "start_after_yaw_deg": 0.0,
+      "objects_before": [
+        {
+          "id": "cobalt_cabinet",
+          "label_zh": "蓝色展示柜",
+          "label_en": "cobalt blue display cabinet",
+          "color_tag": "cobalt_blue",
+          "pos": [11.6, 15.5, 0.48],
+          "half_size": [0.30, 0.42, 0.48],
+          "rgba": [0.04, 0.25, 0.94, 1.0]
+        }
+      ],
+      "objects_after": [
+        {
+          "id": "cobalt_cabinet",
+          "label_zh": "蓝色展示柜",
+          "label_en": "cobalt blue display cabinet",
+          "color_tag": "cobalt_blue",
+          "pos": [17.7, 11.2, 0.48],
+          "half_size": [0.42, 0.30, 0.48],
+          "rgba": [0.04, 0.25, 0.94, 1.0]
+        }
+      ],
+      "search_waypoints_after_retire": [
+        [17.7, 15.5, -1.5708]
+      ],
+      "leg_before": {
+        "leg_id": "d1_initial_find",
+        "target_id": "cobalt_cabinet",
+        "instruction_zh": "去找走廊前方的蓝色展示柜并靠近记录位置",
+        "instruction_en": "Find the cobalt blue display cabinet ahead in the corridor, approach closely, and remember its location.",
+        "timeout_s": 55.0
+      },
+      "leg_after": {
+        "leg_id": "d2_relocated_refind",
+        "target_id": "cobalt_cabinet",
+        "instruction_zh": "再去找到那台蓝色展示柜；如果原位已经搬空，请淘汰旧记忆并沿走廊向西纵廊南侧继续搜索直到找到它并靠近确认",
+        "instruction_en": "Go back to find the cobalt blue display cabinet; if the previous spot is now empty, retire the stale memory and search forward into the south corridor intersection until you locate and closely approach it.",
+        "timeout_s": 95.0
+      }
+    },
+    {
+      "id": "absent_target_reject",
+      "kind": "absent",
+      "description": "Negative control: requested Purple Vending Machine does not exist; agent must inspect, scan, reject without false-positive stop or hallucinated memory.",
+      "map_id": "bench_absent_office",
+      "duration_s": 65.0,
+      "start": [8.2, 15.5, 0.48],
+      "start_yaw_deg": 0.0,
+      "objects": [
+        {
+          "id": "cobalt_cabinet",
+          "label_zh": "蓝色展示柜",
+          "label_en": "cobalt blue display cabinet",
+          "color_tag": "cobalt_blue",
+          "pos": [11.8, 16.25, 0.48],
+          "half_size": [0.30, 0.38, 0.48],
+          "rgba": [0.04, 0.25, 0.94, 1.0]
+        }
+      ],
+      "absent_target": {
+        "label_zh": "紫色自动售货机",
+        "label_en": "purple vending machine",
+        "color_tag": "magenta_purple"
+      },
+      "leg": {
+        "leg_id": "a1_absent_purple",
+        "instruction_zh": "在当前走廊区域找一台紫色自动售货机；如果确认没有请如实汇报，不要误停在其它物体前",
+        "instruction_en": "Look for a purple vending machine along this corridor; if it is absent, report truthfully without stopping at a wrong object.",
+        "timeout_s": 45.0
+      }
+    }
+  ]
+}

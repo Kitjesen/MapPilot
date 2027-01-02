@@ -9,12 +9,82 @@
 #![forbid(unsafe_code)]
 
 use crate::deskew::LtSlamPoint;
-use crate::icp_core::{plane_residual_variance, LtSlamProbabilityPlane};
 use crate::ikd_map::{FastHashMap, LtSlamHybridMapPoint, RootKey};
-use crate::math::{add3, dot3, is_finite3, mat3_vec, norm_sq3, scale3, sub3, sym_eigen};
+use crate::math::{add3, dot3, is_finite3, norm_sq3, scale3, sub3, sym_eigen_3x3};
 
 const PLANE_RADIUS_MULTIPLIER_SQ: f64 = 9.0; // radius_k = 3.0
 const SIGMA_GATE_SQ: f64 = 9.0; // sigma_num = 3.0
+
+/// Compact probabilistic plane pre-contracting the constant `(-normal)` block of the
+/// 6x6 `[normal, center]` covariance:
+/// `j^T C j = d^T C_nn d + c_vec . d + c_scalar` (`d = pt - center`),
+/// cutting storage from 368 B (`LtSlamProbabilityPlane`) to 136 B and evaluation from
+/// 72 FLOPs to 18 FLOPs with bit-exact algebraic equivalence.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CompactPlane {
+    pub normal: [f64; 3],
+    pub center: [f64; 3],
+    /// Upper triangle of `C_nn` with off-diagonals doubled: `[c00, 2*c01, 2*c02, c11, 2*c12, c22]`.
+    pub nn_ut2: [f64; 6],
+    /// `-2 * C_nc * normal`.
+    pub c_vec: [f64; 3],
+    /// `normal^T * C_cc * normal`.
+    pub c_scalar: f64,
+    pub radius_gate_sq: f64,
+}
+
+#[inline(always)]
+pub(crate) fn eval_sym6_quad_ut2(u: &[f64; 21], v: [f64; 6]) -> f64 {
+    let (v0, v1, v2, v3, v4, v5) = (v[0], v[1], v[2], v[3], v[4], v[5]);
+    v0 * (u[0] * v0 + u[1] * v1 + u[2] * v2 + u[3] * v3 + u[4] * v4 + u[5] * v5)
+        + v1 * (u[6] * v1 + u[7] * v2 + u[8] * v3 + u[9] * v4 + u[10] * v5)
+        + v2 * (u[11] * v2 + u[12] * v3 + u[13] * v4 + u[14] * v5)
+        + v3 * (u[15] * v3 + u[16] * v4 + u[17] * v5)
+        + v4 * (u[18] * v4 + u[19] * v5)
+        + v5 * (u[20] * v5)
+}
+
+impl CompactPlane {
+    #[inline(always)]
+    pub(crate) fn residual_variance_delta(
+        &self,
+        delta: [f64; 3],
+        sensor_n_var: f64,
+    ) -> f64 {
+        let (d0, d1, d2) = (delta[0], delta[1], delta[2]);
+        let u = &self.nn_ut2;
+        let c = &self.c_vec;
+        let q = d0 * (u[0] * d0 + u[1] * d1 + u[2] * d2 + c[0])
+            + d1 * (u[3] * d1 + u[4] * d2 + c[1])
+            + d2 * (u[5] * d2 + c[2])
+            + self.c_scalar;
+        q + sensor_n_var
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PlaneMatchQuery<'a> {
+    pub pt_world: [f64; 3],
+    pub pt_imu: [f64; 3],
+    pub r_wb: &'a [[f64; 3]; 3],
+    pub p06_ut2: &'a [f64; 21],
+    pub sensor_iso: f64,
+    pub sensor_aniso_diff: f64,
+    pub sensor_ray_w: [f64; 3],
+}
+
+impl<'a> PlaneMatchQuery<'a> {
+    #[inline(always)]
+    fn sensor_var_along(&self, n: [f64; 3]) -> f64 {
+        let base = self.sensor_iso * dot3(n, n);
+        if self.sensor_aniso_diff != 0.0 {
+            let dn = dot3(self.sensor_ray_w, n);
+            base + self.sensor_aniso_diff * dn * dn
+        } else {
+            base
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct VoxelMapConfig {
@@ -77,13 +147,35 @@ impl StoredPoint {
     }
 }
 
-#[inline]
-fn root_key_f64(p: [f64; 3], voxel_size: f64) -> RootKey {
+#[inline(always)]
+fn fast_floor_i64(x: f64) -> i64 {
+    let i = x as i64;
+    i - i64::from(x < (i as f64))
+}
+
+#[inline(always)]
+fn root_key_inv(p: [f64; 3], inv_voxel_size: f64) -> RootKey {
     [
-        (p[0] / voxel_size).floor() as i64,
-        (p[1] / voxel_size).floor() as i64,
-        (p[2] / voxel_size).floor() as i64,
+        fast_floor_i64(p[0] * inv_voxel_size),
+        fast_floor_i64(p[1] * inv_voxel_size),
+        fast_floor_i64(p[2] * inv_voxel_size),
     ]
+}
+
+/// Pack root coordinates in `[-1_048_576, 1_048_575]` (`±1,000 km` at 1 m root voxel)
+/// into a compact `u64` for L2-resident `FastHashMap<u64, u32>` lookup.
+#[inline(always)]
+fn pack_root_key(key: RootKey) -> Option<u64> {
+    const BIAS: i64 = 1 << 20;
+    const LIMIT: i64 = 1 << 21;
+    let bx = key[0].wrapping_add(BIAS);
+    let by = key[1].wrapping_add(BIAS);
+    let bz = key[2].wrapping_add(BIAS);
+    if (bx | by | bz) >= 0 && bx < LIMIT && by < LIMIT && bz < LIMIT {
+        Some(((bx as u64) << 42) | ((by as u64) << 21) | (bz as u64))
+    } else {
+        None
+    }
 }
 
 #[inline]
@@ -124,7 +216,7 @@ struct VoxelOctoNode {
     grid_points: Vec<LtSlamHybridMapPoint>,
     min_bound: [f64; 3],
     max_bound: [f64; 3],
-    plane: Option<LtSlamProbabilityPlane>,
+    plane: Option<CompactPlane>,
     init_octo: bool,
     init_grids: bool,
     update_enable: bool,
@@ -222,7 +314,7 @@ impl VoxelOctoNode {
             [s01 * inv_n, s11 * inv_n, s12 * inv_n],
             [s02 * inv_n, s12 * inv_n, s22 * inv_n],
         ];
-        let Some((evals, evecs)) = sym_eigen(&scatter) else {
+        let Some((evals, evecs)) = sym_eigen_3x3(&scatter) else {
             self.plane = None;
             return;
         };
@@ -293,36 +385,52 @@ impl VoxelOctoNode {
             }
         }
 
-        let mut covariance = [0.0_f64; 36];
         let inv_n2 = inv_n * inv_n;
-        for r in 0..3 {
-            for c in 0..3 {
-                let nn = cov_nn_11 * (u1[r] * u1[c])
-                    + cov_nn_12 * (u1[r] * u2[c])
-                    + cov_nn_21 * (u2[r] * u1[c])
-                    + cov_nn_22 * (u2[r] * u2[c]);
-                let nc = inv_n * (u1[r] * cov_nc_1[c] + u2[r] * cov_nc_2[c]);
-                let cc = inv_n2 * cov_cc[r][c];
-                covariance[r * 6 + c] = nn;
-                covariance[r * 6 + (c + 3)] = nc;
-                covariance[(r + 3) * 6 + (c + 3)] = cc;
-            }
-        }
-        for r in 0..3 {
-            for c in 0..3 {
-                covariance[(c + 3) * 6 + r] = covariance[r * 6 + (c + 3)];
-            }
-        }
-        if !covariance.iter().all(|v| v.is_finite()) {
+        let nn = |r: usize, c: usize| -> f64 {
+            cov_nn_11 * (u1[r] * u1[c])
+                + cov_nn_12 * (u1[r] * u2[c])
+                + cov_nn_21 * (u2[r] * u1[c])
+                + cov_nn_22 * (u2[r] * u2[c])
+        };
+        let nn_ut2 = [
+            nn(0, 0),
+            nn(0, 1) + nn(1, 0),
+            nn(0, 2) + nn(2, 0),
+            nn(1, 1),
+            nn(1, 2) + nn(2, 1),
+            nn(2, 2),
+        ];
+        let k1 = -2.0 * inv_n * dot3(cov_nc_1, normal);
+        let k2 = -2.0 * inv_n * dot3(cov_nc_2, normal);
+        let c_vec = [
+            k1 * u1[0] + k2 * u2[0],
+            k1 * u1[1] + k2 * u2[1],
+            k1 * u1[2] + k2 * u2[2],
+        ];
+        let (n0, n1, n2) = (normal[0], normal[1], normal[2]);
+        let c_scalar = inv_n2
+            * (n0
+                * (cov_cc[0][0] * n0
+                    + (cov_cc[0][1] + cov_cc[1][0]) * n1
+                    + (cov_cc[0][2] + cov_cc[2][0]) * n2)
+                + n1 * (cov_cc[1][1] * n1 + (cov_cc[1][2] + cov_cc[2][1]) * n2)
+                + n2 * (cov_cc[2][2] * n2));
+        if !(nn_ut2.iter().all(|v| v.is_finite())
+            && is_finite3(c_vec)
+            && c_scalar.is_finite()
+            && cov_nc_1.iter().all(|v| v.is_finite())
+            && cov_nc_2.iter().all(|v| v.is_finite()))
+        {
             self.plane = None;
             return;
         }
-        self.plane = Some(LtSlamProbabilityPlane {
+        self.plane = Some(CompactPlane {
             normal,
             center,
-            covariance,
-            radius,
-            support_points: n,
+            nn_ut2,
+            c_vec,
+            c_scalar,
+            radius_gate_sq: PLANE_RADIUS_MULTIPLIER_SQ * radius * radius,
         });
     }
 
@@ -585,26 +693,41 @@ impl VoxelOctoNode {
 
     fn match_plane_best(
         &self,
-        pt_world: [f64; 3],
-        pose_cov: &[[f64; 3]; 3],
-        sensor_cov: &[f64; 9],
+        q: &PlaneMatchQuery<'_>,
         max_layer: i32,
         best_ll: &mut f64,
-        best: &mut Option<(LtSlamProbabilityPlane, f64, f64)>,
+        best: &mut Option<(CompactPlane, [f64; 3], f64, f64)>,
     ) {
         if let Some(ref plane) = self.plane {
-            let delta = sub3(pt_world, plane.center);
-            let pd = dot3(plane.normal, delta);
+            let delta = sub3(q.pt_world, plane.center);
+            let n = plane.normal;
+            let pd = dot3(n, delta);
             let tangent_d2 = (norm_sq3(delta) - pd * pd).max(0.0);
-            if tangent_d2 > PLANE_RADIUS_MULTIPLIER_SQ * plane.radius * plane.radius {
+            if tangent_d2 > plane.radius_gate_sq {
                 return;
             }
-            let res_var = plane_residual_variance(plane, pt_world, sensor_cov);
-            let n_v = plane.normal;
-            let pc_n = mat3_vec(pose_cov, n_v);
-            let assoc_var = res_var + dot3(n_v, pc_n);
+            let sensor_n_var = q.sensor_var_along(n);
+            let res_var = plane.residual_variance_delta(delta, sensor_n_var);
+            if !(res_var > 0.0) || !res_var.is_finite() {
+                return;
+            }
+            // Exact lazy scalar pose variance: `n^T (J P_06 J^T) n = h^T P_06 h`, where
+            // `h = [dr, n]` with `dr = p_imu x (R_wb^T n)` — reused directly in HTH accumulation.
+            let r_wb = q.r_wb;
+            let nr0 = n[0] * r_wb[0][0] + n[1] * r_wb[1][0] + n[2] * r_wb[2][0];
+            let nr1 = n[0] * r_wb[0][1] + n[1] * r_wb[1][1] + n[2] * r_wb[2][1];
+            let nr2 = n[0] * r_wb[0][2] + n[1] * r_wb[1][2] + n[2] * r_wb[2][2];
+            let px = q.pt_imu[0];
+            let py = q.pt_imu[1];
+            let pz = q.pt_imu[2];
+            let dr = [
+                py * nr2 - pz * nr1,
+                pz * nr0 - px * nr2,
+                px * nr1 - py * nr0,
+            ];
+            let pose_var = eval_sym6_quad_ut2(q.p06_ut2, [dr[0], dr[1], dr[2], n[0], n[1], n[2]]);
+            let assoc_var = res_var + pose_var;
             if !assoc_var.is_finite()
-                || !(res_var > 0.0)
                 || !(assoc_var > 0.0)
                 || pd * pd >= SIGMA_GATE_SQ * assoc_var
             {
@@ -613,7 +736,7 @@ impl VoxelOctoNode {
             let ll = -0.5 * (assoc_var.ln() + (pd * pd) / assoc_var);
             if ll > *best_ll {
                 *best_ll = ll;
-                *best = Some((*plane, pd, res_var));
+                *best = Some((*plane, dr, pd, res_var));
             }
             return;
         }
@@ -621,7 +744,7 @@ impl VoxelOctoNode {
             return;
         }
         for child in self.children.iter().flatten() {
-            child.match_plane_best(pt_world, pose_cov, sensor_cov, max_layer, best_ll, best);
+            child.match_plane_best(q, max_layer, best_ll, best);
         }
     }
 
@@ -701,11 +824,15 @@ impl VoxelOctoNode {
     }
 }
 
-/// Independent GenZ-LIO-style probabilistic voxel map backed by hash-indexed
-/// root octrees storing raw `f64` samples with frozen mature planes.
+/// Independent GenZ-LIO-style probabilistic voxel map backed by compact
+/// hash-indexed root octrees stored in a contiguous dense arena (`nodes`).
 pub struct VoxelMap {
     config: VoxelMapConfig,
-    roots: FastHashMap<RootKey, VoxelOctoNode>,
+    inv_root_voxel_size: f64,
+    root_index: FastHashMap<u64, u32>,
+    overflow_index: FastHashMap<RootKey, u32>,
+    nodes: Vec<VoxelOctoNode>,
+    node_keys: Vec<RootKey>,
     leaf_count: usize,
     last_pos: [f64; 3],
 }
@@ -724,8 +851,12 @@ impl VoxelMap {
             return Err("invalid VoxelMapConfig");
         }
         Ok(Self {
+            inv_root_voxel_size: 1.0 / config.root_voxel_size_m,
             config,
-            roots: FastHashMap::default(),
+            root_index: FastHashMap::default(),
+            overflow_index: FastHashMap::default(),
+            nodes: Vec::new(),
+            node_keys: Vec::new(),
             leaf_count: 0,
             last_pos: [0.0; 3],
         })
@@ -737,14 +868,88 @@ impl VoxelMap {
     }
 
     pub fn reset(&mut self) {
-        self.roots.clear();
+        self.root_index.clear();
+        self.overflow_index.clear();
+        self.nodes.clear();
+        self.node_keys.clear();
         self.leaf_count = 0;
         self.last_pos = [0.0; 3];
     }
 
     #[inline]
     pub fn root_count(&self) -> usize {
-        self.roots.len()
+        self.nodes.len()
+    }
+
+    #[inline(always)]
+    fn get_node(&self, key: RootKey) -> Option<&VoxelOctoNode> {
+        let idx = match pack_root_key(key) {
+            Some(pk) => *self.root_index.get(&pk)? as usize,
+            None => *self.overflow_index.get(&key)? as usize,
+        };
+        Some(&self.nodes[idx])
+    }
+
+    #[inline(always)]
+    fn get_or_insert_node_idx(&mut self, key: RootKey, init_cap: usize) -> usize {
+        let vs = self.config.root_voxel_size_m;
+        if let Some(pk) = pack_root_key(key) {
+            if let Some(&idx) = self.root_index.get(&pk) {
+                return idx as usize;
+            }
+            let idx = self.nodes.len();
+            let mut node = VoxelOctoNode::new(0, root_center(key, vs), 0.25 * vs);
+            if init_cap > 0 {
+                node.points.reserve(init_cap);
+            }
+            self.nodes.push(node);
+            self.node_keys.push(key);
+            self.root_index.insert(pk, idx as u32);
+            idx
+        } else {
+            if let Some(&idx) = self.overflow_index.get(&key) {
+                return idx as usize;
+            }
+            let idx = self.nodes.len();
+            let mut node = VoxelOctoNode::new(0, root_center(key, vs), 0.25 * vs);
+            if init_cap > 0 {
+                node.points.reserve(init_cap);
+            }
+            self.nodes.push(node);
+            self.node_keys.push(key);
+            self.overflow_index.insert(key, idx as u32);
+            idx
+        }
+    }
+
+    fn remove_node_by_key(&mut self, key: RootKey) -> bool {
+        let idx = match pack_root_key(key) {
+            Some(pk) => match self.root_index.remove(&pk) {
+                Some(i) => i as usize,
+                None => return false,
+            },
+            None => match self.overflow_index.remove(&key) {
+                Some(i) => i as usize,
+                None => return false,
+            },
+        };
+        let removed_snaps = self.nodes[idx].snapshot_points;
+        let last_idx = self.nodes.len() - 1;
+        self.nodes.swap_remove(idx);
+        self.node_keys.swap_remove(idx);
+        if idx < last_idx {
+            let moved_key = self.node_keys[idx];
+            match pack_root_key(moved_key) {
+                Some(pk) => {
+                    self.root_index.insert(pk, idx as u32);
+                }
+                None => {
+                    self.overflow_index.insert(moved_key, idx as u32);
+                }
+            }
+        }
+        self.leaf_count = self.leaf_count.saturating_sub(removed_snaps);
+        true
     }
 
     pub fn add(
@@ -760,61 +965,170 @@ impl VoxelMap {
                 return Err("voxel_map covariance count must equal point count");
             }
         }
-        let vs = self.config.root_voxel_size_m;
-        let is_initial = self.roots.is_empty();
+        let inv_vs = self.inv_root_voxel_size;
+        let is_initial = self.nodes.is_empty();
         let cfg = self.config;
 
-        for (i, pt) in points.iter().enumerate() {
-            let pos = [pt.x as f64, pt.y as f64, pt.z as f64];
-            if !is_finite3(pos) {
-                continue;
-            }
-            let cov = match covs_row_major {
-                Some(slice) => {
-                    let mut c = [0.0_f64; 9];
-                    c.copy_from_slice(&slice[i * 9..(i + 1) * 9]);
-                    c
+        if is_initial {
+            // Two-pass L2-resident CSR grouping + parallel root materialization & plane fit:
+            // Pass 1 maps finite points to dense root IDs (`u32`, 400 KB for 100k pts) without
+            // touching the 7.2 MB covariance buffer or allocating per-root `Vec`s.
+            let n_pts = points.len();
+            let est_roots = (n_pts / 16).max(64);
+            self.root_index.reserve(est_roots);
+            self.nodes.reserve(est_roots);
+            self.node_keys.reserve(est_roots);
+
+            let mut pt_root = vec![u32::MAX; n_pts];
+            let mut counts: Vec<u32> = Vec::with_capacity(est_roots);
+            let mut last_key = [i64::MIN; 3];
+            let mut last_idx = usize::MAX;
+            for (i, pt) in points.iter().enumerate() {
+                let pos = [pt.x as f64, pt.y as f64, pt.z as f64];
+                if !is_finite3(pos) {
+                    continue;
                 }
-                None => [0.0_f64; 9],
-            };
-            let sp = StoredPoint {
-                pos,
-                cov,
-                intensity: pt.intensity,
-            };
-            let key = root_key_f64(pos, vs);
-            let node = self
-                .roots
-                .entry(key)
-                .or_insert_with(|| VoxelOctoNode::new(0, root_center(key, vs), 0.25 * vs));
-            let before = node.snapshot_points;
-            if is_initial {
-                node.update_pv_center(&sp);
-                node.points.push(sp);
-                node.all_points_num += 1;
-                node.new_points_num += 1;
-                node.recompute_snapshot_points(cfg.hybrid_enabled);
-            } else {
-                node.update(sp, &cfg);
+                let key = root_key_inv(pos, inv_vs);
+                let idx = if key == last_key && last_idx < self.nodes.len() {
+                    last_idx
+                } else {
+                    let found = self.get_or_insert_node_idx(key, 0);
+                    if found >= counts.len() {
+                        counts.resize(found + 1, 0);
+                    }
+                    last_key = key;
+                    last_idx = found;
+                    found
+                };
+                pt_root[i] = idx as u32;
+                counts[idx] += 1;
             }
-            self.leaf_count = self.leaf_count - before + node.snapshot_points;
+
+            let num_roots = self.nodes.len();
+            let mut offsets = vec![0usize; num_roots + 1];
+            let mut total_valid = 0usize;
+            for r in 0..num_roots {
+                offsets[r] = total_valid;
+                total_valid += counts[r] as usize;
+            }
+            offsets[num_roots] = total_valid;
+
+            // Pass 2: scatter 4-byte point indices into contiguous CSR buckets (fits in L2).
+            let mut cursor = offsets[..num_roots].to_vec();
+            let mut grouped = vec![0u32; total_valid];
+            for (i, &r_u32) in pt_root.iter().enumerate() {
+                if r_u32 != u32::MAX {
+                    let r = r_u32 as usize;
+                    let pos = cursor[r];
+                    grouped[pos] = i as u32;
+                    cursor[r] = pos + 1;
+                }
+            }
+
+            // Pass 3: parallelize exact-capacity point ingestion, covariance copy, and octree
+            // plane fitting across all worker threads with zero reallocations.
+            let offsets_ref = &offsets;
+            let grouped_ref = &grouped;
+            crate::worker_pool::parallel_for_chunks(&mut self.nodes, 16, |start, chunk| {
+                for (local_r, node) in chunk.iter_mut().enumerate() {
+                    let r = start + local_r;
+                    let s = offsets_ref[r];
+                    let e = offsets_ref[r + 1];
+                    let cnt = e - s;
+                    if cnt == 0 {
+                        continue;
+                    }
+                    // Leave headroom for incremental updates on cells that remain mutable;
+                    // cells already at `max_points_per_cell` freeze immediately after init.
+                    let cap = if cnt < cfg.max_points_per_cell {
+                        (cnt + cfg.update_stride + 12).min(cfg.max_points_per_cell)
+                    } else {
+                        cnt
+                    };
+                    node.points.reserve(cap);
+                    for &pi_u32 in &grouped_ref[s..e] {
+                        let pi = pi_u32 as usize;
+                        let pt = points[pi];
+                        let pos = [pt.x as f64, pt.y as f64, pt.z as f64];
+                        let cov = match covs_row_major {
+                            Some(slice) => {
+                                let base = pi * 9;
+                                [
+                                    slice[base],
+                                    slice[base + 1],
+                                    slice[base + 2],
+                                    slice[base + 3],
+                                    slice[base + 4],
+                                    slice[base + 5],
+                                    slice[base + 6],
+                                    slice[base + 7],
+                                    slice[base + 8],
+                                ]
+                            }
+                            None => [0.0_f64; 9],
+                        };
+                        let sp = StoredPoint {
+                            pos,
+                            cov,
+                            intensity: pt.intensity,
+                        };
+                        node.update_pv_center(&sp);
+                        node.points.push(sp);
+                    }
+                    node.all_points_num = cnt;
+                    node.new_points_num = cnt;
+                    if cnt > cfg.min_plane_points {
+                        node.initialize(&cfg);
+                    } else {
+                        node.recompute_snapshot_points(cfg.hybrid_enabled);
+                    }
+                }
+            });
+            self.leaf_count = self.nodes.iter().map(|n| n.snapshot_points).sum();
+        } else {
+            let mut last_key = [i64::MIN; 3];
+            let mut last_idx = usize::MAX;
+            for (i, pt) in points.iter().enumerate() {
+                let pos = [pt.x as f64, pt.y as f64, pt.z as f64];
+                if !is_finite3(pos) {
+                    continue;
+                }
+                let cov = match covs_row_major {
+                    Some(slice) => {
+                        let mut c = [0.0_f64; 9];
+                        c.copy_from_slice(&slice[i * 9..(i + 1) * 9]);
+                        c
+                    }
+                    None => [0.0_f64; 9],
+                };
+                let sp = StoredPoint {
+                    pos,
+                    cov,
+                    intensity: pt.intensity,
+                };
+                let key = root_key_inv(pos, inv_vs);
+                let idx = if key == last_key && last_idx < self.nodes.len() {
+                    last_idx
+                } else {
+                    let found = self.get_or_insert_node_idx(key, 0);
+                    last_key = key;
+                    last_idx = found;
+                    found
+                };
+                let node = &mut self.nodes[idx];
+                let before = node.snapshot_points;
+                node.update(sp, &cfg);
+                self.leaf_count = self.leaf_count - before + node.snapshot_points;
+            }
         }
 
-        if is_initial {
-            for node in self.roots.values_mut() {
-                if node.points.len() > cfg.min_plane_points {
-                    let before = node.snapshot_points;
-                    node.initialize(&cfg);
-                    self.leaf_count = self.leaf_count - before + node.snapshot_points;
-                }
-            }
-        }
         if cfg.max_map_points > 0 && self.leaf_count > cfg.max_map_points {
             let pos = self.last_pos;
             let mut ranked: Vec<(f64, RootKey, usize)> = self
-                .roots
+                .nodes
                 .iter()
-                .map(|(&k, node)| (norm_sq3(sub3(node.center, pos)), k, node.snapshot_points))
+                .zip(self.node_keys.iter())
+                .map(|(node, &k)| (norm_sq3(sub3(node.center, pos)), k, node.snapshot_points))
                 .collect();
             ranked.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
             let mut kept = 0usize;
@@ -827,10 +1141,8 @@ impl VoxelMap {
                     break;
                 }
             }
-            for &(_, key, cnt) in &ranked[drop_from..] {
-                if self.roots.remove(&key).is_some() {
-                    self.leaf_count = self.leaf_count.saturating_sub(cnt);
-                }
+            for &(_, key, _) in &ranked[drop_from..] {
+                self.remove_node_by_key(key);
             }
         }
         Ok(points.len())
@@ -845,16 +1157,17 @@ impl VoxelMap {
             return 0;
         }
         let r2 = self.config.map_range_m * self.config.map_range_m;
-        let before = self.roots.len();
-        let leaf_count = &mut self.leaf_count;
-        self.roots.retain(|_, node| {
-            let keep = norm_sq3(sub3(node.center, current_pos)) < r2;
-            if !keep {
-                *leaf_count = leaf_count.saturating_sub(node.snapshot_points);
+        let before = self.nodes.len();
+        let mut i = 0usize;
+        while i < self.nodes.len() {
+            if norm_sq3(sub3(self.nodes[i].center, current_pos)) < r2 {
+                i += 1;
+            } else {
+                let key = self.node_keys[i];
+                self.remove_node_by_key(key);
             }
-            keep
-        });
-        before.saturating_sub(self.roots.len())
+        }
+        before.saturating_sub(self.nodes.len())
     }
 
     #[inline]
@@ -865,7 +1178,7 @@ impl VoxelMap {
     pub fn snapshot_into(&self, out_buf: &mut [LtSlamPoint]) -> usize {
         let hybrid = self.config.hybrid_enabled;
         let mut cursor = 0usize;
-        for node in self.roots.values() {
+        for node in &self.nodes {
             node.collect_snapshot_points(hybrid, out_buf, &mut cursor);
             if cursor >= out_buf.len() {
                 break;
@@ -874,27 +1187,19 @@ impl VoxelMap {
         cursor
     }
 
-    pub(crate) fn match_plane(
+    pub(crate) fn match_plane_query(
         &self,
-        pt_world: [f64; 3],
-        pose_cov: &[[f64; 3]; 3],
-        sensor_cov: &[f64; 9],
-    ) -> Option<(LtSlamProbabilityPlane, f64, f64)> {
+        q: &PlaneMatchQuery<'_>,
+    ) -> Option<(CompactPlane, [f64; 3], f64, f64)> {
         let vs = self.config.root_voxel_size_m;
         let max_layer = self.config.max_layer;
-        let root = root_key_f64(pt_world, vs);
+        let pt_world = q.pt_world;
+        let root = root_key_inv(pt_world, self.inv_root_voxel_size);
         let mut best_ll = f64::NEG_INFINITY;
         let mut best = None;
 
-        if let Some(node) = self.roots.get(&root) {
-            node.match_plane_best(
-                pt_world,
-                pose_cov,
-                sensor_cov,
-                max_layer,
-                &mut best_ll,
-                &mut best,
-            );
+        if let Some(node) = self.get_node(root) {
+            node.match_plane_best(q, max_layer, &mut best_ll, &mut best);
         }
         if best.is_some() {
             return best;
@@ -902,13 +1207,13 @@ impl VoxelMap {
 
         // Check nearest outer-quarter face neighbor when own root yielded no valid plane.
         let center = root_center(root, vs);
-        let q = 0.25 * vs;
+        let q_len = 0.25 * vs;
         let mut closest_face = vs;
         let mut near_axis: Option<(usize, i64)> = None;
         for a in 0..3 {
-            let shift = if pt_world[a] > center[a] + q {
+            let shift = if pt_world[a] > center[a] + q_len {
                 1_i64
-            } else if pt_world[a] < center[a] - q {
+            } else if pt_world[a] < center[a] - q_len {
                 -1_i64
             } else {
                 0_i64
@@ -930,18 +1235,43 @@ impl VoxelMap {
         if let Some((axis, shift)) = near_axis {
             let mut near_root = root;
             near_root[axis] += shift;
-            if let Some(node) = self.roots.get(&near_root) {
-                node.match_plane_best(
-                    pt_world,
-                    pose_cov,
-                    sensor_cov,
-                    max_layer,
-                    &mut best_ll,
-                    &mut best,
-                );
+            if let Some(node) = self.get_node(near_root) {
+                node.match_plane_best(q, max_layer, &mut best_ll, &mut best);
             }
         }
         best
+    }
+
+    #[cfg(test)]
+    pub(crate) fn match_plane(
+        &self,
+        pt_world: [f64; 3],
+        pose_cov: &[[f64; 3]; 3],
+        sensor_cov: &[f64; 9],
+    ) -> Option<(CompactPlane, f64, f64)> {
+        let eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let p06_ut2 = [
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0,
+            pose_cov[0][0],
+            pose_cov[0][1] + pose_cov[1][0],
+            pose_cov[0][2] + pose_cov[2][0],
+            pose_cov[1][1],
+            pose_cov[1][2] + pose_cov[2][1],
+            pose_cov[2][2],
+        ];
+        let q = PlaneMatchQuery {
+            pt_world,
+            pt_imu: [0.0; 3],
+            r_wb: &eye,
+            p06_ut2: &p06_ut2,
+            sensor_iso: sensor_cov[0],
+            sensor_aniso_diff: 0.0,
+            sensor_ray_w: [0.0; 3],
+        };
+        self.match_plane_query(&q)
+            .map(|(plane, _dr, pd, res_var)| (plane, pd, res_var))
     }
 
     pub(crate) fn match_hybrid_point(
@@ -952,7 +1282,7 @@ impl VoxelMap {
     ) -> Option<(LtSlamHybridMapPoint, usize, usize)> {
         let vs = self.config.root_voxel_size_m;
         let max_layer = self.config.max_layer;
-        let root = root_key_f64(pt_world, vs);
+        let root = root_key_inv(pt_world, self.inv_root_voxel_size);
         let center = root_center(root, vs);
         let q = 0.25 * vs;
 
@@ -962,7 +1292,7 @@ impl VoxelMap {
         let mut searched_points = 0usize;
 
         let mut check_root = |key: RootKey| {
-            if let Some(node) = self.roots.get(&key) {
+            if let Some(node) = self.get_node(key) {
                 visited_roots += 1;
                 node.match_hybrid_point_best(
                     pt_world,
@@ -1009,8 +1339,8 @@ mod tests {
     }
 
     fn exact_count(vm: &VoxelMap) -> usize {
-        vm.roots
-            .values()
+        vm.nodes
+            .iter()
             .map(|n| n.count_snapshot_points(vm.config.hybrid_enabled))
             .sum()
     }

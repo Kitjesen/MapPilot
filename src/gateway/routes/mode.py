@@ -97,14 +97,6 @@ def _stop_gateway_exploration(gw: Any, reason: str) -> None:
     gw._exploring = False
 
 
-def _stop_gateway_visual_servo(gw: Any, reason: str) -> None:
-    modules = getattr(gw, "_all_modules", None)
-    servo = modules.get("VisualServoModule") if isinstance(modules, Mapping) else None
-    cancel_fn = getattr(servo, "cancel_for_mode_switch", None)
-    if callable(cancel_fn):
-        cancel_fn(reason)
-
-
 def _reset_modules_for_map_clear(gw: Any, reason: str) -> None:
     modules = getattr(gw, "_all_modules", None)
     if not isinstance(modules, Mapping):
@@ -345,98 +337,11 @@ def ensure_mode_controller(gw: Any) -> Any:
             map_save_check=lambda: _assert_gateway_map_save_idle(gw),
             estop_check=lambda: is_estop_active(gw),
             explore_stop=lambda reason: _stop_gateway_exploration(gw, reason),
-            visual_servo_stop=lambda reason: _stop_gateway_visual_servo(gw, reason),
             on_mode_changed=lambda state: _broadcast_mode_change(gw, state),
             on_map_cleared=lambda reason: _reset_modules_for_map_clear(gw, reason),
         )
         gw._mode_controller = controller
         return controller
-
-
-def follow_mode_blocker(gw: Any) -> str | None:
-    """Return a blocker code when person following is disallowed in the current mode."""
-
-    controller = ensure_mode_controller(gw)
-    mode = controller.current_mode().mode
-    if mode in {"nav", "teleop_avoid"}:
-        return None
-    return f"follow_blocked_in_{mode}_mode"
-
-
-def ensure_follow_autonomy_mode(
-    gw: Any,
-    *,
-    follow_task_id: str = "",
-) -> tuple[bool, str | None]:
-    """Enter mapless autonomy from teleop_avoid standby for person following while preserving loaded maps."""
-
-    controller = ensure_mode_controller(gw)
-    state = controller.current_mode()
-    if state.mode == "nav":
-        return True, None
-    blocker = follow_mode_blocker(gw)
-    if blocker is not None:
-        return False, blocker
-    if not controller.commands_available():
-        return True, None
-
-    try:
-        controller.switch_mode(
-            "nav",
-            allow_mapless=True,
-            preserve_visual_servo=True,
-            preserve_odometry=True,
-            reason="visual_follow_auto_start",
-        )
-    except ModeSwitchError as exc:
-        return False, exc.code
-    gw._follow_auto_standby_mode = state.mode
-    gw._follow_auto_task_id = str(follow_task_id or "").strip() or None
-    return True, None
-
-
-def restore_follow_standby_mode(
-    gw: Any,
-    *,
-    follow_task_id: str | None = None,
-    reason: str = "visual_follow_stopped",
-) -> bool:
-    """Return to standby only if follow auto-switched into mapless nav and no map was loaded."""
-
-    prev_mode = getattr(gw, "_follow_auto_standby_mode", None)
-    owner_task = getattr(gw, "_follow_auto_task_id", None)
-    if not prev_mode:
-        return False
-    clean_task = str(follow_task_id or "").strip()
-    if clean_task and owner_task and clean_task != owner_task:
-        return False
-
-    gw._follow_auto_standby_mode = None
-    gw._follow_auto_task_id = None
-
-    controller = ensure_mode_controller(gw)
-    state = controller.current_mode()
-    if state.mode != "nav" or state.map_name is not None:
-        return False
-    if not controller.commands_available():
-        return False
-
-    try:
-        controller.switch_mode(
-            str(prev_mode),
-            preserve_visual_servo=True,
-            preserve_odometry=True,
-            reason=reason,
-        )
-    except ModeSwitchError:
-        logger.warning("Restoring %s after follow ended failed", prev_mode, exc_info=True)
-        return False
-    return True
-
-
-def _clear_follow_auto_standby(gw: Any) -> None:
-    gw._follow_auto_standby_mode = None
-    gw._follow_auto_task_id = None
 
 
 def execute_mode_switch(
@@ -491,7 +396,6 @@ def execute_mode_switch(
         )
     except ModeSwitchError as exc:
         return exc.status_code, exc.to_dict()
-    _clear_follow_auto_standby(gw)
     return 200, {"ok": True, **state.to_dict()}
 
 
@@ -515,7 +419,6 @@ def execute_mode_stop(
         state = controller.stop_to_standby(reason=reason)
     except ModeSwitchError as exc:
         return exc.status_code, exc.to_dict()
-    _clear_follow_auto_standby(gw)
     return 200, {"ok": True, **state.to_dict()}
 
 
@@ -660,13 +563,10 @@ def register_mode_routes(app: FastAPI, gw: Any) -> None:
 
 
 __all__ = [
-    "ensure_follow_autonomy_mode",
     "ensure_mode_controller",
     "execute_mode_stop",
     "execute_mode_switch",
     "explore_status_payload",
-    "follow_mode_blocker",
     "mode_status_payload",
     "register_mode_routes",
-    "restore_follow_standby_mode",
 ]

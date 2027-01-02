@@ -387,75 +387,6 @@ class SafetyEstopRequest(BaseModel):
     client_id: str | None = Field(default=None, max_length=128)
 
 
-class VisualServoRequest(BaseModel):
-    mode: str = Field(default="find", max_length=16)
-    target: str | None = Field(default=None, max_length=256)
-    target_id: str | None = Field(default=None, max_length=128)
-    require_confirmation: bool = Field(default=False)
-    follow_task_id: str | None = Field(default=None, max_length=128)
-    product_session_id: str | None = Field(default=None, max_length=128)
-    force_active: bool = Field(default=False)
-    reason: str = Field(default="operator_cancel", min_length=1, max_length=256)
-    request_id: str | None = Field(default=None, max_length=128)
-    client_id: str = Field(default="unknown", max_length=128)
-
-    @model_validator(mode="after")
-    def validate_command(self) -> VisualServoRequest:
-        self.mode = self.mode.strip().lower()
-        if self.mode not in {"find", "follow", "stop"}:
-            raise ValueError("mode must be find|follow|stop")
-        if self.target is not None:
-            self.target = self.target.strip()
-        if self.target_id is not None:
-            self.target_id = self.target_id.strip()
-        if self.follow_task_id is not None:
-            self.follow_task_id = self.follow_task_id.strip()
-        if self.product_session_id is not None:
-            self.product_session_id = self.product_session_id.strip()
-        if self.target_id and self.mode != "follow":
-            raise ValueError("target_id is only valid for follow")
-        if (self.follow_task_id or self.product_session_id) and self.mode != "stop":
-            raise ValueError("follow_task_id and product_session_id are only valid for stop")
-        if self.force_active and self.mode != "stop":
-            raise ValueError("force_active is only valid for stop")
-        if bool(self.follow_task_id) != bool(self.product_session_id):
-            raise ValueError("follow_task_id and product_session_id must be provided together")
-        if self.mode == "find" and not self.target:
-            raise ValueError("target is required for find")
-        if self.mode == "follow" and not (self.target or self.target_id):
-            if self.require_confirmation:
-                self.target = "person"
-            else:
-                raise ValueError("target or target_id is required for follow")
-        return self
-
-
-class FollowTaskCancelRequest(BaseModel):
-    """Cancel one Follow execution in its original Product run."""
-
-    product_session_id: str = Field(min_length=1, max_length=128)
-    reason: str = Field(default="operator_cancel", min_length=1, max_length=256)
-    request_id: str | None = Field(default=None, max_length=128)
-    client_id: str = Field(default="unknown", max_length=128)
-
-
-class FollowStopActiveRequest(BaseModel):
-    """Safely stop whichever Follow task is currently active without requiring stored IDs."""
-
-    reason: str = Field(default="operator_cancel", min_length=1, max_length=256)
-    request_id: str | None = Field(default=None, max_length=128)
-    client_id: str = Field(default="unknown", max_length=128)
-
-
-class FollowTargetConfirmRequest(BaseModel):
-    follow_task_id: str = Field(min_length=1, max_length=128)
-    product_session_id: str = Field(min_length=1, max_length=128)
-    target_id: str = Field(min_length=1, max_length=128)
-    observation_sequence: int = Field(ge=1)
-    request_id: str | None = Field(default=None, max_length=128)
-    client_id: str = Field(default="unknown", max_length=128)
-
-
 class StopRequest(BaseModel):
     request_id: str | None = Field(default=None, max_length=128)
     client_id: str = Field(default="unknown", max_length=128)
@@ -1763,8 +1694,6 @@ class ClientLinks(GatewayResponseModel):
     stop: str | None = None
     estop_reset: str | None = None
     instruction: str | None = None
-    visual_servo: str | None = None
-    follow_stop_active: str | None = None
     mode: str | None = None
     lease: str | None = None
     maps: str | None = None
@@ -1882,7 +1811,6 @@ class StateResponse(GatewayResponseModel):
     safety: dict[str, Any]
     localization: LocalizationStatusResponse
     navigation: NavigationStatusResponse
-    visual_servo: dict[str, Any] | None = None
     robot_status: dict[str, Any] | None = None
     map: dict[str, Any]
     scene: dict[str, Any]

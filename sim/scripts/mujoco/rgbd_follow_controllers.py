@@ -1,39 +1,57 @@
-"""Legacy Python and Rust TriLock follow controllers for MuJoCo RGB-D workers."""
+"""Rust TriLock follow controller for MuJoCo RGB-D workers."""
 
 from __future__ import annotations
 
 import json
 import math
 import os
+import shutil
 import subprocess
 import threading
 import time
+from pathlib import Path
 
 import cv2
 import numpy as np
 
-from decision.modules.visual_servo import VisualServoModule
 from kernels.perception.vision_core.loader import load_vision_core
-from message.generated.enums import NavigationGoalState
-from runtime.msgs.geometry import Pose, PoseStamped, Quaternion, Vector3
-from runtime.msgs.nav import NavigationGoalStatus
-from runtime.msgs.semantic import Detection3D, SemanticObservation
-from runtime.msgs.sensor import Image
+
+
+def _nav_command_argv(binary, arguments, domain_id):
+    args = [*arguments, "--domain-id", str(domain_id), "--timeout-ms", "2000"]
+    raw = str(binary)
+    if os.name == "nt":
+        path = Path(raw)
+        if raw.startswith("/"):
+            wsl = shutil.which("wsl.exe") or shutil.which("wsl")
+            if wsl:
+                return [wsl, "-e", raw, *args]
+        elif path.suffix.lower() != ".exe" and path.is_file():
+            wsl = shutil.which("wsl.exe") or shutil.which("wsl")
+            if wsl:
+                resolved = path.resolve()
+                drive = resolved.drive.rstrip(":").lower()
+                if drive:
+                    rel = resolved.as_posix().split(":", 1)[1].lstrip("/")
+                    return [wsl, "-e", f"/mnt/{drive}/{rel}", *args]
+    return [raw, *args]
 
 
 def run_nav_command(binary, domain_id, arguments, log=None):
     started = time.monotonic()
     proc = subprocess.run(
-        [binary, *arguments, "--domain-id", str(domain_id), "--timeout-ms", "2000"],
+        _nav_command_argv(binary, arguments, domain_id),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=7,
     )
     result = {
         "command": arguments,
         "ok": proc.returncode == 0,
-        "stdout": proc.stdout,
-        "stderr": proc.stderr,
+        "stdout": proc.stdout or "",
+        "stderr": proc.stderr or "",
         "latency_s": time.monotonic() - started,
     }
     if log is not None:
@@ -68,261 +86,6 @@ def _select_confirm_target(selection: dict) -> tuple[str, int] | None:
     if not selectable:
         return None
     return str(selectable[0]["target_id"]), int(selection["observation_sequence"])
-
-
-class FollowController:
-    def __init__(
-        self,
-        binary,
-        domain_id,
-        log,
-        follow_distance=1.8,
-        goal_deadband_m=0.25,
-        *,
-        mapless=False,
-        auto_switch_mode=False,
-        continue_motion=True,
-        lost_search_enabled=True,
-    ):
-        self.binary, self.domain_id, self.log = binary, domain_id, log
-        self.mapless = bool(mapless)
-        self.auto_switch_mode = bool(auto_switch_mode)
-        self.continue_motion = bool(continue_motion)
-        self.lost_search_enabled = bool(lost_search_enabled)
-        self.product_session_id, self.map_id, self.content_epoch, self.frame_id = (
-            _resolve_runtime_identity(self.mapless)
-        )
-        self.observation_sequence = 0
-        self.goals = 0
-        self.accepted = 0
-        self.cancels = 0
-        self.continue_motion_goals = 0
-        self.lost_search_goals = 0
-        self.task = None
-        self.task_request_id = None
-        self.goal_status_seq = 0
-        self._last_source_ts = 0.0
-        self.pending = None
-        self.cancel_reason = None
-        self.cancel_task_ids = ()
-        self.follow_task_id = ""
-        self.awaiting_confirm = False
-        self.auto_switched = False
-        self.standby_restored = False
-        self.mode_switch_latency_s = None
-
-        self.servo = VisualServoModule(
-            follow_distance=follow_distance,
-            goal_deadband_m=goal_deadband_m,
-            product_session_id=self.product_session_id,
-            lost_search_enabled=self.lost_search_enabled,
-        )
-        self.servo.setup()
-        self.servo.goal_pose._add_callback(self.queue_goal)
-        self.servo.goal_cancel._add_callback(self.queue_cancel)
-        if self.auto_switch_mode:
-            receipt = self.servo.start_follow(description="person", require_confirmation=True)
-            self.follow_task_id = str(receipt.get("follow_task_id") or "")
-            self.awaiting_confirm = bool(receipt.get("confirmation_required"))
-        else:
-            self.servo.servo_target._deliver("follow:person")
-
-    def queue_goal(self, goal):
-        self.pending = goal
-
-    def queue_cancel(self, reason):
-        self.pending = None
-        self.cancel_reason = getattr(reason, "reason", str(reason))
-        self.cancel_task_ids = tuple(getattr(reason, "task_ids", ()) or ())
-
-    def command(self, arguments):
-        return run_nav_command(self.binary, self.domain_id, arguments, self.log)
-
-    def _maybe_confirm_and_switch(self):
-        if not self.awaiting_confirm or not self.follow_task_id:
-            return
-        sel = self.servo.get_follow_selection(self.follow_task_id, self.product_session_id)
-        if sel.get("review_state") == "reviewing":
-            deadline = time.monotonic() + 1.5
-            while time.monotonic() < deadline and sel.get("review_state") == "reviewing":
-                time.sleep(0.02)
-                sel = self.servo.get_follow_selection(self.follow_task_id, self.product_session_id)
-        picked = _select_confirm_target(sel)
-        if picked is None:
-            return
-        target_id, obs_seq = picked
-        if not self.auto_switched:
-            t0 = time.monotonic()
-            mode_res = self.command(["mode", "autonomy"])
-            if mode_res["ok"]:
-                self.auto_switched = True
-            resume_res = self.command(["resume", "follow_auto_switch"]) if mode_res["ok"] else {"ok": False}
-            if not (mode_res["ok"] and resume_res["ok"]):
-                return
-            self.mode_switch_latency_s = time.monotonic() - t0
-        confirm = self.servo.confirm_follow_target(
-            self.follow_task_id,
-            self.product_session_id,
-            target_id,
-            obs_seq,
-        )
-        self.log.write(json.dumps({"event": "follow_confirm", **confirm}) + "\n")
-        self.log.flush()
-        if confirm.get("accepted"):
-            self.awaiting_confirm = False
-
-    def _deliver_terminal_cancel(self, task_id, request_id, reason):
-        self.goal_status_seq += 1
-        self.servo.navigation_goal_status._deliver(
-            NavigationGoalStatus(
-                ts=time.time(),
-                frame_id="map",
-                boot_id="mujoco_follow",
-                sequence=self.goal_status_seq,
-                task_id=task_id,
-                request_id=request_id or f"req-{task_id}",
-                state=int(NavigationGoalState.CANCELLED),
-                goal_epoch=1,
-                reason=reason,
-            )
-        )
-
-    def dispatch(self):
-        if self.cancel_reason is not None:
-            cancelled_task = self.task
-            cancelled_req = self.task_request_id or (f"req-{cancelled_task}" if cancelled_task else "")
-            cancelled_ids = list(self.cancel_task_ids)
-            if cancelled_task and cancelled_task not in cancelled_ids:
-                cancelled_ids.append(cancelled_task)
-            reason = self.cancel_reason
-            self.cancel_reason = None
-            self.cancel_task_ids = ()
-            if cancelled_task:
-                res = self.command(["cancel", cancelled_task, reason])
-                self.cancels += 1
-                self.servo.goal_status._deliver(
-                    {
-                        "action": "visual_servo_stop",
-                        "task_id": cancelled_task,
-                        "accepted": res["ok"],
-                        "reason": reason,
-                    }
-                )
-                if res["ok"]:
-                    if self.task == cancelled_task:
-                        self.task = None
-                        self.task_request_id = None
-                    for tid in cancelled_ids:
-                        req_id = cancelled_req if tid == cancelled_task else f"req-{tid}"
-                        self._deliver_terminal_cancel(tid, req_id, reason)
-            elif cancelled_ids:
-                for tid in cancelled_ids:
-                    self._deliver_terminal_cancel(tid, f"req-{tid}", reason)
-        if self.pending is None:
-            return
-        goal, self.pending = self.pending, None
-        self.goals += 1
-        pose = goal.goal.pose
-        task = goal.task_id
-        prev_task = self.task
-        prev_req = self.task_request_id
-        is_search = bool(self.servo.get_servo_status().get("search_active", False))
-        use_continue = self.continue_motion and (self.task is not None) and (not is_search)
-        cmd = [
-            "goal",
-            str(pose.position.x),
-            str(pose.position.y),
-            str(pose.position.z),
-            str(pose.yaw),
-            "--task-id",
-            task,
-        ]
-        if use_continue:
-            cmd.append("--continue-motion")
-        result = self.command(cmd)
-        if result["ok"]:
-            if prev_task and prev_task != task:
-                self._deliver_terminal_cancel(prev_task, prev_req, "superseded_by_new_goal")
-            self.task = task
-            self.task_request_id = goal.request_id
-            self.accepted += 1
-            if use_continue:
-                self.continue_motion_goals += 1
-            if is_search:
-                self.lost_search_goals += 1
-        self.servo.goal_status._deliver(
-            {
-                "action": "visual_servo",
-                "task_id": task,
-                "request_id": goal.request_id,
-                "accepted": result["ok"],
-                "state": "accepted" if result["ok"] else "rejected",
-                "reason": result["stderr"],
-            }
-        )
-
-    def update(self, row, color, detections, map_from_camera, bgr=None):
-        del bgr
-        self.observation_sequence += 1
-        # MuJoCo steps slower than 1.0x wall time on CPU; stamp live rendered snapshots on the
-        # host wall clock so VisualServo's staleness gate tracks actual perception freshness.
-        now_ts = time.time()
-        source_ts = max(now_ts, self._last_source_ts + 1e-4)
-        self._last_source_ts = source_ts
-        image = Image(
-            data=color.data,
-            format=color.format,
-            frame_id=color.frame_id,
-            ts=source_ts,
-            source_generation=1,
-            source_sequence=self.observation_sequence,
-        )
-        runtime_detections = tuple(
-            Detection3D(
-                id=str(getattr(item, "track_id", None) or f"person_{index}"),
-                label="person",
-                confidence=item.score,
-                position=Vector3(*map(float, item.position)),
-                bbox_2d=item.bbox_2d.tolist(),
-                ts=source_ts,
-            )
-            for index, item in enumerate(detections)
-        )
-        self.servo.observation._deliver(
-            SemanticObservation(
-                product_session_id=self.product_session_id,
-                sequence=self.observation_sequence,
-                source_ts=source_ts,
-                completed_ts=time.time(),
-                source_generation=1,
-                map_id=self.map_id,
-                content_epoch=self.content_epoch,
-                status="positive" if runtime_detections else "negative",
-                image=image,
-                robot_pose=PoseStamped(
-                    pose=Pose(
-                        position=Vector3(row["x"], row["y"], row["z"]),
-                        orientation=Quaternion.from_yaw(row["yaw"]),
-                    ),
-                    frame_id=self.frame_id,
-                    ts=source_ts,
-                ),
-                map_from_camera=np.asarray(map_from_camera, dtype=np.float64).copy(),
-                detections=runtime_detections,
-            )
-        )
-        self._maybe_confirm_and_switch()
-        self.dispatch()
-
-    def close(self):
-        self.servo.stop()
-        self.dispatch()
-        if self.auto_switched:
-            res = self.command(["mode", "teleop_avoid"])
-            self.standby_restored = bool(res["ok"])
-
-    def extra_report_fields(self):
-        return {"engine": "legacy"}
 
 
 class TrilockFollowController:
@@ -558,7 +321,7 @@ class TrilockFollowController:
                 req_id,
                 bool(result["ok"]),
                 "accepted" if result["ok"] else "rejected",
-                result["stderr"],
+                str(result.get("stderr") or ""),
                 now_wall,
                 now_mono,
             )

@@ -49,7 +49,6 @@ def test_real_nav_semantic_variant_compiles_the_existing_semantic_stack() -> Non
         "LLMModule",
         "SemanticPlannerModule",
         "AgentPlannerModule",
-        "VisualServoModule",
     } <= set(builder.module_names)
     assert builder.module_names == plan.modules
     assert builder.required_module_names == plan.critical_modules
@@ -146,7 +145,7 @@ def test_existing_nav_variants_and_sim_support_remain_unchanged(allow_unbuilt_pr
     assert sim_semantic.product_variant == "semantic"
     assert sim_semantic.has_process("camera")
     assert not sim_semantic.has_process("video")
-    assert {"PerceptionModule", "VisualServoModule", "InspectionEvidenceModule"} <= set(sim_semantic.modules)
+    assert {"PerceptionModule", "SemanticPlannerModule", "InspectionEvidenceModule"} <= set(sim_semantic.modules)
 
 
 @pytest.mark.parametrize(

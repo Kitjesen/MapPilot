@@ -5,9 +5,33 @@
 
 use std::f32::consts::PI;
 use std::net::Ipv4Addr;
+use std::sync::OnceLock;
 
 use crate::crc::{crc16_ccitt_false, crc32_ieee};
 use crate::wire::{ImuSample, LidarPoint};
+
+fn spherical_sin_cos_lut() -> &'static [(f32, f32); 36_000] {
+    static LUT: OnceLock<Box<[(f32, f32); 36_000]>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        const CENTIDEG_TO_RAD: f32 = PI / 18_000.0;
+        let mut table = Vec::with_capacity(36_000);
+        for i in 0..36_000u32 {
+            table.push((i as f32 * CENTIDEG_TO_RAD).sin_cos());
+        }
+        table.into_boxed_slice().try_into().unwrap()
+    })
+}
+
+#[inline(always)]
+fn spherical_sin_cos(centideg: u16, lut: &[(f32, f32); 36_000]) -> (f32, f32) {
+    const CENTIDEG_TO_RAD: f32 = PI / 18_000.0;
+    let idx = centideg as usize;
+    if idx < 36_000 {
+        lut[idx]
+    } else {
+        (centideg as f32 * CENTIDEG_TO_RAD).sin_cos()
+    }
+}
 
 pub const SDK_SOF: u8 = 0xAA;
 pub const SDK_VERSION: u8 = 0;
@@ -594,28 +618,99 @@ pub fn parse_ethernet_packet_into<'a>(
             if payload.len() < needed {
                 return None;
             }
-            let line_count = line_count_for_device(dev_type) as usize;
-            let interval_ns = (header.time_interval as u32).saturating_mul(100) / (count as u32);
+            let line_count = line_count_for_device(dev_type);
+            // `header.time_interval` is `u16`, so `(count - 1) * interval_ns <= 6_553_500 << u32::MAX`.
+            let interval_ns = ((header.time_interval as u32) * 100) / (count as u32);
             scratch.reserve(count);
-            for (i, chunk) in payload[..needed]
-                .chunks_exact(CARTESIAN_HIGH_POINT_BYTES)
-                .enumerate()
-            {
-                let x = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                let y = i32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-                let z = i32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
-                let reflectivity = chunk[12];
-                let tag = chunk[13];
-                scratch.push(LidarPoint {
-                    x: x as f32 * 0.001,
-                    y: y as f32 * 0.001,
-                    z: z as f32 * 0.001,
-                    intensity: reflectivity as f32,
-                    offset_time_ns: (i as u32).saturating_mul(interval_ns),
-                    tag,
-                    line: (i % line_count) as u8,
-                    flags: 0,
-                });
+            let slice = &payload[..needed];
+            match line_count {
+                LINE_COUNT_MID360 => {
+                    let n4 = count / 4;
+                    let mut off_ns = 0u32;
+                    let step4 = interval_ns.wrapping_mul(4);
+                    // Unroll 4 points (56B) so `x/y/z * 0.001` vectorizes cleanly and `line` is constant 0..3.
+                    for blk in slice[..n4 * 56].chunks_exact(56) {
+                        let p0 = LidarPoint {
+                            x: i32::from_le_bytes([blk[0], blk[1], blk[2], blk[3]]) as f32 * 0.001,
+                            y: i32::from_le_bytes([blk[4], blk[5], blk[6], blk[7]]) as f32 * 0.001,
+                            z: i32::from_le_bytes([blk[8], blk[9], blk[10], blk[11]]) as f32 * 0.001,
+                            intensity: blk[12] as f32,
+                            offset_time_ns: off_ns,
+                            tag: blk[13],
+                            line: 0,
+                            flags: 0,
+                        };
+                        let p1 = LidarPoint {
+                            x: i32::from_le_bytes([blk[14], blk[15], blk[16], blk[17]]) as f32 * 0.001,
+                            y: i32::from_le_bytes([blk[18], blk[19], blk[20], blk[21]]) as f32 * 0.001,
+                            z: i32::from_le_bytes([blk[22], blk[23], blk[24], blk[25]]) as f32 * 0.001,
+                            intensity: blk[26] as f32,
+                            offset_time_ns: off_ns.wrapping_add(interval_ns),
+                            tag: blk[27],
+                            line: 1,
+                            flags: 0,
+                        };
+                        let p2 = LidarPoint {
+                            x: i32::from_le_bytes([blk[28], blk[29], blk[30], blk[31]]) as f32 * 0.001,
+                            y: i32::from_le_bytes([blk[32], blk[33], blk[34], blk[35]]) as f32 * 0.001,
+                            z: i32::from_le_bytes([blk[36], blk[37], blk[38], blk[39]]) as f32 * 0.001,
+                            intensity: blk[40] as f32,
+                            offset_time_ns: off_ns.wrapping_add(interval_ns.wrapping_mul(2)),
+                            tag: blk[41],
+                            line: 2,
+                            flags: 0,
+                        };
+                        let p3 = LidarPoint {
+                            x: i32::from_le_bytes([blk[42], blk[43], blk[44], blk[45]]) as f32 * 0.001,
+                            y: i32::from_le_bytes([blk[46], blk[47], blk[48], blk[49]]) as f32 * 0.001,
+                            z: i32::from_le_bytes([blk[50], blk[51], blk[52], blk[53]]) as f32 * 0.001,
+                            intensity: blk[54] as f32,
+                            offset_time_ns: off_ns.wrapping_add(interval_ns.wrapping_mul(3)),
+                            tag: blk[55],
+                            line: 3,
+                            flags: 0,
+                        };
+                        scratch.extend_from_slice(&[p0, p1, p2, p3]);
+                        off_ns = off_ns.wrapping_add(step4);
+                    }
+                    let mut line = 0u8;
+                    for chunk in slice[n4 * 56..].chunks_exact(CARTESIAN_HIGH_POINT_BYTES) {
+                        scratch.push(LidarPoint {
+                            x: i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f32 * 0.001,
+                            y: i32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as f32 * 0.001,
+                            z: i32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]) as f32 * 0.001,
+                            intensity: chunk[12] as f32,
+                            offset_time_ns: off_ns,
+                            tag: chunk[13],
+                            line,
+                            flags: 0,
+                        });
+                        off_ns = off_ns.wrapping_add(interval_ns);
+                        line += 1;
+                    }
+                }
+                _ => {
+                    let mut off_ns = 0u32;
+                    let mut line = 0u8;
+                    scratch.extend(slice.chunks_exact(CARTESIAN_HIGH_POINT_BYTES).map(|chunk| {
+                        let pt = LidarPoint {
+                            x: i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f32 * 0.001,
+                            y: i32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as f32 * 0.001,
+                            z: i32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]) as f32 * 0.001,
+                            intensity: chunk[12] as f32,
+                            offset_time_ns: off_ns,
+                            tag: chunk[13],
+                            line,
+                            flags: 0,
+                        };
+                        off_ns = off_ns.wrapping_add(interval_ns);
+                        line += 1;
+                        if line == line_count {
+                            line = 0;
+                        }
+                        pt
+                    }));
+                }
             }
             Some(ParsedDataRef::Points {
                 header,
@@ -635,29 +730,32 @@ pub fn parse_ethernet_packet_into<'a>(
             if payload.len() < needed {
                 return None;
             }
-            let line_count = line_count_for_device(dev_type) as usize;
-            let interval_ns = (header.time_interval as u32).saturating_mul(100) / (count as u32);
+            let line_count = line_count_for_device(dev_type);
+            let interval_ns = ((header.time_interval as u32) * 100) / (count as u32);
+            let mut off_ns = 0u32;
+            let mut line = 0u8;
             scratch.reserve(count);
-            for (i, chunk) in payload[..needed]
-                .chunks_exact(CARTESIAN_LOW_POINT_BYTES)
-                .enumerate()
-            {
+            scratch.extend(payload[..needed].chunks_exact(CARTESIAN_LOW_POINT_BYTES).map(|chunk| {
                 let x = i16::from_le_bytes([chunk[0], chunk[1]]);
                 let y = i16::from_le_bytes([chunk[2], chunk[3]]);
                 let z = i16::from_le_bytes([chunk[4], chunk[5]]);
-                let reflectivity = chunk[6];
-                let tag = chunk[7];
-                scratch.push(LidarPoint {
+                let pt = LidarPoint {
                     x: x as f32 * 0.01,
                     y: y as f32 * 0.01,
                     z: z as f32 * 0.01,
-                    intensity: reflectivity as f32,
-                    offset_time_ns: (i as u32).saturating_mul(interval_ns),
-                    tag,
-                    line: (i % line_count) as u8,
+                    intensity: chunk[6] as f32,
+                    offset_time_ns: off_ns,
+                    tag: chunk[7],
+                    line,
                     flags: 0,
-                });
-            }
+                };
+                off_ns = off_ns.wrapping_add(interval_ns);
+                line += 1;
+                if line == line_count {
+                    line = 0;
+                }
+                pt
+            }));
             Some(ParsedDataRef::Points {
                 header,
                 points: scratch.as_slice(),
@@ -676,33 +774,37 @@ pub fn parse_ethernet_packet_into<'a>(
             if payload.len() < needed {
                 return None;
             }
-            let line_count = line_count_for_device(dev_type) as usize;
-            let interval_ns = (header.time_interval as u32).saturating_mul(100) / (count as u32);
+            let line_count = line_count_for_device(dev_type);
+            let interval_ns = ((header.time_interval as u32) * 100) / (count as u32);
+            let lut = spherical_sin_cos_lut();
+            let mut off_ns = 0u32;
+            let mut line = 0u8;
             scratch.reserve(count);
-            const CENTIDEG_TO_RAD: f32 = PI / 18_000.0;
-            for (i, chunk) in payload[..needed]
-                .chunks_exact(SPHERICAL_POINT_BYTES)
-                .enumerate()
-            {
+            scratch.extend(payload[..needed].chunks_exact(SPHERICAL_POINT_BYTES).map(|chunk| {
                 let depth = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                 let theta_centideg = u16::from_le_bytes([chunk[4], chunk[5]]);
                 let phi_centideg = u16::from_le_bytes([chunk[6], chunk[7]]);
-                let reflectivity = chunk[8];
-                let tag = chunk[9];
                 let radius = depth as f32 * 0.001;
-                let (sin_theta, cos_theta) = (theta_centideg as f32 * CENTIDEG_TO_RAD).sin_cos();
-                let (sin_phi, cos_phi) = (phi_centideg as f32 * CENTIDEG_TO_RAD).sin_cos();
-                scratch.push(LidarPoint {
-                    x: radius * sin_theta * cos_phi,
-                    y: radius * sin_theta * sin_phi,
+                let (sin_theta, cos_theta) = spherical_sin_cos(theta_centideg, lut);
+                let (sin_phi, cos_phi) = spherical_sin_cos(phi_centideg, lut);
+                let r_sin = radius * sin_theta;
+                let pt = LidarPoint {
+                    x: r_sin * cos_phi,
+                    y: r_sin * sin_phi,
                     z: radius * cos_theta,
-                    intensity: reflectivity as f32,
-                    offset_time_ns: (i as u32).saturating_mul(interval_ns),
-                    tag,
-                    line: (i % line_count) as u8,
+                    intensity: chunk[8] as f32,
+                    offset_time_ns: off_ns,
+                    tag: chunk[9],
+                    line,
                     flags: 0,
-                });
-            }
+                };
+                off_ns = off_ns.wrapping_add(interval_ns);
+                line += 1;
+                if line == line_count {
+                    line = 0;
+                }
+                pt
+            }));
             Some(ParsedDataRef::Points {
                 header,
                 points: scratch.as_slice(),

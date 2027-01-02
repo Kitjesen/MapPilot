@@ -69,44 +69,10 @@ def test_task_deadline_can_expire_before_the_model_request_deadline():
     assert not loop._tool_call_audit
 
 
-def test_sustained_follow_wait_is_ended_by_cancellation_not_task_deadline():
-    started = asyncio.Event()
-
-    async def follow_person(description):
-        started.set()
-        await asyncio.Event().wait()
-
-    loop = AgentLoop(
-        llm_client=_ToolCallLLM([
-            {
-                "function": {
-                    "name": "follow_person",
-                    "arguments": '{"description":"person"}',
-                },
-                "id": "follow",
-            }
-        ]),
-        tool_registry={},
-        tool_list=[],
-        tool_handlers={"follow_person": follow_person},
-        context_fn=_context,
-        timeout=0.02,
-        llm_timeout=1.0,
-    )
-
-    async def exercise():
-        task = asyncio.create_task(loop.run("follow me"))
-        await asyncio.wait_for(started.wait(), timeout=1.0)
-        await asyncio.sleep(0.05)
-        assert task.done() is False
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            return
-        raise AssertionError("Follow Agent task ignored explicit cancellation")
-
-    asyncio.run(exercise())
+def test_agent_tools_exclude_legacy_follow_tools():
+    names = {tool["function"]["name"] for tool in AGENT_TOOLS}
+    assert "follow_person" not in names
+    assert "stop_servo" not in names
 
 
 def test_done_requires_explicit_boolean_outcome():
@@ -238,17 +204,6 @@ def test_mutating_skill_keeps_motion_authority_warning():
     description = tools[0]["function"]["description"]
     assert "Changes runtime state" in description
     assert "task ownership and motion gates still apply" in description
-
-
-def test_owned_follow_tools_state_real_completion_and_cancel_scope():
-    descriptions = {
-        tool["function"]["name"]: tool["function"]["description"]
-        for tool in AGENT_TOOLS
-    }
-
-    assert "wait for its real terminal result" in descriptions["follow_person"]
-    assert "only this Agent run's owned motion" in descriptions["stop_servo"]
-    assert "not that physical motion has stopped" in descriptions["stop_servo"]
 
 
 def test_structured_tool_results_are_valid_json_for_the_model():

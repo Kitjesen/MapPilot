@@ -403,7 +403,6 @@ impl FollowEngine {
         target_id: &str,
         observation_sequence: u64,
         request_id: &str,
-        prepared: Option<&[CandidateSnapshot]>,
         now_wall: f64,
         now_mono: f64,
     ) -> (Value, Vec<FollowAction>) {
@@ -427,6 +426,8 @@ impl FollowEngine {
         self.target_id = Some(target_id.to_owned());
         self.follow_select_pending = true;
         self.follow_select_method.clear();
+        self.last_select_retry_mono = 0.0;
+        self.last_select_ids.clear();
         if let Some(task) = self.tasks.get_mut(follow_task_id) {
             task.confirmation_required = false;
             task.confirmed_target_id = Some(target_id.to_owned());
@@ -434,15 +435,8 @@ impl FollowEngine {
         self.selection_preview = None;
 
         let mut actions = Vec::new();
-        let owned_snaps;
-        let snaps = match prepared {
-            Some(s) => s,
-            None => {
-                owned_snaps = self.snapshot_filtered_detections();
-                &owned_snaps
-            }
-        };
-        self.tick_follow(&mut actions, false, snaps, now_wall, now_mono);
+        let snaps = self.snapshot_filtered_detections();
+        self.tick_follow(&mut actions, false, &snaps, now_wall, now_mono);
         let receipt =
             self.follow_receipt(true, request_id, "target_confirmed", Some(follow_task_id));
         (receipt, actions)
@@ -490,13 +484,21 @@ impl FollowEngine {
             return Vec::new();
         }
         self.follow_select_running = false;
-        self.follow_select_pending = false;
 
         if self.mode != ServoMode::Follow || self.target_label != description {
+            self.follow_select_pending = false;
             return Vec::new();
         }
 
         let mut actions = Vec::new();
+        let defer_retry = |engine: &mut Self, actions: &mut Vec<FollowAction>| {
+            engine.follow_select_pending = true;
+            engine.follow_select_method = "no_match_yet".to_owned();
+            engine.last_select_retry_mono = now_mono;
+            engine.last_select_ids = candidates.iter().map(|c| c.id.clone()).collect();
+            engine.push_status(actions, true, now_wall, now_mono);
+        };
+
         if let (Some(idx), Some(IdentityVerdict::Match)) = (selected_idx, verdict) {
             if let (Some(cand), Some(crop)) = (candidates.get(idx), crops.get(idx)) {
                 let mut lock_obj = cand.clone();
@@ -507,8 +509,7 @@ impl FollowEngine {
                 let mut context_snaps = Vec::new();
                 if has_live_obs {
                     if !fresh_window || cand.id.is_empty() {
-                        self.follow_select_method = "unavailable".to_owned();
-                        self.push_status(&mut actions, true, now_wall, now_mono);
+                        defer_retry(self, &mut actions);
                         return actions;
                     }
                     let filtered = self.reviews.filter_detections(&self.latest_detections);
@@ -518,8 +519,7 @@ impl FollowEngine {
                         .find(|d| d.id == cand.id && is_person_label(&d.label))
                     else {
                         // Never fall back to pre-callback crop/pose when selected target vanished from live frames.
-                        self.follow_select_method = "unavailable".to_owned();
-                        self.push_status(&mut actions, true, now_wall, now_mono);
+                        defer_retry(self, &mut actions);
                         return actions;
                     };
                     let mut fresh_snap = self.detection_to_snapshot(fresh);
@@ -549,6 +549,9 @@ impl FollowEngine {
                 if self.follow_reference_crop.is_none() {
                     self.follow_reference_crop = Some(lock_crop);
                 }
+                self.follow_select_pending = false;
+                self.last_select_retry_mono = 0.0;
+                self.last_select_ids.clear();
                 self.follow_select_method = if select_source.is_empty() {
                     "vlm".to_owned()
                 } else {
@@ -559,8 +562,7 @@ impl FollowEngine {
             }
         }
 
-        self.follow_select_method = "unavailable".to_owned();
-        self.push_status(&mut actions, true, now_wall, now_mono);
+        defer_retry(self, &mut actions);
         actions
     }
 
@@ -728,6 +730,8 @@ impl FollowEngine {
                 self.follow_reference_crop = Some(c);
             }
             self.follow_select_pending = false;
+            self.last_select_retry_mono = 0.0;
+            self.last_select_ids.clear();
             self.follow_select_method = "single".to_owned();
             return;
         }
@@ -774,15 +778,24 @@ impl FollowEngine {
                     );
                     self.follow_reference_crop = Some(crops[best_i].clone());
                     self.follow_select_pending = false;
+                    self.last_select_retry_mono = 0.0;
+                    self.last_select_ids.clear();
                     self.follow_select_method = "clip".to_owned();
                     return;
                 }
             }
         }
 
-        if self.has_vlm {
+        if self.has_vlm || self.tracker.has_image_selector() {
             if !self.can_launch_auto_vlm(now_mono) {
                 return;
+            }
+            if self.follow_select_method == "no_match_yet" {
+                let has_new_id = valid.iter().any(|c| !self.last_select_ids.contains(&c.id));
+                let same_id_cooldown = self.config.vlm_min_interval_s * 2.0;
+                if !has_new_id && (now_mono - self.last_select_retry_mono) < same_id_cooldown {
+                    return;
+                }
             }
             self.last_auto_vlm_launch_mono = now_mono;
             self.follow_select_running = true;

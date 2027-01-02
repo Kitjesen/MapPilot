@@ -94,17 +94,6 @@ def compose_full_stack_modules(
             llm_api_key_env=str(config.get("llm_api_key_env", "")),
             llm_timeout_sec=float(config.get("llm_timeout_sec", 10.0)),
             vision_service_url=str(config.get("vision_service_url", "")),
-            person_text_model_path=str(config.get("person_text_model_path", "")),
-            person_text_device=str(config.get("person_text_device", "auto")),
-            person_appearance_model=str(config.get("person_appearance_model", "")),
-            person_appearance_device=str(config.get("person_appearance_device", "auto")),
-            person_appearance_cpu_threads=int(
-                config.get("person_appearance_cpu_threads", 4)
-            ),
-            person_appearance_min_similarity=float(
-                config.get("person_appearance_min_similarity", 0.65)
-            ),
-            person_appearance_margin=float(config.get("person_appearance_margin", 0.03)),
             visual_search=bool(config.get("visual_search", False)),
             allow_live_mapless=bool(config.get("allow_live_mapless", False)),
             approach_distance=float(config.get("approach_distance", 0.5)),

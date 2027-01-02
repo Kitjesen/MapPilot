@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod commands;
+pub mod conversations;
 pub mod diagnostics;
 pub mod follow;
 pub mod geography;
@@ -641,7 +642,7 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         )
         .route("/api/v1/camera/status", get(realtime::get_camera_status))
         .route("/api/v1/camera/snapshot", get(realtime::get_camera_snapshot))
-        // Native Rust Cloud AI Agent (falls back to --agent-upstream reverse proxy when configured)
+        // Native Rust Cloud AI Agent & Multi-Turn Conversations (falls back to --agent-upstream if configured)
         .route("/api/v1/instruction", post(agent::post_instruction))
         .route("/api/v1/agent/options", get(agent::get_agent_options))
         .route(
@@ -653,18 +654,60 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             "/api/v1/agent/runs/{run_id}/cancel",
             post(agent::post_agent_run_cancel),
         )
-        // Optional semantic AI sidecar reverse proxy for remaining agent/conversation routes
+        .route(
+            "/api/v1/agent/conversations",
+            get(conversations::get_list_conversations)
+                .post(conversations::post_create_conversation),
+        )
+        .route(
+            "/api/v1/agent/conversations/search",
+            get(conversations::get_search_conversations),
+        )
+        .route(
+            "/api/v1/agent/conversations/{conversation_id}",
+            get(conversations::get_conversation).patch(conversations::patch_conversation),
+        )
+        .route(
+            "/api/v1/agent/conversations/{conversation_id}/fork",
+            post(conversations::post_fork_conversation),
+        )
+        .route(
+            "/api/v1/agent/conversations/{conversation_id}/messages",
+            post(conversations::post_conversation_message),
+        )
+        .route(
+            "/api/v1/agent/conversations/{conversation_id}/turns/{turn_id}/cancel",
+            post(conversations::post_cancel_conversation_turn),
+        )
+        .route("/api/v1/agent/memory", get(conversations::get_spatial_memory))
+        .route(
+            "/api/v1/spatial-memory",
+            get(conversations::get_spatial_memory),
+        )
+        .route(
+            "/api/v1/spatial-memory/{site_id}/snapshot",
+            get(conversations::get_spatial_memory_snapshot),
+        )
+        .route(
+            "/api/v1/spatial-memory/{site_id}/retire",
+            post(conversations::post_retire_spatial_site),
+        )
+        // Optional semantic AI sidecar reverse proxy for remaining agent routes
         .route("/api/v1/agent", any(realtime::proxy_agent_upstream))
         .route("/api/v1/agent/{*path}", any(realtime::proxy_agent_upstream))
         .route("/api/v1/openxnav/start", post(geography::post_geo_navigate))
         .route("/api/v1/openxnav/stop", post(geography::post_geo_stop))
         .route("/api/v1/openxnav/status", get(geography::get_geo_status))
-        .route("/api/v1/conversations", any(realtime::proxy_agent_upstream))
+        .route(
+            "/api/v1/conversations",
+            get(conversations::get_list_conversations)
+                .post(conversations::post_create_conversation),
+        )
         .route(
             "/api/v1/conversations/{*path}",
             any(realtime::proxy_agent_upstream),
         )
-        .route("/api/v1/observations", any(realtime::proxy_agent_upstream))
+        .route("/api/v1/observations", get(conversations::get_observations))
         .route(
             "/api/v1/observations/{*path}",
             any(realtime::proxy_agent_upstream),

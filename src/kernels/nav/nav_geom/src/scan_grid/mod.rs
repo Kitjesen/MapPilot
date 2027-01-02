@@ -239,9 +239,16 @@ impl BodyProfileDerived {
 
 /// Branchless IEEE-754 `floor(x) as i64` without libm `call floor` on baseline SSE2 targets.
 #[inline(always)]
-fn fast_floor_i64(x: f64) -> i64 {
+pub(super) fn fast_floor_i64(x: f64) -> i64 {
     let i = x as i64;
     i.saturating_sub(i64::from((i as f64) > x))
+}
+
+/// Branchless IEEE-754 `ceil(x) as i64` without libm `call ceil` on baseline SSE2 targets.
+#[inline(always)]
+pub(super) fn fast_ceil_i64(x: f64) -> i64 {
+    let i = x as i64;
+    i.saturating_add(i64::from((i as f64) < x))
 }
 
 /// Branchless clamped `round(x) as i16` without libm `call round` on baseline SSE2 targets.
@@ -540,18 +547,23 @@ fn load_le_u64(src: &[u8], offset: usize) -> u64 {
 }
 
 #[inline(always)]
-fn load_unaligned_u64_bits(bits: &[u8], bit_pos: usize) -> u64 {
+pub(super) fn load_unaligned_u64_bits(bits: &[u8], bit_pos: usize) -> u64 {
     let bp = bit_pos >> 3;
     let sh = (bit_pos & 7) as u32;
-    if sh == 0 {
-        load_le_u64(bits, bp)
-    } else {
-        let hi = if bp + 8 < bits.len() {
-            bits[bp + 8] as u64
+    let rem = bits.len().saturating_sub(bp);
+    if rem >= 8 {
+        if sh == 0 {
+            load_le_u64(bits, bp)
         } else {
-            0
-        };
-        (load_le_u64(bits, bp) >> sh) | (hi << (64 - sh))
+            let hi = if rem > 8 { bits[bp + 8] as u64 } else { 0 };
+            (load_le_u64(bits, bp) >> sh) | (hi << (64 - sh))
+        }
+    } else {
+        let mut raw = 0u64;
+        for i in 0..rem {
+            raw |= (bits[bp + i] as u64) << (i * 8);
+        }
+        raw >> sh
     }
 }
 

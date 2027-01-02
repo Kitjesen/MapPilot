@@ -1,4 +1,4 @@
-//! HTTP/1.1 clients (`hyper`) for the shared remote vision service and OpenAI/HTTP VLM endpoints.
+//! HTTP/1.1 keep-alive clients (`hyper`) for the shared remote vision service and OpenAI/HTTP VLM endpoints.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -7,7 +7,7 @@ use std::time::Duration;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use http::{header, uri::Scheme, Method, Request, Uri};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
@@ -19,7 +19,9 @@ use serde_json::{json, Value};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
-use super::{AppearanceBackend, BoxFuture, DetectorBackend, VlmBackend};
+use super::{parse_vlm_text, AppearanceBackend, BoxFuture, DetectorBackend, VlmBackend};
+
+const MAX_HTTP_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 fn tls_client_config() -> Arc<rustls::ClientConfig> {
     static CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
@@ -47,7 +49,10 @@ pub(crate) struct HttpEndpoint {
 
 impl HttpEndpoint {
     pub(crate) fn parse(raw: &str) -> Result<Self, String> {
-        let uri: Uri = raw.trim().parse().map_err(|e| format!("invalid endpoint URL: {e}"))?;
+        let uri: Uri = raw
+            .trim()
+            .parse()
+            .map_err(|e| format!("invalid endpoint URL: {e}"))?;
         let is_https = match uri.scheme() {
             Some(s) if s == &Scheme::HTTP => false,
             Some(s) if s == &Scheme::HTTPS => true,
@@ -95,113 +100,195 @@ impl HttpEndpoint {
     }
 }
 
-async fn send_http1_json<I>(
-    io: I,
-    method: Method,
-    target_path: &str,
-    host_header: &str,
-    payload_bytes: Vec<u8>,
-    bearer: Option<&str>,
-) -> Result<Value, String>
-where
-    I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
-{
-    let (mut sender, conn) = http1::handshake(io)
+async fn connect_http1(
+    endpoint: &HttpEndpoint,
+) -> Result<http1::SendRequest<Full<Bytes>>, String> {
+    let stream = TcpStream::connect(&endpoint.authority)
         .await
-        .map_err(|e| format!("http_handshake_failed:{e}"))?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-
-    let mut builder = Request::builder()
-        .method(method)
-        .uri(target_path)
-        .header(header::HOST, host_header)
-        .header(header::CONTENT_TYPE, "application/json");
-    if let Some(tok) = bearer.filter(|t| !t.trim().is_empty()) {
-        builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+        .map_err(|e| format!("http_connect_failed:{}:{e}", endpoint.authority))?;
+    let _ = stream.set_nodelay(true);
+    if endpoint.is_https {
+        let sni_host = endpoint.host.trim_matches(['[', ']']).to_owned();
+        let server_name =
+            ServerName::try_from(sni_host).map_err(|e| format!("tls_server_name_failed:{e}"))?;
+        let tls_stream = TlsConnector::from(tls_client_config())
+            .connect(server_name, stream)
+            .await
+            .map_err(|e| format!("tls_handshake_failed:{}:{e}", endpoint.authority))?;
+        let (sender, conn) = http1::handshake(TokioIo::new(tls_stream))
+            .await
+            .map_err(|e| format!("http_handshake_failed:{e}"))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        Ok(sender)
+    } else {
+        let (sender, conn) = http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(|e| format!("http_handshake_failed:{e}"))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        Ok(sender)
     }
-    let req = builder
-        .body(Full::new(Bytes::from(payload_bytes)))
-        .map_err(|e| format!("http_request_build_failed:{e}"))?;
-
-    let resp = sender
-        .send_request(req)
-        .await
-        .map_err(|e| format!("http_send_failed:{e}"))?;
-    let status = resp.status();
-    let bytes = resp
-        .into_body()
-        .collect()
-        .await
-        .map_err(|e| format!("http_body_read_failed:{e}"))?
-        .to_bytes();
-    let text = std::str::from_utf8(&bytes).map_err(|e| format!("http_utf8_failed:{e}"))?;
-    if !status.is_success() {
-        return Err(format!("http_status_{}:{text}", status.as_u16()));
-    }
-    serde_json::from_str::<Value>(text).map_err(|e| format!("http_json_decode_failed:{e}"))
 }
 
-async fn request_json(
-    endpoint: &HttpEndpoint,
-    method: Method,
-    path: &str,
-    body: Option<&Value>,
-    bearer_token: Option<&str>,
-    timeout: Duration,
-) -> Result<Value, String> {
-    let target_path = endpoint.join_path(path);
-    let authority = endpoint.authority.clone();
-    let host_header = endpoint.host_header();
-    let sni_host = endpoint.host.trim_matches(['[', ']']).to_owned();
-    let is_https = endpoint.is_https;
-    let payload_bytes = match body {
-        Some(v) => serde_json::to_vec(v).map_err(|e| format!("json_encode_error:{e}"))?,
-        None => Vec::new(),
-    };
-    let bearer = bearer_token.map(str::to_owned);
+struct KeepAliveClient {
+    endpoint: HttpEndpoint,
+    conn: tokio::sync::Mutex<Option<http1::SendRequest<Full<Bytes>>>>,
+}
 
-    let timeout_path = target_path.clone();
-    tokio::time::timeout(timeout, async move {
-        let stream = TcpStream::connect(&authority)
-            .await
-            .map_err(|e| format!("http_connect_failed:{authority}:{e}"))?;
-        if is_https {
-            let server_name = ServerName::try_from(sni_host)
-                .map_err(|e| format!("tls_server_name_failed:{e}"))?;
-            let tls_stream = TlsConnector::from(tls_client_config())
-                .connect(server_name, stream)
-                .await
-                .map_err(|e| format!("tls_handshake_failed:{authority}:{e}"))?;
-            send_http1_json(
-                TokioIo::new(tls_stream),
-                method,
-                &target_path,
-                &host_header,
-                payload_bytes,
-                bearer.as_deref(),
-            )
-            .await
-        } else {
-            send_http1_json(
-                TokioIo::new(stream),
-                method,
-                &target_path,
-                &host_header,
-                payload_bytes,
-                bearer.as_deref(),
-            )
-            .await
+impl KeepAliveClient {
+    fn new(endpoint: HttpEndpoint) -> Self {
+        Self {
+            endpoint,
+            conn: tokio::sync::Mutex::new(None),
         }
-    })
-    .await
-    .map_err(|_| format!("http_timeout:{timeout_path}"))?
+    }
+
+    fn build_request(
+        &self,
+        method: Method,
+        target_path: &str,
+        payload: Bytes,
+        bearer: Option<&str>,
+    ) -> Result<Request<Full<Bytes>>, String> {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(target_path)
+            .header(header::HOST, self.endpoint.host_header())
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(tok) = bearer.filter(|t| !t.trim().is_empty()) {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        builder
+            .body(Full::new(payload))
+            .map_err(|e| format!("http_request_build_failed:{e}"))
+    }
+
+    async fn send_json(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        bearer_token: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let payload = match body {
+            Some(v) => Bytes::from(
+                serde_json::to_vec(v).map_err(|e| format!("json_encode_error:{e}"))?,
+            ),
+            None => Bytes::new(),
+        };
+        self.send_json_bytes(method, path, payload, bearer_token, timeout)
+            .await
+    }
+
+    async fn send_json_bytes(
+        &self,
+        method: Method,
+        path: &str,
+        payload: Bytes,
+        bearer_token: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let target_path = self.endpoint.join_path(path);
+        let timeout_path = target_path.clone();
+        tokio::time::timeout(timeout, async {
+            let mut guard = self.conn.lock().await;
+            // Remove pooled sender before I/O so timeout cancellation never leaves a broken socket.
+            let mut attempt_reused = false;
+            let mut sender = match guard.take() {
+                Some(mut s) if !s.is_closed() => {
+                    if s.ready().await.is_ok() {
+                        attempt_reused = true;
+                        s
+                    } else {
+                        connect_http1(&self.endpoint).await?
+                    }
+                }
+                _ => connect_http1(&self.endpoint).await?,
+            };
+
+            let req = self.build_request(
+                method.clone(),
+                &target_path,
+                payload.clone(),
+                bearer_token,
+            )?;
+            let resp = match sender.send_request(req).await {
+                Ok(r) => r,
+                Err(_) if attempt_reused => {
+                    // Server closed the idle keep-alive socket; reconnect once and retry.
+                    let mut fresh = connect_http1(&self.endpoint).await?;
+                    fresh
+                        .ready()
+                        .await
+                        .map_err(|e| format!("http_send_failed:{e}"))?;
+                    let retry_req =
+                        self.build_request(method, &target_path, payload, bearer_token)?;
+                    let r = fresh
+                        .send_request(retry_req)
+                        .await
+                        .map_err(|e| format!("http_send_failed:{e}"))?;
+                    sender = fresh;
+                    r
+                }
+                Err(err) => return Err(format!("http_send_failed:{err}")),
+            };
+
+            let status = resp.status();
+            let peer_close = resp
+                .headers()
+                .get(header::CONNECTION)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.eq_ignore_ascii_case("close"));
+            let bytes = Limited::new(resp.into_body(), MAX_HTTP_RESPONSE_BYTES)
+                .collect()
+                .await
+                .map_err(|e| format!("http_body_read_failed:{e}"))?
+                .to_bytes();
+
+            if !peer_close && !sender.is_closed() {
+                *guard = Some(sender);
+            }
+            drop(guard);
+
+            let text =
+                std::str::from_utf8(&bytes).map_err(|e| format!("http_utf8_failed:{e}"))?;
+            if !status.is_success() {
+                return Err(format!("http_status_{}:{text}", status.as_u16()));
+            }
+            serde_json::from_str::<Value>(text)
+                .map_err(|e| format!("http_json_decode_failed:{e}"))
+        })
+        .await
+        .map_err(|_| format!("http_timeout:{timeout_path}"))?
+    }
 }
 
 fn jpeg_b64(bgr: &ImageBgr) -> Result<String, String> {
     let jpg = encode_bgr_jpeg(&bgr.data, bgr.width, bgr.height, 80)?;
     Ok(BASE64_STANDARD.encode(&jpg))
+}
+
+async fn encode_image_b64_blocking_arc(bgr: Arc<ImageBgr>) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || jpeg_b64(&bgr))
+        .await
+        .map_err(|e| format!("jpeg_encode_join_error:{e}"))?
+}
+
+async fn encode_crops_b64_blocking(crops: &[ImageBgr]) -> Result<Vec<String>, String> {
+    let owned = crops.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let mut images = Vec::with_capacity(owned.len());
+        for crop in &owned {
+            images.push(jpeg_b64(crop)?);
+        }
+        Ok(images)
+    })
+    .await
+    .map_err(|e| format!("jpeg_encode_join_error:{e}"))?
 }
 
 fn parse_feature_rows(resp: &Value) -> Result<Vec<Vec<f32>>, String> {
@@ -232,9 +319,25 @@ fn parse_feature_rows(resp: &Value) -> Result<Vec<Vec<f32>>, String> {
     Ok(out)
 }
 
+fn parse_optional_dino_feature(row: &Value) -> Option<Vec<f32>> {
+    let arr = row.get("dino_feature").and_then(Value::as_array)?;
+    if arr.is_empty() {
+        return None;
+    }
+    let mut vec = Vec::with_capacity(arr.len());
+    for v in arr {
+        let f = v.as_f64()? as f32;
+        if !f.is_finite() {
+            return None;
+        }
+        vec.push(f);
+    }
+    Some(vec)
+}
+
 /// Shared remote HTTP vision client (`/health`, `/observe`, `/embed`) for S100P BPU / sidecar.
 pub struct RemoteVisionBackend {
-    endpoint: HttpEndpoint,
+    client: KeepAliveClient,
     timeout: Duration,
     ready: AtomicBool,
     internal_tracker: AtomicBool,
@@ -245,7 +348,7 @@ pub struct RemoteVisionBackend {
 impl RemoteVisionBackend {
     pub fn new(server_url: &str, timeout: Duration) -> Result<Self, String> {
         Ok(Self {
-            endpoint: HttpEndpoint::parse(server_url)?,
+            client: KeepAliveClient::new(HttpEndpoint::parse(server_url)?),
             timeout: timeout.max(Duration::from_millis(100)),
             ready: AtomicBool::new(false),
             internal_tracker: AtomicBool::new(true),
@@ -254,15 +357,25 @@ impl RemoteVisionBackend {
         })
     }
 
-    pub fn set_capabilities(&self, ready: bool, has_dino: bool, has_clip: bool, internal_tracker: bool) {
+    pub fn set_capabilities(
+        &self,
+        ready: bool,
+        has_dino: bool,
+        has_clip: bool,
+        internal_tracker: bool,
+    ) {
         self.ready.store(ready, Ordering::Relaxed);
         self.has_dino.store(has_dino, Ordering::Relaxed);
         self.has_clip.store(has_clip, Ordering::Relaxed);
-        self.internal_tracker.store(internal_tracker, Ordering::Relaxed);
+        self.internal_tracker
+            .store(internal_tracker, Ordering::Relaxed);
     }
 
     pub async fn probe_health(&self) -> Result<Value, String> {
-        let resp = request_json(&self.endpoint, Method::GET, "/health", None, None, self.timeout).await?;
+        let resp = self
+            .client
+            .send_json(Method::GET, "/health", None, None, self.timeout)
+            .await?;
         let ready = resp.get("ready").and_then(Value::as_bool).unwrap_or(false);
         self.ready.store(ready, Ordering::Relaxed);
         let has_dino = resp
@@ -324,9 +437,7 @@ impl DetectorBackend for RemoteVisionBackend {
         source_generation: u64,
     ) -> BoxFuture<'a, Result<Vec<Detection2D>, String>> {
         Box::pin(async move {
-            let img_b64 = tokio::task::spawn_blocking(move || jpeg_b64(&bgr))
-                .await
-                .map_err(|e| format!("jpeg_encode_join_error:{e}"))??;
+            let img_b64 = encode_image_b64_blocking_arc(bgr).await?;
             let mut payload = json!({
                 "image_b64": img_b64,
                 "prompt": prompt,
@@ -337,15 +448,10 @@ impl DetectorBackend for RemoteVisionBackend {
                 payload["stream_id"] = json!(stream_id);
                 payload["source_generation"] = json!(source_generation);
             }
-            let resp = request_json(
-                &self.endpoint,
-                Method::POST,
-                "/observe",
-                Some(&payload),
-                None,
-                self.timeout,
-            )
-            .await?;
+            let resp = self
+                .client
+                .send_json(Method::POST, "/observe", Some(&payload), None, self.timeout)
+                .await?;
             self.ready.store(true, Ordering::Relaxed);
             let rows = if let Some(arr) = resp.get("detections").and_then(Value::as_array) {
                 arr
@@ -366,23 +472,24 @@ impl DetectorBackend for RemoteVisionBackend {
                 for (i, v) in bbox_arr.iter().enumerate() {
                     let f = v
                         .as_f64()
-                        .ok_or_else(|| "remote_vision_invalid_detection".to_owned())? as f32;
+                        .ok_or_else(|| "remote_vision_invalid_detection".to_owned())?
+                        as f32;
                     if !f.is_finite() {
                         return Err("remote_vision_invalid_detection".to_owned());
                     }
                     bbox[i] = f;
                 }
                 let score = row.get("score").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                if !score.is_finite() {
+                    return Err("remote_vision_invalid_detection".to_owned());
+                }
                 let label = row
                     .get("label")
                     .and_then(Value::as_str)
                     .unwrap_or("person")
                     .to_owned();
                 let track_id = row.get("track_id").and_then(Value::as_i64);
-                let dino_feature = row.get("dino_feature").and_then(Value::as_array).and_then(|arr| {
-                    let vec: Option<Vec<f32>> = arr.iter().map(|v| v.as_f64().map(|f| f as f32)).collect();
-                    vec
-                });
+                let dino_feature = parse_optional_dino_feature(row);
                 out.push(Detection2D {
                     bbox,
                     score,
@@ -414,24 +521,16 @@ impl AppearanceBackend for RemoteVisionBackend {
             if crops_bgr.is_empty() {
                 return Ok(Vec::new());
             }
-            let mut images = Vec::with_capacity(crops_bgr.len());
-            for crop in crops_bgr {
-                images.push(jpeg_b64(crop)?);
-            }
+            let images = encode_crops_b64_blocking(crops_bgr).await?;
             let payload = json!({
                 "kind": "dino",
                 "images": images,
                 "texts": [],
             });
-            let resp = request_json(
-                &self.endpoint,
-                Method::POST,
-                "/embed",
-                Some(&payload),
-                None,
-                self.timeout,
-            )
-            .await?;
+            let resp = self
+                .client
+                .send_json(Method::POST, "/embed", Some(&payload), None, self.timeout)
+                .await?;
             let feats = parse_feature_rows(&resp)?;
             if feats.len() != crops_bgr.len() {
                 return Err("remote_vision_feature_count_mismatch".to_owned());
@@ -448,24 +547,16 @@ impl AppearanceBackend for RemoteVisionBackend {
             if crops_bgr.is_empty() {
                 return Ok(Vec::new());
             }
-            let mut images = Vec::with_capacity(crops_bgr.len());
-            for crop in crops_bgr {
-                images.push(jpeg_b64(crop)?);
-            }
+            let images = encode_crops_b64_blocking(crops_bgr).await?;
             let payload = json!({
                 "kind": "clip_image",
                 "images": images,
                 "texts": [],
             });
-            let resp = request_json(
-                &self.endpoint,
-                Method::POST,
-                "/embed",
-                Some(&payload),
-                None,
-                self.timeout,
-            )
-            .await?;
+            let resp = self
+                .client
+                .send_json(Method::POST, "/embed", Some(&payload), None, self.timeout)
+                .await?;
             let feats = parse_feature_rows(&resp)?;
             if feats.len() != crops_bgr.len() {
                 return Err("remote_vision_feature_count_mismatch".to_owned());
@@ -487,15 +578,10 @@ impl AppearanceBackend for RemoteVisionBackend {
                 "images": [],
                 "texts": texts,
             });
-            let resp = request_json(
-                &self.endpoint,
-                Method::POST,
-                "/embed",
-                Some(&payload),
-                None,
-                self.timeout,
-            )
-            .await?;
+            let resp = self
+                .client
+                .send_json(Method::POST, "/embed", Some(&payload), None, self.timeout)
+                .await?;
             let feats = parse_feature_rows(&resp)?;
             if feats.len() != texts.len() {
                 return Err("remote_vision_feature_count_mismatch".to_owned());
@@ -507,7 +593,7 @@ impl AppearanceBackend for RemoteVisionBackend {
 
 /// Async VLM client speaking OpenAI `/v1/chat/completions` or sidecar `/chat`.
 pub struct OpenAiVlmBackend {
-    endpoint: HttpEndpoint,
+    client: KeepAliveClient,
     model: String,
     api_key: Option<String>,
     timeout: Duration,
@@ -521,7 +607,7 @@ impl OpenAiVlmBackend {
         timeout: Duration,
     ) -> Result<Self, String> {
         Ok(Self {
-            endpoint: HttpEndpoint::parse(url)?,
+            client: KeepAliveClient::new(HttpEndpoint::parse(url)?),
             model: model.into(),
             api_key,
             timeout: timeout.max(Duration::from_millis(200)),
@@ -540,7 +626,7 @@ impl VlmBackend for OpenAiVlmBackend {
         temperature: f64,
     ) -> BoxFuture<'a, Result<String, String>> {
         Box::pin(async move {
-            let base = self.endpoint.base_path.as_str();
+            let base = self.client.endpoint.base_path.as_str();
             let (sub_path, payload) = if base.ends_with("/chat") {
                 ("", json!({"messages": messages, "temperature": temperature}))
             } else if base.ends_with("/chat/completions") {
@@ -570,30 +656,24 @@ impl VlmBackend for OpenAiVlmBackend {
                 ("/chat", json!({"messages": messages, "temperature": temperature}))
             };
 
-            let resp = request_json(
-                &self.endpoint,
-                Method::POST,
-                sub_path,
-                Some(&payload),
-                self.api_key.as_deref(),
-                self.timeout,
-            )
-            .await?;
+            let payload_bytes = tokio::task::spawn_blocking(move || {
+                serde_json::to_vec(&payload).map_err(|e| format!("json_encode_error:{e}"))
+            })
+            .await
+            .map_err(|e| format!("json_encode_join_error:{e}"))??;
 
-            if let Some(txt) = resp.get("text").and_then(Value::as_str) {
-                return Ok(txt.to_owned());
-            }
-            if let Some(content) = resp
-                .get("choices")
-                .and_then(Value::as_array)
-                .and_then(|arr| arr.first())
-                .and_then(|c| c.get("message"))
-                .and_then(|m| m.get("content"))
-                .and_then(Value::as_str)
-            {
-                return Ok(content.to_owned());
-            }
-            Err("vlm_invalid_response".to_owned())
+            let resp = self
+                .client
+                .send_json_bytes(
+                    Method::POST,
+                    sub_path,
+                    Bytes::from(payload_bytes),
+                    self.api_key.as_deref(),
+                    self.timeout,
+                )
+                .await?;
+
+            parse_vlm_text(&resp)
         })
     }
 }

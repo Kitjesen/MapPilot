@@ -16,10 +16,12 @@
 //! removed, preserving real rooms behind transparent glass (`label 6`) and the
 //! glass/mirror planes themselves (`label 2/3`).
 
-use std::collections::VecDeque;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, VecDeque};
 
 use lingtu_map_io::common::{
-    fast_map_with_capacity, fast_set_with_capacity, FastHashMap, FastHashSet, LtMapPointXyz,
+    fast_floor_i64, fast_map_with_capacity, fast_set_with_capacity, FastHashMap, FastHashSet,
+    LtMapPointXyz,
 };
 use lingtu_map_io::glass_barriers::{GlassBarrierKind, GlassBarrierRecord};
 use crate::dufo::{LtMapDufoPointXyzi, LtMapDufoPose, PoseTransform};
@@ -196,31 +198,36 @@ struct CandVox {
     pts: Vec<usize>,
 }
 
-#[inline]
+#[inline(always)]
+fn fast_round_i64(x: f64) -> i64 {
+    (if x >= 0.0 { x + 0.5 } else { x - 0.5 }) as i64
+}
+
+#[inline(always)]
 fn quant_cell(v: f64, step: f64) -> Option<i32> {
     if !v.is_finite() {
         return None;
     }
-    let q = (v / step).floor();
+    let q = v / step;
     if q.abs() > MAX_CELL as f64 {
         return None;
     }
-    Some(q as i32)
+    Some(fast_floor_i64(q) as i32)
 }
 
-#[inline]
+#[inline(always)]
 fn cell(v: f64) -> Option<i32> {
     quant_cell(v, VOXEL_M)
 }
 
-#[inline]
+#[inline(always)]
 fn pack_voxel(ix: i32, iy: i32, iz: i32) -> u64 {
     (((ix as i64 + CELL_BIAS) as u64) << 42)
         | (((iy as i64 + CELL_BIAS) as u64) << 21)
         | ((iz as i64 + CELL_BIAS) as u64)
 }
 
-#[inline]
+#[inline(always)]
 fn unpack_voxel(vk: u64) -> (i32, i32, i32) {
     const MASK21: u64 = (1 << 21) - 1;
     let ix = ((vk >> 42) & MASK21) as i64 - CELL_BIAS;
@@ -229,20 +236,20 @@ fn unpack_voxel(vk: u64) -> (i32, i32, i32) {
     (ix as i32, iy as i32, iz as i32)
 }
 
-#[inline]
+#[inline(always)]
 fn vox_key(p: [f64; 3]) -> Option<u64> {
     Some(pack_voxel(cell(p[0])?, cell(p[1])?, cell(p[2])?))
 }
 
-#[inline]
+#[inline(always)]
 fn finite_pt(p: &LtMapDufoPointXyzi) -> bool {
-    p.x.is_finite() && p.y.is_finite() && p.z.is_finite()
+    p.x.is_finite() & p.y.is_finite() & p.z.is_finite()
 }
 
-#[inline]
+#[inline(always)]
 fn az_bin(dx: f64, dy: f64) -> usize {
     const SCALE: f64 = AZ_BINS as f64 / (2.0 * std::f64::consts::PI);
-    let idx = ((dy.atan2(dx) + std::f64::consts::PI) * SCALE).floor() as isize;
+    let idx = fast_floor_i64((dy.atan2(dx) + std::f64::consts::PI) * SCALE) as isize;
     idx.clamp(0, (AZ_BINS - 1) as isize) as usize
 }
 
@@ -524,16 +531,46 @@ pub fn mark_vertical_glass_full(
 
     // Restore scanned points lying directly on a confirmed glass/mirror plane
     // that DUFO erroneously removed due to oblique rays piercing the transparent pane.
-    let mut restored = 0u64;
-    for (idx, p) in source.iter().enumerate() {
-        if mask[idx] == 1 && finite_pt(p) {
-            let pt = [p.x as f64, p.y as f64, p.z as f64];
-            if on_glass_surface(pt, &planes) {
-                mask[idx] = 0;
-                restored += 1;
+    let restored: u64 = if chunks.len() > 1 && source.len() >= 32_768 {
+        let planes_ref = planes.as_slice();
+        let chunk_sz = source.len().div_ceil(chunks.len());
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = mask
+                .chunks_mut(chunk_sz)
+                .enumerate()
+                .map(|(ci, m_chunk)| {
+                    let s0 = ci * chunk_sz;
+                    let p_chunk = &source[s0..s0 + m_chunk.len()];
+                    scope.spawn(move || {
+                        let mut cnt = 0u64;
+                        for (m, p) in m_chunk.iter_mut().zip(p_chunk.iter()) {
+                            if *m == 1 && finite_pt(p) {
+                                let pt = [p.x as f64, p.y as f64, p.z as f64];
+                                if on_glass_surface(pt, planes_ref) {
+                                    *m = 0;
+                                    cnt += 1;
+                                }
+                            }
+                        }
+                        cnt
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).sum()
+        })
+    } else {
+        let mut cnt = 0u64;
+        for (idx, p) in source.iter().enumerate() {
+            if mask[idx] == 1 && finite_pt(p) {
+                let pt = [p.x as f64, p.y as f64, p.z as f64];
+                if on_glass_surface(pt, &planes) {
+                    mask[idx] = 0;
+                    cnt += 1;
+                }
             }
         }
-    }
+        cnt
+    };
     stats.restored = restored;
 
     let mask_ref: &[u8] = mask;
@@ -923,10 +960,10 @@ fn best_contiguous_inliers(
 fn discover_planes(specs: &[SpecPt]) -> Vec<GlassPlane> {
     // Deterministic Fresnel-gated 2D Radon proposal with an indexed `(theta_bin, d_bin)`
     // inverted table: each point votes once into 2-deg normal bins within +/-25 deg of
-    // its sensor ray, and candidate evaluation inspects only the 3 adjacent d-buckets
-    // rather than scanning all remaining points (eliminating O(N^2) blowups on dense scans).
+    // its sensor ray, and candidate evaluation inspects only the 3 adjacent d-buckets.
     const THETA_BINS: usize = 90;
     const HALF_FAN: isize = 13; // +/-26 deg at 2 deg/bin; exact cosine checked per bin
+    const FLAT_MAX_D_SPAN: usize = 8192;
 
     let mut trig = [(0.0_f64, 0.0_f64); THETA_BINS];
     for (b, slot) in trig.iter_mut().enumerate() {
@@ -936,34 +973,274 @@ fn discover_planes(specs: &[SpecPt]) -> Vec<GlassPlane> {
     }
 
     let n = specs.len();
-    let mut buckets: FastHashMap<(usize, i32), Vec<usize>> =
-        fast_map_with_capacity((n * 4).clamp(256, 1 << 18));
-    let mut votes: FastHashMap<(usize, i32), u32> =
-        fast_map_with_capacity((n * 6).clamp(256, 1 << 18));
+    let inv_seed = 1.0 / SEED_INLIER_M;
 
+    #[inline(always)]
     fn visit_bins(
         p: &SpecPt,
         trig: &[(f64, f64); THETA_BINS],
+        inv_seed: f64,
         mut f: impl FnMut(usize, i32),
     ) {
         let mut phi = p.ry.atan2(p.rx);
         if phi < 0.0 {
             phi += std::f64::consts::PI;
         }
-        let b0 = ((phi / std::f64::consts::PI) * THETA_BINS as f64).round() as isize;
+        let b0 = fast_round_i64(phi * (THETA_BINS as f64 / std::f64::consts::PI)) as isize;
         for off in -HALF_FAN..=HALF_FAN {
             let b = (b0 + off).rem_euclid(THETA_BINS as isize) as usize;
             let (nx, ny) = trig[b];
             if (p.rx * nx + p.ry * ny).abs() < FRESNEL_INCIDENCE_COS {
                 continue;
             }
-            let db = ((nx * p.x + ny * p.y) / SEED_INLIER_M).round() as i32;
+            let db = fast_round_i64((nx * p.x + ny * p.y) * inv_seed) as i32;
             f(b, db);
         }
     }
 
+    // Fast centered flat-CSR + lazy max-heap path: shifts each theta bin by its centroid
+    // projection `d_base[b]` so `d_span` depends only on local scene radius (not world origin),
+    // and uses a monotonic lazy `BinaryHeap` instead of re-sorting 30k+ bins per peel iteration.
+    if n == 0 {
+        return Vec::new();
+    }
+    let inv_n = 1.0 / n as f64;
+    let (mut mx, mut my) = (0.0_f64, 0.0_f64);
+    for p in specs {
+        mx += p.x;
+        my += p.y;
+    }
+    mx *= inv_n;
+    my *= inv_n;
+    let mut max_rel_d = 0.0_f64;
+    for p in specs {
+        let bound = (p.x - mx).abs() + (p.y - my).abs();
+        if bound > max_rel_d {
+            max_rel_d = bound;
+        }
+    }
+    let max_rel_db = (max_rel_d * inv_seed).ceil() as i64 + 3;
+    let d_span_i64 = max_rel_db * 2 + 3; // +1 sentinel pad at both ends for db-1..=db+1
+    if max_rel_db < (i32::MAX as i64 / 4) && (d_span_i64 as usize) <= FLAT_MAX_D_SPAN {
+        let mut d_base = [0i32; THETA_BINS];
+        for b in 0..THETA_BINS {
+            let (nx, ny) = trig[b];
+            d_base[b] = fast_round_i64((nx * mx + ny * my) * inv_seed) as i32;
+        }
+        let rel_min = -(max_rel_db as i32) - 1;
+        let d_span = d_span_i64 as usize;
+        let total_bins = THETA_BINS * d_span;
+        let mut counts = vec![0u32; total_bins];
+        let mut votes = vec![0u32; total_bins];
+        let mut entries: Vec<(u32, u32)> = Vec::with_capacity(n.saturating_mul(25));
+
+        for (idx, p) in specs.iter().enumerate() {
+            let pid = idx as u32;
+            visit_bins(p, &trig, inv_seed, |b, db| {
+                let di = (db - d_base[b] - rel_min) as usize;
+                let flat = b * d_span + di;
+                counts[flat] += 1;
+                votes[flat - 1] += 1;
+                votes[flat] += 1;
+                votes[flat + 1] += 1;
+                entries.push((flat as u32, pid));
+            });
+        }
+
+        let mut offsets = vec![0usize; total_bins + 1];
+        let mut acc = 0usize;
+        for (i, &c) in counts.iter().enumerate() {
+            offsets[i] = acc;
+            acc += c as usize;
+        }
+        offsets[total_bins] = acc;
+
+        let mut write_pos = offsets[..total_bins].to_vec();
+        let mut bucket_pts = vec![0usize; acc];
+        for (flat, pid) in entries {
+            let f = flat as usize;
+            let pos = write_pos[f];
+            bucket_pts[pos] = pid as usize;
+            write_pos[f] = pos + 1;
+        }
+
+        // Exact lazy max-heap keyed by `(votes DESC, b ASC, db ASC)` matching sort tie-break.
+        type HeapItem = (u32, Reverse<usize>, Reverse<i32>, usize);
+        let mut heap: BinaryHeap<HeapItem> = BinaryHeap::with_capacity(n.saturating_mul(4));
+        for b in 0..THETA_BINS {
+            let row = b * d_span;
+            let db_off = d_base[b] + rel_min;
+            for di in 1..d_span - 1 {
+                let flat = row + di;
+                let v = votes[flat];
+                if (v as usize) >= SEED_MIN_PTS {
+                    heap.push((v, Reverse(b), Reverse(db_off + di as i32), flat));
+                }
+            }
+        }
+
+        let mut alive = vec![true; n];
+        let mut alive_left = n;
+        let mut planes = Vec::new();
+        let mut scratch: Vec<(f64, usize)> = Vec::with_capacity(256);
+        let mut cand_pts: Vec<usize> = Vec::with_capacity(256);
+        let mut alive_idx: Vec<usize> = Vec::with_capacity(n);
+        let mut popped_live: Vec<HeapItem> = Vec::with_capacity(256);
+
+        while alive_left >= SEED_MIN_PTS && planes.len() < MAX_PLANES {
+            let mut best_model: Option<(f64, f64, f64, usize)> = None;
+            let mut best_count = 0usize;
+            popped_live.clear();
+
+            while let Some((stale_v, rev_b, rev_db, flat)) = heap.pop() {
+                let cur_v = votes[flat];
+                if (cur_v as usize) < SEED_MIN_PTS {
+                    continue;
+                }
+                if cur_v < stale_v {
+                    heap.push((cur_v, rev_b, rev_db, flat));
+                    continue;
+                }
+                popped_live.push((cur_v, rev_b, rev_db, flat));
+                if (cur_v as usize) <= best_count {
+                    break;
+                }
+                cand_pts.clear();
+                let s_lo = offsets[flat - 1];
+                let s_hi = offsets[flat + 2];
+                for &idx in &bucket_pts[s_lo..s_hi] {
+                    if alive[idx] {
+                        cand_pts.push(idx);
+                    }
+                }
+                if cand_pts.len() <= best_count {
+                    continue;
+                }
+                let b = rev_b.0;
+                let db = rev_db.0;
+                let (nx, ny) = trig[b];
+                let d = db as f64 * SEED_INLIER_M;
+                let (s0, s1) = best_contiguous_inliers(
+                    &cand_pts,
+                    specs,
+                    nx,
+                    ny,
+                    d,
+                    SEED_INLIER_M,
+                    SEED_SEG_GAP_M,
+                    &mut scratch,
+                );
+                let count = s1 - s0;
+                if count > best_count {
+                    best_count = count;
+                    best_model = Some((nx, ny, d, flat));
+                }
+            }
+            for item in popped_live.drain(..) {
+                if (votes[item.3] as usize) >= SEED_MIN_PTS {
+                    heap.push(item);
+                }
+            }
+
+            let Some((mut nx, mut ny, mut d, best_flat)) = best_model else {
+                break;
+            };
+            if best_count < SEED_MIN_PTS {
+                break;
+            }
+
+            cand_pts.clear();
+            for &idx in &bucket_pts[offsets[best_flat - 1]..offsets[best_flat + 2]] {
+                if alive[idx] {
+                    cand_pts.push(idx);
+                }
+            }
+            let (s0, s1) = best_contiguous_inliers(
+                &cand_pts,
+                specs,
+                nx,
+                ny,
+                d,
+                SEED_INLIER_M,
+                SEED_SEG_GAP_M,
+                &mut scratch,
+            );
+            let mut inliers: Vec<usize> = scratch[s0..s1].iter().map(|&(_, idx)| idx).collect();
+            alive_idx.clear();
+            for (i, &ok) in alive.iter().enumerate() {
+                if ok {
+                    alive_idx.push(i);
+                }
+            }
+            for _ in 0..3 {
+                let Some((rn_x, rn_y, rd)) = fit_line_tls(&inliers, specs) else {
+                    break;
+                };
+                let (rs0, rs1) = best_contiguous_inliers(
+                    &alive_idx,
+                    specs,
+                    rn_x,
+                    rn_y,
+                    rd,
+                    SEED_INLIER_M,
+                    SEED_SEG_GAP_M,
+                    &mut scratch,
+                );
+                if rs1 - rs0 < SEED_MIN_PTS {
+                    break;
+                }
+                nx = rn_x;
+                ny = rn_y;
+                d = rd;
+                inliers.clear();
+                inliers.extend(scratch[rs0..rs1].iter().map(|&(_, idx)| idx));
+            }
+
+            for &idx in &inliers {
+                if alive[idx] {
+                    alive[idx] = false;
+                    alive_left -= 1;
+                    visit_bins(&specs[idx], &trig, inv_seed, |b, db| {
+                        let flat = b * d_span + (db - d_base[b] - rel_min) as usize;
+                        votes[flat - 1] = votes[flat - 1].saturating_sub(1);
+                        votes[flat] = votes[flat].saturating_sub(1);
+                        votes[flat + 1] = votes[flat + 1].saturating_sub(1);
+                    });
+                }
+            }
+
+            let raw = GlassPlane {
+                nx,
+                ny,
+                d,
+                s_min: 0.0,
+                s_max: 0.0,
+                z_min: 0.0,
+                z_max: 0.0,
+                support: inliers.len(),
+                from_lidar: true,
+                external_confirmed: false,
+                from_door_hint: false,
+            }
+            .canon();
+            for seg in split_segments(&inliers, specs, &raw, SEED_MIN_PTS) {
+                planes.push(seg);
+                if planes.len() >= MAX_PLANES {
+                    break;
+                }
+            }
+        }
+        return planes;
+    }
+
+    // Sparse HashMap fallback for extreme >160 m world coordinates.
+    let mut buckets: FastHashMap<(usize, i32), Vec<usize>> =
+        fast_map_with_capacity((n * 4).clamp(256, 1 << 18));
+    let mut votes: FastHashMap<(usize, i32), u32> =
+        fast_map_with_capacity((n * 6).clamp(256, 1 << 18));
+
     for (idx, p) in specs.iter().enumerate() {
-        visit_bins(p, &trig, |b, db| {
+        visit_bins(p, &trig, inv_seed, |b, db| {
             buckets.entry((b, db)).or_default().push(idx);
             for dd in -1..=1 {
                 *votes.entry((b, db + dd)).or_insert(0) += 1;
@@ -991,7 +1268,6 @@ fn discover_planes(specs: &[SpecPt]) -> Vec<GlassPlane> {
         let mut best_model: Option<(f64, f64, f64, usize, i32)> = None;
         let mut best_count = 0usize;
         for ((b, db), v) in cands {
-            // Every contiguous inlier lies in `(b, db-1..=db+1)`, so `v` upper-bounds `count`.
             if (v as usize) <= best_count {
                 break;
             }
@@ -1085,12 +1361,11 @@ fn discover_planes(specs: &[SpecPt]) -> Vec<GlassPlane> {
             inliers.extend(scratch[rs0..rs1].iter().map(|&(_, idx)| idx));
         }
 
-        // Peel only this contiguous cluster's inliers and incrementally update `votes`.
         for &idx in &inliers {
             if alive[idx] {
                 alive[idx] = false;
                 alive_left -= 1;
-                visit_bins(&specs[idx], &trig, |b, db| {
+                visit_bins(&specs[idx], &trig, inv_seed, |b, db| {
                     for dd in -1..=1 {
                         if let Some(cnt) = votes.get_mut(&(b, db + dd)) {
                             *cnt = cnt.saturating_sub(1);
@@ -1355,15 +1630,21 @@ fn refine_and_merge(
                 if r2 < spec_min2 || r2 > spec_max2 {
                     continue;
                 }
-                let r = r2.sqrt() as f32;
-                let b = az_bin(dx, dy);
-                if halo[b] < r + BEHIND_GAP_M as f32 {
-                    continue;
-                }
+                // Filter against seed planes FIRST (2 multiplies + 1 add) before computing
+                // expensive `sqrt()` + `atan2()` halo lookup on the ~1% surviving points.
+                let mut halo_ok: Option<bool> = None;
                 for (k, pl) in seeds.iter().enumerate() {
                     if pl.sd(px, py).abs() <= REFINE_INLIER_M {
                         let s = pl.lat(px, py);
                         if s >= pl.s_min - REFINE_EXTEND_M && s <= pl.s_max + REFINE_EXTEND_M {
+                            let ok = *halo_ok.get_or_insert_with(|| {
+                                let r = r2.sqrt() as f32;
+                                let b = az_bin(dx, dy);
+                                halo[b] >= r + BEHIND_GAP_M as f32
+                            });
+                            if !ok {
+                                break;
+                            }
                             per_plane[k].push(SpecPt {
                                 x: px,
                                 y: py,
@@ -1460,7 +1741,7 @@ fn refine_and_merge(
             }
         }
     }
-    filter_aligned_planes(merge_planes(confirmed), source, mask)
+    filter_aligned_planes(merge_planes(confirmed), source, mask, chunks.len())
 }
 
 /// Validates each candidate plane once at the end of Stage 1 by checking that its
@@ -1470,8 +1751,10 @@ fn filter_aligned_planes(
     planes: Vec<GlassPlane>,
     source: &[LtMapDufoPointXyzi],
     mask: &[u8],
+    workers: usize,
 ) -> Vec<GlassPlane> {
     const WIN_LEN_M: f64 = 0.60;
+    const INV_WIN_LEN: f64 = 1.0 / WIN_LEN_M;
     const WIN_SD_M: f64 = 0.16;
     const WIN_ALIGN_COS: f64 = 0.990_268_068_741_570_4; // cos(8 deg)
 
@@ -1489,45 +1772,78 @@ fn filter_aligned_planes(
         cnt: u32,
     }
 
-    let mut all_wins: Vec<Vec<WinCov>> = planes
+    let win_lens: Vec<usize> = planes
         .iter()
-        .map(|pl| {
-            let n = (((pl.s_max - pl.s_min) / WIN_LEN_M).ceil() as usize).clamp(1, 100);
-            vec![WinCov::default(); n]
-        })
+        .map(|pl| (((pl.s_max - pl.s_min) * INV_WIN_LEN).ceil() as usize).clamp(1, 100))
         .collect();
 
-    for (idx, p) in source.iter().enumerate() {
-        if !finite_pt(p) {
-            continue;
-        }
-        if mask[idx] != 0 && (!p.intensity.is_finite() || p.intensity < MIN_PROM_INT) {
-            continue;
-        }
-        let (px, py, pz) = (p.x as f64, p.y as f64, p.z as f64);
-        for (pl, wins) in planes.iter().zip(all_wins.iter_mut()) {
-            if pz < pl.z_min - 0.15 || pz > pl.z_max + 0.15 {
+    let accum_range = |start: usize, end: usize| -> Vec<Vec<WinCov>> {
+        let mut wins_all: Vec<Vec<WinCov>> =
+            win_lens.iter().map(|&n| vec![WinCov::default(); n]).collect();
+        for idx in start..end {
+            let p = &source[idx];
+            if !finite_pt(p) {
                 continue;
             }
-            if pl.sd(px, py).abs() > WIN_SD_M {
+            if mask[idx] != 0 && (!p.intensity.is_finite() || p.intensity < MIN_PROM_INT) {
                 continue;
             }
-            let s = pl.lat(px, py);
-            if s < pl.s_min - 0.08 || s > pl.s_max + 0.08 {
-                continue;
+            let (px, py, pz) = (p.x as f64, p.y as f64, p.z as f64);
+            for (pl, wins) in planes.iter().zip(wins_all.iter_mut()) {
+                if pz < pl.z_min - 0.15 || pz > pl.z_max + 0.15 {
+                    continue;
+                }
+                if pl.sd(px, py).abs() > WIN_SD_M {
+                    continue;
+                }
+                let s = pl.lat(px, py);
+                if s < pl.s_min - 0.08 || s > pl.s_max + 0.08 {
+                    continue;
+                }
+                let wf = fast_floor_i64((s - pl.s_min) * INV_WIN_LEN);
+                let w = wf.clamp(0, (wins.len() - 1) as i64) as usize;
+                let wc = &mut wins[w];
+                wc.sx += px;
+                wc.sy += py;
+                wc.sxx += px * px;
+                wc.sxy += px * py;
+                wc.syy += py * py;
+                wc.cnt = wc.cnt.saturating_add(1);
             }
-            let w = ((s - pl.s_min) / WIN_LEN_M)
-                .floor()
-                .clamp(0.0, (wins.len() - 1) as f64) as usize;
-            let wc = &mut wins[w];
-            wc.sx += px;
-            wc.sy += py;
-            wc.sxx += px * px;
-            wc.sxy += px * py;
-            wc.syy += py * py;
-            wc.cnt = wc.cnt.saturating_add(1);
         }
-    }
+        wins_all
+    };
+
+    let all_wins: Vec<Vec<WinCov>> = if workers > 1 && source.len() >= 32_768 {
+        let chunk = source.len().div_ceil(workers);
+        let parts: Vec<Vec<Vec<WinCov>>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..source.len())
+                .step_by(chunk)
+                .map(|start| {
+                    let end = (start + chunk).min(source.len());
+                    scope.spawn(move || accum_range(start, end))
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let mut merged: Vec<Vec<WinCov>> =
+            win_lens.iter().map(|&n| vec![WinCov::default(); n]).collect();
+        for part in parts {
+            for (dst_p, src_p) in merged.iter_mut().zip(part.into_iter()) {
+                for (d, s) in dst_p.iter_mut().zip(src_p.into_iter()) {
+                    d.sx += s.sx;
+                    d.sy += s.sy;
+                    d.sxx += s.sxx;
+                    d.sxy += s.sxy;
+                    d.syy += s.syy;
+                    d.cnt = d.cnt.saturating_add(s.cnt);
+                }
+            }
+        }
+        merged
+    } else {
+        accum_range(0, source.len())
+    };
 
     planes
         .into_iter()

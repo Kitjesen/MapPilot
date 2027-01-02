@@ -9,15 +9,13 @@ pub mod runtime;
 mod tests;
 
 pub use backends::{
-    AppearanceBackend, BackendCapabilities, DetectorBackend, MockAppearanceBackend,
-    MockDetectorBackend, MockVlmBackend, OpenAiVlmBackend, RemoteVisionBackend, TrtDinoBackend,
-    TrtYoloBackend, VlmBackend,
+    AppearanceBackend, DetectorBackend, MockAppearanceBackend, MockDetectorBackend, MockVlmBackend,
+    OpenAiVlmBackend, RemoteVisionBackend, TrtDinoBackend, TrtYoloBackend, VlmBackend,
 };
 pub use depth_shm::DepthShmReader;
 pub use intake::{
     camera_ray_shift_prior, pose_quat_to_mat4, pose_to_mat4, start_live_intake, CameraExtrinsics,
-    LiveIntakeConfig, LiveIntakeHandle, RgbDPerceptionPipeline,
+    LiveIntakeConfig, LiveIntakeHandle, LivePoseMapSnapshot, PoseMapProvider,
+    RgbDPerceptionPipeline,
 };
-pub use runtime::{
-    FollowGoalSink, FollowRuntime, FollowRuntimeConfig, NoopGoalSink,
-};
+pub use runtime::{FollowGoalSink, FollowRuntime, FollowRuntimeConfig, NoopGoalSink};

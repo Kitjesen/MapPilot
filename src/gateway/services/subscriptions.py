@@ -20,10 +20,6 @@ def setup_subscriptions(gw: Any) -> None:
     gw.map_odom_tf.subscribe(gw._on_map_odom_tf)
     gw.map_odom_tf.set_policy("latest")
     gw.scene_graph.subscribe(gw._on_scene_graph)
-    visual_servo_status = getattr(gw, "visual_servo_status", None)
-    if visual_servo_status is not None:
-        visual_servo_status.subscribe(gw._on_visual_servo_status)
-        visual_servo_status.set_policy("latest")
     gw.navigation_state.subscribe(gw._on_navigation_state)
     gw.navigation_state.set_policy("latest")
     gw.navigation_goal_status.subscribe(gw._on_navigation_goal_status)

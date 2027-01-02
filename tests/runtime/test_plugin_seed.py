@@ -89,7 +89,7 @@ def test_builtin_plugin_seed_restores_core_plugin_surfaces_after_clear():
         assert {"clip", "mobileclip"} <= set(list_plugins("encoder"))
         assert {"yoloe", "yolo_world", "yolo_trt", "bpu", "sim_scene"} <= set(list_plugins("detector"))
         assert {"default"} <= set(list_plugins("semantic_planner"))
-        assert {"default"} <= set(list_plugins("visual_servo"))
+        assert list_plugins("visual_servo") == []
         assert {"openai", "claude", "qwen", "moonshot", "mock"} <= set(list_plugins("llm_client"))
     finally:
         restore(saved)
@@ -256,7 +256,7 @@ def test_builtin_plugin_seed_default_groups_skip_optional_runtime_surfaces():
         assert "ros2_slam_bridge" not in list_plugins("localization_adapter")
         assert "removed_endpoint" not in list_plugins("localization_adapter")
         assert list_plugins("semantic_planner") == ["default"]
-        assert list_plugins("visual_servo") == ["default"]
+        assert list_plugins("visual_servo") == []
         assert list_plugins("gateway") == []
         assert list_plugins("webrtc") == []
     finally:

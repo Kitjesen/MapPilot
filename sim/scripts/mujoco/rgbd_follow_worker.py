@@ -1,4 +1,4 @@
-"""RGB-D person-follow worker driving MuJoCo rendering against legacy or Rust TriLock."""
+"""RGB-D person-follow worker driving MuJoCo rendering against Rust TriLock."""
 
 from __future__ import annotations
 
@@ -21,7 +21,6 @@ from sim.scripts.mujoco.rgbd_depth_noise import (
     colorize_depth_with_holes,
 )
 from sim.scripts.mujoco.rgbd_follow_controllers import (
-    FollowController,
     TrilockFollowController,
     run_nav_command,
 )
@@ -40,7 +39,6 @@ from runtime.msgs.sensor import CameraIntrinsics, Image, ImageFormat
 
 __all__ = [
     "FixturePersonPixelDetector",
-    "FollowController",
     "OnnxDinoEncoder",
     "OnnxYoloPersonDetector",
     "TrilockFollowController",
@@ -127,7 +125,6 @@ def run(args):
         drive_mode="kinematic",
     )
     log = (root / "rgbd-follow.jsonl").open("w", encoding="utf-8", buffering=1)
-    controller_cls = TrilockFollowController if args.engine == "trilock" else FollowController
     controller_kwargs = {
         "goal_deadband_m": args.goal_deadband_m,
         "mapless": args.mapless,
@@ -135,7 +132,7 @@ def run(args):
         "continue_motion": not args.no_continue_motion,
         "lost_search_enabled": not args.no_lost_search,
     }
-    if controller_cls is TrilockFollowController and not getattr(args, "no_dino", False):
+    if not getattr(args, "no_dino", False):
         env_dino = os.environ.get("LINGTU_DINO_ONNX", "").strip()
         dino_path = (
             Path(env_dino)
@@ -144,7 +141,7 @@ def run(args):
         )
         if dino_path.is_file():
             controller_kwargs["dino_encoder"] = OnnxDinoEncoder(dino_path)
-    controller = controller_cls(
+    controller = TrilockFollowController(
         args.control_binary,
         args.domain_id,
         log,
@@ -269,12 +266,9 @@ def run(args):
                 )
                 + "\n"
             )
-            if isinstance(controller, TrilockFollowController):
-                controller.update(
-                    row, color, detections, map_from_camera, raw_bgr, fx=float(frame.intrinsics[0])
-                )
-            else:
-                controller.update(row, color, detections, map_from_camera, raw_bgr)
+            controller.update(
+                row, color, detections, map_from_camera, raw_bgr, fx=float(frame.intrinsics[0])
+            )
             remaining = 0.10 - (time.monotonic() - iter_started)
             if remaining > 0.0:
                 time.sleep(remaining)
@@ -343,5 +337,5 @@ if __name__ == "__main__":
     parser.add_argument("--no-lost-search", action="store_true")
     parser.add_argument("--no-dino", action="store_true")
     parser.add_argument("--depth-noise", choices=DEPTH_NOISE_PROFILES, default="none")
-    parser.add_argument("--engine", choices=("legacy", "trilock"), default="legacy")
+    parser.add_argument("--engine", choices=("trilock",), default="trilock")
     run(parser.parse_args())

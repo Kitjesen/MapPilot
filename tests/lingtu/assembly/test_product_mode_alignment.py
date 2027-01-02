@@ -249,7 +249,7 @@ def test_product_claims_match_enabled_features() -> None:
     )
 
     assert "inspection_evidence_capture_and_result_ack" in tuple(nav_semantic["capabilities"])
-    assert "VisualServoModule" in tuple(nav_semantic["critical_modules"])
+    assert "SemanticPlannerModule" in tuple(nav_semantic["critical_modules"])
     live_explore = resolve_product_variant_spec("explore", explore)
     assert live_explore["requires_map"] is False
     assert live_explore["slam_mode"] == "mapping"

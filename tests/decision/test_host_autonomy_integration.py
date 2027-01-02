@@ -2901,11 +2901,6 @@ def test_guide_stop_isolated_per_owner(monkeypatch: pytest.MonkeyPatch) -> None:
         cancel_waypoints=lambda **kw: {"accepted": True, "stop_confirmed": True},
         skip_waypoint=lambda **kw: {"accepted": True},
     )
-    servo = SimpleNamespace(
-        start_follow=lambda **_kw: {"accepted": True, "follow_task_id": "fol-1", "product_session_id": "p", "terminal": False},
-        get_follow_task=lambda **_kw: {"found": True, "terminal": False, "state": "CANCELLING", "result": None},
-        cancel_follow_task=lambda **_kw: {"accepted": True},
-    )
     nav_goals = SimpleNamespace(submit_cancel=lambda *_a, **_kw: {"accepted": True})
 
     planner = SemanticPlannerModule(
@@ -2921,7 +2916,6 @@ def test_guide_stop_isolated_per_owner(monkeypatch: pytest.MonkeyPatch) -> None:
         {
             "SemanticPlannerModule": planner,
             "nav.waypoints": wp_client,
-            "VisualServoModule": servo,
             "nav.goals": nav_goals,
         }
     )
@@ -2935,18 +2929,6 @@ def test_guide_stop_isolated_per_owner(monkeypatch: pytest.MonkeyPatch) -> None:
         planner.world_memory._places.upsert_zone("office", (4.0, 0.0), ("desk",), ts=now)
         planner.world_memory._places.upsert_zone("kitchen", (8.0, 0.0), ("stove",), ts=now)
         agent.robot_pose._deliver(PoseStamped(Pose(Vector3(0.0, 0.0, 0.0)), frame_id="map", ts=now))
-
-        run1 = agent._new_run("tour then follow")
-        asyncio.run(agent._tool_guide_to(destinations=["office", "kitchen"], failure_policy="skip", run=run1))
-        assert run1.guide_stop_confirmed is True
-
-        res_follow, used_servo = agent._start_owned_follow(run1, "person", require_confirmation=True)
-        assert used_servo is servo and res_follow["accepted"] is True
-        assert run1.guide_stop_confirmed is None
-        cxl1 = json.loads(agent.cancel_agent_task(run1.run_id))
-        st1 = json.loads(agent.get_agent_status())
-        assert cxl1["stop_confirmed"] is False
-        assert st1["stop_confirmed"] is False
 
         run2 = agent._new_run("tour then domain nav")
         asyncio.run(agent._tool_guide_to(destinations=["office", "kitchen"], failure_policy="skip", run=run2))
@@ -3163,13 +3145,8 @@ def test_pending_wp_blocks_new_motion(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     planner.on_system_modules({"nav.goals": SimpleNamespace()})
     planner.setup()
-    servo_calls = {"start": 0}
-    servo = SimpleNamespace(
-        start_follow=lambda **_kw: servo_calls.__setitem__("start", servo_calls["start"] + 1)
-        or {"accepted": True, "follow_task_id": "fol-blk", "product_session_id": "p", "terminal": False},
-    )
     agent = AgentPlannerModule(llm_backend="mock", waypoints_client=wp_client, persist_conversations=False)
-    agent.on_system_modules({"SemanticPlannerModule": planner, "nav.waypoints": wp_client, "VisualServoModule": servo})
+    agent.on_system_modules({"SemanticPlannerModule": planner, "nav.waypoints": wp_client})
     agent.setup()
 
     nav_cmds: list[str] = []
@@ -3191,15 +3168,11 @@ def test_pending_wp_blocks_new_motion(monkeypatch: pytest.MonkeyPatch) -> None:
 
         sub_res = json.loads(asyncio.run(agent._submit_motion(run, instruction="find desk")))
         nav_res = json.loads(asyncio.run(agent._tool_navigate_to(2.0, 0.0, 0.0, run=run)))
-        fol_res, used_servo = agent._start_owned_follow(run, "person", require_confirmation=True)
         g_res = json.loads(asyncio.run(agent._tool_guide_to(destinations=["office", "kitchen"], run=run)))
         assert sub_res["accepted"] is False and sub_res["reason"] == "waypoint_mission_pending"
         assert nav_res["accepted"] is False and nav_res["reason"] == "waypoint_mission_pending"
-        assert fol_res["accepted"] is False and fol_res["reason"] == "waypoint_mission_pending"
-        assert used_servo is None
         assert g_res["accepted"] is False and g_res["reason"] == "waypoint_mission_pending"
         assert nav_cmds == []
-        assert servo_calls["start"] == 0
         assert wp_calls["go"] == 1
 
         # Even after guide retires, an explicit stop_confirmed=False tour blocks new motion on that run.
@@ -3214,10 +3187,8 @@ def test_pending_wp_blocks_new_motion(monkeypatch: pytest.MonkeyPatch) -> None:
         asyncio.run(agent._tool_guide_to(destinations=["office", "kitchen"], run=run2))
         assert run2.guide_stop_confirmed is False
         sub2 = json.loads(asyncio.run(agent._submit_motion(run2, instruction="find desk")))
-        fol2, _ = agent._start_owned_follow(run2, "person", require_confirmation=True)
         g2 = json.loads(asyncio.run(agent._tool_guide_to(destinations=["office", "kitchen"], run=run2)))
         assert sub2["reason"] == "waypoint_mission_pending"
-        assert fol2["reason"] == "waypoint_mission_pending"
         assert g2["reason"] == "waypoint_mission_pending"
     finally:
         agent.stop()
@@ -5276,60 +5247,6 @@ def test_wp_timeout_cancel_seq_refresh(monkeypatch: pytest.MonkeyPatch) -> None:
     finally:
         agent.stop()
         planner.stop()
-
-
-# Repeated _clear_navigation_context() calls must preserve already-confirmed Follow termination.
-def test_follow_map_clear_repeat_ok(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(AgentPlannerModule, "_init_llm", lambda self: None)
-
-    stub_planner = SimpleNamespace(
-        instruction_revision=lambda: 1,
-        cancel_follow_task=lambda **_kw: {"accepted": True},
-        get_follow_task=lambda **_kw: {
-            "found": True,
-            "terminal": True,
-            "result": "cancelled",
-            "state": "CANCELLED",
-        },
-        owned_instruction_status=lambda _rid: {"owned": False, "terminal": True, "state": "SUPERSEDED"},
-        cancel_owned_instruction=lambda *_a, **_kw: True,
-    )
-    agent = AgentPlannerModule(llm_backend="mock", persist_conversations=False)
-    agent.on_system_modules({"SemanticPlannerModule": stub_planner})
-    agent.setup()
-
-    try:
-        nav1 = NavigationState(
-            boot_id="b-flw", map_id="map-a", map_content_epoch=1, sequence=1,
-            lifecycle_state=int(NavigationLifecycle.EXECUTING),
-        )
-        agent.navigation_state._deliver(nav1)
-
-        run = agent._new_run("follow person")
-        run.follow_ref = {"follow_task_id": "ft-mc-1", "product_session_id": "sess-flw"}
-        run.motion_attempted = True
-        run.motion_submitted = True
-        run.persistent_task = True
-
-        nav2 = NavigationState(
-            boot_id="b-flw", map_id="map-b", map_content_epoch=2, sequence=2,
-            lifecycle_state=int(NavigationLifecycle.IDLE),
-        )
-        agent.navigation_state._deliver(nav2)
-        assert json.loads(agent.get_agent_status())["stop_confirmed"] is True
-        assert run.domain_completion_reported is True
-        assert run.motion_submitted is False
-
-        nav3 = NavigationState(
-            boot_id="b-flw", map_id="map-c", map_content_epoch=3, sequence=3,
-            lifecycle_state=int(NavigationLifecycle.IDLE),
-        )
-        agent.navigation_state._deliver(nav3)
-        assert run.stop_wait_kind == ""
-        assert json.loads(agent.get_agent_status())["stop_confirmed"] is True
-        assert json.loads(agent.run_agent_task("after repeat clear"))["accepted"] is True
-    finally:
-        agent.stop()
 
 
 # Stale cached EXECUTING planner state must not veto planner_superseded once navigation_goal.terminal is True.

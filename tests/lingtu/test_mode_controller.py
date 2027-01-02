@@ -123,7 +123,6 @@ def _make_controller(
     map_save_check: Any = None,
     recording_check: Any = None,
     explore_stop: Any = None,
-    visual_servo_stop: Any = None,
     events: list[ModeState] | None = None,
     nav_status: Path | None = None,
     desired_state_path: Path | None = None,
@@ -141,7 +140,6 @@ def _make_controller(
         map_save_check=map_save_check,
         recording_check=recording_check,
         explore_stop=explore_stop,
-        visual_servo_stop=visual_servo_stop,
         on_mode_changed=events.append if events is not None else None,
         environment=environment,
         desired_state_path=desired_state_path,
@@ -480,45 +478,6 @@ def test_default_map_activator_calls_mapd_uds(monkeypatch: pytest.MonkeyPatch, t
     ]
 
 
-def test_mode_switch_cancels_visual_servo_before_stop_motion_except_in_place_avoid_toggle():
-    order: list[tuple[str, str]] = []
-
-    class _OrderedNavCommands(_FakeNavCommands):
-        def stop_motion(self, reason: str = "stop", *, request_id: str = "") -> bool:
-            order.append(("stop_motion", reason))
-            return super().stop_motion(reason=reason, request_id=request_id)
-
-    nav = _OrderedNavCommands()
-    controller, _, _ = _make_controller(
-        nav=nav,
-        visual_servo_stop=lambda reason: order.append(("visual_servo_stop", reason)),
-    )
-
-    controller.switch_mode("nav", map_name="office")
-    assert order == [
-        ("visual_servo_stop", "mode_switch:nav"),
-        ("stop_motion", "mode_switch:nav"),
-    ]
-
-    order.clear()
-    controller.switch_mode("map")
-    assert order == [
-        ("visual_servo_stop", "mode_switch:map"),
-        ("stop_motion", "mode_switch:map"),
-    ]
-
-    # Toggling teleop_avoid in place inside map mode does not reset motion or visual tasks.
-    order.clear()
-    controller.switch_mode("map", teleop_avoid=False)
-    assert order == []
-
-    controller.stop_to_standby(reason="operator_stop")
-    assert order == [
-        ("visual_servo_stop", "mode_switch:teleop_avoid"),
-        ("stop_motion", "mode_switch:teleop_avoid"),
-    ]
-
-
 # Verify SLAM-reconfiguration switches release navd's map_frame_jump hold after configure_mode.
 def test_switch_releases_frame_jump_hold():
     resumed: list[str] = []
@@ -563,22 +522,19 @@ def test_nav_mode_allow_mapless():
     assert cfg_call["map_id"] == ""
 
 
-# In-place mapless follow switch preserves live odometry and active visual servo.
-def test_preserve_odometry_and_visual_servo_for_follow():
-    stopped_servo: list[str] = []
-    controller, nav, act = _make_controller(visual_servo_stop=stopped_servo.append)
+# In-place mapless switch preserves live odometry across standby <-> nav.
+def test_preserve_odometry_for_mapless_switch():
+    controller, nav, act = _make_controller()
 
     state = controller.switch_mode(
         "nav",
         allow_mapless=True,
-        preserve_visual_servo=True,
         preserve_odometry=True,
-        reason="visual_follow_auto_start",
+        reason="mapless_autonomy_start",
     )
     assert state.mode == "nav"
     assert state.map_name is None
     assert state.slam_mode == "odometry"
-    assert stopped_servo == []
     assert act.calls == []
     assert not any(name == "slam_command" for name, _ in nav.calls)
     assert nav.calls[-1][0] == "configure_mode"
@@ -586,9 +542,8 @@ def test_preserve_odometry_and_visual_servo_for_follow():
 
     restored = controller.switch_mode(
         "teleop_avoid",
-        preserve_visual_servo=True,
         preserve_odometry=True,
-        reason="visual_follow_stopped",
+        reason="mapless_autonomy_stopped",
     )
     assert restored.mode == "teleop_avoid"
     assert act.calls == []

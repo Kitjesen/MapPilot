@@ -157,7 +157,7 @@ impl<'a> ScanGridView<'a> {
     ) -> bool {
         let g = self.grid;
         let res = g.resolution;
-        let tr = g.body_profile.map_or(0.20, |p| p.track_half_m.max(0.10));
+        let tr = g.body_profile.as_ref().map_or(0.20, |p| p.track_half_m.max(0.10));
         let (z_thr, ang_thr) = if res > 0.055 {
             (
                 (res + 0.02).max(0.08),
@@ -172,7 +172,7 @@ impl<'a> ScanGridView<'a> {
         {
             return true;
         }
-        let Some(profile) = g.body_profile else {
+        let Some(profile) = g.body_profile.as_ref() else {
             return false;
         };
         let sx = g.size_x as usize;
@@ -720,7 +720,7 @@ impl<'a> ScanGridView<'a> {
         ref_pitch_sin: f64,
     ) -> SupportQueryFast {
         let g = self.grid;
-        let (Some(profile), Some(d)) = (g.body_profile, g.body_derived) else {
+        let (Some(profile), Some(d)) = (g.body_profile.as_ref(), g.body_derived.as_ref()) else {
             return SupportQueryFast::Blocked;
         };
         if !g.valid
@@ -819,90 +819,87 @@ impl<'a> ScanGridView<'a> {
             let p2 = primary[u2y * sx_u + u2x];
             let p3 = primary[u3y * sx_u + u3x];
 
-            // Hot fast-path: all 4 wheels sit on single-layer raw support.
-            let flags_or = p0.flags | p1.flags | p2.flags | p3.flags;
-            let flags_and = p0.flags & p1.flags & p2.flags & p3.flags;
+            // Hot fast-path: all 4 wheels sit on identical single-layer flat raw support.
             let ref_f = ref_floor_z + wb_xy * tan_hint;
             let ref_r = ref_floor_z - wb_xy * tan_hint;
+            if p0 == p1
+                && p0 == p2
+                && p0 == p3
+                && (p0.flags & (SUP_MULTI_LAYER | SUP_DESPIKED | SUP_RAW_CENTER)) == SUP_RAW_CENTER
+                && (p0.gx_q6 | p0.gy_q6) == 0
+            {
+                let z0i = p0.raw_iz as usize;
+                if z0i >= iz_lo
+                    && z0i <= iz_hi
+                    && aabb_min_z + (z0i as f64 + 0.5) * res >= ref_f.max(ref_r) - d.drop_tol
+                {
+                    let mean_floor = aabb_min_z + (p0.z_smooth_q8 as f64) * (1.0 / 256.0);
+                    return SupportQueryFast::Supported(SupportPoseFast {
+                        pose: SupportPose3d {
+                            base_z: mean_floor + profile.support_height_m,
+                            pitch: 0.0,
+                            roll: 0.0,
+                            wheels_observed: 4,
+                        },
+                        pitch_sin: 0.0,
+                        pitch_cos: 1.0,
+                        roll_sin: 0.0,
+                        roll_cos: 1.0,
+                    });
+                }
+            }
+            let flags_or = p0.flags | p1.flags | p2.flags | p3.flags;
+            let flags_and = p0.flags & p1.flags & p2.flags & p3.flags;
             if (flags_or & SUP_MULTI_LAYER) == 0 && (flags_and & SUP_RAW_CENTER) != 0 {
                 let z0i = p0.raw_iz as usize;
-                if (flags_or & SUP_DESPIKED) == 0
-                    && (p0.gx_q6 | p0.gy_q6 | p1.gx_q6 | p1.gy_q6 | p2.gx_q6 | p2.gy_q6 | p3.gx_q6 | p3.gy_q6) == 0
-                    && p0.raw_iz == p1.raw_iz
-                    && p0.raw_iz == p2.raw_iz
-                    && p0.raw_iz == p3.raw_iz
-                    && p0.z_smooth_q8 == p1.z_smooth_q8
-                    && p0.z_smooth_q8 == p2.z_smooth_q8
-                    && p0.z_smooth_q8 == p3.z_smooth_q8
+                let z1i = p1.raw_iz as usize;
+                let z2i = p2.raw_iz as usize;
+                let z3i = p3.raw_iz as usize;
+                let ceil_iz = |z_min: f64| -> usize {
+                    let t = (z_min - aabb_min_z) * d.inv_res - 0.5 - 1e-9;
+                    if !(t > 0.0) {
+                        0
+                    } else if t >= sz_u as f64 {
+                        sz_u
+                    } else {
+                        let ti = t as usize;
+                        ti + usize::from((ti as f64) < t)
+                    }
+                };
+                let lo_f = iz_lo.max(ceil_iz(ref_f - d.drop_tol));
+                let lo_r = iz_lo.max(ceil_iz(ref_r - d.drop_tol));
+                if z0i >= lo_f
+                    && z0i <= iz_hi
+                    && z1i >= lo_f
+                    && z1i <= iz_hi
+                    && z2i >= lo_r
+                    && z2i <= iz_hi
+                    && z3i >= lo_r
+                    && z3i <= iz_hi
                 {
-                    if z0i >= iz_lo
-                        && z0i <= iz_hi
-                        && aabb_min_z + (z0i as f64 + 0.5) * res >= ref_f.max(ref_r) - d.drop_tol
-                    {
-                        let mean_floor = aabb_min_z + (p0.z_smooth_q8 as f64) * (1.0 / 256.0);
-                        return SupportQueryFast::Supported(SupportPoseFast {
-                            pose: SupportPose3d {
-                                base_z: mean_floor + profile.support_height_m,
-                                pitch: 0.0,
-                                roll: 0.0,
-                                wheels_observed: 4,
-                            },
-                            pitch_sin: 0.0,
-                            pitch_cos: 1.0,
-                            roll_sin: 0.0,
-                            roll_cos: 1.0,
-                        });
-                    }
-                } else {
-                    let z1i = p1.raw_iz as usize;
-                    let z2i = p2.raw_iz as usize;
-                    let z3i = p3.raw_iz as usize;
-                    let ceil_iz = |z_min: f64| -> usize {
-                        let t = (z_min - aabb_min_z) * d.inv_res - 0.5 - 1e-9;
-                        if !(t > 0.0) {
-                            0
-                        } else if t >= sz_u as f64 {
-                            sz_u
-                        } else {
-                            let ti = t as usize;
-                            ti + usize::from((ti as f64) < t)
-                        }
-                    };
-                    let lo_f = iz_lo.max(ceil_iz(ref_f - d.drop_tol));
-                    let lo_r = iz_lo.max(ceil_iz(ref_r - d.drop_tol));
-                    if z0i >= lo_f
-                        && z0i <= iz_hi
-                        && z1i >= lo_f
-                        && z1i <= iz_hi
-                        && z2i >= lo_r
-                        && z2i <= iz_hi
-                        && z3i >= lo_r
-                        && z3i <= iz_hi
-                    {
-                        let r64 = d.res_div_64;
-                        let z_fl = Self::eval_cache_cell_z_uv(
-                            p0, ref_f, fx0, fy0, u0x, u0y, aabb_min_z, res, r64,
-                        );
-                        let z_fr = Self::eval_cache_cell_z_uv(
-                            p1, ref_f, fx1, fy1, u1x, u1y, aabb_min_z, res, r64,
-                        );
-                        let z_rl = Self::eval_cache_cell_z_uv(
-                            p2, ref_r, fx2, fy2, u2x, u2y, aabb_min_z, res, r64,
-                        );
-                        let z_rr = Self::eval_cache_cell_z_uv(
-                            p3, ref_r, fx3, fy3, u3x, u3y, aabb_min_z, res, r64,
-                        );
-                        return Self::finish_4wheel_fast(
-                            profile,
-                            d,
-                            inv_2wb_xy,
-                            max_tan_pitch,
-                            z_fl,
-                            z_fr,
-                            z_rl,
-                            z_rr,
-                        );
-                    }
+                    let r64 = d.res_div_64;
+                    let z_fl = Self::eval_cache_cell_z_uv(
+                        p0, ref_f, fx0, fy0, u0x, u0y, aabb_min_z, res, r64,
+                    );
+                    let z_fr = Self::eval_cache_cell_z_uv(
+                        p1, ref_f, fx1, fy1, u1x, u1y, aabb_min_z, res, r64,
+                    );
+                    let z_rl = Self::eval_cache_cell_z_uv(
+                        p2, ref_r, fx2, fy2, u2x, u2y, aabb_min_z, res, r64,
+                    );
+                    let z_rr = Self::eval_cache_cell_z_uv(
+                        p3, ref_r, fx3, fy3, u3x, u3y, aabb_min_z, res, r64,
+                    );
+                    return Self::finish_4wheel_fast(
+                        profile,
+                        d,
+                        inv_2wb_xy,
+                        max_tan_pitch,
+                        z_fl,
+                        z_fr,
+                        z_rl,
+                        z_rr,
+                    );
                 }
             }
         }
@@ -927,8 +924,8 @@ impl<'a> ScanGridView<'a> {
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn finish_4wheel_fast(
-        profile: BodyProfile3d,
-        d: BodyProfileDerived,
+        profile: &BodyProfile3d,
+        d: &BodyProfileDerived,
         inv_2wb_xy: f64,
         max_tan_pitch: f64,
         z_fl: f64,
@@ -965,14 +962,13 @@ impl<'a> ScanGridView<'a> {
         })
     }
 
-    #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn query_4wheel_support_slow(
         &self,
         cache: Option<&SupportSurfaceCache>,
-        profile: BodyProfile3d,
-        d: BodyProfileDerived,
+        profile: &BodyProfile3d,
+        d: &BodyProfileDerived,
         xy: [f64; 2],
         cy: f64,
         sy: f64,
@@ -993,12 +989,15 @@ impl<'a> ScanGridView<'a> {
         let res = d.res;
         let inv_res = d.inv_res;
         let aabb_min_z = g.aabb_min[2];
+        let has_sup_cols = self.support_z_cols.len() >= plane;
+        let z_sup_mask = z_range_mask_u128(iz_lo, iz_hi);
 
         let offsets = [(wb_xy, d.tr), (wb_xy, -d.tr), (-wb_xy, d.tr), (-wb_xy, -d.tr)];
         let mut wz_arr = [None::<f64>; 4];
         let mut obs_cols: [Option<(usize, f64, f64)>; 4] = [None; 4];
         let mut drop_cols: [Option<(usize, f64, Option<f64>, Option<f64>)>; 4] = [None; 4];
         let mut observed = 0u8;
+        let mut any_dropped = false;
 
         for (wi, &(ox, oy)) in offsets.iter().enumerate() {
             let wx = xy[0] + ox * cy - oy * sy;
@@ -1014,7 +1013,7 @@ impl<'a> ScanGridView<'a> {
 
             let (center_hit, chosen_raw, chosen_smooth) = if let Some(cache) = cache {
                 let (ch, chosen) =
-                    Self::pick_cached_layer(cache, col, wheel_ref_z, iz_lo, iz_hi, d);
+                    Self::pick_cached_layer(cache, col, wheel_ref_z, iz_lo, iz_hi, *d);
                 let fx = g.axes[0].cell_coord(wx);
                 let fy = g.axes[1].cell_coord(wy);
                 let smooth = chosen.map(|(cell, _)| {
@@ -1033,19 +1032,35 @@ impl<'a> ScanGridView<'a> {
                 (ch, chosen.map(|(_, z)| z), smooth)
             } else {
                 // Direct single-column fallback when synthetic test views omit SupportSurfaceCache.
-                let f_iz = (wheel_ref_z - aabb_min_z) * inv_res - 0.5;
-                let iz_c = (f_iz.round() as isize).clamp(iz_lo as isize, iz_hi as isize) as usize;
-                let z_w = closest_bit_to(
-                    self.col_support_mask(col, plane, iz_lo, iz_hi),
-                    iz_c,
-                    f_iz >= iz_c as f64,
-                )
-                .map(|iz| aabb_min_z + (iz as f64 + 0.5) * res);
+                let mask = if has_sup_cols {
+                    self.support_z_cols[col] & z_sup_mask
+                } else {
+                    let mut m = 0u128;
+                    let mut lin = iz_lo * plane + col;
+                    for iz in iz_lo..=iz_hi {
+                        if (self.support_bits[lin >> 3] & (1u8 << (lin & 7))) != 0 {
+                            m |= 1u128 << iz;
+                        }
+                        lin += plane;
+                    }
+                    m
+                };
+                let z_w = if mask == 0 {
+                    None
+                } else if (mask & (mask - 1)) == 0 {
+                    Some(aabb_min_z + (mask.trailing_zeros() as f64 + 0.5) * res)
+                } else {
+                    let f_iz = (wheel_ref_z - aabb_min_z) * inv_res - 0.5;
+                    let iz_c = (f_iz.round() as isize).clamp(iz_lo as isize, iz_hi as isize) as usize;
+                    closest_bit_to(mask, iz_c, f_iz >= iz_c as f64)
+                        .map(|iz| aabb_min_z + (iz as f64 + 0.5) * res)
+                };
                 (z_w, z_w, z_w)
             };
 
             let center_dropped = center_hit.is_none_or(|hz| hz < wheel_ref_z - d.drop_tol);
             if center_dropped {
+                any_dropped = true;
                 drop_cols[wi] = Some((col, wheel_ref_z, center_hit, chosen_raw));
             } else if let Some(z_w) = center_hit {
                 obs_cols[wi] = Some((col, z_w, wheel_ref_z));
@@ -1057,60 +1072,62 @@ impl<'a> ScanGridView<'a> {
         }
 
         // Strict drop-off verification: reject confirmed drop-off air or observed lower floors.
-        let has_kf = self.has_known_free_layer();
-        let slab_tol = (res * 1.5).max(0.12);
-        for &(col, wheel_ref_z, center_hit, recovered_hit) in drop_cols.iter().flatten() {
-            let on_elevated_slab = has_kf
-                && obs_cols
-                    .iter()
-                    .flatten()
-                    .filter(|&&(ocol, z_w, obs_ref_z)| {
-                        (z_w - obs_ref_z).abs() <= slab_tol
-                            && self.col_is_elevated_slab(ocol, z_w - d.max_dz_m - 0.15, z_w - d.drop_tol)
-                    })
-                    .count()
-                    >= 2;
+        if any_dropped {
+            let has_kf = self.has_known_free_layer();
+            let slab_tol = (res * 1.5).max(0.12);
+            for &(col, wheel_ref_z, center_hit, recovered_hit) in drop_cols.iter().flatten() {
+                let on_elevated_slab = has_kf
+                    && obs_cols
+                        .iter()
+                        .flatten()
+                        .filter(|&&(ocol, z_w, obs_ref_z)| {
+                            (z_w - obs_ref_z).abs() <= slab_tol
+                                && self.col_is_elevated_slab(ocol, z_w - d.max_dz_m - 0.15, z_w - d.drop_tol)
+                        })
+                        .count()
+                        >= 2;
 
-            if let Some(hz) = recovered_hit {
-                if has_kf {
-                    if on_elevated_slab {
-                        if self.col_has_known_free(col, hz - 0.45 * res, hz + 0.45 * res) {
-                            return SupportQueryFast::Blocked;
-                        }
-                    } else {
-                        let (lo, hi) = if let Some(cz) = center_hit {
-                            (cz - d.max_dz_m - 0.15, cz - slab_tol)
+                if let Some(hz) = recovered_hit {
+                    if has_kf {
+                        if on_elevated_slab {
+                            if self.col_has_known_free(col, hz - 0.45 * res, hz + 0.45 * res) {
+                                return SupportQueryFast::Blocked;
+                            }
                         } else {
-                            (
-                                wheel_ref_z - d.max_dz_m - 0.15,
-                                (hz - slab_tol).min(wheel_ref_z - d.drop_tol),
-                            )
-                        };
-                        if self.col_known_free_count(col, lo, hi) >= 2 {
-                            return SupportQueryFast::Blocked;
+                            let (lo, hi) = if let Some(cz) = center_hit {
+                                (cz - d.max_dz_m - 0.15, cz - slab_tol)
+                            } else {
+                                (
+                                    wheel_ref_z - d.max_dz_m - 0.15,
+                                    (hz - slab_tol).min(wheel_ref_z - d.drop_tol),
+                                )
+                            };
+                            if self.col_known_free_count(col, lo, hi) >= 2 {
+                                return SupportQueryFast::Blocked;
+                            }
                         }
                     }
-                }
-            } else {
-                if has_kf
-                    && self.col_has_drop_air(
-                        col,
-                        on_elevated_slab,
-                        (wheel_ref_z - 0.06, wheel_ref_z + 0.45 * res),
-                        (wheel_ref_z - d.max_dz_m - 0.15, wheel_ref_z - d.drop_tol),
-                    )
-                {
-                    return SupportQueryFast::Blocked;
-                }
-                if !has_kf
-                    && !on_elevated_slab
-                    && self.col_has_lower_surface(
-                        col,
-                        wheel_ref_z - d.max_dz_m - 0.60,
-                        wheel_ref_z - 0.35,
-                    )
-                {
-                    return SupportQueryFast::Blocked;
+                } else {
+                    if has_kf
+                        && self.col_has_drop_air(
+                            col,
+                            on_elevated_slab,
+                            (wheel_ref_z - 0.06, wheel_ref_z + 0.45 * res),
+                            (wheel_ref_z - d.max_dz_m - 0.15, wheel_ref_z - d.drop_tol),
+                        )
+                    {
+                        return SupportQueryFast::Blocked;
+                    }
+                    if !has_kf
+                        && !on_elevated_slab
+                        && self.col_has_lower_surface(
+                            col,
+                            wheel_ref_z - d.max_dz_m - 0.60,
+                            wheel_ref_z - 0.35,
+                        )
+                    {
+                        return SupportQueryFast::Blocked;
+                    }
                 }
             }
         }
@@ -1167,7 +1184,7 @@ impl<'a> ScanGridView<'a> {
         cr: f64,
     ) -> i32 {
         let g = self.grid;
-        if let (Some(cache), Some(d)) = (self.support_cache, g.body_derived) {
+        if let (Some(cache), Some(d)) = (self.support_cache, g.body_derived.as_ref()) {
             if g.valid
                 && g.check_obstacle
                 && g.no_go_boxes.is_empty()
@@ -1184,14 +1201,24 @@ impl<'a> ScanGridView<'a> {
                 && cache.obs_block4_z.len() == cache.bx * cache.by
                 && self.has_surface_layers()
             {
-                let z_max_abs = d.union_z_min.abs().max(d.union_z_max.abs());
-                let ax = d.union_hl * (cp * cy).abs()
-                    + d.union_hw * (-sp * sr * cy - cr * sy).abs()
-                    + z_max_abs * (-sp * cr * cy + sr * sy).abs();
-                let ay = d.union_hl * (cp * sy).abs()
-                    + d.union_hw * (-sp * sr * sy + cr * cy).abs()
-                    + z_max_abs * (-sp * cr * sy - sr * cy).abs();
-                let pad_z = d.union_hl * sp.abs() + d.union_hw * (cp * sr).abs();
+                let (ax, ay, pad_z) = if sp == 0.0 && sr == 0.0 {
+                    (
+                        d.union_hl * cy.abs() + d.union_hw * sy.abs(),
+                        d.union_hl * sy.abs() + d.union_hw * cy.abs(),
+                        0.0,
+                    )
+                } else {
+                    let z_max_abs = d.union_z_min.abs().max(d.union_z_max.abs());
+                    (
+                        d.union_hl * (cp * cy).abs()
+                            + d.union_hw * (-sp * sr * cy - cr * sy).abs()
+                            + z_max_abs * (-sp * cr * cy + sr * sy).abs(),
+                        d.union_hl * (cp * sy).abs()
+                            + d.union_hw * (-sp * sr * sy + cr * cy).abs()
+                            + z_max_abs * (-sp * cr * sy - sr * cy).abs(),
+                        d.union_hl * sp.abs() + d.union_hw * (cp * sr).abs(),
+                    )
+                };
                 let x_lo = base_pos[0] - ax;
                 let x_hi = base_pos[0] + ax;
                 let y_lo = base_pos[1] - ay;
@@ -1261,7 +1288,7 @@ impl<'a> ScanGridView<'a> {
         }
         let Some((profile, d)) = self
             .has_surface_layers()
-            .then(|| g.body_profile.zip(g.body_derived))
+            .then(|| g.body_profile.as_ref().zip(g.body_derived.as_ref()))
             .flatten()
         else {
             return self.cylinder_occupancy_pitched(
@@ -1313,24 +1340,23 @@ impl<'a> ScanGridView<'a> {
         let ex = [cp * cy, cp * sy, sp];
         let ey = [-sp * sr * cy - cr * sy, -sp * sr * sy + cr * cy, cp * sr];
         let ez = [-sp * cr * cy + sr * sy, -sp * cr * sy - sr * cy, cp * cr];
+        let aex = [ex[0].abs(), ex[1].abs(), ex[2].abs()];
+        let aey = [ey[0].abs(), ey[1].abs(), ey[2].abs()];
+        let aez = [ez[0].abs(), ez[1].abs(), ez[2].abs()];
 
-        let low_obb = Obb3d::new(
+        let low_obb = Obb3d::new_with_abs(
             [base_pos[0], base_pos[1], base_pos[2] + cz_low],
             [profile.lower_half_length_m, profile.lower_half_width_m, hz_low],
-            ex,
-            ey,
-            ez,
+            ex, ey, ez, aex, aey, aez,
         );
-        let up_obb = Obb3d::new(
+        let up_obb = Obb3d::new_with_abs(
             [
                 base_pos[0] + cz_up * ez[0],
                 base_pos[1] + cz_up * ez[1],
                 base_pos[2] + cz_up * ez[2],
             ],
             [profile.upper_half_length_m, profile.upper_half_width_m, hz_up],
-            ex,
-            ey,
-            ez,
+            ex, ey, ez, aex, aey, aez,
         );
         let is_oob = |lo: [f64; 3], hi: [f64; 3]| {
             (0..3).any(|a| lo[a] < g.aabb_min[a] || hi[a] > g.aabb_max[a])
@@ -1358,6 +1384,30 @@ impl<'a> ScanGridView<'a> {
             return -1;
         };
 
+        let z_union_mask = z_range_mask_u128(iz0, iz1);
+        let has_obs_cols = self.obstacle_z_cols.len() >= plane;
+        let block_cache = has_obs_cols
+            .then(|| {
+                self.support_cache
+                    .filter(|c| c.is_valid_for(g) && c.obs_block4_z.len() == c.bx * c.by)
+            })
+            .flatten();
+
+        // Fast exact AABB u128 OR early-out when column bitmasks are present without block cache.
+        if has_obs_cols && block_cache.is_none() {
+            let obs_cols = self.obstacle_z_cols;
+            let mut any_obs = 0u128;
+            for iy in iy0..=iy1 {
+                let row = iy * sx;
+                for &c in &obs_cols[row + ix0..=row + ix1] {
+                    any_obs |= c;
+                }
+            }
+            if (any_obs & z_union_mask) == 0 {
+                return if any_oob { -1 } else { 0 };
+            }
+        }
+
         let hit_bounds = self.hit_bounds();
         let hits_aabb = |c: [f64; 3], h: [f64; 3]| -> bool {
             (has_low && low_obb.intersects_aabb(c, h))
@@ -1379,76 +1429,192 @@ impl<'a> ScanGridView<'a> {
             })
         };
 
-        // Unified exact 15-axis 3D OBB-vs-AABB SAT over column bitmasks,
-        // tightened per row by exact 2D XY shadow scanlines + analytic Z-bitmask narrowing.
-        let z_union_mask = z_range_mask_u128(iz0, iz1);
-        let block_cache = (self.obstacle_z_cols.len() >= plane)
-            .then(|| {
-                self.support_cache
-                    .filter(|c| c.is_valid_for(g) && c.obs_block4_z.len() == c.bx * c.by)
-            })
-            .flatten();
         let hv = [half_res; 3];
         let inv_res = d.inv_res;
         let aabb_min_x = g.aabb_min[0];
         let aabb_min_z = g.aabb_min[2];
-        let low_f = ObbColFilter::new(&low_obb, half_res);
-        let up_f = ObbColFilter::new(&up_obb, half_res);
-        for iy in iy0..=iy1 {
-            let cy_v = g.aabb_min[1] + (iy as f64 + 0.5) * res;
-            let low_span = if has_low {
-                low_f.row_ix_range(cy_v, aabb_min_x, inv_res, ix0, ix1)
-            } else {
-                None
-            };
-            let up_span = if has_up {
-                up_f.row_ix_range(cy_v, aabb_min_x, inv_res, ix0, ix1)
-            } else {
-                None
-            };
-            let (r_ix0, r_ix1) = match (low_span, up_span) {
-                (Some((a0, a1)), Some((b0, b1))) => (a0.min(b0), a1.max(b1)),
-                (Some(s), None) | (None, Some(s)) => s,
-                (None, None) => continue,
-            };
-            let row_col = iy * sx;
-            let mut ix = r_ix0;
-            while ix <= r_ix1 {
-                if let Some(cache) = block_cache {
-                    let bx = ix >> 2;
-                    if (cache.obs_block4_z[(iy >> 2) * cache.bx + bx] & z_union_mask) == 0 {
-                        ix = ((bx + 1) << 2).min(r_ix1 + 1);
+        let (inv_e1, inv_e2) = ObbColFilter::shared_inv(&low_obb);
+        let low_f = ObbColFilter::from_obb_and_inv(&low_obb, half_res, inv_e1, inv_e2);
+        let up_f = ObbColFilter::from_obb_and_inv(&up_obb, half_res, inv_e1, inv_e2);
+
+        if has_obs_cols {
+            let obs_cols = self.obstacle_z_cols;
+            for iy in iy0..=iy1 {
+                let cy_v = g.aabb_min[1] + (iy as f64 + 0.5) * res;
+                let low_span = if has_low {
+                    low_f.row_ix_range(cy_v, aabb_min_x, inv_res, ix0, ix1)
+                } else {
+                    None
+                };
+                let up_span = if has_up {
+                    up_f.row_ix_range(cy_v, aabb_min_x, inv_res, ix0, ix1)
+                } else {
+                    None
+                };
+                let (r_ix0, r_ix1) = match (low_span, up_span) {
+                    (Some((a0, a1)), Some((b0, b1))) => (a0.min(b0), a1.max(b1)),
+                    (Some(s), None) | (None, Some(s)) => s,
+                    (None, None) => continue,
+                };
+                let row_col = iy * sx;
+                if block_cache.is_none() {
+                    let row_or = obs_cols[row_col + r_ix0..=row_col + r_ix1]
+                        .iter()
+                        .fold(0u128, |a, &c| a | c);
+                    if (row_or & z_union_mask) == 0 {
                         continue;
                     }
                 }
-                let col_obs = self.col_obs_mask(row_col + ix, plane, iz0, iz1);
-                if col_obs != 0 {
-                    let cx = aabb_min_x + (ix as f64 + 0.5) * res;
-                    let low_mask = if low_span.is_some_and(|(a0, a1)| ix >= a0 && ix <= a1) {
-                        low_f.col_z_mask(cx, cy_v, aabb_min_z, inv_res, iz0, iz1)
-                    } else {
-                        0
-                    };
-                    let up_mask = if up_span.is_some_and(|(b0, b1)| ix >= b0 && ix <= b1) {
-                        up_f.col_z_mask(cx, cy_v, aabb_min_z, inv_res, iz0, iz1)
-                    } else {
-                        0
-                    };
-                    let mut cand_bits = col_obs & (low_mask | up_mask);
-                    while cand_bits != 0 {
-                        let iz = cand_bits.trailing_zeros() as usize;
-                        cand_bits &= cand_bits - 1;
-                        let cz = aabb_min_z + (iz as f64 + 0.5) * res;
+                let mut ix = r_ix0;
+                while ix <= r_ix1 {
+                    if let Some(cache) = block_cache {
+                        let bx = ix >> 2;
+                        if (cache.obs_block4_z[(iy >> 2) * cache.bx + bx] & z_union_mask) == 0 {
+                            ix = ((bx + 1) << 2).min(r_ix1 + 1);
+                            continue;
+                        }
+                    }
+                    let col_obs = obs_cols[row_col + ix] & z_union_mask;
+                    if col_obs != 0 {
+                        let cx = aabb_min_x + (ix as f64 + 0.5) * res;
+                        let low_mask = if low_span.is_some_and(|(a0, a1)| ix >= a0 && ix <= a1) {
+                            low_f.col_z_mask(cx, cy_v, aabb_min_z, inv_res, iz0, iz1)
+                        } else {
+                            0
+                        };
+                        let up_mask = if up_span.is_some_and(|(b0, b1)| ix >= b0 && ix <= b1) {
+                            up_f.col_z_mask(cx, cy_v, aabb_min_z, inv_res, iz0, iz1)
+                        } else {
+                            0
+                        };
+                        let mut cand_bits = col_obs & (low_mask | up_mask);
+                        while cand_bits != 0 {
+                            let iz = cand_bits.trailing_zeros() as usize;
+                            cand_bits &= cand_bits - 1;
+                            let cz = aabb_min_z + (iz as f64 + 0.5) * res;
+                            let vc = [cx, cy_v, cz];
+                            let bit = 1u128 << iz;
+                            let hit = ((low_mask & bit) != 0 && low_obb.intersects_aabb(vc, hv))
+                                || ((up_mask & bit) != 0 && up_obb.intersects_aabb(vc, hv));
+                            if hit && refine_voxel(vc) {
+                                return 1;
+                            }
+                        }
+                    }
+                    ix += 1;
+                }
+            }
+            return if any_oob { -1 } else { 0 };
+        }
+
+        // Raw Z-major bitmap fast path: precompute per-row X spans, then scan Z-outer / Y-inner
+        // loading 64 contiguous X-bits per `u64` word (sequential memory access, ~25x fewer loads).
+        let obs_bits = self.obstacle_bits;
+        let mut row_spans = [(0u32, 0u32); 64];
+        let n_rows = iy1 - iy0 + 1;
+        if n_rows <= 64 {
+            let mut active_rows = 0usize;
+            for (ri, iy) in (iy0..=iy1).enumerate() {
+                let cy_v = g.aabb_min[1] + (iy as f64 + 0.5) * res;
+                let low_span = if has_low {
+                    low_f.row_ix_range(cy_v, aabb_min_x, inv_res, ix0, ix1)
+                } else {
+                    None
+                };
+                let up_span = if has_up {
+                    up_f.row_ix_range(cy_v, aabb_min_x, inv_res, ix0, ix1)
+                } else {
+                    None
+                };
+                if let Some((r0, r1)) = match (low_span, up_span) {
+                    (Some((a0, a1)), Some((b0, b1))) => Some((a0.min(b0), a1.max(b1))),
+                    (Some(s), None) | (None, Some(s)) => Some(s),
+                    (None, None) => None,
+                } {
+                    row_spans[ri] = (r0 as u32, (r1 + 1) as u32);
+                    active_rows += 1;
+                }
+            }
+            if active_rows == 0 {
+                return if any_oob { -1 } else { 0 };
+            }
+            for iz in iz0..=iz1 {
+                let z_off = iz * plane;
+                let cz = aabb_min_z + (iz as f64 + 0.5) * res;
+                for ri in 0..n_rows {
+                    let (r0_u32, r1_excl_u32) = row_spans[ri];
+                    if r0_u32 >= r1_excl_u32 {
+                        continue;
+                    }
+                    let iy = iy0 + ri;
+                    let r0 = r0_u32 as usize;
+                    let r1_excl = r1_excl_u32 as usize;
+                    let row_bit_base = z_off + iy * sx;
+                    let mut x = r0;
+                    while x < r1_excl {
+                        let chunk = (r1_excl - x).min(64);
+                        let mask = if chunk == 64 { u64::MAX } else { (1u64 << chunk) - 1 };
+                        let mut w = load_unaligned_u64_bits(obs_bits, row_bit_base + x) & mask;
+                        if w != 0 {
+                            let cy_v = g.aabb_min[1] + (iy as f64 + 0.5) * res;
+                            while w != 0 {
+                                let ix = x + w.trailing_zeros() as usize;
+                                w &= w - 1;
+                                let cx = aabb_min_x + (ix as f64 + 0.5) * res;
+                                let vc = [cx, cy_v, cz];
+                                if hits_aabb(vc, hv) && refine_voxel(vc) {
+                                    return 1;
+                                }
+                            }
+                        }
+                        x += chunk;
+                    }
+                }
+            }
+            return if any_oob { -1 } else { 0 };
+        }
+
+        // Large-footprint fallback (> 64 rows): still loads 64 bits per word along X.
+        for iz in iz0..=iz1 {
+            let z_off = iz * plane;
+            let cz = aabb_min_z + (iz as f64 + 0.5) * res;
+            for iy in iy0..=iy1 {
+                let cy_v = g.aabb_min[1] + (iy as f64 + 0.5) * res;
+                let low_span = if has_low {
+                    low_f.row_ix_range(cy_v, aabb_min_x, inv_res, ix0, ix1)
+                } else {
+                    None
+                };
+                let up_span = if has_up {
+                    up_f.row_ix_range(cy_v, aabb_min_x, inv_res, ix0, ix1)
+                } else {
+                    None
+                };
+                let Some((r0, r1)) = (match (low_span, up_span) {
+                    (Some((a0, a1)), Some((b0, b1))) => Some((a0.min(b0), a1.max(b1))),
+                    (Some(s), None) | (None, Some(s)) => Some(s),
+                    (None, None) => None,
+                }) else {
+                    continue;
+                };
+                let r1_excl = r1 + 1;
+                let row_bit_base = z_off + iy * sx;
+                let mut x = r0;
+                while x < r1_excl {
+                    let chunk = (r1_excl - x).min(64);
+                    let mask = if chunk == 64 { u64::MAX } else { (1u64 << chunk) - 1 };
+                    let mut w = load_unaligned_u64_bits(obs_bits, row_bit_base + x) & mask;
+                    while w != 0 {
+                        let ix = x + w.trailing_zeros() as usize;
+                        w &= w - 1;
+                        let cx = aabb_min_x + (ix as f64 + 0.5) * res;
                         let vc = [cx, cy_v, cz];
-                        let bit = 1u128 << iz;
-                        let hit = ((low_mask & bit) != 0 && low_obb.intersects_aabb(vc, hv))
-                            || ((up_mask & bit) != 0 && up_obb.intersects_aabb(vc, hv));
-                        if hit && refine_voxel(vc) {
+                        if hits_aabb(vc, hv) && refine_voxel(vc) {
                             return 1;
                         }
                     }
+                    x += chunk;
                 }
-                ix += 1;
             }
         }
         if any_oob { -1 } else { 0 }

@@ -1,4 +1,4 @@
-"""Regression tests for the Agent, VisualServo, Codex/ACP, and SSE fixes."""
+"""Regression tests for the Agent, Codex/ACP, and SSE fixes."""
 
 from __future__ import annotations
 
@@ -16,7 +16,6 @@ from decision.llm.acp import AcpClient
 from decision.llm.client import LLMConfig
 from decision.llm.codex_app_server import CodexAppServer
 from decision.modules.agent_planner import AgentPlannerModule
-from decision.modules.visual_servo import MODE_FOLLOW, MODE_IDLE, VisualServoModule
 from decision.tasks.conversation import ConversationStore
 from decision.tasks.sdk_agent import TurnResult
 from gateway.services.conversation_tools import workbench_tools
@@ -58,120 +57,6 @@ def agent(tmp_path, monkeypatch):
     mod.setup()
     yield mod
     mod.stop()
-
-
-def _start_confirmed_follow(servo: VisualServoModule) -> tuple[dict, str, str]:
-    receipt = servo.start_follow(target_id="person-a", request_id="req-follow-1", client_id="test")
-    assert receipt["accepted"] is True
-    assert servo._mode == MODE_FOLLOW
-    servo._last_goal_time = 0.0
-    assert servo._publish_goal_from_3d((3.0, 0.0, 0.0)) is True
-    task_id = servo._navigation_task_id
-    assert task_id is not None
-    req_id = servo._goal_requests[task_id]
-    return receipt, task_id, req_id
-
-
-# --- P0 #9: VisualServo E-stop cancellation ---
-
-
-def test_follow_cancel_for_estop():
-    servo = VisualServoModule(product_session_id="sess-1")
-    servo.setup()
-    cancels = []
-    servo.goal_cancel.subscribe(cancels.append)
-    try:
-        ref, task_id, req_id = _start_confirmed_follow(servo)
-        result = servo.cancel_for_estop("estop")
-        assert result["cancelled"] is True
-        assert servo._mode == MODE_IDLE
-        assert len(cancels) == 1
-        assert task_id in cancels[0].task_ids
-
-        # Simulate native CANCELLED arriving; follow task reaches terminal cancelled.
-        servo._on_navigation_goal_status(
-            NavigationGoalStatus(
-                boot_id="nav",
-                sequence=1,
-                task_id=task_id,
-                request_id=req_id,
-                state=int(NavigationGoalState.CANCELLED),
-                reason="estop",
-            )
-        )
-        view = servo.get_follow_task(ref["follow_task_id"], "sess-1")
-        assert view["state"] == "cancelled" and view["terminal"] is True
-
-        # After E-stop release, servo stays idle and does not auto-resume motion.
-        servo.navigation_state._deliver(NavigationState(boot_id="nav", sequence=2, authority="none"))
-        assert servo._mode == MODE_IDLE
-        assert servo.cancel_for_estop("estop")["cancelled"] is False
-    finally:
-        servo.stop()
-
-
-def test_follow_stops_on_estop_status():
-    servo = VisualServoModule(product_session_id="sess-2")
-    servo.setup()
-    try:
-        ref, task_id, req_id = _start_confirmed_follow(servo)
-        servo._on_navigation_goal_status(
-            NavigationGoalStatus(
-                boot_id="nav",
-                sequence=1,
-                task_id=task_id,
-                request_id=req_id,
-                state=int(NavigationGoalState.CANCELLED),
-                reason="estop",
-            )
-        )
-        assert servo._mode == MODE_IDLE
-        view = servo.get_follow_task(ref["follow_task_id"], "sess-2")
-        assert view["state"] == "cancelled" and view["terminal"] is True
-    finally:
-        servo.stop()
-
-
-def test_follow_stops_on_estop_reject():
-    servo = VisualServoModule(product_session_id="sess-3")
-    servo.setup()
-    try:
-        ref, task_id, req_id = _start_confirmed_follow(servo)
-        servo._on_goal_status(
-            {
-                "action": "visual_servo",
-                "task_id": task_id,
-                "request_id": req_id,
-                "accepted": False,
-                "state": "rejected",
-                "reason": "estop_active",
-            }
-        )
-        assert servo._mode == MODE_IDLE
-        view = servo.get_follow_task(ref["follow_task_id"], "sess-3")
-        assert view["state"] == "cancelled" and view["terminal"] is True
-    finally:
-        servo.stop()
-
-
-def test_follow_stops_on_nav_state_estop():
-    servo = VisualServoModule(product_session_id="sess-4")
-    servo.setup()
-    try:
-        ref = servo.start_follow(description="person in red", client_id="agent", require_confirmation=True)
-        assert ref["accepted"] is True
-        servo.navigation_state._deliver(
-            NavigationState(boot_id="nav", sequence=1, authority="estop", hold_reason="estop_latched")
-        )
-        assert servo._mode == MODE_IDLE
-        view = servo.get_follow_task(ref["follow_task_id"], "sess-4")
-        assert view["state"] == "cancelled" and view["terminal"] is True
-
-        # Releasing E-stop keeps servo idle.
-        servo.navigation_state._deliver(NavigationState(boot_id="nav", sequence=2, authority="none"))
-        assert servo._mode == MODE_IDLE
-    finally:
-        servo.stop()
 
 
 # --- P0 #10: Domain motion gating & cancellation ---
@@ -387,15 +272,11 @@ async def test_switch_mode_blocked_on_lease():
     controller.switch_mode.assert_not_called()
 
 
-# --- P0 #12: E-stop cancels queued turns, pending approvals, and follow ---
+# --- P0 #12: E-stop cancels queued turns and pending approvals ---
 
 
 def test_estop_cancels_queue_and_approvals(agent, monkeypatch):
     pytest.importorskip("agents")
-    servo = VisualServoModule(product_session_id="sess-estop")
-    servo.setup()
-    servo.start_follow(description="person in blue", client_id="agent", require_confirmation=True)
-    agent.on_system_modules({"VisualServoModule": servo})
 
     turn_calls = []
 
@@ -422,7 +303,6 @@ def test_estop_cancels_queue_and_approvals(agent, monkeypatch):
     assert _wait_turn(agent, cid, t2["turn_id"])["state"] == "cancelled"
     snap = agent.get_conversation(cid)
     assert all(a["state"] == "cancelled" for a in snap["approvals"])
-    assert servo._mode == MODE_IDLE
 
     # Wait past the 100ms queue poll interval to confirm Turn 2 never auto-starts.
     time.sleep(0.25)
@@ -434,7 +314,6 @@ def test_estop_cancels_queue_and_approvals(agent, monkeypatch):
         NavigationState(boot_id="nav", sequence=2, authority="estop", hold_reason="estop_latched")
     )
     assert _wait_turn(agent, cid, t3["turn_id"])["state"] == "completed"
-    servo.stop()
 
 
 # --- P0 #13, P1 #29, P2 #55: Codex approval timeout, streaming, and tool message update ---

@@ -14,6 +14,9 @@ const STEP_SAFE_V: f64 = 0.38;
 
 #[inline(always)]
 fn pitch_sc_tan(pitch_sin: f64) -> (f64, f64, f64) {
+    if pitch_sin == 0.0 {
+        return (0.0, 1.0, 0.0);
+    }
     let sp = pitch_sin.clamp(-0.78, 0.78);
     let cp = (1.0 - sp * sp).max(0.0).sqrt();
     let tan_p = (sp / cp.max(1e-6)).clamp(-0.85, 0.85);
@@ -383,37 +386,85 @@ pub(super) fn eval_cached_pred(
     Some(delta)
 }
 
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn stage_cost<const HAS_PREDS: bool>(
-    ctx: &RolloutCtx<'_>, t: usize, u: [f64; 3], prev_u: [f64; 3], clr: f64,
-    cross_sq: f64, signed_cross: f64, cos_yaw_diff: f64, step_on_slope: bool, cost: &mut f64,
-) {
-    let mut c = *cost;
-    if clr < ctx.eff_esdf_margin {
+#[derive(Clone, Copy)]
+struct StageWeights {
+    w_soft_dt: f64,
+    w_crit_dt: f64,
+    eff_cross_w_dt: f64,
+    side_w_dt: f64,
+    rev_w_dt: f64,
+    check_rev: bool,
+    effort_scale_dt: f64,
+    step_w_0: f64,
+    step_w_n: f64,
+}
+
+impl StageWeights {
+    #[inline(always)]
+    fn new<const HAS_PREDS: bool>(ctx: &RolloutCtx<'_>) -> Self {
         let slip_boost = 1.0 + 30.0 * ctx.lat_slip_vy.abs();
         let (w_soft, w_crit) = if HAS_PREDS {
             if ctx.reverse_yield { (5.5, 18.0) } else { (1.8, 4.5) }
         } else {
             (1.2, 2.4)
         };
+        let eff_cross_w = if ctx.reverse_yield {
+            if HAS_PREDS && !ctx.on_slope { 0.0 } else { 0.35 }
+        } else {
+            ctx.cross_w
+        };
+        let side_w = if HAS_PREDS {
+            if ctx.reverse_yield { 14.0 } else { 5.5 }
+        } else {
+            1.8
+        };
+        let rev_w = if HAS_PREDS {
+            140.0
+        } else if ctx.on_slope {
+            50.0
+        } else if ctx.turn_blocked {
+            1.0
+        } else {
+            32.0
+        };
+        let (step_w_0, step_w_n) = if HAS_PREDS { (0.85, 0.45) } else { (1.6, 0.65) };
+        Self {
+            w_soft_dt: w_soft * slip_boost * DT,
+            w_crit_dt: w_crit * slip_boost * DT,
+            eff_cross_w_dt: eff_cross_w * DT,
+            side_w_dt: side_w * DT,
+            rev_w_dt: rev_w * DT,
+            check_rev: !ctx.reverse_yield && !ctx.in_start_margin,
+            effort_scale_dt: if ctx.reverse_yield && HAS_PREDS && !ctx.on_slope { 0.15 * DT } else { DT },
+            step_w_0,
+            step_w_n,
+        }
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn stage_cost<const HAS_PREDS: bool>(
+    ctx: &RolloutCtx<'_>, sw: &StageWeights, t: usize, u: [f64; 3], prev_u: [f64; 3], clr: f64,
+    cross_sq: f64, signed_cross: f64, cos_yaw_diff: f64, step_on_slope: bool, cost: &mut f64,
+) {
+    let mut c = *cost;
+    if clr < ctx.eff_esdf_margin {
         let pen = (ctx.eff_esdf_margin - clr) * ctx.inv_margin;
-        c += w_soft * slip_boost * pen * pen * DT;
+        c += sw.w_soft_dt * pen * pen;
         if clr < ctx.crit_margin {
             let cpen = (ctx.crit_margin - clr) * ctx.inv_crit;
-            c += w_crit * slip_boost * cpen * cpen * DT;
+            c += sw.w_crit_dt * cpen * cpen;
         }
         if HAS_PREDS && clr < 0.02 {
             let spen = (0.02 - clr) * (1.0 / 0.02);
-            c += 18.0 * spen * spen * DT;
+            c += (18.0 * DT) * spen * spen;
         }
     }
 
-    let eff_cross_w = if ctx.reverse_yield { if HAS_PREDS && !ctx.on_slope { 0.0 } else { 0.35 } } else { ctx.cross_w };
-    c += eff_cross_w * cross_sq * DT;
+    c += sw.eff_cross_w_dt * cross_sq;
     if ctx.detour_side != 0 && signed_cross.abs() > 0.06 && signed_cross * (ctx.detour_side as f64) < 0.0 {
-        let side_w = if HAS_PREDS { if ctx.reverse_yield { 14.0 } else { 5.5 } } else { 1.8 };
-        c += side_w * signed_cross.abs() * DT;
+        c += sw.side_w_dt * signed_cross.abs();
     }
 
     let yaw_w = if ctx.bypass_active {
@@ -425,28 +476,29 @@ fn stage_cost<const HAS_PREDS: bool>(
     } else {
         2.2
     };
-    c += yaw_w * (1.0 - cos_yaw_diff) * DT;
+    c += (yaw_w * DT) * (1.0 - cos_yaw_diff);
     if !HAS_PREDS && !ctx.bypass_active && cos_yaw_diff < COS_MISALIGN_THR && u[0] > 0.05 {
-        c += 14.0 * (cos_yaw_diff.acos() - 1.02) * u[0] * DT;
+        c += (14.0 * DT) * (cos_yaw_diff.acos() - 1.02) * u[0];
     }
 
-    if !ctx.reverse_yield && !ctx.in_start_margin && u[0] < -0.01 {
-        let rev_w = if HAS_PREDS { 140.0 } else if ctx.on_slope { 50.0 } else if ctx.turn_blocked { 1.0 } else { 32.0 };
-        c += rev_w * (-u[0]) * DT;
+    if sw.check_rev && u[0] < -0.01 {
+        c += sw.rev_w_dt * (-u[0]);
     }
 
-    let effort_scale = if ctx.reverse_yield && HAS_PREDS && !step_on_slope { 0.15 } else { 1.0 };
+    let effort_scale_dt = if ctx.reverse_yield && HAS_PREDS && step_on_slope {
+        DT
+    } else {
+        sw.effort_scale_dt
+    };
     let wz_w = if step_on_slope && HAS_PREDS { 4.0 } else if HAS_PREDS && !ctx.reverse_yield && u[0] < 0.08 { 3.2 } else { 0.35 };
-    c += effort_scale * (2.5 * (u[1] * u[1]) + wz_w * (u[2] * u[2])) * DT;
+    c += effort_scale_dt * (2.5 * (u[1] * u[1]) + wz_w * (u[2] * u[2]));
     let (dvx, dvy, dwz) = (u[0] - prev_u[0], u[1] - prev_u[1], u[2] - prev_u[2]);
     let step_w = if ctx.reverse_yield && HAS_PREDS && !step_on_slope {
         0.40
-    } else if HAS_PREDS {
-        if t == 0 { 0.85 } else { 0.45 }
     } else if t == 0 {
-        1.6
+        sw.step_w_0
     } else {
-        0.65
+        sw.step_w_n
     };
     c += step_w * (dvx * dvx + dvy * dvy + 1.2 * dwz * dwz);
     if HAS_PREDS && !ctx.reverse_yield {
@@ -574,8 +626,9 @@ impl Mppi3dController {
         let bound_for = |b: &EvalBest| {
             if !ctx.reverse_yield && b.best_k.is_some() { b.min_cost + margin } else { f64::INFINITY }
         };
-        if ctx.has_full_body
-            && active_n >= 48
+        let par_min = if ctx.has_full_body { 48 } else { 40 };
+        let par_chunk = if ctx.has_full_body { 4 } else { 8 };
+        if active_n >= par_min
             && lingtu_nav_local::worker_pool::is_uncontended()
             && lingtu_nav_local::worker_pool::worker_threads() > 1
         {
@@ -584,7 +637,7 @@ impl Mppi3dController {
             if scratch.len() < end { scratch.resize(K_MAX_TOTAL.max(end), RolloutEval::infeasible()); }
             {
                 let ctrl: &Mppi3dController = self;
-                lingtu_nav_local::worker_pool::parallel_for_chunks_mut(&mut scratch[start..end], 1, 4, |rel, out| {
+                lingtu_nav_local::worker_pool::parallel_for_chunks_mut(&mut scratch[start..end], 1, par_chunk, |rel, out| {
                     for (off, slot) in out.iter_mut().enumerate() {
                         let idx = start + rel + off;
                         *slot = if idx < skip_infeasible_before && !ctrl.feasible[idx] {
@@ -662,6 +715,7 @@ impl Mppi3dController {
         let (lag_alpha, vy_gain, fp_opt, has_full_body) = (ctx.lag_alpha, ctx.vy_gain, ctx.flat_plane, ctx.has_full_body);
         let has_3d_ref = fp_opt.is_none() && ctx.flat_z_slice.is_none();
         let cached_preds = &self.pred_cache[..self.pred_cache_len];
+        let sw = StageWeights::new::<HAS_PREDS>(ctx);
 
         let (mut last_s, mut last_signed_cross, mut last_clr) = (ctx.start_s, 0.0_f64, f64::INFINITY);
         let (mut last_tc, mut last_ts) = (ctx.start_cy, ctx.start_sy);
@@ -710,8 +764,13 @@ impl Mppi3dController {
                 let wb = self.wheelbase_slope_sin(s_cur, ctx.cyl_off);
                 if wb.abs() > slope_sin.abs() { wb } else { slope_sin }
             } else { slope_sin };
-            let step_xy = (x - prev_pos[0]).hypot(y - prev_pos[1]);
-            let step_fwd = (x - prev_pos[0]) * cy + (y - prev_pos[1]) * sy;
+            let (dx_step, dy_step) = (x - prev_pos[0], y - prev_pos[1]);
+            let step_xy = if has_full_body || has_3d_ref {
+                (dx_step * dx_step + dy_step * dy_step).sqrt()
+            } else {
+                0.0
+            };
+            let step_fwd = if has_full_body { dx_step * cy + dy_step * sy } else { 0.0 };
             let z_ref_step = if has_3d_ref {
                 z_ref + ctx.z_ref_offset * (1.0 - (s_cur - ctx.start_s).abs() * (1.0 / 1.2)).clamp(0.0, 1.0)
             } else {
@@ -830,15 +889,15 @@ impl Mppi3dController {
 
             let cos_yaw_diff = (cy * tc + sy * ts).clamp(-1.0, 1.0);
             let step_on_slope = ctx.on_slope || eff_slope.abs() >= 0.20;
-            stage_cost::<HAS_PREDS>(ctx, t, u, prev_u, clr, cross_sq, signed_cross, cos_yaw_diff, step_on_slope, &mut cost);
+            stage_cost::<HAS_PREDS>(ctx, &sw, t, u, prev_u, clr, cross_sq, signed_cross, cos_yaw_diff, step_on_slope, &mut cost);
 
-            let speed = speed_sq.sqrt();
             let tilted_terrain = step_on_slope || ctx.start_roll_abs >= 0.18 || ctx.start_pitch_sin.abs() >= 0.14;
             if step_unobs && ctx.enforce_unobs_cliff {
                 in_prefix = false;
-                let (mut dist_c, spd_c) = unobs_step_parts(step_xy, speed, tilted_terrain, ctx.bypass_active);
+                let s_xy = if has_full_body || has_3d_ref { step_xy } else { (dx_step * dx_step + dy_step * dy_step).sqrt() };
+                let (mut dist_c, spd_c) = unobs_step_parts(s_xy, speed_sq.sqrt(), tilted_terrain, ctx.bypass_active);
                 if supported_prefix >= 3 && gap.gap_dist_m == 0.0 && cross_sq <= 0.16 {
-                    dist_c = dist_c.min(1.5 * step_xy);
+                    dist_c = dist_c.min(1.5 * s_xy);
                 }
                 cost += dist_c;
                 if tilted_terrain { cost += spd_c; } else { unobs_spd_pen += spd_c; }
@@ -852,12 +911,12 @@ impl Mppi3dController {
                 let stair_ahead = !self.ref_is_flat && (eff_slope.abs() >= 0.14 || ref_stair_ahead);
                 if !(tilted_terrain || stair_ahead) {
                     if ctx.grid.has_step_deviation_sc([x, y], cy, sy, sp, z_ref_step) {
-                        cost += soft_step_cost(step_xy, speed, false);
+                        cost += soft_step_cost(step_xy, speed_sq.sqrt(), false);
                     }
                 } else if (sp.base_z - z_ref_step).abs() >= 0.12
                     || (sp.roll.abs() >= 0.18 && (sp.roll.abs() - ctx.start_roll_abs).abs() >= 0.12)
                 {
-                    cost += soft_step_cost(step_xy, speed, true);
+                    cost += soft_step_cost(step_xy, speed_sq.sqrt(), true);
                 }
             }
             if cost > cost_bound { return RolloutEval::infeasible(); }
@@ -875,8 +934,10 @@ impl Mppi3dController {
         let escaped_margin = ctx.in_start_margin && departed_to_free;
 
         let s_remaining = (ctx.target_s - last_s).max(0.0);
-        let d_target = (ctx.target_pt[0] - x).hypot(ctx.target_pt[1] - y);
-        let d_goal_end = ((ctx.goal_xyz[0] - x).powi(2) + (ctx.goal_xyz[1] - y).powi(2) + (ctx.goal_xyz[2] - gap.z).powi(2)).sqrt();
+        let (tx_d, ty_d) = (ctx.target_pt[0] - x, ctx.target_pt[1] - y);
+        let d_target = (tx_d * tx_d + ty_d * ty_d).sqrt();
+        let (gx_d, gy_d, gz_d) = (ctx.goal_xyz[0] - x, ctx.goal_xyz[1] - y, ctx.goal_xyz[2] - gap.z);
+        let d_goal_end = (gx_d * gx_d + gy_d * gy_d + gz_d * gz_d).sqrt();
         if ctx.reverse_yield {
             let back_m = if self.ref_len > 0 {
                 let r0 = self.ref_local[0];

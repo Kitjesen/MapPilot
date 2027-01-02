@@ -129,51 +129,120 @@ pub fn write_v2_header(
     }
 }
 
+#[inline(always)]
+fn nonfinite_mask_f32(v: f32) -> u32 {
+    (v.to_bits() & 0x7f80_0000).wrapping_add(0x0080_0000)
+}
+
 pub fn compute_bounds_and_scale(xyz: &[f32], min_scale: f64) -> Result<(f64, f64, f64, f64), i32> {
-    let mut min_x = xyz[0];
-    let mut max_x = xyz[0];
-    let mut min_y = xyz[1];
-    let mut max_y = xyz[1];
-    let mut min_z = xyz[2];
-    let mut max_z = xyz[2];
-    if !min_x.is_finite() || !min_y.is_finite() || !min_z.is_finite() {
+    let x0 = xyz[0];
+    let y0 = xyz[1];
+    let z0 = xyz[2];
+    if !x0.is_finite() || !y0.is_finite() || !z0.is_finite() {
         return Err(-5);
     }
-    let mut finite_acc = 0.0f32;
-    for pt in xyz.chunks_exact(3).skip(1) {
+
+    let mut min_x = [x0; 4];
+    let mut max_x = [x0; 4];
+    let mut min_y = [y0; 4];
+    let mut max_y = [y0; 4];
+    let mut min_z = [z0; 4];
+    let mut max_z = [z0; 4];
+    let mut bad = [0u32; 4];
+
+    let chunks = xyz.chunks_exact(12);
+    let rem = chunks.remainder();
+    for c in chunks {
+        let xs = [c[0], c[3], c[6], c[9]];
+        let ys = [c[1], c[4], c[7], c[10]];
+        let zs = [c[2], c[5], c[8], c[11]];
+        for k in 0..4 {
+            let x = xs[k];
+            let y = ys[k];
+            let z = zs[k];
+            bad[k] |= nonfinite_mask_f32(x) | nonfinite_mask_f32(y) | nonfinite_mask_f32(z);
+            if x < min_x[k] {
+                min_x[k] = x;
+            }
+            if x > max_x[k] {
+                max_x[k] = x;
+            }
+            if y < min_y[k] {
+                min_y[k] = y;
+            }
+            if y > max_y[k] {
+                max_y[k] = y;
+            }
+            if z < min_z[k] {
+                min_z[k] = z;
+            }
+            if z > max_z[k] {
+                max_z[k] = z;
+            }
+        }
+    }
+
+    let mut r_min_x = min_x[0];
+    let mut r_max_x = max_x[0];
+    let mut r_min_y = min_y[0];
+    let mut r_max_y = max_y[0];
+    let mut r_min_z = min_z[0];
+    let mut r_max_z = max_z[0];
+    let mut bad_all = bad[0] | bad[1] | bad[2] | bad[3];
+    for k in 1..4 {
+        if min_x[k] < r_min_x {
+            r_min_x = min_x[k];
+        }
+        if max_x[k] > r_max_x {
+            r_max_x = max_x[k];
+        }
+        if min_y[k] < r_min_y {
+            r_min_y = min_y[k];
+        }
+        if max_y[k] > r_max_y {
+            r_max_y = max_y[k];
+        }
+        if min_z[k] < r_min_z {
+            r_min_z = min_z[k];
+        }
+        if max_z[k] > r_max_z {
+            r_max_z = max_z[k];
+        }
+    }
+    for pt in rem.chunks_exact(3) {
         let x = pt[0];
         let y = pt[1];
         let z = pt[2];
-        // Branchless NaN/Inf check: (v - v) is NaN iff v is NaN or +/-Inf.
-        finite_acc += (x - x) + (y - y) + (z - z);
-        if x < min_x {
-            min_x = x;
+        bad_all |= nonfinite_mask_f32(x) | nonfinite_mask_f32(y) | nonfinite_mask_f32(z);
+        if x < r_min_x {
+            r_min_x = x;
         }
-        if x > max_x {
-            max_x = x;
+        if x > r_max_x {
+            r_max_x = x;
         }
-        if y < min_y {
-            min_y = y;
+        if y < r_min_y {
+            r_min_y = y;
         }
-        if y > max_y {
-            max_y = y;
+        if y > r_max_y {
+            r_max_y = y;
         }
-        if z < min_z {
-            min_z = z;
+        if z < r_min_z {
+            r_min_z = z;
         }
-        if z > max_z {
-            max_z = z;
+        if z > r_max_z {
+            r_max_z = z;
         }
     }
-    if finite_acc.is_nan() {
+    if (bad_all & 0x8000_0000) != 0 {
         return Err(-5);
     }
-    let bmin_x = min_x as f64;
-    let bmin_y = min_y as f64;
-    let bmin_z = min_z as f64;
-    let hx = ((max_x as f64) - bmin_x) * 0.5;
-    let hy = ((max_y as f64) - bmin_y) * 0.5;
-    let hz = ((max_z as f64) - bmin_z) * 0.5;
+
+    let bmin_x = r_min_x as f64;
+    let bmin_y = r_min_y as f64;
+    let bmin_z = r_min_z as f64;
+    let hx = ((r_max_x as f64) - bmin_x) * 0.5;
+    let hy = ((r_max_y as f64) - bmin_y) * 0.5;
+    let hz = ((r_max_z as f64) - bmin_z) * 0.5;
     let ox = bmin_x + hx;
     let oy = bmin_y + hy;
     let oz = bmin_z + hz;
@@ -206,7 +275,52 @@ pub fn quantize_positions(
     if !inv_scale.is_finite() {
         return Err(-6);
     }
-    for (pt, dst6) in xyz.chunks_exact(3).zip(pos_dst.chunks_exact_mut(6)) {
+    const MAGIC: f64 = 6_755_399_441_055_744.0;
+    const MIN_BITS: u64 = 0x4337_ffff_ffff_8000;
+
+    let n_pts = (xyz.len() / 3).min(pos_dst.len() / 6);
+    let n4 = n_pts / 4;
+    let bulk_in = &xyz[..n4 * 12];
+    let bulk_out = &mut pos_dst[..n4 * 24];
+    let offs: [f64; 12] = [ox, oy, oz, ox, oy, oz, ox, oy, oz, ox, oy, oz];
+
+    let mut bad0 = 0u64;
+    let mut bad1 = 0u64;
+    for (in12, dst24) in bulk_in.chunks_exact(12).zip(bulk_out.chunks_exact_mut(24)) {
+        let mut us = [0u64; 12];
+        for k in 0..12 {
+            let v = ((in12[k] as f64) - offs[k]) * inv_scale;
+            us[k] = (v + MAGIC).to_bits();
+        }
+        // Any value outside [-32768.5, 32767.5) (including NaN/Inf) yields non-zero bits 16..63.
+        for k in (0..12).step_by(2) {
+            bad0 |= us[k].wrapping_sub(MIN_BITS);
+            bad1 |= us[k + 1].wrapping_sub(MIN_BITS);
+        }
+        let w0 = (us[0] & 0xffff)
+            | ((us[1] & 0xffff) << 16)
+            | ((us[2] & 0xffff) << 32)
+            | ((us[3] & 0xffff) << 48);
+        let w1 = (us[4] & 0xffff)
+            | ((us[5] & 0xffff) << 16)
+            | ((us[6] & 0xffff) << 32)
+            | ((us[7] & 0xffff) << 48);
+        let w2 = (us[8] & 0xffff)
+            | ((us[9] & 0xffff) << 16)
+            | ((us[10] & 0xffff) << 32)
+            | ((us[11] & 0xffff) << 48);
+        dst24[0..8].copy_from_slice(&w0.to_le_bytes());
+        dst24[8..16].copy_from_slice(&w1.to_le_bytes());
+        dst24[16..24].copy_from_slice(&w2.to_le_bytes());
+    }
+    if ((bad0 | bad1) >> 16) != 0 {
+        return Err(-6);
+    }
+
+    for (pt, dst6) in xyz[n4 * 12..n_pts * 3]
+        .chunks_exact(3)
+        .zip(pos_dst[n4 * 24..n_pts * 6].chunks_exact_mut(6))
+    {
         let vx = ((pt[0] as f64) - ox) * inv_scale;
         let vy = ((pt[1] as f64) - oy) * inv_scale;
         let vz = ((pt[2] as f64) - oz) * inv_scale;
@@ -530,7 +644,25 @@ pub fn decode_payload(
     let oy = hdr.origin_y;
     let oz = hdr.origin_z;
     let pos_in = &buf[layout.payload_offset..layout.payload_offset + layout.pos_bytes];
-    for (pt_out, raw6) in out_xyz.chunks_exact_mut(3).zip(pos_in.chunks_exact(6)) {
+    let n_pts = (out_xyz.len() / 3).min(pos_in.len() / 6);
+    let n4 = n_pts / 4;
+    let offsets: [f32; 12] = [ox, oy, oz, ox, oy, oz, ox, oy, oz, ox, oy, oz];
+    for (dst12, raw24) in out_xyz[..n4 * 12]
+        .chunks_exact_mut(12)
+        .zip(pos_in[..n4 * 24].chunks_exact(24))
+    {
+        let mut vals = [0.0f32; 12];
+        for k in 0..12 {
+            vals[k] = i16::from_le_bytes([raw24[k * 2], raw24[k * 2 + 1]]) as f32;
+        }
+        for k in 0..12 {
+            dst12[k] = vals[k] * scale + offsets[k];
+        }
+    }
+    for (pt_out, raw6) in out_xyz[n4 * 12..n_pts * 3]
+        .chunks_exact_mut(3)
+        .zip(pos_in[n4 * 24..n_pts * 6].chunks_exact(6))
+    {
         let qx = i16::from_le_bytes([raw6[0], raw6[1]]) as f32;
         let qy = i16::from_le_bytes([raw6[2], raw6[3]]) as f32;
         let qz = i16::from_le_bytes([raw6[4], raw6[5]]) as f32;

@@ -1,17 +1,14 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
-import cv2
 import numpy as np
 import pytest
 
-from decision.vision.person import PersonTracker, verify_candidate
 from lingtu.assembly.host.stacks.perception import _perception_runtime_config
 from perception.backends import DetectorSpec, RgbdObservationSource
 from perception.pipeline import to_runtime_detections
@@ -179,67 +176,6 @@ def test_remote_encoders_and_chat_use_shared_service_contract(vision_service) ->
     kinds = [payload["kind"] for path, payload in requests if path == "/embed"]
     assert kinds == ["clip_image", "clip_text", "dino"]
     assert chat.is_available()
-
-
-def test_remote_clip_preserves_batch_contract_for_person_selection(vision_service) -> None:
-    server_url, requests = vision_service
-    tracker = PersonTracker()
-    tracker.set_clip_encoder(RemoteCLIPEncoder(server_url))
-    crops = [
-        np.zeros((12, 12, 3), dtype=np.uint8),
-        np.full((12, 12, 3), 255, dtype=np.uint8),
-    ]
-    people = [
-        {"id": "first", "label": "person", "position": [1.0, 0.0, 0.0]},
-        {"id": "intended", "label": "person", "position": [2.0, 0.0, 0.0]},
-    ]
-
-    assert tracker.select_by_clip("person in blue", crops, people) == 1
-    assert tracker.status()["id"] == "intended"
-
-    clip_text_payloads = [
-        payload
-        for path, payload in requests
-        if path == "/embed" and payload is not None and payload["kind"] == "clip_text"
-    ]
-    assert [payload["texts"] for payload in clip_text_payloads] == [["person in blue"]]
-
-
-def test_remote_chat_keeps_identity_evidence_images_in_order(vision_service) -> None:
-    server_url, requests = vision_service
-    client = RemoteVisionClient(server_url)
-
-    def image(value: int) -> np.ndarray:
-        return np.full((12, 12, 3), value, dtype=np.uint8)
-
-    verdict, candidate_id = asyncio.run(
-        verify_candidate(
-            "person in blue",
-            image(200),
-            "candidate-7",
-            client.chat,
-            reference_crop_bgr=image(20),
-            reference_crops_bgr=[image(40), image(60)],
-            candidate_crops_bgr=[image(100), image(120), image(140)],
-        )
-    )
-
-    assert (verdict, candidate_id) == ("MATCH", "candidate-7")
-    chat_payload = next(payload for path, payload in requests if path == "/chat")
-    content = chat_payload["messages"][0]["content"]
-    image_urls = [
-        item["image_url"]["url"]
-        for item in content
-        if item.get("type") == "image_url"
-    ]
-    assert len(image_urls) == 6
-    decoded_means = []
-    for image_url in image_urls:
-        encoded = base64.b64decode(image_url.split(",", 1)[1])
-        decoded = cv2.imdecode(np.frombuffer(encoded, dtype=np.uint8), cv2.IMREAD_COLOR)
-        assert decoded is not None
-        decoded_means.append(float(decoded.mean()))
-    np.testing.assert_allclose(decoded_means, [20, 40, 60, 100, 120, 140], atol=2.0)
 
 
 def test_runtime_detection_dino_dict_summary_omits_raw_vectors() -> None:

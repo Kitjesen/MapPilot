@@ -7,7 +7,6 @@ from pathlib import Path
 import pytest
 import yaml
 
-from decision.modules.visual_servo import VisualServoModule
 from lingtu.assembly.compile_plan import (
     compile_profile_run_plan,
     host_builder_from_run_plan,
@@ -276,24 +275,6 @@ def test_perception_receives_explicit_selected_odometry() -> None:
     ) in localization_wires
 
 
-def test_visual_servo_does_not_reach_into_perception_for_an_encoder() -> None:
-    class _Encoder:
-        def encode_text(self, values):
-            return values
-
-        def encode_image(self, image):
-            return image
-
-    class _Perception:
-        image_encoder = _Encoder()
-
-    visual_servo = VisualServoModule()
-    visual_servo.on_system_modules({"PerceptionModule": _Perception()})
-
-    assert not hasattr(visual_servo, "_perception_module")
-    assert visual_servo._person_tracker.has_image_selector is False
-
-
 def test_sim_run_plan_builds_complete_sim_scene_detector_spec(monkeypatch) -> None:
     monkeypatch.setattr(
         ProcessArtifact,
@@ -356,22 +337,6 @@ def test_sim_run_plan_forces_sim_scene_over_explicit_detector_override(monkeypat
     assert detector.world == (
         "sim/packages/worlds/industrial_park/physics/industrial_park_scene.xml"
     )
-
-
-def test_visual_servo_wires_nav_state() -> None:
-    """VisualServoModule receives NavigationState on host.bus for E-STOP handling."""
-    from lingtu.assembly.host.wiring.semantic import visual_servo_specs
-
-    context = build_wiring_context(
-        {"GatewayModule", "PerceptionModule", "VisualServoModule", "nav.goals", "host.bus"},
-        driver_module="ThunderDriver",
-        slam_profile="native_dds",
-    )
-    wires = {
-        (spec.out_module, spec.out_port, spec.in_module, spec.in_port)
-        for spec in visual_servo_specs(context)
-    }
-    assert ("host.bus", "navigation_state", "VisualServoModule", "navigation_state") in wires
 
 
 def test_real_plan_uses_robot_detector(monkeypatch) -> None:

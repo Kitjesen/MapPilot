@@ -125,7 +125,7 @@ class GatewayModule(Module, layer=6):
     """HTTP/WebSocket gateway with typed APIs and thread-safe telemetry.
 
     In:  odometry, scene_graph, navigation_state
-    Out: instruction, servo_target, mode_cmd
+    Out: instruction, mode_cmd
     """
 
     _RUNTIME_CACHE_ATTRS = frozenset(
@@ -172,7 +172,6 @@ class GatewayModule(Module, layer=6):
     # Canonical T_map_from_odom; converts odom coordinates into map coordinates.
     map_odom_tf: In[dict]
     scene_graph: In[SceneGraph]
-    visual_servo_status: In[dict]
     navigation_state: In[NavigationState]
     navigation_goal_status: In[NavigationGoalStatus]
     exploration_run_event: In[ExplorationRunEvent]
@@ -190,7 +189,6 @@ class GatewayModule(Module, layer=6):
 
     # -- Outputs (client commands ->modules) --------------------------------
     instruction: Out[str]
-    servo_target: Out[str]
     mode_cmd: Out[str]
 
     def __init__(
@@ -531,11 +529,6 @@ class GatewayModule(Module, layer=6):
         from gateway.services.event_handlers import handle_scene_graph
 
         handle_scene_graph(self, sg)
-
-    def _on_visual_servo_status(self, status: dict) -> None:
-        from gateway.services.event_handlers import handle_visual_servo_status
-
-        handle_visual_servo_status(self, status)
 
     def _on_navigation_state(self, state: NavigationState) -> None:
         from gateway.navigation.status import handle_navigation_state

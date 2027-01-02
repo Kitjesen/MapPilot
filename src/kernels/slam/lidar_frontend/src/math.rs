@@ -124,6 +124,156 @@ pub fn quat_wxyz_to_rot(q_wxyz: [f64; 4]) -> Option<[[f64; 3]; 3]> {
     ])
 }
 
+/// Unrolled register-resident Rutishauser cyclic Jacobi eigensolver for 3x3 real symmetric
+/// matrices, producing bit-identical rotations, ascending eigenvalues, and canonical column
+/// signs to `sym_eigen::<3>` without loop or array-indexing overhead.
+pub fn sym_eigen_3x3(mat: &[[f64; 3]; 3]) -> Option<([f64; 3], [[f64; 3]; 3])> {
+    if !(mat[0][0].is_finite()
+        && mat[0][1].is_finite()
+        && mat[0][2].is_finite()
+        && mat[1][0].is_finite()
+        && mat[1][1].is_finite()
+        && mat[1][2].is_finite()
+        && mat[2][0].is_finite()
+        && mat[2][1].is_finite()
+        && mat[2][2].is_finite())
+    {
+        return None;
+    }
+    let mut a00 = mat[0][0];
+    let mut a11 = mat[1][1];
+    let mut a22 = mat[2][2];
+    let mut a01 = 0.5 * (mat[0][1] + mat[1][0]);
+    let mut a02 = 0.5 * (mat[0][2] + mat[2][0]);
+    let mut a12 = 0.5 * (mat[1][2] + mat[2][1]);
+
+    let mut v00 = 1.0_f64;
+    let mut v01 = 0.0_f64;
+    let mut v02 = 0.0_f64;
+    let mut v10 = 0.0_f64;
+    let mut v11 = 1.0_f64;
+    let mut v12 = 0.0_f64;
+    let mut v20 = 0.0_f64;
+    let mut v21 = 0.0_f64;
+    let mut v22 = 1.0_f64;
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn jacobi_rot(
+        app: &mut f64,
+        aqq: &mut f64,
+        apq: &mut f64,
+        arp: &mut f64,
+        arq: &mut f64,
+        v0p: &mut f64,
+        v0q: &mut f64,
+        v1p: &mut f64,
+        v1q: &mut f64,
+        v2p: &mut f64,
+        v2q: &mut f64,
+    ) {
+        let g = *apq;
+        if g == 0.0 {
+            return;
+        }
+        let diff = *aqq - *app;
+        let t = if g.abs() * 1e18 < diff.abs() {
+            g / diff
+        } else {
+            let phi = diff / (2.0 * g);
+            let denom = phi.abs() + (1.0 + phi * phi).sqrt();
+            if phi < 0.0 {
+                -1.0 / denom
+            } else {
+                1.0 / denom
+            }
+        };
+        let c = 1.0 / (1.0 + t * t).sqrt();
+        let s = t * c;
+        let tau = s / (1.0 + c);
+        let h = t * g;
+        *app -= h;
+        *aqq += h;
+        *apq = 0.0;
+
+        let rp = *arp;
+        let rq = *arq;
+        *arp = rp - s * (rq + tau * rp);
+        *arq = rq + s * (rp - tau * rq);
+
+        let (p0, q0) = (*v0p, *v0q);
+        *v0p = p0 - s * (q0 + tau * p0);
+        *v0q = q0 + s * (p0 - tau * q0);
+        let (p1, q1) = (*v1p, *v1q);
+        *v1p = p1 - s * (q1 + tau * p1);
+        *v1q = q1 + s * (p1 - tau * q1);
+        let (p2, q2) = (*v2p, *v2q);
+        *v2p = p2 - s * (q2 + tau * p2);
+        *v2q = q2 + s * (p2 - tau * q2);
+    }
+
+    let mut converged = false;
+    for _ in 0..60 {
+        let max_off = a01.abs().max(a02.abs()).max(a12.abs());
+        let max_diag = a00.abs().max(a11.abs()).max(a22.abs());
+        if max_off == 0.0 || max_off <= 2.0 * f64::EPSILON * max_diag {
+            converged = true;
+            break;
+        }
+        jacobi_rot(
+            &mut a00, &mut a11, &mut a01, &mut a02, &mut a12,
+            &mut v00, &mut v01, &mut v10, &mut v11, &mut v20, &mut v21,
+        );
+        jacobi_rot(
+            &mut a00, &mut a22, &mut a02, &mut a01, &mut a12,
+            &mut v00, &mut v02, &mut v10, &mut v12, &mut v20, &mut v22,
+        );
+        jacobi_rot(
+            &mut a11, &mut a22, &mut a12, &mut a01, &mut a02,
+            &mut v01, &mut v02, &mut v11, &mut v12, &mut v21, &mut v22,
+        );
+    }
+    if !converged || !(a00.is_finite() && a11.is_finite() && a22.is_finite()) {
+        return None;
+    }
+
+    let mut evals = [a00, a11, a22];
+    let mut v = [[v00, v01, v02], [v10, v11, v12], [v20, v21, v22]];
+
+    // Unrolled 3-element sorting network (ascending, preserving column association).
+    let mut swap_cols = |i: usize, j: usize| {
+        if evals[i] > evals[j] {
+            evals.swap(i, j);
+            v[0].swap(i, j);
+            v[1].swap(i, j);
+            v[2].swap(i, j);
+        }
+    };
+    swap_cols(0, 1);
+    swap_cols(1, 2);
+    swap_cols(0, 1);
+
+    for col in 0..3 {
+        let a0 = v[0][col].abs();
+        let a1 = v[1][col].abs();
+        let a2 = v[2][col].abs();
+        let best_row = if a1 > a0 {
+            if a2 > a1 { 2 } else { 1 }
+        } else if a2 > a0 {
+            2
+        } else {
+            0
+        };
+        if v[best_row][col] < 0.0 {
+            v[0][col] = -v[0][col];
+            v[1][col] = -v[1][col];
+            v[2][col] = -v[2][col];
+        }
+    }
+
+    Some((evals, v))
+}
+
 /// Rutishauser cyclic Jacobi eigensolver for small fixed-size real symmetric matrices.
 /// Returns `(eigenvalues, eigenvectors)` with eigenvalues sorted ascending and
 /// `eigenvectors[row][col]` holding orthonormal column `col` for `eigenvalues[col]`.

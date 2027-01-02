@@ -9,6 +9,7 @@
 //! bounded 3D voxel region growing that excludes local ground support and aborts
 //! on large static structures.
 
+use std::cell::RefCell;
 use std::f32::consts::{FRAC_PI_2, PI};
 
 use crate::deskew::{LtSlamExtrinsic, LtSlamPoint};
@@ -33,9 +34,14 @@ const MAX_RECORD_RANGE_SQ: f32 = MAX_RECORD_RANGE_M * MAX_RECORD_RANGE_M;
 const MAX_QUERY_RANGE_M: f32 = 20.0;
 const MAX_QUERY_RANGE_SQ: f32 = MAX_QUERY_RANGE_M * MAX_QUERY_RANGE_M;
 const MAX_HISTORY_RANGE_M: f32 = 35.0;
+const MAX_HISTORY_RANGE_SQ: f32 = MAX_HISTORY_RANGE_M * MAX_HISTORY_RANGE_M;
+
+const EMPTY_DEPTH: f32 = 1.0e30;
+const VALID_DEPTH_MAX: f32 = 1.0e29;
 
 const DEPTH_MARGIN_BASE_M: f32 = 0.35;
 const DEPTH_MARGIN_REL: f32 = 0.04;
+const DEPTH_MARGIN_SCALE: f32 = 1.0 + DEPTH_MARGIN_REL;
 const MIN_PATCH_VALID_BINS: u8 = 2;
 const MIN_WARMUP_VOTES: u8 = 2;
 const MIN_DYNAMIC_VOTES: u8 = 3;
@@ -83,51 +89,63 @@ struct RgVoxel {
     max_xyz: [f32; 3],
 }
 
-// Max error < 0.28 deg (0.28 bin); record and classify share this mapping,
-// avoiding libm `atan2f` overhead on embedded ARM CPUs.
+// Branchless single-division rational spherical projection reusing `dx^2, dy^2, dz^2`:
+// `(y/x) / (1 + 0.28125*(y/x)^2) == (x*y) / (x^2 + 0.28125*y^2)`.
+// Eliminates all octant branches, halves f32 divisions, and rejects out-of-range /
+// out-of-elevation points before computing azimuth or `sqrt(r_sq)`.
 #[inline(always)]
-fn fast_atan2(y: f32, x: f32) -> f32 {
-    let ax = x.abs();
-    let ay = y.abs();
-    if ax >= ay {
-        if ax == 0.0 {
-            return 0.0;
-        }
-        let z = y / x;
-        let a = z / (1.0 + 0.28125 * z * z);
-        if x < 0.0 {
-            if y >= 0.0 { a + PI } else { a - PI }
-        } else {
-            a
-        }
-    } else {
-        let z = x / y;
-        let a = -z / (1.0 + 0.28125 * z * z);
-        if y >= 0.0 { a + FRAC_PI_2 } else { a - FRAC_PI_2 }
-    }
-}
-
-#[inline(always)]
-fn spherical_bin(dx: f32, dy: f32, dz: f32) -> Option<(usize, f32)> {
-    let r_xy_sq = dx * dx + dy * dy;
-    let r_sq = r_xy_sq + dz * dz;
-    if !(r_sq >= MIN_RANGE_SQ && r_sq <= MAX_RECORD_RANGE_SQ) {
+fn spherical_bin_range(dx: f32, dy: f32, dz: f32, max_range_sq: f32) -> Option<(usize, f32)> {
+    let dx2 = dx * dx;
+    let dy2 = dy * dy;
+    let r_xy_sq = dx2 + dy2;
+    let dz2 = dz * dz;
+    let r_sq = r_xy_sq + dz2;
+    if !(r_sq >= MIN_RANGE_SQ && r_sq <= max_range_sq) {
         return None;
     }
-    let r = r_sq.sqrt();
     let r_xy = r_xy_sq.sqrt();
-    let el_f = (fast_atan2(dz, r_xy) - EL_MIN_RAD) * INV_STEP_RAD;
+    let swap_el = dz2 > r_xy_sq;
+    let rxy_dz = r_xy * dz;
+    let el_num = if swap_el { -rxy_dz } else { rxy_dz };
+    let el_den = if swap_el {
+        dz2 + 0.28125 * r_xy_sq
+    } else {
+        r_xy_sq + 0.28125 * dz2
+    };
+    let el_off = if swap_el {
+        if dz >= 0.0 { FRAC_PI_2 } else { -FRAC_PI_2 }
+    } else {
+        0.0
+    };
+    let el_f = (el_num / el_den + el_off - EL_MIN_RAD) * INV_STEP_RAD;
     if !(el_f >= 0.0 && el_f < EL_BINS as f32) {
         return None;
     }
-    let az_f = (fast_atan2(dy, dx) + PI) * INV_STEP_RAD;
+
+    // `el in [-26 deg, +64 deg)` and `r >= 0.5 m` guarantees `r_xy_sq >= 0.048 > 0.0`.
+    let swap_az = dy2 > dx2;
+    let xy = dx * dy;
+    let az_num = if swap_az { -xy } else { xy };
+    let az_den = if swap_az {
+        dy2 + 0.28125 * dx2
+    } else {
+        dx2 + 0.28125 * dy2
+    };
+    let az_off = if swap_az {
+        if dy >= 0.0 { FRAC_PI_2 } else { -FRAC_PI_2 }
+    } else if dx < 0.0 {
+        if dy >= 0.0 { PI } else { -PI }
+    } else {
+        0.0
+    };
+    let az_f = (az_num / az_den + az_off + PI) * INV_STEP_RAD;
     let az = if az_f < 0.0 {
         AZ_BINS - 1
     } else {
         let b = az_f as usize;
         if b >= AZ_BINS { 0 } else { b }
     };
-    Some((el_f as usize * AZ_BINS + az, r))
+    Some((el_f as usize * AZ_BINS + az, r_sq.sqrt()))
 }
 
 #[inline]
@@ -152,6 +170,7 @@ fn world_lidar_pose(
 }
 
 // Separable 3x3 minimum + valid-bin count over wrapped azimuth and clamped elevation.
+// Peels wrap/edge columns and uses finite sentinel `EMPTY_DEPTH` so interior loops vectorize.
 fn compute_patch_min(
     raw_min: &[f32],
     row_min: &mut [f32],
@@ -163,46 +182,102 @@ fn compute_patch_min(
         let raw = &raw_min[base..base + AZ_BINS];
         let rmin = &mut row_min[base..base + AZ_BINS];
         let rcnt = &mut row_cnt[base..base + AZ_BINS];
-        for a in 0..AZ_BINS {
-            let ap = if a == 0 { AZ_BINS - 1 } else { a - 1 };
-            let an = if a + 1 == AZ_BINS { 0 } else { a + 1 };
-            let (d0, d1, d2) = (raw[ap], raw[a], raw[an]);
+
+        let d_last = raw[AZ_BINS - 1];
+        let d_0 = raw[0];
+        let d_1 = raw[1];
+        rmin[0] = d_last.min(d_0).min(d_1);
+        rcnt[0] = u8::from(d_last < VALID_DEPTH_MAX)
+            + u8::from(d_0 < VALID_DEPTH_MAX)
+            + u8::from(d_1 < VALID_DEPTH_MAX);
+
+        for a in 1..(AZ_BINS - 1) {
+            let d0 = raw[a - 1];
+            let d1 = raw[a];
+            let d2 = raw[a + 1];
             rmin[a] = d0.min(d1).min(d2);
-            rcnt[a] = u8::from(d0.is_finite()) + u8::from(d1.is_finite()) + u8::from(d2.is_finite());
+            rcnt[a] = u8::from(d0 < VALID_DEPTH_MAX)
+                + u8::from(d1 < VALID_DEPTH_MAX)
+                + u8::from(d2 < VALID_DEPTH_MAX);
         }
+
+        let d_m2 = raw[AZ_BINS - 2];
+        rmin[AZ_BINS - 1] = d_m2.min(d_last).min(d_0);
+        rcnt[AZ_BINS - 1] = u8::from(d_m2 < VALID_DEPTH_MAX)
+            + u8::from(d_last < VALID_DEPTH_MAX)
+            + u8::from(d_0 < VALID_DEPTH_MAX);
     }
 
-    for e in 0..EL_BINS {
-        let out_row = &mut out_patch[e * AZ_BINS..(e + 1) * AZ_BINS];
-        if e == 0 || e + 1 == EL_BINS {
-            let (ea, eb) = if e == 0 { (0, 1) } else { (EL_BINS - 2, EL_BINS - 1) };
-            let ra = &row_min[ea * AZ_BINS..(ea + 1) * AZ_BINS];
-            let rb = &row_min[eb * AZ_BINS..(eb + 1) * AZ_BINS];
-            let ca = &row_cnt[ea * AZ_BINS..(ea + 1) * AZ_BINS];
-            let cb = &row_cnt[eb * AZ_BINS..(eb + 1) * AZ_BINS];
-            for a in 0..AZ_BINS {
-                out_row[a] = if ca[a] + cb[a] >= MIN_PATCH_VALID_BINS {
-                    ra[a].min(rb[a])
-                } else {
-                    0.0
-                };
-            }
-        } else {
-            let r0 = &row_min[(e - 1) * AZ_BINS..e * AZ_BINS];
-            let r1 = &row_min[e * AZ_BINS..(e + 1) * AZ_BINS];
-            let r2 = &row_min[(e + 1) * AZ_BINS..(e + 2) * AZ_BINS];
-            let c0 = &row_cnt[(e - 1) * AZ_BINS..e * AZ_BINS];
-            let c1 = &row_cnt[e * AZ_BINS..(e + 1) * AZ_BINS];
-            let c2 = &row_cnt[(e + 1) * AZ_BINS..(e + 2) * AZ_BINS];
-            for a in 0..AZ_BINS {
-                out_row[a] = if c0[a] + c1[a] + c2[a] >= MIN_PATCH_VALID_BINS {
-                    r0[a].min(r1[a]).min(r2[a])
-                } else {
-                    0.0
-                };
-            }
+    // e = 0 (clamped)
+    {
+        let out_row = &mut out_patch[0..AZ_BINS];
+        let ra = &row_min[0..AZ_BINS];
+        let rb = &row_min[AZ_BINS..2 * AZ_BINS];
+        let ca = &row_cnt[0..AZ_BINS];
+        let cb = &row_cnt[AZ_BINS..2 * AZ_BINS];
+        for a in 0..AZ_BINS {
+            out_row[a] = if ca[a] + cb[a] >= MIN_PATCH_VALID_BINS {
+                ra[a].min(rb[a])
+            } else {
+                0.0
+            };
         }
     }
+    // Interior elevation rows 1..EL_BINS-1
+    for e in 1..(EL_BINS - 1) {
+        let out_row = &mut out_patch[e * AZ_BINS..(e + 1) * AZ_BINS];
+        let r0 = &row_min[(e - 1) * AZ_BINS..e * AZ_BINS];
+        let r1 = &row_min[e * AZ_BINS..(e + 1) * AZ_BINS];
+        let r2 = &row_min[(e + 1) * AZ_BINS..(e + 2) * AZ_BINS];
+        let c0 = &row_cnt[(e - 1) * AZ_BINS..e * AZ_BINS];
+        let c1 = &row_cnt[e * AZ_BINS..(e + 1) * AZ_BINS];
+        let c2 = &row_cnt[(e + 1) * AZ_BINS..(e + 2) * AZ_BINS];
+        for a in 0..AZ_BINS {
+            out_row[a] = if c0[a] + c1[a] + c2[a] >= MIN_PATCH_VALID_BINS {
+                r0[a].min(r1[a]).min(r2[a])
+            } else {
+                0.0
+            };
+        }
+    }
+    // e = EL_BINS - 1 (clamped)
+    {
+        let e = EL_BINS - 1;
+        let out_row = &mut out_patch[e * AZ_BINS..(e + 1) * AZ_BINS];
+        let ra = &row_min[(e - 1) * AZ_BINS..e * AZ_BINS];
+        let rb = &row_min[e * AZ_BINS..(e + 1) * AZ_BINS];
+        let ca = &row_cnt[(e - 1) * AZ_BINS..e * AZ_BINS];
+        let cb = &row_cnt[e * AZ_BINS..(e + 1) * AZ_BINS];
+        for a in 0..AZ_BINS {
+            out_row[a] = if ca[a] + cb[a] >= MIN_PATCH_VALID_BINS {
+                ra[a].min(rb[a])
+            } else {
+                0.0
+            };
+        }
+    }
+}
+
+#[inline(always)]
+fn fast_floor_f32_i32(x: f32) -> i32 {
+    let i = x as i32;
+    i - i32::from(x < (i as f32))
+}
+
+#[derive(Default)]
+struct ClassifyScratch {
+    rotated: Vec<[f32; 3]>,
+    cands: Vec<(u32, [f32; 3])>,
+    table: Vec<i32>,
+    voxels: Vec<RgVoxel>,
+    next_cand: Vec<i32>,
+    seed_voxels: Vec<usize>,
+    state: Vec<u8>,
+    queue: Vec<usize>,
+}
+
+thread_local! {
+    static CLASSIFY_SCRATCH: RefCell<ClassifyScratch> = RefCell::new(ClassifyScratch::default());
 }
 
 #[inline(always)]
@@ -225,69 +300,73 @@ fn hash_voxel_key(k: i64, mask: usize) -> usize {
 // Expand confirmed dynamic seeds across connected non-ground 3D voxels in
 // gravity-aligned coordinates while blocking bleed into floors and static walls.
 fn grow_dynamic_clusters(
-    lidar_pts: &[LtSlamPoint],
-    r_wl: &[[f32; 3]; 3],
+    scratch: &mut ClassifyScratch,
     mask: &mut [bool],
 ) -> usize {
-    let mut raw_gz = [f32::INFINITY; GROUND_GRID_CELLS];
+    let mut raw_gz = [EMPTY_DEPTH; GROUND_GRID_CELLS];
+    let mut seed_cell = [false; GROUND_GRID_CELLS];
     let mut near_seed = [false; GROUND_GRID_CELLS];
 
-    for (i, p) in lidar_pts.iter().enumerate() {
-        let vx = r_wl[0][0] * p.x + r_wl[0][1] * p.y + r_wl[0][2] * p.z;
-        let vy = r_wl[1][0] * p.x + r_wl[1][1] * p.y + r_wl[1][2] * p.z;
+    for (i, &[vx, vy, vz]) in scratch.rotated.iter().enumerate() {
         let gx_f = vx + GROUND_GRID_HALF_M;
         let gy_f = vy + GROUND_GRID_HALF_M;
         if !(gx_f >= 0.0 && gx_f < GROUND_GRID_DIM as f32 && gy_f >= 0.0 && gy_f < GROUND_GRID_DIM as f32) {
             continue;
         }
-        let vz = r_wl[2][0] * p.x + r_wl[2][1] * p.y + r_wl[2][2] * p.z;
         let gx = gx_f as usize;
         let gy = gy_f as usize;
         let gi = gy * GROUND_GRID_DIM + gx;
         if vz < raw_gz[gi] {
             raw_gz[gi] = vz;
         }
-        if mask[i] {
+        if mask[i] && !seed_cell[gi] {
+            seed_cell[gi] = true;
             let x0 = gx.saturating_sub(SEED_TILE_PAD);
             let x1 = (gx + SEED_TILE_PAD).min(GROUND_GRID_DIM - 1);
             let y0 = gy.saturating_sub(SEED_TILE_PAD);
             let y1 = (gy + SEED_TILE_PAD).min(GROUND_GRID_DIM - 1);
             for yy in y0..=y1 {
                 let row = yy * GROUND_GRID_DIM;
-                for xx in x0..=x1 {
-                    near_seed[row + xx] = true;
-                }
+                near_seed[row + x0..=row + x1].fill(true);
             }
         }
     }
 
-    // 3x3 minimum filter bridges the ground footprint beneath vehicles and legs.
-    let mut ground_z = [f32::INFINITY; GROUND_GRID_CELLS];
+    // Separable 3x3 minimum filter bridges the ground footprint beneath vehicles and legs.
+    let mut tmp_gz = [EMPTY_DEPTH; GROUND_GRID_CELLS];
     for gy in 0..GROUND_GRID_DIM {
-        let y0 = gy.saturating_sub(1);
-        let y1 = (gy + 1).min(GROUND_GRID_DIM - 1);
+        let row = gy * GROUND_GRID_DIM;
+        let src = &raw_gz[row..row + GROUND_GRID_DIM];
+        let dst = &mut tmp_gz[row..row + GROUND_GRID_DIM];
+        dst[0] = src[0].min(src[1]);
+        for gx in 1..(GROUND_GRID_DIM - 1) {
+            dst[gx] = src[gx - 1].min(src[gx]).min(src[gx + 1]);
+        }
+        dst[GROUND_GRID_DIM - 1] = src[GROUND_GRID_DIM - 2].min(src[GROUND_GRID_DIM - 1]);
+    }
+    let mut ground_z = [EMPTY_DEPTH; GROUND_GRID_CELLS];
+    for gx in 0..GROUND_GRID_DIM {
+        ground_z[gx] = tmp_gz[gx].min(tmp_gz[GROUND_GRID_DIM + gx]);
+    }
+    for gy in 1..(GROUND_GRID_DIM - 1) {
+        let r0 = &tmp_gz[(gy - 1) * GROUND_GRID_DIM..gy * GROUND_GRID_DIM];
+        let r1 = &tmp_gz[gy * GROUND_GRID_DIM..(gy + 1) * GROUND_GRID_DIM];
+        let r2 = &tmp_gz[(gy + 1) * GROUND_GRID_DIM..(gy + 2) * GROUND_GRID_DIM];
+        let dst = &mut ground_z[gy * GROUND_GRID_DIM..(gy + 1) * GROUND_GRID_DIM];
         for gx in 0..GROUND_GRID_DIM {
-            let x0 = gx.saturating_sub(1);
-            let x1 = (gx + 1).min(GROUND_GRID_DIM - 1);
-            let mut min_z = f32::INFINITY;
-            for yy in y0..=y1 {
-                let row = yy * GROUND_GRID_DIM;
-                for xx in x0..=x1 {
-                    let z = raw_gz[row + xx];
-                    if z < min_z {
-                        min_z = z;
-                    }
-                }
-            }
-            ground_z[gy * GROUND_GRID_DIM + gx] = min_z;
+            dst[gx] = r0[gx].min(r1[gx]).min(r2[gx]);
+        }
+    }
+    {
+        let last = (GROUND_GRID_DIM - 1) * GROUND_GRID_DIM;
+        let prev = (GROUND_GRID_DIM - 2) * GROUND_GRID_DIM;
+        for gx in 0..GROUND_GRID_DIM {
+            ground_z[last + gx] = tmp_gz[prev + gx].min(tmp_gz[last + gx]);
         }
     }
 
-    let mut cands: Vec<(u32, [f32; 3])> = Vec::with_capacity(256);
-    for (i, p) in lidar_pts.iter().enumerate() {
-        let vx = r_wl[0][0] * p.x + r_wl[0][1] * p.y + r_wl[0][2] * p.z;
-        let vy = r_wl[1][0] * p.x + r_wl[1][1] * p.y + r_wl[1][2] * p.z;
-        let vz = r_wl[2][0] * p.x + r_wl[2][1] * p.y + r_wl[2][2] * p.z;
+    scratch.cands.clear();
+    for (i, &[vx, vy, vz]) in scratch.rotated.iter().enumerate() {
         let r_sq = vx * vx + vy * vy + vz * vz;
         if !(r_sq >= MIN_RANGE_SQ && r_sq <= RG_MAX_RANGE_SQ) {
             continue;
@@ -302,28 +381,37 @@ fn grow_dynamic_clusters(
             continue;
         }
         let gz = ground_z[gi];
-        if gz.is_finite() && (vz - gz) < GROUND_EXCLUSION_M {
+        if gz < VALID_DEPTH_MAX && (vz - gz) < GROUND_EXCLUSION_M {
             continue;
         }
-        cands.push((i as u32, [vx, vy, vz]));
+        scratch.cands.push((i as u32, [vx, vy, vz]));
     }
-    if cands.is_empty() {
+    if scratch.cands.is_empty() {
         return 0;
     }
 
-    let cap = (cands.len() * 2).next_power_of_two().max(64);
+    let n_cands = scratch.cands.len();
+    let cap = (n_cands * 2).next_power_of_two().max(64);
     let cap_mask = cap - 1;
-    let mut table = vec![-1i32; cap];
-    let mut voxels: Vec<RgVoxel> = Vec::with_capacity(cands.len());
-    let mut next_cand = vec![-1i32; cands.len()];
-    let mut seed_voxels: Vec<usize> = Vec::new();
+    scratch.table.clear();
+    scratch.table.resize(cap, -1);
+    scratch.voxels.clear();
+    scratch.next_cand.clear();
+    scratch.next_cand.resize(n_cands, -1);
+    scratch.seed_voxels.clear();
+
+    let table = &mut scratch.table;
+    let voxels = &mut scratch.voxels;
+    let next_cand = &mut scratch.next_cand;
+    let seed_voxels = &mut scratch.seed_voxels;
+    let cands = &scratch.cands;
 
     for (ci, &(pi_u32, pt)) in cands.iter().enumerate() {
         let pi = pi_u32 as usize;
         let key = pack_voxel_key(
-            (pt[0] * RG_INV_VOXEL).floor() as i32,
-            (pt[1] * RG_INV_VOXEL).floor() as i32,
-            (pt[2] * RG_INV_VOXEL).floor() as i32,
+            fast_floor_f32_i32(pt[0] * RG_INV_VOXEL),
+            fast_floor_f32_i32(pt[1] * RG_INV_VOXEL),
+            fast_floor_f32_i32(pt[2] * RG_INV_VOXEL),
         );
         let mut slot = hash_voxel_key(key, cap_mask);
         let v_idx = loop {
@@ -362,28 +450,15 @@ fn grow_dynamic_clusters(
         }
     }
 
-    let lookup = |key: i64| -> Option<usize> {
-        let mut slot = hash_voxel_key(key, cap_mask);
-        loop {
-            let cur = table[slot];
-            if cur < 0 {
-                return None;
-            }
-            let id = cur as usize;
-            if voxels[id].key == key {
-                return Some(id);
-            }
-            slot = (slot + 1) & cap_mask;
-        }
-    };
-
     // State 2 marks overflowed static structures so a second seed on the same
     // wall aborts immediately instead of carving out a truncated false cluster.
-    let mut state = vec![0u8; voxels.len()];
-    let mut queue: Vec<usize> = Vec::with_capacity(128);
+    scratch.state.clear();
+    scratch.state.resize(voxels.len(), 0);
+    let state = &mut scratch.state;
+    let queue = &mut scratch.queue;
     let mut added = 0usize;
 
-    for &sv in &seed_voxels {
+    for &sv in seed_voxels.iter() {
         if state[sv] != 0 {
             continue;
         }
@@ -423,7 +498,20 @@ fn grow_dynamic_clusters(
                         if dx == 0 && dy == 0 && dz == 0 {
                             continue;
                         }
-                        if let Some(nid) = lookup(pack_voxel_key(vx + dx, vy + dy, vz + dz)) {
+                        let nkey = pack_voxel_key(vx + dx, vy + dy, vz + dz);
+                        let mut slot = hash_voxel_key(nkey, cap_mask);
+                        let found = loop {
+                            let cur = table[slot];
+                            if cur < 0 {
+                                break None;
+                            }
+                            let nid = cur as usize;
+                            if voxels[nid].key == nkey {
+                                break Some(nid);
+                            }
+                            slot = (slot + 1) & cap_mask;
+                        };
+                        if let Some(nid) = found {
                             let st = state[nid];
                             if st == 2 {
                                 overflow = true;
@@ -440,14 +528,14 @@ fn grow_dynamic_clusters(
         }
 
         if overflow {
-            for &id in &queue {
+            for &id in queue.iter() {
                 state[id] = 2;
             }
             continue;
         }
         let ratio = (seed_vox_cnt as f32) / (queue.len().max(1) as f32);
         if seed_vox_cnt >= RG_MIN_SEED_VOXELS && ratio >= RG_MIN_SEED_RATIO {
-            for &id in &queue {
+            for &id in queue.iter() {
                 let mut cur = voxels[id].head_cand;
                 while cur >= 0 {
                     let pi = cands[cur as usize].0 as usize;
@@ -483,8 +571,8 @@ impl SphericalDynamicFilter {
     pub fn new() -> Self {
         Self {
             frames: (0..HISTORY_FRAMES).map(|_| DepthFrame::new()).collect(),
-            raw_min: vec![f32::INFINITY; GRID_CELLS],
-            row_min: vec![f32::INFINITY; GRID_CELLS],
+            raw_min: vec![EMPTY_DEPTH; GRID_CELLS],
+            row_min: vec![EMPTY_DEPTH; GRID_CELLS],
             row_cnt: vec![0; GRID_CELLS],
             head: 0,
             count: 0,
@@ -514,13 +602,13 @@ impl SphericalDynamicFilter {
         let Some((r_wl, origin_w)) = world_lidar_pose(ext, q_wxyz, p_wb) else {
             return;
         };
-        self.raw_min.fill(f32::INFINITY);
+        self.raw_min.fill(EMPTY_DEPTH);
 
         for p in lidar_pts {
             let vx = r_wl[0][0] * p.x + r_wl[0][1] * p.y + r_wl[0][2] * p.z;
             let vy = r_wl[1][0] * p.x + r_wl[1][1] * p.y + r_wl[1][2] * p.z;
             let vz = r_wl[2][0] * p.x + r_wl[2][1] * p.y + r_wl[2][2] * p.z;
-            if let Some((idx, r)) = spherical_bin(vx, vy, vz) {
+            if let Some((idx, r)) = spherical_bin_range(vx, vy, vz, MAX_RECORD_RANGE_SQ) {
                 if r < self.raw_min[idx] {
                     self.raw_min[idx] = r;
                 }
@@ -567,10 +655,18 @@ impl SphericalDynamicFilter {
         };
 
         let mut active = [0usize; QUERY_AGES.len()];
+        let mut rel_origins = [[0.0_f32; 3]; QUERY_AGES.len()];
         let mut n_act = 0usize;
         for &age in &QUERY_AGES {
             if age <= self.count {
-                active[n_act] = (self.head + HISTORY_FRAMES - age) % HISTORY_FRAMES;
+                let h_idx = (self.head + HISTORY_FRAMES - age) % HISTORY_FRAMES;
+                let fo = self.frames[h_idx].origin;
+                active[n_act] = h_idx;
+                rel_origins[n_act] = [
+                    (origin_now[0] - fo[0]) as f32,
+                    (origin_now[1] - fo[1]) as f32,
+                    (origin_now[2] - fo[2]) as f32,
+                ];
                 n_act += 1;
             }
         }
@@ -583,48 +679,55 @@ impl SphericalDynamicFilter {
             return 0;
         }
 
-        let mut flagged = 0usize;
-        for (i, p) in lidar_pts.iter().enumerate() {
-            let vx = r_wl[0][0] * p.x + r_wl[0][1] * p.y + r_wl[0][2] * p.z;
-            let vy = r_wl[1][0] * p.x + r_wl[1][1] * p.y + r_wl[1][2] * p.z;
-            let vz = r_wl[2][0] * p.x + r_wl[2][1] * p.y + r_wl[2][2] * p.z;
-            let r_cur_sq = vx * vx + vy * vy + vz * vz;
-            if !(r_cur_sq >= MIN_RANGE_SQ && r_cur_sq <= MAX_QUERY_RANGE_SQ) {
-                continue;
-            }
-            let wx = origin_now[0] + vx as f64;
-            let wy = origin_now[1] + vy as f64;
-            let wz = origin_now[2] + vz as f64;
+        let flagged = CLASSIFY_SCRATCH.with(|cell| {
+            let mut scratch_guard = cell.borrow_mut();
+            let scratch = &mut *scratch_guard;
+            scratch.rotated.clear();
+            scratch.rotated.reserve(lidar_pts.len());
 
-            let mut votes = 0u8;
-            for &h_idx in &active[..n_act] {
-                let frame = &self.frames[h_idx];
-                let dx = (wx - frame.origin[0]) as f32;
-                let dy = (wy - frame.origin[1]) as f32;
-                let dz = (wz - frame.origin[2]) as f32;
-                let Some((idx, r)) = spherical_bin(dx, dy, dz) else {
-                    continue;
-                };
-                if r > MAX_HISTORY_RANGE_M {
+            let mut flagged = 0usize;
+            for (i, p) in lidar_pts.iter().enumerate() {
+                let vx = r_wl[0][0] * p.x + r_wl[0][1] * p.y + r_wl[0][2] * p.z;
+                let vy = r_wl[1][0] * p.x + r_wl[1][1] * p.y + r_wl[1][2] * p.z;
+                let vz = r_wl[2][0] * p.x + r_wl[2][1] * p.y + r_wl[2][2] * p.z;
+                scratch.rotated.push([vx, vy, vz]);
+                let r_cur_sq = vx * vx + vy * vy + vz * vz;
+                if !(r_cur_sq >= MIN_RANGE_SQ && r_cur_sq <= MAX_QUERY_RANGE_SQ) {
                     continue;
                 }
-                let min_bg = frame.patch_min[idx];
-                if r + DEPTH_MARGIN_BASE_M + DEPTH_MARGIN_REL * r < min_bg {
-                    votes += 1;
-                    if votes >= req_votes {
+
+                let mut votes = 0u8;
+                for k in 0..n_act {
+                    let ro = rel_origins[k];
+                    if let Some((idx, r)) = spherical_bin_range(
+                        vx + ro[0],
+                        vy + ro[1],
+                        vz + ro[2],
+                        MAX_HISTORY_RANGE_SQ,
+                    ) {
+                        let min_bg = self.frames[active[k]].patch_min[idx];
+                        if DEPTH_MARGIN_BASE_M + DEPTH_MARGIN_SCALE * r < min_bg {
+                            votes += 1;
+                            if votes >= req_votes {
+                                break;
+                            }
+                        }
+                    }
+                    if votes + ((n_act - 1 - k) as u8) < req_votes {
                         break;
                     }
                 }
+                if votes >= req_votes {
+                    out_is_dynamic[i] = true;
+                    flagged += 1;
+                }
             }
-            if votes >= req_votes {
-                out_is_dynamic[i] = true;
-                flagged += 1;
-            }
-        }
 
-        if flagged > 0 {
-            flagged += grow_dynamic_clusters(lidar_pts, &r_wl, out_is_dynamic);
-        }
+            if flagged > 0 {
+                flagged += grow_dynamic_clusters(scratch, out_is_dynamic);
+            }
+            flagged
+        });
 
         let max_flagged = (lidar_pts.len() * MAX_DYNAMIC_FRACTION_PCT) / 100;
         if flagged > max_flagged || lidar_pts.len() - flagged < min_keep_points {

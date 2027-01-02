@@ -3,9 +3,11 @@
 Semantic planning is pure Python Module orchestration; native navigation owns motion execution.
 
 `src/decision/` is the Python semantic decision layer. It converts user intent
-and synchronized perception into typed task decisions, semantic targets,
-visual-servo requests, and status. It does not own sensors, SLAM, maps, global
-planning, local planning, velocity arbitration, or the robot driver.
+and synchronized perception into typed task decisions, semantic targets, and
+status. It does not own sensors, SLAM, maps, global planning, local planning,
+velocity arbitration, person following, or the robot driver. Native person
+following lives in Rust (`lingtu_follow_core` + `lingtu_follow_rt` +
+`lingtu_gateway`).
 
 Native navigation remains the authority for geometry and motion. The decision
 layer submits goals, waits for native lifecycle evidence, and reports results.
@@ -20,7 +22,6 @@ The Host assembly creates these Modules when the selected Product enables them:
 | --- | --- | --- |
 | `SemanticPlannerModule` | [semantic_planner](modules/semantic_planner/) | Current instruction, observed target, pending preview/model requests, verification, recovery and owned navigation goals. |
 | `AgentPlannerModule` | [agent_planner.py](modules/agent_planner.py) | Current `AgentRun`, cancellation and owned skill results; [AgentLoop](tasks/agent.py) holds model messages and tool progression. |
-| `VisualServoModule` | [visual_servo.py](modules/visual_servo.py) | Person reference, visual phase, Follow task records and native child goals; also retains the simpler visual Find mode. |
 | `LLMModule` | [llm.py](modules/llm.py) | Model request/response handling and client lifetime; does not own a robot task. |
 
 Assembly and port ownership are defined in:
@@ -29,11 +30,9 @@ Assembly and port ownership are defined in:
 - [semantic wires](../lingtu/assembly/host/wiring/semantic.py)
 
 `nav/semantic` in `env=real` loads RGB-D perception, semantic planning, the
-Agent stack, Follow, and native navigation. Its model declaration and process
+Agent stack, and native navigation. Its model declaration and process
 graph are product wiring, not proof that weights are installed or the target
-board is qualified. `tracking` loads perception and visual following but does
-not load `SemanticPlannerModule`.
-Inspect the resolved RunPlan before claiming a capability is active.
+board is qualified. Inspect the resolved RunPlan before claiming a capability is active.
 
 ## Current call graph
 
@@ -48,13 +47,13 @@ Explicit decompose_task ---> rules or needs_llm prompt; read-only parsing API
 
 nav.goals <----> native global/local navigation and execution
 
-PerceptionModule.observation ---> SemanticPlanner + VisualServo
+PerceptionModule.observation ---> SemanticPlanner
 Scene graph / pose / image ---> Agent and memory through separate inputs
 ```
 
-The common `SemanticObservation` input is used by `SemanticPlannerModule` and
-`VisualServoModule`. Agent context and memory still consume older separate
-scene, pose, and image inputs; they have not migrated to that contract.
+`SemanticPlannerModule` consumes `SemanticObservation`. Agent context and memory
+still consume older separate scene, pose, and image inputs; they have not
+migrated to that contract.
 
 ## Two parallel task mechanisms
 
@@ -142,28 +141,19 @@ structured object results; Agent receives the output/behavior contract in the
 tool description and JSON-encoded object results. See the
 [skill contract](../runtime/README.md#skill-contract) for the declaration boundary.
 
-Follow's external `start_follow` returns an admission receipt and requires a
-task/session query. Agent's internal `follow_person` waits for its owned domain
-result. Shared discovery does not make those two operations equivalent or expose
-the blocked raw motion tools to the Agent.
-
 ### Bot control contract
 
-Bot control crosses five owners, and each layer keeps a different reference.
+Bot control crosses three Python layers (native person following is owned by Rust `lingtu_follow_rt` + `lingtu_gateway`):
 
 | Layer | Owner | Contract |
 | --- | --- | --- |
 | Model tool list | `decision/tasks/agent.py` | Describes the motion tools the Agent may call and tells it to wait for execution evidence. |
 | Agent execution | `decision/modules/agent_planner.py` | Owns `run_id`, motion admission, pause/resume/cancel, and the Agent-owned wait. |
-| Follow domain | `decision/modules/visual_servo.py` | Owns `follow_task_id`, `product_session_id`, target selection, follow state, and native child goals. |
-| Follow records | `decision/vision/follow_tasks.py` | Retains task records, replay keys, snapshots, cancellation terminal state, and child history. |
 | External control | `gateway/mcp_server.py` and `gateway/routes/commands.py` | Exposes structured MCP and HTTP results. Admission is separate from terminal execution. |
 
-The Agent uses `run_id` for its owned task. Direct Follow control uses the pair
-`follow_task_id` and `product_session_id`. `available_operations` in visual
-status tells the Bot whether it can start, query, cancel, or stop. A result with
-`accepted=true` is a submission result until `terminal=true` and domain feedback
-confirms the requested outcome.
+The Agent uses `run_id` for its owned task. A result with `accepted=true` is a
+submission result until `terminal=true` and domain feedback confirms the
+requested outcome.
 
 | Capability | Current entry point | Current boundary |
 | --- | --- | --- |
@@ -174,62 +164,13 @@ confirms the requested outcome.
 | Object query | `detect_objects(query)` | Case-insensitive label matching in cached scene JSON; not a fresh detector call. |
 | Memory query | `query_memory(query)` | Searches available episodic/spatial/vector memory. |
 | Semantic find | `navigate_to_object(instruction)` | Enters the semantic planner and its object grounding/verification path. |
-| Agent object find | Agent `_tool_find_object` in `modules/agent_planner.py` | Sends an owned semantic instruction through the Agent's task path; it is not the MCP visual trigger. |
-| MCP visual find | `VisualServoModule.find_object(target)` | Calls the visual-mode handler with `find:<target>`; it has no find task lifecycle. |
+| Agent object find | Agent `_tool_find_object` in `modules/agent_planner.py` | Sends an owned semantic instruction through the Agent's task path. |
 | Coordinate navigation | `nav.skills.navigate_to`, `POST /api/v1/goal` | Submits a map-frame goal to native navigation. |
 | Plan preview | `POST /api/v1/navigation/plan` | Previews feasibility without publishing a goal. |
 | Native status/control | `get_navigation_status`, task status/cancel/pause/resume routes | Queries or controls native task lifecycle. |
 
 HTTP routes are in [navigation package](../gateway/navigation/) and Rust `lingtu_gateway`. MCP
 discovery and built-in read tools are in [MCP server](../gateway/mcp_server.py).
-
-## Find and Follow status
-
-Follow has a real task lifecycle:
-
-```text
-start_follow -> follow_task_id + product_session_id
-             -> get_follow_task
-             -> cancel_follow_task
-             -> cancel request -> native child terminal -> cancellation result
-```
-
-The task is retained for the Host's last 64 executions and does not recover
-after a Host restart. Camera restart or map change invalidates stale visual
-decisions and cancels owned navigation goals. Reacquisition requires existing
-identity checks, multiple views, and three consecutive observations. A native
-child arrival is not automatically the domain-level completion of Follow; the
-Follow task has its own state and status. See [testing](../../docs/testing.md)
-for evidence and limits.
-
-For the recent-paper comparison, current failure cases and proposed changes,
-review the person-tracking development notes in [the roadmap](../../docs/roadmap.md#current-delivery-cycle).
-Its paper mechanisms and external timings do not establish implemented or
-field-qualified behaviour.
-
-Follow prepares appearance features outside its lifecycle and tracking state
-locks, then checks the intent generation, observation sequence and freshness
-before committing. Encoding failure does not trigger a second inference under
-the commit lock. The generic single-person shortcut cannot bypass an appearance
-description. These are locally tested contracts; target-platform timing remains
-unqualified.
-
-When Agent starts Follow, the sustained domain wait is not charged against the
-finite Agent reasoning/action deadline. Model calls still keep their per-call
-timeout, and ordinary navigation/find actions still keep the Agent task
-deadline. Agent retains the exact `follow_task_id` and reads that same task's
-terminal domain status; it does not infer Follow success or failure from an
-expired reasoning budget. Explicit cancellation remains immediate and scoped.
-
-`VisualServoModule.find_object()` is much thinner:
-
-```text
-find_object(target) -> _on_servo_target("find:<target>") -> visual mode
-```
-
-It returns a message string and has no dedicated find task ID, task query, or
-task cancellation lifecycle. `get_servo_status()` reports the broader servo
-state. Do not describe this as the same complete lifecycle as Follow.
 
 ## Perception and semantic grounding
 
@@ -265,7 +206,7 @@ real saved production map, verified camera calibration, simulation, or a field r
 | `semantic_navigation/` | Intent/query/observation/execution/verification helpers | Used by semantic navigation; not a separate top-level Module. |
 | `tasks/` | TaskPlan, AgentLoop, and action shaping | Used, but TaskPlan and AgentLoop remain parallel. |
 | `frontiers/` | Frontier extraction/scoring and VL-Nav helpers | Algorithms and experiments; the product search path uses native semantic view queries rather than allowing this Python projection to authorize motion. |
-| `vision/` | Person tracking, VLM helpers, bbox and appearance logic | Used by visual tasks and replay tools. |
+| `vision/` | VLM scene helpers (`vlm_scene.py`) | Used by semantic grounding and agent vision queries. |
 | `llm/` | Model clients and prompt builders | Shared boundary and helper clients; Product wiring depends on RunPlan. |
 
 `FrontierScorer` and `verify_and_reselect` are not proof of a
@@ -292,10 +233,9 @@ Current memory boundaries are in [memory README](../memory/README.md), and archi
 1. [Semantic planner](modules/semantic_planner/) -- instruction, grounding, verification, and native feedback.
 2. [Agent Module](modules/agent_planner.py) and [AgentLoop](tasks/agent.py) -- the separate model/tool loop.
 3. [Decomposition](tasks/decomposition.py) -- TaskPlan and symbolic subgoals. [ActionExecutor](tasks/actions.py) shapes commands; it does not execute hardware motion.
-4. [Visual servo](modules/visual_servo.py) -- Follow and the thinner Find trigger.
-5. [semantic task stack](../lingtu/assembly/host/stacks/semantic_tasks.py) and [semantic wires](../lingtu/assembly/host/wiring/semantic.py) -- what is loaded and connected.
-6. [MCP server](../gateway/mcp_server.py) and [navigation package](../gateway/navigation/) -- external skills and HTTP boundaries.
-7. [goals](goals/), [semantic_navigation](semantic_navigation/), [frontiers](frontiers/), and [vision](vision/) -- algorithms used by runtime or documented experiments.
+4. [semantic task stack](../lingtu/assembly/host/stacks/semantic_tasks.py) and [semantic wires](../lingtu/assembly/host/wiring/semantic.py) -- what is loaded and connected.
+5. [MCP server](../gateway/mcp_server.py) and [navigation package](../gateway/navigation/) -- external skills and HTTP boundaries.
+6. [goals](goals/), [semantic_navigation](semantic_navigation/), [frontiers](frontiers/), and [vision](vision/) -- algorithms used by runtime or documented experiments.
 
 ## Product boundary
 

@@ -224,7 +224,6 @@ def test_module_keeps_the_host_builder_contract(monkeypatch: Any) -> None:
     }
     assert set(module.ports_out) == {
         "observation",
-        "follow_observation",
         "scene_graph",
         "detections_3d",
         "robot_pose",

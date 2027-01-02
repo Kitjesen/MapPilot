@@ -906,6 +906,9 @@ impl RuntimeModeController {
             let tid = follow_task_id.to_owned();
             let reason_owned = reason.to_owned();
             handle.spawn(async move {
+                // Serialize with stop_follow_coordinated so an explicit stop finishes
+                // restoring standby before returning instead of losing the lease to this task.
+                let _coord = state_cl.follow_coord_lock.lock().await;
                 state_cl
                     .mode_controller
                     .restore_follow_standby_mode(&state_cl, None, Some(&tid), &reason_owned)
@@ -1122,8 +1125,8 @@ impl RuntimeModeController {
             .reason
             .unwrap_or_else(|| format!("mode switch to {target_mode}"));
         if !preserve_visual_servo {
-            let _ = state.follow.cancel_for_mode_switch(&reason).await;
             self.clear_follow_lease();
+            let _ = state.follow.cancel_for_mode_switch(&reason).await;
         }
         let effective_avoid = req
             .teleop_local_planner
@@ -1294,8 +1297,8 @@ impl RuntimeModeController {
                 "Another mode transition is already in progress",
             )
         })?;
-        let _ = state.follow.cancel_for_mode_switch(reason).await;
         self.clear_follow_lease();
+        let _ = state.follow.cancel_for_mode_switch(reason).await;
         // Hold switching=true and wake Yunzhuo before stopping so RC cannot inject motion
         // during stop confirmation or between stop and standby transition.
         {

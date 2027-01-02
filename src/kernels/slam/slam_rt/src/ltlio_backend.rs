@@ -3676,7 +3676,7 @@ mod tests {
         assert!((s_fe.ikd_map.local_map_cube_len - 160.0).abs() < 1e-9);
         assert!(s_fe.hybrid_enabled);
         assert!((s_fe.lidar_range_sigma_m - 0.02).abs() < 1e-9);
-        assert!((s_fe.lidar_angle_sigma_deg - 0.15).abs() < 1e-9);
+        assert!((s_fe.lidar_angle_sigma_deg - 0.05).abs() < 1e-9);
         assert_eq!(s_om.max_patch_snapshots, 12_000);
         assert!((s_om.keyframe_distance_m - 0.25).abs() < 1e-9);
         assert!((s_om.keyframe_min_interval_s - 0.35).abs() < 1e-9);

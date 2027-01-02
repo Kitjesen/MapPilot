@@ -10,12 +10,12 @@
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use lingtu_map_io::common::{
-    fast_map_with_capacity, fast_set_with_capacity, format_f64_json, json_escape_into, parse_json,
-    FastHashMap, FastHashSet, LtMapPointXyz, MapError, MapResult,
+    fast_floor_i32, fast_map_with_capacity, fast_set_with_capacity, format_f64_json,
+    json_escape_into, parse_json, FastHashMap, FastHashSet, LtMapPointXyz, MapError, MapResult,
 };
 
 pub const MAP_AUDIT_FILENAME: &str = "map_audit.json";
@@ -216,11 +216,28 @@ const ANCHOR_EXTRA_OFFSETS_48: [(i32, i32, i32); 48] = [
     (-1, 1, 2), (-1, 1, -2), (-1, -1, 2), (-1, -1, -2),
 ];
 
+const AUDIT_SHARDS: usize = 16;
+
+#[inline(always)]
+fn xy_shard(cx: i32, cy: i32) -> usize {
+    (pack_xy(cx, cy).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60) as usize
+}
+
+#[inline(always)]
+fn vox_shard(key: u64) -> usize {
+    (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60) as usize
+}
+
+#[inline(always)]
+fn offset_delta(dx: i32, dy: i32, dz: i32) -> i64 {
+    ((dx as i64) << 42) + ((dy as i64) << 21) + (dz as i64)
+}
+
 struct WalkableGraph {
     cells: Vec<WalkCell>,
     by_xy: FastHashMap<u64, (u32, u32)>,
     stair_count: u64,
-    bins: FastHashMap<u64, (i32, i32, i32, u32, f32)>,
+    bin_shards: Vec<FastHashMap<u64, (i32, i32, i32, u32, f64)>>,
     min_bin_pts: u32,
 }
 
@@ -239,8 +256,19 @@ struct VoxCell {
 
 struct VoxGrid {
     cells: Vec<VoxCell>,
-    map: FastHashMap<u64, u32>,
-    pt_vox: Vec<u32>,
+    shards: Vec<FastHashMap<u64, u32>>,
+}
+
+impl VoxGrid {
+    #[inline(always)]
+    fn get(&self, key: u64) -> Option<u32> {
+        let s = if self.shards.len() == 1 {
+            0
+        } else {
+            vox_shard(key)
+        };
+        self.shards[s].get(&key).copied()
+    }
 }
 
 #[inline(always)]
@@ -264,7 +292,7 @@ fn pack_xy(cx: i32, cy: i32) -> u64 {
 
 #[inline(always)]
 fn is_finite_pt(p: &[f32; 3]) -> bool {
-    p[0].is_finite() && p[1].is_finite() && p[2].is_finite()
+    p[0].is_finite() & p[1].is_finite() & p[2].is_finite()
 }
 
 #[inline(always)]
@@ -276,84 +304,18 @@ fn round4(v: f64) -> f64 {
     }
 }
 
-fn build_walkable_graph(points: &[[f32; 3]]) -> WalkableGraph {
-    if points.is_empty() {
-        return WalkableGraph {
-            cells: Vec::new(),
-            by_xy: FastHashMap::default(),
-            stair_count: 0,
-            bins: FastHashMap::default(),
-            min_bin_pts: 2,
-        };
-    }
-
-    let inv_xy = 1.0 / WALK_CELL_XY;
-    let inv_z = 1.0 / WALK_Z_BIN;
-    let est = (points.len() / 6).clamp(64, 1 << 20);
-    let mut bins: FastHashMap<u64, (i32, i32, i32, u32, f32)> = fast_map_with_capacity(est);
-
-    for p in points {
-        if !is_finite_pt(p) {
-            continue;
-        }
-        let cx = (p[0] * inv_xy).floor() as i32;
-        let cy = (p[1] * inv_xy).floor() as i32;
-        let cz = (p[2] * inv_z).floor() as i32;
-        let Some(key) = pack_vox3(cx, cy, cz) else {
-            continue;
-        };
-        bins.entry(key)
-            .and_modify(|e| {
-                e.3 = e.3.saturating_add(1);
-                e.4 += p[2];
-            })
-            .or_insert((cx, cy, cz, 1, p[2]));
-    }
-
-    let mut min_bin_pts = 2u32;
-    let mut solid: Vec<(i32, i32, i32, f32)> = Vec::with_capacity(bins.len() / 2 + 16);
-    for &(cx, cy, cz, cnt, z_sum) in bins.values() {
-        if cnt >= 2 {
-            solid.push((cx, cy, cz, z_sum / cnt as f32));
-        }
-    }
-    if solid.is_empty() && points.len() >= 16 {
-        min_bin_pts = 1;
-        for &(cx, cy, cz, cnt, z_sum) in bins.values() {
-            solid.push((cx, cy, cz, z_sum / cnt as f32));
-        }
-    }
-    if solid.is_empty() {
-        return WalkableGraph {
-            cells: Vec::new(),
-            by_xy: FastHashMap::default(),
-            stair_count: 0,
-            bins,
-            min_bin_pts,
-        };
-    }
-
-    let mut g = finalize_walkable_from_solid(solid);
-    g.bins = bins;
-    g.min_bin_pts = min_bin_pts;
-    g
+fn audit_workers() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(2, 8)
 }
 
-fn finalize_walkable_from_solid(mut solid: Vec<(i32, i32, i32, f32)>) -> WalkableGraph {
+fn extract_slab_cells(mut solid: Vec<(i32, i32, i32, f32)>) -> Vec<WalkCell> {
     if solid.is_empty() {
-        return WalkableGraph {
-            cells: Vec::new(),
-            by_xy: FastHashMap::default(),
-            stair_count: 0,
-            bins: FastHashMap::default(),
-            min_bin_pts: 2,
-        };
+        return Vec::new();
     }
     solid.sort_unstable_by_key(|&(cx, cy, cz, _)| (cx, cy, cz));
-
     let mut cells: Vec<WalkCell> = Vec::with_capacity(solid.len() / 2 + 16);
-    let mut by_xy: FastHashMap<u64, (u32, u32)> = fast_map_with_capacity(solid.len() / 2 + 16);
-
     let mut i = 0usize;
     while i < solid.len() {
         let (cx, cy) = (solid[i].0, solid[i].1);
@@ -361,7 +323,6 @@ fn finalize_walkable_from_solid(mut solid: Vec<(i32, i32, i32, f32)>) -> Walkabl
         while j < solid.len() && solid[j].0 == cx && solid[j].1 == cy {
             j += 1;
         }
-        let col_start = cells.len() as u32;
         let mut prev_floor_z = f32::NEG_INFINITY;
         let mut seg_a = i;
         while seg_a < j {
@@ -386,54 +347,338 @@ fn finalize_walkable_from_solid(mut solid: Vec<(i32, i32, i32, f32)>) -> Walkabl
             }
             seg_a = seg_b;
         }
-        let col_end = cells.len() as u32;
-        if col_end > col_start {
-            by_xy.insert(pack_xy(cx, cy), (col_start, col_end));
+        i = j;
+    }
+    cells
+}
+
+fn finalize_cells_with_stairs(
+    mut cells: Vec<WalkCell>,
+) -> (Vec<WalkCell>, FastHashMap<u64, (u32, u32)>, u64) {
+    if cells.is_empty() {
+        return (cells, FastHashMap::default(), 0);
+    }
+    let mut by_xy: FastHashMap<u64, (u32, u32)> = fast_map_with_capacity(cells.len());
+    let mut i = 0usize;
+    while i < cells.len() {
+        let (cx, cy) = (cells[i].cx, cells[i].cy);
+        let mut j = i + 1;
+        while j < cells.len() && cells[j].cx == cx && cells[j].cy == cy {
+            j += 1;
         }
+        by_xy.insert(pack_xy(cx, cy), (i as u32, j as u32));
         i = j;
     }
 
-    let mut stair_count = 0u64;
     let n_cells = cells.len();
-    for idx in 0..n_cells {
-        let cx = cells[idx].cx;
-        let cy = cells[idx].cy;
-        let zv = cells[idx].z;
-        let mut has_up = false;
-        let mut has_dn = false;
-        for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-            let Some(&(s, e)) = by_xy.get(&pack_xy(cx + dx, cy + dy)) else {
-                continue;
-            };
-            for nb in s as usize..e as usize {
-                let dz = cells[nb].z - zv;
-                if (WALK_STAIR_MIN_DZ..=WALK_STAIR_MAX_DZ).contains(&dz) {
-                    has_up = true;
-                } else if (-WALK_STAIR_MAX_DZ..=-WALK_STAIR_MIN_DZ).contains(&dz) {
-                    has_dn = true;
+    let stair_count = if n_cells >= 32_768 {
+        let workers = audit_workers();
+        let chunk = n_cells.div_ceil(workers);
+        let cells_ref = cells.as_slice();
+        let by_xy_ref = &by_xy;
+        let flags_parts: Vec<(usize, Vec<bool>, u64)> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..n_cells)
+                .step_by(chunk)
+                .map(|start| {
+                    let end = (start + chunk).min(n_cells);
+                    s.spawn(move || {
+                        let mut flags = vec![false; end - start];
+                        let mut cnt = 0u64;
+                        for (off, idx) in (start..end).enumerate() {
+                            let cx = cells_ref[idx].cx;
+                            let cy = cells_ref[idx].cy;
+                            let zv = cells_ref[idx].z;
+                            let mut has_up = false;
+                            let mut has_dn = false;
+                            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                                let Some(&(s0, e0)) = by_xy_ref.get(&pack_xy(cx + dx, cy + dy))
+                                else {
+                                    continue;
+                                };
+                                for nb in s0 as usize..e0 as usize {
+                                    let dz = cells_ref[nb].z - zv;
+                                    if (WALK_STAIR_MIN_DZ..=WALK_STAIR_MAX_DZ).contains(&dz) {
+                                        has_up = true;
+                                    } else if (-WALK_STAIR_MAX_DZ..=-WALK_STAIR_MIN_DZ)
+                                        .contains(&dz)
+                                    {
+                                        has_dn = true;
+                                    }
+                                }
+                                if has_up && has_dn {
+                                    break;
+                                }
+                            }
+                            if has_up && has_dn {
+                                flags[off] = true;
+                                cnt += 1;
+                            }
+                        }
+                        (start, flags, cnt)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let mut total = 0u64;
+        for (start, flags, cnt) in flags_parts {
+            total += cnt;
+            for (off, is_s) in flags.into_iter().enumerate() {
+                if is_s {
+                    cells[start + off].is_stair = true;
+                }
+            }
+        }
+        total
+    } else {
+        let mut cnt = 0u64;
+        for idx in 0..n_cells {
+            let cx = cells[idx].cx;
+            let cy = cells[idx].cy;
+            let zv = cells[idx].z;
+            let mut has_up = false;
+            let mut has_dn = false;
+            for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let Some(&(s0, e0)) = by_xy.get(&pack_xy(cx + dx, cy + dy)) else {
+                    continue;
+                };
+                for nb in s0 as usize..e0 as usize {
+                    let dz = cells[nb].z - zv;
+                    if (WALK_STAIR_MIN_DZ..=WALK_STAIR_MAX_DZ).contains(&dz) {
+                        has_up = true;
+                    } else if (-WALK_STAIR_MAX_DZ..=-WALK_STAIR_MIN_DZ).contains(&dz) {
+                        has_dn = true;
+                    }
+                }
+                if has_up && has_dn {
+                    break;
                 }
             }
             if has_up && has_dn {
-                break;
+                cells[idx].is_stair = true;
+                cnt += 1;
             }
         }
-        if has_up && has_dn {
-            cells[idx].is_stair = true;
-            stair_count += 1;
-        }
+        cnt
+    };
+    (cells, by_xy, stair_count)
+}
+
+fn build_walkable_graph(points: &[[f32; 3]]) -> WalkableGraph {
+    if points.is_empty() {
+        return WalkableGraph {
+            cells: Vec::new(),
+            by_xy: FastHashMap::default(),
+            stair_count: 0,
+            bin_shards: Vec::new(),
+            min_bin_pts: 2,
+        };
     }
 
+    let inv_xy = 1.0 / WALK_CELL_XY;
+    let inv_z = 1.0 / WALK_Z_BIN;
+
+    if points.len() >= 65_536 {
+        let workers = audit_workers();
+        let chunk_len = points.len().div_ceil(workers);
+        // Pass 1: parallel L1-cached pre-aggregation into 16 XY-disjoint shards.
+        type WalkRec = (u64, i32, i32, i32, u32, f64);
+        let worker_parts: Vec<[Vec<WalkRec>; AUDIT_SHARDS]> = std::thread::scope(|s| {
+            let handles: Vec<_> = points
+                .chunks(chunk_len)
+                .map(|chunk| {
+                    s.spawn(move || {
+                        const CACHE_BITS: usize = 11;
+                        const CACHE_LEN: usize = 1 << CACHE_BITS;
+                        let mut cache =
+                            vec![(u64::MAX, 0i32, 0i32, 0i32, 0u32, 0.0f64); CACHE_LEN];
+                        let cap = (chunk.len() / (AUDIT_SHARDS * 6)).max(64);
+                        let mut shards: [Vec<WalkRec>; AUDIT_SHARDS] =
+                            std::array::from_fn(|_| Vec::with_capacity(cap));
+                        for p in chunk {
+                            if !is_finite_pt(p) {
+                                continue;
+                            }
+                            let cx = fast_floor_i32(p[0] * inv_xy);
+                            let cy = fast_floor_i32(p[1] * inv_xy);
+                            let cz = fast_floor_i32(p[2] * inv_z);
+                            let Some(key) = pack_vox3(cx, cy, cz) else {
+                                continue;
+                            };
+                            let slot_idx = ((key.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                                >> (64 - CACHE_BITS))
+                                as usize;
+                            let slot = &mut cache[slot_idx];
+                            if slot.0 == key {
+                                slot.4 = slot.4.saturating_add(1);
+                                slot.5 += p[2] as f64;
+                            } else {
+                                if slot.0 != u64::MAX {
+                                    shards[xy_shard(slot.1, slot.2)].push(*slot);
+                                }
+                                *slot = (key, cx, cy, cz, 1, p[2] as f64);
+                            }
+                        }
+                        for slot in cache {
+                            if slot.0 != u64::MAX {
+                                shards[xy_shard(slot.1, slot.2)].push(slot);
+                            }
+                        }
+                        shards
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        let mut per_shard: Vec<Vec<Vec<WalkRec>>> = (0..AUDIT_SHARDS)
+            .map(|_| Vec::with_capacity(worker_parts.len()))
+            .collect();
+        for part in worker_parts {
+            for (si, v) in part.into_iter().enumerate() {
+                per_shard[si].push(v);
+            }
+        }
+
+        // Pass 2: merge each XY shard in parallel into L2-hot HashMaps and extract slab cells.
+        let next_shard = AtomicUsize::new(0);
+        let in_slots: Vec<std::sync::Mutex<Option<Vec<Vec<WalkRec>>>>> = per_shard
+            .into_iter()
+            .map(|v| std::sync::Mutex::new(Some(v)))
+            .collect();
+        type WalkShardOut = (FastHashMap<u64, (i32, i32, i32, u32, f64)>, Vec<WalkCell>);
+        let out_slots: Vec<std::sync::Mutex<Option<WalkShardOut>>> = (0..AUDIT_SHARDS)
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+        std::thread::scope(|s| {
+            let in_ref = &in_slots;
+            let out_ref = &out_slots;
+            let next_ref = &next_shard;
+            for _ in 0..workers.min(AUDIT_SHARDS) {
+                s.spawn(move || loop {
+                    let si = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if si >= AUDIT_SHARDS {
+                        break;
+                    }
+                    let bufs = in_ref[si].lock().unwrap().take().unwrap();
+                    let est: usize = bufs.iter().map(Vec::len).sum::<usize>() / 2 + 64;
+                    let mut bins: FastHashMap<u64, (i32, i32, i32, u32, f64)> =
+                        fast_map_with_capacity(est);
+                    for buf in bufs {
+                        for (key, cx, cy, cz, cnt, z_sum) in buf {
+                            bins.entry(key)
+                                .and_modify(|e| {
+                                    e.3 = e.3.saturating_add(cnt);
+                                    e.4 += z_sum;
+                                })
+                                .or_insert((cx, cy, cz, cnt, z_sum));
+                        }
+                    }
+                    let mut solid: Vec<(i32, i32, i32, f32)> =
+                        Vec::with_capacity(bins.len() / 2 + 16);
+                    for &(cx, cy, cz, cnt, z_sum) in bins.values() {
+                        if cnt >= 2 {
+                            solid.push((cx, cy, cz, (z_sum / cnt as f64) as f32));
+                        }
+                    }
+                    let shard_cells = extract_slab_cells(solid);
+                    *out_ref[si].lock().unwrap() = Some((bins, shard_cells));
+                });
+            }
+        });
+
+        let mut bin_shards = Vec::with_capacity(AUDIT_SHARDS);
+        let mut all_cells = Vec::new();
+        for slot in out_slots {
+            let (bins, scells) = slot.into_inner().unwrap().unwrap();
+            bin_shards.push(bins);
+            all_cells.extend_from_slice(&scells);
+        }
+        let mut min_bin_pts = 2u32;
+        if all_cells.is_empty() && points.len() >= 16 {
+            min_bin_pts = 1;
+            let mut solid = Vec::new();
+            for shard in &bin_shards {
+                for &(cx, cy, cz, cnt, z_sum) in shard.values() {
+                    solid.push((cx, cy, cz, (z_sum / cnt as f64) as f32));
+                }
+            }
+            all_cells = extract_slab_cells(solid);
+        }
+        let (cells, by_xy, stair_count) = finalize_cells_with_stairs(all_cells);
+        return WalkableGraph {
+            cells,
+            by_xy,
+            stair_count,
+            bin_shards,
+            min_bin_pts,
+        };
+    }
+
+    let est = (points.len() / 6).clamp(64, 1 << 20);
+    let mut bins: FastHashMap<u64, (i32, i32, i32, u32, f64)> = fast_map_with_capacity(est);
+
+    for p in points {
+        if !is_finite_pt(p) {
+            continue;
+        }
+        let cx = fast_floor_i32(p[0] * inv_xy);
+        let cy = fast_floor_i32(p[1] * inv_xy);
+        let cz = fast_floor_i32(p[2] * inv_z);
+        let Some(key) = pack_vox3(cx, cy, cz) else {
+            continue;
+        };
+        bins.entry(key)
+            .and_modify(|e| {
+                e.3 = e.3.saturating_add(1);
+                e.4 += p[2] as f64;
+            })
+            .or_insert((cx, cy, cz, 1, p[2] as f64));
+    }
+
+    let mut min_bin_pts = 2u32;
+    let mut solid: Vec<(i32, i32, i32, f32)> = Vec::with_capacity(bins.len() / 2 + 16);
+    for &(cx, cy, cz, cnt, z_sum) in bins.values() {
+        if cnt >= 2 {
+            solid.push((cx, cy, cz, (z_sum / cnt as f64) as f32));
+        }
+    }
+    if solid.is_empty() && points.len() >= 16 {
+        min_bin_pts = 1;
+        for &(cx, cy, cz, cnt, z_sum) in bins.values() {
+            solid.push((cx, cy, cz, (z_sum / cnt as f64) as f32));
+        }
+    }
+    if solid.is_empty() {
+        return WalkableGraph {
+            cells: Vec::new(),
+            by_xy: FastHashMap::default(),
+            stair_count: 0,
+            bin_shards: vec![bins],
+            min_bin_pts,
+        };
+    }
+
+    let mut g = finalize_walkable_from_solid(solid);
+    g.bin_shards = vec![bins];
+    g.min_bin_pts = min_bin_pts;
+    g
+}
+
+fn finalize_walkable_from_solid(solid: Vec<(i32, i32, i32, f32)>) -> WalkableGraph {
+    let raw_cells = extract_slab_cells(solid);
+    let (cells, by_xy, stair_count) = finalize_cells_with_stairs(raw_cells);
     WalkableGraph {
         cells,
         by_xy,
         stair_count,
-        bins: FastHashMap::default(),
+        bin_shards: Vec::new(),
         min_bin_pts: 2,
     }
 }
 
 /// Rebuilds `WalkableGraph` after removing `remove_mask` by subtracting ONLY
-/// the removed points from `walk_before.bins` (avoids re-hashing millions of points).
+/// the removed points from `walk_before.bin_shards` (avoids re-hashing millions of points).
 fn build_walkable_after_removal(
     before: &[[f32; 3]],
     walk_before: &WalkableGraph,
@@ -441,7 +686,7 @@ fn build_walkable_after_removal(
 ) -> WalkableGraph {
     let inv_xy = 1.0 / WALK_CELL_XY;
     let inv_z = 1.0 / WALK_Z_BIN;
-    let mut delta: FastHashMap<u64, (u32, f32)> = fast_map_with_capacity(256);
+    let mut delta: FastHashMap<u64, (u32, f64)> = fast_map_with_capacity(256);
     for (i, &rem) in remove_mask.iter().enumerate() {
         if !rem {
             continue;
@@ -450,9 +695,9 @@ fn build_walkable_after_removal(
         if !is_finite_pt(p) {
             continue;
         }
-        let cx = (p[0] * inv_xy).floor() as i32;
-        let cy = (p[1] * inv_xy).floor() as i32;
-        let cz = (p[2] * inv_z).floor() as i32;
+        let cx = fast_floor_i32(p[0] * inv_xy);
+        let cy = fast_floor_i32(p[1] * inv_xy);
+        let cz = fast_floor_i32(p[2] * inv_z);
         let Some(key) = pack_vox3(cx, cy, cz) else {
             continue;
         };
@@ -460,28 +705,44 @@ fn build_walkable_after_removal(
             .entry(key)
             .and_modify(|e| {
                 e.0 = e.0.saturating_add(1);
-                e.1 += p[2];
+                e.1 += p[2] as f64;
             })
-            .or_insert((1, p[2]));
+            .or_insert((1, p[2] as f64));
     }
 
     let min_pts = walk_before.min_bin_pts;
-    let mut solid: Vec<(i32, i32, i32, f32)> = Vec::with_capacity(walk_before.bins.len() / 2 + 16);
-    for (&key, &(cx, cy, cz, cnt, z_sum)) in &walk_before.bins {
-        let (rem_cnt, rem_z) = delta.get(&key).copied().unwrap_or((0, 0.0));
-        let new_cnt = cnt.saturating_sub(rem_cnt);
-        if new_cnt >= min_pts {
-            solid.push((cx, cy, cz, (z_sum - rem_z) / new_cnt as f32));
+    let total_bins: usize = walk_before.bin_shards.iter().map(FastHashMap::len).sum();
+    let mut solid: Vec<(i32, i32, i32, f32)> = Vec::with_capacity(total_bins / 2 + 16);
+    for shard in &walk_before.bin_shards {
+        for (&key, &(cx, cy, cz, cnt, z_sum)) in shard {
+            let (rem_cnt, rem_z) = delta.get(&key).copied().unwrap_or((0, 0.0));
+            let new_cnt = cnt.saturating_sub(rem_cnt);
+            if new_cnt >= min_pts {
+                solid.push((cx, cy, cz, ((z_sum - rem_z) / new_cnt as f64) as f32));
+            }
         }
     }
     finalize_walkable_from_solid(solid)
 }
 
 impl WalkableGraph {
-    #[inline]
+    #[inline(always)]
+    fn bin_get(&self, cx: i32, cy: i32, key: u64) -> Option<(i32, i32, i32, u32, f64)> {
+        if self.bin_shards.is_empty() {
+            return None;
+        }
+        let s = if self.bin_shards.len() == 1 {
+            0
+        } else {
+            xy_shard(cx, cy)
+        };
+        self.bin_shards[s].get(&key).copied()
+    }
+
+    #[inline(always)]
     fn floor_below(&self, x: f32, y: f32, z: f32) -> Option<(f32, bool)> {
-        let cx = (x / WALK_CELL_XY).floor() as i32;
-        let cy = (y / WALK_CELL_XY).floor() as i32;
+        let cx = fast_floor_i32(x * (1.0 / WALK_CELL_XY));
+        let cy = fast_floor_i32(y * (1.0 / WALK_CELL_XY));
         let &(s, e) = self.by_xy.get(&pack_xy(cx, cy))?;
         let mut best: Option<(f32, bool)> = None;
         for cell in &self.cells[s as usize..e as usize] {
@@ -495,62 +756,241 @@ impl WalkableGraph {
 
 fn build_vox_grid(points: &[[f32; 3]], walk: &WalkableGraph) -> VoxGrid {
     let inv = 1.0 / GHOST_VOX_M;
+    if points.len() >= 65_536 {
+        let workers = audit_workers();
+        let chunk_len = points.len().div_ceil(workers);
+        // Pass 1: parallel L1-cached pre-aggregation into 16 voxel shards (eliminating
+        // single-threaded 60 MB hash inserts and the 21 MB `pt_vox` array).
+        type VoxRec = (u64, i32, i32, i32, f64, f64, f64, u32);
+        let worker_parts: Vec<[Vec<VoxRec>; AUDIT_SHARDS]> = std::thread::scope(|s| {
+            let handles: Vec<_> = points
+                .chunks(chunk_len)
+                .map(|chunk| {
+                    s.spawn(move || {
+                        const CACHE_BITS: usize = 11;
+                        const CACHE_LEN: usize = 1 << CACHE_BITS;
+                        let mut cache = vec![
+                            (u64::MAX, 0i32, 0i32, 0i32, 0.0f64, 0.0f64, 0.0f64, 0u32);
+                            CACHE_LEN
+                        ];
+                        let cap = (chunk.len() / (AUDIT_SHARDS * 5)).max(64);
+                        let mut shards: [Vec<VoxRec>; AUDIT_SHARDS] =
+                            std::array::from_fn(|_| Vec::with_capacity(cap));
+                        for p in chunk {
+                            if !is_finite_pt(p) {
+                                continue;
+                            }
+                            let cx = fast_floor_i32(p[0] * inv);
+                            let cy = fast_floor_i32(p[1] * inv);
+                            let cz = fast_floor_i32(p[2] * inv);
+                            let Some(key) = pack_vox3(cx, cy, cz) else {
+                                continue;
+                            };
+                            let slot_idx = ((key.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                                >> (64 - CACHE_BITS))
+                                as usize;
+                            let slot = &mut cache[slot_idx];
+                            if slot.0 == key {
+                                slot.4 += p[0] as f64;
+                                slot.5 += p[1] as f64;
+                                slot.6 += p[2] as f64;
+                                slot.7 = slot.7.saturating_add(1);
+                            } else {
+                                if slot.0 != u64::MAX {
+                                    shards[vox_shard(slot.0)].push(*slot);
+                                }
+                                *slot = (
+                                    key,
+                                    cx,
+                                    cy,
+                                    cz,
+                                    p[0] as f64,
+                                    p[1] as f64,
+                                    p[2] as f64,
+                                    1,
+                                );
+                            }
+                        }
+                        for slot in cache {
+                            if slot.0 != u64::MAX {
+                                shards[vox_shard(slot.0)].push(slot);
+                            }
+                        }
+                        shards
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        let mut per_shard: Vec<Vec<Vec<VoxRec>>> = (0..AUDIT_SHARDS)
+            .map(|_| Vec::with_capacity(worker_parts.len()))
+            .collect();
+        for part in worker_parts {
+            for (si, v) in part.into_iter().enumerate() {
+                per_shard[si].push(v);
+            }
+        }
+
+        // Pass 2: merge each voxel shard in parallel + compute means & `floor_below` in parallel.
+        let next_shard = AtomicUsize::new(0);
+        let in_slots: Vec<std::sync::Mutex<Option<Vec<Vec<VoxRec>>>>> = per_shard
+            .into_iter()
+            .map(|v| std::sync::Mutex::new(Some(v)))
+            .collect();
+        let out_slots: Vec<std::sync::Mutex<Option<(FastHashMap<u64, u32>, Vec<VoxCell>)>>> =
+            (0..AUDIT_SHARDS)
+                .map(|_| std::sync::Mutex::new(None))
+                .collect();
+        std::thread::scope(|s| {
+            let in_ref = &in_slots;
+            let out_ref = &out_slots;
+            let next_ref = &next_shard;
+            for _ in 0..workers.min(AUDIT_SHARDS) {
+                s.spawn(move || loop {
+                    let si = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if si >= AUDIT_SHARDS {
+                        break;
+                    }
+                    let bufs = in_ref[si].lock().unwrap().take().unwrap();
+                    let est: usize = bufs.iter().map(Vec::len).sum::<usize>() / 2 + 64;
+                    let mut map: FastHashMap<u64, u32> = fast_map_with_capacity(est);
+                    let mut cells: Vec<VoxCell> = Vec::with_capacity(est);
+                    let mut sums: Vec<[f64; 3]> = Vec::with_capacity(est);
+                    for buf in bufs {
+                        for (key, cx, cy, cz, sx, sy, sz, cnt) in buf {
+                            match map.get(&key) {
+                                Some(&id) => {
+                                    let i = id as usize;
+                                    sums[i][0] += sx;
+                                    sums[i][1] += sy;
+                                    sums[i][2] += sz;
+                                    cells[i].count = cells[i].count.saturating_add(cnt);
+                                }
+                                None => {
+                                    let id = cells.len() as u32;
+                                    map.insert(key, id);
+                                    sums.push([sx, sy, sz]);
+                                    cells.push(VoxCell {
+                                        cx,
+                                        cy,
+                                        cz,
+                                        mx: 0.0,
+                                        my: 0.0,
+                                        mz: 0.0,
+                                        count: cnt,
+                                        dz: f32::NAN,
+                                        on_stair: false,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    for (c, sum) in cells.iter_mut().zip(sums.iter()) {
+                        let inv_n = 1.0 / c.count.max(1) as f64;
+                        c.mx = (sum[0] * inv_n) as f32;
+                        c.my = (sum[1] * inv_n) as f32;
+                        c.mz = (sum[2] * inv_n) as f32;
+                        if let Some((fz, on_stair)) = walk.floor_below(c.mx, c.my, c.mz) {
+                            c.dz = c.mz - fz;
+                            c.on_stair = on_stair;
+                        }
+                    }
+                    *out_ref[si].lock().unwrap() = Some((map, cells));
+                });
+            }
+        });
+
+        let mut shard_maps: Vec<FastHashMap<u64, u32>> = Vec::with_capacity(AUDIT_SHARDS);
+        let mut shard_cells_vec: Vec<Vec<VoxCell>> = Vec::with_capacity(AUDIT_SHARDS);
+        let mut offsets = [0u32; AUDIT_SHARDS];
+        let mut total_cells = 0usize;
+        for (si, slot) in out_slots.into_iter().enumerate() {
+            let (m, c) = slot.into_inner().unwrap().unwrap();
+            offsets[si] = total_cells as u32;
+            total_cells += c.len();
+            shard_maps.push(m);
+            shard_cells_vec.push(c);
+        }
+        std::thread::scope(|s| {
+            for (si, m) in shard_maps.iter_mut().enumerate() {
+                let off = offsets[si];
+                if off > 0 {
+                    s.spawn(move || {
+                        for v in m.values_mut() {
+                            *v += off;
+                        }
+                    });
+                }
+            }
+        });
+        let mut cells = Vec::with_capacity(total_cells);
+        for c in shard_cells_vec {
+            cells.extend_from_slice(&c);
+        }
+        return VoxGrid {
+            cells,
+            shards: shard_maps,
+        };
+    }
+
     let est = (points.len() / 5).clamp(64, 1 << 20);
     let mut map: FastHashMap<u64, u32> = fast_map_with_capacity(est);
     let mut cells: Vec<VoxCell> = Vec::with_capacity(est);
-    let mut pt_vox = vec![u32::MAX; points.len()];
+    let mut sums: Vec<[f64; 3]> = Vec::with_capacity(est);
 
-    for (i, p) in points.iter().enumerate() {
+    for p in points {
         if !is_finite_pt(p) {
             continue;
         }
-        let cx = (p[0] * inv).floor() as i32;
-        let cy = (p[1] * inv).floor() as i32;
-        let cz = (p[2] * inv).floor() as i32;
+        let cx = fast_floor_i32(p[0] * inv);
+        let cy = fast_floor_i32(p[1] * inv);
+        let cz = fast_floor_i32(p[2] * inv);
         let Some(key) = pack_vox3(cx, cy, cz) else {
             continue;
         };
-        let vid = match map.get(&key) {
+        match map.get(&key) {
             Some(&id) => {
-                let c = &mut cells[id as usize];
-                c.mx += p[0];
-                c.my += p[1];
-                c.mz += p[2];
-                c.count = c.count.saturating_add(1);
-                id
+                let i = id as usize;
+                sums[i][0] += p[0] as f64;
+                sums[i][1] += p[1] as f64;
+                sums[i][2] += p[2] as f64;
+                cells[i].count = cells[i].count.saturating_add(1);
             }
             None => {
                 let id = cells.len() as u32;
                 map.insert(key, id);
+                sums.push([p[0] as f64, p[1] as f64, p[2] as f64]);
                 cells.push(VoxCell {
                     cx,
                     cy,
                     cz,
-                    mx: p[0],
-                    my: p[1],
-                    mz: p[2],
+                    mx: 0.0,
+                    my: 0.0,
+                    mz: 0.0,
                     count: 1,
                     dz: f32::NAN,
                     on_stair: false,
                 });
-                id
             }
-        };
-        pt_vox[i] = vid;
+        }
     }
 
-    for c in &mut cells {
-        let inv_n = 1.0 / c.count.max(1) as f32;
-        c.mx *= inv_n;
-        c.my *= inv_n;
-        c.mz *= inv_n;
+    for (c, sum) in cells.iter_mut().zip(sums.iter()) {
+        let inv_n = 1.0 / c.count.max(1) as f64;
+        c.mx = (sum[0] * inv_n) as f32;
+        c.my = (sum[1] * inv_n) as f32;
+        c.mz = (sum[2] * inv_n) as f32;
         if let Some((fz, on_stair)) = walk.floor_below(c.mx, c.my, c.mz) {
             c.dz = c.mz - fz;
             c.on_stair = on_stair;
         }
     }
 
-    VoxGrid { cells, map, pt_vox }
+    VoxGrid {
+        cells,
+        shards: vec![map],
+    }
 }
 
 /// Detects compact mid-air components suspended 0.25..1.85 m above walkable
@@ -574,102 +1014,313 @@ fn detect_detached_ghosts(grid: &VoxGrid) -> (Vec<bool>, u64, u64) {
         return (vec![false; n], 0, 0);
     }
 
-    // Cache-compact lookup map containing only candidate voxels.
-    let mut cand_map: FastHashMap<u64, u32> = fast_map_with_capacity(cand_ids.len());
+    // Pack candidate voxels into 4x4x4 `u64` bitset blocks (12x smaller than a per-voxel
+    // HashMap, L2/L3-resident): checks all 32 neighbors in a handful of bitwise ANDs and skips
+    // `vid` lookups completely once a wall/furniture component exceeds `GHOST_MAX_VOXELS`.
+    #[derive(Clone, Copy)]
+    struct CandBlock {
+        bkey: u64,
+        occ: u64,
+        unvisited: u64,
+        base_off: u32,
+    }
+
+    let est_blocks = (cand_ids.len() / 8).max(64);
+    let mut block_map: FastHashMap<u64, u32> = fast_map_with_capacity(est_blocks);
+    let mut blocks: Vec<CandBlock> = Vec::with_capacity(est_blocks);
+    let mut cand_blk_info: Vec<(u32, u8, u32)> = Vec::with_capacity(cand_ids.len());
     for &vid in &cand_ids {
         let c = grid.cells[vid];
-        if let Some(key) = pack_vox3(c.cx, c.cy, c.cz) {
-            cand_map.insert(key, vid as u32);
+        let bx = c.cx >> 2;
+        let by = c.cy >> 2;
+        let bz = c.cz >> 2;
+        let Some(bkey) = pack_vox3(bx, by, bz) else {
+            continue;
+        };
+        let lbit = (((c.cz & 3) << 4) | ((c.cy & 3) << 2) | (c.cx & 3)) as u8;
+        let bid = match block_map.get(&bkey) {
+            Some(&id) => {
+                blocks[id as usize].occ |= 1u64 << lbit;
+                id
+            }
+            None => {
+                let id = blocks.len() as u32;
+                block_map.insert(bkey, id);
+                blocks.push(CandBlock {
+                    bkey,
+                    occ: 1u64 << lbit,
+                    unvisited: 0,
+                    base_off: 0,
+                });
+                id
+            }
+        };
+        cand_blk_info.push((bid, lbit, vid as u32));
+    }
+
+    let mut total_vids = 0u32;
+    for b in &mut blocks {
+        b.unvisited = b.occ;
+        b.base_off = total_vids;
+        total_vids += b.occ.count_ones();
+    }
+    let mut block_vids = vec![0u32; total_vids as usize];
+    for &(bid, lbit, vid) in &cand_blk_info {
+        let b = &blocks[bid as usize];
+        let rank = (b.occ & ((1u64 << lbit) - 1)).count_ones() as usize;
+        block_vids[b.base_off as usize + rank] = vid;
+    }
+
+    // Precompute exact 32-neighbor 4x4x4 block bitmasks for every local bit 0..64.
+    let mut dir_deltas = [0i64; 27];
+    for dz in -1i32..=1 {
+        for dy in -1i32..=1 {
+            for dx in -1i32..=1 {
+                let dir = ((dz + 1) * 9 + (dy + 1) * 3 + (dx + 1)) as usize;
+                dir_deltas[dir] = offset_delta(dx, dy, dz);
+            }
+        }
+    }
+    let mut nb_masks = [[0u64; 27]; 64];
+    let mut active_dirs = [0u32; 64];
+    for lz in 0i32..4 {
+        for ly in 0i32..4 {
+            for lx in 0i32..4 {
+                let lbit = ((lz << 4) | (ly << 2) | lx) as usize;
+                for &(dx, dy, dz) in &BFS_OFFSETS_32 {
+                    let nx = lx + dx;
+                    let ny = ly + dy;
+                    let nz = lz + dz;
+                    let dbx = nx >> 2;
+                    let dby = ny >> 2;
+                    let dbz = nz >> 2;
+                    let dir = ((dbz + 1) * 9 + (dby + 1) * 3 + (dbx + 1)) as usize;
+                    let nbit = (((nz & 3) << 4) | ((ny & 3) << 2) | (nx & 3)) as u32;
+                    nb_masks[lbit][dir] |= 1u64 << nbit;
+                    active_dirs[lbit] |= 1u32 << dir;
+                }
+            }
         }
     }
 
-    let mut visited = vec![false; n];
-    let mut ghost_vox = vec![false; n];
+    let mut comp_nodes: Vec<usize> = Vec::new();
+    let mut comp_ranges: Vec<(usize, usize)> = Vec::new();
     let mut comp: Vec<usize> = Vec::with_capacity(GHOST_MAX_VOXELS + 8);
-    let mut clusters = 0u64;
-    let mut ghost_pts = 0u64;
-    let clear_sq = GHOST_ANCHOR_CLEAR_M * GHOST_ANCHOR_CLEAR_M;
+    let mut queue: Vec<(u32, u8)> = Vec::with_capacity(1024);
+    const NB_UNKNOWN: u32 = u32::MAX - 1;
+    const NB_ABSENT: u32 = u32::MAX;
+    let mut cached_bid = u32::MAX;
+    let mut cached_nbs = [NB_UNKNOWN; 27];
 
-    for &seed in &cand_ids {
-        if visited[seed] {
-            continue;
+    for seed_bid in 0..blocks.len() {
+        while blocks[seed_bid].unvisited != 0 {
+            let seed_bit = blocks[seed_bid].unvisited.trailing_zeros() as u8;
+            blocks[seed_bid].unvisited &= !(1u64 << seed_bit);
+
+            comp.clear();
+            queue.clear();
+            queue.push((seed_bid as u32, seed_bit));
+            let sb = blocks[seed_bid];
+            let srank = (sb.occ & ((1u64 << seed_bit) - 1)).count_ones() as usize;
+            comp.push(block_vids[sb.base_off as usize + srank] as usize);
+
+            let mut head = 0usize;
+            let mut too_large = false;
+            while head < queue.len() {
+                let (u_bid, u_bit) = queue[head];
+                head += 1;
+                let ub_idx = u_bid as usize;
+                let u_lbit = u_bit as usize;
+
+                // Same-block 32-neighbors in a single bitwise AND (zero hash lookup).
+                let local_m = nb_masks[u_lbit][13];
+                let mut hits = blocks[ub_idx].unvisited & local_m;
+                if hits != 0 {
+                    blocks[ub_idx].unvisited &= !hits;
+                    let occ = blocks[ub_idx].occ;
+                    let base = blocks[ub_idx].base_off as usize;
+                    while hits != 0 {
+                        let b = hits.trailing_zeros() as u8;
+                        hits &= hits - 1;
+                        queue.push((u_bid, b));
+                        if !too_large {
+                            if comp.len() < GHOST_MAX_VOXELS {
+                                let rank = (occ & ((1u64 << b) - 1)).count_ones() as usize;
+                                comp.push(block_vids[base + rank] as usize);
+                            } else {
+                                too_large = true;
+                            }
+                        }
+                    }
+                }
+
+                // Cross-block 32-neighbors with per-block 27-entry L1 neighbor cache:
+                // adjacent voxels in the same 4x4x4 block reuse resolved neighbor block IDs.
+                if u_bid != cached_bid {
+                    cached_bid = u_bid;
+                    cached_nbs = [NB_UNKNOWN; 27];
+                }
+                let bkey = blocks[ub_idx].bkey;
+                let mut dirs = active_dirs[u_lbit] & !(1u32 << 13);
+                while dirs != 0 {
+                    let dir = dirs.trailing_zeros() as usize;
+                    dirs &= dirs - 1;
+                    let mut nb_bid = cached_nbs[dir];
+                    if nb_bid == NB_UNKNOWN {
+                        let nb_key = bkey.wrapping_add_signed(dir_deltas[dir]);
+                        nb_bid = block_map.get(&nb_key).copied().unwrap_or(NB_ABSENT);
+                        cached_nbs[dir] = nb_bid;
+                    }
+                    if nb_bid == NB_ABSENT {
+                        continue;
+                    }
+                    let nb_idx = nb_bid as usize;
+                    let mut nb_hits = blocks[nb_idx].unvisited & nb_masks[u_lbit][dir];
+                    if nb_hits != 0 {
+                        blocks[nb_idx].unvisited &= !nb_hits;
+                        let occ = blocks[nb_idx].occ;
+                        let base = blocks[nb_idx].base_off as usize;
+                        while nb_hits != 0 {
+                            let b = nb_hits.trailing_zeros() as u8;
+                            nb_hits &= nb_hits - 1;
+                            queue.push((nb_bid, b));
+                            if !too_large {
+                                if comp.len() < GHOST_MAX_VOXELS {
+                                    let rank = (occ & ((1u64 << b) - 1)).count_ones() as usize;
+                                    comp.push(block_vids[base + rank] as usize);
+                                } else {
+                                    too_large = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if too_large {
+                continue;
+            }
+
+            let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+            let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
+            for &u in &comp {
+                let c = grid.cells[u];
+                if c.mx < min_x {
+                    min_x = c.mx;
+                }
+                if c.mx > max_x {
+                    max_x = c.mx;
+                }
+                if c.my < min_y {
+                    min_y = c.my;
+                }
+                if c.my > max_y {
+                    max_y = c.my;
+                }
+            }
+            if (max_x - min_x).max(max_y - min_y) > GHOST_MAX_XY_SPAN {
+                continue;
+            }
+
+            let start = comp_nodes.len();
+            comp_nodes.extend_from_slice(&comp);
+            comp_ranges.push((start, comp_nodes.len()));
         }
-        comp.clear();
-        visited[seed] = true;
-        comp.push(seed);
-        let mut head = 0usize;
-        let mut too_large = false;
+    }
 
-        // 32-neighbor BFS (dx^2 + dy^2 + dz^2 <= 4 at 0.12 m -> <= 0.24 m spacing).
-        while head < comp.len() {
-            let u = comp[head];
-            head += 1;
+    let anchor_deltas: [i64; 80] = std::array::from_fn(|i| {
+        let (dx, dy, dz) = if i < 32 {
+            BFS_OFFSETS_32[i]
+        } else {
+            ANCHOR_EXTRA_OFFSETS_48[i - 32]
+        };
+        offset_delta(dx, dy, dz)
+    });
+    let safe_lim = (COORD_LIMIT - 3) as i32;
+    let clear_sq = GHOST_ANCHOR_CLEAR_M * GHOST_ANCHOR_CLEAR_M;
+    let is_unattached = |nodes: &[usize]| -> bool {
+        for &u in nodes {
             let c = grid.cells[u];
-            for &(dx, dy, dz) in &BFS_OFFSETS_32 {
-                let Some(key) = pack_vox3(c.cx + dx, c.cy + dy, c.cz + dz) else {
-                    continue;
-                };
-                let Some(&nb_u32) = cand_map.get(&key) else {
-                    continue;
-                };
-                let nb = nb_u32 as usize;
-                if !visited[nb] {
-                    visited[nb] = true;
-                    comp.push(nb);
-                    if comp.len() > GHOST_MAX_VOXELS {
-                        too_large = true;
+            if c.cx.abs() < safe_lim && c.cy.abs() < safe_lim && c.cz.abs() < safe_lim {
+                let base_key = (((c.cx as i64 + COORD_BIAS) as u64) << 42)
+                    | (((c.cy as i64 + COORD_BIAS) as u64) << 21)
+                    | ((c.cz as i64 + COORD_BIAS) as u64);
+                for &delta in &anchor_deltas {
+                    let key = base_key.wrapping_add_signed(delta);
+                    let Some(nb_u32) = grid.get(key) else {
+                        continue;
+                    };
+                    let nb = nb_u32 as usize;
+                    if is_cand[nb] {
+                        continue;
+                    }
+                    let a = grid.cells[nb];
+                    let ex = c.mx - a.mx;
+                    let ey = c.my - a.my;
+                    let ez = c.mz - a.mz;
+                    if ex * ex + ey * ey + ez * ez < clear_sq {
+                        return false;
+                    }
+                }
+            } else {
+                for &(dx, dy, dz) in BFS_OFFSETS_32.iter().chain(ANCHOR_EXTRA_OFFSETS_48.iter()) {
+                    let Some(key) = pack_vox3(c.cx + dx, c.cy + dy, c.cz + dz) else {
+                        continue;
+                    };
+                    let Some(nb_u32) = grid.get(key) else {
+                        continue;
+                    };
+                    let nb = nb_u32 as usize;
+                    if is_cand[nb] {
+                        continue;
+                    }
+                    let a = grid.cells[nb];
+                    let ex = c.mx - a.mx;
+                    let ey = c.my - a.my;
+                    let ez = c.mz - a.mz;
+                    if ex * ex + ey * ey + ez * ez < clear_sq {
+                        return false;
                     }
                 }
             }
         }
-        if too_large {
+        true
+    };
+
+    let keep_flags: Vec<bool> = if comp_ranges.len() >= 128 {
+        let workers = audit_workers();
+        let chunk = comp_ranges.len().div_ceil(workers);
+        let ranges_ref = comp_ranges.as_slice();
+        let nodes_ref = comp_nodes.as_slice();
+        let parts: Vec<Vec<bool>> = std::thread::scope(|s| {
+            let handles: Vec<_> = ranges_ref
+                .chunks(chunk)
+                .map(|rc| {
+                    s.spawn(move || {
+                        rc.iter()
+                            .map(|&(a, b)| is_unattached(&nodes_ref[a..b]))
+                            .collect::<Vec<bool>>()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        parts.into_iter().flatten().collect()
+    } else {
+        comp_ranges
+            .iter()
+            .map(|&(a, b)| is_unattached(&comp_nodes[a..b]))
+            .collect()
+    };
+
+    let mut ghost_vox = vec![false; n];
+    let mut clusters = 0u64;
+    let mut ghost_pts = 0u64;
+    for (&(a, b), ok) in comp_ranges.iter().zip(keep_flags) {
+        if !ok {
             continue;
         }
-
-        let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
-        let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
-        for &u in &comp {
-            let c = grid.cells[u];
-            min_x = min_x.min(c.mx);
-            max_x = max_x.max(c.mx);
-            min_y = min_y.min(c.my);
-            max_y = max_y.max(c.my);
-        }
-        if (max_x - min_x).max(max_y - min_y) > GHOST_MAX_XY_SPAN {
-            continue;
-        }
-
-        // Check nearest anchor offsets first (d2 <= 4, then 5..=6) for immediate early exit.
-        let mut attached = false;
-        'anchor_check: for &u in &comp {
-            let c = grid.cells[u];
-            for &(dx, dy, dz) in BFS_OFFSETS_32.iter().chain(ANCHOR_EXTRA_OFFSETS_48.iter()) {
-                let Some(key) = pack_vox3(c.cx + dx, c.cy + dy, c.cz + dz) else {
-                    continue;
-                };
-                let Some(&nb_u32) = grid.map.get(&key) else {
-                    continue;
-                };
-                let nb = nb_u32 as usize;
-                if is_cand[nb] {
-                    continue;
-                }
-                let a = grid.cells[nb];
-                let ex = c.mx - a.mx;
-                let ey = c.my - a.my;
-                let ez = c.mz - a.mz;
-                if ex * ex + ey * ey + ez * ez < clear_sq {
-                    attached = true;
-                    break 'anchor_check;
-                }
-            }
-        }
-        if attached {
-            continue;
-        }
-
         clusters += 1;
-        for &u in &comp {
+        for &u in &comp_nodes[a..b] {
             ghost_vox[u] = true;
             ghost_pts += u64::from(grid.cells[u].count);
         }
@@ -743,8 +1394,8 @@ fn detect_corridor_conflicts(
     let mut t_grid: FastHashMap<u64, Vec<usize>> =
         fast_map_with_capacity((traj_samples.len() / 2).max(16));
     for (idx, s) in traj_samples.iter().enumerate() {
-        let tx = (s[0] * inv_t).floor() as i32;
-        let ty = (s[1] * inv_t).floor() as i32;
+        let tx = fast_floor_i32(s[0] * inv_t);
+        let ty = fast_floor_i32(s[1] * inv_t);
         t_grid.entry(pack_xy(tx, ty)).or_default().push(idx);
     }
 
@@ -766,8 +1417,8 @@ fn detect_corridor_conflicts(
             continue;
         }
         let fz = c.mz - c.dz;
-        let tx = (c.mx * inv_t).floor() as i32;
-        let ty = (c.my * inv_t).floor() as i32;
+        let tx = fast_floor_i32(c.mx * inv_t);
+        let ty = fast_floor_i32(c.my * inv_t);
         'pose_search: for dx in -1..=1 {
             for dy in -1..=1 {
                 let Some(idxs) = t_grid.get(&pack_xy(tx + dx, ty + dy)) else {
@@ -826,7 +1477,7 @@ fn detect_corridor_conflicts(
                         let Some(key) = pack_vox3(c.cx + dx, c.cy + dy, c.cz + dz) else {
                             continue;
                         };
-                        let Some(&nb_u32) = grid.map.get(&key) else {
+                        let Some(nb_u32) = grid.get(key) else {
                             continue;
                         };
                         let nb = nb_u32 as usize;
@@ -866,7 +1517,7 @@ fn detect_corridor_conflicts(
                 let Some(key) = pack_vox3(c.cx + dx, c.cy + dy, c.cz + dz) else {
                     continue;
                 };
-                let Some(&nb_u32) = grid.map.get(&key) else {
+                let Some(nb_u32) = grid.get(key) else {
                     continue;
                 };
                 let a = grid.cells[nb_u32 as usize];
@@ -915,8 +1566,8 @@ fn count_sparse_holes(
     let mut missing: Vec<[f32; 3]> = Vec::new();
 
     for &s in traj_samples {
-        let cx0 = (s[0] / WALK_CELL_XY).floor() as i32;
-        let cy0 = (s[1] / WALK_CELL_XY).floor() as i32;
+        let cx0 = fast_floor_i32(s[0] * (1.0 / WALK_CELL_XY));
+        let cy0 = fast_floor_i32(s[1] * (1.0 / WALK_CELL_XY));
         let mut has_floor = false;
         'cell_search: for dx in -2..=2 {
             for dy in -2..=2 {
@@ -944,17 +1595,17 @@ fn count_sparse_holes(
         if !has_floor {
             if let Some(g) = grid {
                 let fz_est = s[2] - sensor_h;
-                let vx0 = (s[0] * inv_vox).floor() as i32;
-                let vy0 = (s[1] * inv_vox).floor() as i32;
-                let vz_lo = ((fz_est - 0.35) * inv_vox).floor() as i32;
-                let vz_hi = ((fz_est + 0.30).min(s[2] - 0.08) * inv_vox).floor() as i32;
+                let vx0 = fast_floor_i32(s[0] * inv_vox);
+                let vy0 = fast_floor_i32(s[1] * inv_vox);
+                let vz_lo = fast_floor_i32((fz_est - 0.35) * inv_vox);
+                let vz_hi = fast_floor_i32((fz_est + 0.30).min(s[2] - 0.08) * inv_vox);
                 'vox_search: for dx in -3..=3 {
                     for dy in -3..=3 {
                         for vz in vz_lo..=vz_hi {
                             let Some(key) = pack_vox3(vx0 + dx, vy0 + dy, vz) else {
                                 continue;
                             };
-                            let Some(&vid) = g.map.get(&key) else {
+                            let Some(vid) = g.get(key) else {
                                 continue;
                             };
                             if removed_vox.is_some_and(|rv| rv[vid as usize]) {
@@ -1062,15 +1713,116 @@ fn evaluate_gate_with_before(
 
     let removed_frac = removed_pts as f64 / total as f64;
     let inv_s = 1.0 / STRUCT_VOX_M;
-    // Aggregate 0.20 m structural voxels from the already-built 0.12 m VoxGrid when
-    // removal is voxel-aligned (10-20x fewer hash inserts on multi-million point clouds).
-    let mut vox_counts: FastHashMap<u64, (u32, u32)> = match grid_removed {
+    // Aggregate 0.20 m structural voxels from the already-built 0.12 m VoxGrid (parallel
+    // 16-shard reduction on large grids avoids a single-threaded 2M-entry HashMap).
+    let (solid_total, solid_kept) = match grid_removed {
+        Some((g, rem_vox)) if g.cells.len() >= 32_768 => {
+            let workers = audit_workers();
+            let chunk = g.cells.len().div_ceil(workers);
+            let cells_ref = g.cells.as_slice();
+            let worker_parts: Vec<[Vec<(u64, u32, u32)>; AUDIT_SHARDS]> =
+                std::thread::scope(|s| {
+                    let handles: Vec<_> = (0..cells_ref.len())
+                        .step_by(chunk)
+                        .map(|start| {
+                            let end = (start + chunk).min(cells_ref.len());
+                            s.spawn(move || {
+                                let cap = ((end - start) / (AUDIT_SHARDS * 2)).max(64);
+                                let mut shards: [Vec<(u64, u32, u32)>; AUDIT_SHARDS] =
+                                    std::array::from_fn(|_| Vec::with_capacity(cap));
+                                for vid in start..end {
+                                    let c = cells_ref[vid];
+                                    let cx = fast_floor_i32(c.mx * inv_s);
+                                    let cy = fast_floor_i32(c.my * inv_s);
+                                    let cz = fast_floor_i32(c.mz * inv_s);
+                                    if let Some(key) = pack_vox3(cx, cy, cz) {
+                                        let kept_inc = if rem_vox[vid] { 0 } else { c.count };
+                                        shards[vox_shard(key)].push((key, c.count, kept_inc));
+                                    }
+                                }
+                                shards
+                            })
+                        })
+                        .collect();
+                    handles.into_iter().map(|h| h.join().unwrap()).collect()
+                });
+            let mut per_shard: Vec<Vec<Vec<(u64, u32, u32)>>> = (0..AUDIT_SHARDS)
+                .map(|_| Vec::with_capacity(worker_parts.len()))
+                .collect();
+            for part in worker_parts {
+                for (si, v) in part.into_iter().enumerate() {
+                    per_shard[si].push(v);
+                }
+            }
+            let next_shard = AtomicUsize::new(0);
+            let in_slots: Vec<std::sync::Mutex<Option<Vec<Vec<(u64, u32, u32)>>>>> = per_shard
+                .into_iter()
+                .map(|v| std::sync::Mutex::new(Some(v)))
+                .collect();
+            let stats_parts: Vec<(u64, u64, u64, u64)> = std::thread::scope(|s| {
+                let in_ref = &in_slots;
+                let next_ref = &next_shard;
+                let handles: Vec<_> = (0..workers.min(AUDIT_SHARDS))
+                    .map(|_| {
+                        s.spawn(move || {
+                            let (mut st, mut sk, mut at, mut ak) = (0u64, 0u64, 0u64, 0u64);
+                            loop {
+                                let si = next_ref.fetch_add(1, Ordering::Relaxed);
+                                if si >= AUDIT_SHARDS {
+                                    break;
+                                }
+                                let bufs = in_ref[si].lock().unwrap().take().unwrap();
+                                let est = bufs.iter().map(Vec::len).sum::<usize>() / 2 + 64;
+                                let mut m: FastHashMap<u64, (u32, u32)> =
+                                    fast_map_with_capacity(est);
+                                for buf in bufs {
+                                    for (key, b_inc, k_inc) in buf {
+                                        m.entry(key)
+                                            .and_modify(|e| {
+                                                e.0 = e.0.saturating_add(b_inc);
+                                                e.1 = e.1.saturating_add(k_inc);
+                                            })
+                                            .or_insert((b_inc, k_inc));
+                                    }
+                                }
+                                at += m.len() as u64;
+                                for &(bc, kc) in m.values() {
+                                    if kc > 0 {
+                                        ak += 1;
+                                    }
+                                    if bc >= 2 {
+                                        st += 1;
+                                        if kc > 0 {
+                                            sk += 1;
+                                        }
+                                    }
+                                }
+                            }
+                            (st, sk, at, ak)
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let (mut st, mut sk, mut at, mut ak) = (0u64, 0u64, 0u64, 0u64);
+            for (a, b, c, d) in stats_parts {
+                st += a;
+                sk += b;
+                at += c;
+                ak += d;
+            }
+            if st == 0 && at > 0 {
+                (at, ak)
+            } else {
+                (st, sk)
+            }
+        }
         Some((g, rem_vox)) => {
             let mut m = fast_map_with_capacity((g.cells.len() / 2).clamp(64, 1 << 20));
             for (vid, c) in g.cells.iter().enumerate() {
-                let cx = (c.mx * inv_s).floor() as i32;
-                let cy = (c.my * inv_s).floor() as i32;
-                let cz = (c.mz * inv_s).floor() as i32;
+                let cx = fast_floor_i32(c.mx * inv_s);
+                let cy = fast_floor_i32(c.my * inv_s);
+                let cz = fast_floor_i32(c.mz * inv_s);
                 if let Some(key) = pack_vox3(cx, cy, cz) {
                     let kept_inc = if rem_vox[vid] { 0 } else { c.count };
                     m.entry(key)
@@ -1081,7 +1833,21 @@ fn evaluate_gate_with_before(
                         .or_insert((c.count, kept_inc));
                 }
             }
-            m
+            let mut st = 0u64;
+            let mut sk = 0u64;
+            for &(before_cnt, kept_cnt) in m.values() {
+                if before_cnt >= 2 {
+                    st += 1;
+                    if kept_cnt > 0 {
+                        sk += 1;
+                    }
+                }
+            }
+            if st == 0 && !m.is_empty() {
+                st = m.len() as u64;
+                sk = m.values().filter(|&&(_, k)| k > 0).count() as u64;
+            }
+            (st, sk)
         }
         None => {
             let mut m = fast_map_with_capacity((total / 8).clamp(64, 1 << 20));
@@ -1089,9 +1855,9 @@ fn evaluate_gate_with_before(
                 if !is_finite_pt(p) {
                     continue;
                 }
-                let cx = (p[0] * inv_s).floor() as i32;
-                let cy = (p[1] * inv_s).floor() as i32;
-                let cz = (p[2] * inv_s).floor() as i32;
+                let cx = fast_floor_i32(p[0] * inv_s);
+                let cy = fast_floor_i32(p[1] * inv_s);
+                let cz = fast_floor_i32(p[2] * inv_s);
                 if let Some(key) = pack_vox3(cx, cy, cz) {
                     let kept_inc = u32::from(!remove_mask[i]);
                     m.entry(key)
@@ -1102,25 +1868,23 @@ fn evaluate_gate_with_before(
                         .or_insert((1, kept_inc));
                 }
             }
-            m
+            let mut st = 0u64;
+            let mut sk = 0u64;
+            for &(before_cnt, kept_cnt) in m.values() {
+                if before_cnt >= 2 {
+                    st += 1;
+                    if kept_cnt > 0 {
+                        sk += 1;
+                    }
+                }
+            }
+            if st == 0 && !m.is_empty() {
+                st = m.len() as u64;
+                sk = m.values().filter(|&&(_, k)| k > 0).count() as u64;
+            }
+            (st, sk)
         }
     };
-
-    let mut solid_total = 0u64;
-    let mut solid_kept = 0u64;
-    for &(before_cnt, kept_cnt) in vox_counts.values() {
-        if before_cnt >= 2 {
-            solid_total += 1;
-            if kept_cnt > 0 {
-                solid_kept += 1;
-            }
-        }
-    }
-    if solid_total == 0 && !vox_counts.is_empty() {
-        solid_total = vox_counts.len() as u64;
-        solid_kept = vox_counts.values().filter(|&&(_, k)| k > 0).count() as u64;
-    }
-    vox_counts.clear();
     let struct_retention = if solid_total > 0 {
         solid_kept as f64 / solid_total as f64
     } else {
@@ -1131,7 +1895,7 @@ fn evaluate_gate_with_before(
     // Every untouched (cx, cy) column keeps identical walkable cells and stairs.
     let inv_xy = 1.0 / WALK_CELL_XY;
     let inv_z = 1.0 / WALK_Z_BIN;
-    let mut delta: FastHashMap<u64, (u32, f32)> = fast_map_with_capacity(256);
+    let mut delta: FastHashMap<u64, (i32, i32, u32, f64)> = fast_map_with_capacity(256);
     let mut touched_xy: FastHashSet<u64> = fast_set_with_capacity(256);
     for (i, &rem) in remove_mask.iter().enumerate() {
         if !rem {
@@ -1141,9 +1905,9 @@ fn evaluate_gate_with_before(
         if !is_finite_pt(p) {
             continue;
         }
-        let cx = (p[0] * inv_xy).floor() as i32;
-        let cy = (p[1] * inv_xy).floor() as i32;
-        let cz = (p[2] * inv_z).floor() as i32;
+        let cx = fast_floor_i32(p[0] * inv_xy);
+        let cy = fast_floor_i32(p[1] * inv_xy);
+        let cz = fast_floor_i32(p[2] * inv_z);
         let Some(key) = pack_vox3(cx, cy, cz) else {
             continue;
         };
@@ -1151,23 +1915,20 @@ fn evaluate_gate_with_before(
         delta
             .entry(key)
             .and_modify(|e| {
-                e.0 = e.0.saturating_add(1);
-                e.1 += p[2];
+                e.2 = e.2.saturating_add(1);
+                e.3 += p[2] as f64;
             })
-            .or_insert((1, p[2]));
+            .or_insert((cx, cy, 1, p[2] as f64));
     }
 
     let min_pts = walk_before.min_bin_pts;
     let mut any_walk_bin_changed = false;
-    for (&key, &(rem_cnt, _)) in &delta {
-        if let Some(&(cx, cy, cz, cnt, _)) = walk_before.bins.get(&key) {
+    for (&key, &(dcx, dcy, rem_cnt, _)) in &delta {
+        if let Some((cx, cy, cz, cnt, _)) = walk_before.bin_get(dcx, dcy, key) {
             let was_solid = cnt >= min_pts;
             let now_solid = cnt.saturating_sub(rem_cnt) >= min_pts;
             if was_solid != now_solid {
-                // Only affects walkable columns if this (cx, cy) has or is near walkable cells.
                 if walk_before.by_xy.contains_key(&pack_xy(cx, cy)) {
-                    // Check whether this bin's z is within any walkable layer's slab (<= 0.75 m)
-                    // or could alter slab merging.
                     let _ = cz;
                     any_walk_bin_changed = true;
                     break;
@@ -1181,14 +1942,19 @@ fn evaluate_gate_with_before(
     } else if touched_xy.len().saturating_mul(4) < walk_before.by_xy.len() {
         // Recompute ONLY the touched columns instead of sorting the entire map.
         let mut touched_solid: Vec<(i32, i32, i32, f32)> = Vec::new();
-        for (&key, &(cx, cy, cz, cnt, z_sum)) in &walk_before.bins {
-            if !touched_xy.contains(&pack_xy(cx, cy)) {
-                continue;
-            }
-            let (rem_cnt, rem_z) = delta.get(&key).copied().unwrap_or((0, 0.0));
-            let new_cnt = cnt.saturating_sub(rem_cnt);
-            if new_cnt >= min_pts {
-                touched_solid.push((cx, cy, cz, (z_sum - rem_z) / new_cnt as f32));
+        for shard in &walk_before.bin_shards {
+            for (&key, &(cx, cy, cz, cnt, z_sum)) in shard {
+                if !touched_xy.contains(&pack_xy(cx, cy)) {
+                    continue;
+                }
+                let (rem_cnt, rem_z) = delta
+                    .get(&key)
+                    .map(|e| (e.2, e.3))
+                    .unwrap_or((0, 0.0));
+                let new_cnt = cnt.saturating_sub(rem_cnt);
+                if new_cnt >= min_pts {
+                    touched_solid.push((cx, cy, cz, ((z_sum - rem_z) / new_cnt as f64) as f32));
+                }
             }
         }
         let touched_walk = finalize_walkable_from_solid(touched_solid);
@@ -1376,15 +2142,68 @@ pub fn audit_and_repair_saved_map(
     let mut remove_mask = vec![false; points.len()];
     let mut candidate_pts = 0u64;
     if has_candidates {
+        let mut removed_keys: FastHashSet<u64> = fast_set_with_capacity(
+            ((detached_ghost_pts + corridor_conflict_pts) as usize).min(1 << 18),
+        );
         for v in 0..grid.cells.len() {
             if ghost_vox[v] || corridor_vox[v] {
                 removed_vox[v] = true;
+                let c = grid.cells[v];
+                if let Some(key) = pack_vox3(c.cx, c.cy, c.cz) {
+                    removed_keys.insert(key);
+                }
             }
         }
-        for (i, &vid) in grid.pt_vox.iter().enumerate() {
-            if vid != u32::MAX && removed_vox[vid as usize] {
-                remove_mask[i] = true;
-                candidate_pts += 1;
+        let inv = 1.0 / GHOST_VOX_M;
+        if points.len() >= 65_536 && !removed_keys.is_empty() {
+            let workers = audit_workers();
+            let chunk = points.len().div_ceil(workers);
+            let keys_ref = &removed_keys;
+            let pts_ref = points.as_slice();
+            let cnts: Vec<u64> = std::thread::scope(|s| {
+                let handles: Vec<_> = remove_mask
+                    .chunks_mut(chunk)
+                    .enumerate()
+                    .map(|(ci, m_chunk)| {
+                        let start = ci * chunk;
+                        let p_chunk = &pts_ref[start..start + m_chunk.len()];
+                        s.spawn(move || {
+                            let mut c_pts = 0u64;
+                            for (dst, p) in m_chunk.iter_mut().zip(p_chunk.iter()) {
+                                if !is_finite_pt(p) {
+                                    continue;
+                                }
+                                let cx = fast_floor_i32(p[0] * inv);
+                                let cy = fast_floor_i32(p[1] * inv);
+                                let cz = fast_floor_i32(p[2] * inv);
+                                if let Some(key) = pack_vox3(cx, cy, cz) {
+                                    if keys_ref.contains(&key) {
+                                        *dst = true;
+                                        c_pts += 1;
+                                    }
+                                }
+                            }
+                            c_pts
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            candidate_pts = cnts.into_iter().sum();
+        } else if !removed_keys.is_empty() {
+            for (dst, p) in remove_mask.iter_mut().zip(points.iter()) {
+                if !is_finite_pt(p) {
+                    continue;
+                }
+                let cx = fast_floor_i32(p[0] * inv);
+                let cy = fast_floor_i32(p[1] * inv);
+                let cz = fast_floor_i32(p[2] * inv);
+                if let Some(key) = pack_vox3(cx, cy, cz) {
+                    if removed_keys.contains(&key) {
+                        *dst = true;
+                        candidate_pts += 1;
+                    }
+                }
             }
         }
     }

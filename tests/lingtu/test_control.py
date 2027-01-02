@@ -125,7 +125,6 @@ def test_compile_profile_run_plan_real_includes_full_persistent_stack(profile: s
     assert plan.host_config["enable_conversation"] is True
     assert ("SemanticPlannerModule" in plan.modules) is (profile == "semantic")
     assert ("LLMModule" in plan.modules) is (profile == "semantic")
-    assert ("VisualServoModule" in plan.modules) is (profile == "semantic")
     assert ("InspectionEvidenceModule" in plan.modules) is (profile == "semantic")
     assert ("nav.inspection" in plan.modules) is (profile == "semantic")
     assert ("inspection_evidence_capture_and_result_ack" in plan.required_capabilities) is (profile == "semantic")
@@ -192,7 +191,7 @@ def test_compile_profile_online_stack_preserves_autonomous_speed_ceiling() -> No
 def test_thunder_v4_semantic_profile_selects_bpu_and_camera_rotation() -> None:
     plan = compile_profile_run_plan("semantic", "real", robot="doso/thunder_v4")
     assert plan.host_config["detector"] == "bpu"
-    assert "VisualServoModule" in plan.modules
+    assert "SemanticPlannerModule" in plan.modules
     assert "PerceptionModule" in plan.modules
     builder = host_builder_from_run_plan(plan)
     camera_entry = next(entry for entry in builder._entries if entry.alias == "camera")

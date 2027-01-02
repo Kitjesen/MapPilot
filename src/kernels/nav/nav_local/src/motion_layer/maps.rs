@@ -98,11 +98,10 @@ impl<V: Clone> FlatVoxelMap<V> {
     }
 
     #[inline(always)]
-    fn find_entry_index(&self, packed: u64) -> Option<usize> {
+    fn find_entry_index_hashed(&self, packed: u64, h: u64) -> Option<usize> {
         if self.slots.is_empty() {
             return None;
         }
-        let h = hash_packed_key_u64(packed);
         let gen = self.gen as u64;
         let tag_gen = slot_tag_gen(self.gen, h);
         let mask = self.slots.len() - 1;
@@ -122,20 +121,21 @@ impl<V: Clone> FlatVoxelMap<V> {
         }
     }
 
-    #[inline]
-    pub(super) fn find_packed(&self, packed: u64) -> Option<&V> {
-        self.find_entry_index(packed).map(|ei| &self.entries[ei].value)
+    #[inline(always)]
+    pub(super) fn find_packed_hashed(&self, packed: u64, h: u64) -> Option<&V> {
+        self.find_entry_index_hashed(packed, h).map(|ei| &self.entries[ei].value)
     }
 
-    #[inline]
-    pub(super) fn find_packed_mut(&mut self, packed: u64) -> Option<&mut V> {
-        self.find_entry_index(packed).map(|ei| &mut self.entries[ei].value)
+    #[inline(always)]
+    pub(super) fn find_packed_mut_hashed(&mut self, packed: u64, h: u64) -> Option<&mut V> {
+        self.find_entry_index_hashed(packed, h).map(|ei| &mut self.entries[ei].value)
     }
 
-    #[inline]
-    pub(super) fn emplace_packed_index_with<F: FnOnce() -> V>(
+    #[inline(always)]
+    pub(super) fn emplace_packed_index_hashed<F: FnOnce() -> V>(
         &mut self,
         packed: u64,
+        h: u64,
         make_val: F,
     ) -> (usize, bool) {
         if self.slots.is_empty() {
@@ -143,7 +143,6 @@ impl<V: Clone> FlatVoxelMap<V> {
         } else if (self.entries.len() + 1) * 10 >= self.slots.len() * 6 {
             self.rehash(self.slots.len() * 2);
         }
-        let h = hash_packed_key_u64(packed);
         let gen = self.gen as u64;
         let tag_gen = slot_tag_gen(self.gen, h);
         let mask = self.slots.len() - 1;
@@ -171,14 +170,86 @@ impl<V: Clone> FlatVoxelMap<V> {
     }
 
     pub(super) fn erase_if<F: FnMut(&V) -> bool>(&mut self, mut pred: F) {
-        let old_len = self.entries.len();
-        self.entries.retain(|e| !pred(&e.value));
-        if self.entries.len() != old_len && !self.slots.is_empty() {
-            let target = if self.slots.len() > 4096 && self.entries.len() * 10 < self.slots.len() {
-                Self::required_capacity(self.entries.len()).max(64)
-            } else {
-                self.slots.len()
-            };
+        if self.entries.is_empty() {
+            return;
+        }
+        if self.slots.is_empty() {
+            self.entries.retain(|e| !pred(&e.value));
+            return;
+        }
+        let mask = self.slots.len() - 1;
+        let gen = self.gen;
+        let gen_u64 = gen as u64;
+        let max_inline = (self.entries.len() >> 3).max(8);
+        let mut removed = 0usize;
+        let mut i = 0usize;
+        while i < self.entries.len() {
+            if !pred(&self.entries[i].value) {
+                i += 1;
+                continue;
+            }
+            removed += 1;
+            if removed > max_inline {
+                self.entries.swap_remove(i);
+                let mut j = i;
+                while j < self.entries.len() {
+                    if pred(&self.entries[j].value) {
+                        self.entries.swap_remove(j);
+                    } else {
+                        j += 1;
+                    }
+                }
+                let target = if self.slots.len() > 4096 && self.entries.len() * 10 < self.slots.len() {
+                    Self::required_capacity(self.entries.len()).max(64)
+                } else {
+                    self.slots.len()
+                };
+                self.rehash(target);
+                return;
+            }
+            // In-place O(1) linear-probing backshift deletion avoids full-shard rehashes.
+            let packed = self.entries[i].packed;
+            let h = hash_packed_key_u64(packed);
+            let target_slot = slot_tag_gen(gen, h) | (i as u64);
+            let mut s = (h as usize) & mask;
+            while self.slots[s] != target_slot {
+                debug_assert!((self.slots[s] >> SLOT_GEN_SHIFT) == gen_u64);
+                s = (s + 1) & mask;
+            }
+            let mut hole = s;
+            let mut cur = (hole + 1) & mask;
+            loop {
+                let cs = self.slots[cur];
+                if (cs >> SLOT_GEN_SHIFT) != gen_u64 {
+                    break;
+                }
+                let c_idx = (cs & SLOT_INDEX_MASK) as usize;
+                let home = (hash_packed_key_u64(self.entries[c_idx].packed) as usize) & mask;
+                if (hole.wrapping_sub(home) & mask) < (cur.wrapping_sub(home) & mask) {
+                    self.slots[hole] = cs;
+                    hole = cur;
+                }
+                cur = (cur + 1) & mask;
+            }
+            self.slots[hole] = 0;
+
+            let last = self.entries.len() - 1;
+            self.entries.swap_remove(i);
+            if i < last {
+                let mh = hash_packed_key_u64(self.entries[i].packed);
+                let mtag = slot_tag_gen(gen, mh);
+                let old_val = mtag | (last as u64);
+                let new_val = mtag | (i as u64);
+                let mut ms = (mh as usize) & mask;
+                while self.slots[ms] != old_val {
+                    debug_assert!((self.slots[ms] >> SLOT_GEN_SHIFT) == gen_u64);
+                    ms = (ms + 1) & mask;
+                }
+                self.slots[ms] = new_val;
+            }
+        }
+        if removed > 0 && self.slots.len() > 4096 && self.entries.len() * 10 < self.slots.len() {
+            let target = Self::required_capacity(self.entries.len()).max(64);
             self.rehash(target);
         }
     }
@@ -212,9 +283,9 @@ impl<V: Clone> FlatVoxelMap<V> {
 pub(super) const HIT_SHARDS: usize = 16;
 
 #[inline(always)]
-pub(super) fn shard_for_packed(packed: u64) -> usize {
+pub(super) fn shard_from_hash(h: u64) -> usize {
     // Middle hash bits [35..32], independent of low bucket bits and high 22-bit slot tags.
-    ((hash_packed_key_u64(packed) >> 32) as usize) & (HIT_SHARDS - 1)
+    ((h >> 32) as usize) & (HIT_SHARDS - 1)
 }
 
 #[derive(Clone)]
@@ -237,6 +308,7 @@ impl<V: Clone> ShardedVoxelMap<V> {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub(super) fn packed_len(&self) -> usize {
         self.shards.iter().map(|s| s.entries.len()).sum()
@@ -244,7 +316,8 @@ impl<V: Clone> ShardedVoxelMap<V> {
 
     #[inline(always)]
     pub(super) fn find_packed(&self, packed: u64) -> Option<&V> {
-        self.shards[shard_for_packed(packed)].find_packed(packed)
+        let h = hash_packed_key_u64(packed);
+        self.shards[shard_from_hash(h)].find_packed_hashed(packed, h)
     }
 
     #[inline]
@@ -258,7 +331,8 @@ impl<V: Clone> ShardedVoxelMap<V> {
             return None;
         }
         let packed = pack_key(key);
-        self.shards[shard_for_packed(packed)].find_packed_mut(packed)
+        let h = hash_packed_key_u64(packed);
+        self.shards[shard_from_hash(h)].find_packed_mut_hashed(packed, h)
     }
 }
 
@@ -590,20 +664,227 @@ impl FreeVoxelMap {
         if (ly as u64) >= (self.sy as u64) || (lz as u64) >= (self.sz as u64) {
             return;
         }
-        let lx_min = (gx_base as i64) - (self.origin[0] as i64);
         let sx = self.sx;
+        let lx_min = (gx_base as i64) - (self.origin[0] as i64);
+        if lx_min + 64 <= 0 || lx_min >= sx as i64 {
+            return;
+        }
+        if lx_min < 0 {
+            w_pure &= u64::MAX << ((-lx_min) as u32);
+        }
+        if lx_min + 64 > sx as i64 {
+            w_pure &= (1u64 << ((sx as i64 - lx_min) as u32)) - 1;
+        }
+        if w_pure == 0 {
+            return;
+        }
         let rx = self.ring_off[0];
         let py = ring_wrap_add(self.ring_off[1], ly as usize, self.sy);
         let pz = ring_wrap_add(self.ring_off[2], lz as usize, self.sz);
         let row_base = pz * self.plane_xy + py * sx;
+        let row = &mut self.cells[row_base..row_base + sx];
+        let stamp_alive = &self.stamp_alive;
+        let stamp_counts = &mut self.stamp_counts;
+        let sid_u32 = sid as u32;
+        let sid_usize = sid as usize;
+        let fresh_val = (1u32 << 16) | sid_u32;
+        let px_base = rx as isize + lx_min as isize;
+        let mut sid_added = 0usize;
+        let mut any_zero = false;
         while w_pure != 0 {
             let tz = w_pure.trailing_zeros() as usize;
             w_pure &= w_pure - 1;
-            let lx = lx_min + tz as i64;
-            if (lx as u64) < (sx as u64) {
-                let p = row_base + ring_wrap_add(rx, lx as usize, sx);
-                self.mark_ring_cell(p, sid);
+            let s = (px_base + tz as isize) as usize;
+            let px = if s >= sx { s - sx } else { s };
+            let raw = row[px];
+            let old_id = (raw & 0xFFFF) as usize;
+            if old_id == sid_usize {
+                continue;
             }
+            if old_id == 0 || !stamp_alive[old_id] {
+                row[px] = fresh_val;
+            } else {
+                let frames = ((raw >> 16) + 1).min(u16::MAX as u32);
+                stamp_counts[old_id] -= 1;
+                if stamp_counts[old_id] == 0 {
+                    any_zero = true;
+                }
+                row[px] = (frames << 16) | sid_u32;
+            }
+            sid_added += 1;
+        }
+        if sid_added > 0 {
+            stamp_counts[sid_usize] += sid_added;
+        }
+        if any_zero {
+            self.note_stamp_freed();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn mark_free_grid_parallel(
+        &mut self,
+        seen_words: &[u64],
+        dilated_words: &[u64],
+        x0: i32,
+        y0: i32,
+        z0: i32,
+        sy_u: usize,
+        sz_u: usize,
+        row_words: usize,
+        free_z_dirty: [u64; 2],
+        stamp_id: Option<u16>,
+    ) {
+        let Some(sid) = stamp_id else {
+            return;
+        };
+        if !self.initialized || self.sz == 0 || sy_u == 0 || sz_u == 0 {
+            return;
+        }
+        let n_threads = crate::worker_pool::worker_threads();
+        if n_threads <= 1 || self.sz < 8 {
+            let plane_w = sy_u * row_words;
+            let mut wi = 0usize;
+            for kz in 0..sz_u {
+                if (free_z_dirty[kz >> 6] & (1u64 << (kz & 63))) == 0 {
+                    wi += plane_w;
+                    continue;
+                }
+                let gz = z0 + kz as i32;
+                for ky in 0..sy_u {
+                    let gy = y0 + ky as i32;
+                    for wx in 0..row_words {
+                        let w_seen = seen_words[wi];
+                        if w_seen != 0 {
+                            let w_pure = w_seen & !dilated_words[wi];
+                            if w_pure != 0 {
+                                self.mark_free_row_word(
+                                    x0 + ((wx << 6) as i32), gy, gz, w_pure, Some(sid),
+                                );
+                            }
+                        }
+                        wi += 1;
+                    }
+                }
+            }
+            return;
+        }
+
+        let (sx, sy, sz, plane_xy) = (self.sx, self.sy, self.sz, self.plane_xy);
+        let (rx, ry, rz) = (self.ring_off[0], self.ring_off[1], self.ring_off[2]);
+        let (orig_x, orig_y, orig_z) = (self.origin[0], self.origin[1], self.origin[2]);
+        let stamp_alive = &self.stamp_alive;
+        let n_stamps = self.stamp_counts.len();
+        let sid_u32 = sid as u32;
+        let sid_usize = sid as usize;
+        let fresh_val = (1u32 << 16) | sid_u32;
+        let plane_w = sy_u * row_words;
+
+        let n_lanes = n_threads.min(sz / 2).max(1);
+        let z_chunk = sz.div_ceil(n_lanes);
+        let mut lanes: Vec<(usize, &mut [u32], Vec<u32>, usize)> = Vec::with_capacity(n_lanes);
+        for (li, chunk) in self.cells.chunks_mut(z_chunk * plane_xy).enumerate() {
+            lanes.push((li * z_chunk, chunk, vec![0u32; n_stamps], 0usize));
+        }
+
+        crate::worker_pool::parallel_for_lanes(
+            &mut lanes,
+            |_, _, (pz_start, cells_chunk, local_decs, local_added)| {
+                let pz0 = *pz_start;
+                let n_pz = cells_chunk.len() / plane_xy;
+                let mut added = 0usize;
+                for rel_pz in 0..n_pz {
+                    let pz = pz0 + rel_pz;
+                    let lz = if pz >= rz { pz - rz } else { pz + sz - rz };
+                    let gz = orig_z + lz as i32;
+                    let kz_i = (gz as i64) - (z0 as i64);
+                    if (kz_i as u64) >= (sz_u as u64) {
+                        continue;
+                    }
+                    let kz = kz_i as usize;
+                    if (free_z_dirty[kz >> 6] & (1u64 << (kz & 63))) == 0 {
+                        continue;
+                    }
+                    let slice_cells = &mut cells_chunk[rel_pz * plane_xy..(rel_pz + 1) * plane_xy];
+                    let z_wi_base = kz * plane_w;
+                    for ky in 0..sy_u {
+                        let gy = y0 + ky as i32;
+                        let ly = (gy as i64) - (orig_y as i64);
+                        if (ly as u64) >= (sy as u64) {
+                            continue;
+                        }
+                        let py = ring_wrap_add(ry, ly as usize, sy);
+                        let row = &mut slice_cells[py * sx..(py + 1) * sx];
+                        let row_wi_base = z_wi_base + ky * row_words;
+                        for wx in 0..row_words {
+                            let wi = row_wi_base + wx;
+                            let w_seen = seen_words[wi];
+                            if w_seen == 0 {
+                                continue;
+                            }
+                            let mut w_pure = w_seen & !dilated_words[wi];
+                            if w_pure == 0 {
+                                continue;
+                            }
+                            let gx_base = x0 + ((wx << 6) as i32);
+                            let lx_min = (gx_base as i64) - (orig_x as i64);
+                            if lx_min + 64 <= 0 || lx_min >= sx as i64 {
+                                continue;
+                            }
+                            if lx_min < 0 {
+                                w_pure &= u64::MAX << ((-lx_min) as u32);
+                            }
+                            if lx_min + 64 > sx as i64 {
+                                w_pure &= (1u64 << ((sx as i64 - lx_min) as u32)) - 1;
+                            }
+                            if w_pure == 0 {
+                                continue;
+                            }
+                            let px_base = rx as isize + lx_min as isize;
+                            while w_pure != 0 {
+                                let tz = w_pure.trailing_zeros() as usize;
+                                w_pure &= w_pure - 1;
+                                let s = (px_base + tz as isize) as usize;
+                                let px = if s >= sx { s - sx } else { s };
+                                let raw = row[px];
+                                let old_id = (raw & 0xFFFF) as usize;
+                                if old_id == sid_usize {
+                                    continue;
+                                }
+                                if old_id == 0 || !stamp_alive[old_id] {
+                                    row[px] = fresh_val;
+                                } else {
+                                    let frames = ((raw >> 16) + 1).min(u16::MAX as u32);
+                                    local_decs[old_id] += 1;
+                                    row[px] = (frames << 16) | sid_u32;
+                                }
+                                added += 1;
+                            }
+                        }
+                    }
+                }
+                *local_added = added;
+            },
+        );
+
+        let mut total_added = 0usize;
+        let mut any_zero = false;
+        for (_, _, local_decs, local_added) in &lanes {
+            total_added += *local_added;
+            for (id, &dec) in local_decs.iter().enumerate() {
+                if dec > 0 {
+                    self.stamp_counts[id] -= dec as usize;
+                    if self.stamp_counts[id] == 0 {
+                        any_zero = true;
+                    }
+                }
+            }
+        }
+        if total_added > 0 {
+            self.stamp_counts[sid_usize] += total_added;
+        }
+        if any_zero {
+            self.note_stamp_freed();
         }
     }
 

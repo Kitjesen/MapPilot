@@ -429,8 +429,8 @@ pub fn to_key_axis(coord: f32, resolution_m: f64) -> MapResult<u32> {
 }
 
 #[inline(always)]
-fn to_key_axis_unchecked(coord: f32, resolution_m: f64) -> u32 {
-    let q = (coord as f64) / resolution_m;
+fn to_key_axis_inv(coord: f32, inv_res: f64) -> u32 {
+    let q = (coord as f64) * inv_res;
     let half = DUFO_HALF_MAX_VALUE as f64;
     if q >= -half && q < half {
         (fast_floor_i64(q) + DUFO_HALF_MAX_VALUE as i64) as u32
@@ -894,31 +894,35 @@ fn erode_wide_block_sep(
     nb_blocks: &[Option<&WideBlock>; 27],
     out_grids: &mut FastHashMap<u64, WideBlock>,
 ) {
-    let mut need_z = 0u32;
-    let mut fz = free_blk.non_zero_z;
-    while fz != 0 {
-        let sz = fz.trailing_zeros() as usize;
-        need_z |= 0b111u32 << sz;
-        fz &= fz - 1;
+    let z_below = nb_blocks[4].map_or(0u32, |b| u32::from((b.non_zero_z >> 15) & 1));
+    let z_mid = u32::from(free_blk.non_zero_z) << 1;
+    let z_above = nb_blocks[22].map_or(0u32, |b| u32::from(b.non_zero_z & 1)) << 17;
+    let z_present = z_below | z_mid | z_above;
+    let cand_z = (z_present & (z_present >> 1) & (z_present >> 2)) & 0xFFFF;
+    if cand_z == 0 {
+        return;
     }
+    let need_z = cand_z | (cand_z << 1) | (cand_z << 2);
     let mut ey = [[0u64; 16]; 18];
     let mut ey_z_nz = 0u32;
-    for zi in 0usize..18 {
-        if (need_z & (1u32 << zi)) != 0 && erode_z_slice_to_ey(nb_blocks, zi, &mut ey[zi]) {
+    let mut nz_rem = need_z;
+    while nz_rem != 0 {
+        let zi = nz_rem.trailing_zeros() as usize;
+        nz_rem &= nz_rem - 1;
+        if erode_z_slice_to_ey(nb_blocks, zi, &mut ey[zi]) {
             ey_z_nz |= 1u32 << zi;
         }
     }
-    if ey_z_nz == 0 {
+    let mut surv_z = cand_z & ey_z_nz & (ey_z_nz >> 1) & (ey_z_nz >> 2);
+    if surv_z == 0 {
         return;
     }
 
     let bkey = pack_block_key(bx, by, bz);
     let mut out_blk: Option<&mut WideBlock> = out_grids.get_mut(&bkey);
-    for sz in 0usize..16 {
-        let z_tri = 0b111u32 << sz;
-        if (ey_z_nz & z_tri) != z_tri {
-            continue;
-        }
+    while surv_z != 0 {
+        let sz = surv_z.trailing_zeros() as usize;
+        surv_z &= surv_z - 1;
         let z_base = sz << 4;
         for sy in 0usize..16 {
             let w = z_base | sy;
@@ -947,18 +951,36 @@ fn erode_block_with_lookup<'a>(
     lookup_free: impl Fn(u32, u32, u32) -> Option<&'a WideBlock>,
     out_grids: &mut FastHashMap<u64, WideBlock>,
 ) {
+    let nb_below = lookup_free(bx, by, bz.wrapping_sub(1));
+    let nb_above = lookup_free(bx, by, bz.wrapping_add(1));
+    let z_below = nb_below.map_or(0u32, |b| u32::from((b.non_zero_z >> 15) & 1));
+    let z_mid = u32::from(free_blk.non_zero_z) << 1;
+    let z_above = nb_above.map_or(0u32, |b| u32::from(b.non_zero_z & 1)) << 17;
+    let z_present = z_below | z_mid | z_above;
+    let cand_z = (z_present & (z_present >> 1) & (z_present >> 2)) & 0xFFFF;
+    if cand_z == 0 {
+        return;
+    }
+    let need_z = cand_z | (cand_z << 1) | (cand_z << 2);
     let mut nb_blocks: [Option<&WideBlock>; 27] = [None; 27];
+    nb_blocks[4] = nb_below;
+    nb_blocks[13] = Some(free_blk);
+    nb_blocks[22] = nb_above;
     for dz in -1i32..=1 {
+        if (dz == -1 && (need_z & 1) == 0) || (dz == 1 && (need_z & (1 << 17)) == 0) {
+            continue;
+        }
         let nbz = bz.wrapping_add(dz as u32);
+        let z_base = ((dz + 1) * 9) as usize;
         for dy in -1i32..=1 {
             let nby = by.wrapping_add(dy as u32);
+            let y_base = z_base + ((dy + 1) * 3) as usize;
             for dx in -1i32..=1 {
-                let idx = ((dz + 1) * 9 + (dy + 1) * 3 + (dx + 1)) as usize;
-                nb_blocks[idx] = if dx == 0 && dy == 0 && dz == 0 {
-                    Some(free_blk)
-                } else {
-                    lookup_free(bx.wrapping_add(dx as u32), nby, nbz)
-                };
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                nb_blocks[y_base + (dx + 1) as usize] =
+                    lookup_free(bx.wrapping_add(dx as u32), nby, nbz);
             }
         }
     }
@@ -1585,7 +1607,7 @@ fn ray_end_in_local(
     misses: &LocalGrid,
     ray: &GoalRay,
     origin: [f32; 3],
-    resolution_m: f64,
+    inv_res: f64,
     max_distance: f32,
     compensate_inflate_unknown: u32,
 ) -> bool {
@@ -1599,14 +1621,15 @@ fn ray_end_in_local(
         return misses.is_in_local_margin(ray.goal_key[0], ray.goal_key[1], ray.goal_key[2], 1);
     }
     let ek = [
-        to_key_axis_unchecked(origin[0] + ray.dir[0] * max_distance, resolution_m),
-        to_key_axis_unchecked(origin[1] + ray.dir[1] * max_distance, resolution_m),
-        to_key_axis_unchecked(origin[2] + ray.dir[2] * max_distance, resolution_m),
+        to_key_axis_inv(origin[0] + ray.dir[0] * max_distance, inv_res),
+        to_key_axis_inv(origin[1] + ray.dir[1] * max_distance, inv_res),
+        to_key_axis_inv(origin[2] + ray.dir[2] * max_distance, inv_res),
     ];
     misses.is_in_local_margin(ek[0], ek[1], ek[2], 1)
 }
 
-/// Fast in-window scalar DDA: no bounds checks, no overflow map branch, shared slot
+/// Fast in-window scalar DDA with register-coalesced X-run accumulation and
+/// empty-hit-word fast-path: no bounds checks, no overflow map branch, shared slot
 /// index for `hits` and `misses` (both reset to the same `origin_key`).
 #[allow(clippy::too_many_arguments)]
 fn cast_miss_ray_local(
@@ -1649,22 +1672,37 @@ fn cast_miss_ray_local(
             let mut hw = hb.words[w];
             while steps > 0 {
                 if has_x && tmx <= t_yz {
-                    while steps > 0 && tmx <= t_yz {
-                        if (hw & bit) != 0 {
-                            blk.words[w] |= acc;
-                            blk.non_zero_z = nz;
-                            break 'ray;
+                    if hw == 0 {
+                        while steps > 0 && tmx <= t_yz {
+                            steps -= 1;
+                            tmx += tdx;
+                            kx = kx.wrapping_add(sx);
+                            bit = if sx_pos { bit << 1 } else { bit >> 1 };
+                            if bit == 0 {
+                                blk.words[w] |= acc;
+                                blk.non_zero_z = nz;
+                                continue 'ray;
+                            }
+                            acc |= bit;
                         }
-                        steps -= 1;
-                        tmx += tdx;
-                        kx = kx.wrapping_add(sx);
-                        bit = if sx_pos { bit << 1 } else { bit >> 1 };
-                        if bit == 0 {
-                            blk.words[w] |= acc;
-                            blk.non_zero_z = nz;
-                            continue 'ray;
+                    } else {
+                        while steps > 0 && tmx <= t_yz {
+                            if (hw & bit) != 0 {
+                                blk.words[w] |= acc;
+                                blk.non_zero_z = nz;
+                                break 'ray;
+                            }
+                            steps -= 1;
+                            tmx += tdx;
+                            kx = kx.wrapping_add(sx);
+                            bit = if sx_pos { bit << 1 } else { bit >> 1 };
+                            if bit == 0 {
+                                blk.words[w] |= acc;
+                                blk.non_zero_z = nz;
+                                continue 'ray;
+                            }
+                            acc |= bit;
                         }
-                        acc |= bit;
                     }
                     if steps == 0 {
                         break;
@@ -2058,6 +2096,7 @@ impl ScanScratch {
         } else {
             f32::MAX
         };
+        let inv_res = 1.0_f64 / cfg.resolution_m;
         for ray in &self.goal_rays {
             if cfg.min_range_m > ray.distance || ray.distance > max_hit_dist {
                 continue;
@@ -2068,9 +2107,9 @@ impl ScanScratch {
                 ray.goal[2] - ray.dir[2] * cfg.inflate_hits_dist_m,
             ];
             let hk = [
-                to_key_axis_unchecked(hit_origin[0], cfg.resolution_m),
-                to_key_axis_unchecked(hit_origin[1], cfg.resolution_m),
-                to_key_axis_unchecked(hit_origin[2], cfg.resolution_m),
+                to_key_axis_inv(hit_origin[0], inv_res),
+                to_key_axis_inv(hit_origin[1], inv_res),
+                to_key_axis_inv(hit_origin[2], inv_res),
             ];
             let hborder = [
                 to_coord_axis(hk[0], cfg.resolution_m) - hit_origin[0],
@@ -2091,12 +2130,13 @@ impl ScanScratch {
         origin_border: [f32; 3],
     ) {
         let half = (cfg.resolution_m as f32) * 0.5_f32;
+        let inv_res = 1.0_f64 / cfg.resolution_m;
         for ray in &self.goal_rays {
             if ray_end_in_local(
                 &self.misses,
                 ray,
                 origin,
-                cfg.resolution_m,
+                inv_res,
                 cfg.max_distance,
                 cfg.compensate_inflate_unknown,
             ) {
@@ -2317,6 +2357,7 @@ impl DufoMap {
 
         self.scratch.hits.reset(origin_key);
         let half = (cfg.resolution_m as f32) * 0.5_f32;
+        let inv_res = 1.0_f64 / cfg.resolution_m;
         for ray in &self.scratch.goal_rays {
             if cfg.min_range_m > ray.distance {
                 continue;
@@ -2327,9 +2368,9 @@ impl DufoMap {
                 ray.goal[2] - ray.dir[2] * cfg.inflate_hits_dist_m,
             ];
             let hk = [
-                to_key_axis_unchecked(hit_origin[0], cfg.resolution_m),
-                to_key_axis_unchecked(hit_origin[1], cfg.resolution_m),
-                to_key_axis_unchecked(hit_origin[2], cfg.resolution_m),
+                to_key_axis_inv(hit_origin[0], inv_res),
+                to_key_axis_inv(hit_origin[1], inv_res),
+                to_key_axis_inv(hit_origin[2], inv_res),
             ];
             let hborder = [
                 to_coord_axis(hk[0], cfg.resolution_m) - hit_origin[0],
@@ -2358,7 +2399,7 @@ impl DufoMap {
                                 &local_misses,
                                 ray,
                                 origin,
-                                cfg.resolution_m,
+                                inv_res,
                                 cfg.max_distance,
                                 cfg.compensate_inflate_unknown,
                             ) {

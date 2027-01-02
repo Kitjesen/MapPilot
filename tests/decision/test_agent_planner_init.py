@@ -248,8 +248,8 @@ class _UnsafeSkillModule(Module):
         return "stopped"
 
     @skill
-    def start_follow(self, description: str) -> dict:
-        return {"accepted": True, "description": description}
+    def start_inspection(self, route_id: str) -> dict:
+        return {"accepted": True, "route_id": route_id}
 
 
 class _MetadataSkillModule(Module):
@@ -282,9 +282,9 @@ class TestAgentPlannerToolDiscovery:
 
         assert "hello" in mod._agent_tool_registry
         assert any(t["name"] == "hello" for t in mod._agent_tool_list)
-        # emergency_stop is in the blocklist
+        # emergency_stop and start_inspection are in the blocklist
         assert "emergency_stop" not in mod._agent_tool_registry
-        assert "start_follow" not in mod._agent_tool_registry
+        assert "start_inspection" not in mod._agent_tool_registry
 
     def test_tool_list_schema(self):
         mod = AgentPlannerModule(llm_backend="mock")

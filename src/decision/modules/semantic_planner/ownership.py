@@ -119,8 +119,6 @@ class _OwnershipMixin:
                 return False
             if self._instruction_cancel_requested:
                 return True
-            follow_ref = self._follow_ref
-            visual_handoff = self._visual_handoff
             attempt_id = self._attempt_id
             self._begin_symbolic_llm_instruction_epoch()
             self._instruction_owner = owner_id
@@ -129,17 +127,6 @@ class _OwnershipMixin:
             self._current_instruction = ""
             self._current_goal_pose = None
             self._cancel_owned_goals(reason)
-            if visual_handoff and follow_ref is not None:
-                self._visual_handoff = True
-                self._follow_ref = follow_ref
-                servo = self._backends.get("VisualServoModule") if self._backends else None
-                if servo is not None:
-                    servo.cancel_follow_task(follow_ref["follow_task_id"], follow_ref["product_session_id"], reason=reason)
-            elif visual_handoff:
-                # The legacy visual handoff has no correlated terminal feedback.
-                # Keep it visible as unconfirmed after requesting its stop.
-                self._visual_handoff = True
-                self.servo_target.publish("stop")
             status = self.owned_instruction_status(owner_id)
             self._scene_memory.record_action(
                 attempt_id, "cancelled" if status.get("stop_confirmed") else "cancel_requested", reason=reason,
@@ -157,8 +144,6 @@ class _OwnershipMixin:
             task = self._active_goal
             if task is None or task.terminal:
                 return {"owned": True, "accepted": False, "reason": "task_not_running", "operation": operation}
-            if self._visual_handoff:
-                return {"owned": True, "accepted": False, "reason": "visual_task_control_unavailable", "operation": operation}
             if operation == "pause" and task.state in {"paused", "pause_requested"}:
                 return {"owned": True, "accepted": False, "reason": "already_paused", "operation": operation,
                         "task_id": task.task_id}
@@ -213,34 +198,6 @@ class _OwnershipMixin:
                     "stop_confirmed": False,
                     "reason": self._instruction_cancel_reason,
                 }
-                if self._follow_ref is not None:
-                    ref = self._follow_ref
-                    result.update(
-                        follow_task_id=ref["follow_task_id"],
-                        product_session_id=ref["product_session_id"],
-                    )
-                    servo = self._backends.get("VisualServoModule") if self._backends else None
-                    if servo is None:
-                        return {**result, "state": "FOLLOW_UNAVAILABLE"}
-                    follow = servo.get_follow_task(ref["follow_task_id"], ref["product_session_id"])
-                    if follow.get("found") is not True:
-                        return {
-                            **result,
-                            "state": "FOLLOW_UNKNOWN",
-                            "reason": str(follow.get("reason") or "follow_task_unknown"),
-                        }
-                    stopped = follow.get("terminal") is True
-                    result.update(
-                        state="CANCELLED" if stopped else "CANCELLING",
-                        terminal=stopped,
-                        stop_confirmed=stopped,
-                        phase=str(follow.get("phase") or ""),
-                        reason=str(follow.get("reason") or self._instruction_cancel_reason),
-                        result=follow.get("result"),
-                        children=follow.get("children", {}),
-                        details=follow.get("details", {}),
-                    )
-                    return result
                 if task is not None:
                     stopped = task.terminal
                     result.update(
@@ -253,52 +210,10 @@ class _OwnershipMixin:
                         native_reason=task.reason,
                     )
                     return result
-                if self._visual_handoff:
-                    result["state"] = "CANCEL_UNCONFIRMED"
-                    return result
                 return {**result, "state": "CANCELLED", "terminal": True, "stop_confirmed": True}
             if self._instruction_failure:
                 return {"owned": True, "terminal": True, "success": False, "state": self._instruction_failure}
-            result = {"owned": True, "terminal": False, "success": False,
-                      "state": "FOLLOW" if self._visual_handoff else "RESOLVING"}
-            if self._visual_handoff and self._follow_ref is not None:
-                ref = self._follow_ref
-                servo = self._backends.get("VisualServoModule") if self._backends else None
-                if servo is None:
-                    return {
-                        **result,
-                        "terminal": True,
-                        "state": "FOLLOW_UNAVAILABLE",
-                        "reason": "visual_servo_unavailable",
-                    }
-                follow = servo.get_follow_task(
-                    ref["follow_task_id"],
-                    ref["product_session_id"],
-                )
-                result.update(
-                    follow_task_id=ref["follow_task_id"],
-                    product_session_id=ref["product_session_id"],
-                )
-                if follow.get("found") is not True:
-                    result.update(
-                        terminal=True,
-                        state="FOLLOW_UNKNOWN",
-                        reason=str(follow.get("reason") or "follow_task_unknown"),
-                    )
-                    return result
-                terminal = follow.get("terminal") is True
-                domain_result = follow.get("result")
-                result.update(
-                    state=str(follow.get("state") or "unknown"),
-                    terminal=terminal,
-                    success=terminal and domain_result in {"success", "completed"},
-                    phase=str(follow.get("phase") or ""),
-                    reason=str(follow.get("reason") or ""),
-                    result=domain_result,
-                    children=follow.get("children", {}),
-                    details=follow.get("details", {}),
-                )
-                return result
+            result = {"owned": True, "terminal": False, "success": False, "state": "RESOLVING"}
             with self._verification_lock:
                 verification = self._verification
                 if task is not None:
@@ -689,27 +604,3 @@ class _OwnershipMixin:
             },
             ensure_ascii=False,
         )
-
-    # Visual Servo Fallback
-
-    def _fallback_visual_servo(self, instruction: str) -> None:
-        """Last resort: trigger VisualServoModule to find the target visually."""
-        self._cancel_owned_goals("semantic_visual_handoff")
-        self._current_instruction = ""
-        self._current_goal_pose = None
-        self._active_goal = None
-        self._visual_handoff = True
-        self.servo_target.publish(f"find:{instruction}")
-        self.planner_status.publish("VISUAL_SERVO")
-        logger.info("Semantic planner: fallback to visual servo for '%s'", instruction)
-
-    def _stop_visual_handoff(self) -> None:
-        if self._visual_handoff:
-            self._visual_handoff = False
-            if self._follow_ref is not None:
-                ref, self._follow_ref = self._follow_ref, None
-                servo = self._backends.get("VisualServoModule") if self._backends else None
-                if servo is not None:
-                    servo.cancel_follow_task(ref["follow_task_id"], ref["product_session_id"])
-            else:
-                self.servo_target.publish("stop")

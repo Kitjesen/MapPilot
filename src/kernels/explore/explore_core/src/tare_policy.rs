@@ -4,8 +4,8 @@ use std::hash::{BuildHasher, Hasher};
 use std::time::{Duration, Instant};
 
 use crate::frontier::{
-    cell_to_world, has_free_line_of_sight, mix64, world_to_cell, FrontierCache, GridView,
-    LtExploreCell, LtExplorePose2D, CELL_OCCUPIED, CELL_UNKNOWN,
+    cell_to_world, has_free_line_of_sight, has_free_line_of_sight_cells, mix64, world_to_cell,
+    FrontierCache, GridView, LtExploreCell, LtExplorePose2D, CELL_OCCUPIED, CELL_UNKNOWN,
 };
 use crate::keypose_graph::{KeyposeGraph, LtExploreKeyposeConfig};
 use crate::surface3d::{
@@ -346,10 +346,16 @@ fn effective_area_gain(uncovered_cells: f64, stride: usize, resolution_m: f64) -
     2.0 * (uncovered_cells.max(0.0) * (stride as f64) * resolution_m * resolution_m).ln_1p()
 }
 
+#[inline(always)]
+fn fast_floor_i64(x: f64) -> i64 {
+    let i = x as i64;
+    i - i64::from(x < (i as f64))
+}
+
 #[inline]
 fn coverage_key(x: f64, y: f64, resolution_m: f64) -> u64 {
-    let qx = (x / resolution_m).floor() as i64;
-    let qy = (y / resolution_m).floor() as i64;
+    let qx = fast_floor_i64(x / resolution_m);
+    let qy = fast_floor_i64(y / resolution_m);
     (((qx as u32) as u64) << 32) | ((qy as u32) as u64)
 }
 
@@ -357,9 +363,9 @@ fn coverage_key(x: f64, y: f64, resolution_m: f64) -> u64 {
 // sit centered (+-0.45 m drift margin) and mid-stair steps occupy separate bands.
 #[inline]
 fn coverage_key_3d(x: f64, y: f64, z: f64, resolution_m: f64) -> u64 {
-    let qx = (x / resolution_m).floor() as i64;
-    let qy = (y / resolution_m).floor() as i64;
-    let qz = ((z + 0.45) / 0.9).floor() as i64;
+    let qx = fast_floor_i64(x / resolution_m);
+    let qy = fast_floor_i64(y / resolution_m);
+    let qz = fast_floor_i64((z + 0.45) / 0.9);
     mix64(qx as u64) ^ mix64((qy as u64).rotate_left(21)) ^ mix64((qz as u64).rotate_left(42))
 }
 
@@ -801,6 +807,8 @@ fn build_route_order(
 struct CachedFrontierCell {
     x: f64,
     y: f64,
+    row: i32,
+    col: i32,
     covered: bool,
 }
 
@@ -2003,6 +2011,8 @@ impl TarePolicy {
                     cluster_cells.push(CachedFrontierCell {
                         x: frontier_x,
                         y: frontier_y,
+                        row: frontier_cell.row,
+                        col: frontier_cell.col,
                         covered,
                     });
                 }
@@ -2170,6 +2180,7 @@ impl TarePolicy {
                             yaw: cand_yaw,
                         };
                         let cand_fov = ObserverFovContext::new(cand_pose, &self.config);
+                        let cand_cell = LtExploreCell { row, col };
                         let los_stride = range_slice.len().div_ceil(48).max(1);
                         let mut los_vis: i32 = 0;
                         let mut los_cov: i32 = 0;
@@ -2180,13 +2191,12 @@ impl TarePolicy {
                             if d2 > sensor_range_squared || !cand_fov.within_fov(dx, dy, d2) {
                                 continue;
                             }
-                            if has_free_line_of_sight(
+                            if has_free_line_of_sight_cells(
                                 grid,
-                                cand_pose,
-                                LtExplorePose2D {
-                                    x: frontier_cell.x,
-                                    y: frontier_cell.y,
-                                    yaw: 0.0,
+                                cand_cell,
+                                LtExploreCell {
+                                    row: frontier_cell.row,
+                                    col: frontier_cell.col,
                                 },
                             ) {
                                 los_vis += 1;
@@ -3136,6 +3146,7 @@ impl TarePolicy {
                 }
             };
             let robot_fov = ObserverFovContext::new(los_origin, &self.config);
+            let los_origin_cell = world_to_cell(grid, los_origin.x, los_origin.y);
             'live_cov: for row in min_row..=max_row {
                 for col in min_col..=max_col {
                     let position = grid.index(row, col);
@@ -3156,11 +3167,9 @@ impl TarePolicy {
                         continue;
                     }
                     if !robot_fov.within_fov(dx, dy, d2)
-                        || !has_free_line_of_sight(
-                            grid,
-                            los_origin,
-                            LtExplorePose2D { x, y, yaw: 0.0 },
-                        )
+                        || !los_origin_cell.is_some_and(|orig| {
+                            has_free_line_of_sight_cells(grid, orig, LtExploreCell { row, col })
+                        })
                     {
                         continue;
                     }

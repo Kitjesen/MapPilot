@@ -8,14 +8,13 @@
 
 use crate::deskew::{LtSlamExtrinsic, LtSlamPoint};
 use crate::esekf::{full21_iter_step, skew3, LtSlamEskfState, STATE_DIM};
-use crate::icp_core::{
-    plane_residual_variance, scaled_plane_information, LtSlamProbabilityPlane,
-};
+use crate::icp_core::scaled_plane_information;
 use crate::ikd_map::{IkdMap, LtSlamHybridMapPoint};
 use crate::math::{
     add3, dot3, is_finite3, is_finite_mat3, mat3_mul, mat3_vec, norm3, norm_sq3,
     quat_wxyz_to_rot, row_major_to_mat3, scale3, sub3, sym_eigen,
 };
+use crate::voxel_map::{CompactPlane, PlaneMatchQuery};
 
 pub const LT_SLAM_LOCALIZABILITY_OBSERVABLE: u8 = 0;
 pub const LT_SLAM_LOCALIZABILITY_PARTIAL: u8 = 1;
@@ -157,37 +156,51 @@ pub fn analyze_localizability(
     let mut weight_sum = 0.0_f64;
     let mut raw_m = [[0.0_f64; 6]; 6];
 
-    // Pass 1: validate finiteness and accumulate unscaled 6x6 normal matrix `M = sum w_i h_i h_i^T`.
-    for row in 0..row_count {
-        let w = inverse_variances[row];
-        if !w.is_finite() || !(w > 0.0) {
-            return result;
-        }
-        let base = row * 6;
-        let h = [
-            pose_jacobian_rm[base],
-            pose_jacobian_rm[base + 1],
-            pose_jacobian_rm[base + 2],
-            pose_jacobian_rm[base + 3],
-            pose_jacobian_rm[base + 4],
-            pose_jacobian_rm[base + 5],
-        ];
-        if !h[0].is_finite()
-            || !h[1].is_finite()
-            || !h[2].is_finite()
-            || !h[3].is_finite()
-            || !h[4].is_finite()
-            || !h[5].is_finite()
-        {
+    // Pass 1: accumulate symmetric 6x6 normal matrix using 2-wide SSE2-friendly row blocks.
+    // Because `w > 0.0` is finite, any non-finite `h[k]` propagates NaN/+Inf into `raw_m[k][k]`
+    // and is caught after the loop without 6 per-row `is_finite()` checks.
+    let h_slice = &pose_jacobian_rm[..row_count * 6];
+    let w_slice = &inverse_variances[..row_count];
+    for (h, &w) in h_slice.chunks_exact(6).zip(w_slice.iter()) {
+        if !(w > 0.0 && w < f64::INFINITY) {
             return result;
         }
         weight_sum += w;
-        for r in 0..6 {
-            let wh = w * h[r];
-            for c in r..6 {
-                raw_m[r][c] += wh * h[c];
-            }
+        let w0 = w * h[0];
+        let w1 = w * h[1];
+        let w2 = w * h[2];
+        let w3 = w * h[3];
+        let w4 = w * h[4];
+        let w5 = w * h[5];
+        for c in 0..6 {
+            let hc = h[c];
+            raw_m[0][c] += w0 * hc;
+            raw_m[1][c] += w1 * hc;
         }
+        for c in 2..6 {
+            let hc = h[c];
+            raw_m[2][c] += w2 * hc;
+            raw_m[3][c] += w3 * hc;
+        }
+        for c in 4..6 {
+            let hc = h[c];
+            raw_m[4][c] += w4 * hc;
+            raw_m[5][c] += w5 * hc;
+        }
+    }
+    for r in 0..6 {
+        for c in 0..r {
+            raw_m[r][c] = raw_m[c][r];
+        }
+    }
+    if !(raw_m[0][0].is_finite()
+        && raw_m[1][1].is_finite()
+        && raw_m[2][2].is_finite()
+        && raw_m[3][3].is_finite()
+        && raw_m[4][4].is_finite()
+        && raw_m[5][5].is_finite())
+    {
+        return result;
     }
     let rotation_energy = raw_m[0][0] + raw_m[1][1] + raw_m[2][2];
     let translation_energy = raw_m[3][3] + raw_m[4][4] + raw_m[5][5];
@@ -197,11 +210,6 @@ pub fn analyze_localizability(
         || !(translation_energy > 0.0)
     {
         return result;
-    }
-    for r in 0..6 {
-        for c in 0..r {
-            raw_m[r][c] = raw_m[c][r];
-        }
     }
 
     let rotation_scale = if rotation_energy > translation_energy * 1.0e-12 {
@@ -303,34 +311,54 @@ pub fn analyze_localizability(
         }
     }
 
-    // Pass 2: fuse all 6 mode support sums into one allocation-free, sqrt-free, div-free pass.
+    // Pass 2: transposed `u_t[axis][mode]` layout enables 2-wide SSE2 auto-vectorization
+    // across all 6 eigenmodes simultaneously with branchless support accumulation.
     let cos80_sq = MIN_ALIGNMENT_COS80 * MIN_ALIGNMENT_COS80;
+    let mut ut = [[0.0_f64; 6]; 6];
+    for axis in 0..6 {
+        for mode in 0..6 {
+            ut[axis][mode] = u_dirs[mode][axis];
+        }
+    }
+    let (ut0, ut1, ut2, ut3, ut4, ut5) = (ut[0], ut[1], ut[2], ut[3], ut[4], ut[5]);
     let mut supports = [0.0_f64; 6];
-    for row in 0..row_count {
-        let base = row * 6;
-        let h0 = pose_jacobian_rm[base];
-        let h1 = pose_jacobian_rm[base + 1];
-        let h2 = pose_jacobian_rm[base + 2];
-        let h3 = pose_jacobian_rm[base + 3];
-        let h4 = pose_jacobian_rm[base + 4];
-        let h5 = pose_jacobian_rm[base + 5];
-        let trans_sq = if ortho {
-            h3 * h3 + h4 * h4 + h5 * h5
-        } else {
+
+    if ortho {
+        for (h, &w) in h_slice.chunks_exact(6).zip(w_slice.iter()) {
+            let (h0, h1, h2, h3, h4, h5) = (h[0], h[1], h[2], h[3], h[4], h[5]);
+            let norm_sq =
+                (h0 * h0 + h1 * h1 + h2 * h2) * inv_rot_sq + (h3 * h3 + h4 * h4 + h5 * h5);
+            if norm_sq > 0.0 {
+                let thresh = norm_sq * cos80_sq;
+                for m in 0..6 {
+                    let d = h0 * ut0[m]
+                        + h1 * ut1[m]
+                        + h2 * ut2[m]
+                        + h3 * ut3[m]
+                        + h4 * ut4[m]
+                        + h5 * ut5[m];
+                    supports[m] += if d * d >= thresh { w } else { 0.0 };
+                }
+            }
+        }
+    } else {
+        for (h, &w) in h_slice.chunks_exact(6).zip(w_slice.iter()) {
+            let (h0, h1, h2, h3, h4, h5) = (h[0], h[1], h[2], h[3], h[4], h[5]);
             let s3 = h3 * r_wi[0][0] + h4 * r_wi[1][0] + h5 * r_wi[2][0];
             let s4 = h3 * r_wi[0][1] + h4 * r_wi[1][1] + h5 * r_wi[2][1];
             let s5 = h3 * r_wi[0][2] + h4 * r_wi[1][2] + h5 * r_wi[2][2];
-            s3 * s3 + s4 * s4 + s5 * s5
-        };
-        let norm_sq = (h0 * h0 + h1 * h1 + h2 * h2) * inv_rot_sq + trans_sq;
-        if norm_sq > 0.0 {
-            let thresh = norm_sq * cos80_sq;
-            let w = inverse_variances[row];
-            for mode in 0..6 {
-                let u = &u_dirs[mode];
-                let dot = h0 * u[0] + h1 * u[1] + h2 * u[2] + h3 * u[3] + h4 * u[4] + h5 * u[5];
-                if dot * dot >= thresh {
-                    supports[mode] += w;
+            let norm_sq =
+                (h0 * h0 + h1 * h1 + h2 * h2) * inv_rot_sq + (s3 * s3 + s4 * s4 + s5 * s5);
+            if norm_sq > 0.0 {
+                let thresh = norm_sq * cos80_sq;
+                for m in 0..6 {
+                    let d = h0 * ut0[m]
+                        + h1 * ut1[m]
+                        + h2 * ut2[m]
+                        + h3 * ut3[m]
+                        + h4 * ut4[m]
+                        + h5 * ut5[m];
+                    supports[m] += if d * d >= thresh { w } else { 0.0 };
                 }
             }
         }
@@ -574,13 +602,87 @@ pub fn anisotropic_world_covariance(
     ]
 }
 
-pub fn compute_map_point_covariances_aniso(
+/// Anisotropic scan-match covariance floored at `min_var` so close-range walls
+/// (elevator cabins, stairwells) do not collapse below `lidar_prior_scale` and
+/// over-tighten plane gates or hybrid weights, while far grazing returns retain
+/// full angular down-weighting.
+#[inline]
+fn match_aniso_cov(
+    point_lidar: [f64; 3],
+    r_wl: &[[f64; 3]; 3],
+    range_sigma_m: f64,
+    sin_angle_sigma: f64,
+    min_var: f64,
+) -> [f64; 9] {
+    let r2 = norm_sq3(point_lidar);
+    if !r2.is_finite() || !(r2 > 1.0e-12) {
+        return [min_var, 0.0, 0.0, 0.0, min_var, 0.0, 0.0, 0.0, min_var];
+    }
+    let r = r2.sqrt();
+    let inv_r = 1.0 / r;
+    let d_w = mat3_vec(
+        r_wl,
+        [
+            point_lidar[0] * inv_r,
+            point_lidar[1] * inv_r,
+            point_lidar[2] * inv_r,
+        ],
+    );
+    let sigma_r2 = (range_sigma_m * range_sigma_m).max(min_var);
+    let perp = r * sin_angle_sigma;
+    let sigma_p2 = (perp * perp).max(min_var);
+    let diff = sigma_r2 - sigma_p2;
+    let d00 = diff * d_w[0] * d_w[0];
+    let d01 = diff * d_w[0] * d_w[1];
+    let d02 = diff * d_w[0] * d_w[2];
+    let d11 = diff * d_w[1] * d_w[1];
+    let d12 = diff * d_w[1] * d_w[2];
+    let d22 = diff * d_w[2] * d_w[2];
+    [
+        sigma_p2 + d00,
+        d01,
+        d02,
+        d01,
+        sigma_p2 + d11,
+        d12,
+        d02,
+        d12,
+        sigma_p2 + d22,
+    ]
+}
+
+/// Same as `compute_map_point_covariances_aniso`, but floors the anisotropic
+/// sensor covariance at `lidar_prior_scale` so near-range voxel planes match the
+/// query-side `match_aniso_cov` floor instead of collapsing to ~1e-5 m^2.
+pub fn compute_map_point_covariances_aniso_floored(
     lidar_points: &[LtSlamPoint],
     extrinsic: &LtSlamExtrinsic,
     state: &LtSlamEskfState,
     lidar_prior_scale: f64,
     range_sigma_m: f64,
     angle_sigma_deg: f64,
+    covs_rm_out: &mut [f64],
+) -> Result<(), &'static str> {
+    compute_map_point_covariances_impl(
+        lidar_points,
+        extrinsic,
+        state,
+        lidar_prior_scale,
+        range_sigma_m,
+        angle_sigma_deg,
+        lidar_prior_scale,
+        covs_rm_out,
+    )
+}
+
+fn compute_map_point_covariances_impl(
+    lidar_points: &[LtSlamPoint],
+    extrinsic: &LtSlamExtrinsic,
+    state: &LtSlamEskfState,
+    lidar_prior_scale: f64,
+    range_sigma_m: f64,
+    angle_sigma_deg: f64,
+    aniso_floor_var: f64,
     covs_rm_out: &mut [f64],
 ) -> Result<(), &'static str> {
     if covs_rm_out.len() < lidar_points.len() * 9 {
@@ -613,7 +715,11 @@ pub fn compute_map_point_covariances_aniso(
         let p_imu = add3(mat3_vec(&r_il, p_lidar), extrinsic.t_il);
         let pose_cov = pose_cov_blocks.eval(p_imu, &r_wb);
         let sensor_cov = if use_aniso {
-            anisotropic_world_covariance(p_lidar, &r_wl, range_sigma_m, sin_ang)
+            if aniso_floor_var > 0.0 {
+                match_aniso_cov(p_lidar, &r_wl, range_sigma_m, sin_ang, aniso_floor_var)
+            } else {
+                anisotropic_world_covariance(p_lidar, &r_wl, range_sigma_m, sin_ang)
+            }
         } else {
             [
                 lidar_prior_scale,
@@ -638,6 +744,27 @@ pub fn compute_map_point_covariances_aniso(
     Ok(())
 }
 
+pub fn compute_map_point_covariances_aniso(
+    lidar_points: &[LtSlamPoint],
+    extrinsic: &LtSlamExtrinsic,
+    state: &LtSlamEskfState,
+    lidar_prior_scale: f64,
+    range_sigma_m: f64,
+    angle_sigma_deg: f64,
+    covs_rm_out: &mut [f64],
+) -> Result<(), &'static str> {
+    compute_map_point_covariances_impl(
+        lidar_points,
+        extrinsic,
+        state,
+        lidar_prior_scale,
+        range_sigma_m,
+        angle_sigma_deg,
+        0.0,
+        covs_rm_out,
+    )
+}
+
 pub fn compute_map_point_covariances(
     lidar_points: &[LtSlamPoint],
     extrinsic: &LtSlamExtrinsic,
@@ -660,15 +787,84 @@ pub fn compute_map_point_covariances(
 // 4. Stateful Batch Scan-to-Map Correspondence & IEKF Accumulator
 // ============================================================================
 
+/// Pack symmetric upper triangle of `P[0..6, 0..6]` with off-diagonal entries doubled
+/// (`P[r][c] + P[c][r]`) for exact 21-FMA quadratic-form evaluation `h^T P_06 h`.
+#[inline]
+fn pack_p06_ut2(cov_21_rm: &[f64; STATE_DIM * STATE_DIM]) -> [f64; 21] {
+    let p = |r: usize, c: usize| cov_21_rm[r * STATE_DIM + c];
+    let s = |r: usize, c: usize| p(r, c) + p(c, r);
+    [
+        p(0, 0), s(0, 1), s(0, 2), s(0, 3), s(0, 4), s(0, 5),
+        p(1, 1), s(1, 2), s(1, 3), s(1, 4), s(1, 5),
+        p(2, 2), s(2, 3), s(2, 4), s(2, 5),
+        p(3, 3), s(3, 4), s(3, 5),
+        p(4, 4), s(4, 5),
+        p(5, 5),
+    ]
+}
+
+#[inline(always)]
+fn aniso_sensor_params(
+    point_lidar: [f64; 3],
+    r_wl: &[[f64; 3]; 3],
+    range_sigma_m: f64,
+    sin_angle_sigma: f64,
+    min_var: f64,
+) -> (f64, f64, [f64; 3]) {
+    let r2 = norm_sq3(point_lidar);
+    if !r2.is_finite() || !(r2 > 1.0e-12) {
+        return (min_var, 0.0, [0.0; 3]);
+    }
+    let r = r2.sqrt();
+    let inv_r = 1.0 / r;
+    let d_w = mat3_vec(
+        r_wl,
+        [
+            point_lidar[0] * inv_r,
+            point_lidar[1] * inv_r,
+            point_lidar[2] * inv_r,
+        ],
+    );
+    let sigma_r2 = (range_sigma_m * range_sigma_m).max(min_var);
+    let perp = r * sin_angle_sigma;
+    let sigma_p2 = (perp * perp).max(min_var);
+    (sigma_p2, sigma_r2 - sigma_p2, d_w)
+}
+
+#[inline(always)]
+fn sensor_var_from_params(n: [f64; 3], iso: f64, aniso_diff: f64, ray_w: [f64; 3]) -> f64 {
+    let base = iso * dot3(n, n);
+    if aniso_diff != 0.0 {
+        let dn = dot3(ray_w, n);
+        base + aniso_diff * dn * dn
+    } else {
+        base
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MatchGeom {
+    Plane(CompactPlane),
+    Point {
+        target: LtSlamHybridMapPoint,
+        discretization_variance: f64,
+    },
+}
+
+impl Default for MatchGeom {
+    fn default() -> Self {
+        Self::Plane(CompactPlane::default())
+    }
+}
+
+/// 64-byte (single cache line) hot correspondence payload written by parallel workers and
+/// consumed sequentially by the HTH/Htr packer without pulling `MatchGeom` across L3.
 #[derive(Clone, Copy, Default)]
-struct CachedMatch {
+struct HotMatchRow {
+    dr: [f64; 3],
     norm_vec: [f64; 3],
     d: f64,
-    plane: LtSlamProbabilityPlane,
     residual_variance: f64,
-    point_match: bool,
-    point_target: LtSlamHybridMapPoint,
-    discretization_variance: f64,
 }
 
 /// Reusable per-estimator workspace holding scan points, cached correspondences
@@ -677,12 +873,12 @@ struct CachedMatch {
 pub struct ScanMatchCache {
     point_lidar: Vec<[f64; 3]>,
     point_imu: Vec<[f64; 3]>,
-    point_world: Vec<[f64; 3]>,
     r_il: [[f64; 3]; 3],
     lidar_range_sigma_m: f64,
     lidar_sin_angle_sigma: f64,
-    matches: Vec<CachedMatch>,
-    status: Vec<u8>, // 0 = invalid, 1 = effective, 2 = coincident
+    hot_rows: Vec<HotMatchRow>,
+    geoms: Vec<MatchGeom>,
+    status: Vec<u8>, // 0 = invalid, 1 = plane match, 2 = coincident, 3 = hybrid point match
     effective_indices: Vec<usize>,
     previous_effective: Vec<usize>,
     // Retained valid packed rows from the latest iterate with `effective_count > 0`
@@ -742,8 +938,8 @@ impl ScanMatchCache {
             self.point_lidar.push(p_l);
             self.point_imu.push(p_i);
         }
-        self.point_world.resize(n, [0.0; 3]);
-        self.matches.resize(n, CachedMatch::default());
+        self.hot_rows.resize(n, HotMatchRow::default());
+        self.geoms.resize(n, MatchGeom::default());
         self.status.clear();
         self.status.resize(n, 0);
         self.effective_indices.clear();
@@ -771,7 +967,7 @@ impl ScanMatchCache {
             return Err("non-finite state or match parameter");
         }
         let n = self.point_imu.len();
-        let sensor_cov = [
+        let sensor_cov_iso = [
             params.lidar_prior_scale,
             0.0,
             0.0,
@@ -785,9 +981,14 @@ impl ScanMatchCache {
         let use_aniso = self.lidar_range_sigma_m > 0.0 && self.lidar_sin_angle_sigma > 0.0;
         let range_sigma = self.lidar_range_sigma_m;
         let sin_angle = self.lidar_sin_angle_sigma;
-        let r_wl = mat3_mul(&r_wb, &self.r_il);
+        let r_wl = if use_aniso {
+            mat3_mul(&r_wb, &self.r_il)
+        } else {
+            [[0.0; 3]; 3]
+        };
         let hybrid_enabled = params.hybrid_enabled != 0;
         let pruning_enabled = params.correspondence_pruning_enabled != 0;
+        let state_p = state.p;
 
         self.previous_effective.clear();
         if hybrid_enabled && params.iteration_index > 0 {
@@ -795,234 +996,409 @@ impl ScanMatchCache {
                 .extend_from_slice(&self.effective_indices);
         }
 
-        // Transform IMU-frame scan points to world frame at current state iterate.
-        for i in 0..n {
-            self.point_world[i] = add3(mat3_vec(&r_wb, self.point_imu[i]), state.p);
+        if params.kd_research_en == 0 {
+            // Single fused relinearize + pack + HTH/Htr pass (zero point_world array traffic).
+            let max_eff = self.effective_indices.len();
+            if self.valid_h_pose.len() < max_eff * 6 {
+                self.valid_h_pose.resize(max_eff * 6, 0.0);
+            }
+            if self.valid_residuals.len() < max_eff {
+                self.valid_residuals.resize(max_eff, 0.0);
+            }
+            if self.valid_inv_var.len() < max_eff {
+                self.valid_inv_var.resize(max_eff, 0.0);
+            }
+
+            let mut hth = [0.0_f64; 36];
+            let mut htr = [0.0_f64; 6];
+            let mut point_matches = 0usize;
+            let mut plane_matches = 0usize;
+            let mut write_idx = 0usize;
+
+            for read_idx in 0..max_eff {
+                let idx = self.effective_indices[read_idx];
+                let p_imu = self.point_imu[idx];
+                let pt = add3(mat3_vec(&r_wb, p_imu), state_p);
+                let m = &mut self.hot_rows[idx];
+                let (nx, ny, nz, d_val, res_var, is_pt) = match self.geoms[idx] {
+                    MatchGeom::Plane(ref plane) => {
+                        let (iso, diff, ray_w) = if use_aniso {
+                            aniso_sensor_params(
+                                self.point_lidar[idx],
+                                &r_wl,
+                                range_sigma,
+                                sin_angle,
+                                params.lidar_prior_scale,
+                            )
+                        } else {
+                            (params.lidar_prior_scale, 0.0, [0.0; 3])
+                        };
+                        let n_v = plane.normal;
+                        let delta = sub3(pt, plane.center);
+                        let d_new = dot3(n_v, delta);
+                        let s_var = sensor_var_from_params(n_v, iso, diff, ray_w);
+                        let rv = plane.residual_variance_delta(delta, s_var);
+                        m.d = d_new;
+                        m.residual_variance = rv;
+                        (n_v[0], n_v[1], n_v[2], d_new, rv, false)
+                    }
+                    MatchGeom::Point {
+                        ref target,
+                        discretization_variance,
+                    } => {
+                        let sensor_cov_i = if use_aniso {
+                            match_aniso_cov(
+                                self.point_lidar[idx],
+                                &r_wl,
+                                range_sigma,
+                                sin_angle,
+                                params.lidar_prior_scale,
+                            )
+                        } else {
+                            sensor_cov_iso
+                        };
+                        match linearize_hybrid_point(
+                            pt,
+                            target,
+                            &sensor_cov_i,
+                            discretization_variance,
+                            params.hybrid_point_weight,
+                        ) {
+                            LinearizeResult::Valid {
+                                direction,
+                                residual,
+                                variance,
+                            } => {
+                                m.norm_vec = direction;
+                                m.d = residual;
+                                m.residual_variance = variance;
+                                (direction[0], direction[1], direction[2], residual, variance, true)
+                            }
+                            LinearizeResult::Rejected {
+                                residual,
+                                coincident,
+                            } => {
+                                m.d = residual;
+                                self.status[idx] = if coincident { 2 } else { 0 };
+                                continue;
+                            }
+                        }
+                    }
+                };
+
+                self.effective_indices[write_idx] = idx;
+                if is_pt {
+                    point_matches += 1;
+                } else {
+                    plane_matches += 1;
+                }
+
+                let nr0 = nx * r_wb[0][0] + ny * r_wb[1][0] + nz * r_wb[2][0];
+                let nr1 = nx * r_wb[0][1] + ny * r_wb[1][1] + nz * r_wb[2][1];
+                let nr2 = nx * r_wb[0][2] + ny * r_wb[1][2] + nz * r_wb[2][2];
+                let dr0 = p_imu[1] * nr2 - p_imu[2] * nr1;
+                let dr1 = p_imu[2] * nr0 - p_imu[0] * nr2;
+                let dr2 = p_imu[0] * nr1 - p_imu[1] * nr0;
+
+                let row = [dr0, dr1, dr2, nx, ny, nz];
+                let w = scaled_plane_information(params.lidar_prior_scale, res_var);
+                let neg_res = -d_val;
+
+                self.valid_h_pose[write_idx * 6..(write_idx + 1) * 6].copy_from_slice(&row);
+                self.valid_residuals[write_idx] = d_val;
+                self.valid_inv_var[write_idx] = w;
+                write_idx += 1;
+
+                let wr0 = w * row[0];
+                let wr1 = w * row[1];
+                let wr2 = w * row[2];
+                let wr3 = w * row[3];
+                let wr4 = w * row[4];
+                let wr5 = w * row[5];
+                htr[0] += wr0 * neg_res;
+                htr[1] += wr1 * neg_res;
+                htr[2] += wr2 * neg_res;
+                htr[3] += wr3 * neg_res;
+                htr[4] += wr4 * neg_res;
+                htr[5] += wr5 * neg_res;
+                for c in 0..6 {
+                    let rc = row[c];
+                    hth[c] += wr0 * rc;
+                    hth[6 + c] += wr1 * rc;
+                }
+                for c in 2..6 {
+                    let rc = row[c];
+                    hth[12 + c] += wr2 * rc;
+                    hth[18 + c] += wr3 * rc;
+                }
+                for c in 4..6 {
+                    let rc = row[c];
+                    hth[24 + c] += wr4 * rc;
+                    hth[30 + c] += wr5 * rc;
+                }
+            }
+            self.effective_indices.truncate(write_idx);
+
+            let all_coincident = write_idx == 0
+                && !self.previous_effective.is_empty()
+                && self.previous_effective.iter().all(|&idx| self.status[idx] == 2);
+            let mut out = LtSlamMatchEvalResult {
+                effective_count: write_idx,
+                linearization_all_coincident: u8::from(all_coincident),
+                ..Default::default()
+            };
+            if write_idx == 0 {
+                return Ok(out);
+            }
+            self.valid_h_pose.truncate(write_idx * 6);
+            self.valid_residuals.truncate(write_idx);
+            self.valid_inv_var.truncate(write_idx);
+            self.valid_row_count = write_idx;
+            for r in 0..6 {
+                for c in 0..r {
+                    hth[r * 6 + c] = hth[c * 6 + r];
+                }
+            }
+            out.hth_rm = hth;
+            out.htr = htr;
+            out.plane_match_count = plane_matches;
+            out.point_match_count = point_matches;
+            return Ok(out);
         }
 
-        if params.kd_research_en == 0 {
-            // Keep correspondence identity until rematch, relinearizing residual & variance.
-            for &idx in &self.effective_indices {
-                let pt = self.point_world[idx];
-                let sensor_cov_i = if use_aniso {
-                    anisotropic_world_covariance(
-                        self.point_lidar[idx],
+        // Rematch path (`kd_research_en != 0`): fuse point_world transform, status reset,
+        // lazy scalar pose variance, and Jacobian `dr` computation into parallel chunks.
+        let vm = map.voxel_map();
+        self.effective_indices.clear();
+        let max_d2 = params.neighbor_max_dist2;
+        let p_imu_all = &self.point_imu;
+        let p_lidar_all = &self.point_lidar;
+        let p06_ut2 = pack_p06_ut2(&state.cov);
+        let init_thresh = params.hybrid_point_initial_threshold_m;
+        let hybrid_weight = params.hybrid_point_weight;
+        let root_vs_sq = vm.config().root_voxel_size_m * vm.config().root_voxel_size_m;
+
+        // Hoist scan-constant deviation rotation & translation terms out of per-point hybrid gate.
+        let dev_q = params.matching_deviation_q_wxyz;
+        let dev_v_norm = (dev_q[1] * dev_q[1] + dev_q[2] * dev_q[2] + dev_q[3] * dev_q[3]).sqrt();
+        let dev_rot_factor = 2.0 * dev_v_norm.atan2(dev_q[0].abs()).sin();
+        let dev_t_norm = norm3(params.matching_deviation_t);
+
+        let vm_worker = |start: usize,
+                         hot_slice: &mut [HotMatchRow],
+                         geom_slice: &mut [MatchGeom],
+                         status_slice: &mut [u8]| {
+            for local_i in 0..hot_slice.len() {
+                let i = start + local_i;
+                let p_imu = p_imu_all[i];
+                let pt_world = add3(mat3_vec(&r_wb, p_imu), state_p);
+                let (sensor_iso, sensor_aniso_diff, sensor_ray_w) = if use_aniso {
+                    aniso_sensor_params(
+                        p_lidar_all[i],
                         &r_wl,
                         range_sigma,
                         sin_angle,
+                        params.lidar_prior_scale,
                     )
                 } else {
-                    sensor_cov
+                    (params.lidar_prior_scale, 0.0, [0.0; 3])
                 };
-                let m = &mut self.matches[idx];
-                if m.point_match {
+                let query = PlaneMatchQuery {
+                    pt_world,
+                    pt_imu: p_imu,
+                    r_wb: &r_wb,
+                    p06_ut2: &p06_ut2,
+                    sensor_iso,
+                    sensor_aniso_diff,
+                    sensor_ray_w,
+                };
+                let h_out = &mut hot_slice[local_i];
+                let st_out = &mut status_slice[local_i];
+                *st_out = 0;
+
+                if let Some((plane, dr, pd, res_var)) = vm.match_plane_query(&query) {
+                    h_out.norm_vec = plane.normal;
+                    h_out.dr = dr;
+                    h_out.d = pd;
+                    h_out.residual_variance = res_var;
+                    geom_slice[local_i] = MatchGeom::Plane(plane);
+                    *st_out = 1;
+                } else if hybrid_enabled {
+                    let range = norm3(p_lidar_all[i]).clamp(0.1, 100.0);
+                    let sigma = init_thresh.max(dev_t_norm + range * dev_rot_factor);
+                    let gate = max_d2.min(6.25 * sigma * sigma);
+                    let Some((target, visited_roots, searched_points)) =
+                        vm.match_hybrid_point(pt_world, gate, pruning_enabled)
+                    else {
+                        continue;
+                    };
+                    let disc_var =
+                        root_vs_sq * hybrid_discretization_variance(visited_roots, searched_points);
+                    let sensor_cov_i = if use_aniso {
+                        match_aniso_cov(
+                            p_lidar_all[i],
+                            &r_wl,
+                            range_sigma,
+                            sin_angle,
+                            params.lidar_prior_scale,
+                        )
+                    } else {
+                        sensor_cov_iso
+                    };
                     match linearize_hybrid_point(
-                        pt,
-                        &m.point_target,
+                        pt_world,
+                        &target,
                         &sensor_cov_i,
-                        m.discretization_variance,
-                        params.hybrid_point_weight,
+                        disc_var,
+                        hybrid_weight,
                     ) {
                         LinearizeResult::Valid {
                             direction,
                             residual,
                             variance,
                         } => {
-                            m.norm_vec = direction;
-                            m.d = residual;
-                            m.residual_variance = variance;
+                            let nr0 = direction[0] * r_wb[0][0]
+                                + direction[1] * r_wb[1][0]
+                                + direction[2] * r_wb[2][0];
+                            let nr1 = direction[0] * r_wb[0][1]
+                                + direction[1] * r_wb[1][1]
+                                + direction[2] * r_wb[2][1];
+                            let nr2 = direction[0] * r_wb[0][2]
+                                + direction[1] * r_wb[1][2]
+                                + direction[2] * r_wb[2][2];
+                            h_out.norm_vec = direction;
+                            h_out.dr = [
+                                p_imu[1] * nr2 - p_imu[2] * nr1,
+                                p_imu[2] * nr0 - p_imu[0] * nr2,
+                                p_imu[0] * nr1 - p_imu[1] * nr0,
+                            ];
+                            h_out.d = residual;
+                            h_out.residual_variance = variance;
+                            geom_slice[local_i] = MatchGeom::Point {
+                                target,
+                                discretization_variance: disc_var,
+                            };
+                            *st_out = 3;
                         }
                         LinearizeResult::Rejected {
                             residual,
                             coincident,
                         } => {
-                            m.d = residual;
-                            self.status[idx] = if coincident { 2 } else { 0 };
-                        }
-                    }
-                } else {
-                    m.d = dot3(m.norm_vec, sub3(pt, m.plane.center));
-                    m.residual_variance = plane_residual_variance(&m.plane, pt, &sensor_cov_i);
-                }
-            }
-            let status_ref = &self.status;
-            self.effective_indices.retain(|&idx| status_ref[idx] == 1);
-        } else {
-            let vm = map.voxel_map();
-            self.status.fill(0);
-            self.effective_indices.clear();
-            let max_d2 = params.neighbor_max_dist2;
-            let p_imu_all = &self.point_imu;
-            let p_lidar_all = &self.point_lidar;
-            let p_world_all = &self.point_world;
-            let pose_cov_blocks = PoseCovBlocks::from_state_cov(&state.cov);
-            let dev_q = params.matching_deviation_q_wxyz;
-            let dev_t = params.matching_deviation_t;
-            let init_thresh = params.hybrid_point_initial_threshold_m;
-            let hybrid_weight = params.hybrid_point_weight;
-            let root_vs_sq = vm.config().root_voxel_size_m * vm.config().root_voxel_size_m;
-
-            let vm_worker =
-                |start: usize, match_slice: &mut [CachedMatch], status_slice: &mut [u8]| {
-                    for local_i in 0..match_slice.len() {
-                        let i = start + local_i;
-                        let pt_world = p_world_all[i];
-                        let pose_cov = pose_cov_blocks.eval(p_imu_all[i], &r_wb);
-                        let sensor_cov_i = if use_aniso {
-                            anisotropic_world_covariance(
-                                p_lidar_all[i],
-                                &r_wl,
-                                range_sigma,
-                                sin_angle,
-                            )
-                        } else {
-                            sensor_cov
-                        };
-                        let m_out = &mut match_slice[local_i];
-                        let st_out = &mut status_slice[local_i];
-
-                        if let Some((plane, pd, res_var)) =
-                            vm.match_plane(pt_world, &pose_cov, &sensor_cov_i)
-                        {
-                            m_out.norm_vec = plane.normal;
-                            m_out.d = pd;
-                            m_out.plane = plane;
-                            m_out.residual_variance = res_var;
-                            m_out.point_match = false;
-                            *st_out = 1;
-                        } else if hybrid_enabled {
-                            let gate = max_d2.min(hybrid_point_gate_squared(
-                                p_lidar_all[i],
-                                dev_q,
-                                dev_t,
-                                init_thresh,
-                            ));
-                            let Some((target, visited_roots, searched_points)) =
-                                vm.match_hybrid_point(pt_world, gate, pruning_enabled)
-                            else {
-                                continue;
-                            };
-                            let disc_var = root_vs_sq
-                                * hybrid_discretization_variance(visited_roots, searched_points);
-                            m_out.discretization_variance = disc_var;
-                            match linearize_hybrid_point(
-                                pt_world,
-                                &target,
-                                &sensor_cov_i,
-                                disc_var,
-                                hybrid_weight,
-                            ) {
-                                LinearizeResult::Valid {
-                                    direction,
-                                    residual,
-                                    variance,
-                                } => {
-                                    m_out.norm_vec = direction;
-                                    m_out.d = residual;
-                                    m_out.residual_variance = variance;
-                                    m_out.point_match = true;
-                                    m_out.point_target = target;
-                                    *st_out = 1;
-                                }
-                                LinearizeResult::Rejected {
-                                    residual,
-                                    coincident,
-                                } => {
-                                    m_out.d = residual;
-                                    if coincident {
-                                        *st_out = 2;
-                                    }
-                                }
+                            h_out.d = residual;
+                            if coincident {
+                                *st_out = 2;
                             }
                         }
                     }
-                };
-
-            if n >= PARALLEL_SCAN_THRESHOLD {
-                crate::worker_pool::parallel_for_chunks2(
-                    &mut self.matches,
-                    &mut self.status,
-                    128,
-                    |start, m_c, s_c| {
-                        vm_worker(start, m_c, s_c);
-                    },
-                );
-            } else {
-                vm_worker(0, &mut self.matches, &mut self.status);
-            }
-            for i in 0..n {
-                if self.status[i] == 1 {
-                    self.effective_indices.push(i);
                 }
             }
-        }
-
-        let all_coincident = self.effective_indices.is_empty()
-            && !self.previous_effective.is_empty()
-            && self.previous_effective.iter().all(|&idx| self.status[idx] == 2);
-
-        let n_eff = self.effective_indices.len();
-        let mut out = LtSlamMatchEvalResult {
-            effective_count: n_eff,
-            linearization_all_coincident: u8::from(all_coincident),
-            ..Default::default()
         };
-        if n_eff == 0 {
-            return Ok(out);
+
+        if n >= PARALLEL_SCAN_THRESHOLD {
+            crate::worker_pool::parallel_for_chunks3(
+                &mut self.hot_rows,
+                &mut self.geoms,
+                &mut self.status,
+                128,
+                |start, h_c, g_c, s_c| {
+                    vm_worker(start, h_c, g_c, s_c);
+                },
+            );
+        } else {
+            vm_worker(0, &mut self.hot_rows, &mut self.geoms, &mut self.status);
         }
 
-        // Pack `H_pose`, `residuals`, `inv_var`, and accumulate `6x6` `HTH` & `Htr`.
-        self.valid_h_pose.resize(n_eff * 6, 0.0);
-        self.valid_residuals.resize(n_eff, 0.0);
-        self.valid_inv_var.resize(n_eff, 0.0);
-        self.valid_row_count = n_eff;
+        // Fused effective-index collection, H_pose packing, and HTH/Htr accumulation reading ONLY
+        // the 64-byte `HotMatchRow` cache line + `status` (never touching `geoms`).
+        if self.valid_h_pose.len() < n * 6 {
+            self.valid_h_pose.resize(n * 6, 0.0);
+        }
+        if self.valid_residuals.len() < n {
+            self.valid_residuals.resize(n, 0.0);
+        }
+        if self.valid_inv_var.len() < n {
+            self.valid_inv_var.resize(n, 0.0);
+        }
 
         let mut hth = [0.0_f64; 36];
         let mut htr = [0.0_f64; 6];
         let mut point_matches = 0usize;
         let mut plane_matches = 0usize;
+        let mut r_idx = 0usize;
 
-        for (r_idx, &vi) in self.effective_indices.iter().enumerate() {
-            let m = &self.matches[vi];
-            if m.point_match {
-                point_matches += 1;
-            } else {
-                plane_matches += 1;
+        for i in 0..n {
+            let st = self.status[i];
+            if st != 1 && st != 3 {
+                continue;
             }
-            let nx = m.norm_vec[0];
-            let ny = m.norm_vec[1];
-            let nz = m.norm_vec[2];
-            let p_imu = self.point_imu[vi];
-            let px = p_imu[0];
-            let py = p_imu[1];
-            let pz = p_imu[2];
-
-            // `dr = -n^T * R_wb * [p_imu]_x = p_imu x (R_wb^T * n)`
-            let nr0 = nx * r_wb[0][0] + ny * r_wb[1][0] + nz * r_wb[2][0];
-            let nr1 = nx * r_wb[0][1] + ny * r_wb[1][1] + nz * r_wb[2][1];
-            let nr2 = nx * r_wb[0][2] + ny * r_wb[1][2] + nz * r_wb[2][2];
-
-            let dr0 = py * nr2 - pz * nr1;
-            let dr1 = pz * nr0 - px * nr2;
-            let dr2 = px * nr1 - py * nr0;
-
-            let row = [dr0, dr1, dr2, nx, ny, nz];
+            self.effective_indices.push(i);
+            if st == 1 {
+                plane_matches += 1;
+            } else {
+                point_matches += 1;
+            }
+            let m = &self.hot_rows[i];
+            let row = [
+                m.dr[0],
+                m.dr[1],
+                m.dr[2],
+                m.norm_vec[0],
+                m.norm_vec[1],
+                m.norm_vec[2],
+            ];
             let w = scaled_plane_information(params.lidar_prior_scale, m.residual_variance);
             let neg_res = -m.d;
 
             self.valid_h_pose[r_idx * 6..(r_idx + 1) * 6].copy_from_slice(&row);
             self.valid_residuals[r_idx] = m.d;
             self.valid_inv_var[r_idx] = w;
+            r_idx += 1;
 
-            for r in 0..6 {
-                let wr = w * row[r];
-                htr[r] += wr * neg_res;
-                let r_base = r * 6;
-                for c in r..6 {
-                    hth[r_base + c] += wr * row[c];
-                }
+            let wr0 = w * row[0];
+            let wr1 = w * row[1];
+            let wr2 = w * row[2];
+            let wr3 = w * row[3];
+            let wr4 = w * row[4];
+            let wr5 = w * row[5];
+            htr[0] += wr0 * neg_res;
+            htr[1] += wr1 * neg_res;
+            htr[2] += wr2 * neg_res;
+            htr[3] += wr3 * neg_res;
+            htr[4] += wr4 * neg_res;
+            htr[5] += wr5 * neg_res;
+            for c in 0..6 {
+                let rc = row[c];
+                hth[c] += wr0 * rc;
+                hth[6 + c] += wr1 * rc;
+            }
+            for c in 2..6 {
+                let rc = row[c];
+                hth[12 + c] += wr2 * rc;
+                hth[18 + c] += wr3 * rc;
+            }
+            for c in 4..6 {
+                let rc = row[c];
+                hth[24 + c] += wr4 * rc;
+                hth[30 + c] += wr5 * rc;
             }
         }
+
+        let all_coincident = r_idx == 0
+            && !self.previous_effective.is_empty()
+            && self.previous_effective.iter().all(|&idx| self.status[idx] == 2);
+        let mut out = LtSlamMatchEvalResult {
+            effective_count: r_idx,
+            linearization_all_coincident: u8::from(all_coincident),
+            ..Default::default()
+        };
+        if r_idx == 0 {
+            return Ok(out);
+        }
+
+        self.valid_h_pose.truncate(r_idx * 6);
+        self.valid_residuals.truncate(r_idx);
+        self.valid_inv_var.truncate(r_idx);
+        self.valid_row_count = r_idx;
         for r in 0..6 {
             for c in 0..r {
                 hth[r * 6 + c] = hth[c * 6 + r];

@@ -65,12 +65,19 @@ impl DosoGatewayConfig {
             .and_then(|s| s.trim().parse::<u64>().ok())
             .filter(|&v| v > 0)
             .unwrap_or(90);
+        let mut auth = DosoAuthConfig::from_env();
+        if auth.static_token.is_none() && gateway_url.contains("googleapis.com") {
+            auth.static_token = std::env::var("GEMINI_API_KEY")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+        }
         Some(Self {
             gateway_url,
             default_model,
             default_purpose,
             timeout: Duration::from_secs(timeout_sec),
-            auth: DosoAuthConfig::from_env(),
+            auth,
         })
     }
 }
@@ -139,15 +146,36 @@ pub struct HealthzReport {
     pub payload: Value,
 }
 
-/// Build an OpenAI multimodal user message combining text + JPEG bytes.
-pub fn multimodal_user_message(prompt: &str, jpeg_bytes: &[u8]) -> Value {
-    let data_url = format!("data:image/jpeg;base64,{}", B64_STD.encode(jpeg_bytes));
+/// Detect image MIME type from magic header (supports PNG and JPEG).
+pub fn detect_image_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else {
+        "image/jpeg"
+    }
+}
+
+/// Build an OpenAI multimodal user message combining text + one JPEG/PNG image.
+pub fn multimodal_user_message(prompt: &str, image_bytes: &[u8]) -> Value {
+    multimodal_user_message_multi(prompt, &[image_bytes])
+}
+
+/// Build an OpenAI multimodal user message combining text + multiple JPEG/PNG images
+/// (e.g. reference spatial-memory thumbnail + live camera frame).
+pub fn multimodal_user_message_multi(prompt: &str, images: &[&[u8]]) -> Value {
+    let mut parts = Vec::with_capacity(1 + images.len());
+    parts.push(json!({ "type": "text", "text": prompt }));
+    for img_bytes in images {
+        if img_bytes.is_empty() {
+            continue;
+        }
+        let mime = detect_image_mime(img_bytes);
+        let data_url = format!("data:{mime};base64,{}", B64_STD.encode(img_bytes));
+        parts.push(json!({ "type": "image_url", "image_url": { "url": data_url } }));
+    }
     json!({
         "role": "user",
-        "content": [
-            { "type": "text", "text": prompt },
-            { "type": "image_url", "image_url": { "url": data_url } }
-        ]
+        "content": parts
     })
 }
 
@@ -196,6 +224,10 @@ impl DosoGatewayClient {
         &self.config.default_purpose
     }
 
+    pub fn default_model(&self) -> &str {
+        &self.config.default_model
+    }
+
     pub fn has_credentials(&self) -> bool {
         self.token_cache.has_credentials()
     }
@@ -222,23 +254,34 @@ impl DosoGatewayClient {
                 HeaderValue::from_static("application/json"),
             ),
             (header::ACCEPT, HeaderValue::from_static(accept)),
-            (
+        ];
+        // Attach DOSO routing headers unless calling a third-party OpenAI-compatible host directly.
+        if !self.is_direct_external_provider() {
+            headers.push((
                 HeaderName::from_static("x-device-id"),
                 HeaderValue::from_str(self.token_cache.device_id())
                     .map_err(|_| CloudAiError::Auth("invalid device_id header".to_owned()))?,
-            ),
-            (
+            ));
+            headers.push((
                 HeaderName::from_static("x-voice-purpose"),
                 HeaderValue::from_str(purpose)
                     .map_err(|_| CloudAiError::Auth("invalid purpose header".to_owned()))?,
-            ),
-        ];
-        if let Some(tid) = turn_id.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Ok(v) = HeaderValue::from_str(tid) {
-                headers.push((HeaderName::from_static("x-turn-id"), v));
+            ));
+            if let Some(tid) = turn_id.map(str::trim).filter(|s| !s.is_empty()) {
+                if let Ok(v) = HeaderValue::from_str(tid) {
+                    headers.push((HeaderName::from_static("x-turn-id"), v));
+                }
             }
         }
         Ok(headers)
+    }
+
+    fn is_direct_external_provider(&self) -> bool {
+        let host = self.chat_endpoint.host.as_str();
+        host.ends_with("googleapis.com")
+            || host.ends_with("openai.com")
+            || host.ends_with("dashscope.aliyuncs.com")
+            || host.ends_with("moonshot.cn")
     }
 
     /// Raw OpenAI-compatible JSON request (convenient for VLM passthrough).
@@ -510,8 +553,11 @@ impl DosoGatewayClient {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| {
-                if !self.config.default_model.is_empty() {
-                    &self.config.default_model
+                let def = self.config.default_model.trim();
+                // Keep DOSO purpose routing (`vision` vs `nav_plan`) when default_model is a route name;
+                // preserve explicit model IDs (e.g. `gemini-2.5-flash`) across all turns.
+                if !def.is_empty() && (def != DEFAULT_NAV_PURPOSE || purpose == DEFAULT_NAV_PURPOSE) {
+                    def
                 } else {
                     purpose
                 }

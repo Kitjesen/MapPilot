@@ -51,6 +51,26 @@ impl PyOcSortByteTracker {
         self.inner.reset();
     }
 
+    #[pyo3(signature = (track_id, feature, score = 1.0))]
+    fn update_track_appearance(
+        &mut self,
+        track_id: i64,
+        feature: &Bound<'_, PyAny>,
+        score: f32,
+    ) -> PyResult<()> {
+        let feat = if feature.hasattr("__array_interface__")? {
+            read_f32_vec(feature)?
+        } else {
+            feature.extract::<Vec<f32>>()?
+        };
+        self.inner.update_track_appearance(track_id, &feat, score);
+        Ok(())
+    }
+
+    fn has_missed_tracks_with_appearance(&self) -> bool {
+        self.inner.has_missed_tracks_with_appearance()
+    }
+
     #[pyo3(signature = (detections_json, bgr = None, ts = None, yaw_delta_rad = None, fx = 600.0))]
     fn update(
         &mut self,
@@ -143,7 +163,6 @@ impl PyTriLockFollowEngine {
             request_id,
             client_id,
             require_confirmation,
-            None,
             now_wall,
             now_mono,
         );
@@ -191,7 +210,6 @@ impl PyTriLockFollowEngine {
             target_id,
             observation_sequence,
             request_id,
-            None,
             now_wall,
             now_mono,
         );
@@ -256,7 +274,7 @@ impl PyTriLockFollowEngine {
             depth: None,
             detections,
         };
-        let actions = self.inner.on_observation(obs, None, now_wall, now_mono);
+        let actions = self.inner.on_observation(obs, now_wall, now_mono);
         actions_to_json(&actions)
     }
 

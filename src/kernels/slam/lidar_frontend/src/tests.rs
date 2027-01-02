@@ -1636,6 +1636,34 @@ fn aniso_cov_and_weighting() {
     assert_eq!(ev_aniso.effective_count, 1);
     // HTH(4,4) = ny^2 * inv_var; anisotropic perp variance at r=30m (~0.011m^2) << iso precision.
     assert!(ev_aniso.hth_rm[4 * 6 + 4] < 0.2 * ev_iso.hth_rm[4 * 6 + 4]);
+
+    // 4. Near-range walls (r=1.5m) must not exceed isotropic precision when anisotropic noise is on.
+    let mut near_map = IkdMap::new(LtSlamIkdMapConfig::default()).unwrap();
+    assert!(near_map.init(0.2));
+    let mut near_wall = Vec::new();
+    for ix in -1..=1 {
+        for iz in -1..=1 {
+            near_wall.push(make_ikd_pt(1.5 + (ix as f32) * 0.2, 1.2, 0.3 + (iz as f32) * 0.2));
+        }
+    }
+    near_map.add(&near_wall, None).unwrap();
+    let near_q = [make_ikd_pt(1.5, 1.22, 0.3)];
+    let mut near_cache = correspondence::ScanMatchCache::new();
+    near_cache.prepare(&near_q, &id_ext).unwrap();
+    let ev_near_iso = near_cache
+        .evaluate_and_accumulate_pose6(&mut near_map, &id_st, &params)
+        .unwrap();
+    near_cache.set_sensor_noise(0.02, 0.15).unwrap();
+    let ev_near_aniso = near_cache
+        .evaluate_and_accumulate_pose6(&mut near_map, &id_st, &params)
+        .unwrap();
+    assert_eq!(ev_near_aniso.effective_count, 1);
+    assert!(
+        ev_near_aniso.hth_rm[4 * 6 + 4] <= ev_near_iso.hth_rm[4 * 6 + 4] * 1.05,
+        "near-range anisotropic precision must not collapse below prior floor: aniso={} iso={}",
+        ev_near_aniso.hth_rm[4 * 6 + 4],
+        ev_near_iso.hth_rm[4 * 6 + 4]
+    );
 }
 
 // Permanent plane freeze at max_points_per_cell, outlier immunity, and zero-IkdTree pose6 scan match.

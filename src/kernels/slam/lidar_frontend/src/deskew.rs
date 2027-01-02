@@ -111,8 +111,19 @@ impl Default for LtSlamDeskewConfig {
 // returns in 151..=255. Thresholding strictly above 150 preserves normal-incidence Fresnel
 // glass peaks while keeping diffuse white walls/ceilings under normal tag/stride filtering.
 const SPECULAR_GLASS_INTENSITY: f32 = 155.0;
+const NS_TO_MS_F32: f32 = 1.0e-6_f32;
 
-#[inline]
+const LIVOX_TAG_OK: [bool; 256] = {
+    let mut lut = [false; 256];
+    let mut t = 0usize;
+    while t < 256 {
+        lut[t] = (t & 0x30) < 0x20 && (t & 0x0C) < 0x08 && (t & 0x03) < 0x02;
+        t += 1;
+    }
+    lut
+};
+
+#[inline(always)]
 fn is_specular_glass_peak(pt: &LtSlamRawTimedPoint) -> bool {
     pt.line < 6
         && (pt.tag & 0xF0) < 0x20
@@ -147,9 +158,28 @@ pub fn select_timed_points(
 
     let slice = &raw[start_idx..];
     if stride == 1 && !check_tag {
+        if out.len() >= slice.len() {
+            let out_buf = &mut out[..slice.len()];
+            for pt in slice {
+                let range_sq = (pt.x * pt.x + pt.y * pt.y + pt.z * pt.z) as f64;
+                if range_sq > blind_sq && range_sq <= max_sq {
+                    out_buf[written] = LtSlamPoint {
+                        x: pt.x,
+                        y: pt.y,
+                        z: pt.z,
+                        intensity: pt.intensity,
+                        normal_x: 0.0,
+                        normal_y: 0.0,
+                        normal_z: 0.0,
+                        curvature: (pt.offset_ns as f32) * NS_TO_MS_F32,
+                    };
+                    written += 1;
+                }
+            }
+            return Ok(written);
+        }
         for pt in slice {
-            let range_sq_f32 = pt.x * pt.x + pt.y * pt.y + pt.z * pt.z;
-            let range_sq = range_sq_f32 as f64;
+            let range_sq = (pt.x * pt.x + pt.y * pt.y + pt.z * pt.z) as f64;
             if range_sq > blind_sq && range_sq <= max_sq {
                 if written >= out.len() {
                     return Err("output capacity too small for selected points");
@@ -162,7 +192,7 @@ pub fn select_timed_points(
                     normal_x: 0.0,
                     normal_y: 0.0,
                     normal_z: 0.0,
-                    curvature: (pt.offset_ns as f32) / 1.0e6_f32,
+                    curvature: (pt.offset_ns as f32) * NS_TO_MS_F32,
                 };
                 written += 1;
             }
@@ -170,20 +200,42 @@ pub fn select_timed_points(
         return Ok(written);
     }
     if stride == 1 {
+        if out.len() >= slice.len() {
+            let out_buf = &mut out[..slice.len()];
+            for pt in slice {
+                // Single 256-byte LUT lookup for standard Mid-360 tags; only test specular
+                // Fresnel glass exemption when the LUT rejects a low spatial/edge tag.
+                if pt.line >= 6
+                    || (!LIVOX_TAG_OK[pt.tag as usize]
+                        && ((pt.tag & 0x30) >= 0x20 || !is_specular_glass_peak(pt)))
+                {
+                    continue;
+                }
+                let range_sq = (pt.x * pt.x + pt.y * pt.y + pt.z * pt.z) as f64;
+                if range_sq > blind_sq && range_sq <= max_sq {
+                    out_buf[written] = LtSlamPoint {
+                        x: pt.x,
+                        y: pt.y,
+                        z: pt.z,
+                        intensity: pt.intensity,
+                        normal_x: 0.0,
+                        normal_y: 0.0,
+                        normal_z: 0.0,
+                        curvature: (pt.offset_ns as f32) * NS_TO_MS_F32,
+                    };
+                    written += 1;
+                }
+            }
+            return Ok(written);
+        }
         for pt in slice {
-            let specular = is_specular_glass_peak(pt);
-            // Align Mid-360 bits [5:4] with FAST-LIO2 (`preprocess.cpp:168`): keep both
-            // high (0x00) and medium (0x10) confidence returns, rejecting only low/reserved
-            // (>= 0x20), alongside low/reserved flags on spatial [3:2] and edge [1:0]
-            // (exempting valid-group specular glass peaks so Fresnel hits are not dropped).
             if pt.line >= 6
-                || (pt.tag & 0x30) >= 0x20
-                || (!specular && ((pt.tag & 0x0C) >= 0x08 || (pt.tag & 0x03) >= 0x02))
+                || (!LIVOX_TAG_OK[pt.tag as usize]
+                    && ((pt.tag & 0x30) >= 0x20 || !is_specular_glass_peak(pt)))
             {
                 continue;
             }
-            let range_sq_f32 = pt.x * pt.x + pt.y * pt.y + pt.z * pt.z;
-            let range_sq = range_sq_f32 as f64;
+            let range_sq = (pt.x * pt.x + pt.y * pt.y + pt.z * pt.z) as f64;
             if range_sq > blind_sq && range_sq <= max_sq {
                 if written >= out.len() {
                     return Err("output capacity too small for selected points");
@@ -196,7 +248,7 @@ pub fn select_timed_points(
                     normal_x: 0.0,
                     normal_y: 0.0,
                     normal_z: 0.0,
-                    curvature: (pt.offset_ns as f32) / 1.0e6_f32,
+                    curvature: (pt.offset_ns as f32) * NS_TO_MS_F32,
                 };
                 written += 1;
             }
@@ -206,16 +258,11 @@ pub fn select_timed_points(
 
     for pt in slice {
         let specular = is_specular_glass_peak(pt);
-        if check_tag {
-            // Align Mid-360 bits [5:4] with FAST-LIO2 (`preprocess.cpp:168`): keep high (0x00)
-            // and medium (0x10) returns, rejecting only low/reserved (>= 0x20) and [3:0] lows
-            // (exempting valid-group specular glass peaks).
-            if pt.line >= 6
-                || (pt.tag & 0x30) >= 0x20
-                || (!specular && ((pt.tag & 0x0C) >= 0x08 || (pt.tag & 0x03) >= 0x02))
-            {
-                continue;
-            }
+        if check_tag
+            && (pt.line >= 6
+                || (!LIVOX_TAG_OK[pt.tag as usize] && ((pt.tag & 0x30) >= 0x20 || !specular)))
+        {
+            continue;
         }
         valid_num = valid_num.wrapping_add(1);
         if !specular && valid_num % stride != 0 {
@@ -223,8 +270,7 @@ pub fn select_timed_points(
         }
         // Match C++ `float range_sq = p.x * p.x + p.y * p.y + p.z * p.z;` promoted to double.
         // Non-finite xyz produces NaN/Inf `range_sq`, which fails `range_sq > blind_sq && <= max_sq`.
-        let range_sq_f32 = pt.x * pt.x + pt.y * pt.y + pt.z * pt.z;
-        let range_sq = range_sq_f32 as f64;
+        let range_sq = (pt.x * pt.x + pt.y * pt.y + pt.z * pt.z) as f64;
         if range_sq > blind_sq && range_sq <= max_sq {
             if written >= out.len() {
                 return Err("output capacity too small for selected points");
@@ -237,7 +283,7 @@ pub fn select_timed_points(
                 normal_x: 0.0,
                 normal_y: 0.0,
                 normal_z: 0.0,
-                curvature: (pt.offset_ns as f32) / 1.0e6_f32,
+                curvature: (pt.offset_ns as f32) * NS_TO_MS_F32,
             };
             written += 1;
         }
@@ -333,6 +379,50 @@ impl IntervalKinematics {
     }
 
     #[inline(always)]
+    fn deskew_point_fused(&self, px: f32, py: f32, pz: f32, point_time_s: f64) -> [f32; 3] {
+        let dt = point_time_s - self.head_offset;
+        let p_l = [px as f64, py as f64, pz as f64];
+        let p_base = add3(mat3_vec(&self.r_le_l, p_l), self.t_le_l);
+        let rot_imu = if self.has_rot {
+            let r_ang = self.gyr_norm * dt;
+            let (s_ang, omc) = if r_ang.abs() <= 0.15 {
+                let x2 = r_ang * r_ang;
+                let s = r_ang
+                    * (1.0
+                        + x2 * (-1.0 / 6.0
+                            + x2 * (1.0 / 120.0
+                                + x2 * (-1.0 / 5040.0 + x2 * (1.0 / 362_880.0)))));
+                let omc = x2
+                    * (0.5
+                        + x2 * (-1.0 / 24.0
+                            + x2 * (1.0 / 720.0
+                                + x2 * (-1.0 / 40_320.0 + x2 * (1.0 / 3_628_800.0)))));
+                (s, omc)
+            } else {
+                let (s, c) = r_ang.sin_cos();
+                (s, 1.0 - c)
+            };
+            // Direct Rodrigues formula: `c*v + s*(k x v) + (1-c)*(k . v)*k` runs `dot` and
+            // `cross` in parallel (shorter critical path than chained `k x (k x v)`).
+            let c_ang = 1.0 - omc;
+            let ax = self.axis_le;
+            let kv = omc * (ax[0] * p_base[0] + ax[1] * p_base[1] + ax[2] * p_base[2]);
+            let c1 = cross3(ax, p_base);
+            [
+                c_ang * p_base[0] + s_ang * c1[0] + kv * ax[0],
+                c_ang * p_base[1] + s_ang * c1[1] + kv * ax[1],
+                c_ang * p_base[2] + s_ang * c1[2] + kv * ax[2],
+            ]
+        } else {
+            p_base
+        };
+        let p_le_x = rot_imu[0] + self.pos_le[0] + dt * (self.vel_le[0] + dt * self.half_acc_le[0]);
+        let p_le_y = rot_imu[1] + self.pos_le[1] + dt * (self.vel_le[1] + dt * self.half_acc_le[1]);
+        let p_le_z = rot_imu[2] + self.pos_le[2] + dt * (self.vel_le[2] + dt * self.half_acc_le[2]);
+        [p_le_x as f32, p_le_y as f32, p_le_z as f32]
+    }
+
+    #[inline(always)]
     fn deskew_point(
         &self,
         r_il: &[[f64; 3]; 3],
@@ -342,56 +432,24 @@ impl IntervalKinematics {
         pz: f32,
         point_time_s: f64,
     ) -> [f32; 3] {
+        if self.fused_rot {
+            return self.deskew_point_fused(px, py, pz, point_time_s);
+        }
         let dt = point_time_s - self.head_offset;
         let p_l = [px as f64, py as f64, pz as f64];
-        let rot_imu = if self.fused_rot {
-            // Because `R_le_imu` is in SO(3), `R(u x v) = (Ru) x (Rv)`, fusing both
-            // 3x3 transforms `R_le_imu * R_il` into one per-point matrix-vector multiply.
-            let p_base = add3(mat3_vec(&self.r_le_l, p_l), self.t_le_l);
-            if self.has_rot {
-                let r_ang = self.gyr_norm * dt;
-                let (s_ang, omc) = if r_ang.abs() <= 0.15 {
-                    let x2 = r_ang * r_ang;
-                    let s = r_ang
-                        * (1.0
-                            + x2 * (-1.0 / 6.0
-                                + x2 * (1.0 / 120.0
-                                    + x2 * (-1.0 / 5040.0 + x2 * (1.0 / 362_880.0)))));
-                    let omc = x2
-                        * (0.5
-                            + x2 * (-1.0 / 24.0
-                                + x2 * (1.0 / 720.0
-                                    + x2 * (-1.0 / 40_320.0 + x2 * (1.0 / 3_628_800.0)))));
-                    (s, omc)
-                } else {
-                    let (s, c) = r_ang.sin_cos();
-                    (s, 1.0 - c)
-                };
-                let c1 = cross3(self.axis_le, p_base);
-                let c2 = cross3(self.axis_le, c1);
-                [
-                    p_base[0] + s_ang * c1[0] + omc * c2[0],
-                    p_base[1] + s_ang * c1[1] + omc * c2[1],
-                    p_base[2] + s_ang * c1[2] + omc * c2[2],
-                ]
-            } else {
-                p_base
-            }
-        } else {
-            let p_i = add3(mat3_vec(r_il, p_l), t_il);
-            let mut p_rot = p_i;
-            if self.has_rot {
-                let r_ang = self.gyr_norm * dt;
-                let (s_ang, c_ang) = r_ang.sin_cos();
-                let c1 = cross3(self.r_axis, p_i);
-                let c2 = cross3(self.r_axis, c1);
-                let omc = 1.0 - c_ang;
-                p_rot[0] += s_ang * c1[0] + omc * c2[0];
-                p_rot[1] += s_ang * c1[1] + omc * c2[1];
-                p_rot[2] += s_ang * c1[2] + omc * c2[2];
-            }
-            mat3_vec(&self.r_le_imu, p_rot)
-        };
+        let p_i = add3(mat3_vec(r_il, p_l), t_il);
+        let mut p_rot = p_i;
+        if self.has_rot {
+            let r_ang = self.gyr_norm * dt;
+            let (s_ang, c_ang) = r_ang.sin_cos();
+            let c1 = cross3(self.r_axis, p_i);
+            let c2 = cross3(self.r_axis, c1);
+            let omc = 1.0 - c_ang;
+            p_rot[0] += s_ang * c1[0] + omc * c2[0];
+            p_rot[1] += s_ang * c1[1] + omc * c2[1];
+            p_rot[2] += s_ang * c1[2] + omc * c2[2];
+        }
+        let rot_imu = mat3_vec(&self.r_le_imu, p_rot);
         let p_le_x = rot_imu[0] + self.pos_le[0] + dt * (self.vel_le[0] + dt * self.half_acc_le[0]);
         let p_le_y = rot_imu[1] + self.pos_le[1] + dt * (self.vel_le[1] + dt * self.half_acc_le[1]);
         let p_le_z = rot_imu[2] + self.pos_le[2] + dt * (self.vel_le[2] + dt * self.half_acc_le[2]);
@@ -448,66 +506,59 @@ pub fn undistort_scan_points(
     }
 
     let n_pts = points.len();
-    let is_monotonic = points.windows(2).all(|w| w[1].curvature >= w[0].curvature);
     let last_idx = intervals.len() - 1;
-    if is_monotonic && n_pts >= 2048 {
-        crate::worker_pool::parallel_for_chunks(points, 1024, |_, chunk| {
-            let first_t = (chunk[0].curvature as f64) * 1.0e-3;
-            let mut iv = intervals
-                .partition_point(|k| k.tail_offset_limit < first_t)
-                .min(last_idx);
+    let all_fused = intervals.iter().all(|k| k.fused_rot);
+    let process_chunk = |chunk: &mut [LtSlamPoint]| {
+        if chunk.is_empty() {
+            return;
+        }
+        let first_t = (chunk[0].curvature as f64) * 1.0e-3;
+        let mut iv = intervals
+            .partition_point(|k| k.tail_offset_limit < first_t)
+            .min(last_idx);
+        if all_fused {
             for pt in chunk.iter_mut() {
                 let point_time = (pt.curvature as f64) * 1.0e-3;
-                while iv < last_idx && point_time > intervals[iv].tail_offset_limit {
-                    iv += 1;
+                if iv > 0 && point_time < intervals[iv].head_offset {
+                    iv = intervals
+                        .partition_point(|k| point_time > k.tail_offset_limit)
+                        .min(last_idx);
+                } else {
+                    while iv < last_idx && point_time > intervals[iv].tail_offset_limit {
+                        iv += 1;
+                    }
+                }
+                let p_le = intervals[iv].deskew_point_fused(pt.x, pt.y, pt.z, point_time);
+                pt.x = p_le[0];
+                pt.y = p_le[1];
+                pt.z = p_le[2];
+            }
+        } else {
+            for pt in chunk.iter_mut() {
+                let point_time = (pt.curvature as f64) * 1.0e-3;
+                if iv > 0 && point_time < intervals[iv].head_offset {
+                    iv = intervals
+                        .partition_point(|k| point_time > k.tail_offset_limit)
+                        .min(last_idx);
+                } else {
+                    while iv < last_idx && point_time > intervals[iv].tail_offset_limit {
+                        iv += 1;
+                    }
                 }
                 let p_le = intervals[iv].deskew_point(&r_il, t_il, pt.x, pt.y, pt.z, point_time);
                 pt.x = p_le[0];
                 pt.y = p_le[1];
                 pt.z = p_le[2];
             }
-        });
-        return Ok(());
-    }
-    if is_monotonic {
-        let mut pt_idx = 0usize;
-        for (pair_idx, kin) in intervals.iter().enumerate() {
-            while pt_idx < n_pts {
-                let pt = &mut points[pt_idx];
-                let point_time = (pt.curvature as f64) * 1.0e-3;
-                if pair_idx < last_idx && point_time > kin.tail_offset_limit {
-                    break;
-                }
-                let p_le = kin.deskew_point(&r_il, t_il, pt.x, pt.y, pt.z, point_time);
-                pt.x = p_le[0];
-                pt.y = p_le[1];
-                pt.z = p_le[2];
-                pt_idx += 1;
-            }
-            if pt_idx == n_pts {
-                break;
-            }
         }
-        return Ok(());
-    }
+    };
 
-    // Out-of-order point offsets (e.g. reordered UDP packets): binary-search matching IMU interval.
-    let mut intervals = Vec::with_capacity(imu_poses.len() - 1);
-    for pair in imu_poses.windows(2) {
-        intervals.push(IntervalKinematics::from_pair(
-            &r_il, t_il, &r_le_w, t_le_w, &pair[0], &pair[1],
-        )?);
-    }
-    let last_idx = intervals.len() - 1;
-    for pt in points.iter_mut() {
-        let point_time = (pt.curvature as f64) * 1.0e-3;
-        let idx = intervals
-            .partition_point(|kin| point_time > kin.tail_offset_limit)
-            .min(last_idx);
-        let p_le = intervals[idx].deskew_point(&r_il, t_il, pt.x, pt.y, pt.z, point_time);
-        pt.x = p_le[0];
-        pt.y = p_le[1];
-        pt.z = p_le[2];
+    if n_pts >= 2048 {
+        crate::worker_pool::parallel_for_chunks(points, 1024, |_, chunk| {
+            process_chunk(chunk);
+        });
+    } else {
+        process_chunk(points);
     }
     Ok(())
 }

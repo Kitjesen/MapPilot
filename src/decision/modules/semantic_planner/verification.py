@@ -1421,7 +1421,6 @@ class _VerificationMixin(_GroundingMixin):
         self._target_reference = None
         self._last_nav_state = ""
         self._cancel_owned_goals(reason)
-        self._stop_visual_handoff()
         self._active_goal = None
         self.planner_status.publish("NAVIGATION_CONTEXT_CHANGED")
 

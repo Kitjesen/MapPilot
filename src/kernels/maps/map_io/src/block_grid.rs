@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
 use crate::common::{
-    fast_map_with_capacity, fast_set_with_capacity, FastHashMap, FastHashSet, MapError, MapResult,
+    fast_floor_i32, fast_map_with_capacity, fast_set_with_capacity, FastHashMap, FastHashSet,
+    MapError, MapResult,
 };
 
 #[repr(C)]
@@ -109,12 +110,12 @@ fn prob_from_log_odds(log_odds: f32) -> f32 {
     1.0_f32 / (1.0_f32 + (-log_odds).exp())
 }
 
-#[inline]
+#[inline(always)]
 fn to_cell_key(x_m: f32, y_m: f32, z_m: f32, cell_size_m: f32) -> CellKey {
     CellKey {
-        x: (x_m / cell_size_m).floor() as i32,
-        y: (y_m / cell_size_m).floor() as i32,
-        z: (z_m / cell_size_m).floor() as i32,
+        x: fast_floor_i32(x_m / cell_size_m),
+        y: fast_floor_i32(y_m / cell_size_m),
+        z: fast_floor_i32(z_m / cell_size_m),
     }
 }
 

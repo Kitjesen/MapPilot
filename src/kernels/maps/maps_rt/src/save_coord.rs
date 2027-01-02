@@ -1514,32 +1514,44 @@ fn run_pgo_stage(
             && !force_reoptimize
             && !has_explicit_constraints
         {
-            let mut bundle_complete = true;
-            if manifest_path.exists() {
-                let m = opt_map::read_patch_bundle_manifest(&manifest_path)
-                    .map_err(|c| format!("invalid patch_bundle.manifest: {c}"))?;
-                if !m.complete || m.dropped_count != 0 {
-                    bundle_complete = false;
-                } else if let Some(rep_poses) = rep.get("pose_count").and_then(Value::as_u64) {
-                    if rep_poses as usize != m.patch_count {
-                        bundle_complete = false;
-                    }
-                }
-            }
             let pose_count = rep.get("pose_count").and_then(Value::as_u64).unwrap_or(0) as usize;
             let loop_count = rep.get("loop_count").and_then(Value::as_u64).unwrap_or(0) as usize;
-            return Ok(PgoOutcome {
-                source_dir: source_work.to_path_buf(),
-                performed: true,
-                code: if bundle_complete {
-                    "online_graph_snapshot".into()
-                } else {
-                    "online_graph_snapshot_subsampled".into()
-                },
-                pose_count,
-                sequential_count: pose_count.saturating_sub(1),
-                loop_count,
-            });
+            let graph_error = rep.get("graph_error").and_then(Value::as_f64).unwrap_or(0.0);
+            let max_healthy_error = (pose_count as f64 * 2.0).max(50.0);
+            let healthy_online =
+                graph_error.is_finite() && graph_error >= 0.0 && graph_error <= max_healthy_error;
+            if healthy_online {
+                let mut bundle_complete = true;
+                if manifest_path.exists() {
+                    let m = opt_map::read_patch_bundle_manifest(&manifest_path)
+                        .map_err(|c| format!("invalid patch_bundle.manifest: {c}"))?;
+                    if !m.complete || m.dropped_count != 0 {
+                        bundle_complete = false;
+                    } else if let Some(rep_poses) = rep.get("pose_count").and_then(Value::as_u64) {
+                        if rep_poses as usize != m.patch_count {
+                            bundle_complete = false;
+                        }
+                    }
+                }
+                return Ok(PgoOutcome {
+                    source_dir: source_work.to_path_buf(),
+                    performed: true,
+                    code: if bundle_complete {
+                        "online_graph_snapshot".into()
+                    } else {
+                        "online_graph_snapshot_subsampled".into()
+                    },
+                    pose_count,
+                    sequential_count: pose_count.saturating_sub(1),
+                    loop_count,
+                });
+            }
+            // Online PGO graph_error exploded (false-loop warp): reset poses.txt from
+            // poses.raw.txt inside the disposable work copy so offline PGO runs cleanly.
+            let raw_poses_path = source_work.join("poses.raw.txt");
+            if raw_poses_path.is_file() {
+                let _ = fs::copy(&raw_poses_path, &poses_path);
+            }
         }
         if success && performed && code == Some("optimized") && !force_reoptimize && !has_explicit_constraints {
             let pose_count = rep.get("pose_count").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -5978,6 +5990,36 @@ mod tests {
             ),
             "unexpected offline fallback code: {}",
             fallback.code
+        );
+
+        // Poisoned online_pgo snapshot (exploded graph_error from false loops) must not be
+        // rubber-stamped; SaveMap resets poses.txt from poses.raw.txt and runs offline PGO.
+        let src_bad = tmp.join("src_bad");
+        let opt_bad = tmp.join("opt_bad");
+        fs::create_dir_all(src_bad.join("patches")).unwrap();
+        write_pcd_binary(&src_bad.join("map.pcd"), &patch0).unwrap();
+        write_pcd_binary(&src_bad.join("patches").join("0.pcd"), &patch0).unwrap();
+        write_pcd_binary(&src_bad.join("patches").join("1.pcd"), &small_scene_patch(1.0, 0.2))
+            .unwrap();
+        fs::write(
+            src_bad.join("poses.txt"),
+            "0.pcd 0 0 0 1 0 0 0\n1.pcd 9.5 0 -3.2 1 0 0 0\n",
+        )
+        .unwrap();
+        let raw_poses_str = "0.pcd 0 0 0 1 0 0 0\n1.pcd 1 0 0 1 0 0 0\n";
+        fs::write(src_bad.join("poses.raw.txt"), raw_poses_str).unwrap();
+        write_synthetic_manifest(&src_bad, 2).unwrap();
+        fs::write(
+            src_bad.join("map_optimization.json"),
+            r#"{"schema":"lingtu.map_optimization.v1","backend":"online_pgo","success":true,"performed":true,"code":"online_graph_snapshot","pose_count":2,"loop_count":41,"graph_error":1861.44}"#,
+        )
+        .unwrap();
+        let bad = run_pgo_stage(&src_bad, &opt_bad, false).expect("poisoned online_pgo fallback");
+        assert_ne!(bad.code, "online_graph_snapshot");
+        assert_eq!(
+            fs::read_to_string(src_bad.join("poses.txt")).unwrap(),
+            raw_poses_str,
+            "poisoned online_pgo snapshot must restore poses.txt from poses.raw.txt"
         );
         let _ = fs::remove_dir_all(&tmp);
     }

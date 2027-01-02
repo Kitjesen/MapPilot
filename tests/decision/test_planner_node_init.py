@@ -84,7 +84,7 @@ class TestSemanticPlannerInit:
         assert isinstance(mod.planner_status, Out)
         assert isinstance(mod.goal_status, In)
         assert isinstance(mod.navigation_goal_status, In)
-        assert isinstance(mod.servo_target, Out)
+        assert "servo_target" not in mod.ports_out
 
     def test_default_params(self):
         mod = SemanticPlannerModule()

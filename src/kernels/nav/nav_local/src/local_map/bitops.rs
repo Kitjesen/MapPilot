@@ -2,6 +2,35 @@
 
 use super::*;
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FastDivU32 {
+    d: u32,
+    mul: u64,
+}
+
+impl FastDivU32 {
+    #[inline(always)]
+    pub(super) fn new(d: usize) -> Self {
+        let d32 = d.max(1) as u32;
+        let mul = if d32 <= 1 {
+            0
+        } else {
+            (((u64::MAX as u128) / (d32 as u128)) + 1) as u64
+        };
+        Self { d: d32, mul }
+    }
+
+    // Exact floor(n / d) for all n < 2^32 and d >= 1 via single 64x64->128 high multiply.
+    #[inline(always)]
+    pub(super) fn div(self, n: usize) -> usize {
+        if self.d <= 1 {
+            n
+        } else {
+            (((n as u128) * (self.mul as u128)) >> 64) as usize
+        }
+    }
+}
+
 #[inline(always)]
 pub(super) fn fast_floor_i32(x: f64) -> i32 {
     let i = x as i32;
@@ -27,6 +56,16 @@ pub(super) fn unwrap_sub(p: usize, r: usize, n: usize) -> usize {
 #[inline(always)]
 pub(super) fn apply_miss_word_free(lo: &mut [i8], mut w_free: u64) -> u64 {
     let mut sat_set = 0u64;
+    if w_free == u64::MAX && lo.len() >= 64 {
+        for (i, cell) in lo[..64].iter_mut().enumerate() {
+            let next = cell.saturating_add(L_MISS).max(L_MIN);
+            *cell = next;
+            if next == L_MIN {
+                sat_set |= 1u64 << i;
+            }
+        }
+        return sat_set;
+    }
     while w_free != 0 {
         let tz = w_free.trailing_zeros() as usize;
         w_free &= w_free - 1;
@@ -132,11 +171,6 @@ pub(super) fn for_each_bit_word(start: usize, len: usize, mut f: impl FnMut(usiz
 }
 
 #[inline(always)]
-pub(super) fn set_word_bit_range(words: &mut [u64], start: usize, len: usize) {
-    for_each_bit_word(start, len, |wi, mask| words[wi] |= mask);
-}
-
-#[inline(always)]
 pub(super) fn clear_bit_range(a: &mut [u64], start: usize, len: usize) {
     for_each_bit_word(start, len, |wi, mask| a[wi] &= !mask);
 }
@@ -205,11 +239,23 @@ pub(super) fn unpack_phys_row_words(
     tail_mask: u64,
     out: &mut [u64],
 ) -> bool {
-    let first_x = sx - rx;
     let mut any = 0u64;
+    if rx == 0 {
+        for (wk, dst) in out.iter_mut().enumerate().take(row_words) {
+            let mut val = read_u64_shrd(bits, p_row + (wk << 6));
+            if wk + 1 == row_words {
+                val &= tail_mask;
+            }
+            *dst = val;
+            any |= val;
+        }
+        return any != 0;
+    }
+    let first_x = sx - rx;
     for (wk, dst) in out.iter_mut().enumerate().take(row_words) {
         let b = wk << 6;
-        let mut val = if b + 64 <= first_x {
+        let valid_bits = (sx - b).min(64);
+        let mut val = if b + valid_bits <= first_x {
             read_u64_shrd(bits, p_row + rx + b)
         } else if b >= first_x {
             read_u64_shrd(bits, p_row + (b - first_x))
@@ -271,6 +317,24 @@ pub(super) fn push_rows_to_stream(
 ) {
     let full_w = sx >> 6;
     let tail_bits = (sx & 63) as u32;
+    if (sx & 7) == 0 && *acc_bits == 0 {
+        let tail_bytes = (tail_bits >> 3) as usize;
+        let mut ob = *out_byte;
+        for row_idx in 0..num_rows {
+            let r = row_idx * row_words;
+            for k in 0..full_w {
+                out[ob..ob + 8].copy_from_slice(&rows[r + k].to_le_bytes());
+                ob += 8;
+            }
+            if tail_bytes > 0 {
+                let bytes = rows[r + full_w].to_le_bytes();
+                out[ob..ob + tail_bytes].copy_from_slice(&bytes[..tail_bytes]);
+                ob += tail_bytes;
+            }
+        }
+        *out_byte = ob;
+        return;
+    }
     for row_idx in 0..num_rows {
         let r = row_idx * row_words;
         for k in 0..full_w {
