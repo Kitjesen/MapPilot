@@ -3,8 +3,9 @@
 Blocking external Rust client for the LingTu Gateway HTTP, SSE, and WebSocket
 APIs (`port 5050`), shared with the C++ SDK via its internal C ABI (`ffi`).
 This crate lives outside the root Cargo workspace (`Cargo.toml` `exclude = ["sdk/rust"]`)
-and declares its own standalone SDK SemVer in [`Cargo.toml`](Cargo.toml)
-(currently `2.3.0`, independent of root `VERSION`).
+and shares the unified client SDK version in [`sdk/VERSION`](../VERSION)
+(synced with `sdk/cpp` and `sdk/python` via `scripts/deploy/sync_versions.sh --check`,
+independent of runtime root `VERSION`).
 
 Shared domain semantics, authentication (`X-API-Key` / media Bearer token),
 TLS/WSS trust, online mode control (`/api/v1/mode*`), recording, teleop, and

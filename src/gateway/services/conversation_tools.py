@@ -38,7 +38,7 @@ from gateway.services import robot_tools
 from gateway.services.control_commands import ControlCommandService
 from gateway.services.python_analysis import run as run_python
 from gateway.services.telemetry_normalizers import build_locations_response
-from lingtu.mode_controller import MODES, ModeSwitchError
+from runtime.contracts.mode import MODES, ModeSwitchError
 
 
 def workbench_tools(gw, *, client_id: str = "web"):

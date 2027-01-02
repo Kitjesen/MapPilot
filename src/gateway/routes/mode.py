@@ -11,7 +11,7 @@ import threading
 import time
 from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from fastapi import FastAPI
 from fastapi import Request as HttpRequest
@@ -20,9 +20,20 @@ from fastapi.responses import JSONResponse
 from gateway.maps.transport import map_management_available, mapd_request
 from gateway.navigation.commands import navigation_commands
 from gateway.services.stop import is_estop_active
-
-if TYPE_CHECKING:
-    from lingtu.mode_controller import ModeState, RuntimeModeController
+from runtime.contracts.mode import (
+    DEFAULT_MODE,
+    DEFAULT_PROFILE,
+    MODES,
+    PROFILES,
+    ModeSwitchError,
+    explore_snapshot_active,
+    get_mode_control_provider,
+    load_desired_state,
+    resolve_desired_state_path,
+    resolve_explore_status_path,
+    resolve_nav_status_path,
+    resolve_slam_status_path,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -40,8 +51,6 @@ def _assert_gateway_map_save_idle(gw: Any) -> None:
     )
     if not require_mapd:
         return
-
-    from lingtu.mode_controller import ModeSwitchError
 
     try:
         response = mapd_request(gw, {"action": "list_operations", "limit": 1000})
@@ -67,8 +76,6 @@ def _assert_gateway_map_save_idle(gw: Any) -> None:
             op_id = str(op.get("operation_id") or "unknown")
             active.append(f"{op_id}:{state}")
     if active:
-        from lingtu.mode_controller import ModeSwitchError
-
         raise ModeSwitchError(
             "map_save_in_progress",
             f"Mode switch blocked by active SaveMap operations ({', '.join(active)})",
@@ -77,12 +84,11 @@ def _assert_gateway_map_save_idle(gw: Any) -> None:
 
 
 def _stop_gateway_exploration(gw: Any, reason: str) -> None:
-    from lingtu.mode_controller import stop_native_exploration
-
+    provider = get_mode_control_provider()
     raw_env = str(getattr(gw, "_compiled_env", None) or os.environ.get("LINGTU_ENV") or "real").strip().lower()
     env = raw_env if raw_env in {"real", "sim"} else "real"
     session_id = str(getattr(gw, "_compiled_product_session_id", "") or "persistent").strip() or "persistent"
-    stop_native_exploration(
+    provider.stop_native_exploration(
         navigation_commands(gw),
         reason,
         env=env,
@@ -112,7 +118,7 @@ def _reset_modules_for_map_clear(gw: Any, reason: str) -> None:
                 logger.debug("Module map-clear reset skipped", exc_info=True)
 
 
-def _mode_payload(controller: Any, state: ModeState, gw: Any | None = None) -> dict[str, Any]:
+def _mode_payload(controller: Any, state: Any, gw: Any | None = None) -> dict[str, Any]:
     commands_available = getattr(controller, "commands_available", None)
     available = bool(commands_available()) if callable(commands_available) else True
     payload = {"available": available, **state.to_dict()}
@@ -159,7 +165,7 @@ def _clear_gateway_paths(gw: Any) -> None:
     gw.push_event({"type": "local_path", "points": [], **empty_meta})
 
 
-def _broadcast_mode_change(gw: Any, state: ModeState) -> None:
+def _broadcast_mode_change(gw: Any, state: Any) -> None:
     try:
         controller = getattr(gw, "_mode_controller", None)
         payload = _mode_payload(controller, state, gw=gw) if controller is not None else state.to_dict()
@@ -233,13 +239,6 @@ def _recover_live_mode(
 ) -> tuple[str, str | None, bool | None]:
     """Recover live mode, map, and avoid flag from resident daemons after a Gateway-only restart."""
 
-    from lingtu.mode_controller import (
-        _explore_snapshot_active,
-        resolve_explore_status_path,
-        resolve_nav_status_path,
-        resolve_slam_status_path,
-    )
-
     explore = _read_fresh_status(
         resolve_explore_status_path(env=env),
         max_age_s=_env_max_age("LINGTU_EXPLORE_STATUS_MAX_AGE_S", 6.0),
@@ -257,7 +256,7 @@ def _recover_live_mode(
     nav_ctrl = str(nav.get("control_mode") or "").strip().lower() if nav is not None else ""
     nav_map_id = str(nav.get("map_id") or "").strip() if nav is not None else ""
 
-    if explore is not None and _explore_snapshot_active(explore):
+    if explore is not None and explore_snapshot_active(explore):
         route = str(explore.get("route") or "").strip().lower()
         exp_map = explore.get("map")
         exp_map_id = str(exp_map.get("map_id") or "").strip() if isinstance(exp_map, Mapping) else ""
@@ -293,7 +292,6 @@ def _recover_live_mode(
 
     if nav_ctrl == "teleop":
         return "teleop", None, False
-    from lingtu.mode_controller import load_desired_state, resolve_desired_state_path
 
     desired_path = resolve_desired_state_path(env=env)
     if desired_path is not None:
@@ -306,7 +304,7 @@ def _recover_live_mode(
     return default_mode, None, None
 
 
-def ensure_mode_controller(gw: Any) -> RuntimeModeController:
+def ensure_mode_controller(gw: Any) -> Any:
     """Return or construct the Gateway-owned RuntimeModeController safely."""
 
     existing = getattr(gw, "_mode_controller", None)
@@ -318,13 +316,7 @@ def ensure_mode_controller(gw: Any) -> RuntimeModeController:
         if existing is not None and callable(getattr(existing, "switch_mode", None)):
             return existing
 
-        from lingtu.mode_controller import (
-            DEFAULT_MODE,
-            DEFAULT_PROFILE,
-            MODES,
-            PROFILES,
-            RuntimeModeController,
-        )
+        provider = get_mode_control_provider()
 
         raw_env = str(getattr(gw, "_compiled_env", None) or os.environ.get("LINGTU_ENV") or "real").strip().lower()
         env = raw_env if raw_env in {"real", "sim"} else "real"
@@ -342,7 +334,7 @@ def ensure_mode_controller(gw: Any) -> RuntimeModeController:
             )
         session_id = str(getattr(gw, "_compiled_product_session_id", "") or "persistent").strip() or "persistent"
 
-        controller = RuntimeModeController(
+        controller = provider.create_controller(
             env=env,
             profile=profile,
             session_id=session_id,
@@ -388,8 +380,6 @@ def ensure_follow_autonomy_mode(
     if not controller.commands_available():
         return True, None
 
-    from lingtu.mode_controller import ModeSwitchError
-
     try:
         controller.switch_mode(
             "nav",
@@ -430,8 +420,6 @@ def restore_follow_standby_mode(
         return False
     if not controller.commands_available():
         return False
-
-    from lingtu.mode_controller import ModeSwitchError
 
     try:
         controller.switch_mode(
@@ -490,7 +478,6 @@ def execute_mode_switch(
     reason = str(body.get("reason") or default_reason)
 
     controller = ensure_mode_controller(gw)
-    from lingtu.mode_controller import ModeSwitchError
 
     try:
         state = controller.switch_mode(
@@ -523,7 +510,6 @@ def execute_mode_stop(
         }
 
     controller = ensure_mode_controller(gw)
-    from lingtu.mode_controller import ModeSwitchError
 
     try:
         state = controller.stop_to_standby(reason=reason)
@@ -536,8 +522,6 @@ def execute_mode_stop(
 def explore_status_payload(gw: Any) -> dict[str, Any]:
     """Build GET /api/v1/explore/status payload from live lingtu_explore_dds status."""
 
-    from lingtu.mode_controller import _explore_snapshot_active, resolve_explore_status_path
-
     raw_env = str(getattr(gw, "_compiled_env", None) or os.environ.get("LINGTU_ENV") or "real").strip().lower()
     env = raw_env if raw_env in {"real", "sim"} else "real"
     snapshot = _read_fresh_status(
@@ -548,7 +532,7 @@ def explore_status_payload(gw: Any) -> dict[str, Any]:
     mode_state = controller.current_mode() if controller is not None and callable(getattr(controller, "current_mode", None)) else None
 
     if snapshot is not None:
-        active = _explore_snapshot_active(snapshot)
+        active = explore_snapshot_active(snapshot)
         map_info = snapshot.get("map") if isinstance(snapshot.get("map"), Mapping) else {}
         map_id = str(map_info.get("map_id") or "")
         run_id = str(snapshot.get("exploration_run_id") or "")

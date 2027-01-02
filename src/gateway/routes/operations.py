@@ -14,7 +14,7 @@ from typing import Any
 from gateway.maps.transport import mapd_request, safe_map_name
 from gateway.schemas import LocalizationRelocalizationRequest
 from gateway.services.native_control import endpoint_only_enabled
-from lingtu.products import product_name
+from runtime.contracts.products import product_name
 
 logger = logging.getLogger(__name__)
 

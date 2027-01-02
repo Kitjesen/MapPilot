@@ -96,7 +96,7 @@ layers:
 import_boundaries:
   package_forbidden_roots:
     message: [runtime, lingtu, diagnostics, gateway, nav, drivers, perception, decision, localization, memory, transport, kernels]
-    gateway: [nav, perception, decision, drivers, localization]
+    gateway: [nav, perception, decision, drivers, localization, lingtu]
     nav: [perception, decision, drivers, gateway]
     perception: [nav, decision, drivers, gateway]
     decision: [nav, drivers, gateway, localization]

@@ -35,6 +35,8 @@ def test_wheel_and_sdist_install_without_runtime_dependencies(tmp_path: Path, mo
         metadata_path = next(name for name in archive.namelist() if name.endswith(".dist-info/METADATA"))
         metadata = Parser().parsestr(archive.read(metadata_path).decode("utf-8"))
         assert metadata["Name"] == "lingtu-sdk"
+        expected_sdk_version = (SOURCE.parents[1] / "sdk" / "VERSION").read_text(encoding="utf-8").splitlines()[0].strip()
+        assert metadata["Version"] == expected_sdk_version
         requirements = [Requirement(value) for value in metadata.get_all("Requires-Dist", [])]
         assert all(not requirement.marker.evaluate({"extra": ""}) for requirement in requirements)
         assert [requirement.name for requirement in requirements] == ["websockets"]

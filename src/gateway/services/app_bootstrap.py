@@ -659,7 +659,11 @@ def _active_env_backend(gw: Any, env: str) -> str | None:
 def _runtime_product_capabilities(gw: Any) -> dict[str, Any]:
     """Return Product availability from the resolved Env/RunPlan source."""
 
-    from lingtu.assembly.graph.loader import load_runtime_graph, product_variant_names
+    from runtime.contracts.mode import get_product_graph_provider
+
+    provider = get_product_graph_provider()
+    load_runtime_graph = provider.load_runtime_graph
+    product_variant_names = provider.product_variant_names
 
     identity = runtime_identity(gw)
     env = str(identity["env"])

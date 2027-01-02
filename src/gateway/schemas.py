@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, field_validator, model_validator
 
-from lingtu.products import ProductName
+from runtime.contracts.products import ProductName
 from runtime.tf.frames import body_frame_id, map_frame_id
 
 GATEWAY_MAP_FRAME_ID = map_frame_id()

@@ -14,7 +14,9 @@ map, mode, or native motion owner.
 | Public gRPC schemas | `doso.v1`, seven services and 73 RPCs | [Protocol source and generation](proto/README.md) |
 
 The maintained HTTP route and Python method reference is generated from the
-current source. See [API](../docs/api.md).
+current source. See [API](../docs/api.md). All three client SDK distributions
+share one SemVer source in [`sdk/VERSION`](VERSION), checked alongside runtime
+`VERSION` by `scripts/deploy/sync_versions.sh --check`.
 
 C++ and Rust share the same Rust HTTP, download, event and WebSocket implementation.
 The C++ facade crosses a sized-buffer C ABI and uses the C++ standard library.

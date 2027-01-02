@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from message.catalog import CATALOG_DIR, load_topics
+from runtime.registry import register
 from runtime.yaml_helpers import load_yaml
 
 from .settings import load_settings
@@ -262,3 +263,15 @@ def _names(value: Any, *, owner: str) -> tuple[str, ...]:
     ):
         raise ValueError(f"{owner} contains invalid or duplicate names")
     return names
+
+
+@register(
+    "product_graph",
+    "lingtu",
+    description="Runtime Graph YAML loader for Gateway product capabilities",
+)
+class LingTuProductGraphProvider:
+    """Registry adapter exposing Runtime Graph loading to L4 Gateway."""
+
+    load_runtime_graph = staticmethod(load_runtime_graph)
+    product_variant_names = staticmethod(product_variant_names)

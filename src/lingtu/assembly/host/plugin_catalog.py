@@ -57,6 +57,8 @@ BASE_PLUGIN_MODULES: Mapping[str, tuple[str, ...]] = {
     "gateway": (
         "gateway.gateway_module",
         "gateway.mcp_server",
+        "lingtu.mode_controller",
+        "lingtu.assembly.graph.loader",
     ),
 }
 

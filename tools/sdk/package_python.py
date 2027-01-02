@@ -26,12 +26,14 @@ def stage_source(build_root: Path) -> Path:
         package / "sdk",
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "tests"),
     )
-    project = (ROOT / "pyproject.toml").read_text(encoding="utf-8").split("[project]", 1)[1].split("\n[", 1)[0]
-    match = re.search(r'^version\s*=\s*"([^"]+)"', project, re.MULTILINE)
-    if match is None:
-        raise ValueError("The repository project must declare its version")
+    sdk_version_file = ROOT / "sdk" / "VERSION"
+    if not sdk_version_file.is_file():
+        raise ValueError(f"SDK version file missing: {sdk_version_file}")
+    sdk_version = sdk_version_file.read_text(encoding="utf-8").splitlines()[0].strip()
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", sdk_version):
+        raise ValueError(f"sdk/VERSION must be valid SemVer, got: {sdk_version!r}")
     metadata = (TEMPLATE / "pyproject.toml.in").read_text(encoding="utf-8")
-    (stage / "pyproject.toml").write_text(metadata.replace("@VERSION@", match[1]), encoding="utf-8")
+    (stage / "pyproject.toml").write_text(metadata.replace("@VERSION@", sdk_version), encoding="utf-8")
     shutil.copy2(TEMPLATE / "README.md", stage / "README.md")
     return stage
 

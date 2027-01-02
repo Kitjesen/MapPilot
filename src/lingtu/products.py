@@ -6,16 +6,9 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from functools import cache
 from types import MappingProxyType
-from typing import Any, Literal, cast
+from typing import Any, cast
 
-# Mirrors config/system/products/*.yaml so importing ProductName stays YAML-free.
-ProductName = Literal[
-    "explore",
-    "map",
-    "nav",
-    "teleop",
-    "teleop_avoid",
-]
+from runtime.contracts.products import ProductName
 
 
 @cache

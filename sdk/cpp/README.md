@@ -2,9 +2,10 @@
 
 C++17 client wrapping the Rust SDK transport core (`sdk/rust/`) behind a
 private sized-buffer C ABI. Public interfaces use standard-library types
-(`std::string` JSON / binary payloads). Its standalone SDK version is declared
-in [`CMakeLists.txt`](CMakeLists.txt) (matching `sdk/rust/Cargo.toml`,
-independent of root `VERSION`).
+(`std::string` JSON / binary payloads). Its SDK version tracks
+[`sdk/VERSION`](../VERSION) (synced across `sdk/cpp`, `sdk/rust`, and
+`sdk/python` via `scripts/deploy/sync_versions.sh --check`, independent of
+runtime root `VERSION`).
 
 Shared domain semantics, authentication, TLS/WSS trust, online mode control
 (`/api/v1/mode*`), recording, teleop, and verification boundaries are owned by

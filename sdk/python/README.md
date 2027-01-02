@@ -22,9 +22,11 @@ lingtu-sdk --help
 ```
 
 The packaging script stages `src/lingtu/sdk` into `build/sdk/python` using
-`sdk/python/pyproject.toml.in` and the root `pyproject.toml` version. Because
-it shares the `lingtu` namespace with the full runtime distribution, install the
-standalone wheel into the external application's own virtual environment.
+`sdk/python/pyproject.toml.in` and the shared SDK version in
+[`sdk/VERSION`](../VERSION) (matching `sdk/rust` and `sdk/cpp`, verified by
+`scripts/deploy/sync_versions.sh --check`). Because it shares the `lingtu`
+namespace with the full runtime distribution, install the standalone wheel into
+the external application's own virtual environment.
 
 ## Quick usage
 

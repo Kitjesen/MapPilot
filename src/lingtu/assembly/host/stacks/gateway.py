@@ -84,13 +84,25 @@ def gateway(
             gateway_config["observations"] = Observations(environment)
     bp.add(GatewayModule, alias="GatewayModule", **gateway_config)
 
-    # Ensure the native relocalization backend is registered in runtime.registry
-    # for cold RunPlan.build() / host_builder() callers before Gateway attaches refs.
+    # Ensure L4 Gateway's runtime.registry providers are registered for cold
+    # RunPlan.build() / host_builder() callers before Gateway serves requests.
     optional_stack_module(
         "relocalization",
         "native_slam",
         seed_group="slam",
         fallback="localization.adapters.relocalization.NativeSlamRelocalizationService",
+    )
+    optional_stack_module(
+        "mode_control",
+        "lingtu",
+        seed_group="gateway",
+        fallback="lingtu.mode_controller.LingTuModeControlProvider",
+    )
+    optional_stack_module(
+        "product_graph",
+        "lingtu",
+        seed_group="gateway",
+        fallback="lingtu.assembly.graph.loader.LingTuProductGraphProvider",
     )
 
     MCPServerModule = optional_stack_module(

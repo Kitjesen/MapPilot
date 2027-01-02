@@ -560,7 +560,10 @@ def test_relocalization_cold_boot() -> None:
         "cls = get('relocalization', 'native_slam'); "
         "cls.available = lambda self: True; "
         "svc = module_refs._native_relocalization_service(); "
-        "assert isinstance(svc, cls), f'unexpected relocalization service: {svc!r}'"
+        "assert isinstance(svc, cls), f'unexpected relocalization service: {svc!r}'; "
+        "from runtime.contracts.mode import get_mode_control_provider, get_product_graph_provider; "
+        "assert callable(get_mode_control_provider().create_controller); "
+        "assert callable(get_product_graph_provider().load_runtime_graph)"
     )
     env = dict(os.environ)
     env["PYTHONPATH"] = str(SRC)
@@ -574,6 +577,15 @@ def test_relocalization_cold_boot() -> None:
     )
     assert result.returncode == 0, result.stderr or result.stdout
     assert "localization" in BOUNDARY_RULES["gateway"]
+    assert "lingtu" in BOUNDARY_RULES["gateway"]
+
+
+# Verify YAML-free L0 PRODUCT_NAMES stays synchronized with config/system/products/*.yaml.
+def test_product_names_sync() -> None:
+    from lingtu.assembly.graph.loader import load_runtime_graph
+    from runtime.contracts.products import PRODUCT_NAMES
+
+    assert PRODUCT_NAMES == frozenset(load_runtime_graph().products)
 
 
 # Verify runtime.msgs.sensor discovers loaded vision_core without importing kernels.
