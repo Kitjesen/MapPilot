@@ -12,7 +12,6 @@ import asyncio
 import json
 import logging
 import math
-import os
 import threading
 import time
 import uuid
@@ -133,6 +132,9 @@ class PilotModule(Module, layer=4):
         voxel_size_m: float = 0.14,
         support_height_m: float = 0.42,
         camera_mount_xyz: tuple[float, float, float] = (0.28, 0.0, 0.12),
+        camera_pitch_rad: float = 0.0,
+        max_image_age_s: float = 1.5,
+        max_consecutive_failures: int = 5,
         equirectangular_pano: bool = False,
         amap_client: Any = None,
         vlm_turn_override: Any = None,
@@ -149,6 +151,9 @@ class PilotModule(Module, layer=4):
         self._min_cycle_interval_s = max(0.0, float(min_cycle_interval_s))
         self._support_height_m = float(support_height_m)
         self._camera_mount_xyz = tuple(float(v) for v in camera_mount_xyz)
+        self._camera_pitch_rad = float(camera_pitch_rad)
+        self._max_image_age_s = max(0.0, float(max_image_age_s))
+        self._max_consecutive_failures = max(1, int(max_consecutive_failures))
         self._equirectangular_pano = bool(equirectangular_pano)
         self._amap_client = amap_client
         self._vlm_turn_override = vlm_turn_override
@@ -167,6 +172,9 @@ class PilotModule(Module, layer=4):
         self._t_map_odom: np.ndarray | None = None
         self._latest_bgr: np.ndarray | None = None
         self._latest_image_ts: float = 0.0
+        self._latest_image_rx_mono: float = 0.0
+        self._latest_lidar_rx_mono: float = 0.0
+        self._clock_skew_s: float = 0.0
         self._latest_intrinsics: PilotCameraIntrinsics | None = None
         self._latest_gnss: GnssSnapshot | None = None
         self._latest_speed_mps: float = 0.0
@@ -219,6 +227,10 @@ class PilotModule(Module, layer=4):
     def _on_map_odom_tf(self, msg: Any) -> None:
         if not isinstance(msg, Mapping):
             return
+        if msg.get("valid") is False:
+            with self._sensor_lock:
+                self._t_map_odom = None
+            return
         mat = _parse_tf_matrix(msg)
         if mat is not None:
             with self._sensor_lock:
@@ -238,7 +250,7 @@ class PilotModule(Module, layer=4):
             c, s = math.cos(yaw), math.sin(yaw)
             rot = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
 
-        frame_id = str(getattr(odom, "frame_id", "") or "").strip().lower()
+        frame_id = str(getattr(odom, "frame_id", "") or "").strip().lstrip("/").lower()
         with self._sensor_lock:
             if frame_id not in {"map", "world"} and self._t_map_odom is not None:
                 pos = self._t_map_odom[:3, :3] @ pos + self._t_map_odom[:3, 3]
@@ -268,6 +280,7 @@ class PilotModule(Module, layer=4):
             with self._sensor_lock:
                 self._latest_bgr = arr
                 self._latest_image_ts = ts
+                self._latest_image_rx_mono = time.monotonic()
         except Exception:
             logger.debug("PilotModule color_image decode skipped", exc_info=True)
 
@@ -299,20 +312,25 @@ class PilotModule(Module, layer=4):
             return
 
         ts = float(getattr(cloud, "ts", 0.0) or time.time())
-        frame_id = str(getattr(cloud, "frame_id", "") or "").strip().lower()
+        frame_id = str(getattr(cloud, "frame_id", "") or "").strip().lstrip("/").lower()
         with self._sensor_lock:
             pose = self._pose_buffer.interpolate(ts) or self._pose_buffer.latest()
             if frame_id in {"map", "world"}:
                 world_pts = xyz
-            elif frame_id in {"odom", "camera_init"} and self._t_map_odom is not None:
-                world_pts = (xyz @ self._t_map_odom[:3, :3].T) + self._t_map_odom[:3, 3]
+            elif frame_id in {"odom", "camera_init"}:
+                world_pts = (
+                    (xyz @ self._t_map_odom[:3, :3].T) + self._t_map_odom[:3, 3]
+                    if self._t_map_odom is not None
+                    else xyz
+                )
             elif pose is not None:
-                c, s = math.cos(pose.yaw), math.sin(pose.yaw)
-                rot = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+                # D-01: full 3D SO(3) rotation preserves roll/pitch on stairs and slopes.
+                rot = pose.rotation_matrix()
                 world_pts = (xyz @ rot.T) + np.array([pose.x, pose.y, pose.z], dtype=np.float64)
             else:
                 world_pts = xyz
             robot_xyz = (pose.x, pose.y, pose.z) if pose is not None else (0.0, 0.0, self._support_height_m)
+            self._latest_lidar_rx_mono = time.monotonic()
         self._voxel_map.ingest_world_points(world_pts, robot_xyz=robot_xyz, stamp_s=ts)
 
     def _on_navigation_state(self, state: NavigationState) -> None:
@@ -407,9 +425,28 @@ class PilotModule(Module, layer=4):
     def _on_gnss_fusion_health(self, data: Any) -> None:
         if not isinstance(data, Mapping):
             return
+        try:
+            raw_fix = data.get("fix_type")
+            fix_type = int(raw_fix) if raw_fix is not None else 1
+            raw_acc = data.get("accuracy_m", data.get("hdop", 1.5))
+            acc = float(raw_acc) if raw_acc is not None else 1.5
+        except (TypeError, ValueError):
+            return
         lat = data.get("latitude", data.get("lat"))
         lng = data.get("longitude", data.get("lng", data.get("lon")))
         if lat is None or lng is None:
+            # Record indoor fix loss even when coordinates are omitted so stale outdoor RTK is cleared.
+            if fix_type <= 0:
+                with self._sensor_lock:
+                    prev = self._latest_gnss
+                    self._latest_gnss = GnssSnapshot(
+                        latitude=prev.latitude if prev is not None else 0.0,
+                        longitude=prev.longitude if prev is not None else 0.0,
+                        altitude=prev.altitude if prev is not None else 0.0,
+                        accuracy_m=max(acc, 99.0),
+                        heading_deg=None,
+                        fix_type=fix_type,
+                    )
             return
         try:
             f_lat, f_lng = float(lat), float(lng)
@@ -419,9 +456,9 @@ class PilotModule(Module, layer=4):
                 latitude=f_lat,
                 longitude=f_lng,
                 altitude=float(data.get("altitude", data.get("alt", 0.0)) or 0.0),
-                accuracy_m=float(data.get("accuracy_m", data.get("hdop", 1.5)) or 1.5),
+                accuracy_m=acc,
                 heading_deg=float(data["heading_deg"]) if data.get("heading_deg") is not None else None,
-                fix_type=int(data.get("fix_type", 1) or 1),
+                fix_type=fix_type,
             )
             with self._sensor_lock:
                 self._latest_gnss = snap
@@ -431,17 +468,29 @@ class PilotModule(Module, layer=4):
     # -- Observation ticket builder ----------------------------------------
 
     def _capture_ticket(self) -> ObservationTicket | None:
+        now_mono = time.monotonic()
         with self._sensor_lock:
             bgr = self._latest_bgr
             img_ts = self._latest_image_ts
+            img_rx = self._latest_image_rx_mono
             intr = self._latest_intrinsics
             gnss = self._latest_gnss
             ms = self._motion_state
             if bgr is None:
                 return None
-            pose = self._pose_buffer.interpolate(img_ts) or self._pose_buffer.latest()
+            # D-03b: reject frozen camera frames older than max_image_age_s.
+            if self._max_image_age_s > 0.0 and img_rx > 0.0 and (now_mono - img_rx) > self._max_image_age_s:
+                logger.warning("PilotModule skipping stale camera frame (age=%.2fs)", now_mono - img_rx)
+                return None
+            latest_pose = self._pose_buffer.latest()
+            if latest_pose is not None and img_ts > 0.0:
+                skew = abs(img_ts - latest_pose.stamp_s)
+                self._clock_skew_s = skew
+                if skew > 2.0:
+                    logger.warning("PilotModule camera/odom clock skew detected (%.2fs); falling back to latest pose", skew)
+            pose = self._pose_buffer.interpolate(img_ts) or latest_pose
             if pose is None:
-                pose = Pose3D.from_xyz_rpy(img_ts or time.time(), 0.0, 0.0, self._support_height_m, yaw=0.0)
+                return None
             self._obs_seq += 1
             obs_id = f"obs_{self._obs_seq:04d}"
 
@@ -464,6 +513,7 @@ class PilotModule(Module, layer=4):
             pose,
             mount_offset_body_m=self._camera_mount_xyz,
             view_yaw_rad=0.0,
+            view_pitch_rad=self._camera_pitch_rad,
         )
         view = CameraView(
             view_idx=0,
@@ -613,16 +663,15 @@ class PilotModule(Module, layer=4):
             return self._amap_client
         with self._sensor_lock:
             gnss = self._latest_gnss
-        georef = (
-            GeoReference(origin_lat_deg=gnss.latitude, origin_lng_deg=gnss.longitude, origin_alt_m=gnss.altitude)
-            if gnss is not None
-            else None
+        if gnss is None or gnss.fix_type <= 0:
+            return None
+        georef = GeoReference(
+            origin_lat_deg=gnss.latitude,
+            origin_lng_deg=gnss.longitude,
+            origin_alt_m=gnss.altitude,
         )
-        client = AmapRouteClient(
-            base_url=os.environ.get("AMAP_BASE_URL") or "https://restapi.amap.com",
-            georef=georef,
-        )
-        return client if client.api_key else None
+        client = AmapRouteClient(georef=georef)
+        return client if (client.api_key or client.proxy_token) else None
 
     # -- Event publishing --------------------------------------------------
 
@@ -693,6 +742,7 @@ class PilotModule(Module, layer=4):
             hold_motion=self._hold_motion,
             set_posture=self._set_posture,
             amap_client=self._resolve_amap_client(),
+            current_pose=self._pose_buffer.latest,
         )
         agent = NavPilot(
             capture_ticket=self._capture_ticket,
@@ -701,6 +751,7 @@ class PilotModule(Module, layer=4):
             ports=ports,
             max_steps=max_steps,
             min_cycle_interval_s=self._min_cycle_interval_s,
+            max_consecutive_failures=self._max_consecutive_failures,
             on_step=self._on_step_event,
         )
 
@@ -822,6 +873,12 @@ class PilotModule(Module, layer=4):
         with self._sensor_lock:
             ms = self._motion_state.as_dict()
             has_camera = self._latest_bgr is not None
+            img_age_s = (time.monotonic() - self._latest_image_rx_mono) if self._latest_image_rx_mono > 0.0 else None
+            lidar_age_s = (time.monotonic() - self._latest_lidar_rx_mono) if self._latest_lidar_rx_mono > 0.0 else None
+            stale_camera = bool(
+                self._max_image_age_s > 0.0 and img_age_s is not None and img_age_s > self._max_image_age_s
+            )
+            skew_s = round(self._clock_skew_s, 3)
             pose_count = len(self._pose_buffer)
             voxel_count = len(self._voxel_map)
         return {
@@ -835,6 +892,10 @@ class PilotModule(Module, layer=4):
             "motion_state": ms,
             "sensors": {
                 "has_camera": has_camera,
+                "stale_camera": stale_camera,
+                "image_age_s": round(img_age_s, 3) if img_age_s is not None else None,
+                "lidar_age_s": round(lidar_age_s, 3) if lidar_age_s is not None else None,
+                "clock_skew_s": skew_s,
                 "pose_samples": pose_count,
                 "lidar_voxels": voxel_count,
             },

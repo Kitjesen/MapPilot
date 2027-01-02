@@ -13,6 +13,7 @@ from typing import Any
 
 from decision.pilot.map_snapshot import encode_png_data_url, render_route_map_png
 from decision.pilot.observation import ObservationTicket
+from decision.pilot.pose_buffer import Pose3D
 from decision.pilot.raycaster import LidarPixelRaycaster, RaycastGoal
 from decision.pilot.route_provider import (
     AmapAPIError,
@@ -143,6 +144,7 @@ class PilotActionPorts:
     amap_client: AmapRouteClient | None = None
     hold_motion: HoldMotionFn | None = None
     set_posture: SetPostureFn | None = None
+    current_pose: Callable[[], Pose3D | None] | None = None
 
 
 OpenXNavActionPorts = PilotActionPorts
@@ -268,6 +270,38 @@ class PilotToolExecutor:
                 payload={"ok": False, "error": rg.reason, "obs_id": ticket.obs_id, "view_idx": view_idx},
                 raycast_goal=rg,
             )
+
+        # D-03a: guard against behind-robot U-turns when robot passed capture-time goal during VLM latency.
+        if self.ports.current_pose is not None:
+            now_pose = self.ports.current_pose()
+            if now_pose is not None:
+                cap = ticket.body_pose
+                mx = now_pose.x - cap.x
+                my = now_pose.y - cap.y
+                moved_m = math.hypot(mx, my)
+                if moved_m >= 0.45:
+                    mux, muy = mx / moved_m, my / moved_m
+                    cap_gx = rg.goal_xyz[0] - cap.x
+                    cap_gy = rg.goal_xyz[1] - cap.y
+                    cap_dist = math.hypot(cap_gx, cap_gy)
+                    forward_intent = (cap_gx * mux + cap_gy * muy) / max(cap_dist, 1e-6)
+                    rem_along = (rg.goal_xyz[0] - now_pose.x) * mux + (rg.goal_xyz[1] - now_pose.y) * muy
+                    cross_err = abs(-(rg.goal_xyz[0] - now_pose.x) * muy + (rg.goal_xyz[1] - now_pose.y) * mux)
+                    if forward_intent > 0.5 and rem_along < 0.25 and cross_err < 1.2:
+                        return ToolExecOutcome(
+                            tool_name="move_pixel",
+                            ok=True,
+                            payload={
+                                "ok": True,
+                                "skipped_stale_behind_robot": True,
+                                "obs_id": ticket.obs_id,
+                                "moved_during_reasoning_m": round(moved_m, 3),
+                                "remaining_along_m": round(rem_along, 3),
+                                "goal_xyz": list(rg.goal_xyz),
+                                "note": "Robot already passed capture-time goal during VLM latency; keeping forward motion.",
+                            },
+                            raycast_goal=rg,
+                        )
 
         if gate.pre_action == "stand_up" and self.ports.set_posture is not None:
             raw_stand = self.ports.set_posture("stand", "pilot_move")
@@ -421,6 +455,12 @@ class PilotToolExecutor:
                 ok=False,
                 payload={"ok": False, "error": "invalid_destination_coordinates"},
             )
+        if not (math.isfinite(dest_lng) and math.isfinite(dest_lat)):
+            return ToolExecOutcome(
+                tool_name="map_route_image",
+                ok=False,
+                payload={"ok": False, "error": "non_finite_destination_coordinates"},
+            )
         dest_name = str(args.get("dest_name") or "Destination")
         dest_id = str(args.get("dest_id") or "").strip() or None
 
@@ -429,11 +469,28 @@ class PilotToolExecutor:
         robot_yaw = ticket.body_pose.yaw if ticket is not None else 0.0
         accuracy_m = ticket.gnss.accuracy_m if (ticket is not None and ticket.gnss is not None) else None
 
-        if ticket is not None and ticket.gnss is not None and ticket.gnss.fix_type > 0:
+        if ticket is not None and ticket.gnss is not None:
+            g = ticket.gnss
+            if (
+                g.fix_type <= 0
+                or not (math.isfinite(g.latitude) and math.isfinite(g.longitude))
+                or (g.accuracy_m is not None and (not math.isfinite(g.accuracy_m) or g.accuracy_m > 25.0))
+            ):
+                return ToolExecOutcome(
+                    tool_name="map_route_image",
+                    ok=False,
+                    payload={
+                        "ok": False,
+                        "error": "gnss_fix_lost_or_degraded",
+                        "fix_type": g.fix_type,
+                        "accuracy_m": g.accuracy_m,
+                        "note": "GNSS fix unavailable or degraded indoors; continue using visual move_pixel navigation.",
+                    },
+                )
             origin_gcj = (
-                wgs84_to_gcj02(ticket.gnss.longitude, ticket.gnss.latitude)
+                wgs84_to_gcj02(g.longitude, g.latitude)
                 if client.georef.gcj02_enabled
-                else (ticket.gnss.longitude, ticket.gnss.latitude)
+                else (g.longitude, g.latitude)
             )
             origin_is_lnglat = True
             origin_arg = origin_gcj

@@ -147,6 +147,9 @@ class NavPilot:
         min_cycle_interval_s: float = 0.2,
         trigger_compaction_steps: int = 14,
         keep_recent_steps: int = 6,
+        max_consecutive_failures: int = 5,
+        sensor_hold_delay_s: float = 1.0,
+        sensor_unavailable_timeout_s: float = 5.0,
     ) -> None:
         self.capture_ticket = capture_ticket
         self.vlm_turn = vlm_turn
@@ -157,6 +160,9 @@ class NavPilot:
         self.min_cycle_interval_s = max(0.0, float(min_cycle_interval_s))
         self.trigger_compaction_steps = trigger_compaction_steps
         self.keep_recent_steps = keep_recent_steps
+        self.max_consecutive_failures = max(1, int(max_consecutive_failures))
+        self.sensor_hold_delay_s = max(0.0, float(sensor_hold_delay_s))
+        self.sensor_unavailable_timeout_s = max(0.1, float(sensor_unavailable_timeout_s))
 
         self._cancel_event = asyncio.Event()
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -206,6 +212,7 @@ class NavPilot:
         session_task_id = f"pilot-{self._run_id}"
         started = time.monotonic()
         total_wait_s = 0.0
+        consecutive_failures = 0
         events: list[PilotStepEvent] = []
         halted_cleanly = False
 
@@ -223,7 +230,10 @@ class NavPilot:
         )
 
         try:
-            for step_idx in range(self.max_steps):
+            step_idx = 0
+            no_ticket_since: float | None = None
+            stale_held = False
+            while step_idx < self.max_steps:
                 if self._cancel_event.is_set():
                     await self._halt("pilot_cancelled")
                     halted_cleanly = True
@@ -242,8 +252,40 @@ class NavPilot:
                 raw_ticket = self.capture_ticket()
                 ticket = await raw_ticket if inspect.isawaitable(raw_ticket) else raw_ticket
                 if ticket is None:
-                    await asyncio.sleep(0.1)
+                    now = time.monotonic()
+                    if no_ticket_since is None:
+                        no_ticket_since = now
+                    elapsed_none = now - no_ticket_since
+                    if not stale_held and elapsed_none >= self.sensor_hold_delay_s:
+                        stale_held = True
+                        if self.ports.hold_motion is not None:
+                            hold_res = self.ports.hold_motion("camera_stale_hold", True)
+                            if inspect.isawaitable(hold_res):
+                                await hold_res
+                        else:
+                            await self._halt("camera_stale_hold")
+                    if elapsed_none >= self.sensor_unavailable_timeout_s:
+                        await self._halt("pilot_camera_unavailable")
+                        halted_cleanly = True
+                        return PilotResult(
+                            run_id=self._run_id,
+                            success=False,
+                            summary="camera_unavailable",
+                            steps_executed=step_idx,
+                            total_duration_s=time.monotonic() - started,
+                            total_wait_s=total_wait_s,
+                            compaction_count=ctx.metrics.compaction_count,
+                            cancelled=False,
+                            events=events,
+                        )
+                    await asyncio.sleep(0.05)
                     continue
+                if stale_held and self.ports.hold_motion is not None:
+                    rel_res = self.ports.hold_motion("camera_recovered", False)
+                    if inspect.isawaitable(rel_res):
+                        await rel_res
+                no_ticket_since = None
+                stale_held = False
 
                 executor.register_ticket(ticket)
                 view_urls = await asyncio.to_thread(ctx.encode_ticket_views, ticket)
@@ -388,6 +430,26 @@ class NavPilot:
                         events=events,
                     )
 
+                # D-03c: halt safely after N consecutive failed steps instead of spinning to max_steps.
+                if outcome.ok:
+                    consecutive_failures = 0
+                else:
+                    consecutive_failures += 1
+                    if consecutive_failures >= self.max_consecutive_failures:
+                        err_tag = str(outcome.payload.get("error") or tool_name)
+                        await self._halt("pilot_consecutive_failures")
+                        halted_cleanly = True
+                        return PilotResult(
+                            run_id=self._run_id,
+                            success=False,
+                            summary=f"consecutive_failures:{tool_name}:{err_tag}",
+                            steps_executed=step_idx + 1,
+                            total_duration_s=time.monotonic() - started,
+                            total_wait_s=total_wait_s,
+                            compaction_count=ctx.metrics.compaction_count,
+                            events=events,
+                        )
+
                 if outcome.wait_seconds > 0.0:
                     w0 = time.monotonic()
                     try:
@@ -397,6 +459,7 @@ class NavPilot:
                     total_wait_s += time.monotonic() - w0
                 elif self.min_cycle_interval_s > 0.0 and tool_name == "move_pixel":
                     await asyncio.sleep(self.min_cycle_interval_s)
+                step_idx += 1
 
             await self._halt("pilot_max_steps")
             halted_cleanly = True

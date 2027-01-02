@@ -137,15 +137,118 @@ class RollingLidarVoxelMap:
                     return key
         return None
 
-    def raycast(
+    def is_walkable_surface(
+        self,
+        hit_xyz: tuple[float, float, float],
+        *,
+        ground_z: float,
+        planar_dist_m: float,
+        robot_xy: tuple[float, float] | None = None,
+        hit_voxel: tuple[int, int, int] | None = None,
+        ground_band_m: float = 0.45,
+        max_climb_slope: float = 0.85,
+        max_step_height_m: float = 0.38,
+    ) -> bool:
+        """Distinguish walkable floors, ramps, and stair treads from walls, counters, and overhangs (D-02)."""
+        vs = self.voxel_size_m
+        inv = 1.0 / vs
+        if hit_voxel is not None:
+            hx, hy, hz = hit_voxel
+        else:
+            hx = math.floor(hit_xyz[0] * inv)
+            hy = math.floor(hit_xyz[1] * inv)
+            hz = math.floor(hit_xyz[2] * inv)
+        with self._lock:
+            # Snap hz to the occupied surface cell so float hits on a voxel boundary
+            # (e.g. z=-1e-16 -> hz=-1 when floor sits in hz=0) never mistake the surface for a wall above.
+            if (hx, hy, hz) not in self._voxels:
+                if (hx, hy, hz + 1) in self._voxels:
+                    hz += 1
+                elif (hx, hy, hz - 1) in self._voxels:
+                    hz -= 1
+            # Require clear robot headroom (~28..56 cm above surface); a single-voxel step at hz+1 (<=14 cm)
+            # may be a climbable stair riser seam, whereas any voxel in hz+2..hz+4 indicates a wall/pillar/desk.
+            if any((hx, hy, hz + k) in self._voxels for k in (2, 3, 4)):
+                return False
+
+            dz = hit_xyz[2] - ground_z
+            if abs(dz) <= ground_band_m:
+                return True
+
+            if abs(dz) / max(planar_dist_m, 0.5) > max_climb_slope:
+                return False
+
+            # Elevated/lowered target: verify stepped tread continuity between higher and lower endpoints
+            # so sheer vertical drops (overhanging tabletops, counters, pylons) are rejected as obstacles.
+            if robot_xy is not None and planar_dist_m > 0.35:
+                if dz > 0.0:
+                    sx, sy, cur_z = hit_xyz[0], hit_xyz[1], hit_xyz[2]
+                    tx, ty, target_low_z = robot_xy[0], robot_xy[1], ground_z
+                else:
+                    sx, sy, cur_z = robot_xy[0], robot_xy[1], ground_z
+                    tx, ty, target_low_z = hit_xyz[0], hit_xyz[1], hit_xyz[2]
+                vx, vy = (tx - sx) / planar_dist_m, (ty - sy) / planar_dist_m
+                step_m = 0.35
+                n_steps = int((planar_dist_m - 0.25) / step_m)
+                stepped_down = 0
+                for i in range(1, max(1, n_steps) + 1):
+                    px = sx + vx * (i * step_m)
+                    py = sy + vy * (i * step_m)
+                    pix, piy = math.floor(px * inv), math.floor(py * inv)
+                    z_lo = math.floor((cur_z - max_step_height_m) * inv)
+                    z_hi = math.floor((cur_z + 0.15) * inv)
+                    next_z: float | None = None
+                    any_below = False
+                    for ox in (-1, 0, 1):
+                        for oy in (-1, 0, 1):
+                            for oz in range(z_lo, z_hi + 1):
+                                rec = self._voxels.get((pix + ox, piy + oy, oz))
+                                if rec is not None:
+                                    cand_z = rec[1]
+                                    if cur_z - max_step_height_m <= cand_z <= cur_z + 0.15:
+                                        # Follow the descending tread surface rather than staying on an upper riser edge.
+                                        if next_z is None or cand_z < next_z:
+                                            next_z = cand_z
+                            if next_z is None:
+                                low_z_idx = math.floor((target_low_z - 0.15) * inv)
+                                for oz in range(low_z_idx, z_lo):
+                                    if (pix + ox, piy + oy, oz) in self._voxels:
+                                        any_below = True
+                                        break
+                    if next_z is None:
+                        # Sheer vertical drop to floor below -> wall/counter/tabletop edge, never a staircase.
+                        if any_below:
+                            return False
+                        # Near-field LiDAR blind cone after verified stepped staircase descent.
+                        return stepped_down >= 1 and cur_z <= target_low_z + ground_band_m + 0.20
+                    if next_z < cur_z - 0.05:
+                        stepped_down += 1
+                    cur_z = min(cur_z, next_z)
+                    if cur_z <= target_low_z + ground_band_m:
+                        return True
+                return cur_z <= target_low_z + ground_band_m
+
+            # Fallback without robot_xy: reject solid vertical columns and require adjacent tread support.
+            if (hx, hy, hz - 1) in self._voxels and (hx, hy, hz - 2) in self._voxels:
+                return False
+            for ox in (-1, 0, 1):
+                for oy in (-1, 0, 1):
+                    if ox == 0 and oy == 0:
+                        continue
+                    for oz in (-1, 0, 1):
+                        if (hx + ox, hy + oy, hz + oz) in self._voxels:
+                            return True
+        return False
+
+    def _raycast_with_voxel(
         self,
         origin_xyz: np.ndarray,
         dir_unit: np.ndarray,
         *,
         min_range_m: float = 0.45,
         max_range_m: float = 16.0,
-    ) -> tuple[float, float, float] | None:
-        """3D Amanatides-Woo DDA traversal with range-adaptive sparse-beam neighborhood."""
+    ) -> tuple[tuple[float, float, float], tuple[int, int, int]] | None:
+        """3D Amanatides-Woo DDA traversal returning ``(hit_xyz, occupied_voxel_key)``."""
         vs = self.voxel_size_m
         inv_vs = 1.0 / vs
         ox, oy, oz = float(origin_xyz[0]), float(origin_xyz[1]), float(origin_xyz[2])
@@ -199,20 +302,29 @@ class RollingLidarVoxelMap:
                         if t <= t_z <= t_next + 1e-6:
                             t_hit = t_z
                         elif t_z > t_next:
+                            # Defer only across continuous flat floors; never tunnel through a stair tread
+                            # whose next cell along the ray is empty (under the next higher step).
                             if tx <= ty and tx <= tz:
-                                t = tx
-                                ix += step_x
-                                tx += tdx
+                                next_key = (ix + step_x, iy, iz)
                             elif ty <= tz:
-                                t = ty
-                                iy += step_y
-                                ty += tdy
+                                next_key = (ix, iy + step_y, iz)
                             else:
-                                t = tz
-                                iz += step_z
-                                tz += tdz
-                            continue
-                    return (ox + dx * t_hit, oy + dy * t_hit, oz + dz * t_hit)
+                                next_key = (ix, iy, iz + step_z)
+                            if next_key in self._voxels:
+                                if tx <= ty and tx <= tz:
+                                    t = tx
+                                    ix += step_x
+                                    tx += tdx
+                                elif ty <= tz:
+                                    t = ty
+                                    iy += step_y
+                                    ty += tdy
+                                else:
+                                    t = tz
+                                    iz += step_z
+                                    tz += tdz
+                                continue
+                    return (ox + dx * t_hit, oy + dy * t_hit, oz + dz * t_hit), hit
                 if tx <= ty and tx <= tz:
                     t = tx
                     ix += step_x
@@ -226,6 +338,18 @@ class RollingLidarVoxelMap:
                     iz += step_z
                     tz += tdz
         return None
+
+    def raycast(
+        self,
+        origin_xyz: np.ndarray,
+        dir_unit: np.ndarray,
+        *,
+        min_range_m: float = 0.45,
+        max_range_m: float = 16.0,
+    ) -> tuple[float, float, float] | None:
+        """3D Amanatides-Woo DDA traversal with range-adaptive sparse-beam neighborhood."""
+        res = self._raycast_with_voxel(origin_xyz, dir_unit, min_range_m=min_range_m, max_range_m=max_range_m)
+        return res[0] if res is not None else None
 
 
 class LidarPixelRaycaster:
@@ -280,12 +404,14 @@ class LidarPixelRaycaster:
         ray_world = T[:3, :3] @ ray_cam
         ray_world /= max(1e-12, float(np.linalg.norm(ray_world)))
 
-        hit_xyz: tuple[float, float, float] | None = self.voxel_map.raycast(
+        ray_res = self.voxel_map._raycast_with_voxel(
             origin,
             ray_world,
             min_range_m=self.min_goal_range_m,
             max_range_m=self.max_goal_range_m + 4.0,
         )
+        hit_xyz: tuple[float, float, float] | None = ray_res[0] if ray_res is not None else None
+        hit_voxel: tuple[int, int, int] | None = ray_res[1] if ray_res is not None else None
         source = "lidar_voxel"
 
         if hit_xyz is None and view.depth_m is not None:
@@ -326,20 +452,45 @@ class LidarPixelRaycaster:
                 v=v_norm,
             )
 
-        is_floor_hit = abs(hit_xyz[2] - ground_z) <= self.ground_hit_band_m
+        if source == "ground_plane":
+            is_walkable = True
+        else:
+            is_walkable = self.voxel_map.is_walkable_surface(
+                hit_xyz,
+                ground_z=ground_z,
+                planar_dist_m=planar,
+                robot_xy=(body.x, body.y),
+                hit_voxel=hit_voxel,
+                ground_band_m=self.ground_hit_band_m,
+            )
         eff_standoff = (
             float(standoff_m)
             if standoff_m is not None
-            else (0.0 if is_floor_hit else self.wall_standoff_m)
+            else (0.0 if is_walkable else self.wall_standoff_m)
         )
+        if not is_walkable and eff_standoff > 0.0 and planar < 0.25:
+            return RaycastGoal(
+                ok=False,
+                reason="wall_too_close",
+                obs_id=ticket.obs_id,
+                view_idx=view_idx,
+                u=u_norm,
+                v=v_norm,
+                hit_xyz=(round(hit_xyz[0], 3), round(hit_xyz[1], 3), round(hit_xyz[2], 3)),
+                source=source,
+            )
         travel = max(self.min_goal_range_m, min(self.max_goal_range_m, planar - max(0.0, eff_standoff)))
         if planar < eff_standoff + self.min_goal_range_m and eff_standoff > 0.0:
-            travel = max(0.35, planar * 0.5)
+            travel = max(0.0, min(planar - 0.15, planar * 0.5))
 
         ux, uy = dx / planar, dy / planar
         gx = body.x + ux * travel
         gy = body.y + uy * travel
-        gz = hit_xyz[2] + self.support_height_m if is_floor_hit else body.z
+        if is_walkable:
+            target_z = hit_xyz[2] + self.support_height_m
+            gz = body.z + (target_z - body.z) * (travel / planar) if travel < planar else target_z
+        else:
+            gz = body.z
         goal_yaw = math.atan2(uy, ux)
 
         return RaycastGoal(
