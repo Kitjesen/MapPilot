@@ -192,14 +192,16 @@ impl ScanGrid {
         byte_idx < measured.len() && (measured[byte_idx] & (1u8 << (linear & 7))) != 0
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn occupied_grid_state(&self, bits: ScanBitmaps<'_>, point: [f64; 3]) -> i32 {
         if !self.valid
             || !finite_vec3(point)
-            || (0..3).any(|a| {
-                point[a] < self.aabb_min[a] + BOUNDARY_EPSILON
-                    || point[a] > self.aabb_max[a] - BOUNDARY_EPSILON
-            })
+            || point[0] < self.aabb_min[0] + BOUNDARY_EPSILON
+            || point[0] > self.aabb_max[0] - BOUNDARY_EPSILON
+            || point[1] < self.aabb_min[1] + BOUNDARY_EPSILON
+            || point[1] > self.aabb_max[1] - BOUNDARY_EPSILON
+            || point[2] < self.aabb_min[2] + BOUNDARY_EPSILON
+            || point[2] > self.aabb_max[2] - BOUNDARY_EPSILON
         {
             return -1;
         }
@@ -254,7 +256,12 @@ impl ScanGrid {
             if ix >= sx || iy >= sy {
                 return -1;
             }
-            if self.occupied_linear(inflated, z_plane_off + iy * sx + ix) {
+            let lin = z_plane_off + iy * sx + ix;
+            let b_idx = lin >> 3;
+            if !self.collision_valid
+                || b_idx >= inflated.len()
+                || (inflated[b_idx] & (1u8 << (lin & 7))) != 0
+            {
                 return 1;
             }
         }
@@ -344,7 +351,7 @@ impl ScanGrid {
         self.cylinder_occupancy_pitched(bits, center, yaw, c, s, 0.0)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn cylinder_occupancy_pitched(
         &self,
         bits: ScanBitmaps<'_>,

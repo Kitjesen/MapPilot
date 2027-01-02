@@ -8,6 +8,7 @@
 //! - Single Nav2-style physical progress watchdog (no embedded 2D A*, no binary heading freeze,
 //!   no static backout FSM, no tick-1 deadband self-abort).
 
+#[cfg(test)]
 use std::f64::consts::PI;
 
 use crate::control::{
@@ -126,6 +127,7 @@ struct RefSample {
     seg_inv_l2: f64,
     seg_inv_len: f64,
     seg_ds: f64,
+    seg_inv_ds: f64,
     seg_dz: f64,
     seg_dslope: f64,
     seg_dtan_cos: f64,
@@ -633,7 +635,12 @@ impl Mppi3dController {
                     continue;
                 }
             }
-            let w = (-((self.costs[k] - best.min_cost).max(0.0) * inv_t).min(40.0)).exp();
+            let scaled = (self.costs[k] - best.min_cost).max(0.0) * inv_t;
+            // exp(-13.815510557964274) == 1e-6; skip libm exp() for negligible tails.
+            if scaled >= 13.815_510_557_964_274 {
+                continue;
+            }
+            let w = (-scaled).exp();
             if w > 1e-6 {
                 w_sum += w;
                 w2_sum += w * w;
@@ -1638,12 +1645,14 @@ impl Mppi3dController {
                 let p0 = self.ref_local[i.saturating_sub(1)].pos;
                 let p1 = self.ref_local[(i + 1).min(count - 1)].pos;
                 let (dx, dy, dz) = (p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]);
-                let dxy = dx.hypot(dy);
+                let dxy_sq = dx * dx + dy * dy;
+                let dxy = dxy_sq.sqrt();
                 if dxy > 1e-4 {
-                    self.ref_local[i].tan_cos = dx / dxy;
-                    self.ref_local[i].tan_sin = dy / dxy;
+                    let inv_dxy = 1.0 / dxy;
+                    self.ref_local[i].tan_cos = dx * inv_dxy;
+                    self.ref_local[i].tan_sin = dy * inv_dxy;
                     self.ref_local[i].slope_sin = if dz.abs() > 1e-4 {
-                        (dz / dxy.hypot(dz)).clamp(-0.72, 0.72)
+                        (dz / (dxy_sq + dz * dz).sqrt()).clamp(-0.72, 0.72)
                     } else {
                         0.0
                     };
@@ -1656,12 +1665,14 @@ impl Mppi3dController {
                 let (a, b) = (self.ref_local[i], self.ref_local[i + 1]);
                 let (vx, vy) = (b.pos[0] - a.pos[0], b.pos[1] - a.pos[1]);
                 let l2 = vx * vx + vy * vy;
+                let ds = b.s - a.s;
                 let r = &mut self.ref_local[i];
                 r.seg_vx = vx;
                 r.seg_vy = vy;
                 r.seg_inv_l2 = if l2 > 1e-10 { 1.0 / l2 } else { 0.0 };
                 r.seg_inv_len = if l2 > 1e-12 { 1.0 / l2.sqrt() } else { 0.0 };
-                r.seg_ds = b.s - a.s;
+                r.seg_ds = ds;
+                r.seg_inv_ds = 1.0 / ds.max(1e-6);
                 r.seg_dz = b.pos[2] - a.pos[2];
                 r.seg_dslope = b.slope_sin - a.slope_sin;
                 r.seg_dtan_cos = b.tan_cos - a.tan_cos;
@@ -1696,7 +1707,7 @@ impl Mppi3dController {
         (start_s, progress)
     }
 
-    #[inline]
+    #[inline(always)]
     fn wheelbase_slope_sin(&self, s_cur: f64, half_wb: f64) -> f64 {
         if self.ref_len < 2 || !(half_wb > 0.05) {
             return 0.0;
@@ -1704,7 +1715,7 @@ impl Mppi3dController {
         let s_lo = self.ref_local[0].s;
         let s_hi = self.ref_total_s;
         let sb = (s_cur + half_wb).clamp(s_lo, s_hi);
-        let zb = self.sample_ref_at_s(sb)[2];
+        let zb = self.sample_ref_z_at_s(sb);
         let (sa, za) = if s_cur - half_wb < s_lo {
             if let Some((bd, z_back)) = self.ref_back_z {
                 let d_back = (s_lo - (s_cur - half_wb)).min(bd);
@@ -1716,17 +1727,48 @@ impl Mppi3dController {
             }
         } else {
             let sa = (s_cur - half_wb).clamp(s_lo, s_hi);
-            (sa, self.sample_ref_at_s(sa)[2])
+            (sa, self.sample_ref_z_at_s(sa))
         };
         let ds = sb - sa;
         if ds < 0.08 {
             return 0.0;
         }
         let dz = zb - za;
-        (dz / ds.hypot(dz)).clamp(-0.72, 0.72)
+        (dz / (ds * ds + dz * dz).sqrt()).clamp(-0.72, 0.72)
     }
 
-    #[inline]
+    #[inline(always)]
+    fn ref_segment_at_s(&self, s_query: f64) -> (usize, f64) {
+        let last = self.ref_len - 1;
+        let mut idx = (((s_query - self.ref_local[0].s) * (1.0 / REF_SAMPLE_STEP_M)) as usize)
+            .min(last - 1);
+        while idx + 1 < last && s_query > self.ref_local[idx + 1].s {
+            idx += 1;
+        }
+        while idx > 0 && s_query < self.ref_local[idx].s {
+            idx -= 1;
+        }
+        let a = &self.ref_local[idx];
+        (idx, ((s_query - a.s) * a.seg_inv_ds).clamp(0.0, 1.0))
+    }
+
+    #[inline(always)]
+    fn sample_ref_z_at_s(&self, s_query: f64) -> f64 {
+        if self.ref_len == 0 {
+            return 0.0;
+        }
+        if self.ref_len == 1 || !(s_query > self.ref_local[0].s) {
+            return self.ref_local[0].pos[2];
+        }
+        let last = self.ref_len - 1;
+        if s_query >= self.ref_local[last].s {
+            return self.ref_local[last].pos[2];
+        }
+        let (idx, frac) = self.ref_segment_at_s(s_query);
+        self.ref_local[idx].pos[2] + frac * self.ref_local[idx].seg_dz
+    }
+
+    #[inline(always)]
     fn sample_ref_at_s(&self, s_query: f64) -> [f64; 3] {
         if self.ref_len == 0 {
             return [0.0; 3];
@@ -1738,16 +1780,8 @@ impl Mppi3dController {
         if s_query >= self.ref_local[last].s {
             return self.ref_local[last].pos;
         }
-        let mut idx = (((s_query - self.ref_local[0].s) * (1.0 / REF_SAMPLE_STEP_M)).floor() as isize)
-            .clamp(0, (last - 1) as isize) as usize;
-        while idx + 1 < last && s_query > self.ref_local[idx + 1].s {
-            idx += 1;
-        }
-        while idx > 0 && s_query < self.ref_local[idx].s {
-            idx -= 1;
-        }
+        let (idx, frac) = self.ref_segment_at_s(s_query);
         let (a, b) = (self.ref_local[idx], self.ref_local[idx + 1]);
-        let frac = ((s_query - a.s) / (b.s - a.s).max(1e-6)).clamp(0.0, 1.0);
         [
             a.pos[0] + frac * (b.pos[0] - a.pos[0]),
             a.pos[1] + frac * (b.pos[1] - a.pos[1]),

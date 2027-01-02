@@ -2,11 +2,173 @@
 
 use super::*;
 
+// Exact tan(5 deg * k) for k = 1..=8 (azimuth binning over 72 bins without atan2).
+const FOV_TAN5: [f64; 8] = [
+    0.08748866352592401,
+    0.17632698070846498,
+    0.2679491924311227,
+    0.36397023426620234,
+    0.4663076581549986,
+    0.5773502691896257,
+    0.7002075382097097,
+    0.8390996311772799,
+];
+
+// Exact tan^2 for elevation bin edges [-8, -5, -2] and [+1, +4, ..., +40] deg.
+const FOV_TAN_SQ_NEG8: f64 = 0.01975172621884492;
+const FOV_TAN_SQ_NEG5: f64 = 0.007654266245552346;
+const FOV_TAN_SQ_NEG2: f64 = 0.001219460141895779;
+const FOV_TAN_SQ_POS: [f64; 14] = [
+    0.0003046792916482916, // +1 deg
+    0.00488975902858307,   // +4 deg
+    0.015076048396119089,  // +7 deg
+    0.03109120412576338,   // +10 deg
+    0.05330012167358954,   // +13 deg
+    0.08222291625396756,   // +16 deg
+    0.11856150527375724,   // +19 deg
+    0.16323719116260113,   // +22 deg
+    0.21744283205399903,   // +25 deg
+    0.28271491971777274,   // +28 deg
+    0.36103348349818304,   // +31 deg
+    0.4549617392929701,    // +34 deg
+    0.5678437064263244,    // +37 deg
+    0.7040881910418472,    // +40 deg
+];
+
+#[inline(always)]
+fn oct_bin_ge(u: f64, v: f64) -> usize {
+    if v >= u * FOV_TAN5[3] {
+        if v >= u * FOV_TAN5[5] {
+            6 + usize::from(v >= u * FOV_TAN5[6]) + usize::from(v >= u * FOV_TAN5[7])
+        } else {
+            4 + usize::from(v >= u * FOV_TAN5[4])
+        }
+    } else if v >= u * FOV_TAN5[1] {
+        2 + usize::from(v >= u * FOV_TAN5[2])
+    } else {
+        usize::from(v >= u * FOV_TAN5[0])
+    }
+}
+
+#[inline(always)]
+fn oct_bin_gt(u: f64, v: f64) -> usize {
+    if v > u * FOV_TAN5[3] {
+        if v > u * FOV_TAN5[5] {
+            6 + usize::from(v > u * FOV_TAN5[6]) + usize::from(v > u * FOV_TAN5[7])
+        } else {
+            4 + usize::from(v > u * FOV_TAN5[4])
+        }
+    } else if v > u * FOV_TAN5[1] {
+        2 + usize::from(v > u * FOV_TAN5[2])
+    } else {
+        usize::from(v > u * FOV_TAN5[0])
+    }
+}
+
+// Exact trig-free azimuth bin matching `floor((atan2(dy, dx) + PI) / (2*PI/72)) mod 72`.
+#[inline(always)]
+pub(super) fn fov_az_bin(dx: f64, dy: f64) -> usize {
+    let (ax, ay) = (dx.abs(), dy.abs());
+    if dy <= 0.0 && dx < 0.0 {
+        if ax > ay { oct_bin_ge(ax, ay) } else { 17 - oct_bin_gt(ay, ax) }
+    } else if dy < 0.0 {
+        if ay > ax { 18 + oct_bin_ge(ay, ax) } else { 35 - oct_bin_gt(ax, ay) }
+    } else if dx > 0.0 {
+        if ax > ay { 36 + oct_bin_ge(ax, ay) } else { 53 - oct_bin_gt(ay, ax) }
+    } else if ay > ax {
+        54 + oct_bin_ge(ay, ax)
+    } else {
+        71 - oct_bin_gt(ax, ay)
+    }
+}
+
+// Exact trig-free elevation bin matching `floor((atan2(dz, sqrt(r_xy_sq)) - (-8 deg)) / 3 deg)` in 0..16.
+#[inline(always)]
+pub(super) fn fov_el_bin(dz: f64, r_xy_sq: f64) -> Option<usize> {
+    let d2 = dz * dz;
+    if dz < 0.0 {
+        if d2 > r_xy_sq * FOV_TAN_SQ_NEG8 {
+            None
+        } else if d2 <= r_xy_sq * FOV_TAN_SQ_NEG2 {
+            Some(2)
+        } else if d2 <= r_xy_sq * FOV_TAN_SQ_NEG5 {
+            Some(1)
+        } else {
+            Some(0)
+        }
+    } else if d2 >= r_xy_sq * FOV_TAN_SQ_POS[13] {
+        None
+    } else if d2 >= r_xy_sq * FOV_TAN_SQ_POS[6] {
+        if d2 >= r_xy_sq * FOV_TAN_SQ_POS[9] {
+            if d2 >= r_xy_sq * FOV_TAN_SQ_POS[11] {
+                Some(14 + usize::from(d2 >= r_xy_sq * FOV_TAN_SQ_POS[12]))
+            } else {
+                Some(12 + usize::from(d2 >= r_xy_sq * FOV_TAN_SQ_POS[10]))
+            }
+        } else {
+            Some(9 + usize::from(d2 >= r_xy_sq * FOV_TAN_SQ_POS[7]) + usize::from(d2 >= r_xy_sq * FOV_TAN_SQ_POS[8]))
+        }
+    } else if d2 >= r_xy_sq * FOV_TAN_SQ_POS[2] {
+        if d2 >= r_xy_sq * FOV_TAN_SQ_POS[4] {
+            Some(7 + usize::from(d2 >= r_xy_sq * FOV_TAN_SQ_POS[5]))
+        } else {
+            Some(5 + usize::from(d2 >= r_xy_sq * FOV_TAN_SQ_POS[3]))
+        }
+    } else {
+        Some(2 + usize::from(d2 >= r_xy_sq * FOV_TAN_SQ_POS[0]) + usize::from(d2 >= r_xy_sq * FOV_TAN_SQ_POS[1]))
+    }
+}
+
+#[inline(always)]
+pub(super) fn record_fov_point(
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    r_xy_sq: f64,
+    dist_sq: f64,
+    az_hits: &mut u128,
+    min_range_sq: &mut [f32; FOV_BINS],
+) {
+    let az_bin = fov_az_bin(dx, dy);
+    *az_hits |= 1u128 << az_bin;
+    if let Some(el_bin) = fov_el_bin(dz, r_xy_sq) {
+        let idx = el_bin * FOV_AZ_BINS + az_bin;
+        let d2 = dist_sq as f32;
+        if d2 < min_range_sq[idx] {
+            min_range_sq[idx] = d2;
+        }
+    }
+}
+
 impl LocalObstacleMap {
+    pub(super) fn finish_fov_sq(&mut self, az_hits: u128, min_range_sq: &[f32; FOV_BINS]) {
+        self.fov_az_hits = az_hits;
+        for (dst, &d2) in self.fov_min_range.iter_mut().zip(min_range_sq.iter()) {
+            *dst = if d2.is_finite() { d2.sqrt() } else { f32::INFINITY };
+        }
+    }
+
     pub fn pack_inflated(&self, out: &mut [u8]) {
         let out = &mut out[..self.bitmap_bytes];
         let mut cache = self.render_cache.lock().unwrap_or_else(|e| e.into_inner());
         self.flush_inflation_locked(&mut cache);
+        if (self.sx & 7) == 0 {
+            let (sx, sy, sz, rw, pwp) = (self.sx, self.sy, self.sz, self.row_words, self.plane_words_padded);
+            let plane_bytes = self.plane_xy >> 3;
+            let (mut acc, mut acc_bits, mut ob) = (0u64, 0u32, 0usize);
+            for lz in 0..sz {
+                if cache.z_inf_counts[lz] == 0 {
+                    out[ob..ob + plane_bytes].fill(0);
+                    ob += plane_bytes;
+                } else {
+                    push_rows_to_stream(
+                        &cache.inflated_row_bits[lz * pwp..(lz + 1) * pwp],
+                        sx, sy, rw, &mut acc, &mut acc_bits, out, &mut ob,
+                    );
+                }
+            }
+            return;
+        }
         pack_all_rows_to_bytes(&cache.inflated_row_bits, self.sx, self.sy, self.sz, self.row_words, out);
     }
 
@@ -14,6 +176,23 @@ impl LocalObstacleMap {
         let out = &mut out[..self.bitmap_bytes];
         let mut cache = self.render_cache.lock().unwrap_or_else(|e| e.into_inner());
         self.flush_measured_locked(&mut cache);
+        if (self.sx & 7) == 0 {
+            let (sx, sy, sz, rw, pwp) = (self.sx, self.sy, self.sz, self.row_words, self.plane_words_padded);
+            let plane_bytes = self.plane_xy >> 3;
+            let (mut acc, mut acc_bits, mut ob) = (0u64, 0u32, 0usize);
+            for lz in 0..sz {
+                if !cache.measured_slice_nonempty[lz] {
+                    out[ob..ob + plane_bytes].fill(0);
+                    ob += plane_bytes;
+                } else {
+                    push_rows_to_stream(
+                        &cache.measured_row_bits[lz * pwp..(lz + 1) * pwp],
+                        sx, sy, rw, &mut acc, &mut acc_bits, out, &mut ob,
+                    );
+                }
+            }
+            return;
+        }
         pack_all_rows_to_bytes(&cache.measured_row_bits, self.sx, self.sy, self.sz, self.row_words, out);
     }
 
@@ -80,11 +259,18 @@ impl LocalObstacleMap {
         let (sx, sy, sz) = (self.sx, self.sy, self.sz);
         let (rx, ry, rz) = (self.ring[0], self.ring[1], self.ring[2]);
         let (plane, rw, tail_mask) = (self.plane_xy, self.row_words, self.row_tail_mask);
+        let byte_aligned = (sx & 7) == 0;
+        let plane_bytes = plane >> 3;
         let mut rows_tmp = vec![0u64; self.plane_words_padded];
         let (mut acc, mut acc_bits, mut out_byte) = (0u64, 0u32, 0usize);
         for lz in 0..sz {
             let pz = wrap_add(rz, lz, sz);
             if !self.z_has_kf[pz] {
+                if byte_aligned {
+                    out[out_byte..out_byte + plane_bytes].fill(0);
+                    out_byte += plane_bytes;
+                    continue;
+                }
                 rows_tmp.fill(0);
             } else {
                 unpack_phys_slice_to_rows(
@@ -439,15 +625,16 @@ impl LocalObstacleMap {
     }
 
     pub fn record_fov_scan(&mut self, sensor_origin: [f64; 3], points_xyzh: &[f32]) {
-        self.fov_min_range.fill(f32::INFINITY);
-        self.fov_az_hits = 0;
         if !sensor_origin.iter().all(|v| v.is_finite()) {
+            self.fov_min_range.fill(f32::INFINITY);
+            self.fov_az_hits = 0;
             return;
         }
         let (ox, oy, oz) = (sensor_origin[0], sensor_origin[1], sensor_origin[2]);
         let min_r = self.cfg.min_range_m.max(0.15);
         let min_r_sq = min_r * min_r;
-        let (inv_az, inv_el) = (1.0 / FOV_AZ_STEP_RAD, 1.0 / FOV_EL_STEP_RAD);
+        let mut min_range_sq = [f32::INFINITY; FOV_BINS];
+        let mut az_hits = 0u128;
         for chunk in points_xyzh.chunks_exact(4) {
             let (dx, dy, dz) = (chunk[0] as f64 - ox, chunk[1] as f64 - oy, chunk[2] as f64 - oz);
             let r_xy_sq = dx * dx + dy * dy;
@@ -455,18 +642,9 @@ impl LocalObstacleMap {
             if !dist_sq.is_finite() || dist_sq < min_r_sq || r_xy_sq < 0.0225 {
                 continue;
             }
-            let az_bin = (((dy.atan2(dx) + std::f64::consts::PI) * inv_az).floor() as isize)
-                .rem_euclid(FOV_AZ_BINS as isize) as usize;
-            self.fov_az_hits |= 1u128 << az_bin;
-            let el_f = (dz.atan2(r_xy_sq.sqrt()) - FOV_EL_MIN_RAD) * inv_el;
-            if el_f >= 0.0 && el_f < FOV_EL_BINS as f64 {
-                let idx = (el_f as usize) * FOV_AZ_BINS + az_bin;
-                let dist = dist_sq.sqrt() as f32;
-                if dist < self.fov_min_range[idx] {
-                    self.fov_min_range[idx] = dist;
-                }
-            }
+            record_fov_point(dx, dy, dz, r_xy_sq, dist_sq, &mut az_hits, &mut min_range_sq);
         }
+        self.finish_fov_sq(az_hits, &min_range_sq);
     }
 
     pub fn prune_fov_open_sky_ghosts(
@@ -487,7 +665,6 @@ impl LocalObstacleMap {
         let (rx, ry, rz) = (self.ring[0], self.ring[1], self.ring[2]);
         let min_above_cells = ((0.16 / res).ceil() as usize).max(1);
         let below_search_cells = ((1.50 / res).ceil() as usize).max(min_above_cells);
-        let (inv_az, inv_el) = (1.0 / FOV_AZ_STEP_RAD, 1.0 / FOV_EL_STEP_RAD);
         let ever_free_min_age = min_age_scans.min(8);
         let mut to_decay: Vec<(usize, usize)> = Vec::new();
 
@@ -511,13 +688,13 @@ impl LocalObstacleMap {
                 if dist_sq < 0.25 || dist_sq > max_r_sq || r_xy_sq < 0.09 {
                     continue;
                 }
-                let el_f = (dz.atan2(r_xy_sq.sqrt()) - FOV_EL_MIN_RAD) * inv_el;
-                if !(el_f >= 1.0 && el_f < (FOV_EL_BINS - 1) as f64) {
+                let Some(el_bin) = fov_el_bin(dz, r_xy_sq) else {
+                    continue;
+                };
+                if el_bin == 0 || el_bin >= FOV_EL_BINS - 1 {
                     continue;
                 }
-                let el_bin = el_f as usize;
-                let az_bin = (((dy.atan2(dx) + std::f64::consts::PI) * inv_az).floor() as isize)
-                    .rem_euclid(FOV_AZ_BINS as isize) as usize;
+                let az_bin = fov_az_bin(dx, dy);
                 let az_prev = if az_bin == 0 { FOV_AZ_BINS - 1 } else { az_bin - 1 };
                 let az_next = if az_bin + 1 == FOV_AZ_BINS { 0 } else { az_bin + 1 };
                 if (self.fov_az_hits & ((1u128 << az_prev) | (1u128 << az_bin) | (1u128 << az_next))) == 0 {

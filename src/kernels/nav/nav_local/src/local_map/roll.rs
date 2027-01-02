@@ -56,16 +56,28 @@ impl LocalObstacleMap {
         cache.meas_z_dirty.fill(0);
     }
 
-    // Direct on-demand 2D/3D inflation pass (allocated lazily only when legacy inflation is queried).
+    // Direct on-demand 2D/3D inflation pass using SWAR word-level horizontal dilation pyramid.
     pub(super) fn flush_inflation_locked(&self, cache: &mut RenderCache) {
         self.flush_measured_locked(cache);
         if !cache.inf_dirty && !cache.inflated_row_bits.is_empty() {
             return;
         }
-        let (sx, sy, sz, rw, pwp) = (self.sx, self.sy, self.sz, self.row_words, self.plane_words_padded);
+        let (sy, sz, rw, tail_mask, pwp) =
+            (self.sy, self.sz, self.row_words, self.row_tail_mask, self.plane_words_padded);
         cache.inflated_row_bits.resize(sz * pwp, 0);
         cache.inflated_row_bits.fill(0);
         let mut plane_buf = vec![0u64; pwp];
+        let max_h = self.max_span_x;
+        let need_dil = (max_h + 1) * rw;
+        let mut dil_stack = [0u64; 17 * 8];
+        let mut dil_heap = if need_dil > dil_stack.len() { vec![0u64; need_dil] } else { Vec::new() };
+        let dil: &mut [u64] = if need_dil <= dil_stack.len() {
+            &mut dil_stack[..need_dil]
+        } else {
+            &mut dil_heap[..need_dil]
+        };
+
+        let (mut prev_y0, mut prev_y1) = (0usize, 0usize);
         for lz in 0..sz {
             if !cache.measured_slice_nonempty[lz] {
                 continue;
@@ -75,35 +87,69 @@ impl LocalObstacleMap {
             if z0 > z1 {
                 continue;
             }
-            plane_buf.fill(0);
+            if prev_y0 < prev_y1 {
+                plane_buf[prev_y0 * rw..prev_y1 * rw].fill(0);
+            }
+            let (mut ny_min, mut ny_max) = (sy, 0usize);
             let src = &cache.measured_row_bits[lz * pwp..(lz + 1) * pwp];
             for ly in 0..sy {
                 let row = &src[ly * rw..(ly + 1) * rw];
-                for (wk, &word) in row.iter().enumerate() {
-                    let mut w = word;
-                    while w != 0 {
-                        let lx = (wk << 6) + w.trailing_zeros() as usize;
-                        w &= w - 1;
-                        for span in &self.spans {
-                            let ny = ly as i32 + span.dy;
-                            if ny < 0 || ny >= sy as i32 {
-                                continue;
-                            }
-                            let x0 = (lx as i32 + span.x_min).max(0) as usize;
-                            let x1 = (lx as i32 + span.x_max).min(sx as i32 - 1) as usize;
-                            if x0 <= x1 {
-                                set_word_bit_range(&mut plane_buf[ny as usize * rw..], x0, x1 - x0 + 1);
-                            }
+                if row.iter().fold(0u64, |acc, &w| acc | w) == 0 {
+                    continue;
+                }
+                dil[..rw].copy_from_slice(row);
+                for h in 1..=max_h {
+                    let prev_off = (h - 1) * rw;
+                    let cur_off = h * rw;
+                    if rw == 1 {
+                        let a = dil[prev_off];
+                        dil[cur_off] = (a | (a << 1) | (a >> 1)) & tail_mask;
+                    } else {
+                        let a0 = dil[prev_off];
+                        dil[cur_off] = a0 | (a0 << 1) | (a0 >> 1) | (dil[prev_off + 1] << 63);
+                        for k in 1..rw - 1 {
+                            let a = dil[prev_off + k];
+                            dil[cur_off + k] = a
+                                | (a << 1)
+                                | (a >> 1)
+                                | (dil[prev_off + k - 1] >> 63)
+                                | (dil[prev_off + k + 1] << 63);
                         }
+                        let al = dil[prev_off + rw - 1];
+                        dil[cur_off + rw - 1] =
+                            (al | (al << 1) | (al >> 1) | (dil[prev_off + rw - 2] >> 63))
+                                & tail_mask;
+                    }
+                }
+                for span in &self.spans {
+                    let ny = ly as i32 + span.dy;
+                    if (ny as u32) >= (sy as u32) {
+                        continue;
+                    }
+                    let nyu = ny as usize;
+                    ny_min = ny_min.min(nyu);
+                    ny_max = ny_max.max(nyu);
+                    let d_off = (span.x_max as usize) * rw;
+                    let dst = &mut plane_buf[nyu * rw..(nyu + 1) * rw];
+                    let d_row = &dil[d_off..d_off + rw];
+                    for k in 0..rw {
+                        dst[k] |= d_row[k];
                     }
                 }
             }
+            if ny_min > ny_max {
+                (prev_y0, prev_y1) = (0, 0);
+                continue;
+            }
+            let (w0, w1) = (ny_min * rw, (ny_max + 1) * rw);
+            let active_plane = &plane_buf[w0..w1];
             for nz in z0 as usize..=z1 as usize {
-                let dst = &mut cache.inflated_row_bits[nz * pwp..(nz + 1) * pwp];
-                for (d, &s) in dst.iter_mut().zip(plane_buf.iter()) {
+                let dst = &mut cache.inflated_row_bits[nz * pwp + w0..nz * pwp + w1];
+                for (d, &s) in dst.iter_mut().zip(active_plane.iter()) {
                     *d |= s;
                 }
             }
+            (prev_y0, prev_y1) = (ny_min, ny_max + 1);
         }
         cache.z_inf_counts.resize(sz, 0);
         let mut total = 0usize;
@@ -121,9 +167,9 @@ impl LocalObstacleMap {
 
     #[inline(always)]
     pub(super) fn phys_to_coords(&self, p: usize) -> (usize, usize, usize) {
-        let pz = p / self.plane_xy;
+        let pz = self.div_plane.div(p);
         let rem = p - pz * self.plane_xy;
-        let py = rem / self.sx;
+        let py = self.div_sx.div(rem);
         (rem - py * self.sx, py, pz)
     }
 
@@ -180,7 +226,7 @@ impl LocalObstacleMap {
             set_bit(&mut self.saturated_free_bits, p);
             set_bit(&mut self.ever_free_bits, p);
         }
-        let pz = p / self.plane_xy;
+        let pz = self.div_plane.div(p);
         if test_bit(&self.occupied_bits, p) {
             let lz = unwrap_sub(pz, self.ring[2], self.sz);
             self.clear_occupied_cell(p, lz);

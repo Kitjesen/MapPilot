@@ -28,13 +28,21 @@ pub(super) fn hit_meta_scan_off(meta: u64) -> u32 {
 
 #[inline(always)]
 pub(super) fn merge_aabb(b: &mut [f32; 6], nb: [f32; 6]) -> bool {
-    let mut changed = false;
-    if nb[0] < b[0] { b[0] = nb[0]; changed = true; }
-    if nb[1] < b[1] { b[1] = nb[1]; changed = true; }
-    if nb[2] < b[2] { b[2] = nb[2]; changed = true; }
-    if nb[3] > b[3] { b[3] = nb[3]; changed = true; }
-    if nb[4] > b[4] { b[4] = nb[4]; changed = true; }
-    if nb[5] > b[5] { b[5] = nb[5]; changed = true; }
+    let c0 = nb[0] < b[0];
+    let c1 = nb[1] < b[1];
+    let c2 = nb[2] < b[2];
+    let c3 = nb[3] > b[3];
+    let c4 = nb[4] > b[4];
+    let c5 = nb[5] > b[5];
+    let changed = c0 | c1 | c2 | c3 | c4 | c5;
+    if changed {
+        if c0 { b[0] = nb[0]; }
+        if c1 { b[1] = nb[1]; }
+        if c2 { b[2] = nb[2]; }
+        if c3 { b[3] = nb[3]; }
+        if c4 { b[4] = nb[4]; }
+        if c5 { b[5] = nb[5]; }
+    }
     changed
 }
 
@@ -103,8 +111,7 @@ impl HitBoundsMap {
     }
 
     #[inline(always)]
-    fn find_slot(&self, phys: u32) -> (usize, u32, Option<usize>) {
-        let h = hit_hash(phys);
+    fn find_slot_hashed(&self, phys: u32, h: u32) -> (usize, u32, Option<usize>) {
         let tag = h & 0xFF00_0000;
         let mask = self.slots.len() - 1;
         let mut s = (h as usize) & mask;
@@ -124,9 +131,10 @@ impl HitBoundsMap {
     }
 
     #[inline(always)]
-    pub(super) fn upsert_bounds(
+    pub(super) fn upsert_bounds_hashed(
         &mut self,
         phys: u32,
+        h: u32,
         nb: [f32; 6],
         scan_off: u32,
     ) -> (usize, bool, bool) {
@@ -134,7 +142,7 @@ impl HitBoundsMap {
             self.rehash(self.slots.len() * 2);
         }
         let scan_masked = scan_off & HIT_SCAN_MASK;
-        let (s, tag, found) = self.find_slot(phys);
+        let (s, tag, found) = self.find_slot_hashed(phys, h);
         if let Some(idx) = found {
             let first_this_scan = hit_meta_scan_off(self.meta[idx]) != scan_masked;
             if first_this_scan {
@@ -154,16 +162,11 @@ impl HitBoundsMap {
     }
 
     #[inline(always)]
-    pub(super) fn upsert_point(&mut self, phys: u32, fx: f32, fy: f32, fz: f32, scan_off: u32) -> (usize, bool, bool) {
-        self.upsert_bounds(phys, [fx, fy, fz, fx, fy, fz], scan_off)
-    }
-
-    #[inline(always)]
-    pub(super) fn get_z_bounds(&self, phys: u32) -> Option<(f32, f32)> {
+    pub(super) fn get_z_bounds_hashed(&self, phys: u32, h: u32) -> Option<(f32, f32)> {
         if self.meta.is_empty() {
             return None;
         }
-        let (_, _, Some(idx)) = self.find_slot(phys) else {
+        let (_, _, Some(idx)) = self.find_slot_hashed(phys, h) else {
             return None;
         };
         let b = self.bounds[idx];
@@ -171,11 +174,11 @@ impl HitBoundsMap {
     }
 
     #[inline(always)]
-    pub(super) fn remove(&mut self, phys: u32) {
+    pub(super) fn remove_hashed(&mut self, phys: u32, h: u32) {
         if self.meta.is_empty() {
             return;
         }
-        let (s, _, Some(idx)) = self.find_slot(phys) else {
+        let (s, _, Some(idx)) = self.find_slot_hashed(phys, h) else {
             return;
         };
         let mask = self.slots.len() - 1;
@@ -212,14 +215,25 @@ impl HitBoundsMap {
             self.slots[ms] = new_val;
         }
     }
+    #[cfg(test)]
+    #[inline(always)]
+    pub(super) fn remove(&mut self, phys: u32) {
+        self.remove_hashed(phys, hit_hash(phys));
+    }
 }
 
 pub(super) const HIT_BOUNDS_SHARDS: usize = 8;
 
 #[inline(always)]
-pub(super) fn hit_bounds_shard(phys: u32) -> usize {
+pub(super) fn hit_shard_from_hash(h: u32) -> usize {
     // Bits [18..16] are disjoint from both low slot indices and high 8-bit tags [31..24].
-    ((hit_hash(phys) >> 16) as usize) & (HIT_BOUNDS_SHARDS - 1)
+    ((h >> 16) as usize) & (HIT_BOUNDS_SHARDS - 1)
+}
+
+#[cfg(test)]
+#[inline(always)]
+pub(super) fn hit_bounds_shard(phys: u32) -> usize {
+    hit_shard_from_hash(hit_hash(phys))
 }
 
 pub(super) struct HitBoundsShard {
@@ -266,19 +280,23 @@ impl HitBoundsSharded {
         fz: f32,
         scan_off: u32,
     ) -> (usize, usize, bool, bool) {
-        let sh = hit_bounds_shard(phys);
-        let (idx, first, expanded) = self.shards[sh].map.upsert_point(phys, fx, fy, fz, scan_off);
+        let h = hit_hash(phys);
+        let sh = hit_shard_from_hash(h);
+        let (idx, first, expanded) =
+            self.shards[sh].map.upsert_bounds_hashed(phys, h, [fx, fy, fz, fx, fy, fz], scan_off);
         (sh, idx, first, expanded)
     }
 
     #[inline(always)]
     pub(super) fn get_z_bounds(&self, phys: u32) -> Option<(f32, f32)> {
-        self.shards[hit_bounds_shard(phys)].map.get_z_bounds(phys)
+        let h = hit_hash(phys);
+        self.shards[hit_shard_from_hash(h)].map.get_z_bounds_hashed(phys, h)
     }
 
     #[inline(always)]
     pub(super) fn remove(&mut self, phys: u32) {
-        self.shards[hit_bounds_shard(phys)].map.remove(phys);
+        let h = hit_hash(phys);
+        self.shards[hit_shard_from_hash(h)].map.remove_hashed(phys, h);
     }
 }
 

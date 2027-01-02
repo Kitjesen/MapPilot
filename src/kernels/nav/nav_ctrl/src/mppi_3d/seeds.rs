@@ -71,18 +71,41 @@ impl Mppi3dController {
                 else { (0.48, 0.58, 0.68) };
             let (n0, n1) = rng.normal_pair();
             let (n2, mut spare) = rng.normal_pair();
-            let (mut has_spare, mut state) = (true, [n0, n1, n2]);
+            let (mut s0, mut s1, mut s2) = (n0, n1, n2);
             let dst = &mut self.candidates[idx];
-            for t in 0..HORIZON_STEPS {
-                for s in &mut state {
-                    let z = if has_spare { has_spare = false; spare }
-                        else { let (a, b) = rng.normal_pair(); (spare, has_spare) = (b, true); a };
-                    *s = ALPHA * *s + BETA * z;
-                }
+            let mut t = 0usize;
+            while t + 1 < HORIZON_STEPS {
+                let (a, b) = rng.normal_pair();
+                s0 = ALPHA * s0 + BETA * spare;
+                s1 = ALPHA * s1 + BETA * a;
+                s2 = ALPHA * s2 + BETA * b;
                 dst[t] = [
-                    (center[t][0] + (state[0] * sx).clamp(-1.0, 1.0) * v_max).clamp(v_lo, v_max),
-                    (center[t][1] + (state[1] * sy).clamp(-1.0, 1.0) * vy_max).clamp(-vy_max, vy_max),
-                    (center[t][2] + (state[2] * sw).clamp(-1.0, 1.0) * w_max).clamp(-w_max, w_max),
+                    (center[t][0] + (s0 * sx).clamp(-1.0, 1.0) * v_max).clamp(v_lo, v_max),
+                    (center[t][1] + (s1 * sy).clamp(-1.0, 1.0) * vy_max).clamp(-vy_max, vy_max),
+                    (center[t][2] + (s2 * sw).clamp(-1.0, 1.0) * w_max).clamp(-w_max, w_max),
+                ];
+                let (c, d) = rng.normal_pair();
+                let (e, next_spare) = rng.normal_pair();
+                spare = next_spare;
+                s0 = ALPHA * s0 + BETA * c;
+                s1 = ALPHA * s1 + BETA * d;
+                s2 = ALPHA * s2 + BETA * e;
+                dst[t + 1] = [
+                    (center[t + 1][0] + (s0 * sx).clamp(-1.0, 1.0) * v_max).clamp(v_lo, v_max),
+                    (center[t + 1][1] + (s1 * sy).clamp(-1.0, 1.0) * vy_max).clamp(-vy_max, vy_max),
+                    (center[t + 1][2] + (s2 * sw).clamp(-1.0, 1.0) * w_max).clamp(-w_max, w_max),
+                ];
+                t += 2;
+            }
+            if t < HORIZON_STEPS {
+                let (a, b) = rng.normal_pair();
+                s0 = ALPHA * s0 + BETA * spare;
+                s1 = ALPHA * s1 + BETA * a;
+                s2 = ALPHA * s2 + BETA * b;
+                dst[t] = [
+                    (center[t][0] + (s0 * sx).clamp(-1.0, 1.0) * v_max).clamp(v_lo, v_max),
+                    (center[t][1] + (s1 * sy).clamp(-1.0, 1.0) * vy_max).clamp(-vy_max, vy_max),
+                    (center[t][2] + (s2 * sw).clamp(-1.0, 1.0) * w_max).clamp(-w_max, w_max),
                 ];
             }
             idx += 1;
@@ -441,10 +464,70 @@ fn build_dir_seed(
     seq
 }
 
+// 32-bin table for fast division-free ln(m) on m in [1, 2): c_i = 1 + (i + 0.5)/32, |m/c_i - 1| <= 1/64.
+const LN_INV_C: [f64; 32] = [
+    0.9846153846153847, 0.9552238805970149, 0.927536231884058, 0.9014084507042254,
+    0.8767123287671232, 0.8533333333333334, 0.8311688311688312, 0.810126582278481,
+    0.7901234567901234, 0.7710843373493976, 0.7529411764705882, 0.735632183908046,
+    0.7191011235955056, 0.7032967032967034, 0.6881720430107527, 0.6736842105263158,
+    0.6597938144329897, 0.6464646464646465, 0.6336633663366337, 0.6213592233009708,
+    0.6095238095238096, 0.5981308411214953, 0.5871559633027523, 0.5765765765765766,
+    0.5663716814159292, 0.5565217391304348, 0.5470085470085471, 0.5378151260504201,
+    0.5289256198347108, 0.5203252032520326, 0.512, 0.5039370078740157,
+];
+const LN_C: [f64; 32] = [
+    0.015504186535965254, 0.0458095360312942, 0.07522342123758753, 0.10379679368164356,
+    0.13157635778871926, 0.15860503017663857, 0.184922338494012, 0.21056476910734964,
+    0.2355660713127669, 0.25995752443692605, 0.2837681731306446, 0.3070250352949119,
+    0.329753286372468, 0.3519764231571782, 0.37371640979358406, 0.394993808240869,
+    0.415827895143711, 0.43623676677491807, 0.4562374334815876, 0.4758459048699639,
+    0.4950772667978515, 0.5139457511022343, 0.5324647988694718, 0.5506471179526623,
+    0.5685047353526688, 0.5860490450035782, 0.6032908514380843, 0.6202404097518576,
+    0.6369074622370692, 0.6533012720127457, 0.6694306539426292, 0.6853040030989194,
+];
+
+/// Fast division-free inline `ln(x)` for positive finite `x` accurate to `< 3e-12`.
+#[inline(always)]
+fn fast_ln_pos(x: f64) -> f64 {
+    let bits = x.to_bits();
+    let e = ((bits >> 52) as i32) - 1023;
+    let idx = ((bits >> 47) & 31) as usize;
+    let m = f64::from_bits((bits & 0x000F_FFFF_FFFF_FFFF) | 0x3FF0_0000_0000_0000);
+    let t = m * LN_INV_C[idx] - 1.0;
+    let t2 = t * t;
+    let p_lo = t - 0.5 * t2;
+    let p_hi = t2 * t * ((1.0 / 3.0) + t * (-0.25 + 0.2 * t));
+    (e as f64) * std::f64::consts::LN_2 + LN_C[idx] + p_lo + p_hi
+}
+
+/// Fast Estrin-evaluated `(sin(2*pi*u), cos(2*pi*u))` for `u in [0, 1]` accurate to `< 2e-10`.
+#[inline(always)]
+fn fast_sin_cos_turns(u: f64) -> (f64, f64) {
+    let q4 = 4.0 * u;
+    let qi = q4 as u32;
+    let a = (q4 - (qi as f64)) * std::f64::consts::FRAC_PI_2;
+    let swap = a > std::f64::consts::FRAC_PI_4;
+    let x = if swap { std::f64::consts::FRAC_PI_2 - a } else { a };
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    let s0 = x
+        * ((1.0 + x2 * (-1.0 / 6.0) + x4 * (1.0 / 120.0))
+            + x4 * x2 * (-1.0 / 5040.0 + x2 * (1.0 / 362_880.0)));
+    let c0 = (1.0 + x2 * (-0.5) + x4 * (1.0 / 24.0))
+        + x4 * x2 * (-1.0 / 720.0 + x2 * (1.0 / 40_320.0));
+    let (s, c) = if swap { (c0, s0) } else { (s0, c0) };
+    match qi & 3 {
+        0 => (s, c),
+        1 => (c, -s),
+        2 => (-s, -c),
+        _ => (-c, s),
+    }
+}
+
 struct Xorshift64(u64);
 
 impl Xorshift64 {
-    #[inline]
+    #[inline(always)]
     fn next_u64(&mut self) -> u64 {
         let mut x = self.0;
         x ^= x << 13;
@@ -454,15 +537,17 @@ impl Xorshift64 {
         x
     }
 
-    #[inline]
+    #[inline(always)]
     fn uniform_01(&mut self) -> f64 {
         (((self.next_u64() >> 11).max(1)) as f64) * (1.0 / ((1u64 << 53) as f64))
     }
 
-    #[inline]
+    #[inline(always)]
     fn normal_pair(&mut self) -> (f64, f64) {
-        let r = (-2.0 * self.uniform_01().max(1e-12).ln()).sqrt();
-        let (s, c) = (2.0 * PI * self.uniform_01()).sin_cos();
+        let u1 = self.uniform_01().max(1e-12);
+        let u2 = self.uniform_01();
+        let r = (-2.0 * fast_ln_pos(u1)).sqrt();
+        let (s, c) = fast_sin_cos_turns(u2);
         (r * c, r * s)
     }
 }

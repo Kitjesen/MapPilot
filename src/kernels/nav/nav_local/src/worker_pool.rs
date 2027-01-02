@@ -12,8 +12,8 @@ use std::thread::{self, JoinHandle};
 
 const MAX_DEFAULT_THREADS: usize = 4;
 const MAX_CONFIGURED_THREADS: usize = 8;
-const WORKER_SPIN_FAST: u32 = 512;
-const MAIN_SPIN_FAST: u32 = 1_024;
+const WORKER_SPIN_FAST: u32 = 2_048;
+const MAIN_SPIN_FAST: u32 = 4_096;
 const WORKER_SPIN_CONTENDED: u32 = 64;
 const MAIN_SPIN_CONTENDED: u32 = 128;
 const CONTENTION_DECAY_STEPS: u32 = 64;
@@ -108,7 +108,17 @@ pub fn worker_threads() -> usize {
 
 #[inline]
 pub fn is_uncontended() -> bool {
-    pool().contention_decay.load(Ordering::Relaxed) == 0
+    let p = pool();
+    let d = p.contention_decay.load(Ordering::Relaxed);
+    if d == 0 {
+        return true;
+    }
+    if p.run_lock.try_lock().is_ok() {
+        let _ = p
+            .contention_decay
+            .compare_exchange(d, d - 1, Ordering::Relaxed, Ordering::Relaxed);
+    }
+    false
 }
 
 fn run_job_loop(job: &JobDesc) {
@@ -231,7 +241,6 @@ fn dispatch_tasks<F: Fn(usize) + Sync>(num_tasks: usize, task_fn: F) {
         }
     }
     if done < num_workers {
-        pool_ref.contention_decay.store(CONTENTION_DECAY_STEPS, Ordering::Relaxed);
         let mut guard = pool_ref.done_mu.lock().unwrap_or_else(|e| e.into_inner());
         pool_ref.main_sleeping.store(true, Ordering::SeqCst);
         while pool_ref.done_workers.load(Ordering::SeqCst) < num_workers {

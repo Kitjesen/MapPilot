@@ -327,19 +327,14 @@ impl MotionLayer {
                 });
             }
         };
-        if !self.current_stamp_repeated
-            && self.current_hit_packed.len() * 4 >= self.hit_cells.packed_len()
-        {
-            for shard in &self.hit_cells.shards {
-                for entry in &shard.entries {
-                    push_cand(entry.packed, &entry.value);
-                }
-            }
+        let cand_src: &[u64] = if !self.current_stamp_repeated {
+            &self.current_free_hit_packed
         } else {
-            for &packed in &self.current_hit_packed {
-                if let Some(cell) = self.hit_cells.find_packed(packed) {
-                    push_cand(packed, cell);
-                }
+            &self.current_hit_packed
+        };
+        for &packed in cand_src {
+            if let Some(cell) = self.hit_cells.find_packed(packed) {
+                push_cand(packed, cell);
             }
         }
 

@@ -1,6 +1,6 @@
 //! Exact 15-axis OBB-vs-AABB separating axis intersection.
 
-use super::CONTACT_EPSILON;
+use super::{fast_ceil_i64, fast_floor_i64, CONTACT_EPSILON};
 
 /// Oriented 3D box supporting exact 15-axis OBB-vs-AABB SAT intersection.
 #[derive(Clone, Copy)]
@@ -18,16 +18,31 @@ pub(super) struct Obb3d {
 
 impl Obb3d {
     #[inline(always)]
-    pub(super) fn new(center: [f64; 3], half: [f64; 3], ex: [f64; 3], ey: [f64; 3], ez: [f64; 3]) -> Self {
-        let aex = [ex[0].abs(), ex[1].abs(), ex[2].abs()];
-        let aey = [ey[0].abs(), ey[1].abs(), ey[2].abs()];
-        let aez = [ez[0].abs(), ez[1].abs(), ez[2].abs()];
+    pub(super) fn new_with_abs(
+        center: [f64; 3],
+        half: [f64; 3],
+        ex: [f64; 3],
+        ey: [f64; 3],
+        ez: [f64; 3],
+        aex: [f64; 3],
+        aey: [f64; 3],
+        aez: [f64; 3],
+    ) -> Self {
         let world_ext = [
             half[0] * aex[0] + half[1] * aey[0] + half[2] * aez[0],
             half[0] * aex[1] + half[1] * aey[1] + half[2] * aez[1],
             half[0] * aex[2] + half[1] * aey[2] + half[2] * aez[2],
         ];
         Self { center, half, ex, ey, ez, aex, aey, aez, world_ext }
+    }
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    pub(super) fn new(center: [f64; 3], half: [f64; 3], ex: [f64; 3], ey: [f64; 3], ez: [f64; 3]) -> Self {
+        let aex = [ex[0].abs(), ex[1].abs(), ex[2].abs()];
+        let aey = [ey[0].abs(), ey[1].abs(), ey[2].abs()];
+        let aez = [ez[0].abs(), ez[1].abs(), ez[2].abs()];
+        Self::new_with_abs(center, half, ex, ey, ez, aex, aey, aez)
     }
 
     #[inline(always)]
@@ -115,6 +130,9 @@ pub(super) struct ObbColFilter {
     r_ex: f64,
     r_ey: f64,
     r_ez: f64,
+    inv_ex1: f64,
+    inv_ey1: f64,
+    inv_ez1: f64,
     inv_ex2: f64,
     inv_ey2: f64,
     inv_ez2: f64,
@@ -125,7 +143,7 @@ pub(super) struct ObbColFilter {
 
 impl ObbColFilter {
     #[inline(always)]
-    pub(super) fn new(obb: &Obb3d, hr: f64) -> Self {
+    pub(super) fn from_obb_and_inv(obb: &Obb3d, hr: f64, inv_e1: [f64; 3], inv_e2: [f64; 3]) -> Self {
         Self {
             cx: obb.center[0],
             cy: obb.center[1],
@@ -139,9 +157,12 @@ impl ObbColFilter {
             r_ex: obb.half[0] + hr * (obb.aex[0] + obb.aex[1] + obb.aex[2]) + CONTACT_EPSILON,
             r_ey: obb.half[1] + hr * (obb.aey[0] + obb.aey[1] + obb.aey[2]) + CONTACT_EPSILON,
             r_ez: obb.half[2] + hr * (obb.aez[0] + obb.aez[1] + obb.aez[2]) + CONTACT_EPSILON,
-            inv_ex2: if obb.aex[2] > 1e-9 { 1.0 / obb.ex[2] } else { 0.0 },
-            inv_ey2: if obb.aey[2] > 1e-9 { 1.0 / obb.ey[2] } else { 0.0 },
-            inv_ez2: if obb.aez[2] > 1e-9 { 1.0 / obb.ez[2] } else { 0.0 },
+            inv_ex1: inv_e1[0],
+            inv_ey1: inv_e1[1],
+            inv_ez1: inv_e1[2],
+            inv_ex2: inv_e2[0],
+            inv_ey2: inv_e2[1],
+            inv_ez2: inv_e2[2],
             r_z_ex: obb.half[1] * obb.aez[2]
                 + obb.half[2] * obb.aey[2]
                 + hr * (obb.aex[1] + obb.aex[0])
@@ -155,6 +176,29 @@ impl ObbColFilter {
                 + hr * (obb.aez[1] + obb.aez[0])
                 + CONTACT_EPSILON,
         }
+    }
+
+    #[inline(always)]
+    pub(super) fn shared_inv(obb: &Obb3d) -> ([f64; 3], [f64; 3]) {
+        (
+            [
+                if obb.aex[1] > 1e-9 { 1.0 / obb.ex[1] } else { 0.0 },
+                if obb.aey[1] > 1e-9 { 1.0 / obb.ey[1] } else { 0.0 },
+                if obb.aez[1] > 1e-9 { 1.0 / obb.ez[1] } else { 0.0 },
+            ],
+            [
+                if obb.aex[2] > 1e-9 { 1.0 / obb.ex[2] } else { 0.0 },
+                if obb.aey[2] > 1e-9 { 1.0 / obb.ey[2] } else { 0.0 },
+                if obb.aez[2] > 1e-9 { 1.0 / obb.ez[2] } else { 0.0 },
+            ],
+        )
+    }
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    pub(super) fn new(obb: &Obb3d, hr: f64) -> Self {
+        let (inv_e1, inv_e2) = Self::shared_inv(obb);
+        Self::from_obb_and_inv(obb, hr, inv_e1, inv_e2)
     }
 
     /// Tighten column scan range `[ix0, ix1]` at row `cy` using the 2D XY shadow axes.
@@ -174,20 +218,19 @@ impl ObbColFilter {
         }
         let mut tx_lo = -self.wx_lim;
         let mut tx_hi = self.wx_lim;
-        for (e, r_z) in [
-            (self.ex, self.r_z_ex),
-            (self.ey, self.r_z_ey),
-            (self.ez, self.r_z_ez),
+        for (e0, inv1, r_z) in [
+            (self.ex[0], self.inv_ex1, self.r_z_ex),
+            (self.ey[0], self.inv_ey1, self.r_z_ey),
+            (self.ez[0], self.inv_ez1, self.r_z_ez),
         ] {
-            let p = ty * e[0];
-            if e[1].abs() <= 1e-9 {
+            let p = ty * e0;
+            if inv1 == 0.0 {
                 if p.abs() > r_z {
                     return None;
                 }
             } else {
-                let inv = 1.0 / e[1];
-                let a = (p - r_z) * inv;
-                let b = (p + r_z) * inv;
+                let a = (p - r_z) * inv1;
+                let b = (p + r_z) * inv1;
                 let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
                 if lo > tx_lo {
                     tx_lo = lo;
@@ -200,8 +243,8 @@ impl ObbColFilter {
                 }
             }
         }
-        let c_lo = ((self.cx + tx_lo - aabb_min_x) * inv_res - 0.5 - 1e-9).ceil() as i64;
-        let c_hi = ((self.cx + tx_hi - aabb_min_x) * inv_res - 0.5 + 1e-9).floor() as i64;
+        let c_lo = fast_ceil_i64((self.cx + tx_lo - aabb_min_x) * inv_res - 0.5 - 1e-9);
+        let c_hi = fast_floor_i64((self.cx + tx_hi - aabb_min_x) * inv_res - 0.5 + 1e-9);
         if c_hi < ix0 as i64 || c_lo > ix1 as i64 || c_lo > c_hi {
             return None;
         }
@@ -261,8 +304,8 @@ impl ObbColFilter {
         }
         let u_lo = (self.cz + tz_lo - aabb_min_z) * inv_res - 0.5 - 1e-9;
         let u_hi = (self.cz + tz_hi - aabb_min_z) * inv_res - 0.5 + 1e-9;
-        let c_lo = u_lo.ceil() as i64;
-        let c_hi = u_hi.floor() as i64;
+        let c_lo = fast_ceil_i64(u_lo);
+        let c_hi = fast_floor_i64(u_hi);
         if c_hi < iz0 as i64 || c_lo > iz1 as i64 || c_lo > c_hi {
             return 0;
         }
